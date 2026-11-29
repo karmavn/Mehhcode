@@ -1,4 +1,4 @@
-//! Exponential backoff retry policy, timeouts, and error response capping for LLM HTTP providers.
+//! Exponential backoff retry policy, timeouts, error redaction, and response capping for LLM HTTP providers.
 
 use std::time::Duration;
 
@@ -186,6 +186,44 @@ pub fn truncate_error_body(body: &str, max_chars: usize) -> String {
     }
 }
 
+/// Removes credentials from a provider error body and caps its length to `max_chars`.
+pub(crate) fn redact_error_body_with_limit(
+    body: &str,
+    secrets: &[&str],
+    max_chars: usize,
+) -> String {
+    static JSON_SECRET: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r#"(?i)("(?:(?:access|refresh|client|api|auth|session)[_-]?(?:token|secret|key)|token|secret|authorization|password)"\s*:\s*)"(?:[^"\\]|\\.)*(?:"|$)"#,
+        )
+        .expect("valid secret-key regex")
+    });
+    static BEARER_TOKEN: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)bearer\s+[A-Za-z0-9._~+/=-]+").expect("valid bearer regex")
+    });
+    static TOKEN_SHAPED: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?:sk-[A-Za-z0-9_-]+|AIza[0-9A-Za-z_-]{20,}|gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|(?:AKIA|ASIA)[0-9A-Z]{16}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})",
+        )
+        .expect("valid token-shaped regex")
+    });
+
+    // Replace exact request secrets first: providers often echo them in free
+    // text fields such as `error_description`, which no key-based regex sees.
+    let mut redacted = body.to_string();
+    for secret in secrets {
+        if !secret.is_empty() {
+            redacted = redacted.replace(secret, "[REDACTED]");
+        }
+    }
+    let redacted = JSON_SECRET.replace_all(&redacted, r#"$1"[REDACTED]""#);
+    let redacted = BEARER_TOKEN.replace_all(&redacted, "Bearer [REDACTED]");
+    let redacted = TOKEN_SHAPED.replace_all(&redacted, "[REDACTED]");
+    // Truncate last: cutting first can remove the closing quote a regex needs,
+    // leaving a secret prefix intact.
+    truncate_error_body(&redacted, max_chars)
+}
+
 /// Reads at most `MAX_ERROR_BODY_BYTES` from a non-2xx response as raw text,
 /// without character truncation. Callers that redact before truncating must use
 /// this so a secret's closing delimiter is not cut off by an earlier cap.
@@ -276,7 +314,7 @@ where
                     _ = cancel.cancelled() => return Err(RetryFailure::Cancelled),
                     text = read_error_body_bytes_capped(resp) => text,
                 };
-                let body = crate::oauth::redact_error_body_with_limit(
+                let body = redact_error_body_with_limit(
                     &raw_body,
                     secrets,
                     MAX_ERROR_BODY_CHARS,
@@ -295,7 +333,7 @@ where
                     }
                     continue;
                 }
-                let sanitized = crate::oauth::redact_error_body_with_limit(
+                let sanitized = redact_error_body_with_limit(
                     &err.without_url().to_string(),
                     secrets,
                     MAX_ERROR_BODY_CHARS,
@@ -732,5 +770,76 @@ mod tests {
             1,
             "separate default_http_client() handles must share one keep-alive pool"
         );
+    }
+
+    #[test]
+    fn redact_error_body_with_limit_handles_secrets_patterns_and_multibyte_cap() {
+        let raw = concat!(
+            r#"{"access_token":"tok-abc","note":"echoed secret-xyz and Bearer abc.def-123 and sk-proj-99999"} "#,
+            "\u{9519}\u{8BEF}\u{1F389}"
+        );
+        // Empty secret entries must be ignored rather than matching every char boundary.
+        let redacted = redact_error_body_with_limit(raw, &["", "secret-xyz"], 500);
+        assert!(!redacted.contains("tok-abc"), "{redacted}");
+        assert!(!redacted.contains("secret-xyz"), "{redacted}");
+        assert!(!redacted.contains("abc.def-123"), "{redacted}");
+        assert!(!redacted.contains("sk-proj-99999"), "{redacted}");
+        assert!(redacted.contains("[REDACTED]"), "{redacted}");
+        assert!(redacted.contains("Bearer [REDACTED]"), "{redacted}");
+
+        // Multibyte truncation must respect char boundaries and redact before truncating.
+        let long_secret = "Q".repeat(200);
+        let suffix = "\u{1F389}\u{9519}".repeat(10);
+        let long_json = format!("{{\"password\":\"{long_secret}\"}} {suffix}");
+        let capped = redact_error_body_with_limit(&long_json, &[], 32);
+        assert!(!capped.contains(&long_secret[..20]), "{capped}");
+        assert!(capped.contains("[REDACTED]"), "{capped}");
+        assert!(capped.ends_with("...[truncated]"), "{capped}");
+    }
+
+    #[tokio::test]
+    async fn send_with_retry_with_secrets_redacts_non_token_shaped_secret() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let secret = "custom-passphrase-9988";
+        tokio::spawn(async move {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = socket.read(&mut buf).await;
+                let body = format!("unauthorized for {secret}");
+                let resp = format!(
+                    "HTTP/1.1 401 Unauthorized\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let client = default_http_client();
+        let url = format!("http://{addr}/secret-test");
+        let policy = RetryPolicy {
+            max_retries: 0,
+            initial_backoff: Duration::from_millis(5),
+            max_backoff: Duration::from_millis(5),
+        };
+        let cancel = CancellationToken::new();
+
+        let err = send_with_retry_with_secrets(
+            || client.get(&url),
+            &policy,
+            &cancel,
+            &["", secret],
+        )
+        .await
+        .unwrap_err();
+        match err {
+            RetryFailure::HttpStatus { status, body } => {
+                assert_eq!(status, StatusCode::UNAUTHORIZED);
+                assert!(!body.contains(secret), "secret leaked: {body}");
+                assert!(body.contains("[REDACTED]"), "missing marker: {body}");
+            }
+            other => panic!("expected HttpStatus, got {other:?}"),
+        }
     }
 }

@@ -17,7 +17,8 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use super::html_markdown::{
-    html_to_markdown, html_to_text, looks_like_empty_spa_shell, strip_markdown_to_text,
+    html_to_markdown, html_to_text, looks_like_binary_bytes, looks_like_empty_spa_shell,
+    strip_markdown_to_text,
 };
 use super::mcp_rpc::{read_bounded_body, send_cancellable_request};
 use super::output::format_fetch_content_async;
@@ -655,16 +656,6 @@ fn is_textual_mime(mime: &str) -> bool {
         )
         || mime.ends_with("+json")
         || mime.ends_with("+xml")
-}
-
-pub(crate) fn looks_like_binary_bytes(bytes: &[u8]) -> bool {
-    if bytes.contains(&0) {
-        return true;
-    }
-    bytes.starts_with(b"%PDF-")
-        || bytes.starts_with(b"\x89PNG\r\n\x1a\n")
-        || bytes.starts_with(b"\xff\xd8\xff")
-        || bytes.starts_with(b"PK\x03\x04")
 }
 
 fn looks_like_html_document(text: &str) -> bool {

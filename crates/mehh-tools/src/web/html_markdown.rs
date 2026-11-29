@@ -1,4 +1,4 @@
-//! Zero-dependency, bounded streaming HTML-to-Markdown and text extractor.
+//! Zero-dependency, bounded streaming HTML-to-Markdown, text, and payload inspection utilities.
 
 use std::borrow::Cow;
 
@@ -130,6 +130,17 @@ pub fn looks_like_empty_spa_shell(raw_html: &str, rendered: &str) -> bool {
         || contains_ascii_ci(bytes, b"id=\"app\"")
         || contains_ascii_ci(bytes, b"id='app'")
         || contains_ascii_ci(bytes, b"id=\"__next\"")
+}
+
+/// Returns true when `bytes` contains NUL bytes or common binary file magic headers.
+pub(crate) fn looks_like_binary_bytes(bytes: &[u8]) -> bool {
+    if bytes.contains(&0) {
+        return true;
+    }
+    bytes.starts_with(b"%PDF-")
+        || bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+        || bytes.starts_with(b"\xff\xd8\xff")
+        || bytes.starts_with(b"PK\x03\x04")
 }
 
 pub(crate) trait HtmlSink {
@@ -1467,5 +1478,19 @@ mod tests {
             md_td_after_p.contains("**hello** *world*"),
             "got: {md_td_after_p:?}"
         );
+    }
+
+    #[test]
+    fn test_looks_like_binary_bytes() {
+        assert!(looks_like_binary_bytes(b"hello\x00world"));
+        assert!(looks_like_binary_bytes(b"%PDF-1.7\n"));
+        assert!(looks_like_binary_bytes(b"\x89PNG\r\n\x1a\npayload"));
+        assert!(looks_like_binary_bytes(b"\xff\xd8\xff\xe0jpeg"));
+        assert!(looks_like_binary_bytes(b"PK\x03\x04zip"));
+
+        assert!(!looks_like_binary_bytes(b""));
+        assert!(!looks_like_binary_bytes(
+            "Hello, thế giới! <html><body>ok</body></html>".as_bytes()
+        ));
     }
 }

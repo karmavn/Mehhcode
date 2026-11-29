@@ -229,43 +229,9 @@ fn copilot_expiry_from_expires_at(expires_at: i64) -> i64 {
     expires_at.saturating_mul(1000).saturating_sub(300_000)
 }
 
-/// Removes credentials from a provider error body and caps its length to `max_chars`.
-pub(crate) fn redact_error_body_with_limit(
-    body: &str,
-    secrets: &[&str],
-    max_chars: usize,
-) -> String {
-    static JSON_SECRET: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(
-            r#"(?i)("(?:(?:access|refresh|client|api|auth|session)[_-]?(?:token|secret|key)|token|secret|authorization|password)"\s*:\s*)"(?:[^"\\]|\\.)*(?:"|$)"#,
-        )
-        .expect("valid secret-key regex")
-    });
-    static BEARER_TOKEN: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"(?i)bearer\s+[A-Za-z0-9._~+/=-]+").expect("valid bearer regex")
-    });
-    static TOKEN_SHAPED: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(
-            r"(?:sk-[A-Za-z0-9_-]+|AIza[0-9A-Za-z_-]{20,}|gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|(?:AKIA|ASIA)[0-9A-Z]{16}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})",
-        )
-        .expect("valid token-shaped regex")
-    });
-
-    // Replace exact request secrets first: providers often echo them in free
-    // text fields such as `error_description`, which no key-based regex sees.
-    let mut redacted = body.to_string();
-    for secret in secrets {
-        if !secret.is_empty() {
-            redacted = redacted.replace(secret, "[REDACTED]");
-        }
-    }
-    let redacted = JSON_SECRET.replace_all(&redacted, r#"$1"[REDACTED]""#);
-    let redacted = BEARER_TOKEN.replace_all(&redacted, "Bearer [REDACTED]");
-    let redacted = TOKEN_SHAPED.replace_all(&redacted, "[REDACTED]");
-    // Truncate last: cutting first can remove the closing quote a regex needs,
-    // leaving a secret prefix intact.
-    crate::retry::truncate_error_body(&redacted, max_chars)
-}
+// Temporary re-export for provider modules (including concurrently edited OpenAI modules);
+// drop once all callers import crate::retry::redact_error_body_with_limit directly.
+pub(crate) use crate::retry::redact_error_body_with_limit;
 
 /// Removes credentials from a provider error body and caps its length.
 pub(crate) fn redact_error_body(body: &str, secrets: &[&str]) -> String {

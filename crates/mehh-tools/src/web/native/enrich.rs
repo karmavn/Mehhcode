@@ -12,8 +12,9 @@ use tokio::task::JoinSet;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use crate::web::fetch_tool::looks_like_binary_bytes;
-use crate::web::html_markdown::{html_to_markdown, looks_like_empty_spa_shell};
+use crate::web::html_markdown::{
+    html_to_markdown, looks_like_binary_bytes, looks_like_empty_spa_shell,
+};
 use crate::web::mcp_rpc::{read_bounded_prefix, send_cancellable_request, WEB_USER_AGENT};
 use crate::web::native::rank::{
     extract_relevant_passages_scored, tokenize_query_terms, ExtractedPassage,
