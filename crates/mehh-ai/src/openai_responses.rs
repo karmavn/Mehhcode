@@ -335,18 +335,29 @@ pub fn build_openai_responses_request(
         Some(|id: &str, m: &Model, a: &AssistantMessage| normalize_responses_tool_call_id(id, m, a)),
     );
 
-    for msg in &transformed_messages {
-        if let Message::System(sys) = msg {
-            push_inst(&sys.content);
-        }
-    }
-
     let mut input_items: Vec<serde_json::Value> = Vec::new();
+    let mut has_seen_non_system = false;
 
     for msg in &transformed_messages {
         match msg {
-            Message::System(_) => {}
+            Message::System(sys) => {
+                if !has_seen_non_system {
+                    push_inst(&sys.content);
+                } else {
+                    let sanitized = sanitize_surrogates_cow(&sys.content);
+                    if !sanitized.trim().is_empty() {
+                        input_items.push(serde_json::json!({
+                            "role": "user",
+                            "content": [{
+                                "type": "input_text",
+                                "text": sanitized,
+                            }],
+                        }));
+                    }
+                }
+            }
             Message::User(u) => {
+                has_seen_non_system = true;
                 let content: Vec<serde_json::Value> = match &u.content {
                     UserContent::Text(text) => {
                         vec![serde_json::json!({
@@ -381,19 +392,22 @@ pub fn build_openai_responses_request(
                 }
             }
             Message::Assistant(a) => {
+                has_seen_non_system = true;
                 let is_same_provider_and_api = a.provider == model.provider && a.api == model.api;
                 let is_different_model = is_same_provider_and_api && a.model != model.id;
 
                 for block in &a.content {
                     match block {
                         AssistantContentBlock::Thinking(th) => {
-                            if let Some(sig) = &th.thinking_signature {
-                                if let Ok(val) = serde_json::from_str::<serde_json::Value>(sig) {
-                                    if val
-                                        .get("encrypted_content")
-                                        .is_some_and(|v| !v.is_null() && v.as_str() != Some(""))
-                                    {
-                                        input_items.push(val);
+                            if is_same_provider_and_api {
+                                if let Some(sig) = &th.thinking_signature {
+                                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(sig) {
+                                        if val
+                                            .get("encrypted_content")
+                                            .is_some_and(|v| !v.is_null() && v.as_str() != Some(""))
+                                        {
+                                            input_items.push(val);
+                                        }
                                     }
                                 }
                             }
@@ -529,8 +543,8 @@ pub fn build_openai_responses_request(
         if let Some(temp) = options.temperature {
             req_map.insert("temperature".to_string(), serde_json::json!(temp));
         }
-    } else if let Some(level) = options.reasoning {
-        if level != ThinkingLevel::Off {
+    } else if options.reasoning != Some(ThinkingLevel::Off) {
+        if let Some(level) = options.reasoning {
             let effort = match level {
                 ThinkingLevel::Minimal | ThinkingLevel::Low => "low",
                 ThinkingLevel::Medium => "medium",
@@ -541,11 +555,11 @@ pub fn build_openai_responses_request(
                 "reasoning".to_string(),
                 serde_json::json!({ "effort": effort }),
             );
-            req_map.insert(
-                "include".to_string(),
-                serde_json::json!(["reasoning.encrypted_content"]),
-            );
         }
+        req_map.insert(
+            "include".to_string(),
+            serde_json::json!(["reasoning.encrypted_content"]),
+        );
     }
 
     crate::openai::apply_openai_cache_params(
@@ -2319,5 +2333,62 @@ mod tests {
         let req_local = build_openai_responses_request(&local_resp, &Context::default(), &long_opts);
         assert!(req_local.get("prompt_cache_key").is_none());
         assert!(req_local.get("prompt_cache_retention").is_none());
+    }
+
+    #[test]
+    fn responses_includes_encrypted_reasoning_by_default_guards_foreign_and_keeps_mid_system_out_of_instructions() {
+        let mut model = test_responses_model();
+        model.reasoning = true;
+        let foreign_enc = serde_json::json!({
+            "type": "reasoning",
+            "id": "rs_foreign",
+            "encrypted_content": "foreign_blob"
+        })
+        .to_string();
+        let context = Context {
+            system_prompt: Some("Top instructions".to_string()),
+            messages: vec![
+                Message::User(UserMessage {
+                    content: UserContent::Text("Step 1".to_string()),
+                    timestamp: 1,
+                }),
+                Message::Assistant(AssistantMessage {
+                    content: vec![AssistantContentBlock::Thinking(ThinkingContent {
+                        thinking: "foreign".to_string(),
+                        thinking_signature: Some(foreign_enc),
+                        redacted: None,
+                    })],
+                    api: "azure-openai-responses".to_string(),
+                    provider: "azure-openai-responses".to_string(),
+                    model: model.id.clone(),
+                    response_id: None,
+                    usage: Usage::default(),
+                    stop_reason: StopReason::Stop,
+                    error_message: None,
+                    timestamp: 2,
+                }),
+                Message::System(SystemMessage {
+                    content: "Mid-turn compaction or reminder".to_string(),
+                    timestamp: 3,
+                }),
+            ],
+            tools: None,
+        };
+
+        let req = build_openai_responses_request(&model, &context, &StreamOptions::default());
+        assert_eq!(
+            req["include"],
+            serde_json::json!(["reasoning.encrypted_content"]),
+            "reasoning models must request encrypted_content even when options.reasoning is None"
+        );
+        assert_eq!(req["instructions"], "Top instructions");
+        let input = req["input"].as_array().expect("input array");
+        assert!(
+            !input.iter().any(|item| item.get("id") == Some(&serde_json::json!("rs_foreign"))),
+            "foreign provider encrypted_content must not be replayed"
+        );
+        assert_eq!(input.len(), 2);
+        assert_eq!(input[1]["role"], "user");
+        assert_eq!(input[1]["content"][0]["text"], "Mid-turn compaction or reminder");
     }
 }

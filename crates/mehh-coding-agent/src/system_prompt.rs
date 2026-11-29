@@ -118,7 +118,7 @@ pub fn build_system_prompt(
     append_prompt: Option<&str>,
     tool_names: &[&str],
 ) -> String {
-    build_system_prompt_inner(cwd, custom_prompt, append_prompt, tool_names, true)
+    build_system_prompt_inner(cwd, custom_prompt, append_prompt, tool_names, true, &[])
 }
 
 fn build_system_prompt_with_context_slice(
@@ -127,6 +127,7 @@ fn build_system_prompt_with_context_slice(
     append_prompt: Option<&str>,
     tool_names: &[&str],
     context_files: &[(PathBuf, String)],
+    skills: &[Skill],
 ) -> String {
     let mut sections = Vec::new();
 
@@ -213,6 +214,11 @@ fn build_system_prompt_with_context_slice(
         }
     }
 
+    let skills_sec = format_skills_for_prompt(skills);
+    if !skills_sec.is_empty() {
+        sections.push(skills_sec);
+    }
+
     sections.push(format!("<current_date>\n{}\n</current_date>", current_utc_date()));
 
     let normalized_cwd = cwd.to_string_lossy().replace('\\', "/");
@@ -227,6 +233,7 @@ fn build_system_prompt_inner(
     append_prompt: Option<&str>,
     tool_names: &[&str],
     include_context_files: bool,
+    skills: &[Skill],
 ) -> String {
     let context_files = if include_context_files {
         discover_context_files(cwd)
@@ -239,6 +246,7 @@ fn build_system_prompt_inner(
         append_prompt,
         tool_names,
         &context_files,
+        skills,
     )
 }
 
@@ -251,19 +259,14 @@ pub fn build_system_prompt_with_skills_and_preloaded_context(
     skills: &[Skill],
     context_files: &[(PathBuf, String)],
 ) -> String {
-    let mut prompt = build_system_prompt_with_context_slice(
+    build_system_prompt_with_context_slice(
         cwd,
         custom_prompt,
         append_prompt,
         tool_names,
         context_files,
-    );
-    let skills_sec = format_skills_for_prompt(skills);
-    if !skills_sec.is_empty() {
-        prompt.push_str("\n\n");
-        prompt.push_str(&skills_sec);
-    }
-    prompt
+        skills,
+    )
 }
 
 /// Builds the structured system prompt for the coding agent including discovered skills.
@@ -293,19 +296,14 @@ pub fn build_system_prompt_with_skills_and_context(
     skills: &[Skill],
     include_context_files: bool,
 ) -> String {
-    let mut prompt = build_system_prompt_inner(
+    build_system_prompt_inner(
         cwd,
         custom_prompt,
         append_prompt,
         tool_names,
         include_context_files,
-    );
-    let skills_sec = format_skills_for_prompt(skills);
-    if !skills_sec.is_empty() {
-        prompt.push_str("\n\n");
-        prompt.push_str(&skills_sec);
-    }
-    prompt
+        skills,
+    )
 }
 
 #[cfg(test)]
@@ -414,6 +412,32 @@ mod tests {
         assert!(
             !without_patch.contains("apply_patch"),
             "apply_patch must be omitted when tool is absent: {without_patch}"
+        );
+    }
+
+    #[test]
+    fn cache_opt_available_skills_precedes_current_date_and_cwd() {
+        let skills = vec![Skill {
+            name: "my-skill".to_string(),
+            description: "Deterministic skill description".to_string(),
+            file_path: PathBuf::from(".mehh/skills/my-skill/SKILL.md"),
+            base_dir: PathBuf::from(".mehh/skills/my-skill"),
+            disable_model_invocation: false,
+        }];
+        let prompt = build_system_prompt_with_skills_and_preloaded_context(
+            Path::new("/tmp/ws"),
+            None,
+            None,
+            &["read"],
+            &skills,
+            &[],
+        );
+        let skills_idx = prompt.find("<available_skills>").expect("skills section");
+        let date_idx = prompt.find("<current_date>").expect("current_date section");
+        let cwd_idx = prompt.find("<cwd>").expect("cwd section");
+        assert!(
+            skills_idx < date_idx && date_idx < cwd_idx,
+            "static <available_skills> must precede dynamic <current_date> and <cwd>: {prompt}"
         );
     }
 }

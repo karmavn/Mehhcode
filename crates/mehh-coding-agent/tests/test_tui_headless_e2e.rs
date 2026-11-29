@@ -338,3 +338,248 @@ async fn tui_renders_tool_execution_lifecycle_without_overflow() {
     let done = render_to_mock(&state, &editor, &session, &mut renderer, &mut term);
     assert!(done.contains("read"));
 }
+
+#[test]
+fn cache_opt_available_skills_precedes_current_date_and_cwd() {
+    let skills = vec![mehh_coding_agent::Skill {
+        name: "my-skill".to_string(),
+        description: "Deterministic skill description".to_string(),
+        file_path: PathBuf::from(".mehh/skills/my-skill/SKILL.md"),
+        base_dir: PathBuf::from(".mehh/skills/my-skill"),
+        disable_model_invocation: false,
+    }];
+    let prompt = mehh_coding_agent::build_system_prompt_with_skills_and_preloaded_context(
+        std::path::Path::new("/tmp/ws"),
+        None,
+        None,
+        &["read"],
+        &skills,
+        &[],
+    );
+    let skills_idx = prompt.find("<available_skills>").expect("skills section");
+    let date_idx = prompt.find("<current_date>").expect("current_date section");
+    let cwd_idx = prompt.find("<cwd>").expect("cwd section");
+    assert!(
+        skills_idx < date_idx && date_idx < cwd_idx,
+        "static <available_skills> must precede dynamic <current_date> and <cwd>: {prompt}"
+    );
+}
+
+#[test]
+fn cache_opt_proactive_compaction_anchors_on_provider_usage() {
+    let entry = |id: &str, parent_id: Option<&str>, message: mehh_ai::Message| {
+        mehh_coding_agent::SessionEntry {
+            id: id.to_string(),
+            parent_id: parent_id.map(str::to_string),
+            timestamp: "2026-11-29T00:00:00Z".to_string(),
+            kind: mehh_coding_agent::SessionEntryKind::Message { message },
+        }
+    };
+    let u1 = mehh_ai::Message::User(mehh_ai::UserMessage {
+        content: mehh_ai::UserContent::Text("short".to_string()),
+        timestamp: mehh_ai::now_ms(),
+    });
+    let a1 = mehh_ai::Message::Assistant(mehh_ai::AssistantMessage {
+        content: vec![mehh_ai::AssistantContentBlock::Text(
+            mehh_ai::TextContent {
+                text: "ok".to_string(),
+                text_signature: None,
+            },
+        )],
+        api: "anthropic-messages".to_string(),
+        provider: "anthropic".to_string(),
+        model: "claude-sonnet-4-5".to_string(),
+        response_id: None,
+        usage: mehh_ai::Usage {
+            input: 5_000,
+            output: 100,
+            cache_read: 185_000,
+            cache_write: 0,
+            total_tokens: 190_100,
+            cost: mehh_ai::UsageCost::default(),
+        },
+        stop_reason: mehh_ai::StopReason::Stop,
+        error_message: None,
+        timestamp: mehh_ai::now_ms(),
+    });
+    let u2 = mehh_ai::Message::User(mehh_ai::UserMessage {
+        content: mehh_ai::UserContent::Text("follow-up".to_string()),
+        timestamp: mehh_ai::now_ms(),
+    });
+    let e1 = entry("e1", None, u1.clone());
+    let e2 = entry("e2", Some("e1"), a1.clone());
+    let e3 = entry("e3", Some("e2"), u2.clone());
+    let entries = vec![&e1, &e2, &e3];
+    let msgs = vec![u1, a1, u2];
+
+    let prep = mehh_coding_agent::prepare_proactive_compaction_for_budget(
+        &entries,
+        &msgs,
+        mehh_coding_agent::ContextBudget {
+            context_window: 200_000,
+            overhead_tokens: 1_000,
+            auto_compact_enabled: true,
+        },
+    );
+    assert!(
+        prep.is_some(),
+        "provider-reported cache_read+input (190k) exceeds 200k-16k reserve even though chars/4 is tiny"
+    );
+}
+
+struct DummyDeferredMcpTool(String);
+
+#[async_trait::async_trait]
+impl mehh_agent::AgentTool for DummyDeferredMcpTool {
+    fn name(&self) -> &str {
+        &self.0
+    }
+    fn description(&self) -> &str {
+        "Dummy deferred MCP tool"
+    }
+    fn parameters(&self) -> serde_json::Value {
+        serde_json::json!({ "type": "object" })
+    }
+    async fn execute(
+        &self,
+        _tool_call_id: &str,
+        _params: serde_json::Map<String, serde_json::Value>,
+        _cancel: tokio_util::sync::CancellationToken,
+        _on_update: Option<mehh_agent::AgentToolUpdateCallback>,
+    ) -> Result<mehh_agent::AgentToolResult, String> {
+        Ok(mehh_agent::AgentToolResult::text("ok"))
+    }
+}
+
+#[tokio::test]
+async fn cache_opt_on_session_switched_clears_dynamic_tools() {
+    let _env_lock = ENV_LOCK.lock().await;
+    let ws = TempWorkspace::new("session_switch_dyn_tools");
+    let _env = IsolatedEnvGuard::isolate(&ws.0.join("home"));
+
+    let mut session = AgentSession::new_with_trust(
+        ws.0.clone(),
+        faux_model(),
+        Arc::new(FauxProvider::new()),
+        SessionManager::in_memory(&ws.0),
+        Settings::default(),
+        true,
+    );
+    let tools_25: Vec<Arc<dyn mehh_agent::AgentTool>> = (0..25)
+        .map(|i| Arc::new(DummyDeferredMcpTool(format!("mcp__srv__tool_{i}"))) as Arc<dyn mehh_agent::AgentTool>)
+        .collect();
+    session.enable_mcp_and_codemode(tools_25, false);
+
+    let catalog = session.deferred_catalog().expect("deferred catalog active");
+    let (activated, missing) = catalog.activate_by_names(&["mcp__srv__tool_0".to_string()]);
+    assert_eq!(activated, vec!["mcp__srv__tool_0".to_string()]);
+    assert!(missing.is_empty());
+
+    let (_u, _h, cfg_before) = session.prepare_prompt("turn 1");
+    let dyn_before = cfg_before.dynamic_tools.expect("dynamic_tools wired");
+    assert_eq!(mehh_ai::read_recover(&dyn_before).len(), 1);
+
+    session.session.new_session().unwrap();
+    session.on_session_switched();
+
+    let (_u2, _h2, cfg_after) = session.prepare_prompt("new session turn");
+    let dyn_after = cfg_after.dynamic_tools.expect("dynamic_tools wired");
+    assert!(
+        mehh_ai::read_recover(&dyn_after).is_empty(),
+        "on_session_switched must clear activated dynamic_tools across sessions"
+    );
+    assert!(!catalog.search("tool_0", 5).is_empty());
+}
+
+#[tokio::test]
+async fn cache_opt_worker_context_window_triggers_proactive_compaction() {
+    let _env_lock = ENV_LOCK.lock().await;
+    let ws = TempWorkspace::new("worker_ctx_window_compact");
+    let _env = IsolatedEnvGuard::isolate(&ws.0.join("home"));
+
+    let mut lead = faux_model();
+    lead.id = "lead-big".to_string();
+    lead.context_window = 200_000;
+
+    let mut worker = faux_model();
+    worker.id = "worker-small".to_string();
+    worker.context_window = 10_000;
+
+    let mut session = AgentSession::new_with_trust(
+        ws.0.clone(),
+        lead,
+        Arc::new(FauxProvider::new()),
+        SessionManager::in_memory(&ws.0),
+        Settings::default(),
+        false,
+    );
+    {
+        let mut lw = mehh_ai::lock_recover(&session.lead_worker);
+        lw.worker_model = Some(worker);
+        lw.lead_turns = 1;
+        lw.current_turn_in_prompt = 1;
+        assert!(lw.should_use_worker());
+    }
+
+    session
+        .session
+        .append_message(mehh_ai::Message::User(mehh_ai::UserMessage {
+            content: mehh_ai::UserContent::Text("x".repeat(36_000)),
+            timestamp: mehh_ai::now_ms(),
+        }))
+        .unwrap();
+    session
+        .session
+        .append_message(mehh_ai::Message::User(mehh_ai::UserMessage {
+            content: mehh_ai::UserContent::Text("keep recent".to_string()),
+            timestamp: mehh_ai::now_ms(),
+        }))
+        .unwrap();
+
+    assert!(
+        session.prepare_proactive_compaction().is_some(),
+        "proactive compaction must use active Worker's 10k context window instead of Lead's 200k"
+    );
+}
+
+#[tokio::test]
+async fn cache_opt_tui_footer_counts_cached_tokens_and_renders_hit_rate() {
+    let _env_lock = ENV_LOCK.lock().await;
+    let ws = TempWorkspace::new("tui_footer_cache_hit");
+    let _env = IsolatedEnvGuard::isolate(&ws.0.join("home"));
+
+    let session = new_test_session(&ws.0);
+    let mut state = InteractiveState::new(Vec::new(), &Settings::default());
+    let mut ast = faux_assistant_message("cached reply");
+    ast.usage = mehh_ai::Usage {
+        input: 100,
+        output: 50,
+        cache_read: 800,
+        cache_write: 100,
+        total_tokens: 1050,
+        cost: mehh_ai::UsageCost {
+            input: 0.001,
+            output: 0.002,
+            cache_read: 0.0008,
+            cache_write: 0.0012,
+            total: 0.005,
+        },
+    };
+    apply_agent_event(
+        &mut state,
+        &AgentEvent::MessageEnd {
+            message: mehh_ai::Message::Assistant(ast),
+        },
+    );
+    assert_eq!(state.total_input_tokens, 1000);
+    assert_eq!(state.total_output_tokens, 50);
+
+    let editor = Editor::new().with_prefix("> ");
+    let mut renderer = TuiRenderer::new();
+    let mut term = MockTerminal::new(100, 24);
+    let plain = render_to_mock(&state, &editor, &session, &mut renderer, &mut term);
+    assert!(
+        plain.contains("1.0k in (80% cache) / 50 out"),
+        "expected cached hit percentage in footer: {plain}"
+    );
+}

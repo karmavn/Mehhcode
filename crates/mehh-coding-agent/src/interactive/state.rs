@@ -273,6 +273,8 @@ pub struct InteractiveState {
     pub loader: Loader,
     pub total_input_tokens: u64,
     pub total_output_tokens: u64,
+    pub total_cache_read_tokens: u64,
+    pub total_cache_write_tokens: u64,
     pub total_cost: f64,
     pub selector: Option<Selector>,
     pub pending_approval: Option<PendingApproval>,
@@ -350,6 +352,8 @@ impl InteractiveState {
             loader: Loader::new("Thinking..."),
             total_input_tokens: 0,
             total_output_tokens: 0,
+            total_cache_read_tokens: 0,
+            total_cache_write_tokens: 0,
             total_cost: 0.0,
             selector: None,
             pending_approval: None,
@@ -445,6 +449,8 @@ impl InteractiveState {
     pub(crate) fn reset_transcript_metadata(&mut self) {
         self.total_input_tokens = 0;
         self.total_output_tokens = 0;
+        self.total_cache_read_tokens = 0;
+        self.total_cache_write_tokens = 0;
         self.total_cost = 0.0;
         self.scroll_offset = 0;
         self.last_max_scroll.store(0, Ordering::Relaxed);
@@ -491,13 +497,24 @@ pub(super) fn sync_state_from_session(state: &mut InteractiveState, session: &Ag
     state.reset_transcript_metadata();
     state.items = rebuild_transcript_items(session);
     for entry in session.session().active_path_entries() {
-        if let SessionEntryKind::Message {
-            message: Message::Assistant(a),
-        } = &entry.kind
-        {
-            state.total_input_tokens = state.total_input_tokens.saturating_add(a.usage.input);
-            state.total_output_tokens = state.total_output_tokens.saturating_add(a.usage.output);
-            state.total_cost += a.usage.cost.total;
+        let usage = match &entry.kind {
+            SessionEntryKind::Message {
+                message: Message::Assistant(a),
+            } => Some(&a.usage),
+            SessionEntryKind::Usage { usage, .. } => Some(usage),
+            _ => None,
+        };
+        if let Some(u) = usage {
+            let turn_in = u
+                .input
+                .saturating_add(u.cache_read)
+                .saturating_add(u.cache_write);
+            state.total_input_tokens = state.total_input_tokens.saturating_add(turn_in);
+            state.total_cache_read_tokens = state.total_cache_read_tokens.saturating_add(u.cache_read);
+            state.total_cache_write_tokens =
+                state.total_cache_write_tokens.saturating_add(u.cache_write);
+            state.total_output_tokens = state.total_output_tokens.saturating_add(u.output);
+            state.total_cost += u.cost.total;
         }
     }
 }

@@ -486,11 +486,6 @@ pub fn build_google_request(
     if let Some(sys) = &context.system_prompt {
         push_sys(sys);
     }
-    for msg in &context.messages {
-        if let Message::System(sys) = msg {
-            push_sys(&sys.content);
-        }
-    }
 
     let transformed_messages = transform_messages(
         &context.messages,
@@ -499,11 +494,26 @@ pub fn build_google_request(
     );
 
     let mut contents: Vec<serde_json::Value> = Vec::new();
+    let mut has_seen_non_system = false;
 
     for msg in &transformed_messages {
         match msg {
-            Message::System(_) => {}
+            Message::System(sys) => {
+                if !has_seen_non_system {
+                    push_sys(&sys.content);
+                } else {
+                    let sanitized = sanitize_surrogates_cow(&sys.content);
+                    if !sanitized.trim().is_empty() {
+                        push_google_turn(
+                            &mut contents,
+                            "user",
+                            vec![serde_json::json!({ "text": sanitized })],
+                        );
+                    }
+                }
+            }
             Message::User(u) => {
+                has_seen_non_system = true;
                 let parts: Vec<serde_json::Value> = match &u.content {
                     UserContent::Text(text) => {
                         vec![serde_json::json!({ "text": sanitize_surrogates_cow(text) })]
@@ -1978,5 +1988,30 @@ mod tests {
             err.to_string().contains("GOOGLE_CLOUD_PROJECT"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn google_keeps_mid_conversation_system_out_of_system_instruction() {
+        let model = test_gemini_model();
+        let context = Context {
+            system_prompt: Some("Top rules".to_string()),
+            messages: vec![
+                Message::User(UserMessage {
+                    content: UserContent::Text("Hi".to_string()),
+                    timestamp: 1,
+                }),
+                Message::System(SystemMessage {
+                    content: "Mid-session update".to_string(),
+                    timestamp: 2,
+                }),
+            ],
+            tools: None,
+        };
+        let req = build_google_request(&model, &context, &StreamOptions::default());
+        assert_eq!(req["systemInstruction"]["parts"][0]["text"], "Top rules");
+        let contents = req["contents"].as_array().expect("contents");
+        assert_eq!(contents.len(), 1);
+        assert_eq!(contents[0]["role"], "user");
+        assert_eq!(contents[0]["parts"][1]["text"], "Mid-session update");
     }
 }

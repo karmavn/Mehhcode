@@ -3118,3 +3118,92 @@ async fn sandbox_reload_and_session_switch_lifecycle_respects_trust() {
         mehh_sandbox::NetworkMode::Off
     );
 }
+
+#[tokio::test]
+async fn cache_opt_on_session_switched_clears_dynamic_tools() {
+    let dir = crate::TempTestDir::new("session_switch_dyn_tools");
+    let mut session = AgentSession::new_with_trust(
+        dir.path().to_path_buf(),
+        faux_model(),
+        Arc::new(FauxProvider::new()),
+        SessionManager::in_memory(dir.path()),
+        Settings::default(),
+        true,
+    );
+    let tools_25: Vec<Arc<dyn AgentTool>> = (0..25)
+        .map(|i| {
+            Arc::new(MockTool {
+                name: format!("mcp__srv__tool_{i}"),
+            }) as Arc<dyn AgentTool>
+        })
+        .collect();
+    session.enable_mcp_and_codemode(tools_25, false);
+
+    let catalog = session.deferred_catalog().expect("deferred catalog active");
+    let (activated, missing) = catalog.activate_by_names(&["mcp__srv__tool_0".to_string()]);
+    assert_eq!(activated, vec!["mcp__srv__tool_0".to_string()]);
+    assert!(missing.is_empty());
+
+    let (_u, _h, cfg_before) = session.prepare_prompt("turn 1");
+    let dyn_before = cfg_before.dynamic_tools.expect("dynamic_tools wired");
+    assert_eq!(mehh_ai::read_recover(&dyn_before).len(), 1);
+
+    session.session.new_session().unwrap();
+    session.on_session_switched();
+
+    let (_u2, _h2, cfg_after) = session.prepare_prompt("new session turn");
+    let dyn_after = cfg_after.dynamic_tools.expect("dynamic_tools wired");
+    assert!(
+        mehh_ai::read_recover(&dyn_after).is_empty(),
+        "on_session_switched must clear activated dynamic_tools across sessions"
+    );
+    assert!(!catalog.search("tool_0", 5).is_empty());
+}
+
+#[test]
+fn cache_opt_worker_context_window_triggers_proactive_compaction() {
+    let dir = crate::TempTestDir::new("worker_ctx_window_compact");
+    let mut lead = faux_model();
+    lead.id = "lead-big".to_string();
+    lead.context_window = 200_000;
+
+    let mut worker = faux_model();
+    worker.id = "worker-small".to_string();
+    worker.context_window = 10_000;
+
+    let mut session = AgentSession::new_with_trust(
+        dir.path().to_path_buf(),
+        lead.clone(),
+        Arc::new(FauxProvider::new()),
+        SessionManager::in_memory(dir.path()),
+        Settings::default(),
+        false,
+    );
+    {
+        let mut lw = mehh_ai::lock_recover(&session.lead_worker);
+        lw.worker_model = Some(worker);
+        lw.lead_turns = 1;
+        lw.current_turn_in_prompt = 1;
+        assert!(lw.should_use_worker());
+    }
+
+    session
+        .session
+        .append_message(Message::User(UserMessage {
+            content: UserContent::Text("x".repeat(36_000)),
+            timestamp: mehh_ai::now_ms(),
+        }))
+        .unwrap();
+    session
+        .session
+        .append_message(Message::User(UserMessage {
+            content: UserContent::Text("keep recent".to_string()),
+            timestamp: mehh_ai::now_ms(),
+        }))
+        .unwrap();
+
+    assert!(
+        session.prepare_proactive_compaction().is_some(),
+        "proactive compaction must use active Worker's 10k context window instead of Lead's 200k"
+    );
+}

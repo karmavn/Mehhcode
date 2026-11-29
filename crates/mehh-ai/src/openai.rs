@@ -384,23 +384,29 @@ pub(crate) fn apply_openai_cache_params(
         .ok()
         .and_then(|u| crate::http_safety::normalized_url_host(&u));
     let is_official_host = host.as_deref() == Some("api.openai.com");
+    let is_chatgpt_oauth_host = matches!(
+        host.as_deref(),
+        Some("chatgpt.com") | Some("www.chatgpt.com")
+    ) && (model.provider.eq_ignore_ascii_case("openai-chatgpt")
+        || model.provider.eq_ignore_ascii_case("openai-codex"));
     let cache_key_allowed = model
         .compat
         .as_ref()
         .and_then(|c| c.supports_prompt_cache_key)
-        .unwrap_or_else(|| is_official_openai_provider(&model.provider) && is_official_host);
+        .unwrap_or_else(|| {
+            is_official_openai_provider(&model.provider)
+                && (is_official_host || is_chatgpt_oauth_host)
+        });
 
-    if !cache_key_allowed {
-        return;
-    }
-
-    if let Some(raw_session_id) = options.session_id.as_deref() {
-        let cache_key = derive_prompt_cache_key(raw_session_id);
-        if !cache_key.is_empty() {
-            req_map.insert(
-                "prompt_cache_key".to_string(),
-                serde_json::Value::String(cache_key),
-            );
+    if cache_key_allowed {
+        if let Some(raw_session_id) = options.session_id.as_deref() {
+            let cache_key = derive_prompt_cache_key(raw_session_id);
+            if !cache_key.is_empty() {
+                req_map.insert(
+                    "prompt_cache_key".to_string(),
+                    serde_json::Value::String(cache_key),
+                );
+            }
         }
     }
 
@@ -409,7 +415,11 @@ pub(crate) fn apply_openai_cache_params(
             .compat
             .as_ref()
             .and_then(|c| c.supports_long_cache_retention)
-            .unwrap_or_else(|| is_official_host && is_openai_24h_cache_model(&model.id));
+            .unwrap_or_else(|| {
+                is_official_openai_provider(&model.provider)
+                    && is_official_host
+                    && is_openai_24h_cache_model(&model.id)
+            });
         if supports_long {
             req_map.insert(
                 "prompt_cache_retention".to_string(),
@@ -600,6 +610,70 @@ pub fn build_openai_request(
             "role": "user",
             "content": pending_tool_images,
         }));
+    }
+
+    if model.provider.eq_ignore_ascii_case("openrouter")
+        && model
+            .id
+            .trim()
+            .to_ascii_lowercase()
+            .starts_with("anthropic/")
+    {
+        let retention = resolve_cache_retention(options.cache_retention);
+        if retention != CacheRetention::None {
+            let supports_long = model
+                .compat
+                .as_ref()
+                .and_then(|c| c.supports_long_cache_retention)
+                .unwrap_or(true);
+            let cc = if retention == CacheRetention::Long && supports_long {
+                serde_json::json!({ "type": "ephemeral", "ttl": "1h" })
+            } else {
+                serde_json::json!({ "type": "ephemeral" })
+            };
+            let attach_cc = |msg: &mut serde_json::Value, cc_val: &serde_json::Value| -> bool {
+                let Some(content) = msg.get_mut("content") else {
+                    return false;
+                };
+                match content {
+                    serde_json::Value::String(s) if !s.is_empty() => {
+                        let text = std::mem::take(s);
+                        *content = serde_json::json!([{
+                            "type": "text",
+                            "text": text,
+                            "cache_control": cc_val.clone(),
+                        }]);
+                        true
+                    }
+                    serde_json::Value::Array(arr) => {
+                        if let Some(last) = arr.last_mut().and_then(|b| b.as_object_mut()) {
+                            last.insert("cache_control".to_string(), cc_val.clone());
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    _ => false,
+                }
+            };
+            if let Some(sys_msg) = messages
+                .iter_mut()
+                .find(|m| m.get("role").and_then(|r| r.as_str()) == Some("system"))
+            {
+                let _ = attach_cc(sys_msg, &cc);
+            }
+            let mut user_bps = 0usize;
+            for msg in messages.iter_mut().rev() {
+                if msg.get("role").and_then(|r| r.as_str()) == Some("user")
+                    && attach_cc(msg, &cc)
+                {
+                    user_bps += 1;
+                    if user_bps >= 2 {
+                        break;
+                    }
+                }
+            }
+        }
     }
 
     let mut req_map = serde_json::Map::new();
@@ -810,16 +884,30 @@ impl OpenAiStreamState {
         }
 
         if let Some(usage) = json.get("usage").filter(|u| u.is_object()) {
-            let cached = usage
+            let maybe_cached = usage
                 .get("prompt_tokens_details")
                 .and_then(|d| d.get("cached_tokens"))
                 .and_then(|v| v.as_u64())
-                .unwrap_or(0);
-            self.output.usage.cache_read = cached;
-            // OpenAI's prompt_tokens already includes cached_tokens. Bill the
-            // non-cached portion at the input rate to avoid double counting.
+                .or_else(|| usage.get("prompt_cache_hit_tokens").and_then(|v| v.as_u64()));
+            let maybe_cache_write = usage
+                .get("prompt_tokens_details")
+                .and_then(|d| d.get("cache_write_tokens"))
+                .and_then(|v| v.as_u64());
+            if let Some(cw) = maybe_cache_write {
+                self.output.usage.cache_write = cw;
+            }
+            if let Some(cached) = maybe_cached {
+                self.output.usage.cache_read = cached;
+            }
+            // OpenAI's prompt_tokens already includes cached_tokens (and cache_write_tokens on
+            // OpenRouter). Bill the non-cached portion at the input rate to avoid double counting.
             if let Some(prompt) = usage.get("prompt_tokens").and_then(|v| v.as_u64()) {
-                self.output.usage.input = prompt.saturating_sub(cached);
+                let deducted = self
+                    .output
+                    .usage
+                    .cache_read
+                    .saturating_add(self.output.usage.cache_write);
+                self.output.usage.input = prompt.saturating_sub(deducted);
             }
             if let Some(comp) = usage.get("completion_tokens").and_then(|v| v.as_u64()) {
                 self.output.usage.output = comp;
@@ -832,7 +920,8 @@ impl OpenAiStreamState {
                     .usage
                     .input
                     .saturating_add(self.output.usage.output)
-                    .saturating_add(cached);
+                    .saturating_add(self.output.usage.cache_read)
+                    .saturating_add(self.output.usage.cache_write);
             }
             self.output.usage.calculate_cost(&self.model.cost);
         }
@@ -2436,5 +2525,111 @@ mod tests {
         );
         assert_eq!(req_chatgpt["prompt_cache_key"], "sess-chatgpt");
         assert!(req_chatgpt.get("prompt_cache_retention").is_none());
+
+        // ChatGPT OAuth endpoint on chatgpt.com still receives prompt_cache_key without manual compat.
+        let chatgpt_web = Model {
+            id: "gpt-5.3-codex".to_string(),
+            api: "openai-responses".to_string(),
+            provider: "openai-chatgpt".to_string(),
+            base_url: "https://chatgpt.com/backend-api/codex".to_string(),
+            ..Default::default()
+        };
+        let req_chatgpt_web = build_openai_request(
+            &chatgpt_web,
+            &Context::default(),
+            &StreamOptions {
+                session_id: Some("sess-chatgpt-web".to_string()),
+                cache_retention: Some(CacheRetention::Long),
+                ..Default::default()
+            },
+        );
+        assert_eq!(req_chatgpt_web["prompt_cache_key"], "sess-chatgpt-web");
+        assert!(req_chatgpt_web.get("prompt_cache_retention").is_none());
+
+        // Azure with explicit supports_prompt_cache_key=Some(true) and empty base_url must NOT emit 24h retention.
+        let azure_opt_in = Model {
+            id: "gpt-5".to_string(),
+            api: "azure-openai-responses".to_string(),
+            provider: "azure-openai-responses".to_string(),
+            base_url: String::new(),
+            compat: Some(ModelCompat {
+                supports_prompt_cache_key: Some(true),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let req_azure_opt = crate::openai_responses::build_openai_responses_request(
+            &azure_opt_in,
+            &Context::default(),
+            &StreamOptions {
+                session_id: Some("sess-az".to_string()),
+                cache_retention: Some(CacheRetention::Long),
+                ..Default::default()
+            },
+        );
+        assert_eq!(req_azure_opt["prompt_cache_key"], "sess-az");
+        assert!(req_azure_opt.get("prompt_cache_retention").is_none());
+    }
+
+    #[test]
+    fn openrouter_anthropic_injects_cache_control_and_deepseek_stream_preserves_cache_read() {
+        let or_claude = crate::catalog::resolve_model("openrouter", Some("anthropic/claude-sonnet-4.5"))
+            .expect("openrouter claude");
+        let ctx = Context {
+            system_prompt: Some("System rules".to_string()),
+            messages: vec![Message::User(UserMessage {
+                content: UserContent::Text("Hello".to_string()),
+                timestamp: 1,
+            })],
+            tools: None,
+        };
+        let req = build_openai_request(
+            &or_claude,
+            &ctx,
+            &StreamOptions {
+                cache_retention: Some(CacheRetention::Short),
+                ..Default::default()
+            },
+        );
+        let msgs = req["messages"].as_array().expect("messages");
+        assert_eq!(
+            msgs[0]["content"][0]["cache_control"],
+            serde_json::json!({ "type": "ephemeral" })
+        );
+        assert_eq!(
+            msgs[1]["content"][0]["cache_control"],
+            serde_json::json!({ "type": "ephemeral" })
+        );
+
+        let ds = crate::catalog::resolve_model("deepseek", Some("deepseek-chat")).expect("deepseek");
+        let (sender, _stream) = create_event_stream();
+        let events = vec![
+            SseEvent {
+                event: None,
+                data: serde_json::json!({
+                    "choices": [{ "delta": { "content": "ok" }, "finish_reason": null }],
+                    "usage": {
+                        "prompt_tokens": 1000,
+                        "prompt_cache_hit_tokens": 800,
+                        "completion_tokens": 10
+                    }
+                })
+                .to_string(),
+            },
+            SseEvent {
+                event: None,
+                data: serde_json::json!({
+                    "choices": [{ "delta": {}, "finish_reason": "stop" }],
+                    "usage": {
+                        "completion_tokens": 25
+                    }
+                })
+                .to_string(),
+            },
+        ];
+        let result = process_openai_sse_events(&ds, &events, &sender);
+        assert_eq!(result.usage.cache_read, 800);
+        assert_eq!(result.usage.input, 200);
+        assert_eq!(result.usage.output, 25);
     }
 }

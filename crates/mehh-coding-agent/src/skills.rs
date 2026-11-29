@@ -135,7 +135,10 @@ fn scan_dir_for_skills_inner(dir: &Path, canon_root: &Path, out: &mut Vec<Skill>
         Err(_) => return,
     };
 
-    for entry in entries.flatten() {
+    let mut dir_entries: Vec<std::fs::DirEntry> = entries.flatten().collect();
+    dir_entries.sort_by_key(|e| e.file_name());
+
+    for entry in dir_entries {
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
         let skip_dir_name =

@@ -499,12 +499,13 @@ pub fn build_anthropic_request(
         CacheRetention::None => None,
     };
 
-    let mut system_text = String::new();
+    let mut base_system_text = String::new();
     if let Some(sp) = &context.system_prompt {
         if !sp.is_empty() {
-            system_text.push_str(&crate::unicode::sanitize_surrogates_cow(sp));
+            base_system_text.push_str(&crate::unicode::sanitize_surrogates_cow(sp));
         }
     }
+    let mut extra_system_text = String::new();
 
     let transformed_messages = transform_messages(
         &context.messages,
@@ -523,10 +524,10 @@ pub fn build_anthropic_request(
                 let sanitized_content = crate::unicode::sanitize_surrogates_cow(&sys.content);
                 if !sanitized_content.trim().is_empty() {
                     if !has_seen_non_system {
-                        if !system_text.is_empty() {
-                            system_text.push_str("\n\n");
+                        if !extra_system_text.is_empty() {
+                            extra_system_text.push_str("\n\n");
                         }
-                        system_text.push_str(&sanitized_content);
+                        extra_system_text.push_str(&sanitized_content);
                     } else {
                         push_user_block(&mut messages, serde_json::json!({
                             "type": "text",
@@ -735,16 +736,20 @@ pub fn build_anthropic_request(
         }
     }
 
-    // OAuth requests have a strict limit of four cache breakpoints. Spend
-    // them on the system prompt only, never on the last tool/user message.
+    // Anthropic allows at most four cache_control breakpoints per request across
+    // tools -> system -> messages. Spend 1 on tools.last(), 1 on base system,
+    // and up to 2 rolling breakpoints on the last two user messages.
     if let Some(cc) = &cache_control {
-        if !is_oauth {
-            if let Some(last_msg) = messages.last_mut() {
-                if last_msg.get("role").and_then(|r| r.as_str()) == Some("user") {
-                    if let Some(content_arr) = last_msg.get_mut("content").and_then(|c| c.as_array_mut()) {
-                        if let Some(last_block) = content_arr.last_mut() {
-                            if let Some(obj) = last_block.as_object_mut() {
-                                obj.insert("cache_control".to_string(), cc.clone());
+        let mut user_breakpoints_placed = 0usize;
+        for msg in messages.iter_mut().rev() {
+            if msg.get("role").and_then(|r| r.as_str()) == Some("user") {
+                if let Some(content_arr) = msg.get_mut("content").and_then(|c| c.as_array_mut()) {
+                    if let Some(last_block) = content_arr.last_mut() {
+                        if let Some(obj) = last_block.as_object_mut() {
+                            obj.insert("cache_control".to_string(), cc.clone());
+                            user_breakpoints_placed += 1;
+                            if user_breakpoints_placed >= 2 {
+                                break;
                             }
                         }
                     }
@@ -769,10 +774,27 @@ pub fn build_anthropic_request(
         // block, there is nothing worth caching here.
         sys_blocks.push(identity_block);
 
-        if !system_text.is_empty() {
+        if !base_system_text.is_empty() {
             let mut text_block = serde_json::json!({
                 "type": "text",
-                "text": system_text,
+                "text": base_system_text,
+            });
+            if let Some(cc) = &cache_control {
+                if let Some(obj) = text_block.as_object_mut() {
+                    obj.insert("cache_control".to_string(), cc.clone());
+                }
+            }
+            sys_blocks.push(text_block);
+            if !extra_system_text.is_empty() {
+                sys_blocks.push(serde_json::json!({
+                    "type": "text",
+                    "text": extra_system_text,
+                }));
+            }
+        } else if !extra_system_text.is_empty() {
+            let mut text_block = serde_json::json!({
+                "type": "text",
+                "text": extra_system_text,
             });
             if let Some(cc) = &cache_control {
                 if let Some(obj) = text_block.as_object_mut() {
@@ -783,28 +805,48 @@ pub fn build_anthropic_request(
         }
         req_map.insert("system".to_string(), serde_json::Value::Array(sys_blocks));
     } else if let Some(cc) = &cache_control {
-        if !system_text.is_empty() {
+        if !base_system_text.is_empty() {
+            let mut sys_blocks = vec![serde_json::json!({
+                "type": "text",
+                "text": base_system_text,
+                "cache_control": cc,
+            })];
+            if !extra_system_text.is_empty() {
+                sys_blocks.push(serde_json::json!({
+                    "type": "text",
+                    "text": extra_system_text,
+                }));
+            }
+            req_map.insert("system".to_string(), serde_json::Value::Array(sys_blocks));
+        } else if !extra_system_text.is_empty() {
             req_map.insert(
                 "system".to_string(),
                 serde_json::json!([
                     {
                         "type": "text",
-                        "text": system_text,
-                        "cache_control": cc
+                        "text": extra_system_text,
+                        "cache_control": cc,
                     }
                 ]),
             );
         }
-    } else if !system_text.is_empty() {
-        req_map.insert("system".to_string(), serde_json::json!(system_text));
+    } else {
+        let combined_system = match (base_system_text.is_empty(), extra_system_text.is_empty()) {
+            (true, true) => String::new(),
+            (false, true) => base_system_text,
+            (true, false) => extra_system_text,
+            (false, false) => format!("{base_system_text}\n\n{extra_system_text}"),
+        };
+        if !combined_system.is_empty() {
+            req_map.insert("system".to_string(), serde_json::json!(combined_system));
+        }
     }
 
-    let tool_cache_control = if !is_oauth
-        && model
-            .compat
-            .as_ref()
-            .and_then(|c| c.supports_cache_control_on_tools)
-            .unwrap_or(true)
+    let tool_cache_control = if model
+        .compat
+        .as_ref()
+        .and_then(|c| c.supports_cache_control_on_tools)
+        .unwrap_or(true)
     {
         cache_control.clone()
     } else {
@@ -983,6 +1025,7 @@ pub struct AnthropicStreamState {
     pub is_oauth: bool,
     pub declared_tools: Vec<ToolDefinition>,
     secrets: Vec<String>,
+    cache_write_1h: u64,
 }
 
 impl AnthropicStreamState {
@@ -998,6 +1041,7 @@ impl AnthropicStreamState {
             is_oauth: false,
             declared_tools: Vec::new(),
             secrets: Vec::new(),
+            cache_write_1h: 0,
         }
     }
 
@@ -1518,6 +1562,13 @@ impl AnthropicStreamState {
         if let Some(cache_write) = usage.get("cache_creation_input_tokens").and_then(|v| v.as_u64()) {
             self.output.usage.cache_write = cache_write;
         }
+        if let Some(w1h) = usage
+            .get("cache_creation")
+            .and_then(|c| c.get("ephemeral_1h_input_tokens"))
+            .and_then(|v| v.as_u64())
+        {
+            self.cache_write_1h = w1h;
+        }
         // Provider-reported counts are untrusted; wrapping them would corrupt
         // accounting or panic in debug builds.
         self.output.usage.total_tokens = self
@@ -1528,6 +1579,22 @@ impl AnthropicStreamState {
             .saturating_add(self.output.usage.cache_read)
             .saturating_add(self.output.usage.cache_write);
         self.output.usage.calculate_cost(&self.model.cost);
+        if self.cache_write_1h > 0 {
+            let w1h = self.cache_write_1h.min(self.output.usage.cache_write);
+            let w5m = self.output.usage.cache_write - w1h;
+            let rate_1h = if self.model.cost.input > 0.0 {
+                self.model.cost.input * 2.0
+            } else {
+                self.model.cost.cache_write
+            };
+            self.output.usage.cost.cache_write =
+                (self.model.cost.cache_write / 1_000_000.0) * (w5m as f64)
+                    + (rate_1h / 1_000_000.0) * (w1h as f64);
+            self.output.usage.cost.total = self.output.usage.cost.input
+                + self.output.usage.cost.output
+                + self.output.usage.cost.cache_read
+                + self.output.usage.cost.cache_write;
+        }
     }
 }
 
@@ -2222,6 +2289,137 @@ event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,
         let last_msg_none = &msgs_none[msgs_none.len() - 1];
         let last_content_none = last_msg_none["content"].as_array().expect("content array");
         assert!(last_content_none[last_content_none.len() - 1].get("cache_control").is_none());
+    }
+
+    #[test]
+    fn oauth_uses_tools_system_and_rolling_message_breakpoints_within_four_and_separates_leading_system() {
+        let model = test_model();
+        let context = Context {
+            system_prompt: Some("Base static prompt".to_string()),
+            messages: vec![
+                Message::System(SystemMessage {
+                    content: "Compacted session summary".to_string(),
+                    timestamp: 1,
+                }),
+                Message::User(UserMessage {
+                    content: UserContent::Text("First user".to_string()),
+                    timestamp: 2,
+                }),
+                Message::Assistant(AssistantMessage {
+                    content: vec![AssistantContentBlock::Text(TextContent {
+                        text: "First reply".to_string(),
+                        text_signature: None,
+                    })],
+                    api: "anthropic-messages".to_string(),
+                    provider: "anthropic".to_string(),
+                    model: model.id.clone(),
+                    response_id: None,
+                    usage: Usage::default(),
+                    stop_reason: StopReason::Stop,
+                    error_message: None,
+                    timestamp: 3,
+                }),
+                Message::User(UserMessage {
+                    content: UserContent::Text("Second user".to_string()),
+                    timestamp: 4,
+                }),
+                Message::Assistant(AssistantMessage {
+                    content: vec![AssistantContentBlock::Text(TextContent {
+                        text: "Trailing assistant".to_string(),
+                        text_signature: None,
+                    })],
+                    api: "anthropic-messages".to_string(),
+                    provider: "anthropic".to_string(),
+                    model: model.id.clone(),
+                    response_id: None,
+                    usage: Usage::default(),
+                    stop_reason: StopReason::Stop,
+                    error_message: None,
+                    timestamp: 5,
+                }),
+            ],
+            tools: Some(vec![
+                ToolDefinition {
+                    name: "read".to_string(),
+                    description: "Read".to_string(),
+                    parameters: serde_json::json!({"type": "object"}),
+                },
+                ToolDefinition {
+                    name: "grep".to_string(),
+                    description: "Grep".to_string(),
+                    parameters: serde_json::json!({"type": "object"}),
+                },
+            ]),
+        };
+
+        let opts = StreamOptions {
+            cache_retention: Some(CacheRetention::Short),
+            ..Default::default()
+        };
+        let req = build_anthropic_request(&model, &context, &opts, true);
+
+        let sys = req["system"].as_array().expect("system array");
+        assert_eq!(sys.len(), 3);
+        assert!(sys[0].get("cache_control").is_none(), "short OAuth identity block must stay uncached");
+        assert_eq!(sys[1]["text"], "Base static prompt");
+        assert_eq!(sys[1]["cache_control"], serde_json::json!({"type": "ephemeral"}));
+        assert_eq!(sys[2]["text"], "Compacted session summary");
+        assert!(sys[2].get("cache_control").is_none(), "leading Message::System must sit in separate uncached block");
+
+        let tools = req["tools"].as_array().expect("tools array");
+        assert!(tools[0].get("cache_control").is_none());
+        assert_eq!(tools[1]["cache_control"], serde_json::json!({"type": "ephemeral"}));
+
+        let msgs = req["messages"].as_array().expect("messages array");
+        // Both user messages (even with trailing assistant) get rolling cache breakpoints.
+        assert_eq!(
+            msgs[0]["content"][0]["cache_control"],
+            serde_json::json!({"type": "ephemeral"})
+        );
+        assert_eq!(
+            msgs[2]["content"][0]["cache_control"],
+            serde_json::json!({"type": "ephemeral"})
+        );
+    }
+
+    #[test]
+    fn anthropic_1h_cache_creation_bills_at_double_input_rate() {
+        let model = test_model();
+        let mut state = AnthropicStreamState::new(&model);
+        let mut events = Vec::new();
+        state.process_event_into(
+            &SseEvent {
+                event: Some("message_start".to_string()),
+                data: serde_json::json!({
+                    "type": "message_start",
+                    "message": {
+                        "id": "msg_1h",
+                        "usage": {
+                            "input_tokens": 100,
+                            "output_tokens": 10,
+                            "cache_creation_input_tokens": 1000,
+                            "cache_read_input_tokens": 2000,
+                            "cache_creation": {
+                                "ephemeral_5m_input_tokens": 0,
+                                "ephemeral_1h_input_tokens": 1000
+                            }
+                        }
+                    }
+                })
+                .to_string(),
+            },
+            &mut events,
+        );
+        state.process_event_into(
+            &SseEvent {
+                event: Some("message_stop".to_string()),
+                data: serde_json::json!({ "type": "message_stop" }).to_string(),
+            },
+            &mut events,
+        );
+        let msg = state.finish_into(&mut events);
+        // 1h rate = 2 * input ($3.00 * 2 = $6.00/MTok) => 1000 tokens = $0.006.
+        assert!((msg.usage.cost.cache_write - 0.006).abs() < 1e-9, "got {}", msg.usage.cost.cache_write);
     }
 
     #[test]

@@ -216,6 +216,559 @@ fn collect_files_with_extensions(dir: &Path, exts: &[&str], out: &mut Vec<PathBu
     }
 }
 
+const ALLOWED_HTTP_CLIENT_CONSTRUCTOR_FILES: &[&str] = &[
+    "crates/mehh-ai/src/http_safety.rs",
+    "crates/mehh-ai/src/oauth.rs",
+    "crates/mehh-ai/src/retry.rs",
+];
+
+const ALLOWED_RAW_KEYCODE_FILES: &[&str] = &[
+    "crates/mehh-tui/src/keys.rs",
+    "crates/mehh-tui/src/paste_burst.rs",
+];
+
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn blank_range_preserving_newlines(buf: &mut [u8], start: usize, end: usize) {
+    for b in &mut buf[start..end] {
+        if *b != b'\n' {
+            *b = b' ';
+        }
+    }
+}
+
+fn blank_comments_and_literals(src: &str) -> Vec<u8> {
+    let bytes = src.as_bytes();
+    let n = bytes.len();
+    let mut out = bytes.to_vec();
+    let mut i = 0usize;
+
+    while i < n {
+        // Line comment: // ...
+        if bytes[i] == b'/' && i + 1 < n && bytes[i + 1] == b'/' {
+            let start = i;
+            i += 2;
+            while i < n && bytes[i] != b'\n' {
+                i += 1;
+            }
+            blank_range_preserving_newlines(&mut out, start, i);
+            continue;
+        }
+
+        // Nested block comment: /* ... */
+        if bytes[i] == b'/' && i + 1 < n && bytes[i + 1] == b'*' {
+            let start = i;
+            let mut depth = 1usize;
+            i += 2;
+            while i < n && depth > 0 {
+                if i + 1 < n && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if i + 1 < n && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            blank_range_preserving_newlines(&mut out, start, i);
+            continue;
+        }
+
+        // Raw string literal: r"...", r#"..."#, br#"..."#, cr#"..."#
+        let prev_is_ident = i > 0 && is_ident_byte(bytes[i - 1]);
+        let raw_hash_start = if !prev_is_ident && bytes[i] == b'r' {
+            Some(i + 1)
+        } else if !prev_is_ident
+            && (bytes[i] == b'b' || bytes[i] == b'c')
+            && i + 1 < n
+            && bytes[i + 1] == b'r'
+        {
+            Some(i + 2)
+        } else {
+            None
+        };
+        if let Some(hash_start) = raw_hash_start {
+            let mut hashes = 0usize;
+            while hash_start + hashes < n && bytes[hash_start + hashes] == b'#' {
+                hashes += 1;
+            }
+            if hash_start + hashes < n && bytes[hash_start + hashes] == b'"' {
+                let start = i;
+                let mut j = hash_start + hashes + 1;
+                while j < n {
+                    if bytes[j] == b'"'
+                        && j + 1 + hashes <= n
+                        && bytes[j + 1..j + 1 + hashes].iter().all(|&b| b == b'#')
+                    {
+                        j += 1 + hashes;
+                        break;
+                    }
+                    j += 1;
+                }
+                blank_range_preserving_newlines(&mut out, start, j);
+                i = j;
+                continue;
+            }
+        }
+
+        // Standard string literal: "...", b"...", c"..."
+        let str_quote = if bytes[i] == b'"' {
+            Some(i)
+        } else if !prev_is_ident
+            && (bytes[i] == b'b' || bytes[i] == b'c')
+            && i + 1 < n
+            && bytes[i + 1] == b'"'
+        {
+            Some(i + 1)
+        } else {
+            None
+        };
+        if let Some(q) = str_quote {
+            let start = i;
+            let mut j = q + 1;
+            while j < n {
+                if bytes[j] == b'\\' {
+                    j = (j + 2).min(n);
+                } else if bytes[j] == b'"' {
+                    j += 1;
+                    break;
+                } else {
+                    j += 1;
+                }
+            }
+            blank_range_preserving_newlines(&mut out, start, j);
+            i = j;
+            continue;
+        }
+
+        // Character / byte literal ('x', '\'', '\u{...}', b'x') without consuming lifetimes ('a)
+        let char_quote = if bytes[i] == b'\'' {
+            Some(i)
+        } else if !prev_is_ident && bytes[i] == b'b' && i + 1 < n && bytes[i + 1] == b'\'' {
+            Some(i + 1)
+        } else {
+            None
+        };
+        if let Some(q) = char_quote {
+            if q + 2 < n && bytes[q + 1] == b'\\' {
+                let limit = (q + 16).min(n);
+                let mut close = None;
+                let mut k = q + 2;
+                while k < limit && bytes[k] != b'\n' {
+                    if bytes[k] == b'\'' {
+                        close = Some(k);
+                        break;
+                    }
+                    k += 1;
+                }
+                if let Some(end_q) = close {
+                    blank_range_preserving_newlines(&mut out, i, end_q + 1);
+                    i = end_q + 1;
+                    continue;
+                }
+            } else if q + 1 < n && bytes[q + 1] != b'\'' && bytes[q + 1] != b'\n' {
+                if let Some(ch) = src[q + 1..].chars().next() {
+                    let after_ch = q + 1 + ch.len_utf8();
+                    if after_ch < n && bytes[after_ch] == b'\'' {
+                        blank_range_preserving_newlines(&mut out, i, after_ch + 1);
+                        i = after_ch + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        i += 1;
+    }
+
+    out
+}
+
+fn parse_outer_attr_end(buf: &[u8], start: usize) -> Option<(usize, String)> {
+    let n = buf.len();
+    if start >= n || buf[start] != b'#' {
+        return None;
+    }
+    let mut i = start + 1;
+    while i < n && buf[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if i >= n || buf[i] != b'[' {
+        return None;
+    }
+    let inner_start = i + 1;
+    let mut depth = 1usize;
+    i += 1;
+    while i < n && depth > 0 {
+        match buf[i] {
+            b'[' => depth += 1,
+            b']' => depth -= 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    if depth != 0 {
+        return None;
+    }
+    let inner_end = i - 1;
+    let compact: String = buf[inner_start..inner_end]
+        .iter()
+        .filter(|b| !b.is_ascii_whitespace())
+        .map(|&b| b as char)
+        .collect();
+    Some((i, compact))
+}
+
+fn read_word(buf: &[u8], pos: usize) -> (&str, usize) {
+    let mut end = pos;
+    while end < buf.len() && is_ident_byte(buf[end]) {
+        end += 1;
+    }
+    let s = std::str::from_utf8(&buf[pos..end]).unwrap_or("");
+    (s, end)
+}
+
+fn skip_ws(buf: &[u8], mut pos: usize) -> usize {
+    while pos < buf.len() && buf[pos].is_ascii_whitespace() {
+        pos += 1;
+    }
+    pos
+}
+
+fn find_annotated_node_end(buf: &[u8], cursor: usize) -> usize {
+    let n = buf.len();
+    let mut peek = skip_ws(buf, cursor);
+
+    let first_kw = loop {
+        peek = skip_ws(buf, peek);
+        if peek >= n || !is_ident_byte(buf[peek]) {
+            break "";
+        }
+        let (word, next) = read_word(buf, peek);
+        match word {
+            "pub" => {
+                peek = skip_ws(buf, next);
+                if peek < n && buf[peek] == b'(' {
+                    let mut p = 1usize;
+                    peek += 1;
+                    while peek < n && p > 0 {
+                        match buf[peek] {
+                            b'(' => p += 1,
+                            b')' => p -= 1,
+                            _ => {}
+                        }
+                        peek += 1;
+                    }
+                }
+            }
+            "default" | "async" | "unsafe" => {
+                let after = skip_ws(buf, next);
+                if after < n && buf[after] == b'{' {
+                    peek = after;
+                    break "";
+                }
+                peek = after;
+            }
+            "extern" => {
+                let after = skip_ws(buf, next);
+                let (next_word, _) = read_word(buf, after);
+                if matches!(next_word, "fn" | "crate") || (after < n && buf[after] == b'{') {
+                    peek = after;
+                } else {
+                    break "extern";
+                }
+            }
+            "const" => {
+                let after = skip_ws(buf, next);
+                let (next_word, _) = read_word(buf, after);
+                if matches!(next_word, "fn" | "unsafe" | "extern") {
+                    peek = after;
+                } else {
+                    break "const";
+                }
+            }
+            other => break other,
+        }
+    };
+
+    let mut p = 0i32;
+    let mut b = 0i32;
+    let mut c = 0i32;
+
+    // Bucket 1: semicolon-terminated items (`use foo::{a, b};`, `const`, `static`, `type`, `extern crate`)
+    if matches!(first_kw, "use" | "type" | "static" | "const" | "crate") {
+        let mut k = cursor;
+        while k < n {
+            match buf[k] {
+                b'(' => p += 1,
+                b')' if p == 0 && b == 0 && c == 0 => return k,
+                b')' => p -= 1,
+                b'[' => b += 1,
+                b']' if p == 0 && b == 0 && c == 0 => return k,
+                b']' => b -= 1,
+                b'{' => c += 1,
+                b'}' if p == 0 && b == 0 && c == 0 => return k,
+                b'}' => c -= 1,
+                b';' if p == 0 && b == 0 && c == 0 => return k + 1,
+                _ => {}
+            }
+            k += 1;
+        }
+        return n;
+    }
+
+    // Bucket 2: brace-or-semicolon items and control-flow blocks
+    if (peek < n && buf[peek] == b'{')
+        || matches!(
+            first_kw,
+            "mod"
+                | "fn"
+                | "struct"
+                | "enum"
+                | "union"
+                | "trait"
+                | "impl"
+                | "extern"
+                | "macro_rules"
+                | "if"
+                | "while"
+                | "for"
+                | "loop"
+                | "match"
+        )
+    {
+        let mut entered_body = false;
+        let mut k = cursor;
+        while k < n {
+            match buf[k] {
+                b'(' => p += 1,
+                b')' if p == 0 && b == 0 && c == 0 => return k,
+                b')' => p -= 1,
+                b'[' => b += 1,
+                b']' if p == 0 && b == 0 && c == 0 => return k,
+                b']' => b -= 1,
+                b'{' => {
+                    if p == 0 && b == 0 && c == 0 {
+                        entered_body = true;
+                    }
+                    c += 1;
+                }
+                b'}' if p == 0 && b == 0 && c == 0 => return k,
+                b'}' => {
+                    c -= 1;
+                    if entered_body && p == 0 && b == 0 && c == 0 {
+                        let after = skip_ws(buf, k + 1);
+                        let (next_kw, _) = read_word(buf, after);
+                        if first_kw == "if" && next_kw == "else" {
+                            entered_body = false;
+                        } else {
+                            return k + 1;
+                        }
+                    }
+                }
+                b';' if !entered_body && p == 0 && b == 0 && c == 0 => return k + 1,
+                _ => {}
+            }
+            k += 1;
+        }
+        return n;
+    }
+
+    // Bucket 3: struct fields, enum variants, and expression statements
+    let mut k = cursor;
+    while k < n {
+        match buf[k] {
+            b'(' => p += 1,
+            b')' if p == 0 && b == 0 && c == 0 => return k,
+            b')' => p -= 1,
+            b'[' => b += 1,
+            b']' if p == 0 && b == 0 && c == 0 => return k,
+            b']' => b -= 1,
+            b'{' => c += 1,
+            b'}' if p == 0 && b == 0 && c == 0 => return k,
+            b'}' => c -= 1,
+            b',' | b';' if p == 0 && b == 0 && c == 0 => return k + 1,
+            _ => {}
+        }
+        k += 1;
+    }
+    n
+}
+
+fn strip_non_code_and_cfg_test(src: &str) -> String {
+    let mut buf = blank_comments_and_literals(src);
+    let n = buf.len();
+    let mut i = 0usize;
+
+    while i < n {
+        if buf[i] == b'#' {
+            if let Some((mut cursor, compact)) = parse_outer_attr_end(&buf, i) {
+                if compact == "cfg(test)" {
+                    // Consume any chained outer attributes on the same annotated target.
+                    loop {
+                        let ws = skip_ws(&buf, cursor);
+                        if let Some((next_end, _)) = parse_outer_attr_end(&buf, ws) {
+                            cursor = next_end;
+                        } else {
+                            cursor = ws;
+                            break;
+                        }
+                    }
+                    let node_end = find_annotated_node_end(&buf, cursor);
+                    blank_range_preserving_newlines(&mut buf, i, node_end);
+                    i = node_end;
+                    continue;
+                }
+                i = cursor;
+                continue;
+            }
+        }
+        i += 1;
+    }
+
+    String::from_utf8(buf).expect("blanking ASCII tokens preserves valid UTF-8")
+}
+
+fn is_pure_test_module_path(norm_path: &str) -> bool {
+    norm_path.ends_with("/tests.rs") || norm_path.contains("/tests/")
+}
+
+fn contains_token_bounded(haystack: &str, needle: &str, forbid_colon_prefix: bool) -> bool {
+    let bytes = haystack.as_bytes();
+    let mut search_from = 0usize;
+    while let Some(rel) = haystack[search_from..].find(needle) {
+        let start = search_from + rel;
+        let end = start + needle.len();
+        let left_ok = if start == 0 {
+            true
+        } else {
+            let prev = bytes[start - 1];
+            !is_ident_byte(prev) && (!forbid_colon_prefix || prev != b':')
+        };
+        let right_ok = end == bytes.len() || !is_ident_byte(bytes[end]);
+        if left_ok && right_ok {
+            return true;
+        }
+        search_from = start + 1;
+    }
+    false
+}
+
+fn find_unhardened_http_client_violations(rel_path: &str, raw_src: &str) -> Vec<String> {
+    let norm_path = rel_path.replace('\\', "/");
+    if is_pure_test_module_path(&norm_path) {
+        return Vec::new();
+    }
+
+    let prod_src = strip_non_code_and_cfg_test(raw_src);
+    let mut violations = Vec::new();
+
+    if ALLOWED_HTTP_CLIENT_CONSTRUCTOR_FILES.contains(&norm_path.as_str()) {
+        if !prod_src.contains("redirect::Policy::none") || !prod_src.contains("SafeDnsResolver") {
+            violations.push(format!(
+                "{norm_path}: centralized HTTP client builder must enforce both `redirect::Policy::none()` and `SafeDnsResolver`"
+            ));
+        }
+        for (idx, line) in prod_src.lines().enumerate() {
+            for forbidden in ["reqwest::Client::new", "reqwest::Client::default", "reqwest::get"] {
+                if contains_token_bounded(line, forbidden, false) {
+                    violations.push(format!(
+                        "{norm_path}:{} disallowed unhardened `{forbidden}` in centralized HTTP module",
+                        idx + 1
+                    ));
+                }
+            }
+        }
+        return violations;
+    }
+
+    for (idx, line) in prod_src.lines().enumerate() {
+        for qualified in [
+            "reqwest::Client::new",
+            "reqwest::Client::builder",
+            "reqwest::Client::default",
+            "reqwest::ClientBuilder",
+            "reqwest::get",
+        ] {
+            if contains_token_bounded(line, qualified, false) {
+                violations.push(format!(
+                    "{norm_path}:{} disallowed `{qualified}` outside centralized HTTP safety constructors (use `mehh_ai::http_safety::build_safe_http_client` or `default_http_client`)",
+                    idx + 1
+                ));
+            }
+        }
+        for unqualified in [
+            "Client::new",
+            "Client::builder",
+            "Client::default",
+            "ClientBuilder::new",
+            "ClientBuilder::default",
+        ] {
+            if contains_token_bounded(line, unqualified, true) {
+                violations.push(format!(
+                    "{norm_path}:{} disallowed `{unqualified}` outside centralized HTTP safety constructors (use `mehh_ai::http_safety::build_safe_http_client` or `default_http_client`)",
+                    idx + 1
+                ));
+            }
+        }
+    }
+
+    violations
+}
+
+fn find_raw_keycode_violations(rel_path: &str, raw_src: &str) -> Vec<String> {
+    let norm_path = rel_path.replace('\\', "/");
+    if is_pure_test_module_path(&norm_path)
+        || ALLOWED_RAW_KEYCODE_FILES.contains(&norm_path.as_str())
+    {
+        return Vec::new();
+    }
+
+    let prod_src = strip_non_code_and_cfg_test(raw_src);
+    let mut violations = Vec::new();
+
+    for (idx, line) in prod_src.lines().enumerate() {
+        for raw_token in ["KeyCode", "KeyModifiers"] {
+            if contains_token_bounded(line, raw_token, false) {
+                violations.push(format!(
+                    "{norm_path}:{} raw `{raw_token}` outside TUI key normalization boundary (`crates/mehh-tui/src/keys.rs`)",
+                    idx + 1
+                ));
+            }
+        }
+    }
+
+    violations
+}
+
+fn collect_crate_production_rs_files(root: &Path) -> Vec<(String, PathBuf)> {
+    let mut rs_files = Vec::new();
+    let crates_dir = root.join("crates");
+    for entry in fs::read_dir(&crates_dir).expect("crates/ directory must exist") {
+        let entry = entry.expect("crate dir entry must be readable");
+        let src_dir = entry.path().join("src");
+        if src_dir.is_dir() {
+            collect_files_with_extensions(&src_dir, &["rs"], &mut rs_files);
+        }
+    }
+    let mut out: Vec<(String, PathBuf)> = rs_files
+        .into_iter()
+        .map(|abs| {
+            let rel = abs
+                .strip_prefix(root)
+                .expect("crate file must sit under workspace root")
+                .to_string_lossy()
+                .replace('\\', "/");
+            (rel, abs)
+        })
+        .collect();
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
 #[test]
 fn crate_dependency_layers_are_strictly_bounded() {
     let root = workspace_root();
@@ -377,6 +930,52 @@ fn feature_map_exists_and_all_referenced_paths_exist() {
 }
 
 #[test]
+fn production_http_clients_are_centralized_and_hardened() {
+    let root = workspace_root();
+    for allowed in ALLOWED_HTTP_CLIENT_CONSTRUCTOR_FILES {
+        assert!(
+            root.join(allowed).is_file(),
+            "allowlisted HTTP client module does not exist: {allowed}"
+        );
+    }
+
+    let mut violations = Vec::new();
+    for (rel, abs) in collect_crate_production_rs_files(&root) {
+        let src = fs::read_to_string(&abs)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", abs.display()));
+        violations.extend(find_unhardened_http_client_violations(&rel, &src));
+    }
+    assert!(
+        violations.is_empty(),
+        "Unhardened or decentralized HTTP client construction detected:\n{}",
+        violations.join("\n")
+    );
+}
+
+#[test]
+fn production_raw_keycode_checks_stay_inside_tui_input_boundary() {
+    let root = workspace_root();
+    for allowed in ALLOWED_RAW_KEYCODE_FILES {
+        assert!(
+            root.join(allowed).is_file(),
+            "allowlisted raw keycode module does not exist: {allowed}"
+        );
+    }
+
+    let mut violations = Vec::new();
+    for (rel, abs) in collect_crate_production_rs_files(&root) {
+        let src = fs::read_to_string(&abs)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", abs.display()));
+        violations.extend(find_raw_keycode_violations(&rel, &src));
+    }
+    assert!(
+        violations.is_empty(),
+        "Raw KeyCode/KeyModifiers usage detected outside TUI key normalization boundary:\n{}",
+        violations.join("\n")
+    );
+}
+
+#[test]
 fn helper_detects_upward_or_cross_layer_dependency() {
     let manifest = r#"
 [package]
@@ -442,5 +1041,136 @@ fn helper_extracts_feature_map_paths() {
             "Cargo.toml".to_string(),
             "crates/mehh-cli/src/main.rs".to_string(),
         ]
+    );
+}
+
+#[test]
+fn helper_strips_comments_strings_and_cfg_test_items() {
+    let sample = r##"
+// reqwest::Client::new() in line comment
+/* nested /* KeyCode::Enter */ block comment */
+pub struct Holder<'a> {
+    pub name: &'a str,
+    #[cfg(test)]
+    pub test_client: usize,
+}
+
+#[cfg(test)]
+pub(crate) use foo::{KeyCode, KeyModifiers};
+
+pub fn prod_fn() -> &'static str {
+    let raw = r#"reqwest::Client::new() } KeyCode::Esc"#;
+    let ch = '}';
+    #[cfg(test)]
+    if true {
+        let _ = reqwest::Client::new();
+    }
+    #[cfg(not(test))]
+    let kept = 1;
+    let _ = (raw, ch, kept);
+    "reqwest::get(\"https://example.com\")"
+}
+
+#[cfg(test)]
+mod tests {
+    fn uses_raw() {
+        let _ = reqwest::Client::new();
+        let _ = KeyCode::Enter;
+    }
+}
+"##;
+    let stripped = strip_non_code_and_cfg_test(sample);
+    assert!(
+        !stripped.contains("reqwest::Client::new"),
+        "comments, strings, and #[cfg(test)] items must be stripped: {stripped}"
+    );
+    assert!(
+        !stripped.contains("KeyCode"),
+        "#[cfg(test)] use and test module must be stripped: {stripped}"
+    );
+    assert!(
+        stripped.contains("pub fn prod_fn()") && stripped.contains("let kept = 1;"),
+        "production code and #[cfg(not(test))] items must be preserved: {stripped}"
+    );
+    assert_eq!(
+        stripped.lines().count(),
+        sample.lines().count(),
+        "line numbers must stay 1-to-1 after stripping"
+    );
+}
+
+#[test]
+fn helper_detects_unhardened_http_client_construction() {
+    let bad_tool = r#"
+use reqwest::Client;
+pub fn fetch() {
+    let _c = Client::new();
+    let _b = reqwest::Client::builder().build();
+    let _g = reqwest::get("https://example.com");
+}
+"#;
+    let violations = find_unhardened_http_client_violations("crates/mehh-tools/src/foo.rs", bad_tool);
+    assert_eq!(violations.len(), 3, "expected 3 violations, got {violations:?}");
+
+    let benign_other_client = r#"
+pub struct McpClient;
+impl McpClient { pub fn new() -> Self { Self } }
+pub fn connect() -> McpClient { McpClient::new() }
+#[cfg(test)]
+mod tests {
+    fn ok_in_tests() { let _ = reqwest::Client::new(); }
+}
+"#;
+    assert_eq!(
+        find_unhardened_http_client_violations("crates/mehh-mcp/src/client.rs", benign_other_client),
+        Vec::<String>::new()
+    );
+
+    let weakened_allowed_file = r#"
+pub fn build_safe_http_client() -> reqwest::Client {
+    reqwest::Client::builder().build().unwrap()
+}
+"#;
+    let weakened = find_unhardened_http_client_violations(
+        "crates/mehh-ai/src/http_safety.rs",
+        weakened_allowed_file,
+    );
+    assert!(
+        !weakened.is_empty(),
+        "allowed constructor module missing redirect::Policy::none() and SafeDnsResolver must fail"
+    );
+}
+
+#[test]
+fn helper_detects_raw_keycode_checks_outside_tui_input_boundary() {
+    let bad_handler = r#"
+use crossterm::event::{KeyCode, KeyModifiers};
+pub fn on_key(k: KeyCode, m: KeyModifiers) -> bool {
+    matches!(k, KeyCode::Enter) && m.contains(KeyModifiers::CONTROL)
+}
+"#;
+    let violations = find_raw_keycode_violations(
+        "crates/mehh-coding-agent/src/interactive/events/input.rs",
+        bad_handler,
+    );
+    assert!(
+        !violations.is_empty(),
+        "raw KeyCode/KeyModifiers outside mehh-tui input boundary must be flagged"
+    );
+
+    assert_eq!(
+        find_raw_keycode_violations("crates/mehh-tui/src/keys.rs", bad_handler),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        find_raw_keycode_violations("crates/mehh-tui/src/paste_burst.rs", bad_handler),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        find_raw_keycode_violations(
+            "crates/mehh-coding-agent/src/interactive/tests.rs",
+            bad_handler
+        ),
+        Vec::<String>::new()
     );
 }

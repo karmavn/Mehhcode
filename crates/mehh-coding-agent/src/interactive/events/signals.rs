@@ -170,8 +170,18 @@ pub fn apply_agent_event(state: &mut InteractiveState, event: &AgentEvent) {
         AgentEvent::MessageEnd { message } => {
             state.invalidate_context_tokens();
             if let Message::Assistant(a) = message {
-                state.total_input_tokens += a.usage.input;
-                state.total_output_tokens += a.usage.output;
+                let turn_in = a
+                    .usage
+                    .input
+                    .saturating_add(a.usage.cache_read)
+                    .saturating_add(a.usage.cache_write);
+                state.total_input_tokens = state.total_input_tokens.saturating_add(turn_in);
+                state.total_cache_read_tokens =
+                    state.total_cache_read_tokens.saturating_add(a.usage.cache_read);
+                state.total_cache_write_tokens =
+                    state.total_cache_write_tokens.saturating_add(a.usage.cache_write);
+                state.total_output_tokens =
+                    state.total_output_tokens.saturating_add(a.usage.output);
                 state.total_cost += a.usage.cost.total;
                 if let Some(TranscriptItem::Assistant { text, thinking }) = state.items.last_mut() {
                     if text.is_empty() && thinking.is_empty() {

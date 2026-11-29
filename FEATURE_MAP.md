@@ -64,4 +64,4 @@ All 32 built-in slash commands are registered and dispatched in `crates/mehh-cod
 | --- | --- | --- |
 | Workspace lints & test exemptions | `Cargo.toml`, `clippy.toml`, `.github/workflows/ci.yml` | `cargo clippy -p mehh-cli --no-deps --all-targets -- -D warnings; cargo clippy -p mehh-cli --no-deps --lib --bins -- -D clippy::unwrap_used -D clippy::panic` |
 | Dependency/license policy | `deny.toml`, `.github/workflows/ci.yml` | Checked in CI (`cargo-deny-action`) |
-| Crate layer, lint, BOM, `AGENTS.md`, `FEATURE_MAP.md` | `crates/mehh-cli/tests/workspace_guardrails.rs` | `cargo test -p mehh-cli --test workspace_guardrails` |
+| Crate layer, lint, BOM, HTTP client, keybinding, `AGENTS.md`, `FEATURE_MAP.md` | `crates/mehh-cli/tests/workspace_guardrails.rs` | `cargo test -p mehh-cli --test workspace_guardrails` |

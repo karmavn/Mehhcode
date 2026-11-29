@@ -44,8 +44,81 @@ pub(crate) fn parse_timeout_ms(params: &Map<String, Value>) -> u64 {
         .unwrap_or(DEFAULT_TIMEOUT_MS)
 }
 
+pub(crate) fn clean_terminal_output(raw: &str) -> std::borrow::Cow<'_, str> {
+    if !raw.bytes().any(|b| b == 0x1b || b == b'\r') {
+        return std::borrow::Cow::Borrowed(raw);
+    }
+
+    let mut stripped = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            match chars.peek().copied() {
+                // CSI sequence: ESC [ <params/intermediates> <final byte 0x40..=0x7E>
+                Some('[') => {
+                    chars.next();
+                    while let Some(&nc) = chars.peek() {
+                        if ('\u{0020}'..='\u{007e}').contains(&nc) {
+                            chars.next();
+                            if ('@'..='~').contains(&nc) {
+                                break;
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                // OSC sequence: ESC ] ... (BEL or ST ESC \)
+                Some(']') => {
+                    chars.next();
+                    while let Some(nc) = chars.next() {
+                        if nc == '\x07' {
+                            break;
+                        }
+                        if nc == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                // 2-char Fe escape sequence: ESC @..=_
+                Some(nc) if ('@'..='_').contains(&nc) => {
+                    chars.next();
+                }
+                _ => {}
+            }
+            continue;
+        }
+        if c == '\r' && chars.peek() == Some(&'\n') {
+            chars.next();
+            stripped.push('\n');
+            continue;
+        }
+        stripped.push(c);
+    }
+
+    if !stripped.contains('\r') {
+        return std::borrow::Cow::Owned(stripped);
+    }
+
+    let mut out = String::with_capacity(stripped.len());
+    for (idx, line) in stripped.split('\n').enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        if line.contains('\r') {
+            let final_seg = line.rsplit('\r').find(|s| !s.is_empty()).unwrap_or("");
+            out.push_str(final_seg);
+        } else {
+            out.push_str(line);
+        }
+    }
+    std::borrow::Cow::Owned(out)
+}
+
 pub(crate) fn format_bash_output(bytes: &[u8]) -> String {
-    let combined = String::from_utf8_lossy(bytes);
+    let raw_combined = String::from_utf8_lossy(bytes);
+    let combined = clean_terminal_output(&raw_combined);
     let char_count = combined.chars().count();
     if char_count > MAX_OUTPUT_CHARS {
         let half = MAX_OUTPUT_CHARS / 2;
@@ -372,8 +445,12 @@ impl HeadTailCapture {
             combined.extend_from_slice(&tail_bytes);
             return format_bash_output(&combined);
         }
-        let head_str = String::from_utf8_lossy(&self.head);
-        let tail_str = String::from_utf8_lossy(&tail_bytes);
+        let raw_head = String::from_utf8_lossy(&self.head);
+        let raw_tail = String::from_utf8_lossy(&tail_bytes);
+        let raw_clean = !raw_head.bytes().any(|b| b == 0x1b || b == b'\r')
+            && !raw_tail.bytes().any(|b| b == 0x1b || b == b'\r');
+        let head_str = clean_terminal_output(&raw_head);
+        let tail_str = clean_terminal_output(&raw_tail);
         let half = MAX_OUTPUT_CHARS / 2;
         let head_end = head_str
             .char_indices()
@@ -386,9 +463,23 @@ impl HeadTailCapture {
             .nth(half.saturating_sub(1))
             .map(|(i, _)| i)
             .unwrap_or(0);
-        let dropped_bytes = self
-            .total_bytes
-            .saturating_sub(head_end + (tail_str.len() - tail_start));
+        let kept_bytes = if raw_clean {
+            head_end + (tail_str.len() - tail_start)
+        } else {
+            let raw_head_end = raw_head
+                .char_indices()
+                .nth(half)
+                .map(|(i, _)| i)
+                .unwrap_or(raw_head.len());
+            let raw_tail_start = raw_tail
+                .char_indices()
+                .rev()
+                .nth(half.saturating_sub(1))
+                .map(|(i, _)| i)
+                .unwrap_or(0);
+            raw_head_end.saturating_add(raw_tail.len().saturating_sub(raw_tail_start))
+        };
+        let dropped_bytes = self.total_bytes.saturating_sub(kept_bytes);
         format!(
             "{}\n\n... [truncated {} bytes of middle output] ...\n\n{}",
             &head_str[..head_end],
@@ -1152,5 +1243,12 @@ mod tests {
             .await
             .expect("Job Object drop must terminate grandchild and close pipe promptly")
             .expect("read stdout to EOF");
+    }
+
+    #[test]
+    fn cache_opt_clean_terminal_output_strips_ansi_and_collapses_progress_cr() {
+        let raw = "\x1b[32mCompiling\x1b[0m \x1b]0;cargo\x07\r\nDownloading 10%\rDownloading 50%\rDownloading 100%\nDone\r";
+        let out = format_bash_output(raw.as_bytes());
+        assert_eq!(out, "Compiling \nDownloading 100%\nDone");
     }
 }

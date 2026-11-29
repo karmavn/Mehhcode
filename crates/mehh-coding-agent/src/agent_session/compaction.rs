@@ -5,6 +5,27 @@ use mehh_ai::Message;
 use super::{ActiveCancelGuard, AgentSession};
 
 impl AgentSession {
+    /// Returns the total estimated overhead tokens for the system prompt, static tools,
+    /// and any dynamically activated `tool_search` tools.
+    pub(crate) fn effective_overhead_tokens(&self) -> usize {
+        let dynamic_guard = mehh_ai::read_recover(&self.dynamic_tools);
+        self.cached_prompt_and_tools_tokens.saturating_add(
+            crate::compaction::estimate_tool_definitions_tokens(&dynamic_guard),
+        )
+    }
+
+    /// Returns the context window of the currently active model (Worker when routed, else Lead).
+    pub(crate) fn active_context_window(&self) -> u64 {
+        let active_cw = mehh_ai::lock_recover(&self.lead_worker)
+            .active_model()
+            .context_window;
+        if active_cw > 0 {
+            active_cw
+        } else {
+            self.model.context_window
+        }
+    }
+
     /// Prepares proactive auto-compaction metadata synchronously when threshold is reached.
     pub fn prepare_proactive_compaction(&self) -> Option<crate::compaction::CompactionPreparation> {
         let auto_compact_enabled = self.settings.auto_compact.unwrap_or(true);
@@ -12,8 +33,8 @@ impl AgentSession {
             return None;
         }
         let budget = crate::compaction::ContextBudget {
-            context_window: self.model.context_window,
-            overhead_tokens: self.cached_prompt_and_tools_tokens,
+            context_window: self.active_context_window(),
+            overhead_tokens: self.effective_overhead_tokens(),
             auto_compact_enabled,
         };
         let context_messages = self.session.build_context_messages();
@@ -32,7 +53,7 @@ impl AgentSession {
             return None;
         }
         let comp_settings = crate::compaction::CompactionSettings::for_context_window(
-            self.model.context_window,
+            self.active_context_window(),
             true,
         );
         let active_entries = self.session.active_path_entries();
@@ -107,7 +128,7 @@ impl AgentSession {
         }
 
         let keep = crate::compaction::CompactionSettings::for_context_window(
-            self.model.context_window,
+            self.active_context_window(),
             true,
         )
         .keep_recent_tokens;

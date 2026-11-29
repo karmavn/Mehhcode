@@ -424,15 +424,25 @@ fn is_anthropic_claude_model(model: &Model) -> bool {
 }
 
 fn supports_prompt_caching(model: &Model) -> bool {
+    if std::env::var("AWS_BEDROCK_FORCE_CACHE").as_deref() == Ok("1") {
+        return true;
+    }
+
     let id = model.id.to_lowercase();
     let name = model.name.to_lowercase();
     let candidates = [id.as_str(), name.as_str()];
 
+    if candidates.iter().any(|s| {
+        s.contains("nova-pro")
+            || s.contains("nova-lite")
+            || s.contains("nova-micro")
+            || s.contains("nova-premier")
+    }) {
+        return true;
+    }
+
     let has_claude_ref = candidates.iter().any(|s| s.contains("claude"));
     if !has_claude_ref {
-        if std::env::var("AWS_BEDROCK_FORCE_CACHE").as_deref() == Ok("1") {
-            return true;
-        }
         return false;
     }
 
@@ -441,13 +451,25 @@ fn supports_prompt_caching(model: &Model) -> bool {
     }) {
         return true;
     }
-    if candidates.iter().any(|s| s.contains("-4-")) {
+    if candidates.iter().any(|s| {
+        s.contains("-4-")
+            || s.contains("-4.")
+            || s.contains("-4:")
+            || s.ends_with("-4")
+            || s.contains("sonnet-4")
+            || s.contains("opus-4")
+            || s.contains("haiku-4")
+            || s.contains("sonnet 4")
+            || s.contains("opus 4")
+            || s.contains("haiku 4")
+    }) {
         return true;
     }
-    if candidates.iter().any(|s| s.contains("claude-3-7-sonnet")) {
-        return true;
-    }
-    if candidates.iter().any(|s| s.contains("claude-3-5-haiku")) {
+    if candidates.iter().any(|s| {
+        s.contains("claude-3-7-sonnet")
+            || s.contains("claude-3-5-haiku")
+            || s.contains("claude-3-5-sonnet-20241022-v2")
+    }) {
         return true;
     }
 
@@ -495,13 +517,6 @@ pub fn build_bedrock_request(
             system_texts.push(sanitize_surrogates_cow(sys));
         }
     }
-    for msg in &context.messages {
-        if let Message::System(sys) = msg {
-            if !sys.content.is_empty() {
-                system_texts.push(sanitize_surrogates_cow(&sys.content));
-            }
-        }
-    }
 
     let transformed_messages = transform_messages(
         &context.messages,
@@ -511,15 +526,29 @@ pub fn build_bedrock_request(
 
     let mut messages: Vec<serde_json::Value> = Vec::new();
     let is_claude = is_anthropic_claude_model(model);
+    let mut has_seen_non_system = false;
 
     let mut i = 0;
     while i < transformed_messages.len() {
         let msg = &transformed_messages[i];
         match msg {
-            Message::System(_) => {
+            Message::System(sys) => {
+                let sanitized = sanitize_surrogates_cow(&sys.content);
+                if !sanitized.trim().is_empty() {
+                    if !has_seen_non_system {
+                        system_texts.push(sanitized);
+                    } else {
+                        push_bedrock_message(
+                            &mut messages,
+                            "user",
+                            vec![serde_json::json!({ "text": sanitized })],
+                        );
+                    }
+                }
                 i += 1;
             }
             Message::User(u) => {
+                has_seen_non_system = true;
                 let content_parts: Vec<serde_json::Value> = match &u.content {
                     UserContent::Text(text) => vec![serde_json::json!({ "text": sanitize_surrogates_cow(text) })],
                     UserContent::Blocks(blocks) => blocks
@@ -675,7 +704,12 @@ pub fn build_bedrock_request(
     let resolved_cache_retention = resolve_cache_retention(options.cache_retention);
     let caching_enabled = resolved_cache_retention != CacheRetention::None
         && supports_prompt_caching(model);
-    let cache_point = if resolved_cache_retention == CacheRetention::Long {
+    let supports_long = model
+        .compat
+        .as_ref()
+        .and_then(|c| c.supports_long_cache_retention)
+        .unwrap_or(true);
+    let cache_point = if resolved_cache_retention == CacheRetention::Long && supports_long {
         serde_json::json!({ "type": "default", "ttl": "1h" })
     } else {
         serde_json::json!({ "type": "default" })
@@ -728,7 +762,7 @@ pub fn build_bedrock_request(
 
     if let Some(tools) = &context.tools {
         if !tools.is_empty() {
-            let tool_specs: Vec<serde_json::Value> = tools
+            let mut tool_specs: Vec<serde_json::Value> = tools
                 .iter()
                 .map(|t| {
                     serde_json::json!({
@@ -742,6 +776,15 @@ pub fn build_bedrock_request(
                     })
                 })
                 .collect();
+            let supports_tool_cache = is_claude
+                && model
+                    .compat
+                    .as_ref()
+                    .and_then(|c| c.supports_cache_control_on_tools)
+                    .unwrap_or(true);
+            if caching_enabled && supports_tool_cache {
+                tool_specs.push(serde_json::json!({ "cachePoint": cache_point }));
+            }
             req_map.insert(
                 "toolConfig".to_string(),
                 serde_json::json!({ "tools": tool_specs }),
@@ -2070,7 +2113,7 @@ mod tests {
         assert_eq!(user_content_none.len(), 1);
         assert!(user_content_none[0].get("cachePoint").is_none());
 
-        // 4. Unsupported model (e.g. amazon nova / titan) does not get cachePoint
+        // 4. Unsupported model (e.g. titan) does not get cachePoint
         model.id = "amazon.titan-text-express-v1".to_string();
         model.name = "Titan Text Express".to_string();
         let req_unsupported = build_bedrock_request(&model, &context, &short_opts);
@@ -2079,6 +2122,64 @@ mod tests {
         let msgs_unsup = req_unsupported["messages"].as_array().expect("messages array");
         let user_content_unsup = msgs_unsup[0]["content"].as_array().expect("content array");
         assert_eq!(user_content_unsup.len(), 1);
+    }
+
+    #[test]
+    fn bedrock_supports_dot_versions_tools_cache_point_long_ttl_gate_and_mid_system_prefix() {
+        let mut dot_claude = Model {
+            id: "us.anthropic.claude-sonnet-4.5-20250929-v1:0".to_string(),
+            name: "Claude Sonnet 4.5".to_string(),
+            api: "bedrock-converse-stream".to_string(),
+            provider: "amazon-bedrock".to_string(),
+            base_url: "".to_string(),
+            reasoning: true,
+            input: vec!["text".to_string()],
+            cost: ModelCost::default(),
+            context_window: 200_000,
+            max_tokens: 64_000,
+            compat: Some(ModelCompat {
+                supports_long_cache_retention: Some(false),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let context = Context {
+            system_prompt: Some("Base system".to_string()),
+            messages: vec![
+                Message::User(UserMessage {
+                    content: UserContent::Text("First".to_string()),
+                    timestamp: 1,
+                }),
+                Message::System(SystemMessage {
+                    content: "Mid-turn notice".to_string(),
+                    timestamp: 2,
+                }),
+            ],
+            tools: Some(vec![ToolDefinition {
+                name: "read".to_string(),
+                description: "Read file".to_string(),
+                parameters: serde_json::json!({"type": "object"}),
+            }]),
+        };
+        let opts = StreamOptions {
+            cache_retention: Some(CacheRetention::Long),
+            ..Default::default()
+        };
+        let req = build_bedrock_request(&dot_claude, &context, &opts);
+        let sys = req["system"].as_array().expect("system");
+        assert_eq!(sys[0]["text"], "Base system");
+        assert_eq!(sys[1]["cachePoint"], serde_json::json!({ "type": "default" }));
+
+        let tools = req["toolConfig"]["tools"].as_array().expect("tools");
+        assert_eq!(tools.len(), 2);
+        assert_eq!(tools[1]["cachePoint"], serde_json::json!({ "type": "default" }));
+
+        // Amazon Nova supports system/messages caching, never toolConfig cachePoint.
+        dot_claude.id = "amazon.nova-pro-v1:0".to_string();
+        dot_claude.name = "Amazon Nova Pro".to_string();
+        let req_nova = build_bedrock_request(&dot_claude, &context, &opts);
+        assert_eq!(req_nova["toolConfig"]["tools"].as_array().unwrap().len(), 1);
+        assert_eq!(req_nova["system"].as_array().unwrap().len(), 2);
     }
 
     #[test]

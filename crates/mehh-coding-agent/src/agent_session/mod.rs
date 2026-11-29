@@ -729,11 +729,13 @@ impl AgentSession {
         Ok(was_present)
     }
 
-    /// Resets session-only domain grants/denials and rotates the audit log onto the active session ID.
+    /// Resets session-only domain grants/denials, clears activated dynamic tools,
+    /// and rotates the audit log onto the active session ID.
     pub fn on_session_switched(&mut self) {
         self.session_allowed_domains.clear();
         self.session_denied_domains.clear();
         self.network_auto_promoted_by_session = false;
+        mehh_ai::write_recover(&self.dynamic_tools).clear();
         self.recompute_effective_sandbox_config();
         self.audit_log
             .set_session_id(self.session.session_id().to_string());

@@ -915,8 +915,10 @@ pub fn render_interactive_frame(
         if let Some(cached) = *guard {
             cached
         } else {
-            let fresh = crate::compaction::estimate_context_tokens(
-                &session.session().build_context_messages(),
+            let messages = session.session().build_context_messages();
+            let fresh = crate::compaction::effective_context_tokens(
+                &messages,
+                session.effective_overhead_tokens(),
             ) as u64;
             *guard = Some(fresh);
             fresh
@@ -924,7 +926,7 @@ pub fn render_interactive_frame(
     };
     let ctx_pct = ctx_tokens
         .saturating_mul(100)
-        .div_ceil(session.model.context_window.max(1))
+        .div_ceil(session.active_context_window().max(1))
         .min(999);
     // The header already carries provider/model; the footer keeps live metrics only.
     let ctx_display_color = if ctx_pct >= 85 {
@@ -952,16 +954,24 @@ pub fn render_interactive_frame(
     f_left.push_prestyled(&ctx_bar(ctx_pct, theme));
 
     let mut f_right = SpanLineBuilder::new();
-    f_right.push_styled(
-        &theme.dim,
-        &format!(
+    let usage_label = if state.total_cache_read_tokens > 0 && state.total_input_tokens > 0 {
+        let hit_pct =
+            (state.total_cache_read_tokens as f64 / state.total_input_tokens as f64) * 100.0;
+        format!(
+            "{} in ({hit_pct:.0}% cache) / {} out · ${:.4} · ",
+            compact_count(state.total_input_tokens),
+            compact_count(state.total_output_tokens),
+            state.total_cost
+        )
+    } else {
+        format!(
             "{} in / {} out · ${:.4} · ",
             compact_count(state.total_input_tokens),
             compact_count(state.total_output_tokens),
             state.total_cost
-        ),
-        theme,
-    );
+        )
+    };
+    f_right.push_styled(&theme.dim, &usage_label, theme);
     f_right.push_clickable(&theme.accent, "/help", theme, ClickAction::OpenHelp);
 
     if let Some(sb) = session.try_sandbox_config() {

@@ -444,8 +444,9 @@ pub enum CacheRetention {
 }
 
 /// Resolves the cache retention policy from an explicit option and an optional environment value.
-/// Explicit takes priority. When explicit is None, "none" resolves to `CacheRetention::None`,
-/// "long" resolves to `CacheRetention::Long`, and any other value (or None) resolves to `CacheRetention::Short`.
+/// Explicit takes priority. When explicit is None, `"none"|"off"|"disabled"` resolves to
+/// `CacheRetention::None`, `"long"|"1h"|"24h"|"extended"` resolves to `CacheRetention::Long`,
+/// and any other value (or None) resolves to `CacheRetention::Short`.
 pub fn resolve_cache_retention_from(
     explicit: Option<CacheRetention>,
     env_value: Option<&str>,
@@ -453,9 +454,10 @@ pub fn resolve_cache_retention_from(
     if let Some(explicit) = explicit {
         return explicit;
     }
-    match env_value {
-        Some(v) if v.eq_ignore_ascii_case("none") => CacheRetention::None,
-        Some(v) if v.eq_ignore_ascii_case("long") => CacheRetention::Long,
+    let normalized = env_value.map(|v| v.trim().to_ascii_lowercase());
+    match normalized.as_deref() {
+        Some("none" | "off" | "disabled") => CacheRetention::None,
+        Some("long" | "1h" | "24h" | "extended") => CacheRetention::Long,
         _ => CacheRetention::Short,
     }
 }
@@ -931,6 +933,34 @@ mod tests {
         );
         assert_eq!(
             resolve_cache_retention_from(None, Some("short")),
+            CacheRetention::Short
+        );
+        assert_eq!(
+            resolve_cache_retention_from(None, Some(" 1h ")),
+            CacheRetention::Long
+        );
+        assert_eq!(
+            resolve_cache_retention_from(None, Some("24h")),
+            CacheRetention::Long
+        );
+        assert_eq!(
+            resolve_cache_retention_from(None, Some("extended")),
+            CacheRetention::Long
+        );
+        assert_eq!(
+            resolve_cache_retention_from(None, Some(" long\n")),
+            CacheRetention::Long
+        );
+        assert_eq!(
+            resolve_cache_retention_from(None, Some("off")),
+            CacheRetention::None
+        );
+        assert_eq!(
+            resolve_cache_retention_from(None, Some("disabled")),
+            CacheRetention::None
+        );
+        assert_eq!(
+            resolve_cache_retention_from(None, Some("5m")),
             CacheRetention::Short
         );
 

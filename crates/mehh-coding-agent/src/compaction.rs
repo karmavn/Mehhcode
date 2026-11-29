@@ -79,6 +79,33 @@ pub fn estimate_context_tokens(messages: &[Message]) -> usize {
     messages.iter().map(estimate_message_tokens).sum()
 }
 
+/// Estimates live context usage by anchoring on the most recent non-error,
+/// non-aborted assistant message's provider-reported input tokens
+/// (`input + cache_read + cache_write`) plus estimated tokens for that
+/// assistant message and all subsequent messages. Falls back to
+/// `estimate_context_tokens(messages) + overhead_tokens` when no assistant
+/// usage has been reported yet.
+pub fn effective_context_tokens(messages: &[Message], overhead_tokens: usize) -> usize {
+    for (idx, msg) in messages.iter().enumerate().rev() {
+        if let Message::Assistant(a) = msg {
+            if matches!(a.stop_reason, StopReason::Error | StopReason::Aborted) {
+                continue;
+            }
+            let prompt_used = a
+                .usage
+                .input
+                .saturating_add(a.usage.cache_read)
+                .saturating_add(a.usage.cache_write);
+            if prompt_used > 0 {
+                return (prompt_used as usize)
+                    .saturating_add(estimate_message_tokens(&messages[idx]))
+                    .saturating_add(estimate_context_tokens(&messages[idx + 1..]));
+            }
+        }
+    }
+    estimate_context_tokens(messages).saturating_add(overhead_tokens)
+}
+
 /// Explicit context-budget inputs for proactive compaction so compaction logic
 /// does not depend on `AgentSession` or model-routing internals.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -98,7 +125,7 @@ pub fn proactive_compaction_settings_for_budget(
         return None;
     }
     let comp_settings = CompactionSettings::for_context_window(budget.context_window, true);
-    let current_tokens = estimate_context_tokens(context_messages) + budget.overhead_tokens;
+    let current_tokens = effective_context_tokens(context_messages, budget.overhead_tokens);
     should_auto_compact(
         current_tokens,
         usize::try_from(budget.context_window).unwrap_or(usize::MAX),
@@ -2017,6 +2044,64 @@ mod tests {
             prep.read_files.is_empty(),
             "modified/undone files (even read as './sub\\a.rs') and failed reads must not appear in read_files: {:?}",
             prep.read_files
+        );
+    }
+
+    #[test]
+    fn cache_opt_proactive_compaction_anchors_on_provider_usage() {
+        let entry = |id: &str, parent_id: Option<&str>, message: Message| SessionEntry {
+            id: id.to_string(),
+            parent_id: parent_id.map(str::to_string),
+            timestamp: "2026-11-29T00:00:00Z".to_string(),
+            kind: SessionEntryKind::Message { message },
+        };
+        let u1 = Message::User(UserMessage {
+            content: UserContent::Text("short".to_string()),
+            timestamp: now_ms(),
+        });
+        let a1 = Message::Assistant(mehh_ai::AssistantMessage {
+            content: vec![AssistantContentBlock::Text(mehh_ai::TextContent {
+                text: "ok".to_string(),
+                text_signature: None,
+            })],
+            api: "anthropic-messages".to_string(),
+            provider: "anthropic".to_string(),
+            model: "claude-sonnet-4-5".to_string(),
+            response_id: None,
+            usage: mehh_ai::Usage {
+                input: 5_000,
+                output: 100,
+                cache_read: 185_000,
+                cache_write: 0,
+                total_tokens: 190_100,
+                cost: mehh_ai::UsageCost::default(),
+            },
+            stop_reason: StopReason::Stop,
+            error_message: None,
+            timestamp: now_ms(),
+        });
+        let u2 = Message::User(UserMessage {
+            content: UserContent::Text("follow-up".to_string()),
+            timestamp: now_ms(),
+        });
+        let e1 = entry("e1", None, u1.clone());
+        let e2 = entry("e2", Some("e1"), a1.clone());
+        let e3 = entry("e3", Some("e2"), u2.clone());
+        let entries = vec![&e1, &e2, &e3];
+        let msgs = vec![u1, a1, u2];
+
+        let prep = prepare_proactive_compaction_for_budget(
+            &entries,
+            &msgs,
+            ContextBudget {
+                context_window: 200_000,
+                overhead_tokens: 1_000,
+                auto_compact_enabled: true,
+            },
+        );
+        assert!(
+            prep.is_some(),
+            "provider-reported cache_read+input (190k) exceeds 200k-16k reserve even though chars/4 is tiny"
         );
     }
 }

@@ -44,10 +44,10 @@ fn build_builtin_models() -> Vec<Model> {
             reasoning: true,
             input: vec!["text".to_string(), "image".to_string()],
             cost: ModelCost {
-                input: 15.0,
-                output: 75.0,
-                cache_read: 1.5,
-                cache_write: 18.75,
+                input: 5.0,
+                output: 25.0,
+                cache_read: 0.5,
+                cache_write: 6.25,
             },
             context_window: 200_000,
             max_tokens: 32_000,
@@ -124,7 +124,7 @@ fn build_builtin_models() -> Vec<Model> {
             cost: ModelCost {
                 input: 2.0,
                 output: 8.0,
-                cache_read: 1.0,
+                cache_read: 0.5,
                 cache_write: 0.0,
             },
             context_window: 128_000,
@@ -145,9 +145,9 @@ fn build_builtin_models() -> Vec<Model> {
             reasoning: false,
             input: vec!["text".to_string(), "image".to_string()],
             cost: ModelCost {
-                input: 0.15,
-                output: 0.6,
-                cache_read: 0.075,
+                input: 0.4,
+                output: 1.6,
+                cache_read: 0.1,
                 cache_write: 0.0,
             },
             context_window: 128_000,
@@ -168,9 +168,9 @@ fn build_builtin_models() -> Vec<Model> {
             reasoning: true,
             input: vec!["text".to_string(), "image".to_string()],
             cost: ModelCost {
-                input: 20.0,
-                output: 80.0,
-                cache_read: 10.0,
+                input: 2.0,
+                output: 8.0,
+                cache_read: 0.5,
                 cache_write: 0.0,
             },
             context_window: 200_000,
@@ -189,7 +189,7 @@ fn build_builtin_models() -> Vec<Model> {
             cost: ModelCost {
                 input: 1.1,
                 output: 4.4,
-                cache_read: 0.55,
+                cache_read: 0.275,
                 cache_write: 0.0,
             },
             context_window: 128_000,
@@ -206,9 +206,9 @@ fn build_builtin_models() -> Vec<Model> {
             reasoning: true,
             input: vec!["text".to_string(), "image".to_string()],
             cost: ModelCost {
-                input: 10.0,
-                output: 40.0,
-                cache_read: 5.0,
+                input: 1.25,
+                output: 10.0,
+                cache_read: 0.125,
                 cache_write: 0.0,
             },
             context_window: 256_000,
@@ -231,7 +231,7 @@ fn build_builtin_models() -> Vec<Model> {
             cost: ModelCost {
                 input: 2.0,
                 output: 8.0,
-                cache_read: 1.0,
+                cache_read: 0.5,
                 cache_write: 0.0,
             },
             context_window: 128_000,
@@ -256,7 +256,7 @@ fn build_builtin_models() -> Vec<Model> {
             cost: ModelCost {
                 input: 2.0,
                 output: 8.0,
-                cache_read: 1.0,
+                cache_read: 0.5,
                 cache_write: 0.0,
             },
             context_window: 128_000,
@@ -277,14 +277,60 @@ fn build_builtin_models() -> Vec<Model> {
             reasoning: true,
             input: vec!["text".to_string(), "image".to_string()],
             cost: ModelCost {
-                input: 20.0,
-                output: 80.0,
-                cache_read: 10.0,
+                input: 2.0,
+                output: 8.0,
+                cache_read: 0.5,
                 cache_write: 0.0,
             },
             context_window: 200_000,
             max_tokens: 100_000,
             headers: None,
+            ..Default::default()
+        },
+        Model {
+            id: "gpt-5".to_string(),
+            name: "GPT-5 (Responses)".to_string(),
+            api: "openai-responses".to_string(),
+            provider: "openai-responses".to_string(),
+            base_url: "https://api.openai.com/v1".to_string(),
+            reasoning: true,
+            input: vec!["text".to_string(), "image".to_string()],
+            cost: ModelCost {
+                input: 1.25,
+                output: 10.0,
+                cache_read: 0.125,
+                cache_write: 0.0,
+            },
+            context_window: 256_000,
+            max_tokens: 32_768,
+            headers: None,
+            compat: Some(ModelCompat {
+                supports_long_cache_retention: Some(true),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        Model {
+            id: "codex".to_string(),
+            name: "Codex (Responses)".to_string(),
+            api: "openai-responses".to_string(),
+            provider: "openai-responses".to_string(),
+            base_url: "https://api.openai.com/v1".to_string(),
+            reasoning: false,
+            input: vec!["text".to_string()],
+            cost: ModelCost {
+                input: 2.0,
+                output: 8.0,
+                cache_read: 0.5,
+                cache_write: 0.0,
+            },
+            context_window: 128_000,
+            max_tokens: 16_384,
+            headers: None,
+            compat: Some(ModelCompat {
+                supports_long_cache_retention: Some(true),
+                ..Default::default()
+            }),
             ..Default::default()
         },
 
@@ -299,8 +345,8 @@ fn build_builtin_models() -> Vec<Model> {
             input: vec!["text".to_string(), "image".to_string()],
             cost: ModelCost {
                 input: 1.25,
-                output: 5.0,
-                cache_read: 0.3125,
+                output: 10.0,
+                cache_read: 0.125,
                 cache_write: 0.0,
             },
             context_window: 1_000_000,
@@ -317,9 +363,9 @@ fn build_builtin_models() -> Vec<Model> {
             reasoning: true,
             input: vec!["text".to_string(), "image".to_string()],
             cost: ModelCost {
-                input: 0.075,
-                output: 0.3,
-                cache_read: 0.01875,
+                input: 0.3,
+                output: 2.5,
+                cache_read: 0.03,
                 cache_write: 0.0,
             },
             context_window: 1_000_000,
@@ -339,8 +385,8 @@ fn build_builtin_models() -> Vec<Model> {
             input: vec!["text".to_string(), "image".to_string()],
             cost: ModelCost {
                 input: 1.25,
-                output: 5.0,
-                cache_read: 0.3125,
+                output: 10.0,
+                cache_read: 0.125,
                 cache_write: 0.0,
             },
             context_window: 1_000_000,
@@ -357,9 +403,9 @@ fn build_builtin_models() -> Vec<Model> {
             reasoning: true,
             input: vec!["text".to_string(), "image".to_string()],
             cost: ModelCost {
-                input: 0.075,
-                output: 0.3,
-                cache_read: 0.01875,
+                input: 0.3,
+                output: 2.5,
+                cache_read: 0.03,
                 cache_write: 0.0,
             },
             context_window: 1_000_000,
@@ -386,6 +432,10 @@ fn build_builtin_models() -> Vec<Model> {
             context_window: 200_000,
             max_tokens: 64_000,
             headers: None,
+            compat: Some(ModelCompat {
+                supports_long_cache_retention: Some(false),
+                ..Default::default()
+            }),
             ..Default::default()
         },
         Model {
@@ -405,6 +455,10 @@ fn build_builtin_models() -> Vec<Model> {
             context_window: 200_000,
             max_tokens: 64_000,
             headers: None,
+            compat: Some(ModelCompat {
+                supports_long_cache_retention: Some(false),
+                ..Default::default()
+            }),
             ..Default::default()
         },
 
@@ -496,9 +550,9 @@ fn build_builtin_models() -> Vec<Model> {
             reasoning: true,
             input: vec!["text".to_string(), "image".to_string()],
             cost: ModelCost {
-                input: 20.0,
-                output: 80.0,
-                cache_read: 10.0,
+                input: 2.0,
+                output: 8.0,
+                cache_read: 0.5,
                 cache_write: 0.0,
             },
             context_window: 200_000,
