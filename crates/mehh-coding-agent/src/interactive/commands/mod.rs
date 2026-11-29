@@ -55,6 +55,7 @@ const BUILTIN_SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/export", "Export session to JSONL file"),
     ("/import", "Import session from JSONL file"),
     ("/tools", "List active tools"),
+    ("/undo", "Revert the last file edit transaction (--force to override drift)"),
     ("/mcp", "MCP server status, reconnect, auth, and resources"),
     ("/login", "Log in to a provider (OAuth or API key)"),
     ("/logout", "Remove stored provider credential"),
@@ -120,7 +121,9 @@ pub(super) fn tool_approval_decision(
 /// Converts a persisted message into its transcript representation.
 fn message_to_transcript_item(message: &Message) -> TranscriptItem {
     match message {
-        Message::User(u) => TranscriptItem::User(u.content.text()),
+        Message::User(u) => {
+            TranscriptItem::User(crate::todo::strip_working_checklist_display(&u.content.text()))
+        }
         Message::Assistant(a) => TranscriptItem::Assistant {
             thinking: a
                 .content
@@ -382,6 +385,7 @@ Commands:
 
   Tools, Auth & Queue:
     /tools                         List all active tools
+    /undo [--force]                Revert the last edit transaction
     /mcp [status|reconnect|auth|resources]
                                    Inspect and manage MCP servers
     /connect [provider]            Connect a provider (OAuth, API key, or custom URL)
@@ -467,6 +471,7 @@ Keybindings:
             match session.session_mut().new_session() {
                 Ok(()) => {
                     session.todo_state.write().await.clear();
+                    session.undo_store.clear();
                     state.items.clear();
                     state.reset_transcript_metadata();
                     state.items.push(TranscriptItem::System(format!(
@@ -722,6 +727,67 @@ Keybindings:
                 }
             }
             state.items.push(TranscriptItem::System(summary));
+            SlashCommandOutcome::Handled
+        }
+        "/undo" => {
+            if state.is_busy {
+                state.items.push(TranscriptItem::System(
+                    "Cannot run /undo while a turn is running.".to_string(),
+                ));
+                return SlashCommandOutcome::Handled;
+            }
+            if session.inspection_manager.mode().await
+                == crate::tool_inspection::PermissionMode::Chat
+            {
+                state.items.push(TranscriptItem::System(
+                    "Cannot run /undo in chat (read-only) mode. Switch mode with /mode first."
+                        .to_string(),
+                ));
+                return SlashCommandOutcome::Handled;
+            }
+            let force = match full_arg {
+                None => false,
+                Some("--force") => true,
+                Some(_) => {
+                    state
+                        .items
+                        .push(TranscriptItem::System("Usage: /undo [--force]".to_string()));
+                    return SlashCommandOutcome::Handled;
+                }
+            };
+            match session.undo_last_edit(force).await {
+                Ok(report) => {
+                    let paths: Vec<String> = report
+                        .files_reverted
+                        .iter()
+                        .map(|p| mehh_tools::core::context::display_relative_path(p, &session.cwd))
+                        .collect();
+                    let msg = if paths.is_empty() {
+                        format!(
+                            "Reverted transaction #{} ({}): {} file(s).",
+                            report.id,
+                            report.summary,
+                            report.files_reverted.len()
+                        )
+                    } else {
+                        format!(
+                            "Reverted transaction #{} ({}): {} file(s) [{}].",
+                            report.id,
+                            report.summary,
+                            report.files_reverted.len(),
+                            paths.join(", ")
+                        )
+                    };
+                    state.items.push(TranscriptItem::System(msg));
+                }
+                Err(err) => {
+                    let mut msg = format!("Failed to undo last edit: {err}");
+                    if !force && err.contains("force=true") {
+                        msg.push_str("\nTip: run /undo --force to override external drift.");
+                    }
+                    state.items.push(TranscriptItem::System(msg));
+                }
+            }
             SlashCommandOutcome::Handled
         }
         "/mcp" => {
@@ -1138,6 +1204,31 @@ Keybindings:
             let messages = s.build_context_messages();
             let msg_count = messages.len();
             let tokens = crate::compaction::estimate_context_tokens(&messages);
+            let mut input: u64 = 0;
+            let mut output: u64 = 0;
+            let mut cache_read: u64 = 0;
+            let mut cache_write: u64 = 0;
+            for entry in s.active_path_entries() {
+                let usage = match &entry.kind {
+                    crate::session::SessionEntryKind::Message {
+                        message: mehh_ai::Message::Assistant(a),
+                    } => Some(&a.usage),
+                    crate::session::SessionEntryKind::Usage { usage, .. } => Some(usage),
+                    _ => None,
+                };
+                if let Some(u) = usage {
+                    input = input.saturating_add(u.input);
+                    output = output.saturating_add(u.output);
+                    cache_read = cache_read.saturating_add(u.cache_read);
+                    cache_write = cache_write.saturating_add(u.cache_write);
+                }
+            }
+            let total_input = input.saturating_add(cache_read).saturating_add(cache_write);
+            let hit_pct = if total_input == 0 {
+                0.0
+            } else {
+                (cache_read as f64 / total_input as f64) * 100.0
+            };
             let s_id = s.session_id();
             let s_file = s
                 .file_path()
@@ -1147,7 +1238,7 @@ Keybindings:
             let m_prov = &session.model().provider;
             let thinking = session.effective_thinking_level();
             state.items.push(TranscriptItem::System(format!(
-                "Session: {s_id}\nPath: {s_file}\nEntries: {entries_count} ({msg_count} active messages)\nEstimated Context Tokens: {tokens}\nModel: {m_prov}/{m_id}\nThinking Level: {thinking:?}"
+                "Session: {s_id}\nPath: {s_file}\nEntries: {entries_count} ({msg_count} active messages)\nEstimated Context Tokens: {tokens}\nTokens: {total_input} in / {output} out\nCache: {cache_read} read, {cache_write} write ({hit_pct:.1}% hit)\nModel: {m_prov}/{m_id}\nThinking Level: {thinking:?}"
             )));
             SlashCommandOutcome::Handled
         }
@@ -1261,6 +1352,7 @@ Keybindings:
                             session.session = new_session;
                             session.clear_queues();
                             session.todo_state.write().await.clear();
+                            session.undo_store.clear();
                             super::state::sync_state_from_session(state, session);
                             state.items.push(TranscriptItem::System(format!(
                                 "Imported session {id} from {display_path}"

@@ -12,7 +12,10 @@ fn tool_summary(name: &str) -> Option<&'static str> {
         "read" => Some("Read file contents"),
         "write" => Some("Create or overwrite files"),
         "edit" => Some("Apply targeted edits to files"),
-        "undo_edit" => Some("Revert the last edit to a file"),
+        "apply_patch" => {
+            Some("Apply multi-file additions, edits, renames, and deletions atomically in one patch")
+        }
+        "undo_edit" => Some("Revert the last edit to a file or the last edit transaction"),
         "bash" => Some("Run shell commands"),
         "powershell" => Some("Run PowerShell commands"),
         "grep" => Some("Search text inside local workspace files"),
@@ -177,6 +180,9 @@ fn build_system_prompt_with_context_slice(
         rules.push("You have live internet search through web_search. Do not claim you lack internet access; use web_search for real-time or external queries (weather, news, latest releases, external projects, documentation) instead of searching only local workspace files.");
     } else if has_web_fetch {
         rules.push("You can fetch live web pages through web_fetch. Use web_fetch whenever the user provides a URL or asks you to inspect a webpage.");
+    }
+    if tool_names.contains(&"apply_patch") {
+        rules.push("Prefer apply_patch for multi-file edits, renames, or deletions; use edit for small single-file replacements");
     }
 
     let mut rules_sec = String::from("<rules>\n");
@@ -381,5 +387,33 @@ mod tests {
         let prompt = build_system_prompt(&sub, None, None, &["read"]);
         assert!(!prompt.contains("parent outside repo"));
         assert!(prompt.contains("repo&amp;&apos;proj/AGENTS.md"));
+    }
+
+    #[test]
+    fn test_apply_patch_prompt_summary_and_rule_gated_on_tool() {
+        let with_patch = build_system_prompt(
+            Path::new("."),
+            None,
+            None,
+            &["read", "edit", "apply_patch", "undo_edit"],
+        );
+        assert!(
+            with_patch.contains("- apply_patch:"),
+            "expected apply_patch summary, got: {with_patch}"
+        );
+        assert!(
+            with_patch.contains("- undo_edit:") && with_patch.contains("transaction"),
+            "expected updated undo_edit summary mentioning transaction, got: {with_patch}"
+        );
+        assert!(
+            with_patch.contains("Prefer apply_patch for multi-file edits, renames, or deletions"),
+            "expected <rules> preference for apply_patch, got: {with_patch}"
+        );
+
+        let without_patch = build_system_prompt(Path::new("."), None, None, &["read", "edit"]);
+        assert!(
+            !without_patch.contains("apply_patch"),
+            "apply_patch must be omitted when tool is absent: {without_patch}"
+        );
     }
 }

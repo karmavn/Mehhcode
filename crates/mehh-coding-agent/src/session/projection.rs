@@ -416,7 +416,7 @@ fn entry_to_label(entry: &SessionEntry) -> String {
     match &entry.kind {
         SessionEntryKind::Message { message } => match message {
             Message::User(u) => {
-                let txt = u.content.text();
+                let txt = crate::todo::strip_working_checklist_display(&u.content.text());
                 let line = txt.lines().next().unwrap_or("").trim();
                 if let Some(prefix) = truncate_chars(line, 40, 37) {
                     format!("User: {prefix}...")

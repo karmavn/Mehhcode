@@ -58,3 +58,21 @@ pub fn read_recover<T>(lock: &std::sync::RwLock<T>) -> std::sync::RwLockReadGuar
 pub fn write_recover<T>(lock: &std::sync::RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
     lock.write().unwrap_or_else(|e| e.into_inner())
 }
+
+/// Computes the raw 32-byte SHA-256 digest of `data`.
+pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
+    use sha2::Digest;
+    sha2::Sha256::digest(data).into()
+}
+
+/// Computes the lowercase 64-character hexadecimal SHA-256 digest of `data`.
+pub fn sha256_hex(data: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let digest = sha256_bytes(data);
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}

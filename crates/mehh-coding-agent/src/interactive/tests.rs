@@ -2190,6 +2190,133 @@ async fn test_slash_command_settings_opens_selector_and_cycles_values() {
 }
 
 #[tokio::test]
+async fn settings_command_cycles_and_sets_cache_retention_without_shifting_existing_rows() {
+    let _env_lock = crate::ENV_MUTEX.lock().await;
+    struct CacheEnvGuard(Option<std::ffi::OsString>);
+    impl Drop for CacheEnvGuard {
+        fn drop(&mut self) {
+            match &self.0 {
+                Some(v) => std::env::set_var("MEHH_CACHE_RETENTION", v),
+                None => std::env::remove_var("MEHH_CACHE_RETENTION"),
+            }
+        }
+    }
+    let _env_guard = CacheEnvGuard(std::env::var_os("MEHH_CACHE_RETENTION"));
+    std::env::remove_var("MEHH_CACHE_RETENTION");
+
+    let dir = temp_dir("mehh_settings_cache_retention");
+    let settings_file = dir.join("settings.json");
+
+    let mut session = make_test_session();
+    let mut state = make_test_state();
+    state.settings_file = Some(settings_file.clone());
+
+    assert_eq!(
+        handle_slash_command("/settings", &mut session, &mut state, None, false).await,
+        SlashCommandOutcome::Handled
+    );
+    let sel = state.selector.as_mut().expect("settings selector");
+    let sl = sel.settings_list.as_mut().expect("settings_list");
+    for _ in 0..5 {
+        sl.move_down();
+    }
+    assert_eq!(
+        sl.selected_item().map(|i| i.id.as_str()),
+        Some("steering_mode"),
+        "existing row indices must stay unchanged before appending cache_retention"
+    );
+    assert_eq!(
+        sl.items.last().map(|i| i.id.as_str()),
+        Some("cache_retention")
+    );
+
+    // Clear selector and test MEHH_CACHE_RETENTION env reflection in /settings & cycling.
+    state.selector = None;
+    std::env::set_var("MEHH_CACHE_RETENTION", "long");
+    let snap = effective_settings_snapshot(&session).await;
+    assert_eq!(snap.cache_retention, Some(mehh_ai::CacheRetention::Long));
+    assert_eq!(
+        build_settings_list(&snap)
+            .items
+            .last()
+            .map(|i| i.current_value.as_str()),
+        Some("long")
+    );
+    // Cycling with MEHH_CACHE_RETENTION=long active steps long -> none -> short -> long.
+    apply_setting_cycle("cache_retention", &mut session, &mut state).unwrap();
+    assert_eq!(
+        session.settings.cache_retention,
+        Some(mehh_ai::CacheRetention::None)
+    );
+    std::env::remove_var("MEHH_CACHE_RETENTION");
+    session.settings.cache_retention = None;
+
+    apply_setting_cycle("cache_retention", &mut session, &mut state).unwrap();
+    assert_eq!(
+        session.settings.cache_retention,
+        Some(mehh_ai::CacheRetention::Long)
+    );
+    apply_setting_cycle("cache_retention", &mut session, &mut state).unwrap();
+    assert_eq!(
+        session.settings.cache_retention,
+        Some(mehh_ai::CacheRetention::None)
+    );
+    apply_setting_cycle("cache_retention", &mut session, &mut state).unwrap();
+    assert_eq!(
+        session.settings.cache_retention,
+        Some(mehh_ai::CacheRetention::Short)
+    );
+
+    // Tab autocomplete exposes cache_retention key and marks current value via real editor pipeline.
+    let mut editor = Editor::new();
+    editor.set_text("/settings ");
+    super::update_autocomplete_with_context(&mut editor, "/settings ", &dir, Some(&session), None);
+    let key_ac = editor.autocomplete.as_ref().expect("/settings key popup");
+    assert!(key_ac.items.iter().any(|i| i.label == "cache_retention"));
+
+    editor.set_text("/settings cache_retention ");
+    super::update_autocomplete_with_context(
+        &mut editor,
+        "/settings cache_retention ",
+        &dir,
+        Some(&session),
+        None,
+    );
+    let val_ac = editor
+        .autocomplete
+        .as_ref()
+        .expect("/settings cache_retention popup");
+    assert_eq!(val_ac.items.len(), 3);
+    assert!(val_ac.items.iter().any(|i| {
+        i.id == "short"
+            && i.description
+                .as_deref()
+                .is_some_and(|d| d.contains("(current)"))
+    }));
+
+    assert_eq!(
+        handle_slash_command("/settings cache_retention long", &mut session, &mut state, None, false)
+            .await,
+        SlashCommandOutcome::Handled
+    );
+    assert_eq!(
+        session.settings.cache_retention,
+        Some(mehh_ai::CacheRetention::Long)
+    );
+
+    persist_settings(
+        &session.settings,
+        "cache_retention",
+        state.settings_file.as_deref(),
+    )
+    .unwrap();
+    let persisted = SettingsManager::load_file(&settings_file).unwrap();
+    assert_eq!(persisted.cache_retention, Some(mehh_ai::CacheRetention::Long));
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
 async fn test_slash_command_tree_fork_and_clone() {
     let mut session = make_test_session();
     let mut state = make_test_state();
@@ -6690,4 +6817,512 @@ async fn test_windows_multiline_paste_burst_does_not_auto_submit_and_respects_mo
         Some("sk-or-v1-test123456789")
     );
     assert_eq!(editor.text(), "");
+}
+
+#[tokio::test]
+async fn session_command_reports_cache_hit_percentage_and_handles_zero_tokens() {
+    let mut session = make_test_session();
+    let mut state = make_test_state();
+
+    // 1. Empty session: zero tokens must report 0.0% without NaN.
+    handle_slash_command("/session", &mut session, &mut state, None, false).await;
+    let empty_out = match state.items.last() {
+        Some(TranscriptItem::System(s)) => s.clone(),
+        other => panic!("expected system item for empty /session, got {other:?}"),
+    };
+    assert!(
+        empty_out.contains("Estimated Context Tokens:"),
+        "empty /session output missing context tokens: {empty_out}"
+    );
+    assert!(
+        empty_out.contains("Cache: 0 read, 0 write (0.0% hit)"),
+        "empty /session output missing zero-safe cache line: {empty_out}"
+    );
+    assert!(!empty_out.contains("NaN"), "unexpected NaN: {empty_out}");
+
+    // 2. Two assistant entries with cache usage -> cumulative tokens & 76.2% cache hit.
+    let mut msg1 = mehh_ai::faux_assistant_message("step 1");
+    msg1.usage = Usage {
+        input: 200,
+        output: 50,
+        cache_read: 600,
+        cache_write: 100,
+        ..Default::default()
+    };
+    session
+        .session_mut()
+        .append_message(Message::Assistant(msg1))
+        .unwrap();
+
+    let mut msg2 = mehh_ai::faux_assistant_message("step 2");
+    msg2.usage = Usage {
+        input: 200,
+        output: 75,
+        cache_read: 1000,
+        cache_write: 0,
+        ..Default::default()
+    };
+    let second_id = session
+        .session_mut()
+        .append_message(Message::Assistant(msg2))
+        .unwrap();
+
+    handle_slash_command("/session", &mut session, &mut state, None, false).await;
+    let used_out = match state.items.last() {
+        Some(TranscriptItem::System(s)) => s.clone(),
+        other => panic!("expected system item for /session, got {other:?}"),
+    };
+    assert!(
+        used_out.contains("Estimated Context Tokens:"),
+        "used /session missing context tokens: {used_out}"
+    );
+    assert!(
+        used_out.contains("Tokens: 2100 in / 125 out"),
+        "used /session missing token summary: {used_out}"
+    );
+    assert!(
+        used_out.contains("Cache: 1600 read, 100 write (76.2% hit)"),
+        "used /session missing cache summary: {used_out}"
+    );
+
+    // 3. After Compaction entry on active path, telemetry stays visible.
+    session
+        .session_mut()
+        .append_entry(SessionEntryKind::Compaction {
+            summary: "summary".to_string(),
+            first_kept_entry_id: second_id,
+            tokens_before: 2100,
+        })
+        .unwrap();
+
+    handle_slash_command("/session", &mut session, &mut state, None, false).await;
+    let post_compact_out = match state.items.last() {
+        Some(TranscriptItem::System(s)) => s.clone(),
+        other => panic!("expected system item post-compaction, got {other:?}"),
+    };
+    assert!(
+        post_compact_out.contains("Cache: 1600 read, 100 write (76.2% hit)"),
+        "post-compaction /session must preserve active-path cache telemetry: {post_compact_out}"
+    );
+
+    // 4. Separate SessionEntryKind::Usage entry is also folded into cumulative totals.
+    session
+        .session_mut()
+        .append_usage(
+            Some("compaction".to_string()),
+            Some("faux".to_string()),
+            Some("test-model".to_string()),
+            Usage {
+                input: 100,
+                output: 25,
+                cache_read: 800,
+                cache_write: 0,
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+    // Totals: input = 500, output = 150, cache_read = 2400, cache_write = 100 => total_input = 3000, hit = 80.0%.
+    handle_slash_command("/session", &mut session, &mut state, None, false).await;
+    let with_usage_out = match state.items.last() {
+        Some(TranscriptItem::System(s)) => s.clone(),
+        other => panic!("expected system item with SessionEntryKind::Usage, got {other:?}"),
+    };
+    assert!(
+        with_usage_out.contains("Tokens: 3000 in / 150 out"),
+        "expected Tokens: 3000 in / 150 out, got: {with_usage_out}"
+    );
+    assert!(
+        with_usage_out.contains("Cache: 2400 read, 100 write (80.0% hit)"),
+        "expected 80.0% hit including Usage entry, got: {with_usage_out}"
+    );
+}
+
+#[tokio::test]
+async fn working_checklist_stripped_from_resume_transcript_tree_and_session_summary() {
+    struct CleanSessionDir(PathBuf);
+    impl Drop for CleanSessionDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let dir = crate::TempTestDir::new("moim_display_strip");
+    let _cleanup = CleanSessionDir(crate::session::session_dir_for_cwd(dir.path()).unwrap());
+
+    let mut sm = SessionManager::create_default_file(dir.path()).unwrap();
+    let wire_text = "Fix bug #42\n\n<working_checklist>\nActive tasks:\n[ ] #1 Do work (pending)\n</working_checklist>";
+    sm.append_message(Message::User(mehh_ai::UserMessage {
+        content: mehh_ai::UserContent::Text(wire_text.to_string()),
+        timestamp: mehh_ai::now_ms(),
+    }))
+    .unwrap();
+    // Also test image-only prompt with appended <working_checklist>.
+    sm.append_message(Message::User(mehh_ai::UserMessage {
+        content: mehh_ai::UserContent::Blocks(vec![
+            mehh_ai::UserContentBlock::Image(mehh_ai::ImageContent {
+                data: "AA==".to_string(),
+                mime_type: "image/png".to_string(),
+            }),
+            mehh_ai::UserContentBlock::Text(mehh_ai::TextContent {
+                text: "\n\n<working_checklist>\nActive tasks:\n[ ] #1 Do work (pending)\n</working_checklist>".to_string(),
+                text_signature: None,
+            }),
+        ]),
+        timestamp: mehh_ai::now_ms(),
+    }))
+    .unwrap();
+
+    // 1. Wire bytes in SessionManager remain 100% intact for KV cache fidelity.
+    let ctx_msgs = sm.build_context_messages();
+    match &ctx_msgs[0] {
+        Message::User(u) => assert_eq!(u.content.text(), wire_text),
+        other => panic!("expected User, got {other:?}"),
+    }
+
+    // 2. /tree labels strip XML and label image-only + checklist prompt cleanly as "User".
+    let tree = sm.build_tree();
+    assert_eq!(tree[0].label, "User: Fix bug #42");
+    assert_eq!(tree[1].label, "User");
+
+    // 3. list_sessions summary first_prompt strips XML and does not overwrite "Fix bug #42" with XML.
+    let summaries = crate::session::list_sessions(dir.path()).unwrap();
+    assert_eq!(summaries.len(), 1);
+    assert_eq!(summaries[0].first_prompt.as_deref(), Some("Fix bug #42"));
+
+    // 4. Transcript replay (rebuild_transcript_items) strips XML via real replay pipeline.
+    let session = AgentSession::new_with_trust(
+        dir.path().to_path_buf(),
+        make_test_session().model,
+        Arc::new(mehh_ai::FauxProvider::new()),
+        sm,
+        Settings::default(),
+        false,
+    );
+    let items = rebuild_transcript_items(&session);
+    match &items[0] {
+        TranscriptItem::User(s) => {
+            assert_eq!(s, "Fix bug #42");
+            assert!(!s.contains("<working_checklist>"));
+        }
+        other => panic!("expected TranscriptItem::User, got {other:?}"),
+    }
+    match &items[1] {
+        TranscriptItem::User(s) => assert_eq!(s, ""),
+        other => panic!("expected TranscriptItem::User, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn slash_undo_reverts_last_edit_handles_force_busy_chat_and_clears_on_session_reset() {
+    let dir = crate::TempTestDir::new("slash_undo_e2e");
+    let existing_path = dir.path().join("existing.txt");
+    let added_path = dir.path().join("added.txt");
+    std::fs::write(&existing_path, "before line\n").unwrap();
+
+    let model = make_test_session().model;
+    let mut session = AgentSession::new(
+        dir.path().to_path_buf(),
+        model,
+        Arc::new(mehh_ai::FauxProvider::new()),
+        SessionManager::in_memory(dir.path()),
+        Settings::default(),
+    );
+    let mut state = make_test_state();
+
+    // 1. Both apply_patch and undo_edit exist by default and share session.undo_store().
+    let patch_tool = session
+        .tools()
+        .iter()
+        .find(|t| t.name() == "apply_patch")
+        .expect("apply_patch registered by default")
+        .clone();
+    assert!(session.tools().iter().any(|t| t.name() == "undo_edit"));
+
+    let patch_args = serde_json::json!({
+        "patch": "*** Begin Patch\n*** Add File: added.txt\n+created\n*** Update File: existing.txt\n@@\n-before line\n+after line\n*** End Patch\n"
+    });
+    patch_tool
+        .execute(
+            "tc_patch_1",
+            patch_args.as_object().unwrap().clone(),
+            CancellationToken::new(),
+            None,
+        )
+        .await
+        .expect("apply_patch succeeds");
+    assert!(session.undo_store().has_transaction());
+    assert!(added_path.exists());
+    assert_eq!(std::fs::read_to_string(&existing_path).unwrap(), "after line\n");
+
+    // 2. Invalid arguments reject cleanly without touching undo_store or files.
+    assert_eq!(
+        handle_slash_command("/undo --bad", &mut session, &mut state, None, false).await,
+        SlashCommandOutcome::Handled
+    );
+    let Some(TranscriptItem::System(msg)) = state.items.last() else {
+        panic!("expected Usage notice");
+    };
+    assert!(msg.contains("Usage: /undo [--force]"), "got: {msg}");
+    assert!(session.undo_store().has_transaction());
+
+    // 3. Busy state refuses /undo cleanly (both direct handle_slash_command and queue_busy_submission).
+    state.is_busy = true;
+    handle_slash_command("/undo", &mut session, &mut state, None, false).await;
+    state.is_busy = false;
+    let Some(TranscriptItem::System(msg)) = state.items.last() else {
+        panic!("expected busy refusal");
+    };
+    assert!(msg.contains("while a turn is running"), "got: {msg}");
+    assert!(session.undo_store().has_transaction());
+
+    for busy_cmd in ["/undo", "/UNDO --force", "/follow-up /undo"] {
+        let items_before = state.items.len();
+        queue_busy_submission(busy_cmd, false, &session, &mut state);
+        assert_eq!(session.pending_steering_count(), 0);
+        assert_eq!(session.pending_follow_up_count(), 0);
+        assert_eq!(state.items.len(), items_before + 1);
+        let Some(TranscriptItem::System(msg)) = state.items.last() else {
+            panic!("expected busy local refusal for {busy_cmd}");
+        };
+        assert!(msg.contains("Cannot run /undo while a turn is running"), "got: {msg}");
+    }
+
+    // 4. PermissionMode::Chat refuses /undo cleanly.
+    session
+        .inspection_manager
+        .set_mode(crate::tool_inspection::PermissionMode::Chat)
+        .await;
+    handle_slash_command("/undo", &mut session, &mut state, None, false).await;
+    let Some(TranscriptItem::System(msg)) = state.items.last() else {
+        panic!("expected chat refusal");
+    };
+    assert!(msg.contains("chat"), "got: {msg}");
+    assert!(session.undo_store().has_transaction());
+    session
+        .inspection_manager
+        .set_mode(crate::tool_inspection::PermissionMode::Auto)
+        .await;
+
+    // 5. External drift blocks /undo without --force, then /undo --force reverts and clears tx.
+    std::fs::write(&existing_path, "drifted externally\n").unwrap();
+    handle_slash_command("/undo", &mut session, &mut state, None, false).await;
+    let Some(TranscriptItem::System(msg)) = state.items.last() else {
+        panic!("expected drift refusal");
+    };
+    assert!(msg.contains("--force"), "expected --force tip, got: {msg}");
+    assert!(session.undo_store().has_transaction());
+    assert!(added_path.exists());
+
+    handle_slash_command("/undo --force", &mut session, &mut state, None, false).await;
+    let Some(TranscriptItem::System(msg)) = state.items.last() else {
+        panic!("expected undo report");
+    };
+    assert!(msg.contains("Reverted transaction"), "got: {msg}");
+    assert!(!added_path.exists(), "added.txt must be deleted on /undo --force");
+    assert_eq!(std::fs::read_to_string(&existing_path).unwrap(), "before line\n");
+    assert!(!session.undo_store().has_transaction());
+
+    // 6. Autocomplete offers `--force` for `/undo ` and `/UNDO `.
+    let mut editor = mehh_tui::Editor::new();
+    for cmd_prefix in ["/undo ", "/UNDO "] {
+        editor.set_text(cmd_prefix);
+        update_autocomplete_with_cwd(&mut editor, cmd_prefix, dir.path());
+        assert!(
+            editor
+                .autocomplete
+                .as_ref()
+                .is_some_and(|ac| ac.items.iter().any(|item| item.id == "--force")),
+            "{cmd_prefix:?} autocomplete must suggest --force"
+        );
+    }
+
+    // 7. Prepare a saved session file for /import and SelectorKind::Resume reset tests.
+    let saved_path = dir.path().join("saved_session.jsonl");
+    SessionManager::open_file(&saved_path, dir.path()).unwrap();
+
+    // 7a. /new clears undo_store.
+    patch_tool
+        .execute(
+            "tc_patch_new",
+            serde_json::json!({ "patch": "*** Begin Patch\n*** Add File: reset_new.txt\n+1\n*** End Patch\n" })
+                .as_object()
+                .unwrap()
+                .clone(),
+            CancellationToken::new(),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(session.undo_store().has_transaction());
+    assert!(session.undo_store().has_snapshot(&dir.path().join("reset_new.txt")));
+    handle_slash_command("/new", &mut session, &mut state, None, false).await;
+    assert!(!session.undo_store().has_transaction());
+    assert!(!session.undo_store().has_snapshot(&dir.path().join("reset_new.txt")));
+
+    // 7b. /import clears undo_store.
+    patch_tool
+        .execute(
+            "tc_patch_import",
+            serde_json::json!({ "patch": "*** Begin Patch\n*** Add File: reset_imp.txt\n+2\n*** End Patch\n" })
+                .as_object()
+                .unwrap()
+                .clone(),
+            CancellationToken::new(),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(session.undo_store().has_transaction());
+    handle_slash_command(
+        &format!("/import {}", saved_path.display()),
+        &mut session,
+        &mut state,
+        None,
+        false,
+    )
+    .await;
+    assert!(!session.undo_store().has_transaction());
+    assert!(!session.undo_store().has_snapshot(&dir.path().join("reset_imp.txt")));
+
+    // 7c. SelectorKind::Resume confirmation clears undo_store.
+    patch_tool
+        .execute(
+            "tc_patch_resume",
+            serde_json::json!({ "patch": "*** Begin Patch\n*** Add File: reset_res.txt\n+3\n*** End Patch\n" })
+                .as_object()
+                .unwrap()
+                .clone(),
+            CancellationToken::new(),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(session.undo_store().has_transaction());
+    let (agent_tx, _agent_rx) = tokio::sync::mpsc::unbounded_channel::<AgentSignal>();
+    let kb = Keybindings::default_bindings();
+    state.open_modal(Selector {
+        kind: SelectorKind::Resume,
+        list: SelectList::new(
+            vec![SelectItem::new(
+                saved_path.display().to_string(),
+                "Saved Session",
+            )],
+            5,
+        ),
+        settings_list: None,
+    });
+    let _ = handle_non_approval_selector_key("enter", &kb, &mut session, &mut state, &agent_tx)
+        .await;
+    assert!(!session.undo_store().has_transaction());
+    assert!(!session.undo_store().has_snapshot(&dir.path().join("reset_res.txt")));
+}
+
+#[test]
+fn apply_agent_event_formats_apply_patch_and_undo_edit_args_summary() {
+    let mut state = make_test_state();
+
+    apply_agent_event(
+        &mut state,
+        &AgentEvent::ToolExecutionStart {
+            tool_call_id: "c1".into(),
+            tool_name: "apply_patch".into(),
+            args: serde_json::json!({
+                "patch": "*** Begin Patch\n*** Update File: old.rs\n*** Move to: new.rs\n@@\n-a\n+b\n*** End Patch\n"
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        },
+    );
+    apply_agent_event(
+        &mut state,
+        &AgentEvent::ToolExecutionStart {
+            tool_call_id: "c2".into(),
+            tool_name: "apply_patch".into(),
+            args: serde_json::json!({
+                "patch": "*** Begin Patch\n*** Add File: first.rs\n+x\n*** Update File: second.rs\n@@\n-y\n+z\n*** Delete File: third.rs\n*** End Patch\n"
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        },
+    );
+    apply_agent_event(
+        &mut state,
+        &AgentEvent::ToolExecutionStart {
+            tool_call_id: "c3".into(),
+            tool_name: "apply_patch".into(),
+            args: serde_json::json!({ "patch": "not a patch" })
+                .as_object()
+                .unwrap()
+                .clone(),
+        },
+    );
+    apply_agent_event(
+        &mut state,
+        &AgentEvent::ToolExecutionStart {
+            tool_call_id: "c4".into(),
+            tool_name: "undo_edit".into(),
+            args: serde_json::Map::new(),
+        },
+    );
+    apply_agent_event(
+        &mut state,
+        &AgentEvent::ToolExecutionStart {
+            tool_call_id: "c5".into(),
+            tool_name: "undo_edit".into(),
+            args: serde_json::json!({ "force": true }).as_object().unwrap().clone(),
+        },
+    );
+    apply_agent_event(
+        &mut state,
+        &AgentEvent::ToolExecutionStart {
+            tool_call_id: "c6".into(),
+            tool_name: "undo_edit".into(),
+            args: serde_json::json!({ "path": "x.rs" }).as_object().unwrap().clone(),
+        },
+    );
+    for (idx, bad_args) in [
+        serde_json::json!({ "scope": "file" }),
+        serde_json::json!({ "scope": "last_tx", "path": "x.rs" }),
+        serde_json::json!({ "path": "   " }),
+        serde_json::json!({ "force": "yes" }),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        apply_agent_event(
+            &mut state,
+            &AgentEvent::ToolExecutionStart {
+                tool_call_id: format!("c_bad_{idx}"),
+                tool_name: "undo_edit".into(),
+                args: bad_args.as_object().unwrap().clone(),
+            },
+        );
+    }
+
+    let summaries: Vec<String> = state
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            TranscriptItem::ToolCall { args_summary, .. } => Some(args_summary.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        summaries,
+        vec![
+            "old.rs -> new.rs",
+            "first.rs (+2 more)",
+            "<invalid patch>",
+            "last_tx",
+            "last_tx --force",
+            "x.rs",
+            "<invalid undo_edit args>",
+            "<invalid undo_edit args>",
+            "<invalid undo_edit args>",
+            "<invalid undo_edit args>",
+        ]
+    );
 }

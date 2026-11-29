@@ -402,6 +402,7 @@ where
                 Ok(_) => {
                     session.clear_queues();
                     session.todo_state.write().await.clear();
+                    session.undo_store.clear();
                     output.send_success(id, "new_session", None).await?;
                 }
                 Err(e) => {
@@ -715,6 +716,7 @@ where
                                 session.session = opened;
                                 session.clear_queues();
                                 session.todo_state.write().await.clear();
+                                session.undo_store.clear();
                                 output
                                     .send_success(
                                         id,

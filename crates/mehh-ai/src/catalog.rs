@@ -1,4 +1,4 @@
-use crate::types::{Model, ModelCost};
+use crate::types::{Model, ModelCompat, ModelCost};
 
 static BUILTIN_MODELS: std::sync::LazyLock<Vec<Model>> =
     std::sync::LazyLock::new(build_builtin_models);
@@ -130,6 +130,10 @@ fn build_builtin_models() -> Vec<Model> {
             context_window: 128_000,
             max_tokens: 16_384,
             headers: None,
+            compat: Some(ModelCompat {
+                supports_long_cache_retention: Some(true),
+                ..Default::default()
+            }),
             ..Default::default()
         },
         Model {
@@ -149,6 +153,10 @@ fn build_builtin_models() -> Vec<Model> {
             context_window: 128_000,
             max_tokens: 16_384,
             headers: None,
+            compat: Some(ModelCompat {
+                supports_long_cache_retention: Some(true),
+                ..Default::default()
+            }),
             ..Default::default()
         },
         Model {
@@ -206,6 +214,10 @@ fn build_builtin_models() -> Vec<Model> {
             context_window: 256_000,
             max_tokens: 32_768,
             headers: None,
+            compat: Some(ModelCompat {
+                supports_long_cache_retention: Some(true),
+                ..Default::default()
+            }),
             ..Default::default()
         },
         Model {
@@ -225,6 +237,10 @@ fn build_builtin_models() -> Vec<Model> {
             context_window: 128_000,
             max_tokens: 16_384,
             headers: None,
+            compat: Some(ModelCompat {
+                supports_long_cache_retention: Some(true),
+                ..Default::default()
+            }),
             ..Default::default()
         },
 
@@ -246,6 +262,10 @@ fn build_builtin_models() -> Vec<Model> {
             context_window: 128_000,
             max_tokens: 16_384,
             headers: None,
+            compat: Some(ModelCompat {
+                supports_long_cache_retention: Some(true),
+                ..Default::default()
+            }),
             ..Default::default()
         },
         Model {

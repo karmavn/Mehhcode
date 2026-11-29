@@ -118,6 +118,42 @@ pub struct BeforeToolCallContext {
 /// Injected after validation so tools can revalidate the exact target at write time.
 pub const INSPECTED_TARGET_ARG: &str = "__mehh_inspected_target";
 
+/// Reserved tool argument used to pass multiple path targets approved by a
+/// security inspector (e.g., for `apply_patch` or transactional `undo_edit`).
+/// Serialized as a JSON object mapping logical path/key -> resolved target string.
+pub const INSPECTED_TARGETS_ARG: &str = "__mehh_inspected_targets";
+
+/// Removes all internal security-inspector target arguments from `args`.
+pub fn strip_inspected_target_args(args: &mut serde_json::Map<String, serde_json::Value>) {
+    args.remove(INSPECTED_TARGET_ARG);
+    args.remove(INSPECTED_TARGETS_ARG);
+}
+
+/// Binds inspector-approved single and/or multi-path targets into `args`.
+/// Preserves `Some(empty_map)` as `{}` so fail-closed tools distinguish it from `None`.
+pub fn bind_inspected_target_args(
+    args: &mut serde_json::Map<String, serde_json::Value>,
+    single: Option<PathBuf>,
+    multi: Option<std::collections::HashMap<String, PathBuf>>,
+) {
+    if let Some(target) = single {
+        args.insert(
+            INSPECTED_TARGET_ARG.to_string(),
+            serde_json::Value::String(target.to_string_lossy().into_owned()),
+        );
+    }
+    if let Some(targets) = multi {
+        let map: serde_json::Map<String, serde_json::Value> = targets
+            .into_iter()
+            .map(|(k, v)| (k, serde_json::Value::String(v.to_string_lossy().into_owned())))
+            .collect();
+        args.insert(
+            INSPECTED_TARGETS_ARG.to_string(),
+            serde_json::Value::Object(map),
+        );
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct BeforeToolCallResult {
     pub block: bool,
@@ -125,6 +161,9 @@ pub struct BeforeToolCallResult {
     pub terminate: bool,
     /// Canonical target approved by the inspector for a path-bearing tool.
     pub approved_path: Option<PathBuf>,
+    /// Multi-path canonical targets approved by the inspector (e.g., `apply_patch`, transactional `undo_edit`).
+    /// `Some(empty_map)` is preserved as `{}` so tools fail closed when an inspector approved zero targets.
+    pub approved_paths: Option<std::collections::HashMap<String, PathBuf>>,
     /// Optional structured metadata propagated onto the blocked `ToolResultMessage.details`.
     pub details: Option<serde_json::Value>,
 }

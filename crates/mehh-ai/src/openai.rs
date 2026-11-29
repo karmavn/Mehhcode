@@ -71,15 +71,20 @@ fn insert_custom_headers(
     Ok(())
 }
 
+pub(crate) const DEFAULT_OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
+
 fn openai_chat_completions_url(base_url: &str) -> String {
-    const DEFAULT_BASE: &str = "https://api.openai.com/v1";
-    let path = crate::http_safety::normalized_endpoint_path(base_url, DEFAULT_BASE);
+    let path = crate::http_safety::normalized_endpoint_path(base_url, DEFAULT_OPENAI_BASE_URL);
     let extra: &[&str] = if path.ends_with("/chat/completions") {
         &[]
     } else {
         &["chat", "completions"]
     };
-    crate::http_safety::append_endpoint_segments_preserving_query(base_url, DEFAULT_BASE, extra)
+    crate::http_safety::append_endpoint_segments_preserving_query(
+        base_url,
+        DEFAULT_OPENAI_BASE_URL,
+        extra,
+    )
 }
 
 #[async_trait::async_trait]
@@ -334,6 +339,84 @@ fn supports_reasoning_effort(model: &Model) -> bool {
         || provider.eq_ignore_ascii_case("azure")
         || provider.eq_ignore_ascii_case("azure-openai-responses")
         || provider.eq_ignore_ascii_case("github-copilot")
+}
+
+fn is_official_openai_provider(provider: &str) -> bool {
+    let p = provider.trim();
+    p.eq_ignore_ascii_case("openai")
+        || p.eq_ignore_ascii_case("openai-responses")
+        || p.eq_ignore_ascii_case("openai-codex")
+        || p.eq_ignore_ascii_case("openai-chatgpt")
+}
+
+fn is_openai_24h_cache_model(model_id: &str) -> bool {
+    let id = model_id.trim().to_ascii_lowercase();
+    let bare = id.rsplit('/').next().unwrap_or(&id);
+    bare == "gpt-4.1"
+        || bare.starts_with("gpt-4.1-")
+        || bare == "gpt-5"
+        || bare.starts_with("gpt-5-")
+        || bare.starts_with("gpt-5.")
+        || bare == "codex"
+        || bare.starts_with("codex-")
+}
+
+/// Inserts host- and compat-gated `prompt_cache_key` / `prompt_cache_retention` parameters
+/// into OpenAI Chat Completions and Responses API requests.
+pub(crate) fn apply_openai_cache_params(
+    req_map: &mut serde_json::Map<String, serde_json::Value>,
+    model: &Model,
+    options: &StreamOptions,
+    default_base: &str,
+) {
+    let retention = resolve_cache_retention(options.cache_retention);
+    if retention == CacheRetention::None {
+        return;
+    }
+
+    let raw_base = model.base_url.trim();
+    let effective_base = if raw_base.is_empty() {
+        default_base
+    } else {
+        raw_base
+    };
+    let host = reqwest::Url::parse(effective_base)
+        .ok()
+        .and_then(|u| crate::http_safety::normalized_url_host(&u));
+    let is_official_host = host.as_deref() == Some("api.openai.com");
+    let cache_key_allowed = model
+        .compat
+        .as_ref()
+        .and_then(|c| c.supports_prompt_cache_key)
+        .unwrap_or_else(|| is_official_openai_provider(&model.provider) && is_official_host);
+
+    if !cache_key_allowed {
+        return;
+    }
+
+    if let Some(raw_session_id) = options.session_id.as_deref() {
+        let cache_key = derive_prompt_cache_key(raw_session_id);
+        if !cache_key.is_empty() {
+            req_map.insert(
+                "prompt_cache_key".to_string(),
+                serde_json::Value::String(cache_key),
+            );
+        }
+    }
+
+    if retention == CacheRetention::Long {
+        let supports_long = model
+            .compat
+            .as_ref()
+            .and_then(|c| c.supports_long_cache_retention)
+            .unwrap_or_else(|| is_official_host && is_openai_24h_cache_model(&model.id));
+        if supports_long {
+            req_map.insert(
+                "prompt_cache_retention".to_string(),
+                serde_json::Value::String("24h".to_string()),
+            );
+        }
+    }
 }
 
 pub fn build_openai_request(
@@ -609,6 +692,8 @@ pub fn build_openai_request(
             }
         }
     }
+
+    apply_openai_cache_params(&mut req_map, model, options, DEFAULT_OPENAI_BASE_URL);
 
     serde_json::Value::Object(req_map)
 }
@@ -2163,5 +2248,193 @@ mod tests {
         });
         let req_disabled = build_openai_request(&model, &Context::default(), &opts);
         assert!(req_disabled.get("temperature").is_none());
+    }
+
+    #[test]
+    fn openai_chat_and_responses_gate_cache_params_by_host_provider_and_model() {
+        for id in ["gpt-5", "gpt-4.1", "gpt-4.1-mini", "codex"] {
+            let model = crate::catalog::resolve_model("openai", Some(id)).expect(id);
+            let opts = StreamOptions {
+                session_id: Some("sess-chat-1".to_string()),
+                cache_retention: Some(CacheRetention::Long),
+                ..Default::default()
+            };
+            let req = build_openai_request(&model, &Context::default(), &opts);
+            assert_eq!(req["prompt_cache_key"], "sess-chat-1", "model={id}");
+            assert_eq!(req["prompt_cache_retention"], "24h", "model={id}");
+        }
+
+        // Non-24h builtin (gpt-4o) emits key only, not 24h retention.
+        let gpt4o = test_model();
+        let req_4o = build_openai_request(
+            &gpt4o,
+            &Context::default(),
+            &StreamOptions {
+                session_id: Some("sess-4o".to_string()),
+                cache_retention: Some(CacheRetention::Long),
+                ..Default::default()
+            },
+        );
+        assert_eq!(req_4o["prompt_cache_key"], "sess-4o");
+        assert!(req_4o.get("prompt_cache_retention").is_none());
+
+        // Custom/discovered gpt-5.1-codex on openai-codex with empty base_url gets both.
+        let codex_oauth = Model {
+            id: "gpt-5.1-codex".to_string(),
+            api: "openai-completions".to_string(),
+            provider: "openai-codex".to_string(),
+            base_url: String::new(),
+            ..Default::default()
+        };
+        let req_oauth = build_openai_request(
+            &codex_oauth,
+            &Context::default(),
+            &StreamOptions {
+                session_id: Some("sess-oauth".to_string()),
+                cache_retention: Some(CacheRetention::Long),
+                ..Default::default()
+            },
+        );
+        assert_eq!(req_oauth["prompt_cache_key"], "sess-oauth");
+        assert_eq!(req_oauth["prompt_cache_retention"], "24h");
+
+        // CacheRetention::None suppresses both fields.
+        let req_none = build_openai_request(
+            &codex_oauth,
+            &Context::default(),
+            &StreamOptions {
+                session_id: Some("sess-oauth".to_string()),
+                cache_retention: Some(CacheRetention::None),
+                ..Default::default()
+            },
+        );
+        assert!(req_none.get("prompt_cache_key").is_none());
+        assert!(req_none.get("prompt_cache_retention").is_none());
+
+        // Third-party & local proxy endpoints skip both unless explicitly opted in.
+        for (provider, base_url) in [
+            ("groq", "https://api.groq.com/openai/v1"),
+            ("openrouter", "https://openrouter.ai/api/v1"),
+            ("openai", "http://localhost:11434/v1"),
+        ] {
+            let third_party = Model {
+                id: "gpt-5".to_string(),
+                api: "openai-completions".to_string(),
+                provider: provider.to_string(),
+                base_url: base_url.to_string(),
+                ..Default::default()
+            };
+            let req = build_openai_request(
+                &third_party,
+                &Context::default(),
+                &StreamOptions {
+                    session_id: Some("sess-proxy".to_string()),
+                    cache_retention: Some(CacheRetention::Long),
+                    ..Default::default()
+                },
+            );
+            assert!(
+                req.get("prompt_cache_key").is_none(),
+                "must omit prompt_cache_key for {provider} ({base_url})"
+            );
+            assert!(
+                req.get("prompt_cache_retention").is_none(),
+                "must omit prompt_cache_retention for {provider} ({base_url})"
+            );
+        }
+
+        // Explicit ModelCompat opt-in overrides custom host restriction; explicit false suppresses.
+        let opted_in_proxy = Model {
+            id: "custom-model".to_string(),
+            api: "openai-completions".to_string(),
+            provider: "openai".to_string(),
+            base_url: "https://proxy.example.com/v1".to_string(),
+            compat: Some(ModelCompat {
+                supports_prompt_cache_key: Some(true),
+                supports_long_cache_retention: Some(true),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let req_opt_in = build_openai_request(
+            &opted_in_proxy,
+            &Context::default(),
+            &StreamOptions {
+                session_id: Some("sess-opt-in".to_string()),
+                cache_retention: Some(CacheRetention::Long),
+                ..Default::default()
+            },
+        );
+        assert_eq!(req_opt_in["prompt_cache_key"], "sess-opt-in");
+        assert_eq!(req_opt_in["prompt_cache_retention"], "24h");
+
+        let opted_out_official = Model {
+            compat: Some(ModelCompat {
+                supports_prompt_cache_key: Some(false),
+                ..Default::default()
+            }),
+            ..gpt4o
+        };
+        let req_opt_out = build_openai_request(
+            &opted_out_official,
+            &Context::default(),
+            &StreamOptions {
+                session_id: Some("sess-opt-out".to_string()),
+                cache_retention: Some(CacheRetention::Short),
+                ..Default::default()
+            },
+        );
+        assert!(req_opt_out.get("prompt_cache_key").is_none());
+
+        // session_id = None with CacheRetention::Long still emits prompt_cache_retention: "24h".
+        let gpt5 = crate::catalog::resolve_model("openai", Some("gpt-5")).expect("gpt-5");
+        let req_no_sid = build_openai_request(
+            &gpt5,
+            &Context::default(),
+            &StreamOptions {
+                session_id: None,
+                cache_retention: Some(CacheRetention::Long),
+                ..Default::default()
+            },
+        );
+        assert!(req_no_sid.get("prompt_cache_key").is_none());
+        assert_eq!(req_no_sid["prompt_cache_retention"], "24h");
+
+        // CacheRetention::Short on gpt-5 emits prompt_cache_key without 24h retention.
+        let req_short = build_openai_request(
+            &gpt5,
+            &Context::default(),
+            &StreamOptions {
+                session_id: Some("sess-short".to_string()),
+                cache_retention: Some(CacheRetention::Short),
+                ..Default::default()
+            },
+        );
+        assert_eq!(req_short["prompt_cache_key"], "sess-short");
+        assert!(req_short.get("prompt_cache_retention").is_none());
+
+        // openai-chatgpt provider on official host emits cache params; compat=false suppresses 24h.
+        let chatgpt = Model {
+            id: "gpt-5".to_string(),
+            api: "openai-responses".to_string(),
+            provider: "openai-chatgpt".to_string(),
+            base_url: "https://api.openai.com/v1".to_string(),
+            compat: Some(ModelCompat {
+                supports_long_cache_retention: Some(false),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let req_chatgpt = crate::openai_responses::build_openai_responses_request(
+            &chatgpt,
+            &Context::default(),
+            &StreamOptions {
+                session_id: Some("sess-chatgpt".to_string()),
+                cache_retention: Some(CacheRetention::Long),
+                ..Default::default()
+            },
+        );
+        assert_eq!(req_chatgpt["prompt_cache_key"], "sess-chatgpt");
+        assert!(req_chatgpt.get("prompt_cache_retention").is_none());
     }
 }

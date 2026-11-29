@@ -9,7 +9,7 @@ use mehh_coding_agent::trust::resolve_project_trust_with_override;
 use mehh_coding_agent::{AgentSession, McpManager, PermissionMode, Settings, SettingsManager};
 
 use super::{
-    apply_cli_thinking_override, configure_cli_subagent, resolve_cli_tools_with_web,
+    apply_cli_thinking_override, configure_cli_subagent, resolve_cli_tools_with_web_and_undo,
     resolve_session_manager, select_startup_model,
 };
 
@@ -157,7 +157,12 @@ fn configure_cli_tools_and_flags(
             .settings
             .to_web_config()
             .with_url_policy_checker(agent_session.inspection_manager.clone());
-        let mut cli_tools = resolve_cli_tools_with_web(args, cwd.to_path_buf(), web_cfg)?;
+        let mut cli_tools = resolve_cli_tools_with_web_and_undo(
+            args,
+            cwd.to_path_buf(),
+            web_cfg,
+            agent_session.undo_store(),
+        )?;
         let should_include_todo = if args.no_tools || args.no_builtin_tools || exclude_contains("todo") {
             false
         } else if let Some(ref inc) = args.tools {
@@ -508,5 +513,61 @@ pub(crate) mod tests {
                 "mode {mode_flag} must use MEHH_FAUX_SCRIPT response, got: {assistant_text:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn bootstrap_tools_filter_shares_agent_session_undo_store() {
+        let _lock = ENV_LOCK.lock().await;
+        let script = serde_json::json!([
+            {
+                "tool_calls": [{
+                    "id": "tc_cli_1",
+                    "name": "apply_patch",
+                    "arguments": {
+                        "patch": "*** Begin Patch\n*** Add File: cli_added.txt\n+via_cli\n*** End Patch\n"
+                    }
+                }]
+            },
+            { "text": "PATCH_APPLIED" }
+        ])
+        .to_string();
+        let env = TempEnv::new("cli_shared_undo", Some(&script));
+        let registry = ModelRegistry::builtin_only();
+        let args = CliArgs::try_parse_from([
+            "mehh",
+            "--provider",
+            "faux",
+            "--no-mcp",
+            "--no-session",
+            "--mode",
+            "rpc",
+            "--tools",
+            "read,apply_patch,undo_edit",
+        ])
+        .unwrap();
+
+        let mut boot = bootstrap_session(
+            &args,
+            CliMode::Rpc,
+            None,
+            env.cwd.clone(),
+            &registry,
+            false,
+        )
+        .await
+        .unwrap();
+
+        boot.session.prompt("apply patch", None).await.unwrap();
+        assert!(
+            env.cwd.join("cli_added.txt").exists(),
+            "apply_patch tool must have created cli_added.txt"
+        );
+        assert!(
+            boot.session.undo_store().has_transaction(),
+            "CLI --tools filtered apply_patch must share AgentSession::undo_store()"
+        );
+        let report = boot.session.undo_last_edit(false).await.unwrap();
+        assert_eq!(report.files_reverted.len(), 1);
+        assert!(!env.cwd.join("cli_added.txt").exists());
     }
 }

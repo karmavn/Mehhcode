@@ -73,6 +73,7 @@ pub(super) fn settings_key_autocomplete_items() -> Vec<SelectItem> {
         ("hide_thinking_block", "Thinking blocks (show / hide)"),
         ("steering_mode", "Mid-turn messages (one-at-a-time / all)"),
         ("follow_up_mode", "Follow-up queue (one-at-a-time / all)"),
+        ("cache_retention", "Prompt cache retention (short / long / none)"),
     ]
     .iter()
     .map(|&(key, desc)| SelectItem::new(format!("{key} "), key).with_description(desc))
@@ -156,6 +157,36 @@ pub(super) fn settings_value_autocomplete_items(
             })
             .collect()
         }
+        Some("cache_retention") => {
+            let cur = session.map(|s| mehh_ai::resolve_cache_retention(s.settings.cache_retention));
+            [
+                (
+                    "short",
+                    mehh_ai::CacheRetention::Short,
+                    "Standard ephemeral prompt cache (~5m)",
+                ),
+                (
+                    "long",
+                    mehh_ai::CacheRetention::Long,
+                    "Extended prompt cache retention (~1h / 24h on supported models)",
+                ),
+                (
+                    "none",
+                    mehh_ai::CacheRetention::None,
+                    "Disable explicit prompt cache retention hints",
+                ),
+            ]
+            .iter()
+            .map(|&(val, r, desc)| {
+                let d = if cur == Some(r) {
+                    format!("{desc} (current)")
+                } else {
+                    desc.to_string()
+                };
+                SelectItem::new(val, val).with_description(d)
+            })
+            .collect()
+        }
         _ => Vec::new(),
     }
 }
@@ -177,7 +208,8 @@ pub(super) fn slash_argument_candidates(
     current_theme: Option<&str>,
 ) -> Option<ArgAutocompletePlan> {
     let trimmed_after = after_cmd.trim_start();
-    match cmd {
+    let lower_cmd = cmd.to_ascii_lowercase();
+    match lower_cmd.as_str() {
         "/settings" => {
             if let Some(split_idx) = trimmed_after.find(char::is_whitespace) {
                 let key_tok = &trimmed_after[..split_idx];
@@ -209,7 +241,7 @@ pub(super) fn slash_argument_candidates(
                 })
             }
         }
-        "/mode" | "/thinking" | "/theme" | "/mcp" | "/connect" | "/login" | "/logout" => {
+        "/mode" | "/thinking" | "/theme" | "/mcp" | "/connect" | "/login" | "/logout" | "/undo" => {
             if trimmed_after.chars().any(char::is_whitespace) {
                 return Some(ArgAutocompletePlan {
                     candidates: Vec::new(),
@@ -219,10 +251,14 @@ pub(super) fn slash_argument_candidates(
                 });
             }
             let replace_start = total_chars.saturating_sub(trimmed_after.chars().count());
-            let items = match cmd {
+            let items = match lower_cmd.as_str() {
                 "/mode" => mode_autocomplete_items(session),
                 "/thinking" => thinking_autocomplete_items(session),
                 "/theme" => theme_autocomplete_items(current_theme),
+                "/undo" => vec![
+                    SelectItem::new("--force", "--force")
+                        .with_description("Revert even if files were modified externally"),
+                ],
                 "/mcp" => vec![
                     SelectItem::new("status", "status")
                         .with_description("Show MCP connection and tool counts"),

@@ -10,7 +10,12 @@ use tokio_util::sync::CancellationToken;
 use crate::core::context::{self, PathPolicy};
 use crate::core::fs::{atomic_write_checked, read_file_bounded};
 use crate::core::output::truncate_head;
-use crate::undo_edit::{EditUndoStore, FileSnapshot, UNDO_UNAVAILABLE_WARNING};
+use crate::core::text::{
+    apply_replacements_to_original, closest_line_hint, normalize_crlf_cow, split_bom,
+    MatchedReplacement,
+};
+pub use crate::core::text::normalize_for_fuzzy_match;
+use crate::undo_edit::{EditUndoStore, UNDO_UNAVAILABLE_WARNING};
 
 const MAX_DIFF_BYTES: usize = 64 * 1024;
 const MAX_EDIT_FILE_BYTES: u64 = 50 * 1024 * 1024;
@@ -55,128 +60,7 @@ struct SingleEdit {
 #[derive(Debug, Clone)]
 struct MatchedEdit {
     index: usize,
-    start: usize,
-    end: usize,
-    new_text: String,
-}
-
-fn split_bom(s: &str) -> (&str, &str) {
-    if let Some(stripped) = s.strip_prefix('\u{feff}') {
-        ("\u{feff}", stripped)
-    } else {
-        ("", s)
-    }
-}
-
-fn apply_replacements_to_original(original: &str, replacements: &[MatchedEdit]) -> String {
-    let mut crlf_before = 0usize;
-    let crlf_indices: Vec<usize> = original
-        .match_indices("\r\n")
-        .map(|(idx, _)| idx)
-        .collect();
-    let mut next_crlf_idx = 0usize;
-
-    let mut to_original = |offset: usize| -> usize {
-        while next_crlf_idx < crlf_indices.len() && crlf_indices[next_crlf_idx] - crlf_before < offset {
-            crlf_before += 1;
-            next_crlf_idx += 1;
-        }
-        offset + crlf_before
-    };
-
-    // Find the terminator of the line containing `offset`, ignoring newline
-    // bytes inside string/char literals. A plain `find('\n')` can pick up the
-    // CRLF inside `let s = "\r\n";` and wrongly rewrite new_text to CRLF.
-    let get_line_ending_at = |content: &str, offset: usize| -> &'static str {
-        let line_start = content[..offset].rfind('\n').map_or(0, |pos| pos + 1);
-        let bytes = content.as_bytes();
-        let mut i = line_start;
-        let mut quote: Option<u8> = None;
-        let mut escaped = false;
-
-        while i < bytes.len() {
-            let byte = bytes[i];
-            if let Some(q) = quote {
-                if escaped {
-                    escaped = false;
-                } else if byte == b'\\' {
-                    escaped = true;
-                } else if byte == q {
-                    quote = None;
-                }
-                i += 1;
-                continue;
-            }
-            match byte {
-                b'"' => {
-                    quote = Some(byte);
-                    i += 1;
-                }
-                b'\'' => {
-                    // Closed same-line `'...'` covers Rust char literals ('"', '\'', '\n')
-                    // and JS/Python/SQL/Shell single-quoted strings ('say "hi').
-                    // Unclosed quotes (Rust lifetimes `&'a`, `<'a`, `'static`, labels
-                    // `'outer:`, comments `// don't`) stay literal so they never swallow `\n`.
-                    let is_rust_lifetime_prefix = i > line_start
-                        && matches!(bytes[i - 1], b'&' | b'<');
-                    let mut next_idx = i + 1;
-                    if !is_rust_lifetime_prefix {
-                        let mut j = i + 1;
-                        let mut esc = false;
-                        while j < bytes.len() && bytes[j] != b'\n' {
-                            if esc {
-                                esc = false;
-                            } else if bytes[j] == b'\\' {
-                                esc = true;
-                            } else if bytes[j] == b'\'' {
-                                next_idx = j + 1;
-                                break;
-                            }
-                            j += 1;
-                        }
-                    }
-                    i = next_idx;
-                }
-                b'\n' => {
-                    return if i > line_start && bytes[i - 1] == b'\r' {
-                        "\r\n"
-                    } else {
-                        "\n"
-                    };
-                }
-                _ => i += 1,
-            }
-        }
-
-        // Last line has no terminator: use the file's dominant style.
-        if crlf_indices.is_empty() {
-            return "\n";
-        }
-        let crlf_count = crlf_indices.len();
-        let lf_count = content.as_bytes().iter().filter(|&&b| b == b'\n').count();
-        if crlf_count == lf_count {
-            "\r\n"
-        } else {
-            "\n"
-        }
-    };
-
-    let mut parts = String::with_capacity(original.len());
-    let mut position = 0usize;
-
-    for m in replacements {
-        let start = to_original(m.start);
-        parts.push_str(&original[position..start]);
-        let ending = get_line_ending_at(original, start);
-        if ending == "\n" {
-            parts.push_str(&m.new_text);
-        } else {
-            parts.push_str(&m.new_text.replace('\n', ending));
-        }
-        position = to_original(m.end);
-    }
-    parts.push_str(&original[position..]);
-    parts
+    span: MatchedReplacement,
 }
 
 fn required_string<'a>(
@@ -268,32 +152,6 @@ fn parse_edits(params: &serde_json::Map<String, serde_json::Value>) -> Result<Ve
 
 use crate::file_mutation_queue::with_file_mutation_queue_key;
 
-fn normalize_crlf_cow(s: &str) -> Cow<'_, str> {
-    if s.contains("\r\n") {
-        Cow::Owned(s.replace("\r\n", "\n"))
-    } else {
-        Cow::Borrowed(s)
-    }
-}
-
-const CLOSEST_HINT_MIN_SCORE: f64 = 0.4;
-
-/// Normalizes CRLF line endings and strips trailing horizontal whitespace per line.
-pub fn normalize_for_fuzzy_match(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut first = true;
-    for line in s.split('\n') {
-        let line = line.strip_suffix('\r').unwrap_or(line);
-        let trimmed = line.trim_end_matches([' ', '\t']);
-        if !first {
-            out.push('\n');
-        }
-        first = false;
-        out.push_str(trimmed);
-    }
-    out
-}
-
 fn split_lines_with_offsets(s: &str) -> Vec<(usize, usize, &str)> {
     let mut lines = Vec::new();
     let mut start = 0usize;
@@ -365,79 +223,6 @@ fn find_fuzzy_matches(content: &str, old_norm: &str) -> Vec<(usize, usize)> {
         }
     }
     matches
-}
-
-fn fill_char_bigrams(
-    s: &str,
-    chars: &mut Vec<char>,
-    out: &mut std::collections::HashSet<(char, char)>,
-) {
-    chars.clear();
-    chars.extend(s.chars());
-    out.clear();
-    for w in chars.windows(2) {
-        out.insert((w[0], w[1]));
-    }
-}
-
-fn line_similarity(
-    a: &str,
-    b: &str,
-    a_bigrams: &std::collections::HashSet<(char, char)>,
-    b_chars: &mut Vec<char>,
-    b_bigrams: &mut std::collections::HashSet<(char, char)>,
-) -> f64 {
-    if a.is_empty() || b.is_empty() {
-        return 0.0;
-    }
-    if a == b {
-        return 1.0;
-    }
-    if b.contains(a) || a.contains(b) {
-        let a_len = if a.is_ascii() { a.len() } else { a.chars().count() };
-        let b_len = if b.is_ascii() { b.len() } else { b.chars().count() };
-        let min_len = a_len.min(b_len) as f64;
-        let max_len = a_len.max(b_len) as f64;
-        return (min_len / max_len).max(0.6);
-    }
-    if a_bigrams.is_empty() {
-        return 0.0;
-    }
-    fill_char_bigrams(b, b_chars, b_bigrams);
-    if b_bigrams.is_empty() {
-        return 0.0;
-    }
-    let shared = a_bigrams.intersection(b_bigrams).count() as f64;
-    (2.0 * shared) / ((a_bigrams.len() + b_bigrams.len()) as f64)
-}
-
-fn closest_line_hint(content: &str, old_norm: &str) -> Option<String> {
-    let target = old_norm
-        .lines()
-        .map(str::trim)
-        .find(|l| !l.is_empty())?;
-    let mut target_chars = Vec::new();
-    let mut target_bigrams = std::collections::HashSet::new();
-    fill_char_bigrams(target, &mut target_chars, &mut target_bigrams);
-    let mut b_chars = Vec::new();
-    let mut b_bigrams = std::collections::HashSet::new();
-    let mut best: Option<(usize, f64, &str)> = None;
-    for (idx, line) in content.lines().enumerate() {
-        let candidate = line.trim();
-        if candidate.is_empty() {
-            continue;
-        }
-        let score = line_similarity(target, candidate, &target_bigrams, &mut b_chars, &mut b_bigrams);
-        if score >= CLOSEST_HINT_MIN_SCORE
-            && best.is_none_or(|(_, best_s, _)| score > best_s)
-        {
-            best = Some((idx + 1, score, candidate));
-        }
-    }
-    best.map(|(line_num, _, preview)| {
-        let clipped: String = preview.chars().take(120).collect();
-        format!("Closest match near line {line_num}: `{clipped}`")
-    })
 }
 
 #[async_trait]
@@ -628,17 +413,19 @@ impl AgentTool for EditTool {
 
                 matched_edits.push(MatchedEdit {
                     index: i,
-                    start,
-                    end,
-                    new_text: new_norm,
+                    span: MatchedReplacement {
+                        start,
+                        end,
+                        new_text: new_norm,
+                    },
                 });
             }
 
-            matched_edits.sort_by_key(|m| m.start);
+            matched_edits.sort_by_key(|m| m.span.start);
             for i in 1..matched_edits.len() {
                 let prev = &matched_edits[i - 1];
                 let curr = &matched_edits[i];
-                if prev.end > curr.start {
+                if prev.span.end > curr.span.start {
                     return Err(format!(
                         "edits[{}] and edits[{}] overlap in {}. Merge them into one edit or target disjoint regions.",
                         prev.index, curr.index, path_str
@@ -646,9 +433,12 @@ impl AgentTool for EditTool {
                 }
             }
 
+            let replacements: Vec<MatchedReplacement> =
+                matched_edits.into_iter().map(|m| m.span).collect();
+
             let mut new_normalized = String::with_capacity(normalized_content.len());
             let mut last_idx = 0;
-            for m in &matched_edits {
+            for m in &replacements {
                 new_normalized.push_str(&normalized_content[last_idx..m.start]);
                 new_normalized.push_str(&m.new_text);
                 last_idx = m.end;
@@ -665,7 +455,7 @@ impl AgentTool for EditTool {
             let final_body = if content_is_lf {
                 new_normalized
             } else {
-                apply_replacements_to_original(content, &matched_edits)
+                apply_replacements_to_original(content, &replacements)?
             };
             let final_content = if bom.is_empty() {
                 final_body
@@ -683,17 +473,14 @@ impl AgentTool for EditTool {
             let mut undo_unavailable = false;
             if let Some(ref store) = undo_store {
                 if let Some(bytes) = undo_bytes {
-                    let timestamp_ms = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_millis() as i64)
-                        .unwrap_or(0);
-                    if !store.push_snapshot_with_key(
+                    let post_hash = mehh_ai::sha256_bytes(final_content.as_bytes());
+                    if !store.push_single_file_tx(
                         queue_key.clone(),
-                        FileSnapshot::Existed {
-                            bytes,
-                            timestamp_ms,
-                            target: inspected_target.clone(),
-                        },
+                        full_path.clone(),
+                        inspected_target.clone(),
+                        Some(bytes),
+                        post_hash,
+                        format!("edit {path_str}"),
                     ) {
                         undo_unavailable = true;
                     }
@@ -912,13 +699,12 @@ mod tests {
         let original = "fn foo<'a>(s: &'a str, b: &'a str) {\n    println!(\"{s}\");\n}\n// trailing\r\n";
         let needle = "b: &'a str";
         let start = original.find(needle).unwrap();
-        let replacements = vec![MatchedEdit {
-            index: 0,
+        let replacements = vec![MatchedReplacement {
             start,
             end: start + needle.len(),
             new_text: "b: &'a str,\n    c: &'a str".to_string(),
         }];
-        let out = apply_replacements_to_original(original, &replacements);
+        let out = apply_replacements_to_original(original, &replacements).unwrap();
         assert!(
             out.contains("b: &'a str,\n    c: &'a str"),
             "must preserve LF, got: {out:?}"
@@ -934,13 +720,12 @@ mod tests {
         let original = "const s = 'say \"hello';\n// trailing\r\n";
         let needle = "const s = 'say \"hello';";
         let start = original.find(needle).unwrap();
-        let replacements = vec![MatchedEdit {
-            index: 0,
+        let replacements = vec![MatchedReplacement {
             start,
             end: start + needle.len(),
             new_text: "const s = 'a';\nconst t = 'b';".to_string(),
         }];
-        let out = apply_replacements_to_original(original, &replacements);
+        let out = apply_replacements_to_original(original, &replacements).unwrap();
         assert!(
             out.contains("const s = 'a';\nconst t = 'b';"),
             "must preserve LF after closed single-quoted string with inner double quote, got: {out:?}"

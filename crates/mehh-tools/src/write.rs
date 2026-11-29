@@ -7,7 +7,7 @@ use tokio_util::sync::CancellationToken;
 use crate::core::context::{self, PathPolicy};
 use crate::core::fs::{atomic_write_checked, read_file_bounded};
 use crate::file_mutation_queue::with_file_mutation_queue_key;
-use crate::undo_edit::{EditUndoStore, FileSnapshot, UNDO_UNAVAILABLE_WARNING};
+use crate::undo_edit::{EditUndoStore, UNDO_UNAVAILABLE_WARNING};
 
 #[derive(Debug, Clone)]
 pub struct WriteTool {
@@ -140,33 +140,21 @@ impl AgentTool for WriteTool {
 
             // Snapshot must be captured before the replacement, but only
             // recorded after the atomic write succeeds. Stat first so huge
-            // files are not read into RAM just to be rejected by push_snapshot.
+            // files are not read into RAM just to be rejected by push_transaction.
             let mut undo_unavailable = false;
-            let snapshot = if undo_store.is_some() {
-                let timestamp_ms = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_millis() as i64)
-                    .unwrap_or(0);
+            let pre_bytes: Option<Option<Vec<u8>>> = if undo_store.is_some() {
                 match tokio::fs::metadata(&full_path).await {
                     Ok(meta) if meta.len() > crate::undo_edit::MAX_SNAPSHOT_BYTES as u64 => {
                         undo_unavailable = true;
                         None
                     }
                     Ok(_) => match read_file_bounded(&full_path, crate::undo_edit::MAX_SNAPSHOT_BYTES as u64).await {
-                        Ok(Some(bytes)) => Some(FileSnapshot::Existed {
-                            bytes,
-                            timestamp_ms,
-                            target: inspected_target.clone(),
-                        }),
+                        Ok(Some(bytes)) => Some(Some(bytes)),
                         Ok(None) => {
                             undo_unavailable = true;
                             None
                         }
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                            Some(FileSnapshot::DidNotExist {
-                                target: inspected_target.clone(),
-                            })
-                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(None),
                         Err(e) => {
                             return Err(format!(
                                 "Failed to read {} for undo snapshot: {}",
@@ -174,11 +162,7 @@ impl AgentTool for WriteTool {
                             ));
                         }
                     },
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                        Some(FileSnapshot::DidNotExist {
-                            target: inspected_target.clone(),
-                        })
-                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(None),
                     Err(e) => {
                         return Err(format!(
                             "Failed to stat {} for undo snapshot: {}",
@@ -193,8 +177,16 @@ impl AgentTool for WriteTool {
             atomic_write_checked(&full_path, &inspected_target, content.as_bytes()).await?;
 
             if let Some(store) = undo_store.as_ref() {
-                if let Some(snapshot) = snapshot {
-                    if !store.push_snapshot_with_key(queue_key.clone(), snapshot) {
+                if let Some(pre) = pre_bytes {
+                    let post_hash = mehh_ai::sha256_bytes(content.as_bytes());
+                    if !store.push_single_file_tx(
+                        queue_key.clone(),
+                        full_path.clone(),
+                        inspected_target.clone(),
+                        pre,
+                        post_hash,
+                        format!("write {path_str}"),
+                    ) {
                         undo_unavailable = true;
                     }
                 }

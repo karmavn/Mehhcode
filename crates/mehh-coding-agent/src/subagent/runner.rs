@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -168,22 +168,53 @@ pub(super) fn accumulate_usage(total: &mut Usage, u: &Usage) {
     total.cost.total += u.cost.total;
 }
 
-/// Collects file paths mutated by write/edit tool calls, in first-touch order.
-fn collect_files_touched(messages: &[Message]) -> Vec<String> {
-    let mut files: Vec<String> = Vec::new();
+/// Collects file paths mutated by successful file-mutation tool calls, in first-touch order.
+pub(super) fn collect_files_touched(messages: &[Message]) -> Vec<String> {
+    let mut failed_ids: HashSet<&str> = HashSet::new();
     for m in messages {
-        if let Message::Assistant(a) = m {
-            for b in &a.content {
-                if let mehh_ai::AssistantContentBlock::ToolCall(tc) = b {
-                    if matches!(tc.name.as_str(), "write" | "edit" | "undo_edit") {
-                        if let Some(path) = tc.arguments.get("path").and_then(|v| v.as_str()) {
-                            if !files.iter().any(|f| f == path) {
-                                files.push(path.to_string());
+        if let Message::ToolResult(tr) = m {
+            if tr.is_error {
+                failed_ids.insert(tr.tool_call_id.as_str());
+            }
+        }
+    }
+
+    let mut files: Vec<String> = Vec::new();
+    let mut seen_keys: HashSet<String> = HashSet::new();
+    let mut push_unique = |path: &str| {
+        if path.is_empty() {
+            return;
+        }
+        let key = crate::compaction::normalized_file_tracking_key(path);
+        if !key.is_empty() && seen_keys.insert(key) {
+            files.push(path.to_string());
+        }
+    };
+
+    for m in messages {
+        match m {
+            Message::Assistant(a) => {
+                for b in &a.content {
+                    if let mehh_ai::AssistantContentBlock::ToolCall(tc) = b {
+                        if failed_ids.contains(tc.id.as_str()) {
+                            continue;
+                        }
+                        if matches!(tc.name.as_str(), "write" | "edit" | "undo_edit") {
+                            if let Some(path) = tc.arguments.get("path").and_then(|v| v.as_str()) {
+                                push_unique(path);
                             }
                         }
                     }
                 }
             }
+            Message::ToolResult(tr)
+                if !tr.is_error && matches!(tr.tool_name.as_str(), "apply_patch" | "undo_edit") =>
+            {
+                for p in crate::compaction::extract_files_from_tool_result_details(tr) {
+                    push_unique(&p);
+                }
+            }
+            _ => {}
         }
     }
     files
@@ -434,6 +465,8 @@ impl SubagentTool {
         let mut base_config = AgentLoopConfig::new(self.model.clone(), Arc::clone(&self.provider));
         base_config.tools = child_tools;
         base_config.system_prompt = Some(sys);
+        base_config.stream_options.session_id = Some(child_agent_id.clone());
+        base_config.stream_options.cache_retention = self.cache_retention;
 
         // Per-child Lead/Worker routing state, independent of parent and siblings.
         // Mode policy: research = worker-first, review = lead-only,

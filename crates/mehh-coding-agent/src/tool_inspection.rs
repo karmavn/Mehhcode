@@ -361,95 +361,421 @@ static COMPILED_SAFE_COMMANDS: std::sync::LazyLock<Vec<(&'static str, Regex)>> =
             .collect()
     });
 
+/// Shared optional `EditUndoStore` handle attached to `ToolInspectionManager` and inspectors.
+pub type UndoStoreSlot =
+    std::sync::Arc<std::sync::RwLock<Option<std::sync::Arc<mehh_tools::EditUndoStore>>>>;
+
+fn new_undo_store_slot() -> UndoStoreSlot {
+    std::sync::Arc::new(std::sync::RwLock::new(None))
+}
+
+const MAX_MULTI_FILE_PREVIEW_LINES: usize = 12;
+
+pub(crate) struct ResolvedToolTarget {
+    pub(crate) binding_key: Option<String>,
+    pub(crate) display_label: String,
+    pub(crate) resolved: PathBuf,
+    pub(crate) resolved_utf8: String,
+}
+
+pub(crate) enum ExtractedTargets {
+    SinglePath,
+    Multi {
+        targets: Vec<ResolvedToolTarget>,
+        preview: Option<String>,
+        tx_id: Option<u64>,
+    },
+    Deny(String),
+}
+
+fn format_capped_preview_lines(lines: Vec<String>, header: Option<&str>) -> String {
+    let total = lines.len();
+    let mut rendered: Vec<String> = lines.into_iter().take(MAX_MULTI_FILE_PREVIEW_LINES).collect();
+    if total > MAX_MULTI_FILE_PREVIEW_LINES {
+        rendered.push(format!("... (+{} more)", total - MAX_MULTI_FILE_PREVIEW_LINES));
+    }
+    match header {
+        Some(h) if rendered.is_empty() => h.to_string(),
+        Some(h) => format!("{h}\n{}", rendered.join("\n")),
+        None => rendered.join("\n"),
+    }
+}
+
+fn format_patch_ops_preview(ops: &[mehh_tools::apply_patch::PatchPathOp]) -> String {
+    use mehh_tools::apply_patch::PatchPathOp;
+    let lines = ops
+        .iter()
+        .map(|op| match op {
+            PatchPathOp::Add(p) => format!("A {p}"),
+            PatchPathOp::Delete(p) => format!("D {p}"),
+            PatchPathOp::Update(p) => format!("M {p}"),
+            PatchPathOp::Move { from, to } => format!("R {from} -> {to}"),
+        })
+        .collect();
+    format_capped_preview_lines(lines, None)
+}
+
+fn format_undo_targets_preview(tx_id: u64, labels: &[String]) -> String {
+    let mut deduped = Vec::with_capacity(labels.len());
+    for label in labels {
+        if !deduped.iter().any(|seen| seen == label) {
+            deduped.push(label.clone());
+        }
+    }
+    format_capped_preview_lines(deduped, Some(&format!("undo tx #{tx_id}:")))
+}
+
+fn resolve_displayable_utf8(base: &Path, raw: &str, err_context: &str) -> Result<(PathBuf, String), String> {
+    let resolved = resolve_existing_path(base, raw)
+        .ok_or_else(|| format!("Cannot safely resolve {err_context} '{raw}'; access is denied."))?;
+    let utf8 = resolved
+        .to_str()
+        .ok_or_else(|| format!("Cannot safely resolve {err_context} '{raw}'; access is denied."))?;
+    let stripped = crate::settings::strip_windows_verbatim_prefix(utf8).into_owned();
+    Ok((PathBuf::from(&stripped), stripped))
+}
+
+pub(crate) fn extract_multi_targets(
+    ctx: &ToolInspectionContext,
+    undo_store: Option<&UndoStoreSlot>,
+) -> ExtractedTargets {
+    if ctx.tool_name.eq_ignore_ascii_case("apply_patch") {
+        let Some(raw_patch) = mehh_tools::apply_patch::extract_patch_input(&ctx.args) else {
+            return ExtractedTargets::Deny(
+                "Missing required parameter 'patch' for 'apply_patch'".to_string(),
+            );
+        };
+        let ops = match mehh_tools::apply_patch::extract_patch_paths(raw_patch) {
+            Ok(ops) if !ops.is_empty() => ops,
+            Ok(_) => {
+                return ExtractedTargets::Deny(
+                    "Invalid patch: patch contains no file operations".to_string(),
+                );
+            }
+            Err(err) => {
+                return ExtractedTargets::Deny(format!(
+                    "Invalid patch payload for 'apply_patch': {err}"
+                ));
+            }
+        };
+
+        let preview = format_patch_ops_preview(&ops);
+        let mut targets = Vec::with_capacity(ops.len() * 2);
+        for op in &ops {
+            let pair: [&str; 2] = match op {
+                mehh_tools::apply_patch::PatchPathOp::Add(p)
+                | mehh_tools::apply_patch::PatchPathOp::Delete(p)
+                | mehh_tools::apply_patch::PatchPathOp::Update(p) => [p.as_str(), ""],
+                mehh_tools::apply_patch::PatchPathOp::Move { from, to } => {
+                    [from.as_str(), to.as_str()]
+                }
+            };
+            for raw in pair.into_iter().filter(|s| !s.is_empty()) {
+                match resolve_displayable_utf8(&ctx.cwd, raw, "path") {
+                    Ok((resolved, resolved_utf8)) => {
+                        targets.push(ResolvedToolTarget {
+                            binding_key: Some(raw.to_string()),
+                            display_label: raw.to_string(),
+                            resolved,
+                            resolved_utf8,
+                        });
+                    }
+                    Err(reason) => return ExtractedTargets::Deny(reason),
+                }
+            }
+        }
+        return ExtractedTargets::Multi {
+            targets,
+            preview: Some(preview),
+            tx_id: None,
+        };
+    }
+
+    if ctx.tool_name.eq_ignore_ascii_case("undo_edit") {
+        enum UndoScope {
+            File,
+            LastTx,
+        }
+
+        let path_arg = match ctx.args.get("path") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(serde_json::Value::String(s)) if !s.trim().is_empty() => Some(s.as_str()),
+            Some(_) => {
+                return ExtractedTargets::Deny(
+                    "Invalid parameter 'path' for 'undo_edit': expected a non-empty string"
+                        .to_string(),
+                );
+            }
+        };
+        let scope_arg = match ctx.args.get("scope") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(serde_json::Value::String(s)) if s == "file" => Some(UndoScope::File),
+            Some(serde_json::Value::String(s)) if s == "last_tx" => Some(UndoScope::LastTx),
+            Some(_) => {
+                return ExtractedTargets::Deny(
+                    "Invalid parameter 'scope' for 'undo_edit': expected 'file' or 'last_tx'"
+                        .to_string(),
+                );
+            }
+        };
+        match (path_arg, scope_arg) {
+            (Some(_), Some(UndoScope::LastTx)) => {
+                return ExtractedTargets::Deny(
+                    "Conflicting arguments for 'undo_edit': 'path' cannot be set when scope is 'last_tx'"
+                        .to_string(),
+                );
+            }
+            (None, Some(UndoScope::File)) => {
+                return ExtractedTargets::Deny(
+                    "Missing required parameter 'path' for 'undo_edit' when scope is 'file'"
+                        .to_string(),
+                );
+            }
+            (Some(_), None | Some(UndoScope::File)) => return ExtractedTargets::SinglePath,
+            (None, None | Some(UndoScope::LastTx)) => {}
+        }
+
+        let Some(store) = undo_store.and_then(|slot| mehh_ai::read_recover(slot).clone()) else {
+            return ExtractedTargets::Deny(
+                "Cannot inspect undo_edit (scope='last_tx'): undo store is not attached".to_string(),
+            );
+        };
+        let Some((tx_id, undo_targets)) = store.peek_last_transaction_targets() else {
+            return ExtractedTargets::Multi {
+                targets: Vec::new(),
+                preview: Some("undo last transaction (no pending edits)".to_string()),
+                tx_id: None,
+            };
+        };
+        if undo_targets.is_empty() {
+            return ExtractedTargets::Multi {
+                targets: Vec::new(),
+                preview: Some("undo last transaction (no pending edits)".to_string()),
+                tx_id: None,
+            };
+        }
+
+        let cwd_stripped = resolve_displayable_utf8(&ctx.cwd, "", "current working directory")
+            .ok()
+            .map(|(_, s)| s);
+        let format_label = |utf8: &str| {
+            cwd_stripped
+                .as_deref()
+                .and_then(|cwd_str| Path::new(utf8).strip_prefix(Path::new(cwd_str)).ok())
+                .map(|rel| rel.to_string_lossy().replace('\\', "/"))
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| utf8.to_string())
+        };
+        let mut targets = Vec::with_capacity(undo_targets.len() * 2);
+        let mut preview_labels = Vec::with_capacity(undo_targets.len());
+
+        for ut in &undo_targets {
+            let Some(path_str) = ut.path.to_str() else {
+                return ExtractedTargets::Deny(
+                    "Cannot safely inspect non-UTF-8 undo target path; access is denied."
+                        .to_string(),
+                );
+            };
+            let Some(rec_str) = ut.recorded_target.to_str() else {
+                return ExtractedTargets::Deny(
+                    "Cannot safely inspect non-UTF-8 recorded undo target; access is denied."
+                        .to_string(),
+                );
+            };
+            let (res_path, res_path_utf8) =
+                match resolve_displayable_utf8(&ctx.cwd, path_str, "undo target") {
+                    Ok(v) => v,
+                    Err(reason) => return ExtractedTargets::Deny(reason),
+                };
+            let (res_rec, res_rec_utf8) =
+                match resolve_displayable_utf8(&ctx.cwd, rec_str, "recorded undo target") {
+                    Ok(v) => v,
+                    Err(reason) => return ExtractedTargets::Deny(reason),
+                };
+
+            let display_label = format_label(&res_path_utf8);
+            preview_labels.push(display_label.clone());
+
+            targets.push(ResolvedToolTarget {
+                binding_key: Some(ut.queue_key.clone()),
+                display_label,
+                resolved: res_path,
+                resolved_utf8: res_path_utf8.clone(),
+            });
+
+            if normalize_path_for_check(&ctx.cwd, &res_rec_utf8)
+                != normalize_path_for_check(&ctx.cwd, &res_path_utf8)
+            {
+                let rec_label = format_label(&res_rec_utf8);
+                preview_labels.push(rec_label.clone());
+                targets.push(ResolvedToolTarget {
+                    binding_key: None,
+                    display_label: rec_label,
+                    resolved: res_rec,
+                    resolved_utf8: res_rec_utf8,
+                });
+            }
+        }
+
+        return ExtractedTargets::Multi {
+            targets,
+            preview: Some(format_undo_targets_preview(tx_id, &preview_labels)),
+            tx_id: Some(tx_id),
+        };
+    }
+
+    ExtractedTargets::SinglePath
+}
+
 /// Priority 1 Inspector: Enforces invariant security constraints across ALL modes.
-pub struct SecurityInspector;
+pub struct SecurityInspector {
+    undo_store: UndoStoreSlot,
+}
 
 impl SecurityInspector {
     pub fn new() -> Self {
-        Self
-    }
-}
-
-impl Default for SecurityInspector {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-#[async_trait]
-impl ToolInspector for SecurityInspector {
-    fn name(&self) -> &str {
-        "security_inspector"
+        Self::with_undo_store(new_undo_store_slot())
     }
 
-    async fn inspect(&self, ctx: &ToolInspectionContext) -> InspectionVerdict {
-        // 1. Guard paths on any tool that carries one. Resolve symlinks first:
-        // the lexical path can point inside cwd while the real target is outside.
-        if let Some(path_val) = effective_path_arg(ctx) {
-            let resolved = match resolve_existing_path(&ctx.cwd, path_val) {
-                Some(path) => path,
-                None => {
-                    return InspectionVerdict::Deny {
-                        reason: format!("Cannot safely resolve path '{path_val}'; access is denied."),
-                    };
-                }
-            };
-            let resolved_str = match resolved.to_str() {
-                Some(path) => crate::settings::strip_windows_verbatim_prefix(path),
-                None => {
-                    return InspectionVerdict::Deny {
-                        reason: format!("Cannot safely resolve path '{path_val}'; access is denied."),
-                    };
-                }
-            };
-            if is_protected_resolved_path(resolved_str.as_ref()) {
+    pub fn with_undo_store(undo_store: UndoStoreSlot) -> Self {
+        Self { undo_store }
+    }
+
+    pub(crate) fn inspect_with_targets(
+        &self,
+        ctx: &ToolInspectionContext,
+        extracted: &ExtractedTargets,
+    ) -> InspectionVerdict {
+        match extracted {
+            ExtractedTargets::Deny(reason) => {
                 return InspectionVerdict::Deny {
-                    reason: format!("Access to protected path '{path_val}' is blocked by security policy."),
+                    reason: reason.clone(),
                 };
             }
-
-            if matches!(ctx.tool_name.as_str(), "edit" | "write" | "undo_edit") {
-                // `resolved_str` is canonical, so the cwd must be canonical too;
-                // otherwise a symlinked/junction cwd causes a false out-of-cwd prompt.
-                let cwd_real = match resolve_existing_path(&ctx.cwd, "") {
-                    Some(p) => p,
-                    None => {
+            ExtractedTargets::Multi {
+                targets, preview, ..
+            } => {
+                for t in targets {
+                    if is_protected_resolved_path(&t.resolved_utf8) {
                         return InspectionVerdict::Deny {
                             reason: format!(
-                                "Cannot safely resolve current working directory '{}'; access is denied.",
-                                ctx.cwd.display()
+                                "Access to protected path '{}' is blocked by security policy.",
+                                t.display_label
                             ),
                         };
                     }
-                };
-                let cwd_real_str = match cwd_real.to_str() {
-                    Some(s) => crate::settings::strip_windows_verbatim_prefix(s),
-                    None => {
-                        return InspectionVerdict::Deny {
-                            reason: "Cannot safely resolve current working directory; access is denied."
-                                .to_string(),
+                }
+                if !targets.is_empty() {
+                    let (_, cwd_real_str) =
+                        match resolve_displayable_utf8(&ctx.cwd, "", "current working directory") {
+                            Ok(v) => v,
+                            Err(reason) => return InspectionVerdict::Deny { reason },
+                        };
+                    let cwd_base = Path::new(&cwd_real_str);
+                    let cwd_norm = normalize_path_for_check(cwd_base, "");
+                    let mut out_of_cwd: Vec<String> = Vec::new();
+                    for t in targets {
+                        let target_path = normalize_path_for_check(cwd_base, &t.resolved_utf8);
+                        if !target_path.starts_with(&cwd_norm)
+                            && !out_of_cwd.iter().any(|seen| seen == &t.display_label)
+                        {
+                            out_of_cwd.push(t.display_label.clone());
+                        }
+                    }
+                    if !out_of_cwd.is_empty() {
+                        return InspectionVerdict::RequireApproval {
+                            reason: format!(
+                                "File modification outside current working directory requires approval: {}",
+                                out_of_cwd.join(", ")
+                            ),
+                            preview: preview.clone(),
                         };
                     }
-                };
-                let cwd_base = Path::new(cwd_real_str.as_ref());
-                let target_path = normalize_path_for_check(cwd_base, resolved_str.as_ref());
-                let cwd_norm = normalize_path_for_check(cwd_base, "");
-                if !target_path.starts_with(&cwd_norm) {
-                    return InspectionVerdict::RequireApproval {
-                        reason: format!("File modification outside current working directory requires approval: '{path_val}'"),
-                        preview: Some(path_val.to_string()),
+                }
+            }
+            ExtractedTargets::SinglePath => {
+                // 1. Guard paths on any tool that carries one. Resolve symlinks first:
+                // the lexical path can point inside cwd while the real target is outside.
+                if let Some(path_val) = effective_path_arg(ctx) {
+                    let resolved = match resolve_existing_path(&ctx.cwd, path_val) {
+                        Some(path) => path,
+                        None => {
+                            return InspectionVerdict::Deny {
+                                reason: format!(
+                                    "Cannot safely resolve path '{path_val}'; access is denied."
+                                ),
+                            };
+                        }
                     };
+                    let resolved_str = match resolved.to_str() {
+                        Some(path) => crate::settings::strip_windows_verbatim_prefix(path),
+                        None => {
+                            return InspectionVerdict::Deny {
+                                reason: format!(
+                                    "Cannot safely resolve path '{path_val}'; access is denied."
+                                ),
+                            };
+                        }
+                    };
+                    if is_protected_resolved_path(resolved_str.as_ref()) {
+                        return InspectionVerdict::Deny {
+                            reason: format!(
+                                "Access to protected path '{path_val}' is blocked by security policy."
+                            ),
+                        };
+                    }
+
+                    if matches!(
+                        ctx.tool_name.to_ascii_lowercase().as_str(),
+                        "edit" | "write" | "undo_edit"
+                    ) {
+                        // `resolved_str` is canonical, so the cwd must be canonical too;
+                        // otherwise a symlinked/junction cwd causes a false out-of-cwd prompt.
+                        let cwd_real = match resolve_existing_path(&ctx.cwd, "") {
+                            Some(p) => p,
+                            None => {
+                                return InspectionVerdict::Deny {
+                                    reason: format!(
+                                        "Cannot safely resolve current working directory '{}'; access is denied.",
+                                        ctx.cwd.display()
+                                    ),
+                                };
+                            }
+                        };
+                        let cwd_real_str = match cwd_real.to_str() {
+                            Some(s) => crate::settings::strip_windows_verbatim_prefix(s),
+                            None => {
+                                return InspectionVerdict::Deny {
+                                    reason: "Cannot safely resolve current working directory; access is denied."
+                                        .to_string(),
+                                };
+                            }
+                        };
+                        let cwd_base = Path::new(cwd_real_str.as_ref());
+                        let target_path = normalize_path_for_check(cwd_base, resolved_str.as_ref());
+                        let cwd_norm = normalize_path_for_check(cwd_base, "");
+                        if !target_path.starts_with(&cwd_norm) {
+                            return InspectionVerdict::RequireApproval {
+                                reason: format!(
+                                    "File modification outside current working directory requires approval: '{path_val}'"
+                                ),
+                                preview: Some(path_val.to_string()),
+                            };
+                        }
+                    }
                 }
             }
         }
 
         // 2. Guard against catastrophic shell commands
-        if matches!(ctx.tool_name.as_str(), "bash" | "powershell") {
+        if matches!(ctx.tool_name.to_ascii_lowercase().as_str(), "bash" | "powershell") {
             if let Some(cmd) = ctx.args.get("command").and_then(|v| v.as_str()) {
                 for (re, desc) in COMPILED_DANGEROUS_PATTERNS.iter() {
                     if re.is_match(cmd) {
                         return InspectionVerdict::Deny {
-                            reason: format!("Command blocked by security policy: {desc} ('{cmd}')"),
+                            reason: format!(
+                                "Command blocked by security policy: {desc} ('{cmd}')"
+                            ),
                         };
                     }
                 }
@@ -467,11 +793,30 @@ impl ToolInspector for SecurityInspector {
     }
 }
 
+impl Default for SecurityInspector {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[async_trait]
+impl ToolInspector for SecurityInspector {
+    fn name(&self) -> &str {
+        "security_inspector"
+    }
+
+    async fn inspect(&self, ctx: &ToolInspectionContext) -> InspectionVerdict {
+        let extracted = extract_multi_targets(ctx, Some(&self.undo_store));
+        self.inspect_with_targets(ctx, &extracted)
+    }
+}
+
 /// Priority 2 Inspector: Enforces user permission mode and granular rule overrides.
 pub struct PermissionInspector {
     mode: PermissionMode,
     safe_commands: &'static [(&'static str, Regex)],
     store: crate::permissions::PermissionStore,
+    undo_store: UndoStoreSlot,
 }
 
 impl PermissionInspector {
@@ -483,10 +828,19 @@ impl PermissionInspector {
         mode: PermissionMode,
         store: crate::permissions::PermissionStore,
     ) -> Self {
+        Self::new_with_store_and_undo_store(mode, store, new_undo_store_slot())
+    }
+
+    pub fn new_with_store_and_undo_store(
+        mode: PermissionMode,
+        store: crate::permissions::PermissionStore,
+        undo_store: UndoStoreSlot,
+    ) -> Self {
         Self {
             mode,
             safe_commands: &COMPILED_SAFE_COMMANDS,
             store,
+            undo_store,
         }
     }
 
@@ -530,6 +884,15 @@ impl PermissionInspector {
 impl PermissionInspector {
     /// Synchronously evaluates permission rules and active mode against `ctx`.
     pub fn inspect_sync(&self, ctx: &ToolInspectionContext) -> InspectionVerdict {
+        let extracted = extract_multi_targets(ctx, Some(&self.undo_store));
+        self.inspect_sync_with_targets(ctx, &extracted)
+    }
+
+    pub(crate) fn inspect_sync_with_targets(
+        &self,
+        ctx: &ToolInspectionContext,
+        extracted: &ExtractedTargets,
+    ) -> InspectionVerdict {
         // 0. Chat mode is a hard read-only gate. It must run before persisted
         //    rules: an earlier AlwaysAllow grant must not re-enable a mutation
         //    simply because the user switched into Chat mode.
@@ -539,8 +902,8 @@ impl PermissionInspector {
             };
         }
 
-        // 1. Explicit rule matching from persisted permissions
-        if let Some(rule_verdict) = self.store.evaluate(ctx) {
+        // 1. Explicit rule matching from persisted permissions (also fails closed on Deny targets).
+        if let Some(rule_verdict) = self.store.evaluate_with_targets(ctx, extracted) {
             return rule_verdict;
         }
 
@@ -549,20 +912,26 @@ impl PermissionInspector {
             // The Chat gate above already rejected non-exploration tools;
             // anything reaching here is read-only exploration.
             PermissionMode::Chat => InspectionVerdict::Allow,
-            PermissionMode::Approve => InspectionVerdict::RequireApproval {
-                reason: format!(
-                    "Mode 'approve' requires confirmation for tool '{}'",
-                    ctx.tool_name
-                ),
-                preview: ctx
-                    .args
-                    .get("command")
-                    .or_else(|| ctx.args.get("path"))
-                    .or_else(|| ctx.args.get("url"))
-                    .or_else(|| ctx.args.get("query"))
-                    .and_then(|v| v.as_str())
-                    .map(str::to_string),
-            },
+            PermissionMode::Approve => {
+                let preview = match extracted {
+                    ExtractedTargets::Multi { preview, .. } => preview.clone(),
+                    ExtractedTargets::SinglePath | ExtractedTargets::Deny(_) => ctx
+                        .args
+                        .get("command")
+                        .or_else(|| ctx.args.get("path"))
+                        .or_else(|| ctx.args.get("url"))
+                        .or_else(|| ctx.args.get("query"))
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string),
+                };
+                InspectionVerdict::RequireApproval {
+                    reason: format!(
+                        "Mode 'approve' requires confirmation for tool '{}'",
+                        ctx.tool_name
+                    ),
+                    preview,
+                }
+            }
             PermissionMode::SmartApprove => {
                 // Read-only tools proceed automatically
                 if Self::is_exploration_only(ctx) {
@@ -570,7 +939,10 @@ impl PermissionInspector {
                 }
 
                 // Check whitelisted shell commands
-                if matches!(ctx.tool_name.as_str(), "bash" | "powershell") {
+                if matches!(
+                    ctx.tool_name.to_ascii_lowercase().as_str(),
+                    "bash" | "powershell"
+                ) {
                     if let Some(cmd) = ctx.args.get("command").and_then(|v| v.as_str()) {
                         if self.is_safe_shell_command(cmd) {
                             return InspectionVerdict::Allow;
@@ -582,8 +954,23 @@ impl PermissionInspector {
                     }
                 }
 
+                if let ExtractedTargets::Multi { preview, .. } = extracted {
+                    let reason = if ctx.tool_name.eq_ignore_ascii_case("undo_edit") {
+                        "Tool 'undo_edit' (last transaction) requires approval".to_string()
+                    } else {
+                        format!("Tool '{}' requires approval", ctx.tool_name)
+                    };
+                    return InspectionVerdict::RequireApproval {
+                        reason,
+                        preview: preview.clone(),
+                    };
+                }
+
                 // File mutations require approval
-                if matches!(ctx.tool_name.as_str(), "edit" | "write" | "undo_edit") {
+                if matches!(
+                    ctx.tool_name.to_ascii_lowercase().as_str(),
+                    "edit" | "write" | "undo_edit"
+                ) {
                     let path_str = ctx
                         .args
                         .get("path")
@@ -654,11 +1041,23 @@ impl RepetitionInspector {
 
     /// Synchronously evaluates and updates repetition state for `ctx`.
     pub fn inspect_sync(&self, ctx: &ToolInspectionContext) -> InspectionVerdict {
+        self.inspect_sync_with_discriminator(ctx, None)
+    }
+
+    pub(crate) fn inspect_sync_with_discriminator(
+        &self,
+        ctx: &ToolInspectionContext,
+        discriminator: Option<u64>,
+    ) -> InspectionVerdict {
         use sha2::Digest;
         let mut writer = Sha256Writer(sha2::Sha256::new());
         writer.0.update(ctx.tool_name.as_bytes());
         writer.0.update(b":");
         let _ = serde_json::to_writer(&mut writer, &ctx.args);
+        if let Some(d) = discriminator {
+            writer.0.update(b":tx:");
+            writer.0.update(d.to_le_bytes());
+        }
         let key_hash: [u8; 32] = writer.0.finalize().into();
 
         let mut st = mehh_ai::lock_recover(&self.state);
@@ -726,6 +1125,7 @@ pub struct ToolInspectionManager {
     permission: std::sync::Mutex<PermissionInspector>,
     repetition: RepetitionInspector,
     cwd: PathBuf,
+    undo_store: UndoStoreSlot,
     /// Serializes disk rule persistence with its in-memory store update.
     persist_lock: Mutex<()>,
     /// Serializes user approval prompts across the session and all subagents.
@@ -746,14 +1146,25 @@ impl ToolInspectionManager {
         cwd: PathBuf,
         store: crate::permissions::PermissionStore,
     ) -> Self {
+        let undo_store = new_undo_store_slot();
         Self {
-            security: SecurityInspector::new(),
-            permission: std::sync::Mutex::new(PermissionInspector::new_with_store(mode, store)),
+            security: SecurityInspector::with_undo_store(std::sync::Arc::clone(&undo_store)),
+            permission: std::sync::Mutex::new(PermissionInspector::new_with_store_and_undo_store(
+                mode,
+                store,
+                std::sync::Arc::clone(&undo_store),
+            )),
             repetition: RepetitionInspector::default(),
             cwd,
+            undo_store,
             persist_lock: Mutex::new(()),
             approval_lock: Mutex::new(()),
         }
+    }
+
+    /// Attaches or updates the shared `EditUndoStore` used to inspect `undo_edit` (`scope="last_tx"`).
+    pub fn set_undo_store(&self, store: std::sync::Arc<mehh_tools::EditUndoStore>) {
+        *mehh_ai::write_recover(&self.undo_store) = Some(store);
     }
 
     pub async fn add_permission_rule(
@@ -831,7 +1242,11 @@ impl ToolInspectionManager {
     /// this `ToolInspectionManager` instance for existing `Arc` holders (web tools, subagents).
     pub fn reload_policy(&self, mode: PermissionMode, store: crate::permissions::PermissionStore) {
         let mut perm = mehh_ai::lock_recover(&self.permission);
-        *perm = PermissionInspector::new_with_store(mode, store);
+        *perm = PermissionInspector::new_with_store_and_undo_store(
+            mode,
+            store,
+            std::sync::Arc::clone(&self.undo_store),
+        );
         drop(perm);
         self.repetition.reset();
     }
@@ -840,9 +1255,13 @@ impl ToolInspectionManager {
         &self.cwd
     }
 
-    async fn inspect_with_kind(&self, ctx: &ToolInspectionContext) -> (InspectionVerdict, Option<DenialKind>) {
+    fn inspect_with_kind_and_targets(
+        &self,
+        ctx: &ToolInspectionContext,
+        extracted: &ExtractedTargets,
+    ) -> (InspectionVerdict, Option<DenialKind>) {
         // Priority 1: Security Inspector (runs in all modes, strictly authoritative)
-        let sec_verdict = self.security.inspect(ctx).await;
+        let sec_verdict = self.security.inspect_with_targets(ctx, extracted);
         if let InspectionVerdict::Deny { .. } = sec_verdict {
             return (sec_verdict, Some(DenialKind::Security));
         }
@@ -850,14 +1269,19 @@ impl ToolInspectionManager {
         // Priority 2: Permission Inspector. This must run even when the security
         // inspector asked for approval, otherwise a persisted NeverAllow rule
         // would never be evaluated for out-of-cwd paths.
-        let perm_verdict = mehh_ai::lock_recover(&self.permission).inspect_sync(ctx);
+        let perm_verdict = mehh_ai::lock_recover(&self.permission)
+            .inspect_sync_with_targets(ctx, extracted);
         if let InspectionVerdict::Deny { .. } = perm_verdict {
             return (perm_verdict, Some(DenialKind::Permission));
         }
 
         // Priority 3: Repetition Inspector (must run even when sec_verdict asks
         // for out-of-cwd approval so repeated out-of-cwd attempts still trip).
-        let rep_verdict = self.repetition.inspect_sync(ctx);
+        let tx_id = match extracted {
+            ExtractedTargets::Multi { tx_id, .. } => *tx_id,
+            ExtractedTargets::SinglePath | ExtractedTargets::Deny(_) => None,
+        };
+        let rep_verdict = self.repetition.inspect_sync_with_discriminator(ctx, tx_id);
         if let InspectionVerdict::Deny { .. } = rep_verdict {
             return (rep_verdict, Some(DenialKind::Repetition));
         }
@@ -875,7 +1299,8 @@ impl ToolInspectionManager {
     }
 
     pub async fn inspect(&self, ctx: &ToolInspectionContext) -> InspectionVerdict {
-        self.inspect_with_kind(ctx).await.0
+        let extracted = extract_multi_targets(ctx, Some(&self.undo_store));
+        self.inspect_with_kind_and_targets(ctx, &extracted).0
     }
 
     /// Evaluates persisted/session `NeverAllow` rules for `web_fetch` against candidate URLs
@@ -903,7 +1328,7 @@ impl ToolInspectionManager {
     /// Resolve the exact target a path-bearing tool will write, while the
     /// inspection decision is still being made. Passing this to the writer
     /// closes the window between inspection and execution.
-    async fn approved_target(ctx: &ToolInspectionContext) -> Option<PathBuf> {
+    fn approved_target_sync(ctx: &ToolInspectionContext) -> Option<PathBuf> {
         let raw = ctx.args.get("path")?.as_str()?;
         // Use the same full symlink resolution as the security inspector so a
         // symlink in ANY component is bound to its resolved target. Resolving
@@ -912,6 +1337,28 @@ impl ToolInspectionManager {
         // `resolve_existing_path` fails closed, matching the inspector's rule.
         let resolved = resolve_existing_path(&ctx.cwd, raw)?;
         Some(displayable_path(resolved))
+    }
+
+    fn approved_from_extracted(
+        ctx: &ToolInspectionContext,
+        extracted: &ExtractedTargets,
+    ) -> (
+        Option<PathBuf>,
+        Option<std::collections::HashMap<String, PathBuf>>,
+    ) {
+        match extracted {
+            ExtractedTargets::SinglePath => (Self::approved_target_sync(ctx), None),
+            ExtractedTargets::Multi { targets, .. } => {
+                let mut map = std::collections::HashMap::with_capacity(targets.len());
+                for target in targets {
+                    if let Some(ref key) = target.binding_key {
+                        map.insert(key.clone(), target.resolved.clone());
+                    }
+                }
+                (None, Some(map))
+            }
+            ExtractedTargets::Deny(_) => (None, None),
+        }
     }
 
     /// Evaluates inspectors and queries the approval handler if `RequireApproval` is reached.
@@ -944,10 +1391,12 @@ impl ToolInspectionManager {
             };
         }
 
-        let approved = Self::approved_target(ctx).await;
-        match self.inspect_with_kind(ctx).await {
+        let extracted = extract_multi_targets(ctx, Some(&self.undo_store));
+        let (approved, approved_paths) = Self::approved_from_extracted(ctx, &extracted);
+        match self.inspect_with_kind_and_targets(ctx, &extracted) {
             (InspectionVerdict::Allow, _) => mehh_agent::BeforeToolCallResult {
-                approved_path: approved.clone(),
+                approved_path: approved,
+                approved_paths,
                 ..Default::default()
             },
             (InspectionVerdict::Deny { reason }, kind) => mehh_agent::BeforeToolCallResult {
@@ -975,9 +1424,12 @@ impl ToolInspectionManager {
                         gate = self.approval_lock.lock() => gate,
                     };
 
-                    // Re-evaluate security and permission under the lock in case
-                    // an earlier queued prompt granted a rule or changed mode.
-                    let sec_verdict = self.security.inspect(ctx).await;
+                    // Re-extract targets and re-evaluate security and permission under the
+                    // lock in case an earlier prompt modified rules/mode or undo state.
+                    let fresh_extracted = extract_multi_targets(ctx, Some(&self.undo_store));
+                    let (fresh_approved, fresh_approved_paths) =
+                        Self::approved_from_extracted(ctx, &fresh_extracted);
+                    let sec_verdict = self.security.inspect_with_targets(ctx, &fresh_extracted);
                     if let InspectionVerdict::Deny { reason } = sec_verdict {
                         return mehh_agent::BeforeToolCallResult {
                             block: true,
@@ -988,7 +1440,8 @@ impl ToolInspectionManager {
                             ..Default::default()
                         };
                     }
-                    let perm_verdict = mehh_ai::lock_recover(&self.permission).inspect_sync(ctx);
+                    let perm_verdict = mehh_ai::lock_recover(&self.permission)
+                        .inspect_sync_with_targets(ctx, &fresh_extracted);
                     if let InspectionVerdict::Deny { reason } = perm_verdict {
                         return mehh_agent::BeforeToolCallResult {
                             block: true,
@@ -1003,7 +1456,8 @@ impl ToolInspectionManager {
                     {
                         (InspectionVerdict::Allow, InspectionVerdict::Allow) => {
                             return mehh_agent::BeforeToolCallResult {
-                                approved_path: approved.clone(),
+                                approved_path: fresh_approved,
+                                approved_paths: fresh_approved_paths,
                                 ..Default::default()
                             };
                         }
@@ -1036,7 +1490,8 @@ impl ToolInspectionManager {
                     };
                     if granted {
                         return mehh_agent::BeforeToolCallResult {
-                            approved_path: approved.clone(),
+                            approved_path: fresh_approved,
+                            approved_paths: fresh_approved_paths,
                             ..Default::default()
                         };
                     }

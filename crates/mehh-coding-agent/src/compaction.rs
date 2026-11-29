@@ -1,6 +1,6 @@
 //! Context compaction and history summarization for long agent sessions.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use anyhow::{anyhow, Result};
@@ -708,38 +708,11 @@ fn prepare_compaction_with<E: std::borrow::Borrow<SessionEntry>>(
 
     let first_kept_entry = entries[first_kept_index].borrow();
 
-    // Extract file operations from read, write, and edit tool calls
-    let mut read_files_set = BTreeSet::new();
-    let mut modified_files_set = BTreeSet::new();
-
-    for msg in messages_to_summarize
-        .iter()
-        .chain(turn_prefix_messages.iter())
-    {
-        if let Message::Assistant(ast) = msg {
-            for b in &ast.content {
-                if let AssistantContentBlock::ToolCall(call) = b {
-                    if let Some(path_val) = call.arguments.get("path").and_then(|v| v.as_str()) {
-                        match call.name.as_str() {
-                            "read" => {
-                                read_files_set.insert(path_val.to_string());
-                            }
-                            "write" | "edit" => {
-                                modified_files_set.insert(path_val.to_string());
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    let read_files: Vec<String> = read_files_set
-        .into_iter()
-        .filter(|f| !modified_files_set.contains(f))
-        .collect();
-    let modified_files: Vec<String> = modified_files_set.into_iter().collect();
+    let (read_files, modified_files) = collect_read_and_modified_files(
+        messages_to_summarize
+            .iter()
+            .chain(turn_prefix_messages.iter()),
+    );
 
     Some(CompactionPreparation {
         first_kept_entry_id: first_kept_entry.id.clone(),
@@ -750,6 +723,146 @@ fn prepare_compaction_with<E: std::borrow::Borrow<SessionEntry>>(
         read_files,
         modified_files,
     })
+}
+
+/// Extracts touched file paths (preserving `from` before `path` on moves) from a
+/// successful `ToolResultMessage` (`apply_patch` or `undo_edit`).
+pub(crate) fn extract_files_from_tool_result_details(
+    tr: &mehh_ai::ToolResultMessage,
+) -> Vec<String> {
+    if tr.is_error {
+        return Vec::new();
+    }
+    let Some(details) = tr.details.as_ref() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    if let Some(files) = details.get("files").and_then(|v| v.as_array()) {
+        for item in files {
+            match item {
+                serde_json::Value::String(s) => {
+                    if !s.is_empty() {
+                        out.push(s.clone());
+                    }
+                }
+                serde_json::Value::Object(map) => {
+                    if let Some(from) = map.get("from").and_then(|v| v.as_str()) {
+                        if !from.is_empty() {
+                            out.push(from.to_string());
+                        }
+                    }
+                    if let Some(path) = map.get("path").and_then(|v| v.as_str()) {
+                        if !path.is_empty() {
+                            out.push(path.to_string());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        return out;
+    }
+    if let Some(path) = details.get("path").and_then(|v| v.as_str()) {
+        if !path.is_empty() {
+            out.push(path.to_string());
+        }
+    }
+    out
+}
+
+/// Normalizes separators and redundant `./` prefixes for deduplication and read/write
+/// exclusion across tool-call arguments and `ToolResult` details without folding case.
+pub(crate) fn normalized_file_tracking_key(path: &str) -> String {
+    let slash = path.replace('\\', "/");
+    let unc_prefix = if slash.starts_with("//") { "//" } else { "" };
+    let body = slash.strip_prefix("//").unwrap_or(&slash);
+    let mut collapsed = String::with_capacity(slash.len());
+    collapsed.push_str(unc_prefix);
+    let mut prev_slash = false;
+    for ch in body.chars() {
+        if ch == '/' {
+            if !prev_slash {
+                collapsed.push('/');
+            }
+            prev_slash = true;
+        } else {
+            collapsed.push(ch);
+            prev_slash = false;
+        }
+    }
+    let mut rel = collapsed.as_str();
+    while let Some(rest) = rel.strip_prefix("./") {
+        rel = rest;
+    }
+    rel.to_string()
+}
+
+/// Collects sorted `(read_files, modified_files)` across messages, ignoring tool calls
+/// whose paired `ToolResult` failed (`is_error == true`) and reading multi-file
+/// `apply_patch` / `undo_edit` paths from successful `ToolResult` details.
+pub(crate) fn collect_read_and_modified_files<'a>(
+    messages: impl IntoIterator<Item = &'a Message>,
+) -> (Vec<String>, Vec<String>) {
+    let msgs: Vec<&'a Message> = messages.into_iter().collect();
+    let mut failed_ids: HashSet<&str> = HashSet::new();
+    for msg in &msgs {
+        if let Message::ToolResult(tr) = msg {
+            if tr.is_error {
+                failed_ids.insert(tr.tool_call_id.as_str());
+            }
+        }
+    }
+
+    let mut read_files_map: BTreeMap<String, String> = BTreeMap::new();
+    let mut modified_files_map: BTreeMap<String, String> = BTreeMap::new();
+    let insert_path = |map: &mut BTreeMap<String, String>, path: &str| {
+        if path.is_empty() {
+            return;
+        }
+        let key = normalized_file_tracking_key(path);
+        if !key.is_empty() {
+            map.entry(key).or_insert_with(|| path.to_string());
+        }
+    };
+
+    for msg in msgs {
+        match msg {
+            Message::Assistant(ast) => {
+                for b in &ast.content {
+                    if let AssistantContentBlock::ToolCall(call) = b {
+                        if failed_ids.contains(call.id.as_str()) {
+                            continue;
+                        }
+                        if let Some(path_val) = call.arguments.get("path").and_then(|v| v.as_str()) {
+                            match call.name.as_str() {
+                                "read" => insert_path(&mut read_files_map, path_val),
+                                "write" | "edit" | "undo_edit" => {
+                                    insert_path(&mut modified_files_map, path_val);
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+            Message::ToolResult(tr)
+                if !tr.is_error && matches!(tr.tool_name.as_str(), "apply_patch" | "undo_edit") =>
+            {
+                for path in extract_files_from_tool_result_details(tr) {
+                    insert_path(&mut modified_files_map, &path);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let read_files: Vec<String> = read_files_map
+        .into_iter()
+        .filter(|(k, _)| !modified_files_map.contains_key(k))
+        .map(|(_, v)| v)
+        .collect();
+    let modified_files: Vec<String> = modified_files_map.into_values().collect();
+    (read_files, modified_files)
 }
 
 /// Calls an LLM provider to produce a structured summary of the prepared messages,
@@ -1768,5 +1881,142 @@ mod tests {
             false
         ));
         assert!(!is_overflow_messages(&[ast_over], 200_000, true));
+    }
+
+    #[tokio::test]
+    async fn prepare_compaction_tracks_apply_patch_and_undo_edit_modified_files_and_skips_errors() {
+        let dir = crate::TempTestDir::new("compact_patch_undo_files");
+        std::fs::create_dir_all(dir.path().join("sub")).unwrap();
+        std::fs::write(dir.path().join("src_old.rs"), "one\n").unwrap();
+        std::fs::write(dir.path().join("sub").join("a.rs"), "orig\n").unwrap();
+
+        let store = Arc::new(mehh_tools::EditUndoStore::new());
+        let patch_tool =
+            mehh_tools::ApplyPatchTool::new(dir.path().to_path_buf()).with_undo_store(store.clone());
+        let undo_tool = mehh_tools::UndoEditTool::new(dir.path().to_path_buf(), store);
+
+        let patch_res = patch_tool
+            .execute(
+                "ap_cmp",
+                serde_json::json!({
+                    "patch": "*** Begin Patch\n*** Update File: src_old.rs\n*** Move to: src_new.rs\n@@\n-one\n+two\n*** End Patch\n"
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+                CancellationToken::new(),
+                None,
+            )
+            .await
+            .unwrap();
+        patch_tool
+            .execute(
+                "ap_mv",
+                serde_json::json!({
+                    "patch": "*** Begin Patch\n*** Update File: sub/a.rs\n*** Move to: sub/b.rs\n@@\n-orig\n+moved\n*** End Patch\n"
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+                CancellationToken::new(),
+                None,
+            )
+            .await
+            .unwrap();
+        let undo_res = undo_tool
+            .execute("u_mv", serde_json::Map::new(), CancellationToken::new(), None)
+            .await
+            .unwrap();
+
+        let entry = |id: &str, parent_id: Option<&str>, message: Message| SessionEntry {
+            id: id.to_string(),
+            parent_id: parent_id.map(str::to_string),
+            timestamp: "2026-11-29T00:00:00Z".to_string(),
+            kind: SessionEntryKind::Message { message },
+        };
+        let tc = |id: &str, name: &str, args: serde_json::Value| {
+            AssistantContentBlock::ToolCall(ToolCall {
+                id: id.to_string(),
+                name: name.to_string(),
+                arguments: args.as_object().cloned().unwrap_or_default(),
+                arguments_error: None,
+                thought_signature: None,
+            })
+        };
+        let tr = |id: &str, name: &str, res: Option<mehh_agent::AgentToolResult>, is_error: bool| {
+            let (content, details) = match res {
+                Some(r) => (r.content, r.details),
+                None => (Vec::new(), None),
+            };
+            Message::ToolResult(ToolResultMessage {
+                tool_call_id: id.to_string(),
+                tool_name: name.to_string(),
+                content,
+                details,
+                is_error,
+                duration_ms: None,
+                usage: None,
+                timestamp: now_ms(),
+            })
+        };
+
+        let entries = vec![
+            entry(
+                "e1",
+                None,
+                Message::User(UserMessage {
+                    content: UserContent::Text("rename and undo ".repeat(30)),
+                    timestamp: now_ms(),
+                }),
+            ),
+            entry(
+                "e2",
+                Some("e1"),
+                Message::Assistant(AssistantMessage {
+                    content: vec![
+                        tc("r1", "read", serde_json::json!({ "path": "src_old.rs" })),
+                        tc("r_dup", "read", serde_json::json!({ "path": r"./sub\a.rs" })),
+                        tc("r_fail", "read", serde_json::json!({ "path": "denied_read.rs" })),
+                        tc("ap1", "apply_patch", serde_json::json!({ "patch": "..." })),
+                        tc("u_mv", "undo_edit", serde_json::json!({})),
+                    ],
+                    api: "faux".to_string(),
+                    provider: "faux".to_string(),
+                    model: "faux".to_string(),
+                    response_id: None,
+                    usage: Usage::default(),
+                    stop_reason: StopReason::ToolUse,
+                    error_message: None,
+                    timestamp: now_ms(),
+                }),
+            ),
+            entry("e3", Some("e2"), tr("r_fail", "read", None, true)),
+            entry("e4", Some("e3"), tr("ap1", "apply_patch", Some(patch_res), false)),
+            entry("e5", Some("e4"), tr("u_mv", "undo_edit", Some(undo_res), false)),
+            entry(
+                "e6",
+                Some("e5"),
+                Message::User(UserMessage {
+                    content: UserContent::Text("keep tail".to_string()),
+                    timestamp: now_ms(),
+                }),
+            ),
+        ];
+
+        let prep = prepare_compaction(&entries, 10).expect("Should prepare compaction");
+        assert_eq!(
+            prep.modified_files,
+            vec![
+                "src_new.rs".to_string(),
+                "src_old.rs".to_string(),
+                "sub/a.rs".to_string(),
+                "sub/b.rs".to_string(),
+            ]
+        );
+        assert!(
+            prep.read_files.is_empty(),
+            "modified/undone files (even read as './sub\\a.rs') and failed reads must not appear in read_files: {:?}",
+            prep.read_files
+        );
     }
 }

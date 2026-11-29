@@ -15,6 +15,7 @@ pub fn copy_toggle(target: &mut Settings, source: &Settings, key: &str) {
         "default_thinking_level" => target.default_thinking_level = source.default_thinking_level,
         "hide_thinking_block" => target.hide_thinking_block = source.hide_thinking_block,
         "auto_compact" => target.auto_compact = source.auto_compact,
+        "cache_retention" => target.cache_retention = source.cache_retention,
         _ => {}
     }
 }
@@ -150,6 +151,9 @@ pub(in crate::interactive) fn effective_permission_mode(
 pub(in crate::interactive) async fn effective_settings_snapshot(session: &AgentSession) -> Settings {
     let mut snapshot = session.settings.clone();
     snapshot.permission_mode = Some(session.inspection_manager.mode().await);
+    snapshot.cache_retention = Some(mehh_ai::resolve_cache_retention(
+        session.settings.cache_retention,
+    ));
     snapshot.default_thinking_level = session.settings.default_thinking_level.or_else(|| {
         Some(
             session
@@ -530,6 +534,32 @@ pub(in crate::interactive) fn build_settings_list(settings: &Settings) -> Settin
                 "Combine all queued follow-ups into the next turn".to_string(),
             ),
         ]),
+        SettingItem::new(
+            "cache_retention",
+            "Prompt cache",
+            cache_retention_label(mehh_ai::resolve_cache_retention(settings.cache_retention)),
+        )
+        .with_category("PERFORMANCE")
+        .with_values(vec![
+            "short".to_string(),
+            "long".to_string(),
+            "none".to_string(),
+        ])
+        .with_description("Prompt cache retention tier for supported models")
+        .with_value_descriptions(vec![
+            (
+                "short".to_string(),
+                "Standard ephemeral prompt cache (~5m)".to_string(),
+            ),
+            (
+                "long".to_string(),
+                "Extended prompt cache retention (~1h / 24h on supported models)".to_string(),
+            ),
+            (
+                "none".to_string(),
+                "Disable explicit prompt cache retention hints".to_string(),
+            ),
+        ]),
     ];
     SettingsList::new(items, 10)
 }
@@ -704,6 +734,18 @@ pub(in crate::interactive) fn apply_setting_cycle_dir(
                 "Auto-compact → off".to_string()
             })
         }
+        "cache_retention" => {
+            let order = [
+                mehh_ai::CacheRetention::Short,
+                mehh_ai::CacheRetention::Long,
+                mehh_ai::CacheRetention::None,
+            ];
+            let current = mehh_ai::resolve_cache_retention(session.settings.cache_retention);
+            let curr_idx = order.iter().position(|&r| r == current).unwrap_or(0);
+            let next = order[cycle_index(order.len(), curr_idx, forward)];
+            session.set_cache_retention(Some(next));
+            Ok(format!("Prompt cache → {}", cache_retention_label(next)))
+        }
         other => anyhow::bail!("Unknown setting: '{other}'"),
     }
 }
@@ -729,7 +771,25 @@ pub(super) fn canonical_setting_key(raw: &str) -> Option<&'static str> {
         "hide_thinking_block" | "hide_thinking" | "thinking_blocks" => Some("hide_thinking_block"),
         "steering_mode" | "steering" | "mid_turn" => Some("steering_mode"),
         "follow_up_mode" | "follow_up" | "followup" => Some("follow_up_mode"),
+        "cache_retention" | "cache" | "prompt_cache" => Some("cache_retention"),
         _ => None,
+    }
+}
+
+pub(super) fn cache_retention_label(retention: mehh_ai::CacheRetention) -> &'static str {
+    match retention {
+        mehh_ai::CacheRetention::Short => "short",
+        mehh_ai::CacheRetention::Long => "long",
+        mehh_ai::CacheRetention::None => "none",
+    }
+}
+
+pub(super) fn parse_cache_retention(raw: &str) -> anyhow::Result<mehh_ai::CacheRetention> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "short" | "5m" | "default" => Ok(mehh_ai::CacheRetention::Short),
+        "long" | "1h" | "24h" | "extended" => Ok(mehh_ai::CacheRetention::Long),
+        "none" | "off" | "disabled" => Ok(mehh_ai::CacheRetention::None),
+        other => anyhow::bail!("Invalid cache retention '{other}'. Choose: short, long, none"),
     }
 }
 
@@ -761,7 +821,7 @@ pub(in crate::interactive) async fn apply_setting_value(
 ) -> anyhow::Result<(String, String)> {
     let Some(key) = canonical_setting_key(raw_key) else {
         anyhow::bail!(
-            "Unknown setting '{raw_key}'. Available: permission_mode, thinking, auto_compact, theme, thinking_blocks, steering_mode, follow_up_mode"
+            "Unknown setting '{raw_key}'. Available: permission_mode, thinking, auto_compact, theme, thinking_blocks, steering_mode, follow_up_mode, cache_retention"
         );
     };
     let val = raw_value.trim();
@@ -831,6 +891,11 @@ pub(in crate::interactive) async fn apply_setting_value(
             let mode = parse_queue_mode(val)?;
             session.settings.follow_up_mode = Some(mode);
             format!("Follow-up queue → {}", queue_mode_label(mode))
+        }
+        "cache_retention" => {
+            let retention = parse_cache_retention(val)?;
+            session.set_cache_retention(Some(retention));
+            format!("Prompt cache → {}", cache_retention_label(retention))
         }
         _ => unreachable!(),
     };

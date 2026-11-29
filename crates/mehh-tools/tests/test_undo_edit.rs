@@ -134,3 +134,229 @@ async fn test_undo_edit_order_sync_and_cleanup() {
     assert!(popped.is_some());
     assert!(!store.has_snapshot(path));
 }
+
+#[tokio::test]
+async fn undo_edit_tool_supports_last_tx_rejects_conflicting_args_and_enforces_inspected_targets()
+{
+    struct Guard(std::path::PathBuf);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let temp_dir = std::env::temp_dir().join(format!(
+        "mehh_test_undo_last_tx_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&temp_dir).unwrap();
+    let _cleanup = Guard(temp_dir.clone());
+
+    let undo_store = Arc::new(EditUndoStore::new());
+    let write_tool = mehh_tools::WriteTool::new(temp_dir.clone()).with_undo_store(undo_store.clone());
+    let edit_tool = EditTool::new(temp_dir.clone()).with_undo_store(undo_store.clone());
+    let undo_tool = UndoEditTool::new(temp_dir.clone(), undo_store.clone());
+    let cancel = tokio_util::sync::CancellationToken::new();
+
+    // 1. Real WriteTool -> EditTool -> UndoEditTool {} -> UndoEditTool { scope: "last_tx" }
+    write_tool
+        .execute(
+            "w1",
+            serde_json::json!({ "path": "app.rs", "content": "v1\n" })
+                .as_object()
+                .unwrap()
+                .clone(),
+            cancel.clone(),
+            None,
+        )
+        .await
+        .unwrap();
+    edit_tool
+        .execute(
+            "e1",
+            serde_json::json!({ "path": "app.rs", "oldText": "v1", "newText": "v2" })
+                .as_object()
+                .unwrap()
+                .clone(),
+            cancel.clone(),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read_to_string(temp_dir.join("app.rs")).unwrap(), "v2\n");
+
+    undo_tool
+        .execute("u1", serde_json::Map::new(), cancel.clone(), None)
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read_to_string(temp_dir.join("app.rs")).unwrap(), "v1\n");
+
+    undo_tool
+        .execute(
+            "u2",
+            serde_json::json!({ "scope": "last_tx" })
+                .as_object()
+                .unwrap()
+                .clone(),
+            cancel.clone(),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!temp_dir.join("app.rs").exists());
+
+    // 2. Reject conflicting/invalid argument combinations.
+    assert!(undo_tool
+        .execute(
+            "bad1",
+            serde_json::json!({ "path": "a.txt", "scope": "last_tx" })
+                .as_object()
+                .unwrap()
+                .clone(),
+            cancel.clone(),
+            None,
+        )
+        .await
+        .is_err());
+    assert!(undo_tool
+        .execute(
+            "bad2",
+            serde_json::json!({ "scope": "file" })
+                .as_object()
+                .unwrap()
+                .clone(),
+            cancel.clone(),
+            None,
+        )
+        .await
+        .is_err());
+    assert!(undo_tool
+        .execute(
+            "bad3",
+            serde_json::json!({ "scope": "bogus" })
+                .as_object()
+                .unwrap()
+                .clone(),
+            cancel.clone(),
+            None,
+        )
+        .await
+        .is_err());
+
+    // 3. Enforce INSPECTED_TARGETS_ARG fail-closed semantics on last_tx undo.
+    write_tool
+        .execute(
+            "w2",
+            serde_json::json!({ "path": "b.rs", "content": "b_v1\n" })
+                .as_object()
+                .unwrap()
+                .clone(),
+            cancel.clone(),
+            None,
+        )
+        .await
+        .unwrap();
+    edit_tool
+        .execute(
+            "e2",
+            serde_json::json!({ "path": "b.rs", "oldText": "b_v1", "newText": "b_v2" })
+                .as_object()
+                .unwrap()
+                .clone(),
+            cancel.clone(),
+            None,
+        )
+        .await
+        .unwrap();
+
+    let (_tx_id, targets) = undo_store
+        .peek_last_transaction_targets()
+        .expect("expected edit transaction targets");
+    assert_eq!(targets.len(), 1);
+    let target_key = targets[0].queue_key.clone();
+    let target_path = targets[0].recorded_target.clone();
+
+    for malformed in [
+        serde_json::json!("bad"),
+        serde_json::json!({ "k": 123 }),
+        serde_json::json!({ "k": "" }),
+        serde_json::json!({}),
+        serde_json::json!({ "wrong_key": target_path.to_string_lossy() }),
+        serde_json::json!({ &target_key: temp_dir.join("other.rs").to_string_lossy() }),
+    ] {
+        let mut p = serde_json::json!({ "scope": "last_tx" })
+            .as_object()
+            .unwrap()
+            .clone();
+        p.insert(mehh_agent::INSPECTED_TARGETS_ARG.to_string(), malformed);
+        assert!(
+            undo_tool.execute("u_bad_target", p, cancel.clone(), None).await.is_err(),
+            "malformed/mismatched INSPECTED_TARGETS_ARG must fail closed"
+        );
+        assert_eq!(std::fs::read_to_string(temp_dir.join("b.rs")).unwrap(), "b_v2\n");
+    }
+
+    for bad_entry in [
+        serde_json::json!({ "": target_path.to_string_lossy() }),
+        serde_json::json!({ &target_key: "   " }),
+    ] {
+        let mut p = serde_json::json!({ "scope": "last_tx" })
+            .as_object()
+            .unwrap()
+            .clone();
+        p.insert(mehh_agent::INSPECTED_TARGETS_ARG.to_string(), bad_entry);
+        let err = undo_tool
+            .execute("u_bad_entry", p, cancel.clone(), None)
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("Malformed inspected target"),
+            "empty key or whitespace-only target must fail closed in parse_inspected_targets, got: {err}"
+        );
+    }
+
+    let mut valid_p = serde_json::json!({ "scope": "last_tx" })
+        .as_object()
+        .unwrap()
+        .clone();
+    valid_p.insert(
+        mehh_agent::INSPECTED_TARGETS_ARG.to_string(),
+        serde_json::json!({ target_key: target_path.to_string_lossy() }),
+    );
+    undo_tool
+        .execute("u_ok_target", valid_p, cancel.clone(), None)
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read_to_string(temp_dir.join("b.rs")).unwrap(), "b_v1\n");
+
+    // 4. Single-file undo_edit({ path }) still works after EditTool.
+    edit_tool
+        .execute(
+            "e3",
+            serde_json::json!({ "path": "b.rs", "oldText": "b_v1", "newText": "b_v3" })
+                .as_object()
+                .unwrap()
+                .clone(),
+            cancel.clone(),
+            None,
+        )
+        .await
+        .unwrap();
+    undo_tool
+        .execute(
+            "u_single",
+            serde_json::json!({ "path": "b.rs" })
+                .as_object()
+                .unwrap()
+                .clone(),
+            cancel,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read_to_string(temp_dir.join("b.rs")).unwrap(), "b_v1\n");
+}

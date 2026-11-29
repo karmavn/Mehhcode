@@ -114,7 +114,7 @@ type RuleSpecificity = (bool, bool, bool, usize, u8);
 fn is_path_bearing_tool(tool_name: &str) -> bool {
     matches!(
         tool_name.to_ascii_lowercase().as_str(),
-        "read" | "write" | "edit" | "undo_edit" | "ls" | "find" | "grep" | "analyze"
+        "read" | "write" | "edit" | "undo_edit" | "apply_patch" | "ls" | "find" | "grep" | "analyze"
     )
 }
 
@@ -179,18 +179,19 @@ fn path_matches_prefix(candidate: &str, raw_prefix: &str) -> bool {
     }
 }
 
-/// Path rules are matched against resolved paths, not the raw argument: a
-/// `..` segment or a symlink must not let `src/**/*.rs` cover `secret.rs`.
-/// Returns `None` when resolution fails so callers fail closed.
-fn canonical_rule_paths(ctx: &ToolInspectionContext, raw: &str) -> Option<Vec<String>> {
-    let resolved = crate::tool_inspection::resolve_existing_path(&ctx.cwd, raw)?;
-    let cwd = crate::tool_inspection::resolve_existing_path(&ctx.cwd, "")?;
-    let text = resolved.to_string_lossy();
-    let stripped = crate::settings::strip_windows_verbatim_prefix(&text);
-    let absolute = stripped.replace('\\', "/");
+/// Builds normalized rule candidate strings (absolute, cwd-relative, drive-root-relative)
+/// from already-resolved paths, stripping Windows `\\?\` verbatim prefixes on both sides
+/// so relative `path_glob` matching stays consistent.
+fn canonical_rule_paths_from_resolved(resolved: &Path, cwd: &Path) -> Vec<String> {
+    let resolved_text = resolved.to_string_lossy();
+    let stripped_resolved = crate::settings::strip_windows_verbatim_prefix(&resolved_text);
+    let absolute = stripped_resolved.replace('\\', "/");
+
+    let cwd_text = cwd.to_string_lossy();
+    let stripped_cwd = crate::settings::strip_windows_verbatim_prefix(&cwd_text);
 
     let mut candidates = vec![absolute.clone()];
-    if let Ok(relative) = resolved.strip_prefix(&cwd) {
+    if let Ok(relative) = Path::new(stripped_resolved.as_ref()).strip_prefix(Path::new(stripped_cwd.as_ref())) {
         candidates.push(relative.to_string_lossy().replace('\\', "/"));
     }
     // Rules written as `/etc/**` have no drive letter; on Windows expose the
@@ -198,7 +199,16 @@ fn canonical_rule_paths(ctx: &ToolInspectionContext, raw: &str) -> Option<Vec<St
     if let Some(idx) = absolute.find(":/") {
         candidates.push(absolute[idx + 1..].to_string());
     }
-    Some(candidates)
+    candidates
+}
+
+/// Path rules are matched against resolved paths, not the raw argument: a
+/// `..` segment or a symlink must not let `src/**/*.rs` cover `secret.rs`.
+/// Returns `None` when resolution fails so callers fail closed.
+fn canonical_rule_paths(ctx: &ToolInspectionContext, raw: &str) -> Option<Vec<String>> {
+    let resolved = crate::tool_inspection::resolve_existing_path(&ctx.cwd, raw)?;
+    let cwd = crate::tool_inspection::resolve_existing_path(&ctx.cwd, "")?;
+    Some(canonical_rule_paths_from_resolved(&resolved, &cwd))
 }
 
 fn is_rfc3986_unreserved(b: u8) -> bool {
@@ -757,6 +767,33 @@ impl PermissionStore {
     /// 3. Specific rules (those with arg_prefix or path_glob, longer prefix, or exact tool names)
     ///    take precedence over broad rules.
     pub fn evaluate(&self, ctx: &ToolInspectionContext) -> Option<InspectionVerdict> {
+        self.evaluate_with_undo_store(ctx, None)
+    }
+
+    /// Evaluates active rules against `ctx`, using `undo_store` to inspect omitted-path
+    /// `undo_edit` (`scope="last_tx"`) targets fail-closed.
+    pub fn evaluate_with_undo_store(
+        &self,
+        ctx: &ToolInspectionContext,
+        undo_store: Option<&crate::tool_inspection::UndoStoreSlot>,
+    ) -> Option<InspectionVerdict> {
+        if let Some(ref err) = self.load_error {
+            return Some(InspectionVerdict::Deny {
+                reason: format!(
+                    "Permissions store failed to load: {err} (denying tool '{}')",
+                    ctx.tool_name
+                ),
+            });
+        }
+        let extracted = crate::tool_inspection::extract_multi_targets(ctx, undo_store);
+        self.evaluate_with_targets(ctx, &extracted)
+    }
+
+    pub(crate) fn evaluate_with_targets(
+        &self,
+        ctx: &ToolInspectionContext,
+        extracted: &crate::tool_inspection::ExtractedTargets,
+    ) -> Option<InspectionVerdict> {
         if let Some(ref err) = self.load_error {
             return Some(InspectionVerdict::Deny {
                 reason: format!(
@@ -766,6 +803,78 @@ impl PermissionStore {
             });
         }
 
+        match extracted {
+            crate::tool_inspection::ExtractedTargets::SinglePath => self.evaluate_inner(ctx, None),
+            crate::tool_inspection::ExtractedTargets::Deny(reason) => {
+                Some(InspectionVerdict::Deny {
+                    reason: reason.clone(),
+                })
+            }
+            crate::tool_inspection::ExtractedTargets::Multi {
+                targets, preview, ..
+            } => {
+                if targets.is_empty() {
+                    return self.evaluate_inner(ctx, Some(None)).map(|verdict| match verdict {
+                        InspectionVerdict::RequireApproval {
+                            reason,
+                            preview: vp,
+                        } => InspectionVerdict::RequireApproval {
+                            reason,
+                            preview: preview.clone().or(vp),
+                        },
+                        other => other,
+                    });
+                }
+
+                let Some(cwd_resolved) =
+                    crate::tool_inspection::resolve_existing_path(&ctx.cwd, "")
+                else {
+                    return Some(InspectionVerdict::Deny {
+                        reason: format!(
+                            "Cannot safely resolve current working directory '{}'; access is denied.",
+                            ctx.cwd.display()
+                        ),
+                    });
+                };
+
+                let mut all_allow = true;
+                let mut first_ask: Option<(String, Option<String>)> = None;
+                for target in targets {
+                    let candidates =
+                        canonical_rule_paths_from_resolved(&target.resolved, &cwd_resolved);
+                    match self.evaluate_inner(ctx, Some(Some(candidates))) {
+                        Some(InspectionVerdict::Deny { reason }) => {
+                            return Some(InspectionVerdict::Deny { reason });
+                        }
+                        Some(InspectionVerdict::RequireApproval {
+                            reason,
+                            preview: vp,
+                        }) => {
+                            all_allow = false;
+                            first_ask.get_or_insert((reason, preview.clone().or(vp)));
+                        }
+                        Some(InspectionVerdict::Allow) => {}
+                        None => {
+                            all_allow = false;
+                        }
+                    }
+                }
+                if let Some((reason, p)) = first_ask {
+                    Some(InspectionVerdict::RequireApproval { reason, preview: p })
+                } else if all_allow {
+                    Some(InspectionVerdict::Allow)
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    fn evaluate_inner(
+        &self,
+        ctx: &ToolInspectionContext,
+        pre_resolved_paths: Option<Option<Vec<String>>>,
+    ) -> Option<InspectionVerdict> {
         let is_shell = mehh_execpolicy::is_shell_tool(&ctx.tool_name);
         let shell_cmd = if is_shell {
             ctx.args.get("command").and_then(|v| v.as_str())
@@ -777,7 +886,7 @@ impl PermissionStore {
             .as_ref()
             .is_none_or(mehh_execpolicy::ParsedCommand::is_safe_parse);
 
-        let mut canon_paths_cache: Option<Option<Vec<String>>> = None;
+        let mut canon_paths_cache: Option<Option<Vec<String>>> = pre_resolved_paths;
         let ws_pass = self.evaluate_rule_slice(
             &self.workspace_deny_rules,
             ctx,

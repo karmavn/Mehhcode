@@ -73,3 +73,77 @@ async fn test_moim_untrusted_ignores_file() {
 
     let _ = std::fs::remove_dir_all(&temp_dir);
 }
+
+#[tokio::test]
+async fn test_todo_tool_mutations_append_working_checklist_to_tool_result() {
+    let state = Arc::new(RwLock::new(TodoState::default()));
+    let tool = TodoTool::new(state);
+    let cancel = tokio_util::sync::CancellationToken::new();
+
+    let extract_text = |res: mehh_agent::AgentToolResult| -> String {
+        res.content
+            .into_iter()
+            .filter_map(|b| match b {
+                mehh_ai::ToolResultContentBlock::Text(t) => Some(t.text),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    let mut add_args = serde_json::Map::new();
+    add_args.insert("action".into(), serde_json::json!("add"));
+    add_args.insert("content".into(), serde_json::json!("Task A"));
+    let add_out = extract_text(
+        tool.execute("tc_add", add_args, cancel.clone(), None)
+            .await
+            .expect("add"),
+    );
+    assert!(add_out.contains("<working_checklist>"), "got: {add_out}");
+    assert!(add_out.contains("[ ] #1 Task A (pending)"), "got: {add_out}");
+    assert!(add_out.contains("</working_checklist>"), "got: {add_out}");
+
+    let mut upd_args = serde_json::Map::new();
+    upd_args.insert("action".into(), serde_json::json!("update"));
+    upd_args.insert("id".into(), serde_json::json!(1));
+    upd_args.insert("status".into(), serde_json::json!("in_progress"));
+    let upd_out = extract_text(
+        tool.execute("tc_upd", upd_args, cancel.clone(), None)
+            .await
+            .expect("update"),
+    );
+    assert!(upd_out.contains("<working_checklist>"), "got: {upd_out}");
+    assert!(
+        upd_out.contains("[/] #1 Task A (in_progress)"),
+        "got: {upd_out}"
+    );
+
+    let mut rep_args = serde_json::Map::new();
+    rep_args.insert("action".into(), serde_json::json!("replace"));
+    rep_args.insert(
+        "items".into(),
+        serde_json::json!([{"id": 2, "content": "Task B", "status": "completed"}]),
+    );
+    let rep_out = extract_text(
+        tool.execute("tc_rep", rep_args, cancel.clone(), None)
+            .await
+            .expect("replace"),
+    );
+    assert!(rep_out.contains("<working_checklist>"), "got: {rep_out}");
+    assert!(
+        rep_out.contains("[x] #2 Task B (completed)"),
+        "got: {rep_out}"
+    );
+
+    let mut clr_args = serde_json::Map::new();
+    clr_args.insert("action".into(), serde_json::json!("clear"));
+    let clr_out = extract_text(
+        tool.execute("tc_clr", clr_args, cancel, None)
+            .await
+            .expect("clear"),
+    );
+    assert!(
+        clr_out.contains(mehh_coding_agent::todo::CLEARED_CHECKLIST_BLOCK),
+        "got: {clr_out}"
+    );
+}

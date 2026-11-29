@@ -55,14 +55,20 @@ fn insert_custom_headers(
 }
 
 fn openai_responses_url(base_url: &str) -> String {
-    const DEFAULT_BASE: &str = "https://api.openai.com/v1";
-    let path = crate::http_safety::normalized_endpoint_path(base_url, DEFAULT_BASE);
+    let path = crate::http_safety::normalized_endpoint_path(
+        base_url,
+        crate::openai::DEFAULT_OPENAI_BASE_URL,
+    );
     let extra: &[&str] = if path.ends_with("/responses") {
         &[]
     } else {
         &["responses"]
     };
-    crate::http_safety::append_endpoint_segments_preserving_query(base_url, DEFAULT_BASE, extra)
+    crate::http_safety::append_endpoint_segments_preserving_query(
+        base_url,
+        crate::openai::DEFAULT_OPENAI_BASE_URL,
+        extra,
+    )
 }
 
 #[async_trait::async_trait]
@@ -541,6 +547,13 @@ pub fn build_openai_responses_request(
             );
         }
     }
+
+    crate::openai::apply_openai_cache_params(
+        &mut req_map,
+        model,
+        options,
+        crate::openai::DEFAULT_OPENAI_BASE_URL,
+    );
 
     serde_json::Value::Object(req_map)
 }
@@ -2258,5 +2271,53 @@ mod tests {
             lower.contains("user-agent: customrespagent/3.0\r\n"),
             "options.headers must override User-Agent in:\n{raw_req}"
         );
+    }
+
+    #[test]
+    fn openai_chat_and_responses_gate_cache_params_by_host_provider_and_model() {
+        let gpt41 = crate::catalog::resolve_model("openai-responses", Some("gpt-4.1"))
+            .expect("openai-responses/gpt-4.1");
+        let long_opts = StreamOptions {
+            session_id: Some("sess-resp-1".to_string()),
+            cache_retention: Some(CacheRetention::Long),
+            ..Default::default()
+        };
+        let req_41 = build_openai_responses_request(&gpt41, &Context::default(), &long_opts);
+        assert_eq!(req_41["prompt_cache_key"], "sess-resp-1");
+        assert_eq!(req_41["prompt_cache_retention"], "24h");
+
+        // Empty base_url falls back to https://api.openai.com/v1, and openai-codex / gpt-5.1-codex gets 24h.
+        let mut codex_resp = test_responses_model();
+        codex_resp.id = "gpt-5.1-codex".to_string();
+        codex_resp.provider = "openai-codex".to_string();
+        codex_resp.base_url = String::new();
+        let req_codex = build_openai_responses_request(&codex_resp, &Context::default(), &long_opts);
+        assert_eq!(req_codex["prompt_cache_key"], "sess-resp-1");
+        assert_eq!(req_codex["prompt_cache_retention"], "24h");
+
+        // CacheRetention::None omits both.
+        let none_opts = StreamOptions {
+            session_id: Some("sess-resp-1".to_string()),
+            cache_retention: Some(CacheRetention::None),
+            ..Default::default()
+        };
+        let req_none = build_openai_responses_request(&gpt41, &Context::default(), &none_opts);
+        assert!(req_none.get("prompt_cache_key").is_none());
+        assert!(req_none.get("prompt_cache_retention").is_none());
+
+        // Azure OpenAI Responses and custom localhost base URL must omit both unless opted in.
+        let azure = crate::catalog::resolve_model("azure-openai-responses", Some("gpt-4o"))
+            .expect("azure model");
+        let req_azure = build_openai_responses_request(&azure, &Context::default(), &long_opts);
+        assert!(req_azure.get("prompt_cache_key").is_none());
+        assert!(req_azure.get("prompt_cache_retention").is_none());
+
+        let local_resp = Model {
+            base_url: "http://localhost:11434/v1".to_string(),
+            ..codex_resp
+        };
+        let req_local = build_openai_responses_request(&local_resp, &Context::default(), &long_opts);
+        assert!(req_local.get("prompt_cache_key").is_none());
+        assert!(req_local.get("prompt_cache_retention").is_none());
     }
 }

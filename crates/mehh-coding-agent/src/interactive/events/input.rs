@@ -410,6 +410,7 @@ pub(in crate::interactive) async fn handle_non_approval_selector_key(
                                 session.session = mgr;
                                 session.clear_queues();
                                 session.todo_state.write().await.clear();
+                                session.undo_store.clear();
                                 crate::interactive::state::sync_state_from_session(state, session);
                                 state.items.push(TranscriptItem::System(format!(
                                     "Resumed session {}",
@@ -847,16 +848,24 @@ pub(in crate::interactive) async fn handle_tool_approval_key(
     false
 }
 
-pub(in crate::interactive) fn is_login_slash_command(input: &str) -> bool {
+fn matches_slash_command(input: &str, cmd: &str) -> bool {
     let trimmed = input.trim();
-    let Some(prefix) = trimmed.get(..6) else {
+    let Some(prefix) = trimmed.get(..cmd.len()) else {
         return false;
     };
-    if !prefix.eq_ignore_ascii_case("/login") {
+    if !prefix.eq_ignore_ascii_case(cmd) {
         return false;
     }
-    let rest = &trimmed[6..];
+    let rest = &trimmed[cmd.len()..];
     rest.is_empty() || rest.starts_with(char::is_whitespace)
+}
+
+pub(in crate::interactive) fn is_login_slash_command(input: &str) -> bool {
+    matches_slash_command(input, "/login")
+}
+
+pub(in crate::interactive) fn is_undo_slash_command(input: &str) -> bool {
+    matches_slash_command(input, "/undo")
 }
 
 pub(in crate::interactive) fn scrub_sensitive_submission(editor: &mut Editor) {
@@ -879,6 +888,13 @@ pub(in crate::interactive) fn queue_busy_submission(
     if is_login_slash_command(trimmed) || is_login_slash_command(inner) {
         state.items.push(TranscriptItem::System(
             "Cannot run /login while a turn is running; wait for the turn to finish and retry."
+                .to_string(),
+        ));
+        return;
+    }
+    if is_undo_slash_command(trimmed) || is_undo_slash_command(inner) {
+        state.items.push(TranscriptItem::System(
+            "Cannot run /undo while a turn is running; wait for the turn to finish and retry."
                 .to_string(),
         ));
         return;

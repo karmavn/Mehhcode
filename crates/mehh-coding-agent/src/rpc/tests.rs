@@ -764,6 +764,26 @@ async fn rpc_switch_session_refuses_missing_path_and_clears_state_on_reset() {
     session.steer("queued steer");
     session.follow_up("queued follow");
     session.todo_state.write().await.add("old todo".into());
+    let undo_store = session.undo_store();
+    let write_tool = session
+        .tools()
+        .iter()
+        .find(|t| t.name() == "write")
+        .expect("write tool in session")
+        .clone();
+    write_tool
+        .execute(
+            "tc_w1",
+            serde_json::json!({ "path": "rpc_reset.txt", "content": "one" })
+                .as_object()
+                .unwrap()
+                .clone(),
+            CancellationToken::new(),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(undo_store.has_transaction());
 
     let (client_write, server_read) = tokio::io::duplex(16 * 1024);
     let (server_write, client_read) = tokio::io::duplex(16 * 1024);
@@ -775,6 +795,7 @@ async fn rpc_switch_session_refuses_missing_path_and_clears_state_on_reset() {
             session.pending_steering_count(),
             session.pending_follow_up_count(),
             session.todo_state.read().await.items.len(),
+            session.undo_store().has_transaction(),
         ));
     });
 
@@ -798,8 +819,12 @@ async fn rpc_switch_session_refuses_missing_path_and_clears_state_on_reset() {
     assert_eq!(resp["id"], "sw_missing");
     assert_eq!(resp["success"], false);
     assert!(!missing_file.exists());
+    assert!(
+        undo_store.has_transaction(),
+        "failed switch_session must not clear undo_store"
+    );
 
-    // Switching to an existing file clears todo_state and queues.
+    // Switching to an existing file clears todo_state, queues, and undo_store.
     let ok_cmd = serde_json::json!({
         "id": "sw_ok",
         "type": "switch_session",
@@ -816,8 +841,27 @@ async fn rpc_switch_session_refuses_missing_path_and_clears_state_on_reset() {
     assert_eq!(resp_ok["id"], "sw_ok");
     assert_eq!(resp_ok["success"], true);
     assert_eq!(resp_ok["data"]["sessionId"], existing_sid);
+    assert!(
+        !undo_store.has_transaction(),
+        "successful switch_session must clear undo_store"
+    );
 
-    // Re-populate queues/todo then call new_session, verifying it clears them too.
+    // Re-populate queues/todo/undo_store then call new_session, verifying it clears them too.
+    mehh_tools::WriteTool::new(temp_dir.clone())
+        .with_undo_store(undo_store.clone())
+        .execute(
+            "tc_w2",
+            serde_json::json!({ "path": "rpc_reset2.txt", "content": "two" })
+                .as_object()
+                .unwrap()
+                .clone(),
+            CancellationToken::new(),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(undo_store.has_transaction());
+
     writer
         .write_all(b"{\"id\":\"st1\",\"type\":\"steer\",\"message\":\"s\"}\n")
         .await
@@ -837,11 +881,12 @@ async fn rpc_switch_session_refuses_missing_path_and_clears_state_on_reset() {
     assert_eq!(resp_ns["success"], true);
 
     drop(writer);
-    let (ok, steer_cnt, follow_cnt, todo_cnt) = rx_done.await.unwrap();
+    let (ok, steer_cnt, follow_cnt, todo_cnt, has_undo_tx) = rx_done.await.unwrap();
     assert!(ok);
     assert_eq!(steer_cnt, 0);
     assert_eq!(follow_cnt, 0);
     assert_eq!(todo_cnt, 0);
+    assert!(!has_undo_tx, "new_session must clear undo_store");
     let _ = std::fs::remove_dir_all(temp_dir);
 }
 

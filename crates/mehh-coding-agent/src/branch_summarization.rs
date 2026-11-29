@@ -1,11 +1,12 @@
 //! Automatic branch summarization for session tree navigation.
 
 use anyhow::{anyhow, Result};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use tokio_util::sync::CancellationToken;
 
 use crate::compaction::{
-    estimate_message_tokens, serialize_conversation, SUMMARIZATION_SYSTEM_PROMPT,
+    collect_read_and_modified_files, estimate_message_tokens, serialize_conversation,
+    SUMMARIZATION_SYSTEM_PROMPT,
 };
 use crate::session::{ContextEditReplacement, SessionEntry, SessionEntryKind, SessionManager};
 use mehh_ai::{Context, LlmProvider, Message, Model, UserContent, UserMessage};
@@ -131,9 +132,6 @@ pub fn collect_entries_for_branch_summary(
 
 /// Prepares branch entries into messages, trims to token budget, and extracts read/modified file paths.
 pub fn prepare_branch_entries(entries: &[SessionEntry], token_budget: usize) -> BranchPreparation {
-    let mut read_files_set = BTreeSet::new();
-    let mut modified_files_set = BTreeSet::new();
-
     let mut edits: HashMap<&str, &Option<ContextEditReplacement>> = HashMap::new();
     for entry in entries {
         if let SessionEntryKind::ContextEdit {
@@ -245,24 +243,6 @@ pub fn prepare_branch_entries(entries: &[SessionEntry], token_budget: usize) -> 
             break;
         }
 
-        if let Message::Assistant(ast) = &msg {
-            for b in &ast.content {
-                if let mehh_ai::AssistantContentBlock::ToolCall(call) = b {
-                    if let Some(path_val) = call.arguments.get("path").and_then(|v| v.as_str()) {
-                        match call.name.as_str() {
-                            "read" => {
-                                read_files_set.insert(path_val.to_string());
-                            }
-                            "write" | "edit" => {
-                                modified_files_set.insert(path_val.to_string());
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-            }
-        }
-
         messages.push(msg);
         total_tokens += entry_tokens;
         if !within_budget {
@@ -288,11 +268,7 @@ pub fn prepare_branch_entries(entries: &[SessionEntry], token_budget: usize) -> 
         total_tokens = messages.iter().map(estimate_message_tokens).sum();
     }
 
-    let read_files: Vec<String> = read_files_set
-        .into_iter()
-        .filter(|f| !modified_files_set.contains(f))
-        .collect();
-    let modified_files: Vec<String> = modified_files_set.into_iter().collect();
+    let (read_files, modified_files) = collect_read_and_modified_files(&messages);
 
     BranchPreparation {
         messages,
@@ -752,5 +728,109 @@ mod tests {
             Message::User(u) => assert_eq!(u.content.text(), "edited replacement"),
             other => panic!("expected user message, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn prepare_branch_entries_tracks_apply_patch_modified_files_and_skips_errors() {
+        use mehh_agent::AgentTool;
+        let dir = crate::TempTestDir::new("branch_apply_patch_files");
+        std::fs::write(dir.path().join("branch_old.rs"), "one\n").unwrap();
+        let patch_tool = mehh_tools::ApplyPatchTool::new(dir.path().to_path_buf());
+        let patch_res = patch_tool
+            .execute(
+                "ap_br",
+                serde_json::json!({
+                    "patch": "*** Begin Patch\n*** Update File: branch_old.rs\n*** Move to: branch_new.rs\n@@\n-one\n+two\n*** End Patch\n"
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+                CancellationToken::new(),
+                None,
+            )
+            .await
+            .unwrap();
+
+        let entries = vec![
+            SessionEntry {
+                id: "b1".to_string(),
+                parent_id: None,
+                timestamp: "2026-11-29T00:00:00Z".to_string(),
+                kind: SessionEntryKind::Message {
+                    message: Message::Assistant(mehh_ai::AssistantMessage {
+                        content: vec![
+                            mehh_ai::AssistantContentBlock::ToolCall(ToolCall {
+                                id: "w_err".to_string(),
+                                name: "write".to_string(),
+                                arguments: serde_json::json!({ "path": "blocked.rs", "content": "x" })
+                                    .as_object()
+                                    .unwrap()
+                                    .clone(),
+                                arguments_error: None,
+                                thought_signature: None,
+                            }),
+                            mehh_ai::AssistantContentBlock::ToolCall(ToolCall {
+                                id: "ap_ok".to_string(),
+                                name: "apply_patch".to_string(),
+                                arguments: serde_json::json!({ "patch": "..." })
+                                    .as_object()
+                                    .unwrap()
+                                    .clone(),
+                                arguments_error: None,
+                                thought_signature: None,
+                            }),
+                        ],
+                        api: "faux".to_string(),
+                        provider: "faux".to_string(),
+                        model: "faux".to_string(),
+                        response_id: None,
+                        usage: mehh_ai::Usage::default(),
+                        stop_reason: mehh_ai::StopReason::ToolUse,
+                        error_message: None,
+                        timestamp: now_ms(),
+                    }),
+                },
+            },
+            SessionEntry {
+                id: "b2".to_string(),
+                parent_id: Some("b1".to_string()),
+                timestamp: "2026-11-29T00:00:01Z".to_string(),
+                kind: SessionEntryKind::Message {
+                    message: Message::ToolResult(mehh_ai::ToolResultMessage {
+                        tool_call_id: "w_err".to_string(),
+                        tool_name: "write".to_string(),
+                        content: Vec::new(),
+                        details: None,
+                        is_error: true,
+                        duration_ms: None,
+                        usage: None,
+                        timestamp: now_ms(),
+                    }),
+                },
+            },
+            SessionEntry {
+                id: "b3".to_string(),
+                parent_id: Some("b2".to_string()),
+                timestamp: "2026-11-29T00:00:02Z".to_string(),
+                kind: SessionEntryKind::Message {
+                    message: Message::ToolResult(mehh_ai::ToolResultMessage {
+                        tool_call_id: "ap_ok".to_string(),
+                        tool_name: "apply_patch".to_string(),
+                        content: patch_res.content,
+                        details: patch_res.details,
+                        is_error: false,
+                        duration_ms: None,
+                        usage: None,
+                        timestamp: now_ms(),
+                    }),
+                },
+            },
+        ];
+
+        let prep = prepare_branch_entries(&entries, 100_000);
+        assert_eq!(
+            prep.modified_files,
+            vec!["branch_new.rs".to_string(), "branch_old.rs".to_string()]
+        );
     }
 }

@@ -158,9 +158,12 @@ impl AgentSession {
                         .reason
                         .unwrap_or_else(|| "Tool call blocked by inspection policy".to_string()))
                 } else {
-                    // Hand the approved target back so the codemode executor can
-                    // bind it into the nested call before the tool writes.
-                    Ok(res.approved_path)
+                    // Hand the approved target(s) back so the codemode executor can
+                    // bind them into the nested call before the tool writes.
+                    Ok(mehh_codemode::ApprovedTargets {
+                        single: res.approved_path,
+                        multi: res.approved_paths,
+                    })
                 }
             })
         });
@@ -267,7 +270,8 @@ impl AgentSession {
             .with_approval_handler_slot(self.approval_handler_slot.clone())
             .with_api_key_cache(self.subagent_api_key_cache.clone())
             .with_control(self.subagent_control.clone())
-            .with_lead_worker(self.lead_worker.clone()),
+            .with_lead_worker(self.lead_worker.clone())
+            .with_cache_retention(self.settings.cache_retention),
         )
     }
 
@@ -311,5 +315,10 @@ impl AgentSession {
         if let Some(ref codemode) = self.codemode_tool {
             codemode.replace_tools(self.codemode_backing_tools());
         }
+    }
+
+    pub fn set_cache_retention(&mut self, retention: Option<mehh_ai::CacheRetention>) {
+        self.settings.cache_retention = retention;
+        self.refresh_subagent_tool();
     }
 }

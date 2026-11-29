@@ -400,6 +400,24 @@ pub struct ModelCompat {
     /// Whether the OpenAI-compatible endpoint accepts `stream_options.include_usage`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub include_usage: Option<bool>,
+    /// Override for emitting `prompt_cache_key` / `prompt_cache_retention` on non-standard hosts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_prompt_cache_key: Option<bool>,
+}
+
+/// Derives a bounded `<= 64`-byte ASCII prompt cache routing key from `session_id`.
+/// Returns an empty string when `session_id` trims to empty so callers omit the field.
+pub fn derive_prompt_cache_key(session_id: &str) -> String {
+    let trimmed = session_id.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if trimmed.len() <= 64 && trimmed.bytes().all(|b| b.is_ascii_graphic()) {
+        return trimmed.to_string();
+    }
+    let mut hex = crate::sha256_hex(trimmed.as_bytes());
+    hex.truncate(59);
+    format!("mehh:{hex}")
 }
 
 pub type ThinkingLevelMap = HashMap<String, Option<String>>;
@@ -442,9 +460,9 @@ pub fn resolve_cache_retention_from(
     }
 }
 
-/// Resolves the cache retention policy from an explicit option and the `PI_CACHE_RETENTION` environment variable.
+/// Resolves the cache retention policy from an explicit option and the `MEHH_CACHE_RETENTION` environment variable.
 pub fn resolve_cache_retention(explicit: Option<CacheRetention>) -> CacheRetention {
-    let env_val = std::env::var("PI_CACHE_RETENTION").ok();
+    let env_val = std::env::var("MEHH_CACHE_RETENTION").ok();
     resolve_cache_retention_from(explicit, env_val.as_deref())
 }
 
@@ -996,5 +1014,34 @@ mod tests {
         let dbg = format!("{model:?}");
         assert!(!dbg.contains("secret-header-token"), "{dbg}");
         assert!(dbg.contains("[1 headers]"), "{dbg}");
+    }
+
+    #[test]
+    fn derive_prompt_cache_key_bounds_long_and_unicode_ids() {
+        assert_eq!(derive_prompt_cache_key(""), "");
+        assert_eq!(derive_prompt_cache_key("   \t\n "), "");
+        assert_eq!(derive_prompt_cache_key("  sess-123  "), "sess-123");
+
+        let exact_64 = "a".repeat(64);
+        assert_eq!(derive_prompt_cache_key(&exact_64), exact_64);
+
+        let long_ascii = "s".repeat(80);
+        let derived_long = derive_prompt_cache_key(&long_ascii);
+        assert_eq!(derived_long.len(), 64);
+        assert!(derived_long.starts_with("mehh:"));
+        assert!(derived_long.bytes().all(|b| b.is_ascii_graphic()));
+        assert!(derived_long[5..].bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+        assert_eq!(derived_long, derive_prompt_cache_key(&long_ascii));
+
+        let unicode_id = "phi\u{00ea}n-vi\u{1ec7}t-1";
+        let derived_unicode = derive_prompt_cache_key(unicode_id);
+        assert_eq!(derived_unicode.len(), 64);
+        assert!(derived_unicode.starts_with("mehh:"));
+        assert!(derived_unicode.bytes().all(|b| b.is_ascii_graphic()));
+
+        let spaced = "session with spaces";
+        let derived_spaced = derive_prompt_cache_key(spaced);
+        assert_eq!(derived_spaced.len(), 64);
+        assert!(derived_spaced.starts_with("mehh:"));
     }
 }

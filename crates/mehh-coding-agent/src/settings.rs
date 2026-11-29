@@ -302,6 +302,8 @@ pub struct Settings {
     pub lead_turns: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub web: Option<WebSettings>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_retention: Option<mehh_ai::CacheRetention>,
 }
 
 impl Settings {
@@ -406,6 +408,7 @@ impl SettingsManager {
             worker_model: overlay.worker_model.or(base.worker_model),
             lead_turns: overlay.lead_turns.or(base.lead_turns),
             web: merge_web_settings(base.web, overlay.web),
+            cache_retention: overlay.cache_retention.or(base.cache_retention),
         }
     }
 
@@ -537,6 +540,7 @@ mod tests {
             worker_model: None,
             lead_turns: None,
             web: None,
+            cache_retention: None,
         };
 
         SettingsManager::save_file(&file_path, &settings).unwrap();
@@ -565,6 +569,7 @@ mod tests {
             worker_model: Some("gemini-2.5-flash".to_string()),
             lead_turns: Some(2),
             web: None,
+            cache_retention: None,
         };
 
         let overlay = Settings {
@@ -582,6 +587,7 @@ mod tests {
             worker_model: None,
             lead_turns: None,
             web: None,
+            cache_retention: None,
         };
 
         let merged = SettingsManager::merge(base, overlay);
@@ -859,5 +865,32 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), b"first");
         write_file_atomic(&path, b"second", true).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"second");
+    }
+
+    #[test]
+    fn settings_merges_and_roundtrips_cache_retention() {
+        let parsed: Settings = serde_json::from_str(r#"{"cacheRetention":"long"}"#).unwrap();
+        assert_eq!(parsed.cache_retention, Some(mehh_ai::CacheRetention::Long));
+        let json = serde_json::to_string(&parsed).unwrap();
+        assert!(json.contains(r#""cacheRetention":"long""#), "{json}");
+
+        let base = Settings {
+            cache_retention: Some(mehh_ai::CacheRetention::Long),
+            ..Default::default()
+        };
+        let keep_base = SettingsManager::merge(base.clone(), Settings::default());
+        assert_eq!(keep_base.cache_retention, Some(mehh_ai::CacheRetention::Long));
+
+        let override_short = SettingsManager::merge(
+            base,
+            Settings {
+                cache_retention: Some(mehh_ai::CacheRetention::Short),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            override_short.cache_retention,
+            Some(mehh_ai::CacheRetention::Short)
+        );
     }
 }

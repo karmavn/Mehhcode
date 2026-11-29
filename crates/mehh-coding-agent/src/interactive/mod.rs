@@ -54,4 +54,4 @@ use render::{cap_preview_lines, compact_count, compact_path, ctx_bar, diff_visib
 pub use events::{apply_agent_event, run_interactive_mode};
 pub(crate) use events::AgentSignal;
 #[cfg(test)]
-use events::{SignalOutcome, apply_agent_signal, drain_agent_signals, expand_prompt_with_files, handle_agent_signal_async, handle_connect_input_paste, handle_interactive_paste, handle_mouse_event, handle_non_approval_selector_key, start_turn};
+use events::{SignalOutcome, apply_agent_signal, drain_agent_signals, expand_prompt_with_files, handle_agent_signal_async, handle_connect_input_paste, handle_interactive_paste, handle_mouse_event, handle_non_approval_selector_key, queue_busy_submission, start_turn};

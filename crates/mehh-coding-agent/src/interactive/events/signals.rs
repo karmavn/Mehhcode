@@ -29,6 +29,86 @@ pub(super) fn push_turn_error_once(state: &mut InteractiveState, notice: String)
     state.items.push(TranscriptItem::System(notice));
 }
 
+fn format_tool_args_summary(
+    tool_name: &str,
+    args: &serde_json::Map<String, serde_json::Value>,
+) -> String {
+    if tool_name == "apply_patch" {
+        return match mehh_tools::apply_patch::extract_patch_input(args) {
+            Some(raw) => match mehh_tools::apply_patch::parse_patch(raw) {
+                Ok(hunks) => {
+                    let Some(first) = hunks.first() else {
+                        return String::new();
+                    };
+                    let head = match first {
+                        mehh_tools::apply_patch::PatchHunk::AddFile { path, .. }
+                        | mehh_tools::apply_patch::PatchHunk::DeleteFile { path } => path.clone(),
+                        mehh_tools::apply_patch::PatchHunk::UpdateFile { path, move_to, .. } => {
+                            if let Some(dst) = move_to {
+                                format!("{path} -> {dst}")
+                            } else {
+                                path.clone()
+                            }
+                        }
+                    };
+                    if hunks.len() > 1 {
+                        format!("{head} (+{} more)", hunks.len() - 1)
+                    } else {
+                        head
+                    }
+                }
+                Err(_) => "<invalid patch>".to_string(),
+            },
+            None => String::new(),
+        };
+    }
+
+    if tool_name == "undo_edit" {
+        let path_arg = match args.get("path") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(serde_json::Value::String(s)) if !s.trim().is_empty() => Some(s.as_str()),
+            Some(_) => return "<invalid undo_edit args>".to_string(),
+        };
+        let scope_is_last_tx = match args.get("scope") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(serde_json::Value::String(s)) if s == "file" => Some(false),
+            Some(serde_json::Value::String(s)) if s == "last_tx" => Some(true),
+            Some(_) => return "<invalid undo_edit args>".to_string(),
+        };
+        let force = match args.get("force") {
+            None | Some(serde_json::Value::Null) => false,
+            Some(serde_json::Value::Bool(b)) => *b,
+            Some(_) => return "<invalid undo_edit args>".to_string(),
+        };
+        return match (path_arg, scope_is_last_tx) {
+            (Some(_), Some(true)) | (None, Some(false)) => "<invalid undo_edit args>".to_string(),
+            (Some(p), None | Some(false)) => p.to_string(),
+            (None, None | Some(true)) => {
+                if force {
+                    "last_tx --force".to_string()
+                } else {
+                    "last_tx".to_string()
+                }
+            }
+        };
+    }
+
+    if let Some(p) = args.get("path").and_then(|v| v.as_str()) {
+        p.to_string()
+    } else if let Some(cmd) = args.get("command").and_then(|v| v.as_str()) {
+        cmd.chars().take(40).collect::<String>()
+    } else if let Some(q) = args
+        .get("query")
+        .or_else(|| args.get("pattern"))
+        .or_else(|| args.get("url"))
+        .and_then(|v| v.as_str())
+    {
+        q.to_string()
+    } else {
+        String::new()
+    }
+}
+
 /// Applies agent lifecycle and stream events to update interactive state and transcript.
 pub fn apply_agent_event(state: &mut InteractiveState, event: &AgentEvent) {
     match event {
@@ -125,20 +205,7 @@ pub fn apply_agent_event(state: &mut InteractiveState, event: &AgentEvent) {
                 });
                 return;
             }
-            let args_summary = if let Some(p) = args.get("path").and_then(|v| v.as_str()) {
-                p.to_string()
-            } else if let Some(cmd) = args.get("command").and_then(|v| v.as_str()) {
-                cmd.chars().take(40).collect::<String>()
-            } else if let Some(q) = args
-                .get("query")
-                .or_else(|| args.get("pattern"))
-                .or_else(|| args.get("url"))
-                .and_then(|v| v.as_str())
-            {
-                q.to_string()
-            } else {
-                String::new()
-            };
+            let args_summary = format_tool_args_summary(tool_name, args);
             state.items.push(TranscriptItem::ToolCall {
                 id: tool_call_id.clone(),
                 name: tool_name.clone(),

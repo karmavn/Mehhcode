@@ -91,13 +91,8 @@ pub fn canonicalize_lossy(path: &Path) -> PathBuf {
         .unwrap_or_else(|_| path.to_path_buf())
 }
 
-/// Normalize a path for equality/prefix comparison: strip Windows verbatim
-/// prefixes (`\\?\UNC\` -> `\\`, `\\?\` -> ``) and fold case on Windows/macOS.
-pub fn normalize_path_for_comparison(path: &Path) -> PathBuf {
-    let Some(raw) = path.to_str() else {
-        return path.to_path_buf();
-    };
-    let stripped: std::borrow::Cow<'_, str> = if raw
+fn strip_verbatim_prefix_cow(raw: &str) -> std::borrow::Cow<'_, str> {
+    if raw
         .get(..8)
         .is_some_and(|p| p.eq_ignore_ascii_case(r"\\?\UNC\") || p.eq_ignore_ascii_case("//?/UNC/"))
     {
@@ -109,13 +104,84 @@ pub fn normalize_path_for_comparison(path: &Path) -> PathBuf {
         std::borrow::Cow::Borrowed(&raw[4..])
     } else {
         std::borrow::Cow::Borrowed(raw)
+    }
+}
+
+/// Normalize a path for equality/prefix comparison: strip Windows verbatim
+/// prefixes (`\\?\UNC\` -> `\\`, `\\?\` -> ``) and fold case on Windows/macOS.
+pub fn normalize_path_for_comparison(path: &Path) -> PathBuf {
+    let Some(raw) = path.to_str() else {
+        return path.to_path_buf();
     };
+    let stripped = strip_verbatim_prefix_cow(raw);
 
     // macOS APFS is case-insensitive by default, like Windows NTFS.
     if cfg!(any(windows, target_os = "macos")) {
         PathBuf::from(stripped.to_lowercase())
     } else {
         PathBuf::from(stripped.as_ref())
+    }
+}
+
+fn relative_components_if_within(path: &Path, cwd: &Path) -> Option<String> {
+    let path_raw = path.to_str()?;
+    let _cwd_raw = cwd.to_str()?;
+    let stripped_path_str = strip_verbatim_prefix_cow(path_raw);
+    let norm_path = normalize_path_for_comparison(Path::new(stripped_path_str.as_ref()));
+    let norm_cwd = normalize_path_for_comparison(cwd);
+
+    let stripped_comps: Vec<Component<'_>> = Path::new(stripped_path_str.as_ref())
+        .components()
+        .filter(|c| !matches!(c, Component::CurDir))
+        .collect();
+    let norm_path_comps: Vec<Component<'_>> = norm_path
+        .components()
+        .filter(|c| !matches!(c, Component::CurDir))
+        .collect();
+    let norm_cwd_comps: Vec<Component<'_>> = norm_cwd
+        .components()
+        .filter(|c| !matches!(c, Component::CurDir))
+        .collect();
+
+    if norm_cwd_comps.is_empty()
+        || stripped_comps.len() != norm_path_comps.len()
+        || norm_path_comps.len() < norm_cwd_comps.len()
+        || norm_path_comps[..norm_cwd_comps.len()] != norm_cwd_comps[..]
+    {
+        return None;
+    }
+
+    let tail = &stripped_comps[norm_cwd_comps.len()..];
+    if tail.is_empty() {
+        return Some(".".to_string());
+    }
+    if tail.iter().any(|c| !matches!(c, Component::Normal(_))) {
+        return None;
+    }
+    let parts: Vec<String> = tail
+        .iter()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    Some(parts.join("/"))
+}
+
+/// Formats `path` relative to `cwd` (forward slashes, case-preserving on the
+/// path's tail, case-insensitive prefix matching on Windows/macOS, and stripping
+/// Windows verbatim prefixes). Falls back to `/`-normalized `path` outside `cwd`.
+pub fn display_relative_path(path: &Path, cwd: &Path) -> String {
+    if let Some(rel) = relative_components_if_within(path, cwd) {
+        return rel;
+    }
+    if path.is_absolute() {
+        if let Some(rel) =
+            relative_components_if_within(&canonicalize_lossy(path), &canonicalize_lossy(cwd))
+        {
+            return rel;
+        }
+    }
+    match path.to_str() {
+        Some(raw) => strip_verbatim_prefix_cow(raw).replace('\\', "/"),
+        None => path.to_string_lossy().replace('\\', "/"),
     }
 }
 
@@ -350,6 +416,66 @@ mod tests {
         assert!(
             policy.validate(&dir.path().join("file.txt")).is_err(),
             "empty root must never match arbitrary paths"
+        );
+    }
+
+    #[test]
+    fn display_relative_path_handles_case_mismatch_verbatim_prefix_and_outside_paths() {
+        let dir = crate::TempTestDir::new("rel_display_case");
+        let sub_dir = dir.path().join("CamelCaseDir");
+        std::fs::create_dir_all(&sub_dir).unwrap();
+        let file = sub_dir.join("NewFile.txt");
+        std::fs::write(&file, "x").unwrap();
+
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                display_relative_path(
+                    Path::new(r"\\?\C:\Work\Repo\src\Foo.rs"),
+                    Path::new(r"c:\work\repo"),
+                ),
+                "src/Foo.rs"
+            );
+            assert_eq!(
+                display_relative_path(Path::new(r"\\?\C:\Work\Repo"), Path::new(r"c:\work\repo")),
+                "."
+            );
+        }
+
+        if cfg!(any(windows, target_os = "macos")) {
+            let swapped_root = PathBuf::from(
+                dir.path()
+                    .to_string_lossy()
+                    .chars()
+                    .map(|c| {
+                        if c.is_ascii_lowercase() {
+                            c.to_ascii_uppercase()
+                        } else if c.is_ascii_uppercase() {
+                            c.to_ascii_lowercase()
+                        } else {
+                            c
+                        }
+                    })
+                    .collect::<String>(),
+            );
+            assert_eq!(
+                display_relative_path(&file, &swapped_root),
+                "CamelCaseDir/NewFile.txt"
+            );
+        }
+
+        let outside = PathBuf::from(if cfg!(windows) {
+            r"D:\Outside\other.rs"
+        } else {
+            "/outside/other.rs"
+        });
+        assert_eq!(
+            display_relative_path(&outside, dir.path()),
+            if cfg!(windows) {
+                "D:/Outside/other.rs"
+            } else {
+                "/outside/other.rs"
+            }
         );
     }
 }

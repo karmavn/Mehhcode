@@ -1009,3 +1009,157 @@ async fn i10_force_finalize_stream_err_returns_model_error() {
     assert_eq!(res.is_error, Some(true));
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[tokio::test]
+async fn subagent_child_receives_child_session_id_and_cache_retention() {
+    let dir = crate::TempTestDir::new("subagent_cache_opts");
+    let faux = Arc::new(FauxProvider::with_responses(vec![faux_assistant_message(
+        "child done",
+    )]));
+    let tools = mehh_tools::create_coding_tools(dir.path().to_path_buf());
+    let sub = SubagentTool::new(
+        dir.path().to_path_buf(),
+        faux_model(),
+        faux.clone(),
+        None,
+        tools,
+        0,
+    )
+    .with_cache_retention(Some(mehh_ai::CacheRetention::Long));
+
+    let mut params = Map::new();
+    params.insert("prompt".into(), Value::String("check crate".into()));
+    params.insert("mode".into(), Value::String("research".into()));
+    let res = sub
+        .execute("tc_sub_cache", params, CancellationToken::new(), None)
+        .await
+        .expect("subagent execute");
+    assert_ne!(res.is_error, Some(true));
+
+    let expected_child_id = res
+        .details
+        .as_ref()
+        .and_then(|d| d.get("subagent"))
+        .and_then(|s| s.get("child_id"))
+        .and_then(|v| v.as_str())
+        .expect("child_id detail");
+
+    let reqs = faux.recorded_requests();
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(reqs[0].options.session_id.as_deref(), Some(expected_child_id));
+    assert_eq!(
+        reqs[0].options.cache_retention,
+        Some(mehh_ai::CacheRetention::Long)
+    );
+}
+
+#[tokio::test]
+async fn collect_files_touched_includes_apply_patch_and_excludes_failed_calls() {
+    let dir = crate::TempTestDir::new("subagent_files_touched_patch");
+    std::fs::write(dir.path().join("mod_me.rs"), "old\n").unwrap();
+    std::fs::write(dir.path().join("old_name.rs"), "move me\n").unwrap();
+    std::fs::write(dir.path().join("del_me.rs"), "bye\n").unwrap();
+
+    let store = Arc::new(mehh_tools::EditUndoStore::new());
+    let patch_tool =
+        mehh_tools::ApplyPatchTool::new(dir.path().to_path_buf()).with_undo_store(store.clone());
+    let undo_tool = mehh_tools::UndoEditTool::new(dir.path().to_path_buf(), store.clone());
+
+    let patch_res = patch_tool
+        .execute(
+            "ap1",
+            json!({
+                "patch": "*** Begin Patch\n*** Add File: new.rs\n+hi\n*** Update File: mod_me.rs\n@@\n-old\n+new\n*** Update File: old_name.rs\n*** Move to: moved_name.rs\n@@\n-move me\n+moved\n*** Delete File: del_me.rs\n*** End Patch\n"
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+            CancellationToken::new(),
+            None,
+        )
+        .await
+        .unwrap();
+
+    let undo_res = undo_tool
+        .execute("u1", Map::new(), CancellationToken::new(), None)
+        .await
+        .unwrap();
+
+    let messages = vec![
+        Message::Assistant(mehh_ai::faux_tool_call_message(vec![
+            mehh_ai::faux_tool_call("w_ok", "write", json!({ "path": "written.rs", "content": "x" })),
+            mehh_ai::faux_tool_call("w_dup", "write", json!({ "path": "./written.rs", "content": "y" })),
+            mehh_ai::faux_tool_call("w_sep1", "write", json!({ "path": r"sub\a.rs", "content": "1" })),
+            mehh_ai::faux_tool_call("w_sep2", "write", json!({ "path": "sub/a.rs", "content": "2" })),
+            mehh_ai::faux_tool_call("w_err", "write", json!({ "path": "denied.rs", "content": "x" })),
+            mehh_ai::faux_tool_call("ap_ok", "apply_patch", json!({ "patch": "..." })),
+            mehh_ai::faux_tool_call("ap_err", "apply_patch", json!({ "patch": "..." })),
+            mehh_ai::faux_tool_call("u_ok", "undo_edit", json!({})),
+        ])),
+        Message::ToolResult(mehh_ai::ToolResultMessage {
+            tool_call_id: "w_ok".into(),
+            tool_name: "write".into(),
+            content: Vec::new(),
+            details: None,
+            is_error: false,
+            duration_ms: None,
+            usage: None,
+            timestamp: 1,
+        }),
+        Message::ToolResult(mehh_ai::ToolResultMessage {
+            tool_call_id: "w_err".into(),
+            tool_name: "write".into(),
+            content: Vec::new(),
+            details: None,
+            is_error: true,
+            duration_ms: None,
+            usage: None,
+            timestamp: 2,
+        }),
+        Message::ToolResult(mehh_ai::ToolResultMessage {
+            tool_call_id: "ap_ok".into(),
+            tool_name: "apply_patch".into(),
+            content: patch_res.content,
+            details: patch_res.details,
+            is_error: false,
+            duration_ms: None,
+            usage: None,
+            timestamp: 3,
+        }),
+        Message::ToolResult(mehh_ai::ToolResultMessage {
+            tool_call_id: "ap_err".into(),
+            tool_name: "apply_patch".into(),
+            content: Vec::new(),
+            details: Some(json!({ "files": [{ "op": "add", "path": "failed_patch.rs" }] })),
+            is_error: true,
+            duration_ms: None,
+            usage: None,
+            timestamp: 4,
+        }),
+        Message::ToolResult(mehh_ai::ToolResultMessage {
+            tool_call_id: "u_ok".into(),
+            tool_name: "undo_edit".into(),
+            content: undo_res.content,
+            details: undo_res.details,
+            is_error: false,
+            duration_ms: None,
+            usage: None,
+            timestamp: 5,
+        }),
+    ];
+
+    let touched = collect_files_touched(&messages);
+    assert_eq!(
+        touched,
+        vec![
+            "written.rs".to_string(),
+            r"sub\a.rs".to_string(),
+            "new.rs".to_string(),
+            "mod_me.rs".to_string(),
+            "old_name.rs".to_string(),
+            "moved_name.rs".to_string(),
+            "del_me.rs".to_string(),
+        ],
+        "files_touched must preserve first-seen formatting, include apply_patch+undo_edit, and contain zero duplicates or absolute-path duplicates"
+    );
+}

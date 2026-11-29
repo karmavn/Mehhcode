@@ -73,6 +73,32 @@ pub async fn inspected_target(
     }
 }
 
+/// Parses inspector-bound multi-target paths (`INSPECTED_TARGETS_ARG`) fail-closed.
+/// Absent -> `Ok(None)`; valid JSON object of non-empty strings (including `{}`) -> `Ok(Some(map))`;
+/// any malformed structure or empty/non-string value -> `Err(...)`.
+pub(crate) fn parse_inspected_targets(
+    params: &serde_json::Map<String, serde_json::Value>,
+) -> Result<Option<std::collections::HashMap<String, PathBuf>>, String> {
+    let Some(val) = params.get(mehh_agent::INSPECTED_TARGETS_ARG) else {
+        return Ok(None);
+    };
+    let obj = val
+        .as_object()
+        .ok_or_else(|| "Malformed internal inspected targets metadata".to_string())?;
+    let mut targets = std::collections::HashMap::with_capacity(obj.len());
+    for (k, v) in obj {
+        if k.trim().is_empty() {
+            return Err("Malformed inspected target entry: empty key".to_string());
+        }
+        let s = v
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| format!("Malformed inspected target entry for '{k}'"))?;
+        targets.insert(k.clone(), PathBuf::from(s));
+    }
+    Ok(Some(targets))
+}
+
 /// Write `bytes` only if `path` still resolves to `expected_target`, which the
 /// caller captured when it inspected the path.
 pub async fn atomic_write_checked(
@@ -109,6 +135,34 @@ async fn write_temp_exclusive(temp_path: &Path, bytes: &[u8]) -> Result<(), Stri
     Ok(())
 }
 
+fn temp_artifact_path(target: &Path, kind: &str) -> Result<PathBuf, String> {
+    let parent = target.parent().unwrap_or_else(|| Path::new("."));
+    let file_name = target
+        .file_name()
+        .ok_or_else(|| format!("Invalid file path: {}", target.display()))?;
+    Ok(parent.join(format!(
+        ".{}.{}-{}-{}",
+        file_name.to_string_lossy(),
+        kind,
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    )))
+}
+
+async fn remove_file_clearing_readonly(path: &Path) {
+    #[cfg(windows)]
+    if let Ok(meta) = tokio::fs::metadata(path).await {
+        let mut perms = meta.permissions();
+        if perms.readonly() {
+            // Windows-only cleanup of DOS readonly bit on temporary/hop files.
+            #[allow(clippy::permissions_set_readonly_false)]
+            perms.set_readonly(false);
+            let _ = tokio::fs::set_permissions(path, perms).await;
+        }
+    }
+    let _ = tokio::fs::remove_file(path).await;
+}
+
 async fn atomic_write_inner(
     requested: &Path,
     expected_target: Option<&Path>,
@@ -124,18 +178,7 @@ async fn atomic_write_inner(
         }
     }
     let path = resolved.as_path();
-
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let file_name = path
-        .file_name()
-        .ok_or_else(|| format!("Invalid file path: {}", path.display()))?;
-    let temp_name = format!(
-        ".{}.mehh-tmp-{}-{}",
-        file_name.to_string_lossy(),
-        std::process::id(),
-        uuid::Uuid::new_v4()
-    );
-    let temp_path = parent.join(temp_name);
+    let temp_path = temp_artifact_path(path, "mehh-tmp")?;
 
     let permissions = match tokio::fs::metadata(path).await {
         Ok(meta) => Some(meta.permissions()),
@@ -166,19 +209,252 @@ async fn atomic_write_inner(
     .await;
 
     if write_result.is_err() {
-        #[cfg(windows)]
-        if let Ok(meta) = tokio::fs::metadata(&temp_path).await {
-            let mut perms = meta.permissions();
-            if perms.readonly() {
-                // Windows-only cleanup of DOS readonly bit on failed temp file.
-                #[allow(clippy::permissions_set_readonly_false)]
-                perms.set_readonly(false);
-                let _ = tokio::fs::set_permissions(&temp_path, perms).await;
-            }
-        }
-        let _ = tokio::fs::remove_file(&temp_path).await;
+        remove_file_clearing_readonly(&temp_path).await;
     }
     write_result
+}
+
+async fn validate_case_rename_endpoints(
+    from_req: &Path,
+    from_expected: &Path,
+    to_req: &Path,
+    to_expected: &Path,
+) -> Result<std::fs::Permissions, String> {
+    let from_meta = tokio::fs::symlink_metadata(from_req)
+        .await
+        .map_err(|e| format!("Failed to stat {}: {e}", from_req.display()))?;
+    if !from_meta.file_type().is_file() {
+        return Err(format!(
+            "Refusing to rename {}: source must be a regular file",
+            from_req.display()
+        ));
+    }
+
+    match tokio::fs::symlink_metadata(to_req).await {
+        Ok(to_meta) if !to_meta.file_type().is_file() => {
+            return Err(format!(
+                "Refusing to rename to {}: destination is a non-regular file or symlink",
+                to_req.display()
+            ));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("Failed to stat {}: {e}", to_req.display())),
+    }
+
+    if !targets_match(from_req, from_expected) {
+        return Err(format!(
+            "Refusing to rename {}: target changed since it was inspected",
+            from_req.display()
+        ));
+    }
+    if !targets_match(to_req, to_expected) {
+        return Err(format!(
+            "Refusing to rename to {}: target changed since it was inspected",
+            to_req.display()
+        ));
+    }
+
+    Ok(from_meta.permissions())
+}
+
+/// Replaces `from_req` with `to_req` carrying `bytes` via an intermediate hop so
+/// Windows NTFS updates directory-entry casing on case-only renames (`foo.rs` -> `Foo.rs`).
+pub async fn atomic_case_rename_with_bytes(
+    from_req: &Path,
+    from_expected: &Path,
+    to_req: &Path,
+    to_expected: &Path,
+    bytes: &[u8],
+) -> Result<(), String> {
+    let permissions =
+        validate_case_rename_endpoints(from_req, from_expected, to_req, to_expected).await?;
+
+    let temp_path = temp_artifact_path(to_req, "mehh-tmp")?;
+    let hop_path = temp_artifact_path(from_req, "mehh-case-hop")?;
+
+    let stage_res = async {
+        write_temp_exclusive(&temp_path, bytes).await?;
+        tokio::fs::set_permissions(&temp_path, permissions)
+            .await
+            .map_err(|e| format!("Failed to copy permissions: {e}"))?;
+        validate_case_rename_endpoints(from_req, from_expected, to_req, to_expected).await?;
+        Ok::<(), String>(())
+    }
+    .await;
+    if let Err(e) = stage_res {
+        remove_file_clearing_readonly(&temp_path).await;
+        return Err(e);
+    }
+
+    if let Err(e) = tokio::fs::rename(from_req, &hop_path).await {
+        remove_file_clearing_readonly(&temp_path).await;
+        return Err(format!(
+            "Failed to stage case-only rename from {}: {e}",
+            from_req.display()
+        ));
+    }
+
+    if let Err(e) = tokio::fs::rename(&temp_path, to_req).await {
+        remove_file_clearing_readonly(&temp_path).await;
+        if let Err(rb_err) = tokio::fs::rename(&hop_path, from_req).await {
+            return Err(format!(
+                "Failed to finalize case-only rename to {}: {e}; rollback from {} to {} also failed: {rb_err}",
+                to_req.display(),
+                hop_path.display(),
+                from_req.display()
+            ));
+        }
+        return Err(format!(
+            "Failed to finalize case-only rename to {}: {e}",
+            to_req.display()
+        ));
+    }
+
+    remove_file_clearing_readonly(&hop_path).await;
+    Ok(())
+}
+
+pub(crate) enum RollbackStep {
+    RestoreFile {
+        req: PathBuf,
+        expected_target: PathBuf,
+        bytes: Vec<u8>,
+    },
+    RemoveCreatedFile {
+        req: PathBuf,
+        expected_target: PathBuf,
+    },
+    CaseRenameBack {
+        from_req: PathBuf,
+        from_expected: PathBuf,
+        to_req: PathBuf,
+        to_expected: PathBuf,
+        bytes: Vec<u8>,
+    },
+    RemoveEmptyDir(PathBuf),
+    UnrestorableOversized(PathBuf),
+}
+
+async fn create_parent_dirs_tracked(
+    target: &Path,
+    created_dirs: &mut Vec<PathBuf>,
+) -> Result<(), String> {
+    let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return Ok(());
+    };
+    let mut missing = Vec::new();
+    let mut cur = parent;
+    while !cur.as_os_str().is_empty() {
+        match tokio::fs::metadata(cur).await {
+            Ok(meta) if meta.is_dir() => break,
+            Ok(_) => {
+                return Err(format!(
+                    "Cannot create parent directory {}: non-directory exists at {}",
+                    parent.display(),
+                    cur.display()
+                ));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                missing.push(cur.to_path_buf());
+                match cur.parent() {
+                    Some(p) => cur = p,
+                    None => break,
+                }
+            }
+            Err(e) => {
+                return Err(format!(
+                    "Failed to stat parent directory {}: {e}",
+                    cur.display()
+                ));
+            }
+        }
+    }
+    for dir in missing.into_iter().rev() {
+        match tokio::fs::create_dir(&dir).await {
+            Ok(()) => created_dirs.push(dir),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => {
+                return Err(format!(
+                    "Failed to create parent directory {}: {e}",
+                    dir.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) async fn create_parent_dirs_with_rollback(
+    target: &Path,
+    rollback_log: &mut Vec<RollbackStep>,
+) -> Result<(), String> {
+    let mut created_dirs = Vec::new();
+    let res = create_parent_dirs_tracked(target, &mut created_dirs).await;
+    for dir in created_dirs {
+        rollback_log.push(RollbackStep::RemoveEmptyDir(dir));
+    }
+    res
+}
+
+pub(crate) async fn run_rollback(steps: Vec<RollbackStep>) -> Option<String> {
+    let mut errs = Vec::new();
+    for step in steps.into_iter().rev() {
+        let res = match step {
+            RollbackStep::RestoreFile {
+                req,
+                expected_target,
+                bytes,
+            } => atomic_write_checked(&req, &expected_target, &bytes).await,
+            RollbackStep::RemoveCreatedFile {
+                req,
+                expected_target,
+            } => {
+                let current = resolve_write_target(&req).await;
+                if targets_match(&current, &expected_target) {
+                    tokio::fs::remove_file(&current)
+                        .await
+                        .map_err(|e| format!("Failed to remove {}: {e}", current.display()))
+                } else {
+                    Err(format!(
+                        "Refusing to remove {} during rollback: target changed",
+                        req.display()
+                    ))
+                }
+            }
+            RollbackStep::CaseRenameBack {
+                from_req,
+                from_expected,
+                to_req,
+                to_expected,
+                bytes,
+            } => {
+                atomic_case_rename_with_bytes(
+                    &from_req,
+                    &from_expected,
+                    &to_req,
+                    &to_expected,
+                    &bytes,
+                )
+                .await
+            }
+            RollbackStep::RemoveEmptyDir(dir) => tokio::fs::remove_dir(&dir)
+                .await
+                .map_err(|e| format!("Failed to remove directory {}: {e}", dir.display())),
+            RollbackStep::UnrestorableOversized(path) => Err(format!(
+                "Cannot restore oversized file {}",
+                path.display()
+            )),
+        };
+        if let Err(e) = res {
+            errs.push(e);
+        }
+    }
+    if errs.is_empty() {
+        None
+    } else {
+        Some(errs.join("; "))
+    }
 }
 
 #[cfg(test)]
@@ -350,5 +626,151 @@ mod tests {
             perms.set_readonly(false);
         }
         std::fs::set_permissions(&target, perms).unwrap();
+    }
+
+    #[tokio::test]
+    async fn atomic_case_rename_with_bytes_updates_actual_directory_entry_casing() {
+        let dir = crate::TempTestDir::new("fs_case_rename");
+        let from = dir.path().join("foo.rs");
+        let to = dir.path().join("Foo.rs");
+        std::fs::write(&from, b"old").unwrap();
+
+        let from_expected = resolve_write_target(&from).await;
+        let to_expected = resolve_write_target(&to).await;
+        atomic_case_rename_with_bytes(&from, &from_expected, &to, &to_expected, b"new")
+            .await
+            .unwrap();
+
+        let entries: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            entries,
+            vec!["Foo.rs".to_string()],
+            "actual directory entry casing must be Foo.rs with zero leftover .mehh- files"
+        );
+        assert_eq!(std::fs::read(&to).unwrap(), b"new");
+
+        // TOCTTOU mismatch rejects without mutating Foo.rs or leaving temp/hop artifacts.
+        let other = dir.path().join("other.rs");
+        std::fs::write(&other, b"other").unwrap();
+        let bad_expected = resolve_write_target(&other).await;
+        let to_cur_expected = resolve_write_target(&to).await;
+        let err = atomic_case_rename_with_bytes(&to, &bad_expected, &from, &to_cur_expected, b"bad")
+            .await
+            .unwrap_err();
+        assert!(err.contains("changed since it was inspected"), "got: {err}");
+        assert_eq!(std::fs::read(&to).unwrap(), b"new");
+        let leftovers: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains(".mehh-"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover artifacts: {leftovers:?}");
+    }
+
+    #[tokio::test]
+    async fn atomic_case_rename_rejects_missing_dir_symlink_and_dest_mismatch() {
+        let assert_no_leftovers = |root: &Path| {
+            let leftovers: Vec<String> = std::fs::read_dir(root)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|n| n.contains(".mehh-"))
+                .collect();
+            assert!(leftovers.is_empty(), "leftover artifacts: {leftovers:?}");
+        };
+
+        // 1. Missing source fails before writing any temp file.
+        let dir = crate::TempTestDir::new("fs_case_rejects");
+        let missing = dir.path().join("missing.rs");
+        let target = dir.path().join("Missing.rs");
+        let exp_m = resolve_write_target(&missing).await;
+        let exp_t = resolve_write_target(&target).await;
+        assert!(
+            atomic_case_rename_with_bytes(&missing, &exp_m, &target, &exp_t, b"x")
+                .await
+                .is_err()
+        );
+        assert_no_leftovers(dir.path());
+
+        // 2. Directory source is rejected and kept intact.
+        let sub = dir.path().join("sub");
+        let sub_cap = dir.path().join("Sub");
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::write(sub.join("inside.txt"), b"keep").unwrap();
+        let err_dir = atomic_case_rename_with_bytes(&sub, &sub, &sub_cap, &sub_cap, b"notdir")
+            .await
+            .unwrap_err();
+        assert!(err_dir.contains("regular file"), "got: {err_dir}");
+        assert!(sub.join("inside.txt").exists());
+        assert_no_leftovers(dir.path());
+
+        // 3. Symlink source (when OS allows symlinks) is rejected and target untouched.
+        let real = dir.path().join("real.rs");
+        let link = dir.path().join("link.rs");
+        let link_cap = dir.path().join("Link.rs");
+        std::fs::write(&real, b"real").unwrap();
+        if create_file_symlink(&real, &link).is_ok() {
+            let err_link = atomic_case_rename_with_bytes(&link, &link, &link_cap, &link_cap, b"new")
+                .await
+                .unwrap_err();
+            assert!(err_link.contains("regular file"), "got: {err_link}");
+            assert_eq!(std::fs::read(&real).unwrap(), b"real");
+            assert_no_leftovers(dir.path());
+        }
+
+        // 4. Destination expected target mismatch rejects safely.
+        let src = dir.path().join("src.rs");
+        let dst = dir.path().join("Src.rs");
+        let wrong_dst = dir.path().join("wrong.rs");
+        std::fs::write(&src, b"src").unwrap();
+        std::fs::write(&wrong_dst, b"wrong").unwrap();
+        let src_exp = resolve_write_target(&src).await;
+        let wrong_exp = resolve_write_target(&wrong_dst).await;
+        let err_dst = atomic_case_rename_with_bytes(&src, &src_exp, &dst, &wrong_exp, b"new")
+            .await
+            .unwrap_err();
+        assert!(err_dst.contains("changed since it was inspected"), "got: {err_dst}");
+        assert_eq!(std::fs::read(&src).unwrap(), b"src");
+        assert_no_leftovers(dir.path());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn atomic_case_rename_preserves_readonly_on_windows_without_hop_leftovers() {
+        let dir = crate::TempTestDir::new("fs_win_case_readonly");
+        let from = dir.path().join("ro.rs");
+        let to = dir.path().join("Ro.rs");
+        std::fs::write(&from, b"old").unwrap();
+        let mut perms = std::fs::metadata(&from).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&from, perms).unwrap();
+
+        let from_exp = resolve_write_target(&from).await;
+        let to_exp = resolve_write_target(&to).await;
+        atomic_case_rename_with_bytes(&from, &from_exp, &to, &to_exp, b"new")
+            .await
+            .unwrap();
+
+        let entries: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["Ro.rs".to_string()]);
+        assert_eq!(std::fs::read(&to).unwrap(), b"new");
+        let new_perms = std::fs::metadata(&to).unwrap().permissions();
+        assert!(new_perms.readonly(), "readonly attribute must be preserved");
+
+        #[allow(clippy::permissions_set_readonly_false)]
+        {
+            let mut clear = new_perms;
+            clear.set_readonly(false);
+            std::fs::set_permissions(&to, clear).unwrap();
+        }
     }
 }

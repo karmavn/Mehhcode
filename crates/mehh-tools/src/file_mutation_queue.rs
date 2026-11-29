@@ -1,5 +1,5 @@
-use std::collections::HashMap;
-use std::path::Path;
+use std::collections::{BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use tokio::sync::Mutex as TokioMutex;
 
@@ -36,6 +36,17 @@ impl Drop for QueueCleanupGuard {
     }
 }
 
+fn get_or_insert_lock(map: &mut QueueMap, key: &str) -> Arc<TokioMutex<()>> {
+    match map.get(key).and_then(Weak::upgrade) {
+        Some(existing) => existing,
+        None => {
+            let created = Arc::new(TokioMutex::new(()));
+            map.insert(key.to_string(), Arc::downgrade(&created));
+            created
+        }
+    }
+}
+
 pub async fn with_file_mutation_queue_key<F, Fut, T>(file_path: &Path, f: F) -> T
 where
     F: FnOnce(String) -> Fut,
@@ -54,14 +65,7 @@ where
     let cleanup = QueueCleanupGuard { key: key.clone() };
     let lock = {
         let mut map = lock_queues();
-        match map.get(&key).and_then(Weak::upgrade) {
-            Some(existing) => existing,
-            None => {
-                let created = Arc::new(TokioMutex::new(()));
-                map.insert(key.clone(), Arc::downgrade(&created));
-                created
-            }
-        }
+        get_or_insert_lock(&mut map, &key)
     };
 
     let guard = lock.lock().await;
@@ -69,6 +73,58 @@ where
     drop(guard);
     drop(lock);
     drop(cleanup);
+    result
+}
+
+pub async fn with_file_mutation_queue_keys<F, Fut, T>(file_paths: &[PathBuf], f: F) -> T
+where
+    F: FnOnce(Vec<String>) -> Fut,
+    Fut: std::future::Future<Output = T>,
+{
+    if file_paths.is_empty() {
+        return f(Vec::new()).await;
+    }
+
+    let positional_keys: Vec<String> = {
+        let paths = file_paths.to_vec();
+        match tokio::task::spawn_blocking(move || {
+            paths
+                .iter()
+                .map(|p| get_mutation_queue_key(p))
+                .collect::<Vec<_>>()
+        })
+        .await
+        {
+            Ok(keys) => keys,
+            Err(_) => file_paths
+                .iter()
+                .map(|p| get_mutation_queue_key(p))
+                .collect(),
+        }
+    };
+
+    let unique_keys: BTreeSet<String> = positional_keys.iter().cloned().collect();
+    // Declared before `locks` and `guards` so drop/cancel unwinds guards -> locks -> cleanups.
+    let cleanups: Vec<QueueCleanupGuard> = unique_keys
+        .iter()
+        .map(|k| QueueCleanupGuard { key: k.clone() })
+        .collect();
+    let locks: Vec<Arc<TokioMutex<()>>> = {
+        let mut map = lock_queues();
+        unique_keys
+            .iter()
+            .map(|k| get_or_insert_lock(&mut map, k))
+            .collect()
+    };
+
+    let mut guards = Vec::with_capacity(locks.len());
+    for lock in &locks {
+        guards.push(lock.lock().await);
+    }
+    let result = f(positional_keys).await;
+    drop(guards);
+    drop(locks);
+    drop(cleanups);
     result
 }
 
@@ -276,5 +332,95 @@ mod tests {
             get_mutation_queue_key(&via_symlink),
             get_mutation_queue_key(&direct_ws)
         );
+    }
+
+    #[tokio::test]
+    async fn multi_key_lock_acquires_sorted_deduplicated_order_without_deadlock() {
+        let dir = crate::TempTestDir::new("multi_key_lock");
+        let a = dir.path().join("a.txt");
+        let b = dir.path().join("b.txt");
+        std::fs::write(&a, b"a").unwrap();
+        std::fs::write(&b, b"b").unwrap();
+
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_active = Arc::new(AtomicUsize::new(0));
+
+        let a1 = a.clone();
+        let b1 = b.clone();
+        let act1 = active.clone();
+        let max1 = max_active.clone();
+        let t1 = tokio::spawn(async move {
+            with_file_mutation_queue_keys(&[a1, b1], |keys| async move {
+                let cur = act1.fetch_add(1, Ordering::SeqCst) + 1;
+                max1.fetch_max(cur, Ordering::SeqCst);
+                sleep(Duration::from_millis(60)).await;
+                act1.fetch_sub(1, Ordering::SeqCst);
+                keys
+            })
+            .await
+        });
+
+        let a2 = a.clone();
+        let b2 = b.clone();
+        let act2 = active.clone();
+        let max2 = max_active.clone();
+        let t2 = tokio::spawn(async move {
+            with_file_mutation_queue_keys(&[b2, a2.clone(), a2], |keys| async move {
+                let cur = act2.fetch_add(1, Ordering::SeqCst) + 1;
+                max2.fetch_max(cur, Ordering::SeqCst);
+                sleep(Duration::from_millis(60)).await;
+                act2.fetch_sub(1, Ordering::SeqCst);
+                keys
+            })
+            .await
+        });
+
+        let (r1, r2) = tokio::time::timeout(Duration::from_secs(3), async {
+            let (x, y) = tokio::join!(t1, t2);
+            (x.unwrap(), y.unwrap())
+        })
+        .await
+        .expect("sorted multi-key lock must not deadlock");
+
+        assert_eq!(r1.len(), 2);
+        assert_eq!(r2.len(), 3);
+        assert_eq!(r2[0], get_mutation_queue_key(&b));
+        assert_eq!(r2[1], get_mutation_queue_key(&a));
+        assert_eq!(r2[2], r2[1]);
+        assert_eq!(max_active.load(Ordering::SeqCst), 1);
+
+        // Empty path list invokes callback cleanly without touching QUEUES.
+        let empty = with_file_mutation_queue_keys(&[], |k| async move { k }).await;
+        assert!(empty.is_empty());
+
+        // Cancellation while waiting cleans up QUEUES map entries once holder finishes.
+        let (locked_tx, locked_rx) = tokio::sync::oneshot::channel::<()>();
+        let a3 = a.clone();
+        let b3 = b.clone();
+        let hold = tokio::spawn(async move {
+            with_file_mutation_queue_keys(&[a3, b3], |_| async {
+                let _ = locked_tx.send(());
+                sleep(Duration::from_millis(80)).await;
+            })
+            .await;
+        });
+        locked_rx.await.unwrap();
+
+        let a4 = a.clone();
+        let b4 = b.clone();
+        let _ = tokio::time::timeout(Duration::from_millis(20), async move {
+            with_file_mutation_queue_keys(&[b4, a4], |_| async {
+                panic!("cancelled waiter must not execute");
+            })
+            .await;
+        })
+        .await;
+        hold.await.unwrap();
+
+        let key_a = get_mutation_queue_key(&a);
+        let key_b = get_mutation_queue_key(&b);
+        let map = lock_queues();
+        assert!(!map.contains_key(&key_a), "key_a leaked: {key_a}");
+        assert!(!map.contains_key(&key_b), "key_b leaked: {key_b}");
     }
 }

@@ -113,7 +113,8 @@ pub fn list_sessions(cwd: &Path) -> Result<Vec<SessionSummary>> {
                         SessionEntryKind::Message {
                             message: Message::User(u),
                         } => {
-                            let txt = u.content.text();
+                            let txt =
+                                crate::todo::strip_working_checklist_display(&u.content.text());
                             let first_line = txt.lines().next().unwrap_or("").trim();
                             if !first_line.is_empty() {
                                 let snippet = if first_line.chars().count() > 80 {

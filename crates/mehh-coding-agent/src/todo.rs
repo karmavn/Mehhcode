@@ -70,6 +70,40 @@ impl Default for TodoState {
 
 const MAX_MOIM_BYTES: usize = 8192;
 const MAX_MOIM_READ_BYTES: usize = 64 * 1024;
+pub(crate) const MOIM_START: &str = "<working_checklist>";
+pub(crate) const MOIM_END: &str = "</working_checklist>";
+pub const CLEARED_CHECKLIST_BLOCK: &str =
+    "<working_checklist>\nAll working tasks cleared.\n</working_checklist>";
+
+/// Removes all `<working_checklist>...</working_checklist>` blocks from `text`.
+/// Returns whether `text` changed.
+pub(crate) fn strip_moim_text(text: &mut String) -> bool {
+    let mut changed = false;
+    while let Some(start) = text.find(MOIM_START) {
+        if let Some(rel_end) = text[start..].find(MOIM_END) {
+            let end = start + rel_end + MOIM_END.len();
+            text.replace_range(start..end, "");
+            changed = true;
+        } else {
+            break;
+        }
+    }
+    changed
+}
+
+/// Strips `<working_checklist>` blocks when displaying stored messages to users.
+pub(crate) fn strip_working_checklist_display(text: &str) -> String {
+    if !text.contains(MOIM_START) {
+        return text.to_string();
+    }
+    let mut out = text.to_string();
+    strip_moim_text(&mut out);
+    if out.trim().is_empty() {
+        String::new()
+    } else {
+        out.trim_end().to_string()
+    }
+}
 
 fn escape_working_checklist_tags(input: &str) -> std::borrow::Cow<'_, str> {
     if !input.contains('<') {
@@ -95,40 +129,14 @@ fn escape_working_checklist_tags(input: &str) -> std::borrow::Cow<'_, str> {
     std::borrow::Cow::Owned(out)
 }
 
-#[derive(Clone)]
-struct CachedMoimEntry {
-    canon_moim: std::path::PathBuf,
-    modified: Option<std::time::SystemTime>,
-    len: u64,
-    content: String,
-}
-
-static MOIM_CACHE: std::sync::OnceLock<
-    std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, CachedMoimEntry>>,
-> = std::sync::OnceLock::new();
-
-fn read_bounded_moim(cwd: &Path) -> Option<String> {
+pub(crate) fn read_bounded_moim(cwd: &Path) -> Option<String> {
     use std::io::Read;
     let moim_path = cwd.join(".mehh").join("MOIM.md");
-    let meta = std::fs::symlink_metadata(&moim_path).ok()?;
+    let _meta = std::fs::symlink_metadata(&moim_path).ok()?;
     let canon_moim = std::fs::canonicalize(&moim_path).ok()?;
     let canon_cwd = std::fs::canonicalize(cwd).ok()?;
     if !canon_moim.starts_with(&canon_cwd) || !canon_moim.is_file() {
         return None;
-    }
-
-    let canon_meta = std::fs::metadata(&canon_moim).ok()?;
-    let modified = canon_meta.modified().ok().or_else(|| meta.modified().ok());
-    let len = canon_meta.len();
-    let cache_key = mehh_ai::normalize_lock_path(&canon_cwd);
-    if modified.is_some() {
-        let cache = MOIM_CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
-        let guard = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(entry) = guard.get(&cache_key) {
-            if entry.canon_moim == canon_moim && entry.modified == modified && entry.len == len {
-                return Some(entry.content.clone());
-            }
-        }
     }
 
     let file = std::fs::File::open(&canon_moim).ok()?;
@@ -156,24 +164,7 @@ fn read_bounded_moim(cwd: &Path) -> Option<String> {
     } else {
         clean
     };
-    let result = clamped.to_string();
-    if modified.is_some() {
-        let cache = MOIM_CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
-        let mut guard = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if guard.len() >= 32 && !guard.contains_key(&cache_key) {
-            guard.clear();
-        }
-        guard.insert(
-            cache_key,
-            CachedMoimEntry {
-                canon_moim,
-                modified,
-                len,
-                content: result.clone(),
-            },
-        );
-    }
-    Some(result)
+    Some(clamped.to_string())
 }
 
 impl TodoState {
@@ -230,25 +221,20 @@ impl TodoState {
         self.next_id = 1;
     }
 
-    pub fn format_moim_block(&self, cwd: &Path, trusted: bool) -> Option<String> {
-        let persistent_memory = if trusted {
-            read_bounded_moim(cwd)
-        } else {
-            None
-        };
-
-        if self.items.is_empty()
-            && persistent_memory
-                .as_ref()
-                .is_none_or(|s| s.trim().is_empty())
-        {
+    fn format_checklist_block(
+        tasks: Option<&[TodoItem]>,
+        moim_trimmed: Option<&str>,
+    ) -> Option<String> {
+        let items = tasks.filter(|t| !t.is_empty());
+        let moim = moim_trimmed.filter(|s| !s.is_empty());
+        if items.is_none() && moim.is_none() {
             return None;
         }
 
         let mut block = String::from("<working_checklist>\n");
-        if !self.items.is_empty() {
+        if let Some(items) = items {
             block.push_str("Active tasks:\n");
-            for item in &self.items {
+            for item in items {
                 block.push_str(&format!(
                     "{} #{} {} ({})\n",
                     item.status.checkbox(),
@@ -258,21 +244,40 @@ impl TodoState {
                 ));
             }
         }
-
-        if let Some(ref mem) = persistent_memory {
-            let trimmed = mem.trim();
-            if !trimmed.is_empty() {
-                if !self.items.is_empty() {
-                    block.push('\n');
-                }
-                block.push_str("Project Memory & Goals (MOIM.md):\n");
-                block.push_str(&escape_working_checklist_tags(trimmed));
+        if let Some(trimmed) = moim {
+            if items.is_some() {
                 block.push('\n');
             }
+            block.push_str("Project Memory & Goals (MOIM.md):\n");
+            block.push_str(&escape_working_checklist_tags(trimmed));
+            block.push('\n');
         }
-
         block.push_str("</working_checklist>");
         Some(block)
+    }
+
+    pub fn format_tasks_block(&self) -> Option<String> {
+        Self::format_checklist_block(Some(&self.items), None)
+    }
+
+    /// Computes both the combined `<working_checklist>` block and the `(MOIM.md-only block, sha256)`
+    /// pair from a pre-read optional `MOIM.md` body without extra filesystem I/O.
+    pub(crate) fn format_blocks_from_moim(
+        &self,
+        moim_raw: Option<&str>,
+    ) -> (Option<String>, Option<(String, [u8; 32])>) {
+        let trimmed = moim_raw.map(str::trim).filter(|s| !s.is_empty());
+        let combined = Self::format_checklist_block(Some(&self.items), trimmed);
+        let file_only = trimmed.and_then(|s| {
+            let block = Self::format_checklist_block(None, Some(s))?;
+            Some((block, mehh_ai::sha256_bytes(s.as_bytes())))
+        });
+        (combined, file_only)
+    }
+
+    pub fn format_moim_block(&self, cwd: &Path, trusted: bool) -> Option<String> {
+        let moim = trusted.then(|| read_bounded_moim(cwd)).flatten();
+        self.format_blocks_from_moim(moim.as_deref()).0
     }
 }
 
@@ -287,6 +292,13 @@ impl TodoTool {
     }
 }
 
+fn format_todo_mutation_result(summary: String, block: Option<String>) -> AgentToolResult {
+    match block {
+        Some(b) => AgentToolResult::text(format!("{summary}\n\n{b}")),
+        None => AgentToolResult::text(summary),
+    }
+}
+
 #[async_trait]
 impl AgentTool for TodoTool {
     fn name(&self) -> &str {
@@ -294,7 +306,7 @@ impl AgentTool for TodoTool {
     }
 
     fn description(&self) -> &str {
-        "Manage structured working tasks and goals. Modifies the working checklist injected into context every turn. Actions: 'add', 'update', 'replace', 'list', 'clear'."
+        "Manage structured working tasks and goals. Mutations return the updated <working_checklist> snapshot in the tool result. Actions: 'add', 'update', 'replace', 'list', 'clear'."
     }
 
     fn parameters(&self) -> serde_json::Value {
@@ -380,10 +392,11 @@ impl AgentTool for TodoTool {
 
                 let mut state = self.state.write().await;
                 let id = state.add(content.to_string());
-                Ok(AgentToolResult::text(format!(
-                    "Added task #{}: {}",
-                    id, content
-                )))
+                let snapshot = state.format_tasks_block();
+                Ok(format_todo_mutation_result(
+                    format!("Added task #{}: {}", id, content),
+                    snapshot,
+                ))
             }
             "update" => {
                 let id = params
@@ -404,7 +417,11 @@ impl AgentTool for TodoTool {
 
                 let mut state = self.state.write().await;
                 if state.update(id, status, content) {
-                    Ok(AgentToolResult::text(format!("Updated task #{}", id)))
+                    let snapshot = state.format_tasks_block();
+                    Ok(format_todo_mutation_result(
+                        format!("Updated task #{}", id),
+                        snapshot,
+                    ))
                 } else {
                     Err(format!("Task #{} not found", id))
                 }
@@ -459,15 +476,21 @@ impl AgentTool for TodoTool {
                 let count = new_items.len();
                 let mut state = self.state.write().await;
                 state.replace(new_items);
-                Ok(AgentToolResult::text(format!(
-                    "Replaced working checklist with {} items.",
-                    count
-                )))
+                let snapshot = state
+                    .format_tasks_block()
+                    .unwrap_or_else(|| CLEARED_CHECKLIST_BLOCK.to_string());
+                Ok(format_todo_mutation_result(
+                    format!("Replaced working checklist with {} items.", count),
+                    Some(snapshot),
+                ))
             }
             "clear" => {
                 let mut state = self.state.write().await;
                 state.clear();
-                Ok(AgentToolResult::text("Cleared all working tasks."))
+                Ok(format_todo_mutation_result(
+                    "Cleared all working tasks.".to_string(),
+                    Some(CLEARED_CHECKLIST_BLOCK.to_string()),
+                ))
             }
             "list" => {
                 let state = self.state.read().await;

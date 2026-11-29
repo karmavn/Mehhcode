@@ -1,4 +1,5 @@
 pub mod analyze;
+pub mod apply_patch;
 pub mod bash;
 pub mod core;
 pub mod edit;
@@ -13,6 +14,7 @@ pub mod web;
 pub mod write;
 
 pub use analyze::AnalyzeTool;
+pub use apply_patch::ApplyPatchTool;
 pub use bash::BashTool;
 pub use edit::EditTool;
 pub use file_mutation_queue::with_file_mutation_queue;
@@ -21,7 +23,10 @@ pub use grep::GrepTool;
 pub use ls::LsTool;
 pub use powershell::PowerShellTool;
 pub use read::ReadTool;
-pub use undo_edit::{EditUndoStore, FileSnapshot, UndoEditTool};
+pub use undo_edit::{
+    EditUndoStore, FileSnapshot, TransactionUndoReport, UndoEditTool, UndoOp, UndoTarget,
+    UndoTransaction,
+};
 pub use web::{
     LazyWebRuntime, ProviderId, UrlPolicyChecker, WebConfig, WebFetchTool, WebProviderChoice,
     WebRuntime, WebSearchTool,
@@ -40,6 +45,16 @@ pub fn create_coding_tools_with_web(cwd: PathBuf, web: WebConfig) -> Vec<Arc<dyn
     select_coding_tools_with_web(cwd, None, &[], web).expect("built-in tool list is valid")
 }
 
+/// Variant of [`create_coding_tools_with_web`] sharing an externally managed [`EditUndoStore`].
+pub fn create_coding_tools_with_web_and_undo(
+    cwd: PathBuf,
+    web: WebConfig,
+    undo_store: Arc<EditUndoStore>,
+) -> Vec<Arc<dyn AgentTool>> {
+    select_coding_tools_with_web_and_undo(cwd, None, &[], web, undo_store)
+        .expect("built-in tool list is valid")
+}
+
 pub fn create_all_tools(cwd: PathBuf) -> Vec<Arc<dyn AgentTool>> {
     let all: Vec<String> = ALL_TOOL_NAMES.iter().map(|s| (*s).to_string()).collect();
     select_coding_tools_with_web(cwd, Some(&all), &[], WebConfig::default())
@@ -50,6 +65,7 @@ const ALL_TOOL_NAMES: &[&str] = &[
     "read",
     "write",
     "edit",
+    "apply_patch",
     "undo_edit",
     "bash",
     "grep",
@@ -78,6 +94,23 @@ pub fn select_coding_tools_with_web(
     exclude: &[String],
     web: WebConfig,
 ) -> anyhow::Result<Vec<Arc<dyn AgentTool>>> {
+    select_coding_tools_with_web_and_undo(
+        cwd,
+        include,
+        exclude,
+        web,
+        Arc::new(EditUndoStore::new()),
+    )
+}
+
+/// Variant of [`select_coding_tools_with_web`] sharing an externally managed [`EditUndoStore`].
+pub fn select_coding_tools_with_web_and_undo(
+    cwd: PathBuf,
+    include: Option<&[String]>,
+    exclude: &[String],
+    web: WebConfig,
+    undo_store: Arc<EditUndoStore>,
+) -> anyhow::Result<Vec<Arc<dyn AgentTool>>> {
     for name in include.into_iter().flatten().chain(exclude.iter()) {
         if !ALL_TOOL_NAMES.contains(&name.as_str()) {
             anyhow::bail!(
@@ -105,7 +138,6 @@ pub fn select_coding_tools_with_web(
         requested.remove(name);
     }
 
-    let undo_store = Arc::new(EditUndoStore::new());
     let mut selected: Vec<Arc<dyn AgentTool>> = Vec::with_capacity(requested.len());
     let wants = |name: &str| requested.contains(name);
 
@@ -120,6 +152,11 @@ pub fn select_coding_tools_with_web(
     if wants("edit") {
         selected.push(Arc::new(
             EditTool::new(cwd.clone()).with_undo_store(undo_store.clone()),
+        ));
+    }
+    if wants("apply_patch") {
+        selected.push(Arc::new(
+            ApplyPatchTool::new(cwd.clone()).with_undo_store(undo_store.clone()),
         ));
     }
     if wants("undo_edit") {
@@ -582,7 +619,7 @@ mod tests {
     #[test]
     fn test_create_coding_tools() {
         let tools = create_coding_tools(PathBuf::from("."));
-        assert_eq!(tools.len(), 11);
+        assert_eq!(tools.len(), 12);
         let names: Vec<&str> = tools.iter().map(|t| t.name()).collect();
         assert_eq!(
             names,
@@ -590,6 +627,7 @@ mod tests {
                 "read",
                 "write",
                 "edit",
+                "apply_patch",
                 "undo_edit",
                 "bash",
                 "grep",
@@ -605,11 +643,11 @@ mod tests {
     #[test]
     fn create_coding_tools_excludes_powershell_while_create_all_tools_includes_it() {
         let default_tools = create_coding_tools(PathBuf::from("."));
-        assert_eq!(default_tools.len(), 11);
+        assert_eq!(default_tools.len(), 12);
         assert!(!default_tools.iter().any(|t| t.name() == "powershell"));
 
         let all_tools = create_all_tools(PathBuf::from("."));
-        assert_eq!(all_tools.len(), 12);
+        assert_eq!(all_tools.len(), 13);
         assert!(all_tools.iter().any(|t| t.name() == "powershell"));
 
         // select_coding_tools with include
@@ -628,7 +666,7 @@ mod tests {
             &["bash".to_string()],
         )
         .unwrap();
-        assert_eq!(without_bash.len(), 10);
+        assert_eq!(without_bash.len(), 11);
         assert!(!without_bash.iter().any(|t| t.name() == "bash"));
     }
 
@@ -641,7 +679,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        assert_eq!(disabled_all.len(), 9);
+        assert_eq!(disabled_all.len(), 10);
         assert!(!disabled_all.iter().any(|t| t.name() == "web_search" || t.name() == "web_fetch"));
 
         let disabled_provider = create_coding_tools_with_web(
@@ -651,9 +689,53 @@ mod tests {
                 ..Default::default()
             },
         );
-        assert_eq!(disabled_provider.len(), 10);
+        assert_eq!(disabled_provider.len(), 11);
         assert!(!disabled_provider.iter().any(|t| t.name() == "web_search"));
         assert!(disabled_provider.iter().any(|t| t.name() == "web_fetch"));
+    }
+
+    #[tokio::test]
+    async fn select_coding_tools_with_web_and_undo_shares_provided_store() {
+        let temp_dir = TempTestDir::new("shared_undo_store");
+        let store = Arc::new(EditUndoStore::new());
+        let tools = create_coding_tools_with_web_and_undo(
+            temp_dir.path().to_path_buf(),
+            WebConfig::default(),
+            store.clone(),
+        );
+        let patch_tool = tools
+            .iter()
+            .find(|t| t.name() == "apply_patch")
+            .expect("apply_patch should be included by default");
+        let undo_tool = tools
+            .iter()
+            .find(|t| t.name() == "undo_edit")
+            .expect("undo_edit should be included by default");
+
+        let patch = "*** Begin Patch\n*** Add File: created.txt\n+hello\n*** End Patch\n";
+        patch_tool
+            .execute(
+                "tc_patch",
+                json!({ "patch": patch }).as_object().unwrap().clone(),
+                CancellationToken::new(),
+                None,
+            )
+            .await
+            .expect("apply_patch succeeds");
+        assert!(store.has_transaction());
+        assert!(temp_dir.path().join("created.txt").exists());
+
+        undo_tool
+            .execute(
+                "tc_undo",
+                serde_json::Map::new(),
+                CancellationToken::new(),
+                None,
+            )
+            .await
+            .expect("undo_edit reverts apply_patch transaction via shared store");
+        assert!(!store.has_transaction());
+        assert!(!temp_dir.path().join("created.txt").exists());
     }
 
     #[tokio::test]

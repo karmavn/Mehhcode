@@ -175,6 +175,8 @@ pub struct AgentSession {
     explicit_tool_allowlist: Option<std::collections::HashSet<String>>,
     /// Explicit tool allowlist recorded by `set_subagent_with_child_tools`.
     subagent_child_tool_allowlist: Option<std::collections::HashSet<String>>,
+    /// Session-scoped transactional file undo history shared across write/edit/apply_patch/undo_edit.
+    pub undo_store: Arc<mehh_tools::EditUndoStore>,
 }
 
 /// Resolves the credential that a cross-provider subagent worker must use.
@@ -372,6 +374,8 @@ impl AgentSession {
 
         let subagent_control = Arc::new(SubagentControl::new(DEFAULT_MAX_CONCURRENT_SUBAGENTS));
         let todo_state = Arc::new(tokio::sync::RwLock::new(crate::todo::TodoState::default()));
+        let undo_store = Arc::new(mehh_tools::EditUndoStore::new());
+        inspection_manager.set_undo_store(undo_store.clone());
         let approval_handler_slot = Arc::new(RwLock::new(None));
         let subagent_api_key_cache = Arc::new(Mutex::new(std::collections::HashMap::new()));
 
@@ -381,7 +385,11 @@ impl AgentSession {
             let web_config = settings
                 .to_web_config()
                 .with_url_policy_checker(inspection_manager.clone());
-            let mut base_tools = mehh_tools::create_coding_tools_with_web(cwd.clone(), web_config);
+            let mut base_tools = mehh_tools::create_coding_tools_with_web_and_undo(
+                cwd.clone(),
+                web_config,
+                undo_store.clone(),
+            );
 
             let (subagent_model, subagent_provider) = {
                 let lw = mehh_ai::lock_recover(&lead_worker);
@@ -412,7 +420,8 @@ impl AgentSession {
                 .with_approval_handler_slot(approval_handler_slot.clone())
                 .with_api_key_cache(subagent_api_key_cache.clone())
                 .with_control(subagent_control.clone())
-                .with_lead_worker(lead_worker.clone()),
+                .with_lead_worker(lead_worker.clone())
+                .with_cache_retention(settings.cache_retention),
             );
             base_tools.push(subagent);
             let todo_tool = Arc::new(crate::todo::TodoTool::new(todo_state.clone()));
@@ -476,7 +485,23 @@ impl AgentSession {
             subagent_child_tools: None,
             explicit_tool_allowlist: None,
             subagent_child_tool_allowlist: None,
+            undo_store,
         }
+    }
+
+    /// Returns the session's shared transactional edit undo store.
+    pub fn undo_store(&self) -> Arc<mehh_tools::EditUndoStore> {
+        self.undo_store.clone()
+    }
+
+    /// Reverts the last recorded edit transaction using the session's shared undo store.
+    pub async fn undo_last_edit(
+        &self,
+        force: bool,
+    ) -> std::result::Result<mehh_tools::TransactionUndoReport, String> {
+        self.undo_store
+            .undo_last_transaction(&mehh_tools::core::context::PathPolicy::Unrestricted, force, None)
+            .await
     }
 
     /// Queues a steering user message to be processed at the next turn or tool call boundary.
@@ -764,7 +789,18 @@ impl AgentSession {
             tools.iter().any(|t| {
                 matches!(
                     t.name(),
-                    "read" | "write" | "edit" | "bash" | "grep" | "find" | "ls" | "analyze" | "web_search" | "web_fetch"
+                    "read"
+                        | "write"
+                        | "edit"
+                        | "apply_patch"
+                        | "undo_edit"
+                        | "bash"
+                        | "grep"
+                        | "find"
+                        | "ls"
+                        | "analyze"
+                        | "web_search"
+                        | "web_fetch"
                 )
             })
         };

@@ -15,14 +15,14 @@ Quick 1-1 lookup from user-facing features, commands, tools, and guardrails to o
 
 ## 2. Interactive Slash Commands & Keybindings
 
-All 30 built-in slash commands are registered and dispatched in `crates/mehh-coding-agent/src/interactive/commands/mod.rs`, with interactive state/tests in `crates/mehh-coding-agent/src/interactive/state.rs` and `crates/mehh-coding-agent/src/interactive/tests.rs`.
+All 31 built-in slash commands are registered and dispatched in `crates/mehh-coding-agent/src/interactive/commands/mod.rs`, with interactive state/tests in `crates/mehh-coding-agent/src/interactive/state.rs` and `crates/mehh-coding-agent/src/interactive/tests.rs`.
 
 | Group | Commands / Features | Primary Source Files |
 | --- | --- | --- |
 | Provider, Model & Thinking | `/connect`, `/login`, `/logout`, `/model`, `/scoped-models`, `/thinking` | `crates/mehh-coding-agent/src/interactive/commands/mod.rs`, `crates/mehh-coding-agent/src/interactive/commands/auth.rs`, `crates/mehh-coding-agent/src/auth.rs`, `crates/mehh-coding-agent/src/models_config.rs` |
 | Settings, Theme & Mode | `/settings`, `/theme`, `/mode`, `/reload` | `crates/mehh-coding-agent/src/interactive/commands/mod.rs`, `crates/mehh-coding-agent/src/interactive/commands/settings_ui.rs`, `crates/mehh-coding-agent/src/settings.rs`, `crates/mehh-tui/src/theme.rs` |
 | Sessions & Branching | `/new`, `/sessions`, `/resume`, `/compact`, `/tree`, `/fork`, `/clone`, `/name`, `/session`, `/export`, `/import` | `crates/mehh-coding-agent/src/interactive/commands/mod.rs`, `crates/mehh-coding-agent/src/interactive/commands/autocomplete.rs`, `crates/mehh-coding-agent/src/session/mod.rs`, `crates/mehh-coding-agent/src/session/types.rs`, `crates/mehh-coding-agent/src/session/storage.rs`, `crates/mehh-coding-agent/src/session/projection.rs`, `crates/mehh-coding-agent/src/compaction.rs`, `crates/mehh-coding-agent/src/branch_summarization.rs` |
-| Tools, MCP & Turn Queue | `/tools`, `/mcp`, `/follow-up` | `crates/mehh-coding-agent/src/interactive/commands/mod.rs`, `crates/mehh-coding-agent/src/mcp_manager.rs`, `crates/mehh-agent/src/agent.rs` |
+| Tools, MCP & Turn Queue | `/tools`, `/undo`, `/mcp`, `/follow-up` | `crates/mehh-coding-agent/src/interactive/commands/mod.rs`, `crates/mehh-coding-agent/src/mcp_manager.rs`, `crates/mehh-agent/src/agent.rs` |
 | Help, Clipboard & Exit | `/help`, `/hotkeys`, `/copy`, `/clear`, `/exit`, `/quit` | `crates/mehh-coding-agent/src/interactive/commands/mod.rs`, `crates/mehh-coding-agent/src/clipboard.rs` |
 | Keybindings (`TuiAction` / `Keybindings`) | Global & editor key normalization and bindings | `crates/mehh-tui/src/keys.rs`, `crates/mehh-coding-agent/src/interactive/events/input.rs` |
 | TUI Renderer & Components | `TuiRenderer`, `MockTerminal`, `Editor`, `PasteBurst`, `MarkdownView`, `SettingsList`, ANSI width | `crates/mehh-tui/src/tui.rs`, `crates/mehh-tui/src/paste_burst.rs`, `crates/mehh-tui/src/ansi.rs`, `crates/mehh-tui/src/components/editor.rs`, `crates/mehh-tui/src/components/markdown.rs`, `crates/mehh-tui/src/components/settings_list.rs`, `crates/mehh-tui/src/components/basic.rs`, `crates/mehh-tui/src/wheel_scroll.rs` |
@@ -31,8 +31,8 @@ All 30 built-in slash commands are registered and dispatched in `crates/mehh-cod
 
 | Tool(s) | Primary Source Files | Verification |
 | --- | --- | --- |
-| Tool selection & web config | `crates/mehh-tools/src/lib.rs`, `crates/mehh-tools/src/core/context.rs`, `crates/mehh-tools/src/core/fs.rs`, `crates/mehh-tools/src/core/output.rs` | `cargo test -p mehh-tools --test test_regressions` |
-| File read, write, edit & undo | `crates/mehh-tools/src/read.rs`, `crates/mehh-tools/src/write.rs`, `crates/mehh-tools/src/edit.rs`, `crates/mehh-tools/src/undo_edit.rs`, `crates/mehh-tools/src/file_mutation_queue.rs` | `cargo test -p mehh-tools --test test_undo_edit` |
+| Tool selection & web config | `crates/mehh-tools/src/lib.rs`, `crates/mehh-tools/src/core/context.rs`, `crates/mehh-tools/src/core/fs.rs`, `crates/mehh-tools/src/core/output.rs`, `crates/mehh-tools/src/core/text.rs` | `cargo test -p mehh-tools --test test_regressions` |
+| File read, write, edit, apply_patch & undo | `crates/mehh-tools/src/read.rs`, `crates/mehh-tools/src/write.rs`, `crates/mehh-tools/src/edit.rs`, `crates/mehh-tools/src/apply_patch/mod.rs`, `crates/mehh-tools/src/apply_patch/parser.rs`, `crates/mehh-tools/src/apply_patch/matcher.rs`, `crates/mehh-tools/src/apply_patch/tool.rs`, `crates/mehh-tools/src/undo_edit.rs`, `crates/mehh-tools/src/file_mutation_queue.rs` | `cargo test -p mehh-tools --test test_undo_edit` |
 | Search & symbol analysis (`grep`, `find`, `ls`, `analyze`) | `crates/mehh-tools/src/grep.rs`, `crates/mehh-tools/src/find.rs`, `crates/mehh-tools/src/ls.rs`, `crates/mehh-tools/src/analyze.rs` | `cargo test -p mehh-tools --test test_analyze` |
 | Shell tools (`bash`, `powershell`) | `crates/mehh-tools/src/bash.rs`, `crates/mehh-tools/src/powershell.rs`, `crates/mehh-tools/src/core/shell.rs` | `cargo test -p mehh-tools bash` |
 | Web tools (`web_search`, `web_fetch`) | `crates/mehh-tools/src/web/search_tool.rs`, `crates/mehh-tools/src/web/fetch_tool.rs`, `crates/mehh-tools/src/web/router.rs`, `crates/mehh-tools/src/web/providers.rs`, `crates/mehh-tools/src/web/native/mod.rs`, `crates/mehh-tools/src/web/native/sources.rs`, `crates/mehh-tools/src/web/native/html_parse.rs`, `crates/mehh-tools/src/web/native/rank.rs`, `crates/mehh-tools/src/web/native/enrich.rs` | `cargo test -p mehh-tools web` |
@@ -62,6 +62,6 @@ All 30 built-in slash commands are registered and dispatched in `crates/mehh-cod
 
 | Guardrail | Primary Source Files | Verification |
 | --- | --- | --- |
-| Workspace lints & test exemptions | `Cargo.toml`, `clippy.toml`, `.github/workflows/ci.yml` | `cargo clippy -p mehh-cli --no-deps --all-targets -- -D warnings` |
+| Workspace lints & test exemptions | `Cargo.toml`, `clippy.toml`, `.github/workflows/ci.yml` | `cargo clippy -p mehh-cli --no-deps --all-targets -- -D warnings; cargo clippy -p mehh-cli --no-deps --lib --bins -- -D clippy::unwrap_used -D clippy::panic` |
 | Dependency/license policy | `deny.toml`, `.github/workflows/ci.yml` | Checked in CI (`cargo-deny-action`) |
 | Crate layer, lint, BOM, `AGENTS.md`, `FEATURE_MAP.md` | `crates/mehh-cli/tests/workspace_guardrails.rs` | `cargo test -p mehh-cli --test workspace_guardrails` |

@@ -281,6 +281,20 @@ pub async fn run_agent_loop(
                 };
                 if let Some(update) = hook(req_ctx, config.cancel.clone()).await {
                     if let Some(ctx) = update.context {
+                        let len = current_messages.len();
+                        if len > 0
+                            && ctx.messages.len() == len
+                            && !new_messages.is_empty()
+                            && new_messages.last() == current_messages.last()
+                            && current_messages.last() != ctx.messages.last()
+                            && current_messages[..len - 1] == ctx.messages[..len - 1]
+                        {
+                            if let (Some(dst), Some(src)) =
+                                (new_messages.last_mut(), ctx.messages.last())
+                            {
+                                *dst = src.clone();
+                            }
+                        }
                         current_messages = ctx.messages;
                         if let Some(tools) = ctx.tools {
                             active_tools = tools;
@@ -868,9 +882,11 @@ async fn execute_single_tool(
             };
         }
     };
-    validated_args.remove(crate::types::INSPECTED_TARGET_ARG);
+    crate::types::strip_inspected_target_args(&mut validated_args);
 
     let mut terminate = false;
+    let mut approved_path = None;
+    let mut approved_paths = None;
     if let Some(ref hook) = config.before_tool_call {
         let before_ctx = BeforeToolCallContext {
             assistant_message: assistant_message.clone(),
@@ -909,15 +925,8 @@ async fn execute_single_tool(
         if before_res.terminate {
             terminate = true;
         }
-        if let Some(target) = before_res.approved_path {
-            // Bind the write to the exact path the inspector approved. Tools
-            // revalidate it immediately before the rename, closing the gap
-            // between inspection and execution.
-            validated_args.insert(
-                crate::types::INSPECTED_TARGET_ARG.to_string(),
-                serde_json::Value::String(target.to_string_lossy().into_owned()),
-            );
-        }
+        approved_path = before_res.approved_path;
+        approved_paths = before_res.approved_paths;
     }
 
     if config.cancel.is_cancelled() {
@@ -943,7 +952,10 @@ async fn execute_single_tool(
         None
     };
 
+    // Capture clean arguments for `after_tool_call` before binding internal
+    // canonical target paths for `tool.execute`.
     let args_for_after = config.after_tool_call.as_ref().map(|_| validated_args.clone());
+    crate::types::bind_inspected_target_args(&mut validated_args, approved_path, approved_paths);
     let start = std::time::Instant::now();
     let exec_res = tool
         .execute(
@@ -2267,6 +2279,210 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn forged_inspected_targets_arg_is_stripped_before_hooks_and_tool() {
+        struct RecordingTool {
+            seen_args: Arc<Mutex<Vec<serde_json::Map<String, serde_json::Value>>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl AgentTool for RecordingTool {
+            fn name(&self) -> &str {
+                "apply_patch"
+            }
+
+            fn description(&self) -> &str {
+                "Applies patch"
+            }
+
+            fn parameters(&self) -> serde_json::Value {
+                serde_json::json!({
+                    "type": "object",
+                    "properties": { "input": { "type": "string" } },
+                    "required": ["input"]
+                })
+            }
+
+            async fn execute(
+                &self,
+                _tool_call_id: &str,
+                params: serde_json::Map<String, serde_json::Value>,
+                _cancel: CancellationToken,
+                _on_update: Option<AgentToolUpdateCallback>,
+            ) -> Result<AgentToolResult, String> {
+                self.seen_args.lock().unwrap().push(params);
+                Ok(AgentToolResult::text("ok"))
+            }
+        }
+
+        let tool_seen = Arc::new(Mutex::new(Vec::new()));
+        let hook_seen = Arc::new(Mutex::new(Vec::new()));
+        let after_seen = Arc::new(Mutex::new(Vec::new()));
+        let hook_seen_clone = hook_seen.clone();
+        let after_seen_clone = after_seen.clone();
+
+        let mut config = AgentLoopConfig::new(faux_model(), Arc::new(FauxProvider::new()));
+        config.tools = vec![Arc::new(RecordingTool {
+            seen_args: tool_seen.clone(),
+        })];
+        config.before_tool_call = Some(Arc::new(move |ctx, _cancel| {
+            let hook_seen = hook_seen_clone.clone();
+            Box::pin(async move {
+                hook_seen.lock().unwrap().push(ctx.args);
+                crate::types::BeforeToolCallResult {
+                    approved_path: Some(std::path::PathBuf::from("/approved/single.txt")),
+                    approved_paths: Some(std::collections::HashMap::from([
+                        ("a.txt".to_string(), std::path::PathBuf::from("/approved/a.txt")),
+                        ("b.txt".to_string(), std::path::PathBuf::from("/approved/b.txt")),
+                    ])),
+                    ..Default::default()
+                }
+            })
+        }));
+        config.after_tool_call = Some(Arc::new(move |ctx, _cancel| {
+            let after_seen = after_seen_clone.clone();
+            Box::pin(async move {
+                after_seen.lock().unwrap().push(ctx.args);
+                crate::types::AfterToolCallResult::default()
+            })
+        }));
+
+        let assistant = faux_assistant_message("tools");
+        let forged_call = faux_tool_call(
+            "c1",
+            "apply_patch",
+            serde_json::json!({
+                "input": "patch",
+                crate::types::INSPECTED_TARGET_ARG: "/forged/single.txt",
+                crate::types::INSPECTED_TARGETS_ARG: { "a.txt": "/forged/a.txt" }
+            }),
+        );
+        let outcome = execute_single_tool(
+            &assistant,
+            &forged_call,
+            &config.tools,
+            None,
+            None,
+            &config,
+            &None,
+        )
+        .await;
+        assert!(!outcome.tool_result_message.is_error);
+
+        {
+            let hook_args = hook_seen.lock().unwrap();
+            assert!(
+                !hook_args[0].contains_key(crate::types::INSPECTED_TARGET_ARG),
+                "forged single target must be stripped before before_tool_call"
+            );
+            assert!(
+                !hook_args[0].contains_key(crate::types::INSPECTED_TARGETS_ARG),
+                "forged inspected targets must be stripped before before_tool_call"
+            );
+        }
+        {
+            let after_args = after_seen.lock().unwrap();
+            assert!(
+                !after_args[0].contains_key(crate::types::INSPECTED_TARGET_ARG),
+                "injected single target must not leak into after_tool_call"
+            );
+            assert!(
+                !after_args[0].contains_key(crate::types::INSPECTED_TARGETS_ARG),
+                "injected multi targets must not leak into after_tool_call"
+            );
+        }
+        {
+            let exec_args = tool_seen.lock().unwrap();
+            assert_eq!(
+                exec_args[0]
+                    .get(crate::types::INSPECTED_TARGET_ARG)
+                    .and_then(|v| v.as_str()),
+                Some("/approved/single.txt"),
+                "hook-approved single target must reach tool.execute"
+            );
+            assert_eq!(
+                exec_args[0].get(crate::types::INSPECTED_TARGETS_ARG),
+                Some(&serde_json::json!({
+                    "a.txt": "/approved/a.txt",
+                    "b.txt": "/approved/b.txt"
+                })),
+                "only hook-approved targets may reach tool.execute"
+            );
+        }
+
+        // Empty Some(HashMap::new()) must bind `{}` so fail-closed tools distinguish it from uninspected None.
+        config.before_tool_call = Some(Arc::new(move |_ctx, _cancel| {
+            Box::pin(async move {
+                crate::types::BeforeToolCallResult {
+                    approved_paths: Some(std::collections::HashMap::new()),
+                    ..Default::default()
+                }
+            })
+        }));
+        let outcome_empty = execute_single_tool(
+            &assistant,
+            &forged_call,
+            &config.tools,
+            None,
+            None,
+            &config,
+            &None,
+        )
+        .await;
+        assert!(!outcome_empty.tool_result_message.is_error);
+        {
+            let exec_args = tool_seen.lock().unwrap();
+            assert_eq!(
+                exec_args[1].get(crate::types::INSPECTED_TARGETS_ARG),
+                Some(&serde_json::json!({})),
+                "Some(empty) approved_paths must be preserved as {{}}"
+            );
+        }
+
+        // Hook returning BeforeToolCallResult::default() leaves forged target args stripped.
+        config.before_tool_call = Some(Arc::new(move |_ctx, _cancel| {
+            Box::pin(async move { crate::types::BeforeToolCallResult::default() })
+        }));
+        let outcome_default = execute_single_tool(
+            &assistant,
+            &forged_call,
+            &config.tools,
+            None,
+            None,
+            &config,
+            &None,
+        )
+        .await;
+        assert!(!outcome_default.tool_result_message.is_error);
+        {
+            let exec_args = tool_seen.lock().unwrap();
+            assert!(
+                !exec_args[2].contains_key(crate::types::INSPECTED_TARGETS_ARG),
+                "forged inspected targets must stay stripped when hook returns default()"
+            );
+        }
+
+        // Without hook: forged INSPECTED_TARGETS_ARG must be stripped before tool.execute.
+        config.before_tool_call = None;
+        config.after_tool_call = None;
+        let outcome_no_hook = execute_single_tool(
+            &assistant,
+            &forged_call,
+            &config.tools,
+            None,
+            None,
+            &config,
+            &None,
+        )
+        .await;
+        assert!(!outcome_no_hook.tool_result_message.is_error);
+        let exec_args = tool_seen.lock().unwrap();
+        assert!(
+            !exec_args[3].contains_key(crate::types::INSPECTED_TARGETS_ARG),
+            "forged inspected targets must be stripped even without hooks"
+        );
+    }
+
+    #[tokio::test]
     async fn cancelled_or_capped_loop_restores_drained_steering_and_follow_up_messages() {
         // Case 1: steering drained before TurnStart cancellation is restored in FIFO order.
         let mut config = AgentLoopConfig::new(faux_model(), Arc::new(FauxProvider::new()));
@@ -2528,6 +2744,68 @@ mod tests {
         assert_eq!(
             end_details.flatten(),
             Some(serde_json::json!({ "block_kind": "repetition" }))
+        );
+    }
+
+    #[tokio::test]
+    async fn prepare_request_tail_only_mutation_syncs_new_messages() {
+        let provider = Arc::new(FauxProvider::with_responses(vec![
+            faux_tool_call_message(vec![mehh_ai::faux_tool_call(
+                "tc_1",
+                "echo",
+                serde_json::json!({}),
+            )]),
+            faux_assistant_message("done"),
+        ]));
+        let dummy_tool = Arc::new(DummyTool {
+            tool_name: "echo".to_string(),
+            mode: ToolExecutionMode::Parallel,
+            on_exec: None,
+        });
+        let mut config = AgentLoopConfig::new(faux_model(), provider);
+        config.tools = vec![dummy_tool];
+        config.prepare_request = Some(Arc::new(|req_ctx, _cancel| {
+            Box::pin(async move {
+                let mut ctx = req_ctx.context;
+                if let Some(Message::ToolResult(ref mut tr)) =
+                    Arc::make_mut(&mut ctx.messages).last_mut()
+                {
+                    if let Some(mehh_ai::ToolResultContentBlock::Text(t)) = tr.content.last_mut() {
+                        t.text.push_str("\n\n<delta>");
+                    }
+                    return Some(crate::types::AgentRequestUpdate {
+                        context: Some(ctx),
+                        ..Default::default()
+                    });
+                }
+                None
+            })
+        }));
+
+        let out = run_agent_loop(
+            vec![Message::User(UserMessage {
+                content: UserContent::Text("go".to_string()),
+                timestamp: now_ms(),
+            })],
+            vec![],
+            config,
+            None,
+        )
+        .await;
+
+        let tool_text = out
+            .iter()
+            .find_map(|m| match m {
+                Message::ToolResult(tr) => match tr.content.first() {
+                    Some(mehh_ai::ToolResultContentBlock::Text(t)) => Some(t.text.as_str()),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .expect("tool result in new_messages");
+        assert!(
+            tool_text.contains("<delta>"),
+            "tail-only prepare_request mutation must sync to persisted new_messages: {tool_text}"
         );
     }
 }

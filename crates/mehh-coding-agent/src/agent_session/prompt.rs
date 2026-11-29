@@ -9,9 +9,9 @@ use super::{
     can_retry_overflow_from_scratch, normalize_thinking_for_model, ActiveCancelGuard, AgentSession,
 };
 
-/// Marker used by `TodoState::format_moim_block` and by the idempotent injector below.
-const MOIM_START: &str = "<working_checklist>";
-const MOIM_END: &str = "</working_checklist>";
+use crate::todo::{
+    read_bounded_moim, strip_moim_text, CLEARED_CHECKLIST_BLOCK, MOIM_END, MOIM_START,
+};
 
 /// Replaces a previously injected MOIM block in place, or appends it once,
 /// removing any duplicate MOIM blocks from the same string.
@@ -30,23 +30,10 @@ fn replace_moim_text(text: &mut String, block: &str) {
             return;
         }
     }
-    text.push_str("\n\n");
-    text.push_str(block);
-}
-
-/// Removes all previously injected MOIM blocks from `text`. Returns whether text changed.
-fn strip_moim_text(text: &mut String) -> bool {
-    let mut changed = false;
-    while let Some(start) = text.find(MOIM_START) {
-        if let Some(rel_end) = text[start..].find(MOIM_END) {
-            let end = start + rel_end + MOIM_END.len();
-            text.replace_range(start..end, "");
-            changed = true;
-        } else {
-            break;
-        }
+    if !text.is_empty() {
+        text.push_str("\n\n");
     }
-    changed
+    text.push_str(block);
 }
 
 /// Strips all MOIM blocks from a `UserMessage`. Returns whether the message changed.
@@ -55,24 +42,131 @@ fn strip_moim_from_user_message(u: &mut UserMessage) -> bool {
         UserContent::Text(ref mut t) => strip_moim_text(t),
         UserContent::Blocks(ref mut blocks) => {
             let mut changed = false;
-            let mut emptied_moim = vec![false; blocks.len()];
-            for (idx, b) in blocks.iter_mut().enumerate() {
+            blocks.retain_mut(|b| {
                 if let mehh_ai::UserContentBlock::Text(t) = b {
                     if strip_moim_text(&mut t.text) {
                         changed = true;
-                        if t.text.trim().is_empty() {
-                            emptied_moim[idx] = true;
+                        return !t.text.trim().is_empty();
+                    }
+                }
+                true
+            });
+            changed
+        }
+    }
+}
+
+fn replace_moim_in_user_message(u: &mut UserMessage, block: &str) {
+    match u.content {
+        UserContent::Text(ref mut t) => replace_moim_text(t, block),
+        UserContent::Blocks(ref mut blocks) => {
+            let mut replaced = false;
+            blocks.retain_mut(|b| {
+                let mehh_ai::UserContentBlock::Text(t) = b else {
+                    return true;
+                };
+                if !replaced && t.text.contains(MOIM_START) {
+                    replace_moim_text(&mut t.text, block);
+                    replaced = true;
+                    return true;
+                }
+                if replaced && strip_moim_text(&mut t.text) {
+                    return !t.text.trim().is_empty();
+                }
+                true
+            });
+            if !replaced {
+                blocks.push(mehh_ai::UserContentBlock::Text(mehh_ai::TextContent {
+                    text: format!("\n\n{block}"),
+                    text_signature: None,
+                }));
+            }
+        }
+    }
+}
+
+fn desired_checklist_block<'a>(
+    block_opt: Option<&'a str>,
+    prev_block: Option<&str>,
+) -> Option<&'a str> {
+    match block_opt {
+        Some(b) => Some(b),
+        None if prev_block.is_some_and(|p| p != CLEARED_CHECKLIST_BLOCK) => {
+            Some(CLEARED_CHECKLIST_BLOCK)
+        }
+        None => None,
+    }
+}
+
+fn append_text_to_tool_result(tr: &mut mehh_ai::ToolResultMessage, block: &str) {
+    if let Some(mehh_ai::ToolResultContentBlock::Text(t)) = tr.content.last_mut() {
+        if !t.text.is_empty() {
+            t.text.push_str("\n\n");
+        }
+        t.text.push_str(block);
+    } else {
+        tr.content.push(mehh_ai::ToolResultContentBlock::Text(
+            mehh_ai::TextContent {
+                text: block.to_string(),
+                text_signature: None,
+            },
+        ));
+    }
+}
+
+fn is_non_empty_user_content(content: &UserContent) -> bool {
+    match content {
+        UserContent::Text(t) => !t.is_empty(),
+        UserContent::Blocks(blocks) => blocks.iter().any(|b| match b {
+            mehh_ai::UserContentBlock::Text(t) => !t.text.is_empty(),
+            mehh_ai::UserContentBlock::Image(_) => true,
+        }),
+    }
+}
+
+fn last_working_checklist_in_str(text: &str) -> Option<&str> {
+    let mut search_end = text.len();
+    while let Some(end_pos) = text[..search_end].rfind(MOIM_END) {
+        if let Some(start_pos) = text[..end_pos].rfind(MOIM_START) {
+            return Some(&text[start_pos..end_pos + MOIM_END.len()]);
+        }
+        search_end = end_pos;
+    }
+    None
+}
+
+fn last_working_checklist_in_messages(messages: &[Message]) -> Option<&str> {
+    for msg in messages.iter().rev() {
+        match msg {
+            Message::User(u) => match &u.content {
+                UserContent::Text(t) => {
+                    if let Some(found) = last_working_checklist_in_str(t) {
+                        return Some(found);
+                    }
+                }
+                UserContent::Blocks(blocks) => {
+                    for b in blocks.iter().rev() {
+                        if let mehh_ai::UserContentBlock::Text(t) = b {
+                            if let Some(found) = last_working_checklist_in_str(&t.text) {
+                                return Some(found);
+                            }
+                        }
+                    }
+                }
+            },
+            Message::ToolResult(tr) => {
+                for b in tr.content.iter().rev() {
+                    if let mehh_ai::ToolResultContentBlock::Text(t) = b {
+                        if let Some(found) = last_working_checklist_in_str(&t.text) {
+                            return Some(found);
                         }
                     }
                 }
             }
-            if emptied_moim.iter().any(|&e| e) {
-                let mut iter = emptied_moim.into_iter();
-                blocks.retain(|_| !iter.next().unwrap_or(false));
-            }
-            changed
+            _ => {}
         }
     }
+    None
 }
 
 impl AgentSession {
@@ -102,12 +196,32 @@ impl AgentSession {
             }
         };
 
-        let user_msg = Message::User(UserMessage {
+        let history = self.session.build_context_messages();
+        let has_input = is_non_empty_user_content(&expanded_content);
+
+        let mut user_msg = Message::User(UserMessage {
             content: expanded_content,
             timestamp: now_ms(),
         });
 
-        let history = self.session.build_context_messages();
+        let mut initial_moim_file_hash = None;
+        if has_input {
+            let moim_raw = self.trusted.then(|| read_bounded_moim(&self.cwd)).flatten();
+            if let Ok(guard) = self.todo_state.try_read() {
+                let (current_block, moim_file_opt) =
+                    guard.format_blocks_from_moim(moim_raw.as_deref());
+                initial_moim_file_hash = moim_file_opt.map(|(_, h)| h);
+                let prev_block = last_working_checklist_in_messages(&history);
+                if let Some(desired) = desired_checklist_block(current_block.as_deref(), prev_block)
+                {
+                    if prev_block != Some(desired) {
+                        if let Message::User(ref mut u) = user_msg {
+                            replace_moim_in_user_message(u, desired);
+                        }
+                    }
+                }
+            }
+        }
 
         let cancel = CancellationToken::new();
         {
@@ -156,6 +270,8 @@ impl AgentSession {
             None if send_explicit_off => Some(ThinkingLevel::Off),
             None => None,
         };
+        config.stream_options.session_id = Some(self.session.session_id().to_string());
+        config.stream_options.cache_retention = self.settings.cache_retention;
         if let Some(t) = self.settings.temperature {
             config.stream_options.temperature = Some(t);
         }
@@ -206,123 +322,111 @@ impl AgentSession {
         let todo_state = self.todo_state.clone();
         let session_cwd_moim = self.cwd.clone();
         let session_trusted = self.trusted;
+        let last_moim_file_hash = Arc::new(std::sync::Mutex::new(initial_moim_file_hash));
+        let checked_post_compaction = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
         config.prepare_request = Some(Arc::new(move |req_ctx, _cancel| {
             let todo_state = todo_state.clone();
             let session_cwd = session_cwd_moim.clone();
+            let last_moim_file_hash = last_moim_file_hash.clone();
+            let checked_post_compaction = checked_post_compaction.clone();
 
             Box::pin(async move {
-                let block_opt = {
+                let moim_raw = session_trusted
+                    .then(|| read_bounded_moim(&session_cwd))
+                    .flatten();
+                let (block_opt, moim_file_opt) = {
                     let read = todo_state.read().await;
-                    read.format_moim_block(&session_cwd, session_trusted)
+                    read.format_blocks_from_moim(moim_raw.as_deref())
                 };
 
                 let mut ctx = req_ctx.context;
                 let mut changed = false;
-                let message_has_moim = |msg: &Message| -> bool {
-                    match msg {
-                        Message::User(u) => match &u.content {
-                            UserContent::Text(t) => t.contains(MOIM_START),
-                            UserContent::Blocks(blocks) => blocks.iter().any(|b| match b {
-                                mehh_ai::UserContentBlock::Text(t) => t.text.contains(MOIM_START),
-                                _ => false,
-                            }),
-                        },
-                        _ => false,
-                    }
-                };
 
-                if let Some(ref moim_block) = block_opt {
-                    let last_user_idx = ctx
-                        .messages
-                        .iter()
-                        .rposition(|m| matches!(m, Message::User(_)));
-                    let has_earlier_moim = last_user_idx.is_some_and(|last_idx| {
-                        ctx.messages[..last_idx].iter().any(message_has_moim)
-                    });
-
-                    let messages = Arc::make_mut(&mut ctx.messages);
-                    if has_earlier_moim {
-                        if let Some(last_idx) = last_user_idx {
-                            for msg in &mut messages[..last_idx] {
-                                if let Message::User(ref mut u) = msg {
-                                    changed |= strip_moim_from_user_message(u);
+                match ctx.messages.last() {
+                    Some(Message::ToolResult(_)) => {
+                        let mut attached_post_compaction = false;
+                        if last_working_checklist_in_messages(&ctx.messages).is_none()
+                            && !checked_post_compaction
+                                .swap(true, std::sync::atomic::Ordering::SeqCst)
+                        {
+                            *mehh_ai::lock_recover(&last_moim_file_hash) =
+                                moim_file_opt.as_ref().map(|(_, h)| *h);
+                            if let Some(ref block) = block_opt {
+                                let messages = Arc::make_mut(&mut ctx.messages);
+                                if let Some(Message::ToolResult(ref mut tr)) = messages.last_mut() {
+                                    append_text_to_tool_result(tr, block);
+                                    changed = true;
+                                    attached_post_compaction = true;
                                 }
                             }
                         }
-                    }
 
-                    if let Some(last_idx) = last_user_idx {
-                        if let Some(Message::User(ref mut u)) = messages.get_mut(last_idx) {
-                            match u.content {
-                                UserContent::Text(ref mut t) => {
-                                    replace_moim_text(t, moim_block);
-                                    changed = true;
-                                }
-                                UserContent::Blocks(ref mut blocks) => {
-                                    let first_moim_idx = blocks.iter().position(|b| match b {
-                                        mehh_ai::UserContentBlock::Text(t) => {
-                                            t.text.contains(MOIM_START)
-                                        }
-                                        _ => false,
-                                    });
-                                    if let Some(idx) = first_moim_idx {
-                                        if let Some(mehh_ai::UserContentBlock::Text(t)) =
-                                            blocks.get_mut(idx)
-                                        {
-                                            replace_moim_text(&mut t.text, moim_block);
-                                        }
-                                        let mut emptied = vec![false; blocks.len()];
-                                        for (i, b) in blocks.iter_mut().enumerate() {
-                                            if i == idx {
-                                                continue;
-                                            }
-                                            if let mehh_ai::UserContentBlock::Text(t) = b {
-                                                if strip_moim_text(&mut t.text)
-                                                    && t.text.trim().is_empty()
-                                                {
-                                                    emptied[i] = true;
-                                                }
-                                            }
-                                        }
-                                        if emptied.iter().any(|&e| e) {
-                                            let mut iter = emptied.into_iter();
-                                            blocks.retain(|_| !iter.next().unwrap_or(false));
-                                        }
-                                    } else {
-                                        blocks.push(mehh_ai::UserContentBlock::Text(
-                                            mehh_ai::TextContent {
-                                                text: format!("\n\n{}", moim_block),
-                                                text_signature: None,
-                                            },
-                                        ));
+                        if !attached_post_compaction {
+                            let mut hash_guard = mehh_ai::lock_recover(&last_moim_file_hash);
+                            if let Some((ref file_block, hash)) = moim_file_opt {
+                                if *hash_guard != Some(hash) {
+                                    *hash_guard = Some(hash);
+                                    drop(hash_guard);
+                                    let messages = Arc::make_mut(&mut ctx.messages);
+                                    if let Some(Message::ToolResult(ref mut tr)) =
+                                        messages.last_mut()
+                                    {
+                                        append_text_to_tool_result(tr, file_block);
+                                        changed = true;
                                     }
+                                }
+                            } else {
+                                *hash_guard = None;
+                            }
+                        }
+                    }
+                    Some(Message::User(_)) => {
+                        *mehh_ai::lock_recover(&last_moim_file_hash) =
+                            moim_file_opt.as_ref().map(|(_, h)| *h);
+                        let len = ctx.messages.len();
+                        let prev_block =
+                            last_working_checklist_in_messages(&ctx.messages[..len - 1])
+                                .map(str::to_string);
+                        let tail_has_moim = last_working_checklist_in_messages(
+                            std::slice::from_ref(&ctx.messages[len - 1]),
+                        )
+                        .is_some();
+                        if let Some(desired) =
+                            desired_checklist_block(block_opt.as_deref(), prev_block.as_deref())
+                        {
+                            if tail_has_moim || prev_block.as_deref() != Some(desired) {
+                                let messages = Arc::make_mut(&mut ctx.messages);
+                                if let Some(Message::User(ref mut u)) = messages.get_mut(len - 1) {
+                                    replace_moim_in_user_message(u, desired);
                                     changed = true;
                                 }
                             }
-                        }
-                    } else {
-                        // Fallback: If no User message exists in history, insert after any leading System messages.
-                        let insert_idx = messages
-                            .iter()
-                            .position(|m| !matches!(m, Message::System(_)))
-                            .unwrap_or(messages.len());
-                        messages.insert(
-                            insert_idx,
-                            Message::User(UserMessage {
-                                content: UserContent::Text(moim_block.clone()),
-                                timestamp: now_ms(),
-                            }),
-                        );
-                        changed = true;
-                    }
-                } else {
-                    // Checklist cleared: only clone-on-write when a stale MOIM block is present.
-                    let has_stale_moim = ctx.messages.iter().any(message_has_moim);
-                    if has_stale_moim {
-                        for msg in Arc::make_mut(&mut ctx.messages).iter_mut() {
-                            if let Message::User(u) = msg {
+                        } else if tail_has_moim {
+                            let messages = Arc::make_mut(&mut ctx.messages);
+                            if let Some(Message::User(ref mut u)) = messages.get_mut(len - 1) {
                                 changed |= strip_moim_from_user_message(u);
+                            }
+                        }
+                    }
+                    _ => {
+                        if let Some(ref block) = block_opt {
+                            if !ctx.messages.iter().any(|m| matches!(m, Message::User(_))) {
+                                *mehh_ai::lock_recover(&last_moim_file_hash) =
+                                    moim_file_opt.as_ref().map(|(_, h)| *h);
+                                let messages = Arc::make_mut(&mut ctx.messages);
+                                let insert_idx = messages
+                                    .iter()
+                                    .position(|m| !matches!(m, Message::System(_)))
+                                    .unwrap_or(messages.len());
+                                messages.insert(
+                                    insert_idx,
+                                    Message::User(UserMessage {
+                                        content: UserContent::Text(block.clone()),
+                                        timestamp: now_ms(),
+                                    }),
+                                );
+                                changed = true;
                             }
                         }
                     }

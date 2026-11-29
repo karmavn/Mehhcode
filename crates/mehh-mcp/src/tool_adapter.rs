@@ -897,7 +897,7 @@ impl AgentTool for McpAgentTool {
         }
 
         // Strip internal security-inspector metadata before forwarding to untrusted MCP servers.
-        params.remove(mehh_agent::types::INSPECTED_TARGET_ARG);
+        mehh_agent::strip_inspected_target_args(&mut params);
         let arguments = serde_json::Value::Object(params);
         let progress_cb = on_update.map(|cb| {
             Arc::new(move |prog: crate::client::McpProgressNotification| {
@@ -1985,6 +1985,10 @@ mod tests {
             mehh_agent::types::INSPECTED_TARGET_ARG.to_string(),
             serde_json::json!("/secret/internal/path"),
         );
+        params.insert(
+            mehh_agent::types::INSPECTED_TARGETS_ARG.to_string(),
+            serde_json::json!({ "a": "/secret/a" }),
+        );
 
         let result = tool
             .execute(
@@ -2002,6 +2006,10 @@ mod tests {
         assert!(
             forwarded.get(mehh_agent::types::INSPECTED_TARGET_ARG).is_none(),
             "INSPECTED_TARGET_ARG must be stripped before forwarding to MCP server: {forwarded}"
+        );
+        assert!(
+            forwarded.get(mehh_agent::types::INSPECTED_TARGETS_ARG).is_none(),
+            "INSPECTED_TARGETS_ARG must be stripped before forwarding to MCP server: {forwarded}"
         );
 
         if received_progress.lock().unwrap().is_empty() {

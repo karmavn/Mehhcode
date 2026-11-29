@@ -36,6 +36,21 @@ pub fn resolve_cli_tools_with_web(
     cwd: PathBuf,
     web: mehh_tools::WebConfig,
 ) -> anyhow::Result<Vec<Arc<dyn mehh_agent::AgentTool>>> {
+    resolve_cli_tools_with_web_and_undo(
+        args,
+        cwd,
+        web,
+        Arc::new(mehh_tools::EditUndoStore::new()),
+    )
+}
+
+/// Variant of [`resolve_cli_tools_with_web`] sharing an externally managed [`EditUndoStore`].
+pub fn resolve_cli_tools_with_web_and_undo(
+    args: &CliArgs,
+    cwd: PathBuf,
+    web: mehh_tools::WebConfig,
+    undo_store: Arc<mehh_tools::EditUndoStore>,
+) -> anyhow::Result<Vec<Arc<dyn mehh_agent::AgentTool>>> {
     if args.no_tools || args.no_builtin_tools {
         return Ok(Vec::new());
     }
@@ -45,7 +60,13 @@ pub fn resolve_cli_tools_with_web(
         .as_deref()
         .map(parse_tool_list)
         .unwrap_or_default();
-    mehh_tools::select_coding_tools_with_web(cwd, include.as_deref(), &exclude, web)
+    mehh_tools::select_coding_tools_with_web_and_undo(
+        cwd,
+        include.as_deref(),
+        &exclude,
+        web,
+        undo_store,
+    )
 }
 
 /// Attaches `subagent` without widening the parent session's `--tools` or `--exclude-tools` filter.
@@ -84,11 +105,12 @@ pub fn configure_cli_subagent(
             .settings
             .to_web_config()
             .with_url_policy_checker(agent_session.inspection_manager.clone());
-        for tool in mehh_tools::select_coding_tools_with_web(
+        for tool in mehh_tools::select_coding_tools_with_web_and_undo(
             cwd.to_path_buf(),
             None,
             &exclude,
             web_cfg,
+            agent_session.undo_store(),
         )? {
             if seen.insert(tool.name().to_string()) {
                 child_tools.push(tool);
@@ -1529,10 +1551,10 @@ mod tests {
     fn tool_selection_flags_respect_tools_exclude_tools_and_no_builtin_tools() {
         let temp_dir = make_temp_dir("mehh_tools_test");
 
-        // 1. Default tools (11 tools including web_search and web_fetch; powershell is opt-in)
+        // 1. Default tools (12 tools including apply_patch, web_search, web_fetch; powershell is opt-in)
         let args_def = CliArgs::try_parse_from(["mehh"]).unwrap();
         let tools_def = resolve_cli_tools(&args_def, temp_dir.clone()).unwrap();
-        assert_eq!(tools_def.len(), 11);
+        assert_eq!(tools_def.len(), 12);
         assert!(!tools_def.iter().any(|t| t.name() == "powershell"));
 
         // 2. Opt-in powershell via --tools
@@ -1544,7 +1566,7 @@ mod tests {
         // 3. Exclude tools
         let args_ex = CliArgs::try_parse_from(["mehh", "--exclude-tools", "bash,edit"]).unwrap();
         let tools_ex = resolve_cli_tools(&args_ex, temp_dir.clone()).unwrap();
-        assert_eq!(tools_ex.len(), 9);
+        assert_eq!(tools_ex.len(), 10);
         assert!(!tools_ex.iter().any(|t| t.name() == "bash" || t.name() == "edit"));
 
         // 4. --no-builtin-tools
@@ -1571,7 +1593,7 @@ mod tests {
         assert!(!tools
             .iter()
             .any(|t| t.name() == "subagent" || t.name() == "todo"));
-        assert_eq!(tools.len(), 11);
+        assert_eq!(tools.len(), 12);
 
         // Unknown names must still be rejected.
         let bogus = CliArgs::try_parse_from(["mehh", "--tools", "bogus"]).unwrap();
@@ -1590,7 +1612,7 @@ mod tests {
             ..Default::default()
         };
         let tools = resolve_cli_tools_with_web(&args, temp_dir.clone(), web_disabled).unwrap();
-        assert_eq!(tools.len(), 9);
+        assert_eq!(tools.len(), 10);
         assert!(!tools
             .iter()
             .any(|t| t.name() == "web_search" || t.name() == "web_fetch"));
@@ -1599,7 +1621,7 @@ mod tests {
         let tools_ex =
             resolve_cli_tools_with_web(&args_ex, temp_dir.clone(), mehh_tools::WebConfig::default())
                 .unwrap();
-        assert_eq!(tools_ex.len(), 9);
+        assert_eq!(tools_ex.len(), 10);
         assert!(!tools_ex
             .iter()
             .any(|t| t.name() == "web_search" || t.name() == "web_fetch"));
@@ -1736,7 +1758,7 @@ mod tests {
 
         configure_cli_subagent(&args, &temp_dir, &mut session).unwrap();
         let child_tools = session.subagent_child_tools().unwrap();
-        for tool_name in ["web_search", "web_fetch", "undo_edit"] {
+        for tool_name in ["web_search", "web_fetch", "apply_patch", "undo_edit"] {
             let parent_tool = session.tools().iter().find(|t| t.name() == tool_name).unwrap();
             let child_tool = child_tools.iter().find(|t| t.name() == tool_name).unwrap();
             assert!(
@@ -1760,6 +1782,7 @@ mod tests {
         configure_cli_subagent(&sub_only_args, &temp_dir, &mut sub_only_session).unwrap();
         let sub_only_children = sub_only_session.subagent_child_tools().unwrap();
         assert!(sub_only_children.iter().any(|t| t.name() == "read"));
+        assert!(sub_only_children.iter().any(|t| t.name() == "apply_patch"));
         assert!(sub_only_children.iter().any(|t| t.name() == "web_search"));
 
         let _ = std::fs::remove_dir_all(temp_dir);

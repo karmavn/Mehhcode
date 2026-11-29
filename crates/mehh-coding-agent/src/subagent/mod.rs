@@ -22,7 +22,7 @@ use runner::{
     accumulate_usage, CancelOnDrop, ChildRunError, ChildRunParams, RegistrationGuard,
 };
 #[cfg(test)]
-use runner::{append_web_tool_guidance, finalize_wait_budget};
+use runner::{append_web_tool_guidance, collect_files_touched, finalize_wait_budget};
 use crate::lead_worker::LeadWorkerManager;
 use crate::subagent_control::{global_control, SubagentControl};
 use crate::subagent_lifecycle::{
@@ -73,6 +73,8 @@ pub struct SubagentTool {
     /// Credential cache shared by every child in one call tree, so a batch
     /// performs one credential-file read / OAuth refresh instead of one per child.
     pub api_key_cache: Arc<Mutex<HashMap<String, Option<String>>>>,
+    /// Prompt cache retention preference inherited from parent session settings.
+    pub cache_retention: Option<mehh_ai::CacheRetention>,
 }
 
 impl SubagentTool {
@@ -99,6 +101,7 @@ impl SubagentTool {
             scratchpad: None,
             timeout: Duration::from_secs(SUBAGENT_TIMEOUT_SECS),
             api_key_cache: Arc::new(Mutex::new(HashMap::new())),
+            cache_retention: None,
         }
     }
 
@@ -143,6 +146,11 @@ impl SubagentTool {
         self
     }
 
+    pub fn with_cache_retention(mut self, retention: Option<mehh_ai::CacheRetention>) -> Self {
+        self.cache_retention = retention;
+        self
+    }
+
     fn initial_model_id(&self) -> String {
         if let Some(ref lw) = self.lead_worker {
             let m = mehh_ai::lock_recover(lw);
@@ -170,6 +178,7 @@ impl SubagentTool {
             scratchpad,
             timeout: self.timeout,
             api_key_cache: self.api_key_cache.clone(),
+            cache_retention: self.cache_retention,
         }
     }
 

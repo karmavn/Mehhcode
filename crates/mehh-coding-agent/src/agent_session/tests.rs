@@ -1095,7 +1095,7 @@ async fn prepare_request_deduplicates_moim_blocks_across_messages() {
     };
     let ctx = mehh_agent::types::PrepareRequestContext {
         context: mehh_agent::types::AgentContext {
-            messages: Arc::new(vec![stale_msg, dup_latest]),
+            messages: Arc::new(vec![stale_msg.clone(), dup_latest]),
             tools: None,
         },
         model: faux_model(),
@@ -1103,16 +1103,24 @@ async fn prepare_request_deduplicates_moim_blocks_across_messages() {
     };
     let update = hook(ctx, CancellationToken::new()).await.expect("update");
     let out_msgs = update.context.expect("context").messages;
-    let total_moim_count: usize = out_msgs
-        .iter()
-        .filter_map(|m| match m {
-            Message::User(u) => Some(u.content.text().matches("<working_checklist>").count()),
-            _ => None,
-        })
-        .sum();
+    assert_eq!(out_msgs.len(), 2);
     assert_eq!(
-        total_moim_count, 1,
-        "exactly one MOIM block must remain across all messages: {out_msgs:?}"
+        out_msgs[0], stale_msg,
+        "Option A append-only: historical prefix message must stay untouched"
+    );
+    let tail_text = match &out_msgs[1] {
+        Message::User(u) => u.content.text(),
+        other => panic!("expected tail User message, got {other:?}"),
+    };
+    assert_eq!(
+        tail_text.matches("<working_checklist>").count(),
+        1,
+        "duplicate MOIM blocks in tail User must collapse to 1: {tail_text}"
+    );
+    assert!(tail_text.contains("active task"), "tail text: {tail_text}");
+    assert!(
+        !tail_text.contains("dup1") && !tail_text.contains("dup2"),
+        "stale duplicate blocks in tail User must be replaced: {tail_text}"
     );
 }
 
@@ -2371,4 +2379,496 @@ async fn worker_repetition_block_escalates_to_lead_via_typed_detail() {
         Message::ToolResult(tr) => crate::tool_inspection::is_repetition_block_result(tr),
         _ => false,
     }));
+}
+
+#[test]
+fn prepare_prompt_sets_session_id_and_cache_retention_on_stream_options() {
+    let dir = crate::TempTestDir::new("prepare_prompt_cache_opts");
+    let session = AgentSession::new_with_trust(
+        dir.path().to_path_buf(),
+        faux_model(),
+        Arc::new(FauxProvider::new()),
+        SessionManager::in_memory(dir.path()),
+        Settings {
+            cache_retention: Some(mehh_ai::CacheRetention::Long),
+            ..Default::default()
+        },
+        false,
+    );
+
+    let (_user, _history, config) = session.prepare_prompt("hello");
+    assert_eq!(
+        config.stream_options.session_id.as_deref(),
+        Some(session.session().session_id())
+    );
+    assert_eq!(
+        config.stream_options.cache_retention,
+        Some(mehh_ai::CacheRetention::Long)
+    );
+}
+
+#[tokio::test]
+async fn multi_turn_prompts_preserve_exact_wire_prefix_across_todo_and_moim_updates() {
+    let dir = crate::TempTestDir::new("moim_wire_prefix");
+    std::fs::create_dir_all(dir.path().join(".mehh")).unwrap();
+    std::fs::write(dir.path().join(".mehh").join("MOIM.md"), "Goal A").unwrap();
+
+    let faux = Arc::new(FauxProvider::with_responses(vec![
+        mehh_ai::faux_tool_call_message(vec![mehh_ai::faux_tool_call(
+            "tc_todo_1",
+            "todo",
+            serde_json::json!({ "action": "update", "id": 1, "status": "in_progress" }),
+        )]),
+        mehh_ai::faux_assistant_message("turn 1 done"),
+        mehh_ai::faux_assistant_message("turn 2 done"),
+        mehh_ai::faux_assistant_message("turn 3 done"),
+        mehh_ai::faux_assistant_message("turn 4 done"),
+    ]));
+
+    let mut session = AgentSession::new_with_trust(
+        dir.path().to_path_buf(),
+        faux_model(),
+        faux.clone(),
+        SessionManager::in_memory(dir.path()),
+        Settings {
+            permission_mode: Some(crate::tool_inspection::PermissionMode::Auto),
+            ..Default::default()
+        },
+        true,
+    );
+    session
+        .todo_state
+        .write()
+        .await
+        .add("Initial task".to_string());
+
+    session.prompt("first prompt", None).await.unwrap();
+    session.prompt("second prompt", None).await.unwrap();
+    // Third prompt runs with identical checklist + MOIM.md state since second prompt.
+    session.prompt("third prompt unchanged", None).await.unwrap();
+    // Fourth prompt runs after adding a second task.
+    session
+        .todo_state
+        .write()
+        .await
+        .add("Second task".to_string());
+    session.prompt("fourth prompt", None).await.unwrap();
+
+    let reqs = faux.recorded_requests();
+    assert_eq!(reqs.len(), 5, "expected 5 provider calls across 4 prompts");
+
+    for (idx, pair) in reqs.windows(2).enumerate() {
+        let prev = &pair[0].context.messages;
+        let next = &pair[1].context.messages;
+        assert!(
+            next.len() >= prev.len(),
+            "request {} must not shrink below request {}: {} < {}",
+            idx + 1,
+            idx,
+            next.len(),
+            prev.len()
+        );
+        assert_eq!(
+            &next[..prev.len()],
+            prev.as_slice(),
+            "request {} mutated prior wire prefix from request {}",
+            idx + 1,
+            idx
+        );
+    }
+
+    let tool_msg_text = match reqs[1].context.messages.last().expect("tail ToolResult") {
+        Message::ToolResult(tr) => tr
+            .content
+            .iter()
+            .filter_map(|b| match b {
+                mehh_ai::ToolResultContentBlock::Text(t) => Some(t.text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        other => panic!("expected ToolResult at reqs[1] tail, got {other:?}"),
+    };
+    assert!(
+        tool_msg_text.contains("[/] #1 Initial task (in_progress)"),
+        "ToolResult must carry updated checklist: {tool_msg_text}"
+    );
+
+    let third_tail = match reqs[3].context.messages.last().expect("third user") {
+        Message::User(u) => u.content.text(),
+        other => panic!("expected User at reqs[3] tail, got {other:?}"),
+    };
+    assert!(
+        !third_tail.contains("<working_checklist>"),
+        "unchanged turn should not duplicate <working_checklist>: {third_tail}"
+    );
+
+    let fourth_tail = match reqs[4].context.messages.last().expect("fourth user") {
+        Message::User(u) => u.content.text(),
+        other => panic!("expected User at reqs[4] tail, got {other:?}"),
+    };
+    assert!(
+        fourth_tail.contains("[ ] #2 Second task (pending)"),
+        "fourth user prompt must include updated checklist: {fourth_tail}"
+    );
+}
+
+#[tokio::test]
+async fn prepare_request_appends_moim_file_delta_at_tail_when_disk_changes() {
+    let dir = crate::TempTestDir::new("moim_disk_delta");
+    std::fs::create_dir_all(dir.path().join(".mehh")).unwrap();
+    let moim_path = dir.path().join(".mehh").join("MOIM.md");
+    std::fs::write(&moim_path, "Goal A").unwrap();
+
+    let session = AgentSession::new_with_trust(
+        dir.path().to_path_buf(),
+        faux_model(),
+        Arc::new(FauxProvider::new()),
+        SessionManager::in_memory(dir.path()),
+        Settings::default(),
+        true,
+    );
+
+    let (user, _h, config) = session.prepare_prompt("start");
+    let hook = config.prepare_request.expect("prepare hook");
+
+    let mk_tr = |id: &str, text: &str| {
+        Message::ToolResult(mehh_ai::ToolResultMessage {
+            tool_call_id: id.to_string(),
+            tool_name: "read".to_string(),
+            content: vec![mehh_ai::ToolResultContentBlock::Text(mehh_ai::TextContent {
+                text: text.to_string(),
+                text_signature: None,
+            })],
+            details: None,
+            is_error: false,
+            timestamp: now_ms(),
+            duration_ms: None,
+            usage: None,
+        })
+    };
+
+    // Call 1: tail User gets checked & hash synced for "Goal A".
+    let res1 = hook(
+        mehh_agent::types::PrepareRequestContext {
+            context: mehh_agent::types::AgentContext {
+                messages: Arc::new(vec![user.clone()]),
+                tools: None,
+            },
+            model: faux_model(),
+            thinking_level: None,
+        },
+        CancellationToken::new(),
+    )
+    .await;
+    let msgs_after_user = res1
+        .and_then(|u| u.context.map(|c| Arc::unwrap_or_clone(c.messages)))
+        .unwrap_or_else(|| vec![user.clone()]);
+
+    // Same-length disk edit: "Goal A" -> "Goal B".
+    std::fs::write(&moim_path, "Goal B").unwrap();
+    let ast = Message::Assistant(mehh_ai::faux_assistant_message("a1"));
+    let tr1 = mk_tr("t1", "ok");
+    let update2 = hook(
+        mehh_agent::types::PrepareRequestContext {
+            context: mehh_agent::types::AgentContext {
+                messages: Arc::new(vec![msgs_after_user[0].clone(), ast.clone(), tr1]),
+                tools: None,
+            },
+            model: faux_model(),
+            thinking_level: None,
+        },
+        CancellationToken::new(),
+    )
+    .await
+    .expect("disk change must trigger update on tail ToolResult");
+    let out2 = update2.context.expect("context").messages;
+    assert_eq!(
+        out2[0], msgs_after_user[0],
+        "historical user message must stay byte-identical on disk MOIM update"
+    );
+    let tr1_text = match out2.last().unwrap() {
+        Message::ToolResult(tr) => match &tr.content[0] {
+            mehh_ai::ToolResultContentBlock::Text(t) => t.text.clone(),
+            _ => panic!("expected text"),
+        },
+        other => panic!("expected ToolResult, got {other:?}"),
+    };
+    assert!(tr1_text.contains("Goal B"), "got: {tr1_text}");
+
+    // Unchanged MOIM.md on next tool iteration: returns None.
+    let tr2 = mk_tr("t2", "ok2");
+    let update3 = hook(
+        mehh_agent::types::PrepareRequestContext {
+            context: mehh_agent::types::AgentContext {
+                messages: Arc::new(vec![out2[0].clone(), ast.clone(), tr2]),
+                tools: None,
+            },
+            model: faux_model(),
+            thinking_level: None,
+        },
+        CancellationToken::new(),
+    )
+    .await;
+    assert!(update3.is_none(), "unchanged MOIM.md must return None");
+
+    // Delete MOIM.md: resets hash to None without mutating prefix or emitting update.
+    std::fs::remove_file(&moim_path).unwrap();
+    let tr3 = mk_tr("t3", "ok3");
+    let update4 = hook(
+        mehh_agent::types::PrepareRequestContext {
+            context: mehh_agent::types::AgentContext {
+                messages: Arc::new(vec![out2[0].clone(), ast.clone(), tr3]),
+                tools: None,
+            },
+            model: faux_model(),
+            thinking_level: None,
+        },
+        CancellationToken::new(),
+    )
+    .await;
+    assert!(update4.is_none(), "deleted MOIM.md must reset hash cleanly");
+
+    // Recreate MOIM.md with original "Goal A": delivers again because hash was reset.
+    std::fs::write(&moim_path, "Goal A").unwrap();
+    let tr4 = mk_tr("t4", "ok4");
+    let update5 = hook(
+        mehh_agent::types::PrepareRequestContext {
+            context: mehh_agent::types::AgentContext {
+                messages: Arc::new(vec![out2[0].clone(), ast, tr4]),
+                tools: None,
+            },
+            model: faux_model(),
+            thinking_level: None,
+        },
+        CancellationToken::new(),
+    )
+    .await
+    .expect("recreated MOIM.md must be delivered");
+    let tr4_text = match update5.context.expect("context").messages.last().unwrap() {
+        Message::ToolResult(tr) => match &tr.content[0] {
+            mehh_ai::ToolResultContentBlock::Text(t) => t.text.clone(),
+            _ => panic!("expected text"),
+        },
+        other => panic!("expected ToolResult, got {other:?}"),
+    };
+    assert!(tr4_text.contains("Goal A"), "got: {tr4_text}");
+}
+
+#[tokio::test]
+async fn prepare_request_reattaches_checklist_after_mid_turn_compaction() {
+    let dir = crate::TempTestDir::new("moim_post_compaction");
+    let mut sm = SessionManager::in_memory(dir.path());
+    sm.append_message(Message::User(UserMessage {
+        content: UserContent::Text("initial prompt".to_string()),
+        timestamp: now_ms(),
+    }))
+    .unwrap();
+    let ast = Message::Assistant(mehh_ai::faux_tool_call_message(vec![
+        mehh_ai::faux_tool_call("r1", "read", serde_json::json!({ "path": "a.txt" })),
+    ]));
+    let a1_id = sm.append_message(ast).unwrap();
+    let tr1 = Message::ToolResult(mehh_ai::ToolResultMessage {
+        tool_call_id: "r1".to_string(),
+        tool_name: "read".to_string(),
+        content: vec![mehh_ai::ToolResultContentBlock::Text(mehh_ai::TextContent {
+            text: "file body".to_string(),
+            text_signature: None,
+        })],
+        details: None,
+        is_error: false,
+        timestamp: now_ms(),
+        duration_ms: None,
+        usage: None,
+    });
+    sm.append_message(tr1).unwrap();
+    // Compact keeping from the Assistant tool call (`a1_id`): build_context_messages()
+    // inserts a synthetic bridge User("Continuing from compacted conversation summary above.").
+    sm.append_entry(crate::session::SessionEntryKind::Compaction {
+        summary: "summary".to_string(),
+        first_kept_entry_id: a1_id,
+        tokens_before: 10_000,
+    })
+    .unwrap();
+    let retry_history = sm.build_context_messages();
+    assert!(
+        retry_history.iter().any(|m| matches!(m, Message::User(_))),
+        "real Case B projection must include synthetic bridge User: {retry_history:?}"
+    );
+    assert!(matches!(retry_history.last(), Some(Message::ToolResult(_))));
+
+    let session = AgentSession::new_with_trust(
+        dir.path().to_path_buf(),
+        faux_model(),
+        Arc::new(FauxProvider::new()),
+        sm,
+        Settings::default(),
+        false,
+    );
+    session
+        .todo_state
+        .write()
+        .await
+        .add("Survive compaction".to_string());
+
+    let (_u, _h, config) = session.prepare_prompt("");
+    let hook = config.prepare_request.expect("prepare hook");
+
+    let update = hook(
+        mehh_agent::types::PrepareRequestContext {
+            context: mehh_agent::types::AgentContext {
+                messages: Arc::new(retry_history.clone()),
+                tools: None,
+            },
+            model: faux_model(),
+            thinking_level: None,
+        },
+        CancellationToken::new(),
+    )
+    .await
+    .expect("post-compaction continuation must re-attach checklist once despite bridge User");
+    let out = update.context.expect("context").messages;
+    assert_eq!(out.len(), retry_history.len());
+    assert_eq!(
+        out[..retry_history.len() - 1],
+        retry_history[..retry_history.len() - 1],
+        "compaction summary and synthetic bridge User must stay untouched"
+    );
+    let tail_text = match out.last().unwrap() {
+        Message::ToolResult(tr) => match &tr.content[0] {
+            mehh_ai::ToolResultContentBlock::Text(t) => t.text.clone(),
+            _ => panic!("expected text"),
+        },
+        other => panic!("expected ToolResult, got {other:?}"),
+    };
+    assert!(tail_text.contains("<working_checklist>"), "got: {tail_text}");
+    assert!(tail_text.contains("Survive compaction"), "got: {tail_text}");
+
+    let mut second_ctx = retry_history;
+    *second_ctx.last_mut().unwrap() = Message::ToolResult(mehh_ai::ToolResultMessage {
+        tool_call_id: "r2".to_string(),
+        tool_name: "read".to_string(),
+        content: vec![mehh_ai::ToolResultContentBlock::Text(mehh_ai::TextContent {
+            text: "file body 2".to_string(),
+            text_signature: None,
+        })],
+        details: None,
+        is_error: false,
+        timestamp: now_ms(),
+        duration_ms: None,
+        usage: None,
+    });
+    let second = hook(
+        mehh_agent::types::PrepareRequestContext {
+            context: mehh_agent::types::AgentContext {
+                messages: Arc::new(second_ctx),
+                tools: None,
+            },
+            model: faux_model(),
+            thinking_level: None,
+        },
+        CancellationToken::new(),
+    )
+    .await;
+    assert!(
+        second.is_none(),
+        "post-compaction re-attach must happen at most once"
+    );
+}
+
+#[tokio::test]
+async fn same_length_moim_edit_across_turns_and_mid_loop_delta_persist_exact_wire_prefix() {
+    let dir = crate::TempTestDir::new("moim_same_len_and_sync");
+    std::fs::create_dir_all(dir.path().join(".mehh")).unwrap();
+    let moim_path = dir.path().join(".mehh").join("MOIM.md");
+    std::fs::write(&moim_path, "Goal A").unwrap();
+    std::fs::write(dir.path().join("note.txt"), "hello").unwrap();
+
+    let faux = Arc::new(FauxProvider::with_responses(vec![
+        mehh_ai::faux_assistant_message("t1"),
+        mehh_ai::faux_assistant_message("t2"),
+        mehh_ai::faux_tool_call_message(vec![mehh_ai::faux_tool_call(
+            "tc_read",
+            "read",
+            serde_json::json!({ "path": "note.txt" }),
+        )]),
+        mehh_ai::faux_assistant_message("t3 done"),
+        mehh_ai::faux_assistant_message("t4 done"),
+    ]));
+
+    let mut session = AgentSession::new_with_trust(
+        dir.path().to_path_buf(),
+        faux_model(),
+        faux.clone(),
+        SessionManager::in_memory(dir.path()),
+        Settings {
+            permission_mode: Some(crate::tool_inspection::PermissionMode::Auto),
+            ..Default::default()
+        },
+        true,
+    );
+
+    // Turn 1: initial Goal A.
+    session.prompt("turn 1", None).await.unwrap();
+
+    // Same-length disk edit ("Goal A" -> "Goal B") before Turn 2 must NOT be swallowed.
+    std::fs::write(&moim_path, "Goal B").unwrap();
+    session.prompt("turn 2", None).await.unwrap();
+
+    // Turn 3: mutate MOIM.md to "Goal C" mid-loop right when read completes,
+    // so prepare_request appends it to the tail ToolResult and agent_loop persists it.
+    let moim_clone = moim_path.clone();
+    let on_event: Arc<dyn Fn(mehh_agent::AgentEvent) + Send + Sync> = Arc::new(move |ev| {
+        if matches!(
+            ev,
+            mehh_agent::AgentEvent::ToolExecutionEnd { ref tool_name, .. } if tool_name == "read"
+        ) {
+            std::fs::write(&moim_clone, "Goal C").unwrap();
+        }
+    });
+    session.prompt("turn 3", Some(on_event)).await.unwrap();
+
+    // Turn 4: persisted ToolResult must match wire bytes of reqs[3] exactly.
+    session.prompt("turn 4", None).await.unwrap();
+
+    let reqs = faux.recorded_requests();
+    assert_eq!(reqs.len(), 5);
+
+    let turn2_tail = match reqs[1].context.messages.last().unwrap() {
+        Message::User(u) => u.content.text(),
+        other => panic!("expected User, got {other:?}"),
+    };
+    assert!(
+        turn2_tail.contains("Goal B"),
+        "same-length MOIM edit before Turn 2 must be delivered: {turn2_tail}"
+    );
+
+    let turn3_tr_tail = match reqs[3].context.messages.last().unwrap() {
+        Message::ToolResult(tr) => tr
+            .content
+            .iter()
+            .filter_map(|b| match b {
+                mehh_ai::ToolResultContentBlock::Text(t) => Some(t.text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        other => panic!("expected ToolResult, got {other:?}"),
+    };
+    assert!(
+        turn3_tr_tail.contains("Goal C"),
+        "mid-loop MOIM edit must appear on tail ToolResult: {turn3_tr_tail}"
+    );
+
+    for (idx, pair) in reqs.windows(2).enumerate() {
+        let prev = &pair[0].context.messages;
+        let next = &pair[1].context.messages;
+        assert_eq!(
+            &next[..prev.len()],
+            prev.as_slice(),
+            "request {} broke wire prefix from request {} (tail sync regression)",
+            idx + 1,
+            idx
+        );
+    }
 }
