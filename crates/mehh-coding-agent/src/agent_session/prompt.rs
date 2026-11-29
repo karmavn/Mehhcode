@@ -282,11 +282,15 @@ impl AgentSession {
         let inspection_mgr = self.inspection_manager.clone();
         let approval_h = self.approval_handler.clone();
         let session_cwd = self.cwd.clone();
+        let before_audit = self.audit_log.clone();
+        let before_sb = self.sandbox_config.clone();
 
         config.before_tool_call = Some(Arc::new(move |before_ctx, cancel| {
             let inspection_mgr = inspection_mgr.clone();
             let approval_h = approval_h.clone();
             let session_cwd = session_cwd.clone();
+            let before_audit = before_audit.clone();
+            let before_sb = before_sb.clone();
 
             Box::pin(async move {
                 let tool_name = before_ctx.tool_call.name.clone();
@@ -299,24 +303,43 @@ impl AgentSession {
                     .and_then(|t| t.is_safe_for_auto_approve(&before_ctx.args));
 
                 let inspect_ctx = crate::tool_inspection::ToolInspectionContext {
-                    tool_call_id,
-                    tool_name,
-                    args: before_ctx.args,
+                    tool_call_id: tool_call_id.clone(),
+                    tool_name: tool_name.clone(),
+                    args: before_ctx.args.clone(),
                     is_read_only,
                     cwd: session_cwd,
                     origin: None,
                 };
 
-                inspection_mgr
+                let res = inspection_mgr
                     .inspect_and_authorize_cancellable(&inspect_ctx, approval_h.as_deref(), &cancel)
-                    .await
+                    .await;
+                if res.block {
+                    crate::audit::record_blocked_tool_call(
+                        Some(&before_audit),
+                        Some(&before_sb),
+                        &tool_call_id,
+                        &tool_name,
+                        &before_ctx.args,
+                        "",
+                    );
+                }
+                res
             })
         }));
 
         let lead_worker_outcomes = self.lead_worker.clone();
+        let after_sb = self.sandbox_config.clone();
+        let after_audit = self.audit_log.clone();
         config.after_tool_call = Some(Arc::new(move |after_ctx, _cancel| {
             mehh_ai::lock_recover(&lead_worker_outcomes).record_tool_outcome(after_ctx.is_error);
-            Box::pin(async { mehh_agent::types::AfterToolCallResult::default() })
+            let outcome = crate::audit::apply_after_tool_security(
+                &after_ctx,
+                Some(&after_sb),
+                Some(&after_audit),
+                "",
+            );
+            Box::pin(async move { outcome })
         }));
 
         let todo_state = self.todo_state.clone();

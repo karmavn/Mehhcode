@@ -113,17 +113,23 @@ impl AgentSession {
         let approval_slot = self.approval_handler_slot.clone();
         let session_cwd = self.cwd.clone();
         let active_cancel_slot = self.active_cancel.clone();
+        let audit_log = self.audit_log.clone();
+        let sandbox_config = self.sandbox_config.clone();
 
         let mut codemode = mehh_codemode::CodemodeTool::new(tools);
         // Read the live tool list on every call: `replace_tools` must be able to
         // refresh `is_read_only` without rebuilding the interceptor.
         let live_tools = codemode.tools_handle();
+        let intercept_audit = audit_log.clone();
+        let intercept_sb = sandbox_config.clone();
         let interceptor: mehh_codemode::ToolCallInterceptor = Arc::new(move |name, args| {
             let inspection_mgr = inspection_mgr.clone();
             let approval_slot = approval_slot.clone();
             let session_cwd = session_cwd.clone();
             let active_cancel_slot = active_cancel_slot.clone();
             let live_tools = live_tools.clone();
+            let intercept_audit = intercept_audit.clone();
+            let intercept_sb = intercept_sb.clone();
             let name_str = name.to_string();
             let args_map = args.clone();
             Box::pin(async move {
@@ -154,6 +160,14 @@ impl AgentSession {
                     .inspect_and_authorize_cancellable(&inspect_ctx, approval_h.as_deref(), &cancel)
                     .await;
                 if res.block {
+                    crate::audit::record_blocked_tool_call(
+                        Some(&intercept_audit),
+                        Some(&intercept_sb),
+                        &inspect_ctx.tool_call_id,
+                        &inspect_ctx.tool_name,
+                        &inspect_ctx.args,
+                        "",
+                    );
                     Err(res
                         .reason
                         .unwrap_or_else(|| "Tool call blocked by inspection policy".to_string()))
@@ -168,7 +182,21 @@ impl AgentSession {
             })
         });
 
+        let post_processor: mehh_codemode::ToolResultPostProcessor =
+            Arc::new(move |call_id, tool_name, args, outcome| {
+                crate::audit::redact_and_audit_tool_outcome(
+                    call_id,
+                    tool_name,
+                    args,
+                    outcome,
+                    Some(&sandbox_config),
+                    Some(&audit_log),
+                    "",
+                )
+            });
+
         codemode.set_interceptor(Some(interceptor));
+        codemode.set_post_processor(Some(post_processor));
         Arc::new(codemode)
     }
 
@@ -271,7 +299,9 @@ impl AgentSession {
             .with_api_key_cache(self.subagent_api_key_cache.clone())
             .with_control(self.subagent_control.clone())
             .with_lead_worker(self.lead_worker.clone())
-            .with_cache_retention(self.settings.cache_retention),
+            .with_cache_retention(self.settings.cache_retention)
+            .with_sandbox_config(self.sandbox_config.clone())
+            .with_audit_log(self.audit_log.clone()),
         )
     }
 

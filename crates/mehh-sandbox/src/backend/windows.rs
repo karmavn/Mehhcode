@@ -1,0 +1,1031 @@
+#![cfg(windows)]
+
+use std::collections::BTreeMap;
+use std::ffi::{c_void, OsStr, OsString};
+use std::os::windows::ffi::OsStrExt;
+use std::os::windows::io::{FromRawHandle, OwnedHandle as StdOwnedHandle};
+use std::path::Path;
+
+use crate::policy::{SandboxPolicy, SandboxStatus};
+use crate::prepare::{is_secret_env_key, PreparedSandbox, SandboxError, SandboxPlan};
+
+type Bool = i32;
+type Dword = u32;
+type Handle = *mut c_void;
+
+const INVALID_HANDLE_VALUE: Handle = (-1isize) as Handle;
+const INFINITE: Dword = 0xFFFF_FFFF;
+const WAIT_OBJECT_0: Dword = 0;
+const WAIT_TIMEOUT: Dword = 0x0000_0102;
+const EXTENDED_STARTUPINFO_PRESENT: Dword = 0x0008_0000;
+const PROC_THREAD_ATTRIBUTE_HANDLE_LIST: usize = 0x0002_0002;
+
+const TOKEN_DUPLICATE: Dword = 0x0002;
+const TOKEN_QUERY: Dword = 0x0008;
+const TOKEN_ADJUST_DEFAULT: Dword = 0x0080;
+const TOKEN_ASSIGN_PRIMARY: Dword = 0x0001;
+const TOKEN_ADJUST_SESSIONID: Dword = 0x0100;
+const TOKEN_LOW_INTEGRITY_RIGHTS: Dword =
+    TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY | TOKEN_QUERY | TOKEN_ADJUST_DEFAULT | TOKEN_ADJUST_SESSIONID;
+
+const DISABLE_MAX_PRIVILEGES: Dword = 0x0001;
+const LUA_TOKEN: Dword = 0x0004;
+const TOKEN_INTEGRITY_LEVEL: Dword = 25;
+const SE_GROUP_INTEGRITY: Dword = 0x0000_0020;
+
+const HANDLE_FLAG_INHERIT: Dword = 0x0000_0001;
+const STARTF_USESTDHANDLES: Dword = 0x0000_0100;
+const CREATE_SUSPENDED: Dword = 0x0000_0004;
+const CREATE_UNICODE_ENVIRONMENT: Dword = 0x0000_0400;
+const CREATE_NO_WINDOW: Dword = 0x0800_0000;
+
+const GENERIC_READ: Dword = 0x8000_0000;
+const GENERIC_WRITE: Dword = 0x4000_0000;
+const FILE_SHARE_READ: Dword = 0x0000_0001;
+const FILE_SHARE_WRITE: Dword = 0x0000_0002;
+const OPEN_EXISTING: Dword = 3;
+
+const JOB_OBJECT_BASIC_UI_RESTRICTIONS: i32 = 4;
+const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION: i32 = 9;
+const JOB_OBJECT_LIMIT_ACTIVE_PROCESS: Dword = 0x0000_0008;
+const JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION: Dword = 0x0000_0400;
+const JOB_OBJECT_LIMIT_PROCESS_MEMORY: Dword = 0x0000_0100;
+const JOB_OBJECT_LIMIT_JOB_MEMORY: Dword = 0x0000_0200;
+const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: Dword = 0x0000_2000;
+
+const JOB_OBJECT_UILIMIT_HANDLES: Dword = 0x0000_0001;
+const JOB_OBJECT_UILIMIT_READCLIPBOARD: Dword = 0x0000_0002;
+const JOB_OBJECT_UILIMIT_WRITECLIPBOARD: Dword = 0x0000_0004;
+const JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS: Dword = 0x0000_0008;
+const JOB_OBJECT_UILIMIT_DISPLAYSETTINGS: Dword = 0x0000_0010;
+const JOB_OBJECT_UILIMIT_GLOBALATOMS: Dword = 0x0000_0020;
+const JOB_OBJECT_UILIMIT_DESKTOP: Dword = 0x0000_0040;
+const JOB_OBJECT_UILIMIT_EXITWINDOWS: Dword = 0x0000_0080;
+
+#[repr(C)]
+struct SecurityAttributes {
+    n_length: Dword,
+    lp_security_descriptor: *mut c_void,
+    b_inherit_handle: Bool,
+}
+
+#[repr(C)]
+struct SidAndAttributes {
+    sid: *mut c_void,
+    attributes: Dword,
+}
+
+#[repr(C)]
+struct TokenMandatoryLabel {
+    label: SidAndAttributes,
+}
+
+#[repr(C)]
+struct JobObjectBasicLimitInformation {
+    per_process_user_time_limit: i64,
+    per_job_user_time_limit: i64,
+    limit_flags: Dword,
+    minimum_working_set_size: usize,
+    maximum_working_set_size: usize,
+    active_process_limit: Dword,
+    affinity: usize,
+    priority_class: Dword,
+    scheduling_class: Dword,
+}
+
+#[repr(C)]
+struct IoCounters {
+    read_operation_count: u64,
+    write_operation_count: u64,
+    other_operation_count: u64,
+    read_transfer_count: u64,
+    write_transfer_count: u64,
+    other_transfer_count: u64,
+}
+
+#[repr(C)]
+struct JobObjectExtendedLimitInformation {
+    basic_limit_information: JobObjectBasicLimitInformation,
+    io_info: IoCounters,
+    process_memory_limit: usize,
+    job_memory_limit: usize,
+    peak_process_memory_used: usize,
+    peak_job_memory_used: usize,
+}
+
+#[repr(C)]
+struct JobObjectBasicUiRestrictions {
+    ui_restrictions_class: Dword,
+}
+
+#[repr(C)]
+struct StartupInfoW {
+    cb: Dword,
+    lp_reserved: *mut u16,
+    lp_desktop: *mut u16,
+    lp_title: *mut u16,
+    dw_x: Dword,
+    dw_y: Dword,
+    dw_x_size: Dword,
+    dw_y_size: Dword,
+    dw_x_count_chars: Dword,
+    dw_y_count_chars: Dword,
+    dw_fill_attribute: Dword,
+    dw_flags: Dword,
+    w_show_window: u16,
+    cb_reserved2: u16,
+    lp_reserved2: *mut u8,
+    h_std_input: Handle,
+    h_std_output: Handle,
+    h_std_error: Handle,
+}
+
+#[repr(C)]
+struct StartupInfoExW {
+    startup_info: StartupInfoW,
+    lp_attribute_list: *mut c_void,
+}
+
+#[repr(C)]
+struct ProcessInformation {
+    h_process: Handle,
+    h_thread: Handle,
+    dw_process_id: Dword,
+    dw_thread_id: Dword,
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetCurrentProcess() -> Handle;
+    fn CloseHandle(h_object: Handle) -> Bool;
+    fn LocalFree(h_mem: *mut c_void) -> *mut c_void;
+    fn CreatePipe(
+        h_read_pipe: *mut Handle,
+        h_write_pipe: *mut Handle,
+        lp_pipe_attributes: *mut SecurityAttributes,
+        n_size: Dword,
+    ) -> Bool;
+    fn SetHandleInformation(h_object: Handle, dw_mask: Dword, dw_flags: Dword) -> Bool;
+    fn CreateFileW(
+        lp_file_name: *const u16,
+        dw_desired_access: Dword,
+        dw_share_mode: Dword,
+        lp_security_attributes: *mut SecurityAttributes,
+        dw_creation_disposition: Dword,
+        dw_flags_and_attributes: Dword,
+        h_template_file: Handle,
+    ) -> Handle;
+    fn InitializeProcThreadAttributeList(
+        lp_attribute_list: *mut c_void,
+        dw_attribute_count: Dword,
+        dw_flags: Dword,
+        lp_size: *mut usize,
+    ) -> Bool;
+    fn UpdateProcThreadAttribute(
+        lp_attribute_list: *mut c_void,
+        dw_flags: Dword,
+        attribute: usize,
+        lp_value: *const c_void,
+        cb_size: usize,
+        lp_previous_value: *mut c_void,
+        lp_return_size: *mut usize,
+    ) -> Bool;
+    fn DeleteProcThreadAttributeList(lp_attribute_list: *mut c_void);
+    fn CreateJobObjectW(lp_job_attributes: *mut SecurityAttributes, lp_name: *const u16) -> Handle;
+    fn SetInformationJobObject(
+        h_job: Handle,
+        job_object_information_class: i32,
+        lp_job_object_information: *const c_void,
+        cb_job_object_information_length: Dword,
+    ) -> Bool;
+    fn AssignProcessToJobObject(h_job: Handle, h_process: Handle) -> Bool;
+    fn TerminateJobObject(h_job: Handle, u_exit_code: u32) -> Bool;
+    fn ResumeThread(h_thread: Handle) -> Dword;
+    fn TerminateProcess(h_process: Handle, u_exit_code: u32) -> Bool;
+    fn WaitForSingleObject(h_handle: Handle, dw_milliseconds: Dword) -> Dword;
+    fn GetExitCodeProcess(h_process: Handle, lp_exit_code: *mut Dword) -> Bool;
+}
+
+#[link(name = "advapi32")]
+extern "system" {
+    fn OpenProcessToken(
+        process_handle: Handle,
+        desired_access: Dword,
+        token_handle: *mut Handle,
+    ) -> Bool;
+    fn CreateRestrictedToken(
+        existing_token_handle: Handle,
+        flags: Dword,
+        disable_sid_count: Dword,
+        sids_to_disable: *const c_void,
+        delete_privilege_count: Dword,
+        privileges_to_delete: *const c_void,
+        restricted_sid_count: Dword,
+        sids_to_restrict: *const c_void,
+        new_token_handle: *mut Handle,
+    ) -> Bool;
+    fn ConvertStringSidToSidW(string_sid: *const u16, sid: *mut *mut c_void) -> Bool;
+    fn GetLengthSid(p_sid: *mut c_void) -> Dword;
+    fn SetTokenInformation(
+        token_handle: Handle,
+        token_information_class: i32,
+        token_information: *const c_void,
+        token_information_length: Dword,
+    ) -> Bool;
+    fn CreateProcessAsUserW(
+        h_token: Handle,
+        lp_application_name: *const u16,
+        lp_command_line: *mut u16,
+        lp_process_attributes: *mut SecurityAttributes,
+        lp_thread_attributes: *mut SecurityAttributes,
+        b_inherit_handles: Bool,
+        dw_creation_flags: Dword,
+        lp_environment: *const u16,
+        lp_current_directory: *const u16,
+        lp_startup_info: *const c_void,
+        lp_process_information: *mut ProcessInformation,
+    ) -> Bool;
+}
+
+struct RawHandleGuard(Handle);
+
+impl RawHandleGuard {
+    fn new(raw: Handle) -> Option<Self> {
+        if raw.is_null() || raw == INVALID_HANDLE_VALUE {
+            None
+        } else {
+            Some(Self(raw))
+        }
+    }
+
+    fn as_raw(&self) -> Handle {
+        self.0
+    }
+}
+
+impl Drop for RawHandleGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
+            // SAFETY: `self.0` was validated non-null/non-invalid and owned solely by this guard.
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+// SAFETY: Windows kernel process and job handles (`HANDLE`) are process-wide kernel object handles
+// that may safely be closed, waited on, or terminated from another thread.
+unsafe impl Send for RawHandleGuard {}
+// SAFETY: Methods called through `&RawHandleGuard` only invoke thread-safe kernel wait/terminate APIs.
+unsafe impl Sync for RawHandleGuard {}
+
+struct SidLocalAllocGuard(*mut c_void);
+
+impl Drop for SidLocalAllocGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `self.0` was returned by `ConvertStringSidToSidW`, which allocates via `LocalAlloc`.
+            unsafe {
+                LocalFree(self.0);
+            }
+        }
+    }
+}
+
+/// Resource and UI restrictions applied to Windows sandboxed children via Job Objects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WindowsSandboxLimits {
+    pub job_memory_limit_bytes: usize,
+    pub max_active_processes: Dword,
+}
+
+impl Default for WindowsSandboxLimits {
+    fn default() -> Self {
+        Self {
+            job_memory_limit_bytes: 2 * 1024 * 1024 * 1024, // 2 GiB
+            max_active_processes: 64,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct WindowsSpawnOptions {
+    pub limits: WindowsSandboxLimits,
+    /// When `true`, allocates an anonymous stdin pipe (for MCP stdio servers);
+    /// otherwise binds `NUL` to stdin so interactive prompts get immediate EOF.
+    pub stdin_pipe: bool,
+    /// Explicit env vars preserved even if their key matches `is_secret_env_key`
+    /// (e.g. MCP config `env` overrides after scrubbing inherited host secrets).
+    pub explicit_env: Vec<(String, String)>,
+    /// Optional pre-quoted Win32 command line (e.g. `cmd.exe /d /s /c "\"script.cmd\""`).
+    pub raw_command_line: Option<String>,
+}
+
+/// Running Windows child wrapped in a restricted token + hardened Job Object.
+pub struct WindowsSandboxedChild {
+    process: RawHandleGuard,
+    job: RawHandleGuard,
+    stdin: Option<std::fs::File>,
+    stdout: Option<std::fs::File>,
+    stderr: Option<std::fs::File>,
+    pid: u32,
+    status: SandboxStatus,
+}
+
+impl WindowsSandboxedChild {
+    pub fn id(&self) -> u32 {
+        self.pid
+    }
+
+    pub fn status(&self) -> &SandboxStatus {
+        &self.status
+    }
+
+    pub fn take_stdin(&mut self) -> Option<std::fs::File> {
+        self.stdin.take()
+    }
+
+    pub fn take_stdout(&mut self) -> Option<std::fs::File> {
+        self.stdout.take()
+    }
+
+    pub fn take_stderr(&mut self) -> Option<std::fs::File> {
+        self.stderr.take()
+    }
+
+    /// Blocks until the child process exits and returns its exit code.
+    pub fn wait_blocking(&self) -> Result<u32, SandboxError> {
+        // SAFETY: `self.process` is a valid owned process handle.
+        let wait_res = unsafe { WaitForSingleObject(self.process.as_raw(), INFINITE) };
+        if wait_res != WAIT_OBJECT_0 {
+            return Err(SandboxError::new(format!(
+                "WaitForSingleObject failed: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+        let mut code: Dword = 1;
+        // SAFETY: `self.process` is valid and `code` is writable aligned storage.
+        let ok = unsafe { GetExitCodeProcess(self.process.as_raw(), &mut code) };
+        if ok == 0 {
+            return Err(SandboxError::new(format!(
+                "GetExitCodeProcess failed: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+        Ok(code)
+    }
+
+    /// Non-blocking exit poll (`Ok(Some(code))` if exited, `Ok(None)` if still running).
+    pub fn try_wait(&self) -> Result<Option<u32>, SandboxError> {
+        // SAFETY: `self.process` is a valid owned process handle; timeout 0 polls without blocking.
+        let wait_res = unsafe { WaitForSingleObject(self.process.as_raw(), 0) };
+        if wait_res == WAIT_OBJECT_0 {
+            let mut code: Dword = 1;
+            // SAFETY: `self.process` is valid and `code` is writable aligned storage.
+            let ok = unsafe { GetExitCodeProcess(self.process.as_raw(), &mut code) };
+            if ok == 0 {
+                return Err(SandboxError::new(format!(
+                    "GetExitCodeProcess failed: {}",
+                    std::io::Error::last_os_error()
+                )));
+            }
+            return Ok(Some(code));
+        }
+        if wait_res == WAIT_TIMEOUT {
+            return Ok(None);
+        }
+        Err(SandboxError::new(format!(
+            "WaitForSingleObject failed (status {wait_res}): {}",
+            std::io::Error::last_os_error()
+        )))
+    }
+
+    /// Terminates the entire child process tree via its Job Object.
+    pub fn terminate(&self) {
+        // SAFETY: `self.job` is a valid owned Job Object handle.
+        unsafe {
+            TerminateJobObject(self.job.as_raw(), 1);
+        }
+    }
+}
+
+fn to_wide_null(s: &OsStr) -> Vec<u16> {
+    s.encode_wide().chain(std::iter::once(0)).collect()
+}
+
+fn validate_no_nul(label: &str, s: &OsStr) -> Result<(), SandboxError> {
+    if s.encode_wide().any(|u| u == 0) {
+        return Err(SandboxError::new(format!(
+            "{label} contains interior NUL byte"
+        )));
+    }
+    Ok(())
+}
+
+fn strip_verbatim_cwd(path: &Path) -> std::borrow::Cow<'_, Path> {
+    use std::os::windows::ffi::OsStringExt;
+    let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    const VERBATIM_PREFIX: &[u16] = &[b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16];
+    if let Some(rest) = wide.strip_prefix(VERBATIM_PREFIX) {
+        let is_unc = rest.len() >= 4
+            && (rest[0] == b'U' as u16 || rest[0] == b'u' as u16)
+            && (rest[1] == b'N' as u16 || rest[1] == b'n' as u16)
+            && (rest[2] == b'C' as u16 || rest[2] == b'c' as u16)
+            && rest[3] == b'\\' as u16;
+        let stripped = if is_unc {
+            let mut unc = vec![b'\\' as u16, b'\\' as u16];
+            unc.extend_from_slice(&rest[4..]);
+            OsString::from_wide(&unc)
+        } else {
+            OsString::from_wide(rest)
+        };
+        std::borrow::Cow::Owned(std::path::PathBuf::from(stripped))
+    } else {
+        std::borrow::Cow::Borrowed(path)
+    }
+}
+
+struct ProcThreadAttrListGuard {
+    buf: Vec<u64>,
+    initialized: bool,
+}
+
+impl ProcThreadAttrListGuard {
+    fn with_handle_list(handles: &[Handle]) -> Result<Self, SandboxError> {
+        if handles.is_empty() {
+            return Err(SandboxError::new(
+                "PROC_THREAD_ATTRIBUTE_HANDLE_LIST requires at least one handle",
+            ));
+        }
+        let mut size: usize = 0;
+        // SAFETY: First query with null buffer measures required attribute-list byte size.
+        unsafe {
+            InitializeProcThreadAttributeList(std::ptr::null_mut(), 1, 0, &mut size);
+        }
+        if size == 0 {
+            return Err(SandboxError::new(format!(
+                "InitializeProcThreadAttributeList size query failed: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+        let words = size.div_ceil(std::mem::size_of::<u64>());
+        let mut buf = vec![0u64; words];
+        // SAFETY: `buf` is 8-byte aligned and sized at least `size` bytes.
+        let ok =
+            unsafe { InitializeProcThreadAttributeList(buf.as_mut_ptr().cast(), 1, 0, &mut size) };
+        if ok == 0 {
+            return Err(SandboxError::new(format!(
+                "InitializeProcThreadAttributeList failed: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+        let mut guard = Self {
+            buf,
+            initialized: true,
+        };
+        // SAFETY: `guard.buf` is initialized; caller keeps `handles` alive until `CreateProcessAsUserW` returns.
+        let ok_upd = unsafe {
+            UpdateProcThreadAttribute(
+                guard.buf.as_mut_ptr().cast(),
+                0,
+                PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                handles.as_ptr().cast(),
+                std::mem::size_of_val(handles),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        if ok_upd == 0 {
+            return Err(SandboxError::new(format!(
+                "UpdateProcThreadAttribute failed: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+        Ok(guard)
+    }
+
+    fn as_ptr(&mut self) -> *mut c_void {
+        self.buf.as_mut_ptr().cast()
+    }
+}
+
+impl Drop for ProcThreadAttrListGuard {
+    fn drop(&mut self) {
+        if self.initialized {
+            // SAFETY: `self.buf` was initialized by `InitializeProcThreadAttributeList`.
+            unsafe {
+                DeleteProcThreadAttributeList(self.buf.as_mut_ptr().cast());
+            }
+            self.initialized = false;
+        }
+    }
+}
+
+/// Escapes `program` and `args` per Win32 `CommandLineToArgvW` rules.
+pub fn build_windows_command_line(program: &OsStr, args: &[OsString]) -> Vec<u16> {
+    fn push_quoted(buf: &mut Vec<u16>, arg: &OsStr) {
+        let wide: Vec<u16> = arg.encode_wide().collect();
+        let needs_quotes =
+            wide.is_empty() || wide.iter().any(|&c| c == b' ' as u16 || c == b'\t' as u16 || c == b'"' as u16);
+        if !needs_quotes {
+            buf.extend_from_slice(&wide);
+            return;
+        }
+        buf.push(b'"' as u16);
+        let mut backslashes = 0usize;
+        for &ch in &wide {
+            if ch == b'\\' as u16 {
+                backslashes += 1;
+            } else if ch == b'"' as u16 {
+                for _ in 0..(backslashes * 2 + 1) {
+                    buf.push(b'\\' as u16);
+                }
+                buf.push(b'"' as u16);
+                backslashes = 0;
+            } else {
+                for _ in 0..backslashes {
+                    buf.push(b'\\' as u16);
+                }
+                backslashes = 0;
+                buf.push(ch);
+            }
+        }
+        for _ in 0..(backslashes * 2) {
+            buf.push(b'\\' as u16);
+        }
+        buf.push(b'"' as u16);
+    }
+
+    let mut out = Vec::new();
+    push_quoted(&mut out, program);
+    for arg in args {
+        out.push(b' ' as u16);
+        push_quoted(&mut out, arg);
+    }
+    out.push(0);
+    out
+}
+
+fn build_unicode_env_block(
+    extra_env: &[(String, String)],
+    explicit_env: &[(String, String)],
+) -> Result<Vec<u16>, SandboxError> {
+    // Windows requires case-insensitive ASCII/Unicode sorted environment blocks (`CREATE_UNICODE_ENVIRONMENT`).
+    let mut entries: BTreeMap<String, (OsString, OsString)> = BTreeMap::new();
+    for (k, v) in std::env::vars_os() {
+        let key_str = k.to_string_lossy();
+        if is_secret_env_key(&key_str) {
+            continue;
+        }
+        validate_no_nul("inherited environment key", &k)?;
+        validate_no_nul("inherited environment value", &v)?;
+        entries.insert(key_str.to_ascii_uppercase(), (k, v));
+    }
+    for (k, v) in extra_env {
+        validate_no_nul("sandbox environment key", OsStr::new(k))?;
+        validate_no_nul("sandbox environment value", OsStr::new(v))?;
+        if !is_secret_env_key(k) {
+            entries.insert(k.to_ascii_uppercase(), (OsString::from(k), OsString::from(v)));
+        }
+    }
+    // Explicit MCP config env overrides apply after inherited secret scrubbing.
+    for (k, v) in explicit_env {
+        validate_no_nul("explicit environment key", OsStr::new(k))?;
+        validate_no_nul("explicit environment value", OsStr::new(v))?;
+        entries.insert(k.to_ascii_uppercase(), (OsString::from(k), OsString::from(v)));
+    }
+
+    let mut block = Vec::new();
+    if entries.is_empty() {
+        block.push(0);
+        block.push(0);
+        return Ok(block);
+    }
+    for (_, (k, v)) in entries {
+        block.extend(k.encode_wide());
+        block.push(b'=' as u16);
+        block.extend(v.encode_wide());
+        block.push(0);
+    }
+    block.push(0);
+    Ok(block)
+}
+
+fn make_restricted_token(low_integrity: bool) -> Result<(RawHandleGuard, bool), SandboxError> {
+    let mut cur_token_raw: Handle = std::ptr::null_mut();
+    // SAFETY: `GetCurrentProcess()` returns a pseudo-handle; `cur_token_raw` receives an owned token handle.
+    let ok = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_LOW_INTEGRITY_RIGHTS, &mut cur_token_raw) };
+    if ok == 0 {
+        return Err(SandboxError::new(format!(
+            "OpenProcessToken failed: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    let cur_token = RawHandleGuard::new(cur_token_raw)
+        .ok_or_else(|| SandboxError::new("OpenProcessToken returned null handle"))?;
+
+    let mut restricted_raw: Handle = std::ptr::null_mut();
+    // SAFETY: `cur_token.as_raw()` is a valid token opened with `TOKEN_DUPLICATE`.
+    let mut ok_res = unsafe {
+        CreateRestrictedToken(
+            cur_token.as_raw(),
+            DISABLE_MAX_PRIVILEGES | LUA_TOKEN,
+            0,
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+            &mut restricted_raw,
+        )
+    };
+    if ok_res == 0 {
+        // Fallback inside contexts where `LUA_TOKEN` cannot be added twice.
+        // SAFETY: Same valid token handle, retrying with `DISABLE_MAX_PRIVILEGES` only.
+        ok_res = unsafe {
+            CreateRestrictedToken(
+                cur_token.as_raw(),
+                DISABLE_MAX_PRIVILEGES,
+                0,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                &mut restricted_raw,
+            )
+        };
+    }
+    if ok_res == 0 {
+        return Err(SandboxError::new(format!(
+            "CreateRestrictedToken failed: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    let restricted = RawHandleGuard::new(restricted_raw)
+        .ok_or_else(|| SandboxError::new("CreateRestrictedToken returned null handle"))?;
+
+    let mut applied_low = false;
+    if low_integrity {
+        let low_sid_w = to_wide_null(OsStr::new("S-1-16-4096"));
+        let mut sid_ptr: *mut c_void = std::ptr::null_mut();
+        // SAFETY: `low_sid_w` is NUL-terminated UTF-16 and `sid_ptr` receives a `LocalAlloc` SID.
+        if unsafe { ConvertStringSidToSidW(low_sid_w.as_ptr(), &mut sid_ptr) } == 0 {
+            return Err(SandboxError::new(format!(
+                "ConvertStringSidToSidW failed: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+        let _sid_guard = SidLocalAllocGuard(sid_ptr);
+        // SAFETY: `sid_ptr` was validated by `ConvertStringSidToSidW`.
+        let sid_len = unsafe { GetLengthSid(sid_ptr) };
+        let header_len = std::mem::size_of::<TokenMandatoryLabel>();
+        let info_len = header_len + sid_len as usize;
+        let info_len_dword = Dword::try_from(info_len)
+            .map_err(|_| SandboxError::new("TOKEN_MANDATORY_LABEL buffer overflow"))?;
+        let words = info_len.div_ceil(std::mem::size_of::<u64>());
+        let mut buf = vec![0u64; words];
+        // SAFETY: `buf` is at least `header_len + sid_len` bytes, 8-byte aligned, and non-overlapping with `sid_ptr`.
+        unsafe {
+            let base = buf.as_mut_ptr().cast::<u8>();
+            let sid_dst = base.add(header_len);
+            std::ptr::copy_nonoverlapping(sid_ptr.cast::<u8>(), sid_dst, sid_len as usize);
+            let label = TokenMandatoryLabel {
+                label: SidAndAttributes {
+                    sid: sid_dst.cast(),
+                    attributes: SE_GROUP_INTEGRITY,
+                },
+            };
+            std::ptr::write(base.cast::<TokenMandatoryLabel>(), label);
+            if SetTokenInformation(
+                restricted.as_raw(),
+                TOKEN_INTEGRITY_LEVEL as i32,
+                base.cast(),
+                info_len_dword,
+            ) == 0
+            {
+                return Err(SandboxError::new(format!(
+                    "SetTokenInformation(TokenIntegrityLevel) failed: {}",
+                    std::io::Error::last_os_error()
+                )));
+            }
+        }
+        applied_low = true;
+    }
+
+    Ok((restricted, applied_low))
+}
+
+fn create_hardened_job(limits: WindowsSandboxLimits) -> Result<RawHandleGuard, SandboxError> {
+    // SAFETY: Creating an unnamed Job Object with null attributes and name.
+    let job_raw = unsafe { CreateJobObjectW(std::ptr::null_mut(), std::ptr::null()) };
+    let job = RawHandleGuard::new(job_raw).ok_or_else(|| {
+        SandboxError::new(format!(
+            "CreateJobObjectW failed: {}",
+            std::io::Error::last_os_error()
+        ))
+    })?;
+
+    // SAFETY: `JobObjectExtendedLimitInformation` is C-layout and zero-initialized before setting known fields.
+    let mut ext: JobObjectExtendedLimitInformation = unsafe { std::mem::zeroed() };
+    ext.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION
+        | JOB_OBJECT_LIMIT_ACTIVE_PROCESS
+        | JOB_OBJECT_LIMIT_PROCESS_MEMORY
+        | JOB_OBJECT_LIMIT_JOB_MEMORY;
+    ext.basic_limit_information.active_process_limit = limits.max_active_processes.max(1);
+    ext.process_memory_limit = limits.job_memory_limit_bytes;
+    ext.job_memory_limit = limits.job_memory_limit_bytes;
+
+    // SAFETY: `job.as_raw()` is valid and `ext` size matches `JobObjectExtendedLimitInformation`.
+    let ok_ext = unsafe {
+        SetInformationJobObject(
+            job.as_raw(),
+            JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+            (&ext as *const JobObjectExtendedLimitInformation).cast(),
+            std::mem::size_of::<JobObjectExtendedLimitInformation>() as Dword,
+        )
+    };
+    if ok_ext == 0 {
+        return Err(SandboxError::new(format!(
+            "SetInformationJobObject(Extended) failed: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+
+    let ui = JobObjectBasicUiRestrictions {
+        ui_restrictions_class: JOB_OBJECT_UILIMIT_HANDLES
+            | JOB_OBJECT_UILIMIT_READCLIPBOARD
+            | JOB_OBJECT_UILIMIT_WRITECLIPBOARD
+            | JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS
+            | JOB_OBJECT_UILIMIT_DISPLAYSETTINGS
+            | JOB_OBJECT_UILIMIT_GLOBALATOMS
+            | JOB_OBJECT_UILIMIT_DESKTOP
+            | JOB_OBJECT_UILIMIT_EXITWINDOWS,
+    };
+    // SAFETY: Best-effort UI restriction call with valid Job handle and C-layout struct.
+    unsafe {
+        SetInformationJobObject(
+            job.as_raw(),
+            JOB_OBJECT_BASIC_UI_RESTRICTIONS,
+            (&ui as *const JobObjectBasicUiRestrictions).cast(),
+            std::mem::size_of::<JobObjectBasicUiRestrictions>() as Dword,
+        );
+    }
+
+    Ok(job)
+}
+
+fn create_inheritable_pipe() -> Result<(StdOwnedHandle, RawHandleGuard), SandboxError> {
+    let mut sa = SecurityAttributes {
+        n_length: std::mem::size_of::<SecurityAttributes>() as Dword,
+        lp_security_descriptor: std::ptr::null_mut(),
+        b_inherit_handle: 1,
+    };
+    let mut read_h: Handle = std::ptr::null_mut();
+    let mut write_h: Handle = std::ptr::null_mut();
+    // SAFETY: `sa`, `read_h`, and `write_h` are valid aligned pointers.
+    if unsafe { CreatePipe(&mut read_h, &mut write_h, &mut sa, 0) } == 0 {
+        return Err(SandboxError::new(format!(
+            "CreatePipe failed: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    let write_guard =
+        RawHandleGuard::new(write_h).ok_or_else(|| SandboxError::new("CreatePipe write null"))?;
+    // Parent read end must NOT be inherited by child so EOF triggers immediately when child exits.
+    // SAFETY: `read_h` is a valid pipe handle owned until wrapped below.
+    if unsafe { SetHandleInformation(read_h, HANDLE_FLAG_INHERIT, 0) } == 0 {
+        // SAFETY: Close leaked `read_h` before returning error; `write_guard` drops automatically.
+        unsafe { CloseHandle(read_h) };
+        return Err(SandboxError::new(format!(
+            "SetHandleInformation failed: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    // SAFETY: `read_h` is a newly created OS handle with unique ownership.
+    let read_owned = unsafe { StdOwnedHandle::from_raw_handle(read_h.cast()) };
+    Ok((read_owned, write_guard))
+}
+
+fn create_inheritable_stdin_pipe() -> Result<(RawHandleGuard, StdOwnedHandle), SandboxError> {
+    let mut sa = SecurityAttributes {
+        n_length: std::mem::size_of::<SecurityAttributes>() as Dword,
+        lp_security_descriptor: std::ptr::null_mut(),
+        b_inherit_handle: 1,
+    };
+    let mut read_h: Handle = std::ptr::null_mut();
+    let mut write_h: Handle = std::ptr::null_mut();
+    // SAFETY: `sa`, `read_h`, and `write_h` are valid aligned pointers.
+    if unsafe { CreatePipe(&mut read_h, &mut write_h, &mut sa, 0) } == 0 {
+        return Err(SandboxError::new(format!(
+            "CreatePipe(stdin) failed: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    let read_guard =
+        RawHandleGuard::new(read_h).ok_or_else(|| SandboxError::new("CreatePipe read null"))?;
+    // Parent write end must NOT be inherited by child.
+    // SAFETY: `write_h` is a valid pipe handle owned until wrapped below.
+    if unsafe { SetHandleInformation(write_h, HANDLE_FLAG_INHERIT, 0) } == 0 {
+        // SAFETY: Close leaked `write_h` before returning error; `read_guard` drops automatically.
+        unsafe { CloseHandle(write_h) };
+        return Err(SandboxError::new(format!(
+            "SetHandleInformation(stdin) failed: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    // SAFETY: `write_h` is a newly created OS handle with unique ownership.
+    let write_owned = unsafe { StdOwnedHandle::from_raw_handle(write_h.cast()) };
+    Ok((read_guard, write_owned))
+}
+
+fn open_nul_stdin() -> Result<RawHandleGuard, SandboxError> {
+    let nul_w = to_wide_null(OsStr::new("NUL"));
+    let mut sa = SecurityAttributes {
+        n_length: std::mem::size_of::<SecurityAttributes>() as Dword,
+        lp_security_descriptor: std::ptr::null_mut(),
+        b_inherit_handle: 1,
+    };
+    // SAFETY: `nul_w` is NUL-terminated UTF-16 and `sa` points to a valid stack struct.
+    let raw = unsafe {
+        CreateFileW(
+            nul_w.as_ptr(),
+            GENERIC_READ | GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            &mut sa,
+            OPEN_EXISTING,
+            0,
+            std::ptr::null_mut(),
+        )
+    };
+    RawHandleGuard::new(raw).ok_or_else(|| {
+        SandboxError::new(format!(
+            "CreateFileW(NUL) failed: {}",
+            std::io::Error::last_os_error()
+        ))
+    })
+}
+
+fn is_powershell_program(program: &OsStr) -> bool {
+    Path::new(program)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|name| {
+            name.eq_ignore_ascii_case("powershell.exe")
+                || name.eq_ignore_ascii_case("powershell")
+                || name.eq_ignore_ascii_case("pwsh.exe")
+                || name.eq_ignore_ascii_case("pwsh")
+        })
+}
+
+/// Spawns a child process on Windows inside a restricted token (`DISABLE_MAX_PRIVILEGES | LUA_TOKEN`),
+/// optional Low Integrity level for `ReadOnly`, and a hardened Job Object (`KILL_ON_JOB_CLOSE`).
+pub fn spawn_windows_sandboxed(
+    program: &OsStr,
+    args: &[OsString],
+    plan: &SandboxPlan,
+    prepared: &PreparedSandbox,
+    options: WindowsSpawnOptions,
+) -> Result<WindowsSandboxedChild, SandboxError> {
+    if plan.strict && plan.policy != SandboxPolicy::DangerFullAccess {
+        return Err(SandboxError::strict_unavailable(
+            "Windows native sandbox enforces restricted token + Job Object (partial) without kernel FS/net namespace isolation; disable strict mode or run on Linux/macOS",
+        ));
+    }
+
+    validate_no_nul("program", program)?;
+    for arg in args {
+        validate_no_nul("argument", arg)?;
+    }
+    if let Some(ref raw) = options.raw_command_line {
+        validate_no_nul("raw command line", OsStr::new(raw))?;
+    }
+    validate_no_nul("working directory", prepared.cwd().as_os_str())?;
+    let effective_cwd = strip_verbatim_cwd(prepared.cwd());
+
+    let want_low_integrity =
+        plan.policy == SandboxPolicy::ReadOnly && !is_powershell_program(program);
+    let (token, applied_low) = make_restricted_token(want_low_integrity)?;
+    let job = create_hardened_job(options.limits)?;
+
+    let (stdout_read, stdout_write) = create_inheritable_pipe()?;
+    let (stderr_read, stderr_write) = create_inheritable_pipe()?;
+    let (stdin_child_guard, stdin_parent_opt) = if options.stdin_pipe {
+        let (r, w) = create_inheritable_stdin_pipe()?;
+        (r, Some(std::fs::File::from(w)))
+    } else {
+        (open_nul_stdin()?, None)
+    };
+
+    let mut cmd_line = match options.raw_command_line {
+        Some(ref raw) => to_wide_null(OsStr::new(raw)),
+        None => build_windows_command_line(program, args),
+    };
+    let env_block = build_unicode_env_block(&plan.extra_env, &options.explicit_env)?;
+    let cwd_w = to_wide_null(effective_cwd.as_os_str());
+
+    let mut inherit_handles = Vec::with_capacity(3);
+    for h in [
+        stdin_child_guard.as_raw(),
+        stdout_write.as_raw(),
+        stderr_write.as_raw(),
+    ] {
+        if !inherit_handles.contains(&h) {
+            inherit_handles.push(h);
+        }
+    }
+    let mut attr_list = ProcThreadAttrListGuard::with_handle_list(&inherit_handles)?;
+
+    // SAFETY: `StartupInfoW` and `ProcessInformation` are C-layout structs zeroed before populating.
+    let mut si: StartupInfoW = unsafe { std::mem::zeroed() };
+    si.cb = std::mem::size_of::<StartupInfoExW>() as Dword;
+    si.dw_flags = STARTF_USESTDHANDLES;
+    si.h_std_input = stdin_child_guard.as_raw();
+    si.h_std_output = stdout_write.as_raw();
+    si.h_std_error = stderr_write.as_raw();
+
+    let si_ex = StartupInfoExW {
+        startup_info: si,
+        lp_attribute_list: attr_list.as_ptr(),
+    };
+
+    // SAFETY: Zeroed out-parameter struct for `CreateProcessAsUserW`.
+    let mut pi: ProcessInformation = unsafe { std::mem::zeroed() };
+
+    let flags =
+        CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT;
+    // SAFETY: All pointers (`token`, `cmd_line`, `env_block`, `cwd_w`, `si_ex`, `attr_list`,
+    // `inherit_handles`, `pi`) remain valid and properly terminated for the synchronous Win32 call.
+    let ok = unsafe {
+        CreateProcessAsUserW(
+            token.as_raw(),
+            std::ptr::null(),
+            cmd_line.as_mut_ptr(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            1, // inherit only the handles listed in `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`
+            flags,
+            env_block.as_ptr(),
+            cwd_w.as_ptr(),
+            (&si_ex as *const StartupInfoExW).cast(),
+            &mut pi,
+        )
+    };
+    drop(attr_list);
+    drop(inherit_handles);
+    if ok == 0 {
+        return Err(SandboxError::new(format!(
+            "CreateProcessAsUserW failed: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+
+    // Close parent copies of child-side pipe ends immediately so EOF is observed on exit.
+    drop(stdout_write);
+    drop(stderr_write);
+    drop(stdin_child_guard);
+
+    let process = RawHandleGuard::new(pi.h_process)
+        .ok_or_else(|| SandboxError::new("CreateProcessAsUserW returned null process handle"))?;
+    let thread = RawHandleGuard::new(pi.h_thread)
+        .ok_or_else(|| SandboxError::new("CreateProcessAsUserW returned null thread handle"))?;
+
+    // Assign to Job Object while main thread is still suspended so no grandchild can escape.
+    // SAFETY: Both `job` and `process` are valid owned kernel handles.
+    if unsafe { AssignProcessToJobObject(job.as_raw(), process.as_raw()) } == 0 {
+        let err = std::io::Error::last_os_error();
+        // SAFETY: Child was never resumed; terminate before releasing handles.
+        unsafe { TerminateProcess(process.as_raw(), 1) };
+        return Err(SandboxError::new(format!(
+            "AssignProcessToJobObject failed: {err}"
+        )));
+    }
+
+    // SAFETY: `thread` is the suspended initial thread of `process`.
+    if unsafe { ResumeThread(thread.as_raw()) } == u32::MAX {
+        let err = std::io::Error::last_os_error();
+        // SAFETY: Clean up the process via its job on resume failure.
+        unsafe { TerminateJobObject(job.as_raw(), 1) };
+        return Err(SandboxError::new(format!("ResumeThread failed: {err}")));
+    }
+
+    let limitation = if applied_low {
+        "Windows restricted token (LUA + Low Integrity) + Job Object; write/network boundaries beyond MIC depend on host proxy/ACLs"
+    } else if plan.policy == SandboxPolicy::ReadOnly {
+        "Windows restricted token (LUA) + Job Object active; Low Integrity skipped for PowerShell CLR compatibility"
+    } else {
+        "Windows restricted token (LUA) + Job Object active; full FS/net namespaces require Linux/macOS"
+    };
+
+    Ok(WindowsSandboxedChild {
+        process,
+        job,
+        stdin: stdin_parent_opt,
+        stdout: Some(std::fs::File::from(stdout_read)),
+        stderr: Some(std::fs::File::from(stderr_read)),
+        pid: pi.dw_process_id,
+        status: SandboxStatus::partial("windows-restricted-token", limitation),
+    })
+}

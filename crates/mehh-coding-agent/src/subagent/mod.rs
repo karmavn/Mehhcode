@@ -75,6 +75,10 @@ pub struct SubagentTool {
     pub api_key_cache: Arc<Mutex<HashMap<String, Option<String>>>>,
     /// Prompt cache retention preference inherited from parent session settings.
     pub cache_retention: Option<mehh_ai::CacheRetention>,
+    /// Shared sandbox policy configuration inherited from parent session.
+    pub sandbox_config: Option<mehh_tools::SharedSandboxConfig>,
+    /// Security audit log shared with parent session.
+    pub audit_log: Option<Arc<crate::audit::SecurityAuditLog>>,
 }
 
 impl SubagentTool {
@@ -102,6 +106,8 @@ impl SubagentTool {
             timeout: Duration::from_secs(SUBAGENT_TIMEOUT_SECS),
             api_key_cache: Arc::new(Mutex::new(HashMap::new())),
             cache_retention: None,
+            sandbox_config: None,
+            audit_log: None,
         }
     }
 
@@ -151,6 +157,16 @@ impl SubagentTool {
         self
     }
 
+    pub fn with_sandbox_config(mut self, cfg: mehh_tools::SharedSandboxConfig) -> Self {
+        self.sandbox_config = Some(cfg);
+        self
+    }
+
+    pub fn with_audit_log(mut self, log: Arc<crate::audit::SecurityAuditLog>) -> Self {
+        self.audit_log = Some(log);
+        self
+    }
+
     fn initial_model_id(&self) -> String {
         if let Some(ref lw) = self.lead_worker {
             let m = mehh_ai::lock_recover(lw);
@@ -179,6 +195,8 @@ impl SubagentTool {
             timeout: self.timeout,
             api_key_cache: self.api_key_cache.clone(),
             cache_retention: self.cache_retention,
+            sandbox_config: self.sandbox_config.clone(),
+            audit_log: self.audit_log.clone(),
         }
     }
 

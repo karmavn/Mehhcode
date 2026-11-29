@@ -1574,3 +1574,136 @@ fn format_rpc_event_matches_reference_value_for_all_assistant_event_variants() {
         assert_eq!(buf, expected, "direct writer diverged for {:?}", format_rpc_event(&ev));
     }
 }
+
+#[tokio::test]
+async fn rpc_bash_redacts_secrets_and_logs_executed_and_blocked_audit() {
+    let _env_lock = crate::ENV_MUTEX.lock().await;
+    let temp_root = std::env::temp_dir().join(format!("mehh_rpc_audit_{}", Uuid::new_v4()));
+    let home = temp_root.join("home");
+    let work = temp_root.join("work");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&work).unwrap();
+    struct HomeGuard(Option<std::ffi::OsString>, Option<std::ffi::OsString>);
+    impl Drop for HomeGuard {
+        fn drop(&mut self) {
+            unsafe {
+                match self.0.take() {
+                    Some(v) => std::env::set_var("USERPROFILE", v),
+                    None => std::env::remove_var("USERPROFILE"),
+                }
+                match self.1.take() {
+                    Some(v) => std::env::set_var("HOME", v),
+                    None => std::env::remove_var("HOME"),
+                }
+            }
+        }
+    }
+    let _home = HomeGuard(std::env::var_os("USERPROFILE"), std::env::var_os("HOME"));
+    unsafe {
+        std::env::set_var("USERPROFILE", &home);
+        std::env::set_var("HOME", &home);
+    }
+
+    struct SecretBashTool;
+    #[async_trait::async_trait]
+    impl AgentTool for SecretBashTool {
+        fn name(&self) -> &str {
+            "bash"
+        }
+        fn description(&self) -> &str {
+            "mock bash emitting secret"
+        }
+        fn parameters(&self) -> serde_json::Value {
+            serde_json::json!({ "type": "object", "properties": { "command": { "type": "string" } } })
+        }
+        async fn execute(
+            &self,
+            _id: &str,
+            _params: serde_json::Map<String, serde_json::Value>,
+            _cancel: CancellationToken,
+            _on_update: Option<mehh_agent::AgentToolUpdateCallback>,
+        ) -> std::result::Result<mehh_agent::AgentToolResult, String> {
+            Ok(mehh_agent::AgentToolResult::text(
+                "OPENAI_API_KEY=sk-proj-AbCdEf1234567890GhIjKlMnOpQrStUvWxYz",
+            ))
+        }
+    }
+
+    let make_session = |mode: crate::tool_inspection::PermissionMode| {
+        let mut session = AgentSession::new(
+            work.clone(),
+            make_test_model(),
+            Arc::new(FauxProvider::new()),
+            SessionManager::in_memory(work.clone()),
+            Settings::default(),
+        );
+        session.inspection_manager = Arc::new(
+            crate::tool_inspection::ToolInspectionManager::new_with_store(
+                mode,
+                work.clone(),
+                crate::permissions::PermissionStore::new(Vec::new(), None),
+            ),
+        );
+        let mut tools: Vec<_> = session
+            .tools()
+            .iter()
+            .filter(|t| t.name() != "bash")
+            .cloned()
+            .collect();
+        tools.push(Arc::new(SecretBashTool));
+        session.set_tools(tools);
+        session
+    };
+
+    // 1. Blocked call in Approve mode without handler records AuditDecision::Blocked
+    let mut blocked_session = make_session(crate::tool_inspection::PermissionMode::Approve);
+    let (cw1, sr1) = tokio::io::duplex(4096);
+    let (sw1, cr1) = tokio::io::duplex(4096);
+    let mut w1 = cw1;
+    let mut r1 = BufReader::new(cr1);
+    let h1 = tokio::spawn(async move {
+        run_rpc_mode(&mut blocked_session, BufReader::new(sr1), sw1)
+            .await
+            .map(|()| blocked_session.audit_log.stats())
+    });
+    w1.write_all(b"{\"id\":\"b1\",\"type\":\"bash\",\"command\":\"echo secret\"}\n")
+        .await
+        .unwrap();
+    w1.flush().await.unwrap();
+    drop(w1);
+    let mut line1 = String::new();
+    r1.read_line(&mut line1).await.unwrap();
+    let v1: serde_json::Value = serde_json::from_str(&line1).unwrap();
+    assert_eq!(v1["success"], false);
+    let st1 = h1.await.unwrap().unwrap();
+    assert_eq!(st1.blocked_count, 1);
+
+    // 2. Allowed call in Auto mode redacts output & records AuditDecision::Executed
+    let mut ok_session = make_session(crate::tool_inspection::PermissionMode::Auto);
+    let (cw2, sr2) = tokio::io::duplex(4096);
+    let (sw2, cr2) = tokio::io::duplex(4096);
+    let mut w2 = cw2;
+    let mut r2 = BufReader::new(cr2);
+    let h2 = tokio::spawn(async move {
+        run_rpc_mode(&mut ok_session, BufReader::new(sr2), sw2)
+            .await
+            .map(|()| ok_session.audit_log.stats())
+    });
+    w2.write_all(b"{\"id\":\"b2\",\"type\":\"bash\",\"command\":\"env\"}\n")
+        .await
+        .unwrap();
+    w2.flush().await.unwrap();
+    drop(w2);
+    let mut line2 = String::new();
+    r2.read_line(&mut line2).await.unwrap();
+    let v2: serde_json::Value = serde_json::from_str(&line2).unwrap();
+    assert_eq!(v2["success"], true);
+    let out_str = v2["data"]["output"].as_str().unwrap();
+    assert!(!out_str.contains("sk-proj-"), "RPC bash leaked unredacted secret: {out_str}");
+    assert!(out_str.contains("[REDACTED:env_secret]"));
+    let st2 = h2.await.unwrap().unwrap();
+    assert_eq!(st2.total_events, 1);
+    assert_eq!(st2.redaction_count, 1);
+
+    let _ = std::fs::remove_dir_all(temp_root);
+}

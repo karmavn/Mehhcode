@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
 use mehh_agent::{AgentTool, AgentToolResult, AgentToolUpdateCallback, ToolExecutionMode};
@@ -6,14 +7,15 @@ use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
 use crate::core::context::PathPolicy;
-use crate::core::shell::{parse_timeout_ms, run_shell, ShellKind};
-use mehh_sandbox::SandboxPolicy;
+use crate::core::shell::{parse_timeout_ms, run_shell_with_config, ShellKind};
+use crate::SharedSandboxConfig;
+use mehh_sandbox::{NetworkMode, SandboxConfig, SandboxPolicy};
 
 #[derive(Debug, Clone)]
 pub struct PowerShellTool {
     pub cwd: PathBuf,
     pub path_policy: PathPolicy,
-    pub sandbox_policy: SandboxPolicy,
+    pub sandbox_config: SharedSandboxConfig,
 }
 
 impl PowerShellTool {
@@ -21,7 +23,7 @@ impl PowerShellTool {
         Self {
             cwd,
             path_policy: PathPolicy::Unrestricted,
-            sandbox_policy: SandboxPolicy::WorkspaceWrite,
+            sandbox_config: Arc::new(RwLock::new(SandboxConfig::default())),
         }
     }
 
@@ -30,8 +32,19 @@ impl PowerShellTool {
         self
     }
 
-    pub fn with_sandbox_policy(mut self, policy: SandboxPolicy) -> Self {
-        self.sandbox_policy = policy;
+    pub fn with_sandbox_policy(self, policy: SandboxPolicy) -> Self {
+        {
+            let mut guard = mehh_ai::write_recover(&self.sandbox_config);
+            guard.policy = policy;
+            if policy == SandboxPolicy::DangerFullAccess {
+                guard.network = NetworkMode::Full;
+            }
+        }
+        self
+    }
+
+    pub fn with_sandbox_config(mut self, sandbox_config: SharedSandboxConfig) -> Self {
+        self.sandbox_config = sandbox_config;
         self
     }
 }
@@ -95,15 +108,16 @@ impl AgentTool for PowerShellTool {
             .and_then(|v| v.as_str())
             .ok_or_else(|| "Missing required parameter 'command'".to_string())?;
         let timeout_ms = parse_timeout_ms(&params);
+        let sandbox_cfg = mehh_ai::read_recover(&self.sandbox_config).clone();
 
-        let outcome = run_shell(
+        let outcome = run_shell_with_config(
             ShellKind::WindowsPowerShell,
             &self.cwd,
             command,
             timeout_ms,
             cancel,
             on_update,
-            Some(self.sandbox_policy),
+            Some(&sandbox_cfg),
         )
         .await?;
 
@@ -116,25 +130,52 @@ impl AgentTool for PowerShellTool {
         }
 
         let exit_code = outcome.exit_status.as_ref().and_then(|s| s.code());
-        let mut text = outcome.text;
-        if mehh_sandbox::detect_violation(&text, exit_code)
-            && self.sandbox_policy != SandboxPolicy::DangerFullAccess
-        {
-            text.push_str(
-                "\n[sandbox denied] The sandbox likely blocked this command. Ask the user to approve a one-time re-run outside the sandbox if it is required.",
-            );
-        }
+        let text = outcome.text;
+        let blocked_network = outcome
+            .sandbox
+            .as_ref()
+            .map(|s| s.blocked_network.clone())
+            .unwrap_or_default();
+        let violation = if sandbox_cfg.policy != SandboxPolicy::DangerFullAccess {
+            mehh_sandbox::classify_violation(&text, exit_code, &blocked_network)
+        } else {
+            None
+        };
+        let sandbox_details = outcome.sandbox.as_ref().map(|sb| {
+            json!({
+                "sandbox": {
+                    "policy": sb.policy,
+                    "network": sb.network,
+                    "status": sb.status,
+                    "blockedNetwork": sb.blocked_network,
+                    "violation": violation,
+                }
+            })
+        });
 
         match outcome.exit_status {
-            Some(status) if !status.success() => Err(format!(
-                "Command exited with code {}:\n{}",
-                status
+            Some(status) if !status.success() => {
+                let code_str = status
                     .code()
                     .map(|c| c.to_string())
-                    .unwrap_or_else(|| "terminated by signal".to_string()),
-                text
-            )),
-            Some(_) => Ok(AgentToolResult::text(text)),
+                    .unwrap_or_else(|| "terminated by signal".to_string());
+                if let Some(ref v) = violation {
+                    let mut res = AgentToolResult::text(format!(
+                        "Command exited with code {code_str}:\n{text}\n{}",
+                        v.remediation_hint
+                    ));
+                    res.details = sandbox_details;
+                    res.is_error = Some(true);
+                    Ok(res)
+                } else {
+                    Err(format!("Command exited with code {code_str}:\n{text}"))
+                }
+            }
+            Some(_) => {
+                let mut res = AgentToolResult::text(text);
+                res.details = sandbox_details;
+                Ok(res)
+            }
             None => Err("Command finished without exit status".to_string()),
         }
     }

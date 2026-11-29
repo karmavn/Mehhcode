@@ -909,6 +909,7 @@ dependencies = [
  "mehh-codemode",
  "mehh-execpolicy",
  "mehh-mcp",
+ "mehh-sandbox",
  "mehh-tools",
  "mehh-tui",
  "regex",
@@ -950,6 +951,10 @@ dependencies = [
 [[package]]
 name = "mehh-sandbox"
 version = "0.1.0"
+dependencies = [
+ "serde",
+ "tokio",
+]
 
 [[package]]
 name = "mehh-tools"

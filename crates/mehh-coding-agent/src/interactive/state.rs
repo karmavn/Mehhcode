@@ -85,6 +85,7 @@ pub enum ClickAction {
     CycleThinking,
     OpenThinkingPicker,
     OpenModePicker,
+    OpenSandboxStatus,
     OpenSessionSwitcher,
     NewSession,
     OpenSettings,

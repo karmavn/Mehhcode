@@ -525,7 +525,7 @@ pub(super) async fn finish_mcp_auth_signal(
 
 /// Applies one cycle step on a setting row, syncs runtime state, persists it,
 /// and updates the inline status banner inside `SettingsList`.
-pub(super) async fn cycle_active_setting_and_refresh(
+pub(in crate::interactive) async fn cycle_active_setting_and_refresh(
     id: &str,
     forward: bool,
     session: &mut AgentSession,

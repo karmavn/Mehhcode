@@ -964,6 +964,25 @@ pub fn render_interactive_frame(
     );
     f_right.push_clickable(&theme.accent, "/help", theme, ClickAction::OpenHelp);
 
+    if let Some(sb) = session.try_sandbox_config() {
+        let (sb_label, sb_color) = match (sb.policy, sb.network) {
+            (mehh_sandbox::SandboxPolicy::ReadOnly, mehh_sandbox::NetworkMode::Off) => {
+                ("[sb:ro]", &theme.accent)
+            }
+            (mehh_sandbox::SandboxPolicy::ReadOnly, _) => ("[sb:ro+net]", &theme.warning),
+            (mehh_sandbox::SandboxPolicy::WorkspaceWrite, mehh_sandbox::NetworkMode::Off) => {
+                ("[sb:ws]", &theme.dim)
+            }
+            (mehh_sandbox::SandboxPolicy::WorkspaceWrite, _) => ("[sb:ws+net]", &theme.warning),
+            (mehh_sandbox::SandboxPolicy::DangerFullAccess, _) => ("[sb:full]", &theme.warning),
+        };
+        let badge_w = mehh_tui::visible_width(sb_label);
+        if f_left.col + 3 + badge_w + f_right.col + 2 <= width {
+            f_left.push_styled(&theme.dim, " · ", theme);
+            f_left.push_clickable(sb_color, sb_label, theme, ClickAction::OpenSandboxStatus);
+        }
+    }
+
     let footer_lines = vec![left_right_rendered(f_left, f_right, width)];
 
     // 3. Bottom controls

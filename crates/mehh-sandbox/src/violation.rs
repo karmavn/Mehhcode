@@ -1,0 +1,176 @@
+use serde::{Deserialize, Serialize};
+
+/// Recorded network connection attempt blocked by the host allowlist/anti-SSRF proxy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BlockedNetworkAttempt {
+    pub host: String,
+    pub port: u16,
+    pub reason: String,
+    pub timestamp_ms: u64,
+}
+
+/// Structured category describing why a sandboxed command was blocked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ViolationKind {
+    FilesystemDenied,
+    NetworkBlocked,
+    ProcessLimit,
+    SyscallBlocked,
+    PrivilegeDenied,
+    StrictSandboxUnavailable,
+}
+
+impl ViolationKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ViolationKind::FilesystemDenied => "filesystem_denied",
+            ViolationKind::NetworkBlocked => "network_blocked",
+            ViolationKind::ProcessLimit => "process_limit",
+            ViolationKind::SyscallBlocked => "syscall_blocked",
+            ViolationKind::PrivilegeDenied => "privilege_denied",
+            ViolationKind::StrictSandboxUnavailable => "strict_sandbox_unavailable",
+        }
+    }
+}
+
+/// Structured violation payload surfaced across tool details, UI hints, and security audit logs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SandboxViolation {
+    pub kind: ViolationKind,
+    pub summary: String,
+    pub blocked_hosts: Vec<String>,
+    pub remediation_hint: String,
+}
+
+const SYSCALL_MARKERS: &[&str] = &["Bad system call", "SIGSYS"];
+const NETWORK_MARKERS: &[&str] = &[
+    "Network is unreachable",
+    "Temporary failure in name resolution",
+    "Could not resolve host",
+    "X-Mehh-Sandbox-Blocked",
+    "Blocked by Mehhcode sandbox",
+];
+const PRIVILEGE_MARKERS: &[&str] = &[
+    "Operation not permitted",
+    "EPERM",
+    "UnauthorizedAccessException",
+    "0x80070005",
+    "privilege is not held",
+];
+const FILESYSTEM_MARKERS: &[&str] = &[
+    "Permission denied",
+    "Read-only file system",
+    "Access is denied",
+    "bwrap:",
+    "sandbox-exec:",
+];
+
+fn collect_unique_hosts(blocked_network: &[BlockedNetworkAttempt]) -> Vec<String> {
+    let mut hosts = Vec::new();
+    for attempt in blocked_network {
+        if !hosts.iter().any(|h: &String| h.eq_ignore_ascii_case(&attempt.host)) {
+            hosts.push(attempt.host.clone());
+        }
+    }
+    hosts
+}
+
+/// Classifies a command outcome into a structured sandbox violation when appropriate.
+pub fn classify_violation(
+    output: &str,
+    exit_code: Option<i32>,
+    blocked_network: &[BlockedNetworkAttempt],
+) -> Option<SandboxViolation> {
+    let hosts = collect_unique_hosts(blocked_network);
+    if !hosts.is_empty() && exit_code != Some(0) {
+        let first = &hosts[0];
+        let first_is_ip = first.parse::<std::net::IpAddr>().is_ok();
+        let ssrf_blocked = blocked_network.iter().any(|a| {
+            let low = a.reason.to_ascii_lowercase();
+            low.contains("ssrf") || low.contains("private") || low.contains("direct ip")
+        });
+        let summary = if hosts.len() == 1 {
+            format!("Outbound network request to '{first}' was blocked by sandbox policy.")
+        } else {
+            format!(
+                "Outbound network requests to {} host(s) ({}) were blocked by sandbox policy.",
+                hosts.len(),
+                hosts.join(", ")
+            )
+        };
+        let remediation_hint = if first_is_ip || ssrf_blocked {
+            "Direct IP, loopback, and private-network destinations are blocked by sandbox anti-SSRF rules; use an allowlisted public hostname.".to_string()
+        } else {
+            format!(
+                "Run `/sandbox allow {first}` to allow this domain or `/sandbox net full`."
+            )
+        };
+        return Some(SandboxViolation {
+            kind: ViolationKind::NetworkBlocked,
+            summary,
+            remediation_hint,
+            blocked_hosts: hosts,
+        });
+    }
+
+    if exit_code == Some(0) {
+        return None;
+    }
+
+    if exit_code == Some(159) || SYSCALL_MARKERS.iter().any(|m| output.contains(m)) {
+        return Some(SandboxViolation {
+            kind: ViolationKind::SyscallBlocked,
+            summary: "Command terminated due to a disallowed system call.".to_string(),
+            blocked_hosts: Vec::new(),
+            remediation_hint:
+                "Inspect `/sandbox status`; approve a non-sandboxed run only if trusted."
+                    .to_string(),
+        });
+    }
+
+    if NETWORK_MARKERS.iter().any(|m| output.contains(m)) {
+        return Some(SandboxViolation {
+            kind: ViolationKind::NetworkBlocked,
+            summary: "Command attempted network access blocked by sandbox policy.".to_string(),
+            blocked_hosts: hosts,
+            remediation_hint:
+                "Run `/sandbox allow <domain>` or `/sandbox net full` if network access is intended."
+                    .to_string(),
+        });
+    }
+
+    if PRIVILEGE_MARKERS.iter().any(|m| output.contains(m)) {
+        return Some(SandboxViolation {
+            kind: ViolationKind::PrivilegeDenied,
+            summary: "Command was denied elevated privileges or protected path access."
+                .to_string(),
+            blocked_hosts: Vec::new(),
+            remediation_hint:
+                "Use `/sandbox policy workspace_write` for workspace edits, or review `/sandbox status`."
+                    .to_string(),
+        });
+    }
+
+    if FILESYSTEM_MARKERS.iter().any(|m| output.contains(m)) {
+        return Some(SandboxViolation {
+            kind: ViolationKind::FilesystemDenied,
+            summary: "Command attempted a write or access blocked by filesystem sandbox rules."
+                .to_string(),
+            blocked_hosts: Vec::new(),
+            remediation_hint:
+                "Check `/sandbox status` (ReadOnly vs WorkspaceWrite) or move target inside workspace."
+                    .to_string(),
+        });
+    }
+
+    None
+}
+
+/// Best-effort signal that a non-zero exit was caused by the sandbox rather
+/// than by the command itself.
+pub fn detect_violation(output: &str, exit_code: Option<i32>) -> bool {
+    classify_violation(output, exit_code, &[]).is_some()
+}

@@ -155,6 +155,8 @@ pub struct McpManager {
     registry: McpServerRegistry,
     auth_store: Arc<McpAuthStore>,
     tools_dirty: Arc<std::sync::atomic::AtomicBool>,
+    trusted: bool,
+    sandbox_config: Option<mehh_tools::SharedSandboxConfig>,
 }
 
 impl Default for McpManager {
@@ -184,8 +186,42 @@ impl Default for McpManager {
             registry,
             auth_store,
             tools_dirty: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            trusted: false,
+            sandbox_config: None,
         }
     }
+}
+
+fn effective_mcp_sandbox_config(
+    shared: Option<&mehh_tools::SharedSandboxConfig>,
+    trusted: bool,
+    srv: &McpServerConfig,
+) -> mehh_sandbox::SandboxConfig {
+    let mut cfg = shared
+        .map(|s| mehh_ai::read_recover(s).clone())
+        .unwrap_or_default();
+    if !trusted {
+        cfg.policy = mehh_sandbox::SandboxPolicy::ReadOnly;
+        cfg.network = mehh_sandbox::NetworkMode::Off;
+        cfg.allowed_domains.clear();
+        cfg.extra_writable_roots.clear();
+        return cfg;
+    }
+    if let Some(srv_policy) = srv.sandbox {
+        cfg.policy = cfg.policy.stricter(srv_policy);
+    }
+    if let Some(ref srv_domains) = srv.allowed_domains {
+        if cfg.network != mehh_sandbox::NetworkMode::Off {
+            if cfg.network == mehh_sandbox::NetworkMode::Full {
+                cfg.network = mehh_sandbox::NetworkMode::Allowlist;
+                cfg.allowed_domains = srv_domains.clone();
+            } else {
+                cfg.allowed_domains =
+                    mehh_sandbox::intersect_domain_allowlists(&cfg.allowed_domains, srv_domains);
+            }
+        }
+    }
+    cfg
 }
 
 impl McpManager {
@@ -198,7 +234,25 @@ impl McpManager {
     ) -> anyhow::Result<Self> {
         let configs = load_mcp_configs_with_trust(cwd, trusted)?;
         let auth_store = Arc::new(McpAuthStore::try_new()?);
-        Ok(Self::connect_with_configs(cwd, configs, auth_store).await)
+        Ok(Self::connect_with_configs_and_sandbox(cwd, configs, auth_store, trusted, None).await)
+    }
+
+    /// Variant of [`connect_from_configs_with_trust`] binding session sandbox settings to stdio MCP servers.
+    pub async fn connect_from_configs_with_sandbox(
+        cwd: &Path,
+        trusted: bool,
+        sandbox_config: mehh_tools::SharedSandboxConfig,
+    ) -> anyhow::Result<Self> {
+        let configs = load_mcp_configs_with_trust(cwd, trusted)?;
+        let auth_store = Arc::new(McpAuthStore::try_new()?);
+        Ok(Self::connect_with_configs_and_sandbox(
+            cwd,
+            configs,
+            auth_store,
+            trusted,
+            Some(sandbox_config),
+        )
+        .await)
     }
 
     /// Connects to an already-loaded map of MCP server configs using the given auth store.
@@ -206,6 +260,17 @@ impl McpManager {
         cwd: &Path,
         configs: HashMap<String, McpServerConfig>,
         auth_store: Arc<McpAuthStore>,
+    ) -> Self {
+        Self::connect_with_configs_and_sandbox(cwd, configs, auth_store, true, None).await
+    }
+
+    /// Connects to preloaded MCP configs with explicit trust and optional shared sandbox config.
+    pub async fn connect_with_configs_and_sandbox(
+        cwd: &Path,
+        configs: HashMap<String, McpServerConfig>,
+        auth_store: Arc<McpAuthStore>,
+        trusted: bool,
+        sandbox_config: Option<mehh_tools::SharedSandboxConfig>,
     ) -> Self {
         let registry: McpServerRegistry = Arc::new(tokio::sync::RwLock::new(Vec::new()));
         let resource_tools: Vec<Arc<dyn AgentTool>> = vec![
@@ -225,6 +290,8 @@ impl McpManager {
             registry,
             auth_store,
             tools_dirty: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            trusted,
+            sandbox_config: sandbox_config.clone(),
         };
 
         let mut sorted_names: Vec<String> = configs.keys().cloned().collect();
@@ -244,8 +311,9 @@ impl McpManager {
 
         let connect_futs = enabled.iter().map(|(name, cfg)| {
             let auth_store = &mgr.auth_store;
+            let sb = sandbox_config.as_ref();
             async move {
-                let res = Self::connect_server_internal(name, cfg, cwd, auth_store).await;
+                let res = Self::connect_server_internal(name, cfg, cwd, auth_store, trusted, sb).await;
                 ((*name).clone(), res)
             }
         });
@@ -331,10 +399,14 @@ impl McpManager {
         cfg: &McpServerConfig,
         cwd: &Path,
         auth_store: &Arc<McpAuthStore>,
+        trusted: bool,
+        sandbox_config: Option<&mehh_tools::SharedSandboxConfig>,
     ) -> anyhow::Result<Arc<dyn McpTransport>> {
         if let Some(ref cmd) = cfg.command {
             let cwd_ref = cfg.cwd.as_deref().or(Some(cwd));
-            StdioTransport::spawn(cmd, cfg.args(), &cfg.env, cwd_ref)
+            let effective_sb = effective_mcp_sandbox_config(sandbox_config, trusted, cfg);
+            StdioTransport::spawn_sandboxed(cmd, cfg.args(), &cfg.env, cwd_ref, &effective_sb)
+                .await
                 .map(|t| Arc::new(t) as Arc<dyn McpTransport>)
         } else if let Some(ref url) = cfg.url {
             let needs_oauth = cfg.auth.as_deref() == Some("oauth")
@@ -367,8 +439,18 @@ impl McpManager {
         cfg: &McpServerConfig,
         cwd: &Path,
         auth_store: &Arc<McpAuthStore>,
+        trusted: bool,
+        sandbox_config: Option<&mehh_tools::SharedSandboxConfig>,
     ) -> anyhow::Result<(Arc<McpClient>, Vec<McpToolInfo>)> {
-        let transport = Self::create_transport_for_server(name, cfg, cwd, auth_store).await?;
+        let transport = Self::create_transport_for_server(
+            name,
+            cfg,
+            cwd,
+            auth_store,
+            trusted,
+            sandbox_config,
+        )
+        .await?;
         let root_name = cwd
             .file_name()
             .and_then(|n| n.to_str())
@@ -520,7 +602,16 @@ impl McpManager {
                 error: Some("Server is disabled".to_string()),
             }
         } else {
-            match Self::connect_server_internal(name, &cfg, &self.cwd, &self.auth_store).await {
+            match Self::connect_server_internal(
+                name,
+                &cfg,
+                &self.cwd,
+                &self.auth_store,
+                self.trusted,
+                self.sandbox_config.as_ref(),
+            )
+            .await
+            {
                 Ok((client, tool_infos)) => {
                     let dirty = self.tools_dirty.clone();
                     client.on_notification(

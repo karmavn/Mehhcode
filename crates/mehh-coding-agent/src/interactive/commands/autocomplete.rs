@@ -74,6 +74,9 @@ pub(super) fn settings_key_autocomplete_items() -> Vec<SelectItem> {
         ("steering_mode", "Mid-turn messages (one-at-a-time / all)"),
         ("follow_up_mode", "Follow-up queue (one-at-a-time / all)"),
         ("cache_retention", "Prompt cache retention (short / long / none)"),
+        ("sandbox_policy", "Sandbox filesystem policy (read-only / workspace-write / full-access)"),
+        ("sandbox_network", "Sandbox network mode (off / allowlist / full)"),
+        ("sandbox_strict", "Fail closed when native sandbox is degraded (on / off)"),
     ]
     .iter()
     .map(|&(key, desc)| SelectItem::new(format!("{key} "), key).with_description(desc))
@@ -187,12 +190,97 @@ pub(super) fn settings_value_autocomplete_items(
             })
             .collect()
         }
+        Some("sandbox_policy") => {
+            let cur = session.map(|s| s.sandbox_config_snapshot().policy);
+            [
+                (
+                    "read-only",
+                    mehh_sandbox::SandboxPolicy::ReadOnly,
+                    "Allow reads inside workspace; deny writes",
+                ),
+                (
+                    "workspace-write",
+                    mehh_sandbox::SandboxPolicy::WorkspaceWrite,
+                    "Allow writes inside workspace only",
+                ),
+                (
+                    "full-access",
+                    mehh_sandbox::SandboxPolicy::DangerFullAccess,
+                    "Disable OS sandbox containment (degraded)",
+                ),
+            ]
+            .iter()
+            .map(|&(val, p, desc)| {
+                let d = if cur == Some(p) {
+                    format!("{desc} (current)")
+                } else {
+                    desc.to_string()
+                };
+                SelectItem::new(val, val).with_description(d)
+            })
+            .collect()
+        }
+        Some("sandbox_network") => {
+            let cur = session.map(|s| s.sandbox_config_snapshot().network);
+            [
+                (
+                    "off",
+                    mehh_sandbox::NetworkMode::Off,
+                    "Block all outbound network connections",
+                ),
+                (
+                    "allowlist",
+                    mehh_sandbox::NetworkMode::Allowlist,
+                    "Allow outbound traffic only to allowedDomains",
+                ),
+                (
+                    "full",
+                    mehh_sandbox::NetworkMode::Full,
+                    "Allow outbound network access without domain allowlist",
+                ),
+            ]
+            .iter()
+            .map(|&(val, n, desc)| {
+                let d = if cur == Some(n) {
+                    format!("{desc} (current)")
+                } else {
+                    desc.to_string()
+                };
+                SelectItem::new(val, val).with_description(d)
+            })
+            .collect()
+        }
+        Some("sandbox_strict") => {
+            let cur = session.map(|s| s.sandbox_config_snapshot().strict);
+            [
+                (
+                    "on",
+                    true,
+                    "Fail closed if OS sandbox isolation is degraded",
+                ),
+                (
+                    "off",
+                    false,
+                    "Warn cleanly when OS sandbox falls back to partial containment",
+                ),
+            ]
+            .iter()
+            .map(|&(val, b, desc)| {
+                let d = if cur == Some(b) {
+                    format!("{desc} (current)")
+                } else {
+                    desc.to_string()
+                };
+                SelectItem::new(val, val).with_description(d)
+            })
+            .collect()
+        }
         _ => Vec::new(),
     }
 }
 
-pub(super) struct ArgAutocompletePlan {
-    candidates: Vec<SelectItem>,
+pub(in crate::interactive) struct ArgAutocompletePlan {
+    pub(in crate::interactive) candidates: Vec<SelectItem>,
     prefix: String,
     replace_start: usize,
     is_settings_key: bool,
@@ -200,7 +288,7 @@ pub(super) struct ArgAutocompletePlan {
 
 /// Resolves argument suggestions for slash commands whose options are known statically.
 /// Returns `None` when the command should fall through to `@file` completion.
-pub(super) fn slash_argument_candidates(
+pub(in crate::interactive) fn slash_argument_candidates(
     cmd: &str,
     after_cmd: &str,
     total_chars: usize,
@@ -240,6 +328,84 @@ pub(super) fn slash_argument_candidates(
                     is_settings_key: true,
                 })
             }
+        }
+        "/sandbox" => {
+            if let Some(split_idx) = trimmed_after.find(char::is_whitespace) {
+                let sub = trimmed_after[..split_idx].to_ascii_lowercase();
+                let val_trimmed = trimmed_after[split_idx..].trim_start();
+                if val_trimmed.chars().any(char::is_whitespace) {
+                    return Some(ArgAutocompletePlan {
+                        candidates: Vec::new(),
+                        prefix: String::new(),
+                        replace_start: 0,
+                        is_settings_key: false,
+                    });
+                }
+                let items = match sub.as_str() {
+                    "policy" => vec![
+                        SelectItem::new("read-only", "read-only")
+                            .with_description("Allow workspace reads; deny writes"),
+                        SelectItem::new("workspace-write", "workspace-write")
+                            .with_description("Allow writes inside workspace"),
+                        SelectItem::new("full-access", "full-access")
+                            .with_description("Disable OS sandbox containment"),
+                    ],
+                    "net" | "network" => vec![
+                        SelectItem::new("off", "off")
+                            .with_description("Block all outbound network connections"),
+                        SelectItem::new("allowlist", "allowlist")
+                            .with_description("Allow only allowlisted domains"),
+                        SelectItem::new("full", "full")
+                            .with_description("Allow unrestricted outbound network"),
+                    ],
+                    "strict" => vec![
+                        SelectItem::new("on", "on")
+                            .with_description("Fail closed if OS sandbox degrades"),
+                        SelectItem::new("off", "off")
+                            .with_description("Allow partial OS fallback"),
+                    ],
+                    "deny" => session
+                        .map(|s| s.sandbox_config_snapshot().allowed_domains)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|dom| {
+                            SelectItem::new(&dom, &dom)
+                                .with_description("Remove domain from active allowlist")
+                        })
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                let replace_start = total_chars.saturating_sub(val_trimmed.chars().count());
+                return Some(ArgAutocompletePlan {
+                    candidates: items,
+                    prefix: val_trimmed.to_string(),
+                    replace_start,
+                    is_settings_key: false,
+                });
+            }
+            let replace_start = total_chars.saturating_sub(trimmed_after.chars().count());
+            let items = vec![
+                SelectItem::new("status", "status")
+                    .with_description("Show active sandbox policy, backend, and domains"),
+                SelectItem::new("policy ", "policy")
+                    .with_description("Set filesystem policy (read-only / workspace-write / full-access)"),
+                SelectItem::new("net ", "net")
+                    .with_description("Set network mode (off / allowlist / full)"),
+                SelectItem::new("allow ", "allow")
+                    .with_description("Allow an egress domain for this session"),
+                SelectItem::new("deny ", "deny")
+                    .with_description("Remove a domain from the egress allowlist"),
+                SelectItem::new("strict ", "strict")
+                    .with_description("Toggle strict fail-closed sandbox mode (on / off)"),
+                SelectItem::new("audit", "audit")
+                    .with_description("Show recent security audit events"),
+            ];
+            Some(ArgAutocompletePlan {
+                candidates: items,
+                prefix: trimmed_after.to_string(),
+                replace_start,
+                is_settings_key: false,
+            })
         }
         "/mode" | "/thinking" | "/theme" | "/mcp" | "/connect" | "/login" | "/logout" | "/undo" => {
             if trimmed_after.chars().any(char::is_whitespace) {

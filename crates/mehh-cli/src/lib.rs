@@ -146,6 +146,18 @@ pub struct CliArgs {
 
     #[arg(long = "no-approve")]
     pub no_approve: bool,
+
+    #[arg(long = "sandbox", value_name = "POLICY")]
+    pub sandbox: Option<String>,
+
+    #[arg(long = "sandbox-net", value_name = "MODE")]
+    pub sandbox_net: Option<String>,
+
+    #[arg(long = "sandbox-allow-domain", value_name = "DOMAIN")]
+    pub sandbox_allow_domain: Vec<String>,
+
+    #[arg(long = "sandbox-strict")]
+    pub sandbox_strict: bool,
 }
 
 fn validate_session_id(id: &str) -> anyhow::Result<()> {
@@ -171,6 +183,42 @@ impl CliArgs {
     pub fn validate(&self) -> anyhow::Result<()> {
         if (self.approve || self.trust) && self.no_approve {
             anyhow::bail!("Cannot specify both --approve/--trust and --no-approve");
+        }
+        let parsed_policy = if let Some(ref policy) = self.sandbox {
+            Some(
+                policy
+                    .parse::<mehh_coding_agent::SandboxPolicy>()
+                    .map_err(|e| anyhow::anyhow!("Invalid --sandbox policy: {e}"))?,
+            )
+        } else {
+            None
+        };
+        let parsed_net = if let Some(ref net) = self.sandbox_net {
+            Some(
+                net.parse::<mehh_coding_agent::NetworkMode>()
+                    .map_err(|e| anyhow::anyhow!("Invalid --sandbox-net mode: {e}"))?,
+            )
+        } else {
+            None
+        };
+        for domain in &self.sandbox_allow_domain {
+            mehh_coding_agent::normalize_domain_pattern(domain).map_err(|e| {
+                anyhow::anyhow!("Invalid --sandbox-allow-domain '{domain}': {e}")
+            })?;
+        }
+        if !self.sandbox_allow_domain.is_empty()
+            && parsed_net == Some(mehh_coding_agent::NetworkMode::Off)
+        {
+            anyhow::bail!("Cannot specify --sandbox-allow-domain together with --sandbox-net off");
+        }
+        if self.no_approve
+            && (parsed_policy.is_some_and(|p| p != mehh_coding_agent::SandboxPolicy::ReadOnly)
+                || parsed_net.is_some_and(|n| n != mehh_coding_agent::NetworkMode::Off)
+                || !self.sandbox_allow_domain.is_empty())
+        {
+            anyhow::bail!(
+                "Cannot combine --no-approve with write or network sandbox relaxations (--sandbox workspace-write/full-access, --sandbox-net allowlist/full, --sandbox-allow-domain)"
+            );
         }
         if self.login.is_some() && self.logout.is_some() {
             anyhow::bail!("Cannot specify both --login and --logout");
@@ -895,5 +943,73 @@ mod tests {
         assert!(parse_faux_script_json("[{}]").is_err());
         assert!(parse_faux_script_json(r#"[{"tool_calls": [{"id": "1", "name": "", "arguments": {}}]}]"#).is_err());
         assert!(parse_faux_script_json(r#"[{"tool_calls": [{"id": "1", "name": "write", "arguments": "bad"}]}]"#).is_err());
+    }
+
+    #[test]
+    fn sandbox_cli_flags_parse_and_validate() {
+        use clap::Parser;
+        let ok = CliArgs::try_parse_from([
+            "mehh",
+            "--sandbox",
+            "read-only",
+            "--sandbox-net",
+            "allowlist",
+            "--sandbox-allow-domain",
+            "api.github.com",
+            "--sandbox-allow-domain",
+            "*.npmjs.org",
+            "--sandbox-strict",
+        ])
+        .unwrap();
+        ok.validate().unwrap();
+        assert_eq!(ok.sandbox.as_deref(), Some("read-only"));
+        assert_eq!(ok.sandbox_net.as_deref(), Some("allowlist"));
+        assert_eq!(ok.sandbox_allow_domain, vec!["api.github.com", "*.npmjs.org"]);
+        assert!(ok.sandbox_strict);
+
+        let bad_policy = CliArgs::try_parse_from(["mehh", "--sandbox", "bogus"]).unwrap();
+        assert!(bad_policy.validate().is_err());
+
+        let bad_net = CliArgs::try_parse_from(["mehh", "--sandbox-net", "weird"]).unwrap();
+        assert!(bad_net.validate().is_err());
+
+        let conflict = CliArgs::try_parse_from([
+            "mehh",
+            "--sandbox-net",
+            "off",
+            "--sandbox-allow-domain",
+            "api.github.com",
+        ])
+        .unwrap();
+        assert!(conflict.validate().is_err());
+
+        let no_approve_relax = CliArgs::try_parse_from([
+            "mehh",
+            "--no-approve",
+            "--sandbox",
+            "full-access",
+        ])
+        .unwrap();
+        assert!(no_approve_relax.validate().is_err());
+
+        let no_approve_net = CliArgs::try_parse_from([
+            "mehh",
+            "--no-approve",
+            "--sandbox-allow-domain",
+            "api.github.com",
+        ])
+        .unwrap();
+        assert!(no_approve_net.validate().is_err());
+
+        let no_approve_ro = CliArgs::try_parse_from([
+            "mehh",
+            "--no-approve",
+            "--sandbox",
+            "read-only",
+            "--sandbox-net",
+            "off",
+        ])
+        .unwrap();
+        no_approve_ro.validate().unwrap();
     }
 }

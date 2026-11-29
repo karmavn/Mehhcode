@@ -51,6 +51,23 @@ pub fn resolve_cli_tools_with_web_and_undo(
     web: mehh_tools::WebConfig,
     undo_store: Arc<mehh_tools::EditUndoStore>,
 ) -> anyhow::Result<Vec<Arc<dyn mehh_agent::AgentTool>>> {
+    resolve_cli_tools_with_options(
+        args,
+        cwd,
+        mehh_tools::ToolRuntimeOptions {
+            web,
+            undo_store,
+            ..Default::default()
+        },
+    )
+}
+
+/// Resolves built-in CLI tools using explicit sandbox, path-policy, web, and undo runtime options.
+pub fn resolve_cli_tools_with_options(
+    args: &CliArgs,
+    cwd: PathBuf,
+    options: mehh_tools::ToolRuntimeOptions,
+) -> anyhow::Result<Vec<Arc<dyn mehh_agent::AgentTool>>> {
     if args.no_tools || args.no_builtin_tools {
         return Ok(Vec::new());
     }
@@ -60,13 +77,7 @@ pub fn resolve_cli_tools_with_web_and_undo(
         .as_deref()
         .map(parse_tool_list)
         .unwrap_or_default();
-    mehh_tools::select_coding_tools_with_web_and_undo(
-        cwd,
-        include.as_deref(),
-        &exclude,
-        web,
-        undo_store,
-    )
+    mehh_tools::select_coding_tools_with_options(cwd, include.as_deref(), &exclude, options)
 }
 
 /// Attaches `subagent` without widening the parent session's `--tools` or `--exclude-tools` filter.
@@ -101,16 +112,11 @@ pub fn configure_cli_subagent(
         && args.tools.is_some()
         && child_include.is_none()
     {
-        let web_cfg = agent_session
-            .settings
-            .to_web_config()
-            .with_url_policy_checker(agent_session.inspection_manager.clone());
-        for tool in mehh_tools::select_coding_tools_with_web_and_undo(
+        for tool in mehh_tools::select_coding_tools_with_options(
             cwd.to_path_buf(),
             None,
             &exclude,
-            web_cfg,
-            agent_session.undo_store(),
+            agent_session.tool_runtime_options(),
         )? {
             if seen.insert(tool.name().to_string()) {
                 child_tools.push(tool);
@@ -567,6 +573,24 @@ pub fn resolve_session_manager(args: &CliArgs, cwd: &Path) -> anyhow::Result<Ses
 }
 
 fn main() -> anyhow::Result<()> {
+    #[cfg(unix)]
+    {
+        let mut raw_args = std::env::args_os();
+        let _exe = raw_args.next();
+        if raw_args
+            .next()
+            .is_some_and(|flag| flag == std::ffi::OsStr::new(mehh_coding_agent::SANDBOX_BRIDGE_FLAG))
+        {
+            let Some(uds_arg) = raw_args.next() else {
+                eprintln!("sandbox bridge: missing socket path argument");
+                std::process::exit(2);
+            };
+            let rest: Vec<std::ffi::OsString> = raw_args.collect();
+            let code = mehh_coding_agent::run_linux_uds_bridge(std::path::Path::new(&uds_arg), &rest);
+            std::process::exit(code);
+        }
+    }
+
     let args = CliArgs::parse();
     args.validate()?;
 

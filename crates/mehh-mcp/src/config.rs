@@ -36,6 +36,17 @@ pub struct McpServerConfig {
     pub auth: Option<String>,
     #[serde(default, rename = "oauthTokenEndpoint", alias = "oauth_token_endpoint", skip_serializing_if = "Option::is_none")]
     pub oauth_token_endpoint: Option<String>,
+    /// Optional per-server sandbox policy floor (overrides can tighten, never weaken).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox: Option<mehh_sandbox::SandboxPolicy>,
+    /// Normalized domain allowlist permitted when network isolation is in `allowlist` mode.
+    #[serde(
+        default,
+        rename = "allowedDomains",
+        alias = "allowed_domains",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub allowed_domains: Option<Vec<String>>,
 }
 
 impl McpServerConfig {
@@ -69,10 +80,55 @@ pub struct McpConfigFile {
     pub mcp_servers: HashMap<String, McpServerConfig>,
 }
 
+/// Validates and normalizes `allowed_domains` for each server fail-closed.
+fn validate_mcp_config_file(parsed: &mut McpConfigFile, path: &Path) -> anyhow::Result<()> {
+    for (name, cfg) in &mut parsed.mcp_servers {
+        let Some(ref mut domains) = cfg.allowed_domains else {
+            continue;
+        };
+        let mut normalized = Vec::with_capacity(domains.len());
+        for raw in domains.iter() {
+            let clean = mehh_sandbox::normalize_domain_pattern(raw).map_err(|e| {
+                anyhow::anyhow!(
+                    "Invalid allowedDomains entry for MCP server '{name}' in '{}': {e}",
+                    path.display()
+                )
+            })?;
+            if !normalized.contains(&clean) {
+                normalized.push(clean);
+            }
+        }
+        *domains = normalized;
+    }
+    Ok(())
+}
+
+fn merge_domain_allowlists(
+    base: Option<Vec<String>>,
+    override_domains: Option<Vec<String>>,
+) -> Option<Vec<String>> {
+    match (base, override_domains) {
+        (None, None) => None,
+        (Some(b), None) => Some(b),
+        (None, Some(ov)) => Some(ov),
+        (Some(b), Some(ov)) => Some(mehh_sandbox::intersect_domain_allowlists(&b, &ov)),
+    }
+}
+
 /// Merges an override configuration into a base server configuration.
 pub fn merge_server_config(base: &mut McpServerConfig, override_cfg: McpServerConfig) {
     if !override_cfg.is_override() {
+        // Non-escalating sandbox floor if base configured a stricter policy.
+        let prev_sandbox = base.sandbox;
+        let prev_domains = base.allowed_domains.take();
         *base = override_cfg;
+        if let Some(prev) = prev_sandbox {
+            base.sandbox = Some(match base.sandbox {
+                Some(ov) => prev.stricter(ov),
+                None => prev,
+            });
+        }
+        base.allowed_domains = merge_domain_allowlists(prev_domains, base.allowed_domains.take());
         return;
     }
 
@@ -102,6 +158,14 @@ pub fn merge_server_config(base: &mut McpServerConfig, override_cfg: McpServerCo
     if override_cfg.cwd.is_some() {
         base.cwd = override_cfg.cwd;
     }
+    if let Some(sb) = override_cfg.sandbox {
+        base.sandbox = Some(match base.sandbox {
+            Some(prev) => prev.stricter(sb),
+            None => sb,
+        });
+    }
+    base.allowed_domains =
+        merge_domain_allowlists(base.allowed_domains.take(), override_cfg.allowed_domains);
     for (k, v) in override_cfg.env {
         base.env.insert(k, v);
     }
@@ -121,8 +185,9 @@ fn read_mcp_config_file(path: &Path) -> anyhow::Result<Option<McpConfigFile>> {
     };
 
     let stripped = content.strip_prefix('\u{feff}').unwrap_or(&content);
-    let parsed: McpConfigFile = serde_json::from_str(stripped)
+    let mut parsed: McpConfigFile = serde_json::from_str(stripped)
         .with_context(|| format!("Failed to parse MCP config JSON in '{}'", path.display()))?;
+    validate_mcp_config_file(&mut parsed, path)?;
 
     Ok(Some(parsed))
 }
@@ -377,5 +442,89 @@ mod tests {
             false,
         );
         assert_eq!(unix_precedence, Some(PathBuf::from("/home/alice")));
+    }
+
+    #[test]
+    fn mcp_config_validates_domains_and_enforces_non_escalating_sandbox_merge() {
+        let dir = crate::TempTestDir::new("mcp_sb_cfg");
+        let global_path = dir.path().join("global-mcp.json");
+        std::fs::write(
+            &global_path,
+            r#"{
+                "mcpServers": {
+                    "srv": {
+                        "command": "node",
+                        "args": ["srv.js"],
+                        "sandbox": "read_only",
+                        "allowedDomains": ["API.GitHub.com", "*.npmjs.org"]
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        let loaded = load_mcp_configs_from_paths(Some(&global_path), dir.path(), true).unwrap();
+        let srv = loaded.get("srv").unwrap();
+        assert_eq!(srv.sandbox, Some(mehh_sandbox::SandboxPolicy::ReadOnly));
+        assert_eq!(
+            srv.allowed_domains,
+            Some(vec!["api.github.com".to_string(), "*.npmjs.org".to_string()])
+        );
+
+        // Malformed allowedDomains fails closed
+        let bad_path = dir.path().join("bad-mcp.json");
+        std::fs::write(
+            &bad_path,
+            r#"{"mcpServers": {"bad": {"command": "node", "allowedDomains": ["https://evil.com/path"]}}}"#,
+        )
+        .unwrap();
+        assert!(load_mcp_configs_from_paths(Some(&bad_path), dir.path(), false).is_err());
+
+        // Project override attempting to escalate ReadOnly -> DangerFullAccess is clamped back
+        let proj_mehh = dir.path().join(".mehh");
+        std::fs::create_dir_all(&proj_mehh).unwrap();
+        std::fs::write(
+            proj_mehh.join("mcp.json"),
+            r#"{"mcpServers": {"srv": {"sandbox": "full_access", "allowedDomains": ["api.github.com"]}}}"#,
+        )
+        .unwrap();
+        let merged = load_mcp_configs_from_paths(Some(&global_path), dir.path(), true).unwrap();
+        let srv_merged = merged.get("srv").unwrap();
+        assert_eq!(
+            srv_merged.sandbox,
+            Some(mehh_sandbox::SandboxPolicy::ReadOnly),
+            "project override must never weaken global MCP server sandbox floor"
+        );
+        assert_eq!(
+            srv_merged.allowed_domains,
+            Some(vec!["api.github.com".to_string()])
+        );
+
+        // Disjoint override allowlist must yield Some([]) fail-closed instead of reverting to None.
+        std::fs::write(
+            proj_mehh.join("mcp.json"),
+            r#"{"mcpServers": {"srv": {"allowedDomains": ["evil.example"]}}}"#,
+        )
+        .unwrap();
+        let disjoint = load_mcp_configs_from_paths(Some(&global_path), dir.path(), true).unwrap();
+        assert_eq!(
+            disjoint.get("srv").unwrap().allowed_domains,
+            Some(Vec::new())
+        );
+
+        // Wildcard intersection narrows *.github.com with api.github.com -> api.github.com.
+        let mut wildcard_base = McpServerConfig {
+            command: Some("node".to_string()),
+            allowed_domains: Some(vec!["*.github.com".to_string()]),
+            ..Default::default()
+        };
+        let narrow_override = McpServerConfig {
+            allowed_domains: Some(vec!["api.github.com".to_string()]),
+            ..Default::default()
+        };
+        merge_server_config(&mut wildcard_base, narrow_override);
+        assert_eq!(
+            wildcard_base.allowed_domains,
+            Some(vec!["api.github.com".to_string()])
+        );
     }
 }

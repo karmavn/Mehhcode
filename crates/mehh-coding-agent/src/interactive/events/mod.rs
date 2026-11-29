@@ -16,7 +16,7 @@ pub(super) use signals::{SignalOutcome, apply_agent_signal, drain_agent_signals}
 
 pub(super) use tasks::{expand_prompt_with_files, trigger_model_refresh};
 #[cfg(test)]
-pub(super) use tasks::start_turn;
+pub(super) use tasks::{cycle_active_setting_and_refresh, start_turn};
 use tasks::{
     finish_mcp_auth_signal, spawn_mcp_auth, spawn_oauth_login, start_manual_compaction,
     start_turn_preparation,

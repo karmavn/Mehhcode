@@ -411,6 +411,7 @@ pub(in crate::interactive) async fn handle_non_approval_selector_key(
                                 session.clear_queues();
                                 session.todo_state.write().await.clear();
                                 session.undo_store.clear();
+                                session.on_session_switched();
                                 crate::interactive::state::sync_state_from_session(state, session);
                                 state.items.push(TranscriptItem::System(format!(
                                     "Resumed session {}",
@@ -660,6 +661,11 @@ pub(in crate::interactive) async fn handle_mouse_event_inner(
                 }
                 ClickAction::OpenModePicker => {
                     let _ = handle_slash_command("/mode", session, state, None, false).await;
+                }
+                ClickAction::OpenSandboxStatus => {
+                    state.items.push(TranscriptItem::System(
+                        crate::interactive::commands::format_sandbox_status(session),
+                    ));
                 }
                 ClickAction::OpenSessionSwitcher => {
                     open_session_switcher(session, state);

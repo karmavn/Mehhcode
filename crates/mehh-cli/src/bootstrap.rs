@@ -9,7 +9,7 @@ use mehh_coding_agent::trust::resolve_project_trust_with_override;
 use mehh_coding_agent::{AgentSession, McpManager, PermissionMode, Settings, SettingsManager};
 
 use super::{
-    apply_cli_thinking_override, configure_cli_subagent, resolve_cli_tools_with_web_and_undo,
+    apply_cli_thinking_override, configure_cli_subagent, resolve_cli_tools_with_options,
     resolve_session_manager, select_startup_model,
 };
 
@@ -25,7 +25,7 @@ pub(crate) fn resolve_trust_and_settings(
     cli_mode: CliMode,
     cwd: &Path,
     is_interactive: bool,
-) -> anyhow::Result<(bool, Settings)> {
+) -> anyhow::Result<(bool, Settings, mehh_coding_agent::CliSandboxOverrides)> {
     let trusted = resolve_project_trust_with_override(cwd, args.trust_override(), is_interactive)?;
     let mut settings = SettingsManager::try_load_with_trust(cwd, trusted)?;
     if let Some(ref m) = args.permission_mode {
@@ -46,7 +46,78 @@ pub(crate) fn resolve_trust_and_settings(
     if let Some(lt) = args.lead_turns {
         settings.lead_turns = Some(lt);
     }
-    Ok((trusted, settings))
+    let mut cli_overrides = mehh_coding_agent::CliSandboxOverrides::default();
+    if args.sandbox.is_some()
+        || args.sandbox_net.is_some()
+        || !args.sandbox_allow_domain.is_empty()
+        || args.sandbox_strict
+    {
+        let cli_policy = if let Some(ref p) = args.sandbox {
+            Some(
+                p.parse::<mehh_coding_agent::SandboxPolicy>()
+                    .map_err(|e| anyhow::anyhow!(e))?,
+            )
+        } else {
+            None
+        };
+        let cli_net = if let Some(ref n) = args.sandbox_net {
+            Some(
+                n.parse::<mehh_coding_agent::NetworkMode>()
+                    .map_err(|e| anyhow::anyhow!(e))?,
+            )
+        } else {
+            None
+        };
+        let mut cli_domains = Vec::with_capacity(args.sandbox_allow_domain.len());
+        for raw in &args.sandbox_allow_domain {
+            let clean = mehh_coding_agent::normalize_domain_pattern(raw)
+                .map_err(|e| anyhow::anyhow!(e))?;
+            if !cli_domains.contains(&clean) {
+                cli_domains.push(clean);
+            }
+        }
+        if !trusted
+            && (cli_policy.is_some_and(|p| p != mehh_coding_agent::SandboxPolicy::ReadOnly)
+                || cli_net.is_some_and(|n| n != mehh_coding_agent::NetworkMode::Off)
+                || !cli_domains.is_empty())
+        {
+            anyhow::bail!(
+                "Cannot relax sandbox write/network permissions on an untrusted workspace (pass --trust after reviewing workspace files, or omit write/network flags)"
+            );
+        }
+
+        let mut sb = settings.sandbox.take().unwrap_or_default();
+        if let Some(policy) = cli_policy {
+            sb.policy = Some(policy);
+            cli_overrides.policy = Some(policy);
+        }
+        if let Some(net) = cli_net {
+            sb.network = Some(net);
+            cli_overrides.network = Some(net);
+        }
+        if !cli_domains.is_empty() {
+            let mut domains = sb.allowed_domains.unwrap_or_default();
+            for clean in &cli_domains {
+                if !domains.contains(clean) {
+                    domains.push(clean.clone());
+                }
+            }
+            sb.allowed_domains = Some(domains);
+            cli_overrides.allowed_domains = cli_domains;
+            if cli_net.is_none()
+                && matches!(sb.network, None | Some(mehh_coding_agent::NetworkMode::Off))
+            {
+                sb.network = Some(mehh_coding_agent::NetworkMode::Allowlist);
+                cli_overrides.network = Some(mehh_coding_agent::NetworkMode::Allowlist);
+            }
+        }
+        if args.sandbox_strict {
+            sb.strict = Some(true);
+            cli_overrides.strict = Some(true);
+        }
+        settings.sandbox = Some(sb);
+    }
+    Ok((trusted, settings, cli_overrides))
 }
 
 pub(crate) fn resolve_startup_model_and_provider(
@@ -153,15 +224,10 @@ fn configure_cli_tools_and_flags(
         || args.tools.is_some()
         || args.exclude_tools.is_some()
     {
-        let web_cfg = agent_session
-            .settings
-            .to_web_config()
-            .with_url_policy_checker(agent_session.inspection_manager.clone());
-        let mut cli_tools = resolve_cli_tools_with_web_and_undo(
+        let mut cli_tools = resolve_cli_tools_with_options(
             args,
             cwd.to_path_buf(),
-            web_cfg,
-            agent_session.undo_store(),
+            agent_session.tool_runtime_options(),
         )?;
         let should_include_todo = if args.no_tools || args.no_builtin_tools || exclude_contains("todo") {
             false
@@ -225,7 +291,8 @@ pub(crate) async fn bootstrap_session(
     model_registry: &ModelRegistry,
     is_interactive: bool,
 ) -> anyhow::Result<BootstrappedSession> {
-    let (trusted, settings) = resolve_trust_and_settings(args, cli_mode, &cwd, is_interactive)?;
+    let (trusted, settings, cli_sandbox_overrides) =
+        resolve_trust_and_settings(args, cli_mode, &cwd, is_interactive)?;
     let (model, provider) = resolve_startup_model_and_provider(args, &settings, model_registry)?;
     let session_mgr = resolve_session_manager(args, &cwd)?;
 
@@ -248,6 +315,7 @@ pub(crate) async fn bootstrap_session(
         trusted,
         init_opts,
     );
+    agent_session.set_cli_sandbox_overrides(cli_sandbox_overrides);
 
     let include_subagent =
         configure_cli_tools_and_flags(args, &cwd, &mut agent_session, &model, model_registry)?;
@@ -269,9 +337,13 @@ pub(crate) async fn bootstrap_session(
         },
         async {
             if !args.no_tools && !args.no_mcp {
-                McpManager::connect_from_configs_with_trust(&cwd, trusted)
-                    .await
-                    .map(Some)
+                McpManager::connect_from_configs_with_sandbox(
+                    &cwd,
+                    trusted,
+                    agent_session.sandbox_config.clone(),
+                )
+                .await
+                .map(Some)
             } else {
                 Ok(None)
             }
@@ -427,7 +499,7 @@ pub(crate) mod tests {
         let env = TempEnv::new("rpc_perm", None);
 
         let args_default_rpc = CliArgs::try_parse_from(["mehh", "--mode", "rpc"]).unwrap();
-        let (_, settings_default) =
+        let (_, settings_default, _) =
             resolve_trust_and_settings(&args_default_rpc, CliMode::Rpc, &env.cwd, false).unwrap();
         assert_eq!(settings_default.permission_mode, Some(PermissionMode::Auto));
 
@@ -439,9 +511,87 @@ pub(crate) mod tests {
             "chat",
         ])
         .unwrap();
-        let (_, settings_chat) =
+        let (_, settings_chat, _) =
             resolve_trust_and_settings(&args_chat_rpc, CliMode::Rpc, &env.cwd, false).unwrap();
         assert_eq!(settings_chat.permission_mode, Some(PermissionMode::Chat));
+    }
+
+    #[tokio::test]
+    async fn resolve_trust_and_settings_untrusted_fails_closed_and_cli_domain_promotes_off() {
+        let _lock = ENV_LOCK.lock().await;
+        let env = TempEnv::new("sb_cli_override", None);
+        std::fs::create_dir_all(env.cwd.join(".mehh")).unwrap();
+        std::fs::write(
+            env.cwd.join(".mehh").join("settings.json"),
+            r#"{"sandbox":{"network":"off"}}"#,
+        )
+        .unwrap();
+
+        // Headless in workspace with .mehh/ is untrusted: explicit write/network flags fail closed.
+        let untrusted_relax = CliArgs::try_parse_from([
+            "mehh",
+            "--sandbox-allow-domain",
+            "api.github.com",
+        ])
+        .unwrap();
+        assert!(
+            resolve_trust_and_settings(&untrusted_relax, CliMode::Text, &env.cwd, false).is_err(),
+            "explicit sandbox relaxation on untrusted workspace must fail closed"
+        );
+
+        // Trusted with global settings network=off: --sandbox-allow-domain promotes Off -> Allowlist
+        // and survives AgentSession::reload().
+        let trusted_allow = CliArgs::try_parse_from([
+            "mehh",
+            "--trust",
+            "--provider",
+            "faux",
+            "--no-mcp",
+            "--no-session",
+            "--sandbox-allow-domain",
+            "api.github.com",
+        ])
+        .unwrap();
+        let (trusted, settings, cli_overrides) =
+            resolve_trust_and_settings(&trusted_allow, CliMode::Text, &env.cwd, false).unwrap();
+        assert!(trusted);
+        assert_eq!(
+            settings.sandbox.as_ref().and_then(|s| s.network),
+            Some(mehh_coding_agent::NetworkMode::Allowlist)
+        );
+        assert_eq!(
+            cli_overrides.network,
+            Some(mehh_coding_agent::NetworkMode::Allowlist)
+        );
+
+        let registry = ModelRegistry::builtin_only();
+        let mut boot = bootstrap_session(
+            &trusted_allow,
+            CliMode::Text,
+            None,
+            env.cwd.clone(),
+            &registry,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            boot.session.sandbox_config_snapshot().network,
+            mehh_coding_agent::NetworkMode::Allowlist
+        );
+        assert_eq!(
+            boot.session.sandbox_config_snapshot().allowed_domains,
+            vec!["api.github.com".to_string()]
+        );
+        boot.session.reload().unwrap();
+        assert_eq!(
+            boot.session.sandbox_config_snapshot().network,
+            mehh_coding_agent::NetworkMode::Allowlist
+        );
+        assert_eq!(
+            boot.session.sandbox_config_snapshot().allowed_domains,
+            vec!["api.github.com".to_string()]
+        );
     }
 
     #[tokio::test]

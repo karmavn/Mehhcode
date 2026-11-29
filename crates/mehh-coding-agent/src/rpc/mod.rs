@@ -403,6 +403,7 @@ where
                     session.clear_queues();
                     session.todo_state.write().await.clear();
                     session.undo_store.clear();
+                    session.on_session_switched();
                     output.send_success(id, "new_session", None).await?;
                 }
                 Err(e) => {
@@ -583,8 +584,17 @@ where
                     .inspection_manager
                     .inspect_and_authorize(&inspect_ctx, session.approval_handler.as_deref())
                     .await;
+                let args_for_audit = inspect_ctx.args;
                 if decision.block {
                     *mehh_ai::lock_recover(&session.active_bash_cancel) = None;
+                    crate::audit::record_blocked_tool_call(
+                        Some(&session.audit_log),
+                        Some(&session.sandbox_config),
+                        "rpc_bash",
+                        "bash",
+                        &args_for_audit,
+                        "",
+                    );
                     let reason = decision
                         .reason
                         .unwrap_or_else(|| "Tool blocked by security policy".to_string());
@@ -613,6 +623,15 @@ where
                     )
                     .await?;
                     *mehh_ai::lock_recover(&session.active_bash_cancel) = None;
+                    let res = crate::audit::redact_and_audit_tool_outcome(
+                        "rpc_bash",
+                        "bash",
+                        &args_for_audit,
+                        res,
+                        Some(&session.sandbox_config),
+                        Some(&session.audit_log),
+                        "",
+                    );
 
                     match res {
                         Ok(tool_res) => {
@@ -672,6 +691,7 @@ where
                     Ok(forked) => {
                         let new_id = forked.session_id().to_string();
                         session.session = forked;
+                        session.on_session_switched();
                         output
                             .send_success(
                                 id,
@@ -689,6 +709,7 @@ where
                 Ok(cloned) => {
                     let new_id = cloned.session_id().to_string();
                     session.session = cloned;
+                    session.on_session_switched();
                     output
                         .send_success(
                             id,
@@ -717,6 +738,7 @@ where
                                 session.clear_queues();
                                 session.todo_state.write().await.clear();
                                 session.undo_store.clear();
+                                session.on_session_switched();
                                 output
                                     .send_success(
                                         id,

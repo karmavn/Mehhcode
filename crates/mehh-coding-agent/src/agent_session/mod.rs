@@ -177,6 +177,27 @@ pub struct AgentSession {
     subagent_child_tool_allowlist: Option<std::collections::HashSet<String>>,
     /// Session-scoped transactional file undo history shared across write/edit/apply_patch/undo_edit.
     pub undo_store: Arc<mehh_tools::EditUndoStore>,
+    /// Shared runtime sandbox policy/network configuration across tools, MCP, and subagents.
+    pub sandbox_config: mehh_tools::SharedSandboxConfig,
+    /// Append-only JSONL security audit log for tool executions, blocks, violations, and redactions.
+    pub audit_log: Arc<crate::audit::SecurityAuditLog>,
+    /// Extra domain allowlist entries granted interactively during the current session (trusted only).
+    session_allowed_domains: Vec<String>,
+    /// Domains explicitly revoked via `/sandbox deny` during the current session.
+    session_denied_domains: Vec<String>,
+    /// True when `/sandbox allow` promoted network mode from `Off` to `Allowlist` for this session.
+    network_auto_promoted_by_session: bool,
+    /// CLI sandbox overrides applied on top of disk settings across `/sandbox`, `/settings`, and `reload()`.
+    cli_sandbox_overrides: CliSandboxOverrides,
+}
+
+/// CLI sandbox flag overrides preserved independently from persisted `settings.json`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CliSandboxOverrides {
+    pub policy: Option<mehh_sandbox::SandboxPolicy>,
+    pub network: Option<mehh_sandbox::NetworkMode>,
+    pub allowed_domains: Vec<String>,
+    pub strict: Option<bool>,
 }
 
 /// Resolves the credential that a cross-provider subagent worker must use.
@@ -378,6 +399,18 @@ impl AgentSession {
         inspection_manager.set_undo_store(undo_store.clone());
         let approval_handler_slot = Arc::new(RwLock::new(None));
         let subagent_api_key_cache = Arc::new(Mutex::new(std::collections::HashMap::new()));
+        let initial_sb = settings.to_sandbox_config(&cwd, trusted);
+        let sandbox_config: mehh_tools::SharedSandboxConfig =
+            Arc::new(RwLock::new(initial_sb.clone()));
+        let audit_log = Arc::new(crate::audit::SecurityAuditLog::new(
+            session.session_id().to_string(),
+            initial_sb.audit_log,
+        ));
+        let path_policy = if trusted {
+            mehh_tools::core::context::PathPolicy::Unrestricted
+        } else {
+            mehh_tools::core::context::PathPolicy::WorkspaceOnly(vec![cwd.clone()])
+        };
 
         let tools = if options.skip_default_tools {
             Vec::new()
@@ -385,10 +418,14 @@ impl AgentSession {
             let web_config = settings
                 .to_web_config()
                 .with_url_policy_checker(inspection_manager.clone());
-            let mut base_tools = mehh_tools::create_coding_tools_with_web_and_undo(
+            let mut base_tools = mehh_tools::create_coding_tools_with_options(
                 cwd.clone(),
-                web_config,
-                undo_store.clone(),
+                mehh_tools::ToolRuntimeOptions {
+                    web: web_config,
+                    undo_store: undo_store.clone(),
+                    sandbox_config: sandbox_config.clone(),
+                    path_policy,
+                },
             );
 
             let (subagent_model, subagent_provider) = {
@@ -421,7 +458,9 @@ impl AgentSession {
                 .with_api_key_cache(subagent_api_key_cache.clone())
                 .with_control(subagent_control.clone())
                 .with_lead_worker(lead_worker.clone())
-                .with_cache_retention(settings.cache_retention),
+                .with_cache_retention(settings.cache_retention)
+                .with_sandbox_config(sandbox_config.clone())
+                .with_audit_log(audit_log.clone()),
             );
             base_tools.push(subagent);
             let todo_tool = Arc::new(crate::todo::TodoTool::new(todo_state.clone()));
@@ -486,7 +525,218 @@ impl AgentSession {
             explicit_tool_allowlist: None,
             subagent_child_tool_allowlist: None,
             undo_store,
+            sandbox_config,
+            audit_log,
+            session_allowed_domains: Vec::new(),
+            session_denied_domains: Vec::new(),
+            network_auto_promoted_by_session: false,
+            cli_sandbox_overrides: CliSandboxOverrides::default(),
         }
+    }
+
+    /// Returns a cloned snapshot of the current runtime sandbox configuration.
+    pub fn sandbox_config_snapshot(&self) -> mehh_sandbox::SandboxConfig {
+        mehh_ai::read_recover(&self.sandbox_config).clone()
+    }
+
+    /// Non-blocking sandbox config read for interactive TUI rendering.
+    pub fn try_sandbox_config(&self) -> Option<mehh_sandbox::SandboxConfig> {
+        self.sandbox_config.try_read().ok().map(|g| g.clone())
+    }
+
+    /// Returns the fail-closed path boundary policy for built-in file tools.
+    pub fn path_policy(&self) -> mehh_tools::core::context::PathPolicy {
+        if self.trusted {
+            mehh_tools::core::context::PathPolicy::Unrestricted
+        } else {
+            mehh_tools::core::context::PathPolicy::WorkspaceOnly(vec![self.cwd.clone()])
+        }
+    }
+
+    /// Builds [`mehh_tools::ToolRuntimeOptions`] wired to this session's live sandbox & policy handles.
+    pub fn tool_runtime_options(&self) -> mehh_tools::ToolRuntimeOptions {
+        let web_config = self
+            .settings
+            .to_web_config()
+            .with_url_policy_checker(self.inspection_manager.clone());
+        mehh_tools::ToolRuntimeOptions {
+            web: web_config,
+            undo_store: self.undo_store.clone(),
+            sandbox_config: self.sandbox_config.clone(),
+            path_policy: self.path_policy(),
+        }
+    }
+
+    /// Recomputes live sandbox config from settings, CLI overrides, and session grants.
+    pub fn recompute_effective_sandbox_config(&mut self) {
+        let mut cfg = self.settings.to_sandbox_config(&self.cwd, self.trusted);
+        if !self.trusted {
+            cfg.policy = mehh_sandbox::SandboxPolicy::ReadOnly;
+            cfg.network = mehh_sandbox::NetworkMode::Off;
+            cfg.allowed_domains.clear();
+            cfg.extra_writable_roots.clear();
+            if let Some(strict) = self.cli_sandbox_overrides.strict {
+                cfg.strict = strict;
+            }
+            let audit_enabled = cfg.audit_log;
+            *mehh_ai::write_recover(&self.sandbox_config) = cfg;
+            self.audit_log.set_enabled(audit_enabled);
+            return;
+        }
+
+        if let Some(policy) = self.cli_sandbox_overrides.policy {
+            cfg.policy = policy;
+        }
+        if let Some(network) = self.cli_sandbox_overrides.network {
+            cfg.network = network;
+        }
+        for dom in &self.cli_sandbox_overrides.allowed_domains {
+            if !cfg.allowed_domains.contains(dom) {
+                cfg.allowed_domains.push(dom.clone());
+            }
+        }
+        if !self.cli_sandbox_overrides.allowed_domains.is_empty()
+            && self.cli_sandbox_overrides.network.is_none()
+            && cfg.network == mehh_sandbox::NetworkMode::Off
+        {
+            cfg.network = mehh_sandbox::NetworkMode::Allowlist;
+        }
+        if let Some(strict) = self.cli_sandbox_overrides.strict {
+            cfg.strict = strict;
+        }
+
+        cfg.allowed_domains
+            .retain(|d| !self.session_denied_domains.contains(d));
+        for dom in &self.session_allowed_domains {
+            if !cfg.allowed_domains.contains(dom) {
+                cfg.allowed_domains.push(dom.clone());
+            }
+        }
+
+        if self.network_auto_promoted_by_session {
+            if cfg.allowed_domains.is_empty() {
+                cfg.network = mehh_sandbox::NetworkMode::Off;
+                self.network_auto_promoted_by_session = false;
+            } else if cfg.network == mehh_sandbox::NetworkMode::Off {
+                cfg.network = mehh_sandbox::NetworkMode::Allowlist;
+            }
+        }
+
+        let audit_enabled = cfg.audit_log;
+        *mehh_ai::write_recover(&self.sandbox_config) = cfg;
+        self.audit_log.set_enabled(audit_enabled);
+    }
+
+    /// Replaces the live sandbox configuration in-place, clamping untrusted workspaces fail-closed.
+    pub fn update_sandbox_config(&mut self, mut cfg: mehh_sandbox::SandboxConfig) {
+        if !self.trusted {
+            cfg.policy = mehh_sandbox::SandboxPolicy::ReadOnly;
+            cfg.network = mehh_sandbox::NetworkMode::Off;
+            cfg.allowed_domains.clear();
+            cfg.extra_writable_roots.clear();
+        }
+        let audit_enabled = cfg.audit_log;
+        *mehh_ai::write_recover(&self.sandbox_config) = cfg;
+        self.audit_log.set_enabled(audit_enabled);
+    }
+
+    /// Applies CLI `--sandbox*` overrides on top of disk settings and updates runtime state.
+    pub fn set_cli_sandbox_overrides(&mut self, overrides: CliSandboxOverrides) {
+        self.cli_sandbox_overrides = overrides;
+        self.recompute_effective_sandbox_config();
+    }
+
+    /// Updates sandbox policy setting and recomputes effective runtime sandbox configuration.
+    pub fn set_sandbox_policy_setting(
+        &mut self,
+        policy: mehh_sandbox::SandboxPolicy,
+    ) -> anyhow::Result<()> {
+        if !self.trusted && policy != mehh_sandbox::SandboxPolicy::ReadOnly {
+            anyhow::bail!(
+                "Untrusted workspace clamps sandbox policy to read-only. Trust the workspace first."
+            );
+        }
+        self.settings
+            .sandbox
+            .get_or_insert_with(Default::default)
+            .policy = Some(policy);
+        self.cli_sandbox_overrides.policy = None;
+        self.recompute_effective_sandbox_config();
+        Ok(())
+    }
+
+    /// Updates sandbox network setting and recomputes effective runtime sandbox configuration.
+    pub fn set_sandbox_network_setting(
+        &mut self,
+        network: mehh_sandbox::NetworkMode,
+    ) -> anyhow::Result<()> {
+        if !self.trusted && network != mehh_sandbox::NetworkMode::Off {
+            anyhow::bail!(
+                "Untrusted workspace clamps sandbox network to off. Trust the workspace first."
+            );
+        }
+        self.settings
+            .sandbox
+            .get_or_insert_with(Default::default)
+            .network = Some(network);
+        self.cli_sandbox_overrides.network = None;
+        self.network_auto_promoted_by_session = false;
+        self.recompute_effective_sandbox_config();
+        Ok(())
+    }
+
+    /// Updates sandbox strict flag and recomputes effective runtime sandbox configuration.
+    pub fn set_sandbox_strict_setting(&mut self, strict: bool) {
+        self.settings
+            .sandbox
+            .get_or_insert_with(Default::default)
+            .strict = Some(strict);
+        self.cli_sandbox_overrides.strict = None;
+        self.recompute_effective_sandbox_config();
+    }
+
+    /// Grants an additional egress domain for the active trusted session.
+    pub fn allow_session_domain(&mut self, raw: &str) -> anyhow::Result<String> {
+        if !self.trusted {
+            anyhow::bail!(
+                "Cannot allow egress domains while workspace is untrusted; trust the workspace first"
+            );
+        }
+        let clean = mehh_sandbox::normalize_domain_pattern(raw)
+            .map_err(|e| anyhow::anyhow!("Invalid domain '{raw}': {e}"))?;
+        self.session_denied_domains.retain(|d| d != &clean);
+        if !self.session_allowed_domains.contains(&clean) {
+            self.session_allowed_domains.push(clean.clone());
+        }
+        if self.sandbox_config_snapshot().network == mehh_sandbox::NetworkMode::Off {
+            self.network_auto_promoted_by_session = true;
+        }
+        self.recompute_effective_sandbox_config();
+        Ok(clean)
+    }
+
+    /// Revokes a domain from both session allowlist grants and active config for this session.
+    pub fn deny_session_domain(&mut self, raw: &str) -> anyhow::Result<bool> {
+        let clean = mehh_sandbox::normalize_domain_pattern(raw)
+            .map_err(|e| anyhow::anyhow!("Invalid domain '{raw}': {e}"))?;
+        let was_present = self.session_allowed_domains.contains(&clean)
+            || self.sandbox_config_snapshot().allowed_domains.contains(&clean);
+        self.session_allowed_domains.retain(|d| d != &clean);
+        if !self.session_denied_domains.contains(&clean) {
+            self.session_denied_domains.push(clean);
+        }
+        self.recompute_effective_sandbox_config();
+        Ok(was_present)
+    }
+
+    /// Resets session-only domain grants/denials and rotates the audit log onto the active session ID.
+    pub fn on_session_switched(&mut self) {
+        self.session_allowed_domains.clear();
+        self.session_denied_domains.clear();
+        self.network_auto_promoted_by_session = false;
+        self.recompute_effective_sandbox_config();
+        self.audit_log
+            .set_session_id(self.session.session_id().to_string());
     }
 
     /// Returns the session's shared transactional edit undo store.
@@ -499,8 +749,9 @@ impl AgentSession {
         &self,
         force: bool,
     ) -> std::result::Result<mehh_tools::TransactionUndoReport, String> {
+        let policy = self.path_policy();
         self.undo_store
-            .undo_last_transaction(&mehh_tools::core::context::PathPolicy::Unrestricted, force, None)
+            .undo_last_transaction(&policy, force, None)
             .await
     }
 
@@ -747,6 +998,8 @@ impl AgentSession {
         self.inspection_manager
             .reload_policy(permission_mode, perm_store);
         mehh_ai::lock_recover(&self.subagent_api_key_cache).clear();
+
+        self.recompute_effective_sandbox_config();
 
         {
             let mut lw = mehh_ai::lock_recover(&self.lead_worker);

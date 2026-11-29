@@ -2,6 +2,7 @@
 //! agent session orchestrator, and execution modes for mehh coding agent.
 
 pub mod agent_session;
+pub mod audit;
 pub mod auth;
 pub mod branch_summarization;
 pub mod clipboard;
@@ -29,7 +30,14 @@ pub mod tool_search;
 pub mod trust;
 
 pub use agent_session::*;
+pub use audit::*;
 pub use auth::*;
+#[cfg(unix)]
+pub use mehh_sandbox::{run_linux_uds_bridge, SANDBOX_BRIDGE_FLAG};
+pub use mehh_sandbox::{
+    normalize_domain_pattern, probe_status_for_config, BlockedNetworkAttempt, NetworkMode,
+    SandboxConfig, SandboxPolicy, SandboxStatus, SandboxViolation, ViolationKind,
+};
 pub use branch_summarization::*;
 pub use clipboard::*;
 pub use compaction::*;

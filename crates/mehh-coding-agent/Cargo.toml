@@ -12,6 +12,7 @@ mehh-tui = { workspace = true }
 mehh-mcp = { workspace = true }
 mehh-codemode = { workspace = true }
 mehh-execpolicy = { workspace = true }
+mehh-sandbox = { workspace = true }
 crossterm = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }

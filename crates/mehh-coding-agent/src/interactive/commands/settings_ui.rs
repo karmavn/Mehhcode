@@ -16,6 +16,21 @@ pub fn copy_toggle(target: &mut Settings, source: &Settings, key: &str) {
         "hide_thinking_block" => target.hide_thinking_block = source.hide_thinking_block,
         "auto_compact" => target.auto_compact = source.auto_compact,
         "cache_retention" => target.cache_retention = source.cache_retention,
+        "sandbox_policy" => {
+            if let Some(p) = source.sandbox.as_ref().and_then(|s| s.policy) {
+                target.sandbox.get_or_insert_with(Default::default).policy = Some(p);
+            }
+        }
+        "sandbox_network" => {
+            if let Some(n) = source.sandbox.as_ref().and_then(|s| s.network) {
+                target.sandbox.get_or_insert_with(Default::default).network = Some(n);
+            }
+        }
+        "sandbox_strict" => {
+            if let Some(st) = source.sandbox.as_ref().and_then(|s| s.strict) {
+                target.sandbox.get_or_insert_with(Default::default).strict = Some(st);
+            }
+        }
         _ => {}
     }
 }
@@ -161,6 +176,11 @@ pub(in crate::interactive) async fn effective_settings_snapshot(session: &AgentS
                 .unwrap_or(ThinkingLevel::Off),
         )
     });
+    let live_sb = session.sandbox_config_snapshot();
+    let sb = snapshot.sandbox.get_or_insert_with(Default::default);
+    sb.policy = Some(live_sb.policy);
+    sb.network = Some(live_sb.network);
+    sb.strict = Some(live_sb.strict);
     snapshot
 }
 
@@ -560,8 +580,99 @@ pub(in crate::interactive) fn build_settings_list(settings: &Settings) -> Settin
                 "Disable explicit prompt cache retention hints".to_string(),
             ),
         ]),
+        SettingItem::new(
+            "sandbox_policy",
+            "Sandbox policy",
+            sandbox_policy_label(
+                settings
+                    .sandbox
+                    .as_ref()
+                    .and_then(|s| s.policy)
+                    .unwrap_or(mehh_sandbox::SandboxPolicy::WorkspaceWrite),
+            ),
+        )
+        .with_category("SANDBOX")
+        .with_values(vec![
+            "read-only".to_string(),
+            "workspace-write".to_string(),
+            "full-access".to_string(),
+        ])
+        .with_description("OS sandbox filesystem confinement for shell tools and MCP servers")
+        .with_value_descriptions(vec![
+            (
+                "read-only".to_string(),
+                "Allow workspace reads; block filesystem writes".to_string(),
+            ),
+            (
+                "workspace-write".to_string(),
+                "Allow writes inside workspace while protecting git/secrets".to_string(),
+            ),
+            (
+                "full-access".to_string(),
+                "Disable OS sandbox containment (degraded)".to_string(),
+            ),
+        ]),
+        SettingItem::new(
+            "sandbox_network",
+            "Sandbox network",
+            sandbox_network_label(
+                settings
+                    .sandbox
+                    .as_ref()
+                    .and_then(|s| s.network)
+                    .unwrap_or_default(),
+            ),
+        )
+        .with_category("SANDBOX")
+        .with_values(vec![
+            "off".to_string(),
+            "allowlist".to_string(),
+            "full".to_string(),
+        ])
+        .with_description("Outbound network containment mode inside sandboxed commands")
+        .with_value_descriptions(vec![
+            (
+                "off".to_string(),
+                "Block all outbound network traffic".to_string(),
+            ),
+            (
+                "allowlist".to_string(),
+                "Allow outbound traffic only to sandbox.allowedDomains".to_string(),
+            ),
+            (
+                "full".to_string(),
+                "Allow unrestricted outbound network access".to_string(),
+            ),
+        ]),
+        SettingItem::new(
+            "sandbox_strict",
+            "Sandbox strict",
+            if settings
+                .sandbox
+                .as_ref()
+                .and_then(|s| s.strict)
+                .unwrap_or(false)
+            {
+                "on"
+            } else {
+                "off"
+            },
+        )
+        .with_category("SANDBOX")
+        .with_values(vec!["off".to_string(), "on".to_string()])
+        .with_description("Fail closed instead of degrading when native OS sandbox is partial")
+        .with_value_descriptions(vec![
+            (
+                "off".to_string(),
+                "Permit partial OS sandbox containment with structured warning".to_string(),
+            ),
+            (
+                "on".to_string(),
+                "Block execution if full native isolation is unavailable".to_string(),
+            ),
+        ]),
     ];
-    SettingsList::new(items, 10)
+    SettingsList::new(items, 7)
 }
 
 /// Returns the setting ID currently focused in `SelectorKind::Settings`.
@@ -746,6 +857,39 @@ pub(in crate::interactive) fn apply_setting_cycle_dir(
             session.set_cache_retention(Some(next));
             Ok(format!("Prompt cache → {}", cache_retention_label(next)))
         }
+        "sandbox_policy" => {
+            let order = [
+                mehh_sandbox::SandboxPolicy::ReadOnly,
+                mehh_sandbox::SandboxPolicy::WorkspaceWrite,
+                mehh_sandbox::SandboxPolicy::DangerFullAccess,
+            ];
+            let current = session.sandbox_config_snapshot().policy;
+            let curr_idx = order.iter().position(|&p| p == current).unwrap_or(0);
+            let next = order[cycle_index(order.len(), curr_idx, forward)];
+            session.set_sandbox_policy_setting(next)?;
+            Ok(format!("Sandbox policy → {}", sandbox_policy_label(next)))
+        }
+        "sandbox_network" => {
+            let order = [
+                mehh_sandbox::NetworkMode::Off,
+                mehh_sandbox::NetworkMode::Allowlist,
+                mehh_sandbox::NetworkMode::Full,
+            ];
+            let current = session.sandbox_config_snapshot().network;
+            let curr_idx = order.iter().position(|&n| n == current).unwrap_or(0);
+            let next = order[cycle_index(order.len(), curr_idx, forward)];
+            session.set_sandbox_network_setting(next)?;
+            Ok(format!("Sandbox network → {}", sandbox_network_label(next)))
+        }
+        "sandbox_strict" => {
+            let next = !session.sandbox_config_snapshot().strict;
+            session.set_sandbox_strict_setting(next);
+            Ok(if next {
+                "Sandbox strict → on".to_string()
+            } else {
+                "Sandbox strict → off".to_string()
+            })
+        }
         other => anyhow::bail!("Unknown setting: '{other}'"),
     }
 }
@@ -772,7 +916,26 @@ pub(super) fn canonical_setting_key(raw: &str) -> Option<&'static str> {
         "steering_mode" | "steering" | "mid_turn" => Some("steering_mode"),
         "follow_up_mode" | "follow_up" | "followup" => Some("follow_up_mode"),
         "cache_retention" | "cache" | "prompt_cache" => Some("cache_retention"),
+        "sandbox_policy" | "sandbox" => Some("sandbox_policy"),
+        "sandbox_network" | "sandbox_net" => Some("sandbox_network"),
+        "sandbox_strict" | "strict" => Some("sandbox_strict"),
         _ => None,
+    }
+}
+
+pub(super) fn sandbox_policy_label(policy: mehh_sandbox::SandboxPolicy) -> &'static str {
+    match policy {
+        mehh_sandbox::SandboxPolicy::ReadOnly => "read-only",
+        mehh_sandbox::SandboxPolicy::WorkspaceWrite => "workspace-write",
+        mehh_sandbox::SandboxPolicy::DangerFullAccess => "full-access",
+    }
+}
+
+pub(super) fn sandbox_network_label(net: mehh_sandbox::NetworkMode) -> &'static str {
+    match net {
+        mehh_sandbox::NetworkMode::Off => "off",
+        mehh_sandbox::NetworkMode::Allowlist => "allowlist",
+        mehh_sandbox::NetworkMode::Full => "full",
     }
 }
 
@@ -821,7 +984,7 @@ pub(in crate::interactive) async fn apply_setting_value(
 ) -> anyhow::Result<(String, String)> {
     let Some(key) = canonical_setting_key(raw_key) else {
         anyhow::bail!(
-            "Unknown setting '{raw_key}'. Available: permission_mode, thinking, auto_compact, theme, thinking_blocks, steering_mode, follow_up_mode, cache_retention"
+            "Unknown setting '{raw_key}'. Available: permission_mode, thinking, auto_compact, theme, thinking_blocks, steering_mode, follow_up_mode, cache_retention, sandbox_policy, sandbox_network, sandbox_strict"
         );
     };
     let val = raw_value.trim();
@@ -896,6 +1059,34 @@ pub(in crate::interactive) async fn apply_setting_value(
             let retention = parse_cache_retention(val)?;
             session.set_cache_retention(Some(retention));
             format!("Prompt cache → {}", cache_retention_label(retention))
+        }
+        "sandbox_policy" => {
+            let policy = val
+                .parse::<mehh_sandbox::SandboxPolicy>()
+                .map_err(|e| anyhow::anyhow!(e))?;
+            session.set_sandbox_policy_setting(policy)?;
+            format!("Sandbox policy → {}", sandbox_policy_label(policy))
+        }
+        "sandbox_network" => {
+            let net = val
+                .parse::<mehh_sandbox::NetworkMode>()
+                .map_err(|e| anyhow::anyhow!(e))?;
+            session.set_sandbox_network_setting(net)?;
+            format!("Sandbox network → {}", sandbox_network_label(net))
+        }
+        "sandbox_strict" => {
+            let strict = parse_bool_toggle(
+                val,
+                &["on", "true", "yes", "1"],
+                &["off", "false", "no", "0"],
+                "on, off",
+            )?;
+            session.set_sandbox_strict_setting(strict);
+            if strict {
+                "Sandbox strict → on".to_string()
+            } else {
+                "Sandbox strict → off".to_string()
+            }
         }
         _ => unreachable!(),
     };

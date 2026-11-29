@@ -34,8 +34,29 @@ pub use web::{
 pub use write::WriteTool;
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use mehh_agent::AgentTool;
+
+pub type SharedSandboxConfig = Arc<RwLock<mehh_sandbox::SandboxConfig>>;
+
+#[derive(Clone)]
+pub struct ToolRuntimeOptions {
+    pub web: WebConfig,
+    pub undo_store: Arc<EditUndoStore>,
+    pub path_policy: crate::core::context::PathPolicy,
+    pub sandbox_config: SharedSandboxConfig,
+}
+
+impl Default for ToolRuntimeOptions {
+    fn default() -> Self {
+        Self {
+            web: WebConfig::default(),
+            undo_store: Arc::new(EditUndoStore::new()),
+            path_policy: crate::core::context::PathPolicy::Unrestricted,
+            sandbox_config: Arc::new(RwLock::new(mehh_sandbox::SandboxConfig::default())),
+        }
+    }
+}
 
 pub fn create_coding_tools(cwd: PathBuf) -> Vec<Arc<dyn AgentTool>> {
     create_coding_tools_with_web(cwd, WebConfig::default())
@@ -53,6 +74,15 @@ pub fn create_coding_tools_with_web_and_undo(
 ) -> Vec<Arc<dyn AgentTool>> {
     select_coding_tools_with_web_and_undo(cwd, None, &[], web, undo_store)
         .expect("built-in tool list is valid")
+}
+
+/// Variant of [`create_coding_tools`] parameterized with [`ToolRuntimeOptions`]
+/// (web config, shared undo store, path policy, and live sandbox config).
+pub fn create_coding_tools_with_options(
+    cwd: PathBuf,
+    options: ToolRuntimeOptions,
+) -> Vec<Arc<dyn AgentTool>> {
+    select_coding_tools_with_options(cwd, None, &[], options).expect("built-in tool list is valid")
 }
 
 pub fn create_all_tools(cwd: PathBuf) -> Vec<Arc<dyn AgentTool>> {
@@ -111,6 +141,31 @@ pub fn select_coding_tools_with_web_and_undo(
     web: WebConfig,
     undo_store: Arc<EditUndoStore>,
 ) -> anyhow::Result<Vec<Arc<dyn AgentTool>>> {
+    select_coding_tools_with_options(
+        cwd,
+        include,
+        exclude,
+        ToolRuntimeOptions {
+            web,
+            undo_store,
+            ..ToolRuntimeOptions::default()
+        },
+    )
+}
+
+/// Variant of [`select_coding_tools`] sharing [`ToolRuntimeOptions`].
+pub fn select_coding_tools_with_options(
+    cwd: PathBuf,
+    include: Option<&[String]>,
+    exclude: &[String],
+    options: ToolRuntimeOptions,
+) -> anyhow::Result<Vec<Arc<dyn AgentTool>>> {
+    let ToolRuntimeOptions {
+        web,
+        undo_store,
+        path_policy,
+        sandbox_config,
+    } = options;
     for name in include.into_iter().flatten().chain(exclude.iter()) {
         if !ALL_TOOL_NAMES.contains(&name.as_str()) {
             anyhow::bail!(
@@ -142,43 +197,69 @@ pub fn select_coding_tools_with_web_and_undo(
     let wants = |name: &str| requested.contains(name);
 
     if wants("read") {
-        selected.push(Arc::new(ReadTool::new(cwd.clone())));
+        selected.push(Arc::new(
+            ReadTool::new(cwd.clone()).with_path_policy(path_policy.clone()),
+        ));
     }
     if wants("write") {
         selected.push(Arc::new(
-            WriteTool::new(cwd.clone()).with_undo_store(undo_store.clone()),
+            WriteTool::new(cwd.clone())
+                .with_undo_store(undo_store.clone())
+                .with_path_policy(path_policy.clone()),
         ));
     }
     if wants("edit") {
         selected.push(Arc::new(
-            EditTool::new(cwd.clone()).with_undo_store(undo_store.clone()),
+            EditTool::new(cwd.clone())
+                .with_undo_store(undo_store.clone())
+                .with_path_policy(path_policy.clone()),
         ));
     }
     if wants("apply_patch") {
         selected.push(Arc::new(
-            ApplyPatchTool::new(cwd.clone()).with_undo_store(undo_store.clone()),
+            ApplyPatchTool::new(cwd.clone())
+                .with_undo_store(undo_store.clone())
+                .with_path_policy(path_policy.clone()),
         ));
     }
     if wants("undo_edit") {
-        selected.push(Arc::new(UndoEditTool::new(cwd.clone(), undo_store)));
+        selected.push(Arc::new(
+            UndoEditTool::new(cwd.clone(), undo_store).with_path_policy(path_policy.clone()),
+        ));
     }
     if wants("bash") {
-        selected.push(Arc::new(BashTool::new(cwd.clone())));
+        selected.push(Arc::new(
+            BashTool::new(cwd.clone())
+                .with_path_policy(path_policy.clone())
+                .with_sandbox_config(sandbox_config.clone()),
+        ));
     }
     if wants("grep") {
-        selected.push(Arc::new(GrepTool::new(cwd.clone())));
+        selected.push(Arc::new(
+            GrepTool::new(cwd.clone()).with_path_policy(path_policy.clone()),
+        ));
     }
     if wants("find") {
-        selected.push(Arc::new(FindTool::new(cwd.clone())));
+        selected.push(Arc::new(
+            FindTool::new(cwd.clone()).with_path_policy(path_policy.clone()),
+        ));
     }
     if wants("ls") {
-        selected.push(Arc::new(LsTool::new(cwd.clone())));
+        selected.push(Arc::new(
+            LsTool::new(cwd.clone()).with_path_policy(path_policy.clone()),
+        ));
     }
     if wants("powershell") {
-        selected.push(Arc::new(PowerShellTool::new(cwd.clone())));
+        selected.push(Arc::new(
+            PowerShellTool::new(cwd.clone())
+                .with_path_policy(path_policy.clone())
+                .with_sandbox_config(sandbox_config),
+        ));
     }
     if wants("analyze") {
-        selected.push(Arc::new(AnalyzeTool::new(cwd)));
+        selected.push(Arc::new(
+            AnalyzeTool::new(cwd).with_path_policy(path_policy),
+        ));
     }
 
     if wants("web_search") || wants("web_fetch") {
@@ -863,5 +944,107 @@ mod tests {
             key_direct, key_dotdot,
             "Mutation queue keys must resolve '..' components identically before file creation"
         );
+    }
+
+    #[tokio::test]
+    async fn select_coding_tools_with_options_propagates_live_sandbox_and_path_policy() {
+        let ws = TempTestDir::new("tools_opt_ws");
+        let outside = TempTestDir::new("tools_opt_out");
+        let outside_file = outside.path().join("outside.txt");
+        std::fs::write(&outside_file, "secret").unwrap();
+
+        let shared_sb = Arc::new(RwLock::new(mehh_sandbox::SandboxConfig {
+            policy: mehh_sandbox::SandboxPolicy::ReadOnly,
+            ..Default::default()
+        }));
+
+        let tools = select_coding_tools_with_options(
+            ws.path().to_path_buf(),
+            None,
+            &[],
+            ToolRuntimeOptions {
+                path_policy: crate::core::context::PathPolicy::WorkspaceOnly(vec![ws
+                    .path()
+                    .to_path_buf()]),
+                sandbox_config: shared_sb.clone(),
+                ..ToolRuntimeOptions::default()
+            },
+        )
+        .unwrap();
+
+        let read_tool = tools.iter().find(|t| t.name() == "read").unwrap();
+        let read_err = read_tool
+            .execute(
+                "r1",
+                json!({ "path": outside_file.to_string_lossy() })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                CancellationToken::new(),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(read_err.contains("outside the allowed workspace"), "{read_err}");
+
+        let bash_tool = tools.iter().find(|t| t.name() == "bash").unwrap();
+        let ok_res = bash_tool
+            .execute(
+                "b1",
+                json!({ "command": "echo sandbox_details_ok" })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                CancellationToken::new(),
+                None,
+            )
+            .await
+            .unwrap();
+        let details = ok_res.details.expect("sandbox details must be attached");
+        assert_eq!(details["sandbox"]["policy"], "read_only");
+        assert_eq!(details["sandbox"]["network"], "off");
+        assert!(details["sandbox"]["violation"].is_null());
+
+        // Mutating shared_sb strictly updates behavior in-place without recreating tools.
+        shared_sb.write().unwrap().strict = true;
+        if cfg!(windows) {
+            let strict_err = bash_tool
+                .execute(
+                    "b2",
+                    json!({ "command": "echo blocked" })
+                        .as_object()
+                        .unwrap()
+                        .clone(),
+                    CancellationToken::new(),
+                    None,
+                )
+                .await
+                .unwrap_err();
+            assert!(strict_err.contains("Sandbox setup failed"), "{strict_err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn bash_tool_classifies_sandbox_violation_structurally() {
+        let ws = TempTestDir::new("bash_violation_structured");
+        let bash_tool = BashTool::new(ws.path().to_path_buf());
+        // Simulate OS permission denial command failure
+        let cmd = if cfg!(windows) {
+            "Write-Error 'Access is denied'; exit 1"
+        } else {
+            "echo 'Read-only file system' >&2; exit 1"
+        };
+        let res = bash_tool
+            .execute(
+                "v1",
+                json!({ "command": cmd }).as_object().unwrap().clone(),
+                CancellationToken::new(),
+                None,
+            )
+            .await
+            .expect("classified sandbox violation returns AgentToolResult with is_error=true");
+        assert_eq!(res.is_error, Some(true));
+        let details = res.details.expect("sandbox details present");
+        assert_eq!(details["sandbox"]["violation"]["kind"], "filesystem_denied");
     }
 }

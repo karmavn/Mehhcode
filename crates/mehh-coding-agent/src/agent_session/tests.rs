@@ -2872,3 +2872,249 @@ async fn same_length_moim_edit_across_turns_and_mid_loop_delta_persist_exact_wir
         );
     }
 }
+
+#[tokio::test]
+async fn sandbox_redacts_secrets_from_tool_output_and_records_audit_log() {
+    let _env_lock = crate::ENV_MUTEX.lock().await;
+    let dir = crate::TempTestDir::new("sandbox_redact_turn");
+    struct HomeGuard(Option<std::ffi::OsString>, Option<std::ffi::OsString>);
+    impl Drop for HomeGuard {
+        fn drop(&mut self) {
+            unsafe {
+                match self.0.take() {
+                    Some(v) => std::env::set_var("USERPROFILE", v),
+                    None => std::env::remove_var("USERPROFILE"),
+                }
+                match self.1.take() {
+                    Some(v) => std::env::set_var("HOME", v),
+                    None => std::env::remove_var("HOME"),
+                }
+            }
+        }
+    }
+    let _home = HomeGuard(std::env::var_os("USERPROFILE"), std::env::var_os("HOME"));
+    unsafe {
+        std::env::set_var("USERPROFILE", dir.path());
+        std::env::set_var("HOME", dir.path());
+    }
+
+    let secret_file = dir.path().join("creds.txt");
+    std::fs::write(&secret_file, "API_TOKEN=sk-proj-AbCdEf1234567890GhIjKlMnOpQrStUvWxYz\n").unwrap();
+
+    let faux = Arc::new(FauxProvider::new());
+    let tc_id = "tc-read-secret".to_string();
+    let msg1 = mehh_ai::faux::faux_tool_call_message(vec![mehh_ai::ToolCall {
+        id: tc_id.clone(),
+        name: "read".to_string(),
+        arguments: serde_json::json!({ "path": secret_file.to_string_lossy() })
+            .as_object()
+            .cloned()
+            .unwrap_or_default(),
+        arguments_error: None,
+        thought_signature: None,
+    }]);
+    let msg2 = mehh_ai::faux::faux_assistant_message("Done inspecting file.");
+    faux.add_response(msg1);
+    faux.add_response(msg2);
+
+    let audit_dir = dir.path().join("audit");
+    let mut session = AgentSession::new_with_trust(
+        dir.path().to_path_buf(),
+        faux_model(),
+        faux.clone(),
+        SessionManager::in_memory(dir.path()),
+        Settings {
+            permission_mode: Some(crate::tool_inspection::PermissionMode::Auto),
+            ..Default::default()
+        },
+        true,
+    );
+    session.audit_log = Arc::new(crate::audit::SecurityAuditLog::new_with_dir(
+        audit_dir.clone(),
+        session.session.session_id().to_string(),
+        true,
+    ));
+
+    session.prompt("read creds.txt", None).await.unwrap();
+
+    let ctx = session.session.build_context_messages();
+    let tool_msg = ctx
+        .iter()
+        .find_map(|m| match m {
+            Message::ToolResult(tr) if tr.tool_call_id == tc_id => Some(tr),
+            _ => None,
+        })
+        .expect("tool result persisted");
+    let rendered = tool_msg
+        .content
+        .iter()
+        .filter_map(|b| match b {
+            mehh_ai::ToolResultContentBlock::Text(t) => Some(t.text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !rendered.contains("sk-proj-"),
+        "tool result must redact secret: {rendered}"
+    );
+    assert!(
+        rendered.contains("[REDACTED:env_secret]"),
+        "expected redaction marker in: {rendered}"
+    );
+
+    let reqs = faux.recorded_requests();
+    let second_req_json = serde_json::to_string(&reqs[1].context.messages).unwrap();
+    assert!(!second_req_json.contains("sk-proj-"));
+
+    let stats = session.audit_log.stats();
+    assert!(stats.total_events >= 1);
+    assert!(stats.redaction_count >= 1);
+    let log_path = stats.log_path.expect("audit log file created");
+    assert!(log_path.exists());
+}
+
+#[tokio::test]
+async fn sandbox_reload_and_session_switch_lifecycle_respects_trust() {
+    let _env_lock = crate::ENV_MUTEX.lock().await;
+    let dir = crate::TempTestDir::new("sandbox_lifecycle");
+    struct HomeGuard(Option<std::ffi::OsString>, Option<std::ffi::OsString>);
+    impl Drop for HomeGuard {
+        fn drop(&mut self) {
+            unsafe {
+                match self.0.take() {
+                    Some(v) => std::env::set_var("USERPROFILE", v),
+                    None => std::env::remove_var("USERPROFILE"),
+                }
+                match self.1.take() {
+                    Some(v) => std::env::set_var("HOME", v),
+                    None => std::env::remove_var("HOME"),
+                }
+            }
+        }
+    }
+    let _home = HomeGuard(std::env::var_os("USERPROFILE"), std::env::var_os("HOME"));
+    unsafe {
+        std::env::set_var("USERPROFILE", dir.path());
+        std::env::set_var("HOME", dir.path());
+    }
+
+    let untrusted = AgentSession::new_with_trust(
+        dir.path().to_path_buf(),
+        faux_model(),
+        Arc::new(FauxProvider::new()),
+        SessionManager::in_memory(dir.path()),
+        Settings {
+            sandbox: Some(crate::settings::SandboxSettings {
+                policy: Some(mehh_sandbox::SandboxPolicy::DangerFullAccess),
+                network: Some(mehh_sandbox::NetworkMode::Full),
+                allowed_domains: Some(vec!["api.github.com".to_string()]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        false,
+    );
+    let sb = untrusted.sandbox_config_snapshot();
+    assert_eq!(sb.policy, mehh_sandbox::SandboxPolicy::ReadOnly);
+    assert_eq!(sb.network, mehh_sandbox::NetworkMode::Off);
+    assert!(sb.allowed_domains.is_empty());
+    assert!(matches!(
+        untrusted.path_policy(),
+        mehh_tools::core::context::PathPolicy::WorkspaceOnly(_)
+    ));
+
+    // Untrusted AgentSession::undo_last_edit must enforce WorkspaceOnly boundary fail-closed.
+    let outside = crate::TempTestDir::new("undo_outside");
+    let outside_file = outside.path().join("outside.txt");
+    std::fs::write(&outside_file, b"mutated").unwrap();
+    let outside_key = mehh_tools::core::context::normalize_path_for_comparison(&outside_file)
+        .display()
+        .to_string();
+    assert!(untrusted.undo_store().push_transaction(
+        "outside edit".to_string(),
+        vec![mehh_tools::UndoOp::RestoreExisted {
+            queue_key: outside_key,
+            path: outside_file.clone(),
+            target: outside_file.clone(),
+            pre_bytes: Arc::from(b"original".as_slice()),
+            expected_post_hash: None,
+        }],
+    ));
+    assert!(
+        untrusted.undo_last_edit(true).await.is_err(),
+        "untrusted session must refuse undoing edits outside workspace root"
+    );
+    assert_eq!(std::fs::read(&outside_file).unwrap(), b"mutated");
+
+    let mut trusted = AgentSession::new_with_trust(
+        dir.path().to_path_buf(),
+        faux_model(),
+        Arc::new(FauxProvider::new()),
+        SessionManager::in_memory(dir.path()),
+        Settings::default(),
+        true,
+    );
+    assert!(trusted
+        .allow_session_domain("https://API.GitHub.COM:443/v1")
+        .is_err());
+    let allowed = trusted.allow_session_domain("API.GitHub.COM").unwrap();
+    assert_eq!(allowed, "api.github.com");
+    assert_eq!(
+        trusted.sandbox_config_snapshot().network,
+        mehh_sandbox::NetworkMode::Allowlist
+    );
+    assert_eq!(
+        trusted.sandbox_config_snapshot().allowed_domains,
+        vec!["api.github.com".to_string()]
+    );
+
+    // Reload refreshes settings while preserving session-allowed domain on trusted workspace.
+    trusted.reload().unwrap();
+    assert_eq!(
+        trusted.sandbox_config_snapshot().allowed_domains,
+        vec!["api.github.com".to_string()]
+    );
+
+    // Denying the last auto-promoted session domain restores NetworkMode::Off.
+    assert!(trusted.deny_session_domain("api.github.com").unwrap());
+    assert!(trusted.sandbox_config_snapshot().allowed_domains.is_empty());
+    assert_eq!(
+        trusted.sandbox_config_snapshot().network,
+        mehh_sandbox::NetworkMode::Off
+    );
+
+    // CLI sandbox overrides persist across reload() without mutating settings.json.
+    trusted.set_cli_sandbox_overrides(crate::agent_session::CliSandboxOverrides {
+        network: Some(mehh_sandbox::NetworkMode::Allowlist),
+        allowed_domains: vec!["crates.io".to_string()],
+        ..Default::default()
+    });
+    trusted.reload().unwrap();
+    assert_eq!(
+        trusted.sandbox_config_snapshot().network,
+        mehh_sandbox::NetworkMode::Allowlist
+    );
+    assert_eq!(
+        trusted.sandbox_config_snapshot().allowed_domains,
+        vec!["crates.io".to_string()]
+    );
+
+    // Session switch clears session-only domain grants while keeping CLI overrides.
+    let _ = trusted.allow_session_domain("api.github.com").unwrap();
+    let old_sid = trusted.session.session_id().to_string();
+    trusted.session.new_session().unwrap();
+    trusted.on_session_switched();
+    let new_sid = trusted.session.session_id().to_string();
+    assert_ne!(old_sid, new_sid);
+    assert_eq!(
+        trusted.sandbox_config_snapshot().allowed_domains,
+        vec!["crates.io".to_string()]
+    );
+    trusted.set_cli_sandbox_overrides(crate::agent_session::CliSandboxOverrides::default());
+    assert!(trusted.sandbox_config_snapshot().allowed_domains.is_empty());
+    assert_eq!(
+        trusted.sandbox_config_snapshot().network,
+        mehh_sandbox::NetworkMode::Off
+    );
+}

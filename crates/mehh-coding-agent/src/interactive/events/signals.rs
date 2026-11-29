@@ -438,6 +438,23 @@ pub fn apply_agent_event(state: &mut InteractiveState, event: &AgentEvent) {
                                 }
                             }
                         }
+                        if let Some(hint) = result
+                            .details
+                            .as_ref()
+                            .and_then(|d| d.get("sandbox"))
+                            .and_then(|s| s.get("violation"))
+                            .and_then(|v| v.get("remediationHint"))
+                            .and_then(|h| h.as_str())
+                            .map(str::trim)
+                            .filter(|h| !h.is_empty())
+                        {
+                            if !output_preview.iter().any(|l| l.contains(hint)) {
+                                if output_preview.len() >= 8 {
+                                    output_preview.truncate(7);
+                                }
+                                output_preview.push(hint.to_string());
+                            }
+                        }
                         break;
                     }
                 }

@@ -15,12 +15,12 @@ Quick 1-1 lookup from user-facing features, commands, tools, and guardrails to o
 
 ## 2. Interactive Slash Commands & Keybindings
 
-All 31 built-in slash commands are registered and dispatched in `crates/mehh-coding-agent/src/interactive/commands/mod.rs`, with interactive state/tests in `crates/mehh-coding-agent/src/interactive/state.rs` and `crates/mehh-coding-agent/src/interactive/tests.rs`.
+All 32 built-in slash commands are registered and dispatched in `crates/mehh-coding-agent/src/interactive/commands/mod.rs`, with interactive state/tests in `crates/mehh-coding-agent/src/interactive/state.rs` and `crates/mehh-coding-agent/src/interactive/tests.rs`.
 
 | Group | Commands / Features | Primary Source Files |
 | --- | --- | --- |
 | Provider, Model & Thinking | `/connect`, `/login`, `/logout`, `/model`, `/scoped-models`, `/thinking` | `crates/mehh-coding-agent/src/interactive/commands/mod.rs`, `crates/mehh-coding-agent/src/interactive/commands/auth.rs`, `crates/mehh-coding-agent/src/auth.rs`, `crates/mehh-coding-agent/src/models_config.rs` |
-| Settings, Theme & Mode | `/settings`, `/theme`, `/mode`, `/reload` | `crates/mehh-coding-agent/src/interactive/commands/mod.rs`, `crates/mehh-coding-agent/src/interactive/commands/settings_ui.rs`, `crates/mehh-coding-agent/src/settings.rs`, `crates/mehh-tui/src/theme.rs` |
+| Settings, Theme, Sandbox & Mode | `/settings`, `/theme`, `/mode`, `/sandbox`, `/reload` | `crates/mehh-coding-agent/src/interactive/commands/mod.rs`, `crates/mehh-coding-agent/src/interactive/commands/settings_ui.rs`, `crates/mehh-coding-agent/src/settings.rs`, `crates/mehh-tui/src/theme.rs` |
 | Sessions & Branching | `/new`, `/sessions`, `/resume`, `/compact`, `/tree`, `/fork`, `/clone`, `/name`, `/session`, `/export`, `/import` | `crates/mehh-coding-agent/src/interactive/commands/mod.rs`, `crates/mehh-coding-agent/src/interactive/commands/autocomplete.rs`, `crates/mehh-coding-agent/src/session/mod.rs`, `crates/mehh-coding-agent/src/session/types.rs`, `crates/mehh-coding-agent/src/session/storage.rs`, `crates/mehh-coding-agent/src/session/projection.rs`, `crates/mehh-coding-agent/src/compaction.rs`, `crates/mehh-coding-agent/src/branch_summarization.rs` |
 | Tools, MCP & Turn Queue | `/tools`, `/undo`, `/mcp`, `/follow-up` | `crates/mehh-coding-agent/src/interactive/commands/mod.rs`, `crates/mehh-coding-agent/src/mcp_manager.rs`, `crates/mehh-agent/src/agent.rs` |
 | Help, Clipboard & Exit | `/help`, `/hotkeys`, `/copy`, `/clear`, `/exit`, `/quit` | `crates/mehh-coding-agent/src/interactive/commands/mod.rs`, `crates/mehh-coding-agent/src/clipboard.rs` |
@@ -45,7 +45,7 @@ All 31 built-in slash commands are registered and dispatched in `crates/mehh-cod
 | Permission rules & approval gate | `crates/mehh-coding-agent/src/permissions.rs`, `crates/mehh-coding-agent/src/tool_inspection.rs` | `cargo test -p mehh-coding-agent --test test_permissions` |
 | Project trust gating | `crates/mehh-coding-agent/src/trust.rs` | `cargo test -p mehh-coding-agent --test test_approval_gate` |
 | Shell command prefix policy | `crates/mehh-execpolicy/src/lib.rs` | `cargo test -p mehh-execpolicy` |
-| OS sandbox & secret scrubbing | `crates/mehh-sandbox/src/lib.rs` | `cargo test -p mehh-sandbox` |
+| OS sandbox, network proxy, audit & secret scrubbing | `crates/mehh-sandbox/src/lib.rs`, `crates/mehh-sandbox/src/policy.rs`, `crates/mehh-sandbox/src/prepare.rs`, `crates/mehh-sandbox/src/net_proxy.rs`, `crates/mehh-sandbox/src/redact.rs`, `crates/mehh-sandbox/src/violation.rs`, `crates/mehh-sandbox/src/bridge.rs`, `crates/mehh-sandbox/src/backend/mod.rs`, `crates/mehh-sandbox/src/backend/bwrap.rs`, `crates/mehh-sandbox/src/backend/seatbelt.rs`, `crates/mehh-sandbox/src/backend/windows.rs`, `crates/mehh-coding-agent/src/audit.rs` | `cargo test -p mehh-sandbox; cargo test -p mehh-coding-agent audit` |
 
 ## 5. Sessions, Providers, MCP, Codemode & Agent Core
 

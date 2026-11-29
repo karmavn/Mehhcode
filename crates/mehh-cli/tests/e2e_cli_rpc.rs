@@ -412,3 +412,63 @@ fn e2e_cli_invalid_faux_script_exits_nonzero() {
         "expected MEHH_FAUX_SCRIPT in stderr, got: {stderr}"
     );
 }
+
+#[test]
+fn e2e_cli_sandbox_flags_execute_prompt_and_reject_invalid_policy() {
+    let env = TempEnv::new("cli_sandbox");
+    let ok = env
+        .cmd()
+        .args([
+            "--provider",
+            "faux",
+            "--no-mcp",
+            "--no-session",
+            "--mode",
+            "json",
+            "--sandbox",
+            "read-only",
+            "--sandbox-net",
+            "off",
+            "hello",
+        ])
+        .env("MEHH_FAUX_SCRIPT", r#"[{"text":"sandbox ok"}]"#)
+        .output()
+        .expect("run mehh with --sandbox read-only");
+    assert!(
+        ok.status.success(),
+        "expected success with --sandbox read-only, stderr: {}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&ok.stdout);
+    assert!(
+        stdout.contains("sandbox ok"),
+        "expected faux reply in json output, got: {stdout}"
+    );
+
+    let bad = env
+        .cmd()
+        .args(["--sandbox", "invalid-mode", "-p", "hi"])
+        .output()
+        .expect("run mehh with invalid --sandbox");
+    assert!(
+        !bad.status.success(),
+        "invalid --sandbox policy must fail closed"
+    );
+
+    let conflict = env
+        .cmd()
+        .args([
+            "--sandbox-net",
+            "off",
+            "--sandbox-allow-domain",
+            "api.github.com",
+            "-p",
+            "hi",
+        ])
+        .output()
+        .expect("run mehh with conflicting --sandbox-allow-domain and --sandbox-net off");
+    assert!(
+        !conflict.status.success(),
+        "conflicting --sandbox-allow-domain and --sandbox-net off must fail closed"
+    );
+}

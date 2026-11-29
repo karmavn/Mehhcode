@@ -36,7 +36,7 @@ pub(crate) fn strip_windows_verbatim_prefix(path: &str) -> std::borrow::Cow<'_, 
 /// current process user. On Windows there is no std API for this; without it
 /// `restricted` writes (credentials, permissions) inherit the parent ACL.
 #[cfg(windows)]
-fn restrict_to_current_user_windows(path: &Path) -> anyhow::Result<()> {
+pub(crate) fn restrict_to_current_user_windows(path: &Path) -> anyhow::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Foundation::{CloseHandle, LocalFree, ERROR_SUCCESS, HANDLE};
     use windows_sys::Win32::Security::Authorization::{
@@ -270,6 +270,26 @@ pub struct WebSettings {
     pub timeout_seconds: Option<u64>,
 }
 
+/// Declarative sandbox configuration inside `settings.json`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct SandboxSettings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy: Option<mehh_sandbox::SandboxPolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<mehh_sandbox::NetworkMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_domains: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub writable_roots: Option<Vec<PathBuf>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strict: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redact_secrets: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audit_log: Option<bool>,
+}
+
 /// Application and session settings.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -304,6 +324,8 @@ pub struct Settings {
     pub web: Option<WebSettings>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_retention: Option<mehh_ai::CacheRetention>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox: Option<SandboxSettings>,
 }
 
 impl Settings {
@@ -329,6 +351,47 @@ impl Settings {
         }
         cfg
     }
+
+    /// Resolves effective `mehh_sandbox::SandboxConfig`, clamping untrusted workspaces fail-closed.
+    pub fn to_sandbox_config(&self, cwd: &Path, trusted: bool) -> mehh_sandbox::SandboxConfig {
+        let mut cfg = mehh_sandbox::SandboxConfig::default();
+        if let Some(ref sb) = self.sandbox {
+            if let Some(policy) = sb.policy {
+                cfg.policy = policy;
+            }
+            if let Some(network) = sb.network {
+                cfg.network = network;
+            }
+            if let Some(ref domains) = sb.allowed_domains {
+                cfg.allowed_domains = domains
+                    .iter()
+                    .filter_map(|d| mehh_sandbox::normalize_domain_pattern(d).ok())
+                    .collect();
+            }
+            if let Some(ref roots) = sb.writable_roots {
+                cfg.extra_writable_roots = roots
+                    .iter()
+                    .map(|r| if r.is_relative() { cwd.join(r) } else { r.clone() })
+                    .collect();
+            }
+            if let Some(strict) = sb.strict {
+                cfg.strict = strict;
+            }
+            if let Some(redact) = sb.redact_secrets {
+                cfg.redact_secrets = redact;
+            }
+            if let Some(audit) = sb.audit_log {
+                cfg.audit_log = audit;
+            }
+        }
+        if !trusted {
+            cfg.policy = mehh_sandbox::SandboxPolicy::ReadOnly;
+            cfg.network = mehh_sandbox::NetworkMode::Off;
+            cfg.allowed_domains.clear();
+            cfg.extra_writable_roots.clear();
+        }
+        cfg
+    }
 }
 
 /// Settings loader and merger.
@@ -351,7 +414,7 @@ impl SettingsManager {
     }
 
     /// Loads settings from a specific file path, stripping UTF-8 BOM if present.
-    /// Returns default settings if the file does not exist, or Err on invalid JSON syntax.
+    /// Returns default settings if the file does not exist, or Err on invalid JSON/schema.
     pub fn load_file(path: &Path) -> anyhow::Result<Settings> {
         let content = match std::fs::read_to_string(path) {
             Ok(c) => c,
@@ -367,8 +430,10 @@ impl SettingsManager {
             return Ok(Settings::default());
         }
 
-        serde_json::from_str(clean)
-            .with_context(|| format!("Failed to parse settings JSON: {}", path.display()))
+        let mut parsed: Settings = serde_json::from_str(clean)
+            .with_context(|| format!("Failed to parse settings JSON: {}", path.display()))?;
+        validate_sandbox_settings(&mut parsed, path)?;
+        Ok(parsed)
     }
 
     /// Saves settings to a specific file path, writing pretty UTF-8 JSON without BOM
@@ -409,6 +474,7 @@ impl SettingsManager {
             lead_turns: overlay.lead_turns.or(base.lead_turns),
             web: merge_web_settings(base.web, overlay.web),
             cache_retention: overlay.cache_retention.or(base.cache_retention),
+            sandbox: merge_sandbox_settings(base.sandbox, overlay.sandbox),
         }
     }
 
@@ -448,7 +514,132 @@ impl SettingsManager {
             }
         }
         enforce_web_escalation_guard(&global.web, &mut local.web);
+        let project_cwd = project_path
+            .parent()
+            .and_then(Path::parent)
+            .unwrap_or(project_path);
+        enforce_sandbox_escalation_guard(&global.sandbox, &mut local.sandbox, project_cwd);
         Ok(Self::merge(global, local))
+    }
+}
+
+fn validate_sandbox_settings(settings: &mut Settings, path: &Path) -> anyhow::Result<()> {
+    let Some(ref mut sb) = settings.sandbox else {
+        return Ok(());
+    };
+    if let Some(ref mut domains) = sb.allowed_domains {
+        let mut normalized = Vec::with_capacity(domains.len());
+        for raw in domains.iter() {
+            let clean = mehh_sandbox::normalize_domain_pattern(raw).map_err(|e| {
+                anyhow::anyhow!(
+                    "Invalid sandbox.allowedDomains entry in '{}': {e}",
+                    path.display()
+                )
+            })?;
+            if !normalized.contains(&clean) {
+                normalized.push(clean);
+            }
+        }
+        *domains = normalized;
+    }
+    Ok(())
+}
+
+fn merge_sandbox_settings(
+    base: Option<SandboxSettings>,
+    overlay: Option<SandboxSettings>,
+) -> Option<SandboxSettings> {
+    match (base, overlay) {
+        (None, None) => None,
+        (Some(b), None) => Some(b),
+        (None, Some(o)) => Some(o),
+        (Some(b), Some(o)) => Some(SandboxSettings {
+            policy: o.policy.or(b.policy),
+            network: o.network.or(b.network),
+            allowed_domains: o.allowed_domains.or(b.allowed_domains),
+            writable_roots: o.writable_roots.or(b.writable_roots),
+            strict: o.strict.or(b.strict),
+            redact_secrets: o.redact_secrets.or(b.redact_secrets),
+            audit_log: o.audit_log.or(b.audit_log),
+        }),
+    }
+}
+
+fn resolve_normalized_root(raw: &Path, project_cwd: &Path) -> PathBuf {
+    let anchored = if raw.is_relative() {
+        project_cwd.join(raw)
+    } else {
+        raw.to_path_buf()
+    };
+    let canon = mehh_tools::core::context::canonicalize_lossy(&anchored);
+    mehh_tools::core::context::normalize_path_for_comparison(&canon)
+}
+
+fn enforce_sandbox_escalation_guard(
+    global: &Option<SandboxSettings>,
+    local: &mut Option<SandboxSettings>,
+    project_cwd: &Path,
+) {
+    let Some(ref mut proj) = local else {
+        return;
+    };
+    let g = global.as_ref();
+    let baseline_policy = g
+        .and_then(|s| s.policy)
+        .unwrap_or(mehh_sandbox::SandboxPolicy::WorkspaceWrite);
+    if let Some(proj_policy) = proj.policy {
+        if proj_policy.strictness_rank() > baseline_policy.strictness_rank() {
+            proj.policy = None;
+        }
+    }
+    let baseline_net = g
+        .and_then(|s| s.network)
+        .unwrap_or(mehh_sandbox::NetworkMode::Off);
+    if let Some(proj_net) = proj.network {
+        if proj_net.strictness_rank() > baseline_net.strictness_rank() {
+            proj.network = None;
+        }
+    }
+    if g.and_then(|s| s.strict).unwrap_or(false) && proj.strict == Some(false) {
+        proj.strict = None;
+    }
+    if g.and_then(|s| s.redact_secrets).unwrap_or(true) && proj.redact_secrets == Some(false) {
+        proj.redact_secrets = None;
+    }
+    if g.and_then(|s| s.audit_log).unwrap_or(true) && proj.audit_log == Some(false) {
+        proj.audit_log = None;
+    }
+    if baseline_net != mehh_sandbox::NetworkMode::Full {
+        if let Some(ref mut proj_domains) = proj.allowed_domains {
+            if !proj_domains.is_empty() {
+                let g_domains = g.and_then(|s| s.allowed_domains.as_deref()).unwrap_or(&[]);
+                let intersected =
+                    mehh_sandbox::intersect_domain_allowlists(g_domains, proj_domains);
+                if intersected.is_empty() {
+                    // Reject unapproved/disjoint project escalation by neutralizing it to None
+                    // so global domains are preserved; explicit `[]` stays `Some([])` to tighten.
+                    proj.allowed_domains = None;
+                } else {
+                    *proj_domains = intersected;
+                }
+            }
+        }
+    }
+    if let Some(ref mut proj_roots) = proj.writable_roots {
+        if !proj_roots.is_empty() {
+            let g_roots = g.and_then(|s| s.writable_roots.as_deref()).unwrap_or(&[]);
+            let norm_g: Vec<PathBuf> = g_roots
+                .iter()
+                .map(|gr| resolve_normalized_root(gr, project_cwd))
+                .collect();
+            proj_roots.retain(|pr| {
+                let norm_pr = resolve_normalized_root(pr, project_cwd);
+                norm_g.iter().any(|gr| norm_pr.starts_with(gr))
+            });
+            if proj_roots.is_empty() {
+                proj.writable_roots = None;
+            }
+        }
     }
 }
 
@@ -541,6 +732,7 @@ mod tests {
             lead_turns: None,
             web: None,
             cache_retention: None,
+            sandbox: None,
         };
 
         SettingsManager::save_file(&file_path, &settings).unwrap();
@@ -570,6 +762,7 @@ mod tests {
             lead_turns: Some(2),
             web: None,
             cache_retention: None,
+            sandbox: None,
         };
 
         let overlay = Settings {
@@ -588,6 +781,7 @@ mod tests {
             lead_turns: None,
             web: None,
             cache_retention: None,
+            sandbox: None,
         };
 
         let merged = SettingsManager::merge(base, overlay);
@@ -892,5 +1086,114 @@ mod tests {
             override_short.cache_retention,
             Some(mehh_ai::CacheRetention::Short)
         );
+    }
+
+    #[test]
+    fn sandbox_settings_roundtrips_validates_domains_and_enforces_escalation_guard() {
+        let dir = crate::TempTestDir::new("sandbox_settings_guard");
+        let global = dir.path().join("global.json");
+        let project = dir.path().join("project.json");
+
+        std::fs::write(
+            &global,
+            r#"{
+                "sandbox": {
+                    "policy": "workspace_write",
+                    "network": "allowlist",
+                    "allowedDomains": ["API.GitHub.com"],
+                    "strict": true,
+                    "redactSecrets": true,
+                    "auditLog": true
+                }
+            }"#,
+        )
+        .unwrap();
+
+        // Project attempts to relax policy to full_access, network to full, disable strict/redact/audit,
+        // and smuggle an unapproved domain.
+        std::fs::write(
+            &project,
+            r#"{
+                "sandbox": {
+                    "policy": "full_access",
+                    "network": "full",
+                    "allowedDomains": ["api.github.com", "evil.example"],
+                    "strict": false,
+                    "redactSecrets": false,
+                    "auditLog": false
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let merged = SettingsManager::try_load_from_paths(&global, &project, true).unwrap();
+        let cfg = merged.to_sandbox_config(dir.path(), true);
+        assert_eq!(cfg.policy, mehh_sandbox::SandboxPolicy::WorkspaceWrite);
+        assert_eq!(cfg.network, mehh_sandbox::NetworkMode::Allowlist);
+        assert_eq!(cfg.allowed_domains, vec!["api.github.com"]);
+        assert!(cfg.strict);
+        assert!(cfg.redact_secrets);
+        assert!(cfg.audit_log);
+
+        // Untrusted workspace clamps even global settings down to ReadOnly + Network Off
+        let untrusted_cfg = merged.to_sandbox_config(dir.path(), false);
+        assert_eq!(untrusted_cfg.policy, mehh_sandbox::SandboxPolicy::ReadOnly);
+        assert_eq!(untrusted_cfg.network, mehh_sandbox::NetworkMode::Off);
+        assert!(untrusted_cfg.allowed_domains.is_empty());
+
+        // Malformed allowedDomains fails closed on load
+        std::fs::write(
+            &project,
+            r#"{"sandbox":{"allowedDomains":["http://127.0.0.1/admin"]}}"#,
+        )
+        .unwrap();
+        assert!(SettingsManager::try_load_from_paths(&global, &project, true).is_err());
+
+        // Disjoint/rejected project allowedDomains preserves global allowlist instead of wiping it;
+        // explicit empty [] tightens to empty.
+        let root_a = dir.path().join("allowed_extra");
+        let root_b = dir.path().join("other_dir");
+        std::fs::create_dir_all(&root_a).unwrap();
+        std::fs::create_dir_all(&root_b).unwrap();
+        std::fs::write(
+            &global,
+            serde_json::to_string(&serde_json::json!({
+                "sandbox": {
+                    "network": "allowlist",
+                    "allowedDomains": ["api.github.com"],
+                    "writableRoots": ["allowed_extra"]
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            &project,
+            serde_json::to_string(&serde_json::json!({
+                "sandbox": {
+                    "allowedDomains": ["evil.example"],
+                    "writableRoots": ["other_dir"]
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let preserved = SettingsManager::try_load_from_paths(&global, &project, true).unwrap();
+        let preserved_cfg = preserved.to_sandbox_config(dir.path(), true);
+        assert_eq!(preserved_cfg.allowed_domains, vec!["api.github.com"]);
+        assert_eq!(
+            preserved_cfg.extra_writable_roots,
+            vec![dir.path().join("allowed_extra")]
+        );
+
+        std::fs::write(
+            &project,
+            r#"{"sandbox":{"allowedDomains":[],"writableRoots":[]}}"#,
+        )
+        .unwrap();
+        let tightened = SettingsManager::try_load_from_paths(&global, &project, true).unwrap();
+        let tightened_cfg = tightened.to_sandbox_config(dir.path(), true);
+        assert!(tightened_cfg.allowed_domains.is_empty());
+        assert!(tightened_cfg.extra_writable_roots.is_empty());
     }
 }

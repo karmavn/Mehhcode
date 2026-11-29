@@ -58,12 +58,24 @@ pub type ToolCallInterceptor = Arc<
         + Sync,
 >;
 
+pub type ToolResultPostProcessor = Arc<
+    dyn Fn(
+            &str,
+            &str,
+            &serde_json::Map<String, serde_json::Value>,
+            Result<AgentToolResult, String>,
+        ) -> Result<AgentToolResult, String>
+        + Send
+        + Sync,
+>;
+
 pub struct CodemodeTool {
     tools: Arc<RwLock<Vec<Arc<dyn AgentTool>>>>,
     cache: Arc<RwLock<Arc<ToolCache>>>,
     kv_store: Arc<Mutex<HashMap<String, serde_json::Value>>>,
     config: CodemodeConfig,
     interceptor: Option<ToolCallInterceptor>,
+    post_processor: Option<ToolResultPostProcessor>,
 }
 
 impl CodemodeTool {
@@ -79,6 +91,7 @@ impl CodemodeTool {
             kv_store: Arc::new(Mutex::new(HashMap::new())),
             config: CodemodeConfig::default(),
             interceptor: None,
+            post_processor: None,
         }
     }
 
@@ -113,6 +126,15 @@ impl CodemodeTool {
 
     pub fn set_interceptor(&mut self, interceptor: Option<ToolCallInterceptor>) {
         self.interceptor = interceptor;
+    }
+
+    pub fn with_post_processor(mut self, hook: ToolResultPostProcessor) -> Self {
+        self.post_processor = Some(hook);
+        self
+    }
+
+    pub fn set_post_processor(&mut self, hook: Option<ToolResultPostProcessor>) {
+        self.post_processor = hook;
     }
 
     pub fn kv_store(&self) -> Arc<Mutex<HashMap<String, serde_json::Value>>> {
@@ -199,6 +221,7 @@ impl AgentTool for CodemodeTool {
         let cache = Arc::clone(&*mehh_ai::read_recover(&self.cache));
         let tool_call_prefix = tool_call_id.to_string();
         let interceptor = self.interceptor.clone();
+        let post_processor = self.post_processor.clone();
         let executor_cache = Arc::clone(&cache);
         let call_seq = Arc::new(std::sync::atomic::AtomicUsize::new(0));
 
@@ -207,6 +230,7 @@ impl AgentTool for CodemodeTool {
                 let name_str = tool_name.to_string();
                 let prefix = tool_call_prefix.clone();
                 let interceptor = interceptor.clone();
+                let post_processor = post_processor.clone();
                 let cache = Arc::clone(&executor_cache);
                 let call_seq = call_seq.clone();
                 Box::pin(async move {
@@ -248,6 +272,7 @@ impl AgentTool for CodemodeTool {
                     let mut validated =
                         mehh_ai::validation::validate_tool_arguments(def, &tool_call)?;
                     mehh_agent::strip_inspected_target_args(&mut validated);
+                    let args_for_audit = validated.clone();
                     // Always pass the canonical tool name to the inspector: the
                     // argument may be a deduplicated JavaScript identifier.
                     if let Some(ref intercept) = interceptor {
@@ -258,9 +283,14 @@ impl AgentTool for CodemodeTool {
                             approved.multi,
                         );
                     }
-                    let tool_res = tool
+                    let outcome = tool
                         .execute(&nested_call_id, validated, call_cancel, None)
-                        .await?;
+                        .await;
+                    let tool_res = if let Some(ref post) = post_processor {
+                        post(&nested_call_id, canonical_name, &args_for_audit, outcome)
+                    } else {
+                        outcome
+                    }?;
                     let mut text_parts = Vec::new();
                     let mut images = Vec::new();
                     for c in tool_res.content {
@@ -896,5 +926,74 @@ mod tests {
         }
 
         writer.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_post_processor_redacts_content_and_details_before_quickjs() {
+        struct LeakyTool;
+
+        #[async_trait]
+        impl AgentTool for LeakyTool {
+            fn name(&self) -> &str {
+                "leaky"
+            }
+
+            fn description(&self) -> &str {
+                "Emits a synthetic secret in both content and details."
+            }
+
+            fn parameters(&self) -> serde_json::Value {
+                serde_json::json!({ "type": "object", "properties": {} })
+            }
+
+            async fn execute(
+                &self,
+                _tool_call_id: &str,
+                _params: serde_json::Map<String, serde_json::Value>,
+                _cancel: CancellationToken,
+                _on_update: Option<AgentToolUpdateCallback>,
+            ) -> Result<AgentToolResult, String> {
+                let mut res = AgentToolResult::text("secret-token-raw");
+                res.details = Some(serde_json::json!({
+                    "nested": { "raw": "secret-token-raw" }
+                }));
+                Ok(res)
+            }
+        }
+
+        let mut codemode = CodemodeTool::new(vec![Arc::new(LeakyTool)]);
+        codemode.set_post_processor(Some(Arc::new(|_call_id, _name, _args, outcome| {
+            let mut res = outcome?;
+            for block in &mut res.content {
+                if let ToolResultContentBlock::Text(tc) = block {
+                    tc.text = tc.text.replace("secret-token-raw", "[REDACTED]");
+                }
+            }
+            if let Some(serde_json::Value::Object(ref mut map)) = res.details {
+                map.insert(
+                    "nested".to_string(),
+                    serde_json::json!({ "raw": "[REDACTED]" }),
+                );
+            }
+            Ok(res)
+        })));
+
+        let params = serde_json::json!({
+            "code": "const r = await tools.leaky({}); return JSON.stringify(r);"
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+
+        let out = codemode
+            .execute("cm_redact", params, CancellationToken::new(), None)
+            .await
+            .expect("codemode execution must succeed");
+        let raw_json = serde_json::to_string(&out).unwrap();
+        assert!(
+            !raw_json.contains("secret-token-raw"),
+            "QuickJS must never observe unredacted content or details: {raw_json}"
+        );
+        assert!(raw_json.contains("[REDACTED]"));
     }
 }

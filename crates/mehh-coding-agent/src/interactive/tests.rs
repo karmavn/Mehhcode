@@ -2226,7 +2226,7 @@ async fn settings_command_cycles_and_sets_cache_retention_without_shifting_exist
         "existing row indices must stay unchanged before appending cache_retention"
     );
     assert_eq!(
-        sl.items.last().map(|i| i.id.as_str()),
+        sl.items.get(7).map(|i| i.id.as_str()),
         Some("cache_retention")
     );
 
@@ -2238,7 +2238,7 @@ async fn settings_command_cycles_and_sets_cache_retention_without_shifting_exist
     assert_eq!(
         build_settings_list(&snap)
             .items
-            .last()
+            .get(7)
             .map(|i| i.current_value.as_str()),
         Some("long")
     );
@@ -7324,5 +7324,247 @@ fn apply_agent_event_formats_apply_patch_and_undo_edit_args_summary() {
             "<invalid undo_edit args>",
             "<invalid undo_edit args>",
         ]
+    );
+}
+
+#[test]
+fn sandbox_tui_footer_badge_fits_without_overflow_at_60x20_and_120x30() {
+    let mut session = make_test_session();
+    let state = make_test_state();
+    let editor = Editor::new();
+
+    for (w, h) in [(60usize, 20usize), (120usize, 30usize)] {
+        let frame = render_interactive_frame(&state, &editor, &session, w, h);
+        assert_eq!(frame.len(), h, "frame height mismatch for {w}x{h}");
+        for line in &frame {
+            assert!(
+                mehh_tui::visible_width(&mehh_tui::strip_ansi(line)) <= w,
+                "line exceeded {w} cols: {:?}",
+                mehh_tui::strip_ansi(line)
+            );
+        }
+        let mut term = mehh_tui::MockTerminal::new(w as u16, h as u16);
+        let mut renderer = mehh_tui::TuiRenderer::new();
+        renderer.render_frame(&mut term, frame, false).unwrap();
+    }
+
+    // Wide viewport includes the clickable sandbox badge, updating when net allowlist is active.
+    let frame_wide = render_interactive_frame(&state, &editor, &session, 120, 30);
+    assert!(
+        frame_wide
+            .iter()
+            .any(|l| mehh_tui::strip_ansi(l).contains("[sb:ws]")),
+        "expected [sb:ws] badge on 120x30 footer"
+    );
+
+    let _ = session.allow_session_domain("api.github.com").unwrap();
+    let state_after = make_test_state();
+    let _ = render_interactive_frame(&state_after, &editor, &session, 120, 30);
+    let _ = find_click_pos(&state_after, |a| matches!(a, ClickAction::OpenSandboxStatus));
+}
+
+#[tokio::test]
+async fn sandbox_command_and_settings_rows_preserve_indices_and_enforce_trust() {
+    let _env_lock = crate::ENV_MUTEX.lock().await;
+    let dir = crate::TempTestDir::new("sandbox_tui");
+    struct HomeGuard(Option<std::ffi::OsString>, Option<std::ffi::OsString>);
+    impl Drop for HomeGuard {
+        fn drop(&mut self) {
+            unsafe {
+                match self.0.take() {
+                    Some(v) => std::env::set_var("USERPROFILE", v),
+                    None => std::env::remove_var("USERPROFILE"),
+                }
+                match self.1.take() {
+                    Some(v) => std::env::set_var("HOME", v),
+                    None => std::env::remove_var("HOME"),
+                }
+            }
+        }
+    }
+    let _home = HomeGuard(std::env::var_os("USERPROFILE"), std::env::var_os("HOME"));
+    unsafe {
+        std::env::set_var("USERPROFILE", dir.path());
+        std::env::set_var("HOME", dir.path());
+    }
+
+    let mut session = AgentSession::new_with_trust(
+        dir.path().to_path_buf(),
+        mehh_ai::faux_model(),
+        Arc::new(mehh_ai::FauxProvider::new()),
+        SessionManager::in_memory(dir.path()),
+        Settings::default(),
+        true,
+    );
+    let mut state = make_test_state();
+
+    handle_slash_command("/sandbox status", &mut session, &mut state, None, false).await;
+    let status_out = match state.items.last() {
+        Some(TranscriptItem::System(s)) => s.clone(),
+        other => panic!("expected system status output, got {other:?}"),
+    };
+    assert!(status_out.contains("Sandbox Status:"));
+    assert!(status_out.contains("Policy: workspace_write"));
+
+    handle_slash_command("/sandbox policy read-only", &mut session, &mut state, None, false).await;
+    assert_eq!(
+        session.sandbox_config_snapshot().policy,
+        mehh_sandbox::SandboxPolicy::ReadOnly
+    );
+    handle_slash_command("/sandbox allow api.github.com", &mut session, &mut state, None, false).await;
+    assert_eq!(
+        session.sandbox_config_snapshot().allowed_domains,
+        vec!["api.github.com".to_string()]
+    );
+    let ro_net_frame = render_interactive_frame(&state, &Editor::new(), &session, 120, 30);
+    assert!(
+        ro_net_frame
+            .iter()
+            .any(|l| mehh_tui::strip_ansi(l).contains("[sb:ro+net]")),
+        "expected [sb:ro+net] badge when ReadOnly + Allowlist active"
+    );
+    let deny_plan =
+        commands::slash_argument_candidates("/sandbox", " deny api", 17, Some(&session), None)
+            .expect("deny autocomplete must suggest active domains");
+    assert!(
+        deny_plan
+            .candidates
+            .iter()
+            .any(|it| it.id == "api.github.com"),
+        "expected api.github.com in /sandbox deny suggestions"
+    );
+    // Cycling sandbox_policy via Settings overlay must not persist transient session network promotion.
+    let saved_settings_path = dir.path().join("settings.json");
+    state.settings_file = Some(saved_settings_path.clone());
+    events::cycle_active_setting_and_refresh("sandbox_policy", true, &mut session, &mut state)
+        .await;
+    let persisted = std::fs::read_to_string(&saved_settings_path).unwrap_or_default();
+    assert!(
+        !persisted.contains("allowlist"),
+        "transient /sandbox allow promotion must not leak into saved settings: {persisted}"
+    );
+    handle_slash_command("/sandbox deny api.github.com", &mut session, &mut state, None, false).await;
+    assert!(session.sandbox_config_snapshot().allowed_domains.is_empty());
+    assert_eq!(
+        session.sandbox_config_snapshot().network,
+        mehh_sandbox::NetworkMode::Off,
+        "denying last auto-promoted domain must restore NetworkMode::Off"
+    );
+    handle_slash_command("/sandbox strict on", &mut session, &mut state, None, false).await;
+    assert!(session.sandbox_config_snapshot().strict);
+    handle_slash_command("/sandbox audit", &mut session, &mut state, None, false).await;
+    let audit_out = match state.items.last() {
+        Some(TranscriptItem::System(s)) => s.clone(),
+        other => panic!("expected audit output, got {other:?}"),
+    };
+    assert!(audit_out.contains("Security Audit:"));
+
+    // Settings rows: 0..7 unchanged (theme at 3, steering_mode at 5); sandbox appended at 8..10.
+    let list = build_settings_list(&session.settings);
+    let items = &list.items;
+    assert_eq!(items.len(), 11);
+    assert_eq!(items[3].id, "theme");
+    assert_eq!(items[5].id, "steering_mode");
+    assert_eq!(items[8].id, "sandbox_policy");
+    assert_eq!(items[9].id, "sandbox_network");
+    assert_eq!(items[10].id, "sandbox_strict");
+
+    // copy_toggle updates only the targeted sandbox subfield while preserving domains/roots.
+    let mut target = Settings {
+        sandbox: Some(crate::settings::SandboxSettings {
+            policy: Some(mehh_sandbox::SandboxPolicy::ReadOnly),
+            allowed_domains: Some(vec!["crates.io".to_string()]),
+            writable_roots: Some(vec![dir.path().join("extra")]),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let source = Settings {
+        sandbox: Some(crate::settings::SandboxSettings {
+            policy: Some(mehh_sandbox::SandboxPolicy::WorkspaceWrite),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    copy_toggle(&mut target, &source, "sandbox_policy");
+    let target_sb = target.sandbox.unwrap();
+    assert_eq!(target_sb.policy, Some(mehh_sandbox::SandboxPolicy::WorkspaceWrite));
+    assert_eq!(target_sb.allowed_domains, Some(vec!["crates.io".to_string()]));
+    assert_eq!(target_sb.writable_roots, Some(vec![dir.path().join("extra")]));
+
+    // Untrusted session refuses relaxing sandbox via /sandbox.
+    let mut untrusted = AgentSession::new_with_trust(
+        dir.path().to_path_buf(),
+        mehh_ai::faux_model(),
+        Arc::new(mehh_ai::FauxProvider::new()),
+        SessionManager::in_memory(dir.path()),
+        Settings::default(),
+        false,
+    );
+    let mut u_state = make_test_state();
+    handle_slash_command("/sandbox policy full-access", &mut untrusted, &mut u_state, None, false).await;
+    assert_eq!(
+        untrusted.sandbox_config_snapshot().policy,
+        mehh_sandbox::SandboxPolicy::ReadOnly
+    );
+    handle_slash_command("/sandbox net full", &mut untrusted, &mut u_state, None, false).await;
+    assert_eq!(
+        untrusted.sandbox_config_snapshot().network,
+        mehh_sandbox::NetworkMode::Off
+    );
+
+    // ToolExecutionEnd surfaces structured remediationHint within 8-line preview cap.
+    apply_agent_event(
+        &mut state,
+        &AgentEvent::ToolExecutionStart {
+            tool_call_id: "tc-sb-1".into(),
+            tool_name: "bash".into(),
+            args: serde_json::json!({ "command": "curl https://evil.example" })
+                .as_object()
+                .unwrap()
+                .clone(),
+        },
+    );
+    let mut res = mehh_agent::AgentToolResult::text(
+        (1..=12).map(|i| format!("line {i}")).collect::<Vec<_>>().join("\n"),
+    );
+    res.is_error = Some(true);
+    res.details = Some(serde_json::json!({
+        "sandbox": {
+            "violation": {
+                "kind": "network_blocked",
+                "summary": "Outbound host blocked",
+                "blockedHosts": ["evil.example"],
+                "remediationHint": "Run `/sandbox allow evil.example` to permit temporary access."
+            }
+        }
+    }));
+    apply_agent_event(
+        &mut state,
+        &AgentEvent::ToolExecutionEnd {
+            tool_call_id: "tc-sb-1".into(),
+            tool_name: "bash".into(),
+            result: res,
+            is_error: true,
+            duration_ms: Some(10),
+        },
+    );
+    let preview = state
+        .items
+        .iter()
+        .rev()
+        .find_map(|it| match it {
+            TranscriptItem::ToolCall { id, output_preview, .. } if id == "tc-sb-1" => {
+                Some(output_preview.clone())
+            }
+            _ => None,
+        })
+        .expect("recorded ToolCall item");
+    assert!(preview.len() <= 8, "preview must stay capped at 8 lines: {preview:?}");
+    assert!(
+        preview
+            .iter()
+            .any(|l| l.contains("/sandbox allow evil.example")),
+        "expected remediationHint in output_preview: {preview:?}"
     );
 }

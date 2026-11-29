@@ -31,13 +31,14 @@ use settings_ui::{
 };
 
 #[cfg(test)]
-pub(super) use autocomplete::update_autocomplete_with_cwd;
+pub(super) use autocomplete::{slash_argument_candidates, update_autocomplete_with_cwd};
 pub(super) use autocomplete::update_autocomplete_with_context;
 
 const BUILTIN_SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/connect", "Connect a provider (OAuth, API key, or custom endpoint)"),
     ("/settings", "Open settings panel (or filter/set: /settings <query|key val>)"),
     ("/mode", "Pick permission mode (chat / approve / smart_approve / auto)"),
+    ("/sandbox", "Inspect or configure sandbox policy, network allowlist, and audit log"),
     ("/model", "Switch active model"),
     ("/thinking", "Set thinking effort (off / low / medium / high)"),
     ("/theme", "Pick color theme with live preview"),
@@ -74,6 +75,57 @@ pub fn builtin_slash_commands() -> Vec<SelectItem> {
         .iter()
         .map(|&(name, desc)| SelectItem::new(name, name).with_description(desc))
         .collect()
+}
+
+pub(super) fn format_sandbox_status(session: &AgentSession) -> String {
+    let cfg = session.sandbox_config_snapshot();
+    let status = mehh_sandbox::probe_status_for_config(cfg.policy);
+    let backend_name = status.backend_name().unwrap_or("none");
+    let status_detail = match &status {
+        mehh_sandbox::SandboxStatus::Active { .. } => "active".to_string(),
+        mehh_sandbox::SandboxStatus::Partial { limitation, .. } => {
+            format!("partial: {limitation}")
+        }
+        mehh_sandbox::SandboxStatus::Degraded { reason } => format!("degraded: {reason}"),
+    };
+    let stats = session.audit_log.stats();
+    let domains = if cfg.allowed_domains.is_empty() {
+        "(none)".to_string()
+    } else {
+        cfg.allowed_domains.join(", ")
+    };
+    let roots = if cfg.extra_writable_roots.is_empty() {
+        "(cwd only)".to_string()
+    } else {
+        cfg.extra_writable_roots
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let log_path = stats
+        .log_path
+        .as_ref()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "(disabled)".to_string());
+    format!(
+        "Sandbox Status:\n  Policy: {}\n  Trusted workspace: {}\n  Backend: {} ({})\n  Network: {} (domains: {})\n  Writable roots: {}\n  Strict: {} | Secret redaction: {} | Audit log: {}\n  Audit stats: {} events, {} blocked, {} violations, {} redacted ({})",
+        cfg.policy,
+        session.trusted,
+        backend_name,
+        status_detail,
+        cfg.network,
+        domains,
+        roots,
+        cfg.strict,
+        cfg.redact_secrets,
+        cfg.audit_log,
+        stats.total_events,
+        stats.blocked_count,
+        stats.violation_count,
+        stats.redaction_count,
+        log_path,
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -366,6 +418,7 @@ Commands:
   Settings & Model:
     /settings [query | key value]  Open settings panel, filter, or set value
     /mode [mode]                   Pick permission mode (smart_approve / approve / auto / chat)
+    /sandbox [subcommand]          Inspect or change sandbox policy, network, domains, and audit
     /model [model_id]              Switch active model (or open picker)
     /thinking [off|low|med|high]   Set thinking effort (or open picker)
     /theme [name]                  Pick color theme (or open live preview)
@@ -466,12 +519,100 @@ Keybindings:
             }
             SlashCommandOutcome::Handled
         }
+        "/sandbox" => {
+            let parts: Vec<&str> = full_arg
+                .map(|s| s.split_whitespace().collect())
+                .unwrap_or_default();
+            let msg = match parts.as_slice() {
+                [] | ["status"] => format_sandbox_status(session),
+                ["policy", val] => match val.parse::<mehh_sandbox::SandboxPolicy>() {
+                    Ok(policy) => match session.set_sandbox_policy_setting(policy) {
+                        Ok(()) => format!("Sandbox policy set to: {policy}"),
+                        Err(e) => e.to_string(),
+                    },
+                    Err(e) => e.to_string(),
+                },
+                ["net" | "network", val] => match val.parse::<mehh_sandbox::NetworkMode>() {
+                    Ok(net) => match session.set_sandbox_network_setting(net) {
+                        Ok(()) => format!("Sandbox network mode set to: {net}"),
+                        Err(e) => e.to_string(),
+                    },
+                    Err(e) => e.to_string(),
+                },
+                ["allow", dom] => match session.allow_session_domain(dom) {
+                    Ok(clean) => {
+                        let net = session.sandbox_config_snapshot().network;
+                        format!(
+                            "Allowed egress domain for this session: {clean} (network mode: {net})"
+                        )
+                    }
+                    Err(e) => e.to_string(),
+                },
+                ["deny", dom] => match session.deny_session_domain(dom) {
+                    Ok(true) => format!("Removed domain from session allowlist: {dom}"),
+                    Ok(false) => format!("Domain was not in active allowlist: {dom}"),
+                    Err(e) => e.to_string(),
+                },
+                ["strict", val] => {
+                    match settings_ui::parse_bool_toggle(
+                        val,
+                        &["on", "true", "yes", "1"],
+                        &["off", "false", "no", "0"],
+                        "on, off",
+                    ) {
+                        Ok(strict) => {
+                            session.set_sandbox_strict_setting(strict);
+                            format!(
+                                "Sandbox strict mode set to: {}",
+                                if strict { "on" } else { "off" }
+                            )
+                        }
+                        Err(e) => e.to_string(),
+                    }
+                }
+                ["audit"] => {
+                    let stats = session.audit_log.stats();
+                    let recent = session.audit_log.recent_entries(10);
+                    let mut lines = vec![format!(
+                        "Security Audit: {} events ({} blocked, {} violations, {} redacted){}",
+                        stats.total_events,
+                        stats.blocked_count,
+                        stats.violation_count,
+                        stats.redaction_count,
+                        if stats.capped { " [log capped at 10 MiB]" } else { "" }
+                    )];
+                    if let Some(ref p) = stats.log_path {
+                        lines.push(format!("Log file: {}", p.display()));
+                    }
+                    if recent.is_empty() {
+                        lines.push("No audit entries recorded in this session yet.".to_string());
+                    } else {
+                        for entry in recent {
+                            lines.push(format!(
+                                "  [{:?}] {} ({}) — {} [policy={}, redacted={}]",
+                                entry.decision,
+                                entry.tool_name,
+                                entry.tool_call_id,
+                                entry.target_summary,
+                                entry.sandbox_policy,
+                                entry.secrets_redacted
+                            ));
+                        }
+                    }
+                    lines.join("\n")
+                }
+                _ => "Usage: /sandbox [status | policy <read-only|workspace-write|full-access> | net <off|allowlist|full> | allow <domain> | deny <domain> | strict <on|off> | audit]".to_string(),
+            };
+            state.items.push(TranscriptItem::System(msg));
+            SlashCommandOutcome::Handled
+        }
         "/new" => {
             session.clear_queues();
             match session.session_mut().new_session() {
                 Ok(()) => {
                     session.todo_state.write().await.clear();
                     session.undo_store.clear();
+                    session.on_session_switched();
                     state.items.clear();
                     state.reset_transcript_metadata();
                     state.items.push(TranscriptItem::System(format!(
@@ -1002,6 +1143,7 @@ Keybindings:
                     Ok(new_session) => {
                         let new_id = new_session.session_id().to_string();
                         session.session = new_session;
+                        session.on_session_switched();
                         super::state::sync_state_from_session(state, session);
                         state.items.push(TranscriptItem::System(format!(
                             "Forked session into {new_id}"
@@ -1019,6 +1161,7 @@ Keybindings:
                 Ok(new_session) => {
                     let new_id = new_session.session_id().to_string();
                     session.session = new_session;
+                    session.on_session_switched();
                     super::state::sync_state_from_session(state, session);
                     state.items.push(TranscriptItem::System(format!(
                         "Cloned session into {new_id}"
@@ -1353,6 +1496,7 @@ Keybindings:
                             session.clear_queues();
                             session.todo_state.write().await.clear();
                             session.undo_store.clear();
+                            session.on_session_switched();
                             super::state::sync_state_from_session(state, session);
                             state.items.push(TranscriptItem::System(format!(
                                 "Imported session {id} from {display_path}"

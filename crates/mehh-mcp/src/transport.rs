@@ -8,8 +8,8 @@ use std::time::Duration;
 use anyhow::Context;
 use async_trait::async_trait;
 use futures::StreamExt;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStdout, Command};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, Command};
 use tokio::sync::{mpsc, Mutex, RwLock};
 
 use crate::jsonrpc::JsonRpcMessage;
@@ -598,15 +598,99 @@ fn build_stdio_command(command: &str, args: &[String], env: &HashMap<String, Str
 pub struct StdioTransport {
     stdin_tx: std::sync::Mutex<Option<mpsc::Sender<StdinWriteMsg>>>,
     writer_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
-    stdout: Mutex<Option<BufReader<ChildStdout>>>,
+    stdout: Mutex<Option<BufReader<Box<dyn AsyncRead + Unpin + Send>>>>,
     child: Mutex<Option<Child>>,
     #[cfg(any(unix, windows))]
     process_tree: std::sync::Mutex<Option<ProcessTreeGuard>>,
+    #[cfg(windows)]
+    sandboxed_child: std::sync::Mutex<Option<Arc<mehh_sandbox::backend::windows::WindowsSandboxedChild>>>,
+    proxy_guard: std::sync::Mutex<Option<mehh_sandbox::SandboxNetworkProxy>>,
     stderr_tail: Arc<Mutex<VecDeque<u8>>>,
     stderr_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     max_message_bytes: usize,
     closed: AtomicBool,
     closed_token: tokio_util::sync::CancellationToken,
+}
+
+#[cfg(windows)]
+fn build_windows_raw_stdio_cmdline(
+    command: &str,
+    args: &[String],
+    env: &HashMap<String, String>,
+) -> anyhow::Result<(String, Vec<String>, Option<String>)> {
+    let resolved = resolve_windows_command(command, env);
+    let ext = resolved
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase());
+    if matches!(ext.as_deref(), Some("cmd" | "bat")) {
+        let cmd_exe = std::env::var("SystemRoot")
+            .map(|r| format!("{r}\\System32\\cmd.exe"))
+            .unwrap_or_else(|_| "cmd.exe".to_string());
+        let resolved_str = resolved.to_string_lossy();
+        let mut parts = Vec::with_capacity(args.len() + 1);
+        parts.push(quote_cmd_arg(&resolved_str)?);
+        for arg in args {
+            parts.push(quote_cmd_arg(arg)?);
+        }
+        let inner = parts.join(" ");
+        let raw_cmdline = format!("\"{cmd_exe}\" /d /s /c \"{inner}\"");
+        Ok((cmd_exe, Vec::new(), Some(raw_cmdline)))
+    } else {
+        Ok((
+            resolved.to_string_lossy().into_owned(),
+            args.to_vec(),
+            None,
+        ))
+    }
+}
+
+fn mcp_sandbox_cwd(cwd: Option<&Path>) -> std::path::PathBuf {
+    match cwd {
+        Some(c) => c.to_path_buf(),
+        None => {
+            let dir = std::env::temp_dir().join("mehh-mcp-cwd");
+            let _ = std::fs::create_dir_all(&dir);
+            dir
+        }
+    }
+}
+
+fn build_mcp_sandbox_plan(
+    cfg: &mehh_sandbox::SandboxConfig,
+    cwd: &Path,
+    proxy: Option<&mehh_sandbox::SandboxNetworkProxy>,
+) -> mehh_sandbox::SandboxPlan {
+    let mut plan = mehh_sandbox::SandboxPlan::new(cfg.policy, cwd);
+    let eff_net = if cfg.policy == mehh_sandbox::SandboxPolicy::DangerFullAccess {
+        mehh_sandbox::NetworkMode::Full
+    } else {
+        cfg.network
+    };
+    plan.network_mode = eff_net;
+    plan.network = eff_net == mehh_sandbox::NetworkMode::Full;
+    plan.allowed_domains = cfg.allowed_domains.clone();
+    plan.extra_writable_roots = cfg.extra_writable_roots.clone();
+    plan.strict = cfg.strict;
+    plan.backend = cfg.backend;
+    if let Some(p) = proxy {
+        if let Some(addr) = p.bind_addr() {
+            plan.proxy_port = Some(addr.port());
+            plan.extra_env = p.proxy_env_vars();
+        }
+        if let Some(uds) = p.uds_path() {
+            plan.proxy_uds_path = Some(uds.to_path_buf());
+            plan.bridge_exe = std::env::current_exe().ok();
+        }
+    }
+    #[cfg(target_os = "macos")]
+    if cfg.policy == mehh_sandbox::SandboxPolicy::WorkspaceWrite
+        && !plan.extra_env.iter().any(|(k, _)| k == "TMPDIR")
+    {
+        plan.extra_env
+            .push(("TMPDIR".to_string(), "/private/tmp".to_string()));
+    }
+    plan
 }
 
 impl StdioTransport {
@@ -616,6 +700,229 @@ impl StdioTransport {
         args: &[String],
         env: &HashMap<String, String>,
         cwd: Option<&Path>,
+    ) -> anyhow::Result<Self> {
+        Self::spawn_tokio_inner(command, args, env, cwd, &[], None, None)
+    }
+
+    /// Spawns a sandboxed MCP stdio server enforcing filesystem/process/network isolation
+    /// and scrubbing inherited host credentials before applying declared `env`.
+    pub async fn spawn_sandboxed(
+        command: &str,
+        args: &[String],
+        env: &HashMap<String, String>,
+        cwd: Option<&Path>,
+        sandbox_config: &mehh_sandbox::SandboxConfig,
+    ) -> anyhow::Result<Self> {
+        let mut proxy_guard: Option<mehh_sandbox::SandboxNetworkProxy> = None;
+        if sandbox_config.policy != mehh_sandbox::SandboxPolicy::DangerFullAccess
+            && sandbox_config.network == mehh_sandbox::NetworkMode::Allowlist
+        {
+            let policy = mehh_sandbox::ProxyPolicy {
+                mode: mehh_sandbox::NetworkMode::Allowlist,
+                allowed_domains: sandbox_config.allowed_domains.clone(),
+                allow_private_ips: false,
+                ip_validator: Some(Arc::new(|ip| !mehh_ai::http_safety::is_private_or_local_ip(ip))),
+                max_concurrent_conns: 64,
+            };
+            #[cfg(target_os = "linux")]
+            {
+                use std::sync::atomic::{AtomicU64, Ordering};
+                static MCP_SOCK_COUNTER: AtomicU64 = AtomicU64::new(0);
+                let id = MCP_SOCK_COUNTER.fetch_add(1, Ordering::Relaxed);
+                let sock = std::env::temp_dir()
+                    .join(format!("mehh-mcp-sb-{}-{id}.sock", std::process::id()));
+                let p = mehh_sandbox::SandboxNetworkProxy::start_unix(policy, sock)
+                    .await
+                    .map_err(|e| anyhow::anyhow!("MCP sandbox proxy setup failed: {e}"))?;
+                proxy_guard = Some(p);
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let p = mehh_sandbox::SandboxNetworkProxy::start_tcp(policy)
+                    .await
+                    .map_err(|e| anyhow::anyhow!("MCP sandbox proxy setup failed: {e}"))?;
+                proxy_guard = Some(p);
+            }
+        }
+
+        if sandbox_config.policy == mehh_sandbox::SandboxPolicy::DangerFullAccess {
+            return Self::spawn_tokio_inner(command, args, env, cwd, &[], None, proxy_guard);
+        }
+
+        let effective_cwd = mcp_sandbox_cwd(cwd);
+        let plan = build_mcp_sandbox_plan(
+            sandbox_config,
+            effective_cwd.as_path(),
+            proxy_guard.as_ref(),
+        );
+
+        #[cfg(windows)]
+        if sandbox_config.backend != mehh_sandbox::SandboxBackendPreference::None {
+            return Self::spawn_windows_sandboxed_inner(
+                command,
+                args,
+                env,
+                Some(effective_cwd.as_path()),
+                plan,
+                proxy_guard,
+            );
+        }
+
+        let extra_env = plan.extra_env.clone();
+        let inv = mehh_sandbox::wrap(&plan, command, args)
+            .map_err(|e| anyhow::anyhow!("MCP sandbox wrap failed: {e}"))?;
+        Self::spawn_tokio_inner(
+            &inv.program,
+            &inv.args,
+            env,
+            Some(effective_cwd.as_path()),
+            &extra_env,
+            None,
+            proxy_guard,
+        )
+    }
+
+    #[cfg(windows)]
+    fn spawn_windows_sandboxed_inner(
+        command: &str,
+        args: &[String],
+        env: &HashMap<String, String>,
+        _cwd: Option<&Path>,
+        plan: mehh_sandbox::SandboxPlan,
+        proxy_guard: Option<mehh_sandbox::SandboxNetworkProxy>,
+    ) -> anyhow::Result<Self> {
+        use std::ffi::{OsStr, OsString};
+        use std::io::{Read, Write};
+
+        let (prog, prog_args, raw_command_line) = build_windows_raw_stdio_cmdline(command, args, env)?;
+        let prepared = plan
+            .prepare()
+            .map_err(|e| anyhow::anyhow!("MCP sandbox prepare failed: {e}"))?;
+        let explicit_env: Vec<(String, String)> =
+            env.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        let os_args: Vec<OsString> = prog_args.iter().map(OsString::from).collect();
+        let mut sb_child = mehh_sandbox::backend::windows::spawn_windows_sandboxed(
+            OsStr::new(&prog),
+            &os_args,
+            &plan,
+            &prepared,
+            mehh_sandbox::backend::windows::WindowsSpawnOptions {
+                limits: Default::default(),
+                stdin_pipe: true,
+                explicit_env,
+                raw_command_line,
+            },
+        )
+        .map_err(|e| anyhow::anyhow!("Failed to spawn sandboxed MCP process '{command}': {e}"))?;
+
+        let stdin_file = sb_child.take_stdin();
+        let stdout_file = sb_child.take_stdout();
+        let stderr_file = sb_child.take_stderr();
+        let sb_arc = Arc::new(sb_child);
+
+        let (stdin_tx, writer_task) = if let Some(mut child_stdin) = stdin_file {
+            let (tx, mut rx) = mpsc::channel::<StdinWriteMsg>(64);
+            let handle = tokio::task::spawn_blocking(move || {
+                while let Some((bytes, ack)) = rx.blocking_recv() {
+                    let res = child_stdin
+                        .write_all(&bytes)
+                        .and_then(|_| child_stdin.flush())
+                        .map_err(anyhow::Error::from);
+                    let failed = res.is_err();
+                    let _ = ack.send(res);
+                    if failed {
+                        break;
+                    }
+                }
+            });
+            (Some(tx), Some(handle))
+        } else {
+            (None, None)
+        };
+
+        let stdout = if let Some(mut out_file) = stdout_file {
+            let (mut duplex_w, duplex_r) = tokio::io::duplex(64 * 1024);
+            let (tx, mut rx) = mpsc::channel::<Vec<u8>>(64);
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 4096];
+                while let Ok(n) = out_file.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    if tx.blocking_send(buf[..n].to_vec()).is_err() {
+                        break;
+                    }
+                }
+            });
+            tokio::spawn(async move {
+                while let Some(chunk) = rx.recv().await {
+                    if duplex_w.write_all(&chunk).await.is_err() {
+                        break;
+                    }
+                }
+                let _ = duplex_w.shutdown().await;
+            });
+            let boxed: Box<dyn AsyncRead + Unpin + Send> = Box::new(duplex_r);
+            Some(BufReader::new(boxed))
+        } else {
+            None
+        };
+
+        let stderr_tail = Arc::new(Mutex::new(VecDeque::new()));
+        let stderr_task = if let Some(mut err_file) = stderr_file {
+            let tail_clone = stderr_tail.clone();
+            let (tx, mut rx) = mpsc::channel::<Vec<u8>>(32);
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 4096];
+                while let Ok(n) = err_file.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    if tx.blocking_send(buf[..n].to_vec()).is_err() {
+                        break;
+                    }
+                }
+            });
+            Some(tokio::spawn(async move {
+                while let Some(chunk) = rx.recv().await {
+                    let mut tail = tail_clone.lock().await;
+                    for b in chunk {
+                        if tail.len() >= DEFAULT_MAX_STDERR_BYTES {
+                            tail.pop_front();
+                        }
+                        tail.push_back(b);
+                    }
+                }
+            }))
+        } else {
+            None
+        };
+
+        Ok(Self {
+            stdin_tx: std::sync::Mutex::new(stdin_tx),
+            writer_task: Mutex::new(writer_task),
+            stdout: Mutex::new(stdout),
+            child: Mutex::new(None),
+            #[cfg(any(unix, windows))]
+            process_tree: std::sync::Mutex::new(None),
+            sandboxed_child: std::sync::Mutex::new(Some(sb_arc)),
+            proxy_guard: std::sync::Mutex::new(proxy_guard),
+            stderr_tail,
+            stderr_task: Mutex::new(stderr_task),
+            max_message_bytes: DEFAULT_MAX_MESSAGE_BYTES,
+            closed: AtomicBool::new(false),
+            closed_token: tokio_util::sync::CancellationToken::new(),
+        })
+    }
+
+    fn spawn_tokio_inner(
+        command: &str,
+        args: &[String],
+        env: &HashMap<String, String>,
+        cwd: Option<&Path>,
+        sandbox_extra_env: &[(String, String)],
+        _unused: Option<()>,
+        proxy_guard: Option<mehh_sandbox::SandboxNetworkProxy>,
     ) -> anyhow::Result<Self> {
         #[cfg(windows)]
         let mut cmd = build_stdio_command(command, args, env)?;
@@ -628,12 +935,15 @@ impl StdioTransport {
         if let Some(c) = cwd {
             cmd.current_dir(c);
         }
-        // Scrub inherited secret-shaped variables first; an explicitly
-        // declared cfg.env value is applied afterwards and is intentional.
+        // Scrub inherited secret-shaped variables first; sandbox proxy vars and
+        // explicitly declared cfg.env values are applied afterwards.
         for (key, _) in std::env::vars_os() {
             if mehh_sandbox::is_secret_env_key(&key.to_string_lossy()) {
                 cmd.env_remove(&key);
             }
+        }
+        for (k, v) in sandbox_extra_env {
+            cmd.env(k, v);
         }
         for (k, v) in env {
             cmd.env(k, v);
@@ -655,7 +965,10 @@ impl StdioTransport {
         let process_tree = std::sync::Mutex::new(Some(ProcessTreeGuard::new(&child)));
 
         let stdin = child.stdin.take();
-        let stdout = child.stdout.take().map(BufReader::new);
+        let stdout = child.stdout.take().map(|out| {
+            let boxed: Box<dyn AsyncRead + Unpin + Send> = Box::new(out);
+            BufReader::new(boxed)
+        });
         let stderr = child.stderr.take();
 
         // Dedicated writer task makes `send()` cancel-safe: once a framed line is
@@ -713,6 +1026,9 @@ impl StdioTransport {
             child: Mutex::new(Some(child)),
             #[cfg(any(unix, windows))]
             process_tree,
+            #[cfg(windows)]
+            sandboxed_child: std::sync::Mutex::new(None),
+            proxy_guard: std::sync::Mutex::new(proxy_guard),
             stderr_tail,
             stderr_task: Mutex::new(stderr_task),
             max_message_bytes: DEFAULT_MAX_MESSAGE_BYTES,
@@ -746,6 +1062,17 @@ impl Drop for StdioTransport {
         if let Ok(mut guard) = self.process_tree.lock() {
             if let Some(mut pt) = guard.take() {
                 pt.kill_now();
+            }
+        }
+        #[cfg(windows)]
+        if let Ok(mut guard) = self.sandboxed_child.lock() {
+            if let Some(sb) = guard.take() {
+                sb.terminate();
+            }
+        }
+        if let Ok(mut guard) = self.proxy_guard.lock() {
+            if let Some(proxy) = guard.take() {
+                proxy.shutdown();
             }
         }
     }
@@ -903,6 +1230,30 @@ impl McpTransport for StdioTransport {
                 if let Some(mut pt) = pt_guard.take() {
                     pt.kill_now();
                 }
+            }
+        }
+        #[cfg(windows)]
+        {
+            let sb_opt = self
+                .sandboxed_child
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take();
+            if let Some(sb) = sb_opt {
+                let sb_wait = Arc::clone(&sb);
+                let wait_res = tokio::time::timeout(
+                    Duration::from_millis(500),
+                    tokio::task::spawn_blocking(move || sb_wait.wait_blocking()),
+                )
+                .await;
+                if !matches!(wait_res, Ok(Ok(Ok(_)))) {
+                    sb.terminate();
+                }
+            }
+        }
+        if let Ok(mut guard) = self.proxy_guard.lock() {
+            if let Some(proxy) = guard.take() {
+                proxy.shutdown();
             }
         }
         Ok(())
@@ -2283,5 +2634,42 @@ mod tests {
         assert!(start.elapsed() < Duration::from_secs(2));
         assert!(err.to_string().contains("Timed out"));
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn stdio_transport_spawn_sandboxed_round_trips_jsonrpc_and_closes_cleanly() {
+        let dir = crate::TempTestDir::new("mcp_sb_stdio");
+        assert!(mcp_sandbox_cwd(None).ends_with("mehh-mcp-cwd"));
+        assert_eq!(mcp_sandbox_cwd(Some(dir.path())), dir.path());
+        let cfg = mehh_sandbox::SandboxConfig::default();
+        let env = HashMap::from([("EXPLICIT_TEST_TOKEN".to_string(), "ok-token".to_string())]);
+        let (prog, args): (&str, Vec<String>) = if cfg!(windows) {
+            (
+                "powershell.exe",
+                vec![
+                    "-NoProfile".to_string(),
+                    "-NonInteractive".to_string(),
+                    "-Command".to_string(),
+                    "$line = [Console]::In.ReadLine(); if ($line) { [Console]::Out.WriteLine($line); [Console]::Out.Flush() }".to_string(),
+                ],
+            )
+        } else {
+            ("cat", Vec::new())
+        };
+
+        let tr = StdioTransport::spawn_sandboxed(prog, &args, &env, Some(dir.path()), &cfg)
+            .await
+            .expect("spawn_sandboxed must succeed");
+
+        let notif = crate::jsonrpc::JsonRpcNotification::new("ping", None);
+        tr.send(JsonRpcMessage::Notification(notif)).await.unwrap();
+
+        let received = tokio::time::timeout(Duration::from_secs(8), tr.recv())
+            .await
+            .expect("timed out waiting for sandboxed stdio echo")
+            .expect("expected Some message")
+            .expect("expected valid JSON-RPC message");
+        assert!(matches!(received, JsonRpcMessage::Notification(_)));
+        tr.close().await.unwrap();
     }
 }

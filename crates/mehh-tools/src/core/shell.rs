@@ -447,10 +447,18 @@ fn build_command_spec(kind: ShellKind, command: &str) -> CommandSpec {
     }
 }
 
+pub(crate) struct ShellSandboxOutcome {
+    pub policy: mehh_sandbox::SandboxPolicy,
+    pub network: mehh_sandbox::NetworkMode,
+    pub status: mehh_sandbox::SandboxStatus,
+    pub blocked_network: Vec<mehh_sandbox::BlockedNetworkAttempt>,
+}
+
 pub(crate) struct ShellOutcome {
     pub text: String,
     pub exit_status: Option<std::process::ExitStatus>,
     pub aborted_reason: Option<String>,
+    pub sandbox: Option<ShellSandboxOutcome>,
 }
 
 async fn wait_grace(grace: &mut Option<Pin<Box<Sleep>>>) {
@@ -461,9 +469,7 @@ async fn wait_grace(grace: &mut Option<Pin<Box<Sleep>>>) {
     }
 }
 
-/// Shared subprocess engine: detached stdin, platform-correct process-tree
-/// termination, UTF-8-safe bounded capture, and a short grace period for
-/// background children that keep the output pipe open after the shell exits.
+#[allow(dead_code)]
 pub(crate) async fn run_shell(
     kind: ShellKind,
     cwd: &Path,
@@ -473,27 +479,145 @@ pub(crate) async fn run_shell(
     on_update: Option<AgentToolUpdateCallback>,
     sandbox_policy: Option<mehh_sandbox::SandboxPolicy>,
 ) -> Result<ShellOutcome, String> {
+    let cfg = sandbox_policy.map(|policy| mehh_sandbox::SandboxConfig {
+        policy,
+        network: if policy == mehh_sandbox::SandboxPolicy::DangerFullAccess {
+            mehh_sandbox::NetworkMode::Full
+        } else {
+            mehh_sandbox::NetworkMode::Off
+        },
+        ..Default::default()
+    });
+    run_shell_with_config(kind, cwd, command, timeout_ms, cancel, on_update, cfg.as_ref()).await
+}
+
+#[cfg(target_os = "linux")]
+fn next_proxy_socket_path() -> std::path::PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!("mehh-sb-{}-{id}.sock", std::process::id()))
+}
+
+fn build_sandbox_plan(
+    config: &mehh_sandbox::SandboxConfig,
+    cwd: &Path,
+    proxy: Option<&mehh_sandbox::SandboxNetworkProxy>,
+) -> mehh_sandbox::SandboxPlan {
+    let mut plan = mehh_sandbox::SandboxPlan::new(config.policy, cwd);
+    let eff_net = if config.policy == mehh_sandbox::SandboxPolicy::DangerFullAccess {
+        mehh_sandbox::NetworkMode::Full
+    } else {
+        config.network
+    };
+    plan.network_mode = eff_net;
+    plan.network = eff_net == mehh_sandbox::NetworkMode::Full;
+    plan.allowed_domains = config.allowed_domains.clone();
+    plan.extra_writable_roots = config.extra_writable_roots.clone();
+    plan.strict = config.strict;
+    plan.backend = config.backend;
+    if let Some(proxy) = proxy {
+        if let Some(addr) = proxy.bind_addr() {
+            plan.proxy_port = Some(addr.port());
+            plan.extra_env = proxy.proxy_env_vars();
+        }
+        if let Some(uds) = proxy.uds_path() {
+            plan.proxy_uds_path = Some(uds.to_path_buf());
+            plan.bridge_exe = std::env::current_exe().ok();
+        }
+    }
+    #[cfg(target_os = "macos")]
+    if config.policy == mehh_sandbox::SandboxPolicy::WorkspaceWrite
+        && !plan.extra_env.iter().any(|(k, _)| k == "TMPDIR")
+    {
+        plan.extra_env
+            .push(("TMPDIR".to_string(), "/private/tmp".to_string()));
+    }
+    plan
+}
+
+/// Shared subprocess engine: detached stdin, platform-correct process-tree
+/// termination, UTF-8-safe bounded capture, and a short grace period for
+/// background children that keep the output pipe open after the shell exits.
+pub(crate) async fn run_shell_with_config(
+    kind: ShellKind,
+    cwd: &Path,
+    command: &str,
+    timeout_ms: u64,
+    cancel: CancellationToken,
+    on_update: Option<AgentToolUpdateCallback>,
+    sandbox_config: Option<&mehh_sandbox::SandboxConfig>,
+) -> Result<ShellOutcome, String> {
     let spec = build_command_spec(kind, command);
-    let (program, args, degraded) = match sandbox_policy {
-        Some(policy) => {
-            let cwd_owned = cwd.to_path_buf();
+    let mut active_proxy: Option<mehh_sandbox::SandboxNetworkProxy> = None;
+
+    if let Some(cfg) = sandbox_config {
+        if cfg.policy != mehh_sandbox::SandboxPolicy::DangerFullAccess
+            && cfg.network == mehh_sandbox::NetworkMode::Allowlist
+        {
+            let policy = mehh_sandbox::ProxyPolicy {
+                mode: mehh_sandbox::NetworkMode::Allowlist,
+                allowed_domains: cfg.allowed_domains.clone(),
+                allow_private_ips: false,
+                ip_validator: Some(std::sync::Arc::new(|ip| {
+                    !mehh_ai::http_safety::is_private_or_local_ip(ip)
+                })),
+                max_concurrent_conns: 64,
+            };
+            #[cfg(target_os = "linux")]
+            let proxy = {
+                let sock_path = next_proxy_socket_path();
+                mehh_sandbox::SandboxNetworkProxy::start_unix(policy, sock_path)
+                    .await
+                    .map_err(|e| format!("Sandbox setup failed: {e}"))?
+            };
+            #[cfg(not(target_os = "linux"))]
+            let proxy = mehh_sandbox::SandboxNetworkProxy::start_tcp(policy)
+                .await
+                .map_err(|e| format!("Sandbox setup failed: {e}"))?;
+            active_proxy = Some(proxy);
+        }
+    }
+
+    #[cfg(windows)]
+    if let Some(cfg) = sandbox_config.filter(|c| {
+        c.policy != mehh_sandbox::SandboxPolicy::DangerFullAccess
+            && c.backend != mehh_sandbox::SandboxBackendPreference::None
+    }) {
+        return run_shell_windows_sandboxed(
+            spec,
+            cwd,
+            timeout_ms,
+            cancel,
+            on_update,
+            cfg,
+            active_proxy,
+        )
+        .await;
+    }
+
+    let (program, args, extra_env, initial_status) = match sandbox_config {
+        Some(cfg) => {
+            let plan = build_sandbox_plan(cfg, cwd, active_proxy.as_ref());
+            let extra_env = plan.extra_env.clone();
             let prog = spec.program;
             let spec_args = spec.args;
             let invocation = tokio::task::spawn_blocking(move || {
-                let plan = mehh_sandbox::SandboxPlan::new(policy, cwd_owned);
                 mehh_sandbox::wrap(&plan, &prog, &spec_args)
             })
             .await
             .map_err(|e| format!("Sandbox setup task failed: {e}"))?
             .map_err(|e| format!("Sandbox setup failed: {e}"))?;
-            let degraded = invocation
-                .status
-                .degraded_reason()
-                .map(str::to_string);
-            (invocation.program, invocation.args, degraded)
+            (
+                invocation.program,
+                invocation.args,
+                extra_env,
+                Some(invocation.status),
+            )
         }
-        None => (spec.program, spec.args, None),
+        None => (spec.program, spec.args, Vec::new(), None),
     };
+
     let mut cmd = tokio::process::Command::new(&program);
     cmd.args(&args);
     cmd.current_dir(cwd);
@@ -502,6 +626,9 @@ pub(crate) async fn run_shell(
         if mehh_sandbox::is_secret_env_key(&key.to_string_lossy()) {
             cmd.env_remove(&key);
         }
+    }
+    for (k, v) in &extra_env {
+        cmd.env(k, v);
     }
     // Never let a child consume the agent's stdin (CLI interactive / MCP stdio).
     cmd.stdin(Stdio::null());
@@ -637,7 +764,7 @@ pub(crate) async fn run_shell(
     }
 
     let mut text = captured.format();
-    if let Some(reason) = degraded {
+    if let Some(reason) = initial_status.as_ref().and_then(|s| s.degraded_reason()) {
         text = format!("[sandbox degraded: {reason}]\n{text}");
     }
 
@@ -665,10 +792,203 @@ pub(crate) async fn run_shell(
     #[cfg(any(unix, windows))]
     pg_guard.disarm();
 
+    let blocked_network = active_proxy
+        .as_ref()
+        .map(mehh_sandbox::SandboxNetworkProxy::take_blocked_attempts)
+        .unwrap_or_default();
+    if let Some(proxy) = active_proxy {
+        proxy.shutdown();
+    }
+
+    let sandbox = match (sandbox_config, initial_status) {
+        (Some(cfg), Some(status)) => Some(ShellSandboxOutcome {
+            policy: cfg.policy,
+            network: if cfg.policy == mehh_sandbox::SandboxPolicy::DangerFullAccess {
+                mehh_sandbox::NetworkMode::Full
+            } else {
+                cfg.network
+            },
+            status,
+            blocked_network,
+        }),
+        _ => None,
+    };
+
     Ok(ShellOutcome {
         text,
         exit_status,
         aborted_reason,
+        sandbox,
+    })
+}
+
+#[cfg(windows)]
+async fn run_shell_windows_sandboxed(
+    spec: CommandSpec,
+    cwd: &Path,
+    timeout_ms: u64,
+    cancel: CancellationToken,
+    on_update: Option<AgentToolUpdateCallback>,
+    cfg: &mehh_sandbox::SandboxConfig,
+    active_proxy: Option<mehh_sandbox::SandboxNetworkProxy>,
+) -> Result<ShellOutcome, String> {
+    use std::ffi::OsString;
+    use std::io::Read;
+    use std::os::windows::process::ExitStatusExt;
+    use std::sync::Arc;
+
+    let plan = build_sandbox_plan(cfg, cwd, active_proxy.as_ref());
+    let mut child = tokio::task::spawn_blocking(move || {
+        let prepared = plan
+            .prepare()
+            .map_err(|e| format!("Sandbox setup failed: {e}"))?;
+        let os_args: Vec<OsString> = spec.args.iter().map(OsString::from).collect();
+        mehh_sandbox::backend::windows::spawn_windows_sandboxed(
+            std::ffi::OsStr::new(&spec.program),
+            &os_args,
+            &plan,
+            &prepared,
+            mehh_sandbox::backend::windows::WindowsSpawnOptions::default(),
+        )
+        .map_err(|e| format!("Sandbox setup failed: {e}"))
+    })
+    .await
+    .map_err(|e| format!("Sandbox setup task failed: {e}"))??;
+
+    let status_snapshot = child.status().clone();
+    let stdout_pipe = child.take_stdout();
+    let stderr_pipe = child.take_stderr();
+    let child_arc = Arc::new(child);
+
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
+    let spawn_reader = |pipe_opt: Option<std::fs::File>,
+                        tx: tokio::sync::mpsc::Sender<Vec<u8>>| {
+        pipe_opt.map(|mut file| {
+            std::thread::spawn(move || {
+                let mut buf = [0u8; CHUNK_READ_SIZE];
+                while let Ok(n) = file.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    if tx.blocking_send(buf[..n].to_vec()).is_err() {
+                        break;
+                    }
+                }
+            })
+        })
+    };
+    let _out_thread = spawn_reader(stdout_pipe, tx.clone());
+    let _err_thread = spawn_reader(stderr_pipe, tx.clone());
+    drop(tx);
+
+    let wait_handle = tokio::task::spawn_blocking({
+        let child_wait = Arc::clone(&child_arc);
+        move || child_wait.wait_blocking()
+    });
+    tokio::pin!(wait_handle);
+
+    let half_buf = MAX_STREAMING_PREVIEW_BYTES / 2;
+    let mut captured = HeadTailCapture::new(half_buf, half_buf);
+    let mut last_update = Instant::now()
+        .checked_sub(UPDATE_THROTTLE)
+        .unwrap_or_else(Instant::now);
+    let deadline = tokio::time::sleep(Duration::from_millis(timeout_ms));
+    tokio::pin!(deadline);
+
+    let mut exit_status: Option<std::process::ExitStatus> = None;
+    let mut aborted_reason: Option<String> = None;
+    let mut rx_closed = false;
+    let mut grace: Option<Pin<Box<Sleep>>> = None;
+    let mut grace_expired = false;
+
+    loop {
+        tokio::select! {
+            _ = cancel.cancelled(), if aborted_reason.is_none() => {
+                child_arc.terminate();
+                aborted_reason = Some("Command aborted".to_string());
+                break;
+            }
+            _ = &mut deadline, if aborted_reason.is_none() && exit_status.is_none() => {
+                child_arc.terminate();
+                aborted_reason = Some(format!("Command timed out after {timeout_ms}ms"));
+                break;
+            }
+            maybe_chunk = rx.recv(), if !rx_closed => {
+                match maybe_chunk {
+                    Some(chunk) => {
+                        captured.extend(&chunk);
+                        if let Some(cb) = on_update.as_ref() {
+                            if last_update.elapsed() >= UPDATE_THROTTLE {
+                                cb(mehh_agent::AgentToolResult::text(captured.format()));
+                                last_update = Instant::now();
+                            }
+                        }
+                    }
+                    None => rx_closed = true,
+                }
+            }
+            wait_res = &mut wait_handle, if exit_status.is_none() => {
+                match wait_res {
+                    Ok(Ok(code)) => {
+                        exit_status = Some(std::process::ExitStatus::from_raw(code));
+                        grace = Some(Box::pin(tokio::time::sleep(PIPE_GRACE)));
+                    }
+                    Ok(Err(e)) => {
+                        child_arc.terminate();
+                        return Err(format!("Failed to wait for command: {e}"));
+                    }
+                    Err(e) => {
+                        child_arc.terminate();
+                        return Err(format!("Command wait task failed: {e}"));
+                    }
+                }
+            }
+            _ = wait_grace(&mut grace), if exit_status.is_some() && !rx_closed => {
+                child_arc.terminate();
+                grace_expired = true;
+                break;
+            }
+        }
+
+        if rx_closed && exit_status.is_some() {
+            break;
+        }
+    }
+
+    while let Ok(chunk) = rx.try_recv() {
+        captured.extend(&chunk);
+    }
+
+    let mut text = captured.format();
+    if let Some(reason) = status_snapshot.degraded_reason() {
+        text = format!("[sandbox degraded: {reason}]\n{text}");
+    }
+    if aborted_reason.is_some() || grace_expired {
+        if let Some(cb) = on_update.as_ref() {
+            if !captured.is_empty() {
+                cb(mehh_agent::AgentToolResult::text(text.clone()));
+            }
+        }
+    }
+
+    let blocked_network = active_proxy
+        .as_ref()
+        .map(mehh_sandbox::SandboxNetworkProxy::take_blocked_attempts)
+        .unwrap_or_default();
+    if let Some(proxy) = active_proxy {
+        proxy.shutdown();
+    }
+
+    Ok(ShellOutcome {
+        text,
+        exit_status,
+        aborted_reason,
+        sandbox: Some(ShellSandboxOutcome {
+            policy: cfg.policy,
+            network: cfg.network,
+            status: status_snapshot,
+            blocked_network,
+        }),
     })
 }
 

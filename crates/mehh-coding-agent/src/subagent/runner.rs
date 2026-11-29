@@ -503,13 +503,28 @@ impl SubagentTool {
             manifest.model_id = base_config.model.id.clone();
         }
 
-        if let Some(ref lw) = lead_worker {
-            let lw = lw.clone();
+        if lead_worker.is_some() || self.sandbox_config.is_some() || self.audit_log.is_some() {
+            let lw = lead_worker.clone();
+            let sb = self.sandbox_config.clone();
+            let audit = self.audit_log.clone();
+            let child_sid = format!("subagent:{child_agent_id}");
             base_config.after_tool_call = Some(Arc::new(move |after_ctx, _cancel| {
                 let lw = lw.clone();
+                let sb = sb.clone();
+                let audit = audit.clone();
+                let child_sid = child_sid.clone();
                 Box::pin(async move {
-                    lw.lock().unwrap_or_else(PoisonError::into_inner).record_tool_outcome(after_ctx.is_error);
-                    mehh_agent::AfterToolCallResult::default()
+                    if let Some(ref lw) = lw {
+                        lw.lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .record_tool_outcome(after_ctx.is_error);
+                    }
+                    crate::audit::apply_after_tool_security(
+                        &after_ctx,
+                        sb.as_ref(),
+                        audit.as_deref(),
+                        &child_sid,
+                    )
                 })
             }));
         }
@@ -520,6 +535,9 @@ impl SubagentTool {
             let approval_slot = self.approval_handler_slot.clone();
             let fallback_approval = self.approval_handler.clone();
             let origin_label = format!("subagent:{child_agent_id}:{mode}");
+            let before_audit = self.audit_log.clone();
+            let before_sb = self.sandbox_config.clone();
+            let before_sid = format!("subagent:{child_agent_id}");
             base_config.before_tool_call = Some(Arc::new(move |before_ctx, cancel| {
                 let mgr = mgr.clone();
                 let session_cwd = session_cwd.clone();
@@ -528,6 +546,9 @@ impl SubagentTool {
                     .map(|slot| mehh_ai::read_recover(slot).clone())
                     .unwrap_or_else(|| fallback_approval.clone());
                 let origin_label = origin_label.clone();
+                let before_audit = before_audit.clone();
+                let before_sb = before_sb.clone();
+                let before_sid = before_sid.clone();
                 Box::pin(async move {
                     let tool_name = before_ctx.tool_call.name.clone();
                     let tool_call_id = before_ctx.tool_call.id.clone();
@@ -539,19 +560,31 @@ impl SubagentTool {
                         .and_then(|t| t.is_safe_for_auto_approve(&before_ctx.args));
 
                     let inspect_ctx = crate::tool_inspection::ToolInspectionContext {
-                        tool_call_id,
-                        tool_name,
-                        args: before_ctx.args,
+                        tool_call_id: tool_call_id.clone(),
+                        tool_name: tool_name.clone(),
+                        args: before_ctx.args.clone(),
                         is_read_only,
                         cwd: session_cwd,
                         origin: Some(origin_label),
                     };
-                    mgr.inspect_and_authorize_cancellable(
-                        &inspect_ctx,
-                        approval_h.as_deref(),
-                        &cancel,
-                    )
-                    .await
+                    let res = mgr
+                        .inspect_and_authorize_cancellable(
+                            &inspect_ctx,
+                            approval_h.as_deref(),
+                            &cancel,
+                        )
+                        .await;
+                    if res.block {
+                        crate::audit::record_blocked_tool_call(
+                            before_audit.as_deref(),
+                            before_sb.as_ref(),
+                            &tool_call_id,
+                            &tool_name,
+                            &before_ctx.args,
+                            &before_sid,
+                        );
+                    }
+                    res
                 })
             }));
         }

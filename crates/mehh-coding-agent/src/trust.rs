@@ -271,18 +271,17 @@ fn resolve_project_trust_from_reader<R: io::BufRead>(
         return Ok(true);
     }
     let ancestors = trust_ancestors(cwd);
-    if !ancestors.iter().any(|dir| dir_has_local_trust_targets(dir)) {
-        return Ok(false);
-    }
-
     let path = TrustStore::default_path()?;
     let store = TrustStore::load_from(&path)?;
-    for dir in ancestors {
-        match store.get(&dir) {
+    for dir in &ancestors {
+        match store.get(dir) {
             Some(TrustLevel::Trusted) => return Ok(true),
             Some(TrustLevel::Untrusted) => return Ok(false),
             None => {}
         }
+    }
+    if !ancestors.iter().any(|dir| dir_has_local_trust_targets(dir)) {
+        return Ok(true);
     }
 
     if !interactive_prompt {
@@ -563,6 +562,48 @@ mod tests {
             store.get(&proj),
             None,
             "EOF must not persist TrustLevel::Untrusted"
+        );
+    }
+
+    #[tokio::test]
+    async fn plain_directory_defaults_trusted_while_trust_store_untrusted_still_blocks() {
+        let _env_lock = crate::ENV_MUTEX.lock().await;
+        struct HomeGuard(Option<std::ffi::OsString>, Option<std::ffi::OsString>);
+        impl Drop for HomeGuard {
+            fn drop(&mut self) {
+                match &self.0 {
+                    Some(v) => std::env::set_var("USERPROFILE", v),
+                    None => std::env::remove_var("USERPROFILE"),
+                }
+                match &self.1 {
+                    Some(v) => std::env::set_var("HOME", v),
+                    None => std::env::remove_var("HOME"),
+                }
+            }
+        }
+        let prev_up = std::env::var_os("USERPROFILE");
+        let prev_home = std::env::var_os("HOME");
+        let dir = crate::TempTestDir::new("trust_plain_dir");
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        std::env::set_var("USERPROFILE", &home);
+        std::env::set_var("HOME", &home);
+        let _guard = HomeGuard(prev_up, prev_home);
+
+        let plain = dir.path().join("plain_project");
+        std::fs::create_dir_all(plain.join(".git")).unwrap();
+        let mut reader = io::Cursor::new(Vec::<u8>::new());
+        assert!(
+            resolve_project_trust_from_reader(&plain, false, false, &mut reader).unwrap(),
+            "plain workspace without .mehh/.agents/AGENTS.md must default trusted"
+        );
+
+        let mut store = TrustStore::default();
+        store.set(&plain, TrustLevel::Untrusted);
+        store.save_to(&TrustStore::default_path().unwrap()).unwrap();
+        assert!(
+            !resolve_project_trust_from_reader(&plain, false, false, &mut reader).unwrap(),
+            "explicit TrustLevel::Untrusted must still block even on a plain folder"
         );
     }
 }
