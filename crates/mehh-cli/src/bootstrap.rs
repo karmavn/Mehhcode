@@ -25,26 +25,68 @@ pub(crate) fn resolve_trust_and_settings(
     cli_mode: CliMode,
     cwd: &Path,
     is_interactive: bool,
-) -> anyhow::Result<(bool, Settings, mehh_coding_agent::CliSandboxOverrides)> {
+) -> anyhow::Result<(
+    bool,
+    Settings,
+    mehh_coding_agent::CliSandboxOverrides,
+    mehh_coding_agent::CliSessionOverrides,
+)> {
     let trusted = resolve_project_trust_with_override(cwd, args.trust_override(), is_interactive)?;
     let mut settings = SettingsManager::try_load_with_trust(cwd, trusted)?;
+    let mut session_overrides = mehh_coding_agent::CliSessionOverrides {
+        skip_skills: args.no_skills,
+        skip_prompt_templates: args.no_prompt_templates,
+        ..Default::default()
+    };
+    if args.approve && args.permission_mode.is_some() {
+        anyhow::bail!("Cannot combine --approve with --permission-mode");
+    }
     if let Some(ref m) = args.permission_mode {
         let mode = m
             .parse::<PermissionMode>()
             .map_err(|e| anyhow::anyhow!(e))?;
+        if mode == PermissionMode::Auto && (args.no_approve || !trusted) {
+            anyhow::bail!(
+                "Cannot use --permission-mode auto on an untrusted workspace or with --no-approve (pass --trust after reviewing workspace files)"
+            );
+        }
         settings.permission_mode = Some(mode);
+        session_overrides.permission_mode = Some(mode);
     } else if args.approve && !args.no_approve {
         // Keep --approve useful: it auto-approves tools without granting trust to project-local config.
         settings.permission_mode = Some(PermissionMode::Auto);
-    } else if cli_mode == CliMode::Rpc && settings.permission_mode.is_none() {
-        // RPC has no approval channel; preserve explicit settings like Chat/Approve when present.
-        settings.permission_mode = Some(PermissionMode::Auto);
+        session_overrides.permission_mode = Some(PermissionMode::Auto);
+    } else if cli_mode == CliMode::Rpc && trusted && !args.no_approve {
+        // RPC has no approval channel; default to Auto on trusted workspaces without
+        // --no-approve when settings.json omits permissionMode, while preserving Chat/Approve.
+        session_overrides.default_permission_mode = Some(PermissionMode::Auto);
+        if settings.permission_mode.is_none() {
+            settings.permission_mode = Some(PermissionMode::Auto);
+        }
+    } else if !trusted || args.no_approve {
+        // On untrusted workspaces or --no-approve, never let global settings' Auto mode
+        // silently auto-approve tool calls without an explicit --approve flag.
+        if settings.permission_mode == Some(PermissionMode::Auto) {
+            settings.permission_mode = Some(PermissionMode::Chat);
+        }
+        if !trusted {
+            session_overrides.default_permission_mode = Some(PermissionMode::Chat);
+        }
     }
     if let Some(ref wm) = args.worker_model {
         settings.worker_model = Some(wm.clone());
+        session_overrides.worker_model = Some(wm.clone());
     }
     if let Some(lt) = args.lead_turns {
         settings.lead_turns = Some(lt);
+        session_overrides.lead_turns = Some(lt);
+    }
+    if args.no_themes {
+        settings.theme = Some("dark".to_string());
+        session_overrides.theme = Some("dark".to_string());
+    } else if let Some(ref th) = args.use_theme {
+        settings.theme = Some(th.clone());
+        session_overrides.theme = Some(th.clone());
     }
     let mut cli_overrides = mehh_coding_agent::CliSandboxOverrides::default();
     if args.sandbox.is_some()
@@ -117,7 +159,7 @@ pub(crate) fn resolve_trust_and_settings(
         }
         settings.sandbox = Some(sb);
     }
-    Ok((trusted, settings, cli_overrides))
+    Ok((trusted, settings, cli_overrides, session_overrides))
 }
 
 pub(crate) fn resolve_startup_model_and_provider(
@@ -241,7 +283,26 @@ fn configure_cli_tools_and_flags(
                 agent_session.todo_state.clone(),
             )));
         }
-        agent_session.set_tools(cli_tools);
+        let cli_filter = mehh_coding_agent::CliToolFilter {
+            no_builtin: args.no_tools || args.no_builtin_tools,
+            include: args.tools.as_deref().map(|v| {
+                v.split(',')
+                    .map(|t| t.trim().to_string())
+                    .filter(|t| !t.is_empty())
+                    .collect()
+            }),
+            exclude: args
+                .exclude_tools
+                .as_deref()
+                .map(|v| {
+                    v.split(',')
+                        .map(|t| t.trim().to_string())
+                        .filter(|t| !t.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default(),
+        };
+        agent_session.set_tools_with_filter(cli_tools, cli_filter);
     }
 
     if let Some(ref models_str) = args.models {
@@ -253,9 +314,9 @@ fn configure_cli_tools_and_flags(
             let model_opt = if let Some((provider, id)) = token.split_once('/') {
                 model_registry
                     .resolve_exact(provider, id)
-                    .or_else(|| model_registry.resolve(token, None))
+                    .or_else(|| model_registry.resolve_or_infer_known_family(token, None))
             } else {
-                model_registry.resolve(token, None)
+                model_registry.resolve_or_infer_known_family(token, None)
             };
             match model_opt {
                 Some(m) => resolved.push(m),
@@ -273,12 +334,6 @@ fn configure_cli_tools_and_flags(
         agent_session.prompt_templates.clear();
     }
 
-    if args.no_themes {
-        agent_session.settings.theme = Some("dark".to_string());
-    } else if let Some(ref th) = args.use_theme {
-        agent_session.settings.theme = Some(th.clone());
-    }
-
     Ok(include_subagent)
 }
 
@@ -291,7 +346,7 @@ pub(crate) async fn bootstrap_session(
     model_registry: &ModelRegistry,
     is_interactive: bool,
 ) -> anyhow::Result<BootstrappedSession> {
-    let (trusted, settings, cli_sandbox_overrides) =
+    let (trusted, settings, cli_sandbox_overrides, cli_session_overrides) =
         resolve_trust_and_settings(args, cli_mode, &cwd, is_interactive)?;
     let (model, provider) = resolve_startup_model_and_provider(args, &settings, model_registry)?;
     let session_mgr = resolve_session_manager(args, &cwd)?;
@@ -316,6 +371,7 @@ pub(crate) async fn bootstrap_session(
         init_opts,
     );
     agent_session.set_cli_sandbox_overrides(cli_sandbox_overrides);
+    agent_session.set_cli_session_overrides(cli_session_overrides);
 
     let include_subagent =
         configure_cli_tools_and_flags(args, &cwd, &mut agent_session, &model, model_registry)?;
@@ -390,7 +446,7 @@ pub(crate) async fn bootstrap_session(
         agent_session.enable_mcp_and_codemode(mcp_tools, args.codemode);
     }
 
-    if include_subagent {
+    if skip_default_tools && include_subagent {
         if let Err(err) = configure_cli_subagent(args, &cwd, &mut agent_session) {
             close_mcp(mcp_manager.as_ref()).await;
             return Err(err);
@@ -442,10 +498,12 @@ pub(crate) mod tests {
                 std::process::id(),
                 seq
             ));
-            let cwd = root.join("ws");
             let home = root.join("home");
+            // Keep `cwd` under the isolated `home` so upward ancestor walks
+            // (trust, context files) stop at the fake home instead of walking
+            // into the host profile directory under Windows `%TEMP%`.
+            let cwd = home.join("ws");
             std::fs::create_dir_all(&cwd).unwrap();
-            std::fs::create_dir_all(&home).unwrap();
 
             let mut keys = vec![
                 "HOME".to_string(),
@@ -462,6 +520,7 @@ pub(crate) mod tests {
             let mut saved = Vec::with_capacity(keys.len());
             for key in keys {
                 saved.push((key.clone(), std::env::var_os(&key)));
+                // SAFETY: Callers hold bootstrap::tests::ENV_LOCK for the full TempEnv lifetime.
                 unsafe {
                     if key == "HOME" || key == "USERPROFILE" {
                         std::env::set_var(&key, &home);
@@ -482,6 +541,7 @@ pub(crate) mod tests {
     impl Drop for TempEnv {
         fn drop(&mut self) {
             for (k, v) in self.saved.drain(..) {
+                // SAFETY: Callers hold bootstrap::tests::ENV_LOCK for the full TempEnv lifetime.
                 unsafe {
                     match v {
                         Some(val) => std::env::set_var(&k, val),
@@ -499,7 +559,7 @@ pub(crate) mod tests {
         let env = TempEnv::new("rpc_perm", None);
 
         let args_default_rpc = CliArgs::try_parse_from(["mehh", "--mode", "rpc"]).unwrap();
-        let (_, settings_default, _) =
+        let (_, settings_default, _, _) =
             resolve_trust_and_settings(&args_default_rpc, CliMode::Rpc, &env.cwd, false).unwrap();
         assert_eq!(settings_default.permission_mode, Some(PermissionMode::Auto));
 
@@ -511,9 +571,60 @@ pub(crate) mod tests {
             "chat",
         ])
         .unwrap();
-        let (_, settings_chat, _) =
+        let (_, settings_chat, _, _) =
             resolve_trust_and_settings(&args_chat_rpc, CliMode::Rpc, &env.cwd, false).unwrap();
         assert_eq!(settings_chat.permission_mode, Some(PermissionMode::Chat));
+
+        // Non-faux RPC session must preserve Auto across reload() when settings.json omits permissionMode,
+        // while still honoring an explicit stricter permissionMode later written to disk.
+        let global_dir = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap()
+            .join(".mehh")
+            .join("agent");
+        std::fs::create_dir_all(&global_dir).unwrap();
+        std::fs::write(global_dir.join("settings.json"), "{}").unwrap();
+        let args_real_rpc = CliArgs::try_parse_from([
+            "mehh",
+            "--mode",
+            "rpc",
+            "--provider",
+            "openai",
+            "--model",
+            "gpt-4o",
+            "--no-mcp",
+            "--no-session",
+        ])
+        .unwrap();
+        let registry = ModelRegistry::builtin_only();
+        let mut boot = bootstrap_session(
+            &args_real_rpc,
+            CliMode::Rpc,
+            None,
+            env.cwd.clone(),
+            &registry,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(boot.session.inspection_manager.mode().await, PermissionMode::Auto);
+        boot.session.reload().unwrap();
+        assert_eq!(
+            boot.session.inspection_manager.mode().await,
+            PermissionMode::Auto,
+            "RPC reload must preserve Auto when settings.json omits permissionMode"
+        );
+        std::fs::write(
+            global_dir.join("settings.json"),
+            r#"{"permissionMode":"chat"}"#,
+        )
+        .unwrap();
+        boot.session.reload().unwrap();
+        assert_eq!(
+            boot.session.inspection_manager.mode().await,
+            PermissionMode::Chat,
+            "RPC reload must still honor explicit stricter permissionMode from settings.json"
+        );
     }
 
     #[tokio::test]
@@ -552,7 +663,7 @@ pub(crate) mod tests {
             "api.github.com",
         ])
         .unwrap();
-        let (trusted, settings, cli_overrides) =
+        let (trusted, settings, cli_overrides, _) =
             resolve_trust_and_settings(&trusted_allow, CliMode::Text, &env.cwd, false).unwrap();
         assert!(trusted);
         assert_eq!(
@@ -719,5 +830,397 @@ pub(crate) mod tests {
         let report = boot.session.undo_last_edit(false).await.unwrap();
         assert_eq!(report.files_reverted.len(), 1);
         assert!(!env.cwd.join("cli_added.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn cli_session_overrides_survive_reload_over_looser_disk_settings() {
+        let _lock = ENV_LOCK.lock().await;
+        let env = TempEnv::new("cli_session_overrides", None);
+        let global_dir = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap()
+            .join(".mehh")
+            .join("agent");
+        std::fs::create_dir_all(&global_dir).unwrap();
+        std::fs::write(
+            global_dir.join("settings.json"),
+            r#"{"permissionMode":"auto","theme":"light","workerModel":"gpt-4o","leadTurns":5}"#,
+        )
+        .unwrap();
+
+        let skill_dir = env.cwd.join(".mehh").join("skills").join("sample");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: sample\ndescription: sample skill\n---\nbody\n",
+        )
+        .unwrap();
+
+        let args = CliArgs::try_parse_from([
+            "mehh",
+            "--trust",
+            "--provider",
+            "faux",
+            "--no-mcp",
+            "--no-session",
+            "--permission-mode",
+            "chat",
+            "--worker-model",
+            "claude-haiku-4-5",
+            "--lead-turns",
+            "2",
+            "--use-theme",
+            "dark",
+            "--no-skills",
+        ])
+        .unwrap();
+        let registry = ModelRegistry::builtin_only();
+        let mut boot = bootstrap_session(
+            &args,
+            CliMode::Text,
+            None,
+            env.cwd.clone(),
+            &registry,
+            false,
+        )
+        .await
+        .unwrap();
+
+        boot.session.reload().unwrap();
+
+        assert_eq!(
+            boot.session.inspection_manager.mode().await,
+            PermissionMode::Chat,
+            "reload must preserve CLI --permission-mode chat over disk auto"
+        );
+        assert_eq!(
+            boot.session.settings.theme.as_deref(),
+            Some("dark"),
+            "reload must preserve CLI --use-theme"
+        );
+        assert_eq!(
+            boot.session.settings.worker_model.as_deref(),
+            Some("claude-haiku-4-5"),
+            "reload must preserve CLI --worker-model"
+        );
+        assert_eq!(
+            boot.session.settings.lead_turns,
+            Some(2),
+            "reload must preserve CLI --lead-turns"
+        );
+        assert!(
+            boot.session.skills.is_empty(),
+            "reload must preserve CLI --no-skills"
+        );
+    }
+
+    #[tokio::test]
+    async fn default_cli_startup_does_not_freeze_subagent_child_tools_across_reload() {
+        let _lock = ENV_LOCK.lock().await;
+        let script = r#"[
+            {"tool_calls":[{"id":"sub_1","name":"subagent","arguments":{"mode":"research","task":"search docs"}}]},
+            {"tool_calls":[{"id":"ws_1","name":"web_search","arguments":{"query":"mehhcode"}}]},
+            {"text":"child finished"},
+            {"text":"parent finished"}
+        ]"#;
+        let env = TempEnv::new("default_subagent_reload", Some(script));
+        let global_dir = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap()
+            .join(".mehh")
+            .join("agent");
+        std::fs::create_dir_all(&global_dir).unwrap();
+        std::fs::write(
+            global_dir.join("settings.json"),
+            r#"{"permissionMode":"auto","sandbox":{"network":"off"},"web":{"enabled":false}}"#,
+        )
+        .unwrap();
+
+        let args = CliArgs::try_parse_from([
+            "mehh",
+            "--provider",
+            "faux",
+            "--no-mcp",
+            "--no-session",
+        ])
+        .unwrap();
+        let registry = ModelRegistry::builtin_only();
+        let mut boot = bootstrap_session(
+            &args,
+            CliMode::Text,
+            None,
+            env.cwd.clone(),
+            &registry,
+            false,
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            boot.session.subagent_child_tools().is_none(),
+            "default CLI launch without tool filters must not freeze subagent_child_tools"
+        );
+        assert!(
+            !boot.session.tools().iter().any(|t| t.name() == "web_search"),
+            "web_search must start disabled per settings.json"
+        );
+
+        std::fs::write(
+            global_dir.join("settings.json"),
+            r#"{"permissionMode":"auto","sandbox":{"network":"off"},"web":{"enabled":true}}"#,
+        )
+        .unwrap();
+        boot.session.reload().unwrap();
+
+        assert!(
+            boot.session.tools().iter().any(|t| t.name() == "web_search"),
+            "parent tools must gain web_search after reload"
+        );
+
+        let reply = boot.session.prompt("run subagent check", None).await.unwrap();
+        let serialized = serde_json::to_string(&reply).unwrap();
+        assert!(
+            !serialized.contains("Tool web_search not found"),
+            "subagent child must receive newly enabled web_search after reload: {serialized}"
+        );
+    }
+
+    #[tokio::test]
+    async fn exclude_tools_cli_flag_allows_enabling_web_tools_on_reload() {
+        let _lock = ENV_LOCK.lock().await;
+        let script = r#"[{"text":"ok"}]"#;
+        let env = TempEnv::new("exclude_tools_web_reload", Some(script));
+        let global_dir = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap()
+            .join(".mehh")
+            .join("agent");
+        std::fs::create_dir_all(&global_dir).unwrap();
+        std::fs::write(
+            global_dir.join("settings.json"),
+            r#"{"permissionMode":"auto","sandbox":{"network":"off"},"web":{"enabled":false}}"#,
+        )
+        .unwrap();
+
+        let args = CliArgs::try_parse_from([
+            "mehh",
+            "--provider",
+            "faux",
+            "--exclude-tools",
+            "bash,web_fetch",
+            "--no-mcp",
+            "--no-session",
+        ])
+        .unwrap();
+        let registry = ModelRegistry::builtin_only();
+        let mut boot = bootstrap_session(
+            &args,
+            CliMode::Text,
+            None,
+            env.cwd.clone(),
+            &registry,
+            false,
+        )
+        .await
+        .unwrap();
+
+        assert!(!boot.session.tools().iter().any(|t| t.name() == "bash"));
+        assert!(!boot.session.tools().iter().any(|t| t.name() == "web_search"));
+        assert!(!boot.session.tools().iter().any(|t| t.name() == "web_fetch"));
+
+        std::fs::write(
+            global_dir.join("settings.json"),
+            r#"{"permissionMode":"auto","sandbox":{"network":"off"},"web":{"enabled":true}}"#,
+        )
+        .unwrap();
+        boot.session.reload().unwrap();
+
+        assert!(
+            boot.session.tools().iter().any(|t| t.name() == "web_search"),
+            "web_search must be enabled on reload when not in --exclude-tools"
+        );
+        assert!(
+            !boot.session.tools().iter().any(|t| t.name() == "web_fetch"),
+            "explicitly excluded web_fetch must remain excluded after reload"
+        );
+        assert!(
+            !boot.session.tools().iter().any(|t| t.name() == "bash"),
+            "explicitly excluded bash must remain excluded after reload"
+        );
+        let child_tools = boot
+            .session
+            .subagent_child_tools()
+            .expect("subagent child tools present");
+        assert!(
+            child_tools.iter().any(|t| t.name() == "web_search"),
+            "subagent must also gain web_search on reload when not excluded"
+        );
+        assert!(
+            !child_tools.iter().any(|t| t.name() == "web_fetch"),
+            "subagent must keep web_fetch excluded"
+        );
+
+        let reply = boot.session.prompt("ping", None).await.unwrap();
+        assert!(!reply.is_empty());
+
+        // Excluding every non-web core tool must still allow enabling web_search on reload.
+        std::fs::write(
+            global_dir.join("settings.json"),
+            r#"{"permissionMode":"auto","sandbox":{"network":"off"},"web":{"enabled":false}}"#,
+        )
+        .unwrap();
+        let args_all_core_excluded = CliArgs::try_parse_from([
+            "mehh",
+            "--provider",
+            "faux",
+            "--exclude-tools",
+            "read,write,edit,apply_patch,undo_edit,bash,grep,find,ls,analyze,web_fetch",
+            "--no-mcp",
+            "--no-session",
+        ])
+        .unwrap();
+        let mut boot_no_core = bootstrap_session(
+            &args_all_core_excluded,
+            CliMode::Text,
+            None,
+            env.cwd.clone(),
+            &registry,
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(!boot_no_core.session.tools().iter().any(|t| t.name() == "web_search"));
+        std::fs::write(
+            global_dir.join("settings.json"),
+            r#"{"permissionMode":"auto","sandbox":{"network":"off"},"web":{"enabled":true}}"#,
+        )
+        .unwrap();
+        boot_no_core.session.reload().unwrap();
+        assert!(
+            boot_no_core.session.tools().iter().any(|t| t.name() == "web_search"),
+            "excluding all non-web core tools must still allow web_search on reload"
+        );
+        assert!(
+            !boot_no_core.session.tools().iter().any(|t| t.name() == "web_fetch"),
+            "excluded web_fetch must remain excluded when all core tools are excluded"
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_azure_endpoint_env_falls_back_and_resolves_custom_model() {
+        let _lock = ENV_LOCK.lock().await;
+        let _env = TempEnv::new("empty_azure_ep", None);
+        let prev_ep = std::env::var_os("AZURE_OPENAI_ENDPOINT");
+        struct Restore(Option<OsString>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                // SAFETY: Held under bootstrap::tests::ENV_LOCK.
+                unsafe {
+                    match &self.0 {
+                        Some(v) => std::env::set_var("AZURE_OPENAI_ENDPOINT", v),
+                        None => std::env::remove_var("AZURE_OPENAI_ENDPOINT"),
+                    }
+                }
+            }
+        }
+        let _restore = Restore(prev_ep);
+        // SAFETY: Held under bootstrap::tests::ENV_LOCK.
+        unsafe {
+            std::env::set_var("AZURE_OPENAI_ENDPOINT", "   ");
+        }
+
+        let reg = ModelRegistry::builtin_only();
+        assert_eq!(
+            crate::base_url_for_provider("azure-openai-responses"),
+            "https://api.openai.com/v1"
+        );
+        let resolved = crate::resolve_or_custom_model_with_registry(
+            &reg,
+            Some("my-gpt-deploy"),
+            Some("azure-openai-responses"),
+            None,
+        );
+        assert!(
+            resolved.is_some(),
+            "empty AZURE_OPENAI_ENDPOINT must not break Azure custom model resolution"
+        );
+    }
+
+    #[tokio::test]
+    async fn i10_3_untrusted_and_no_approve_prevent_auto_permission_mode() {
+        let _lock = ENV_LOCK.lock().await;
+        let env = TempEnv::new("i10_3_perm_guard", None);
+        std::fs::create_dir_all(env.cwd.join(".mehh")).unwrap();
+        std::fs::write(env.cwd.join(".mehh").join("settings.json"), "{}").unwrap();
+
+        // Untrusted workspace rejects explicit --permission-mode auto
+        let untrusted_auto = CliArgs::try_parse_from([
+            "mehh",
+            "--permission-mode",
+            "auto",
+        ])
+        .unwrap();
+        assert!(
+            resolve_trust_and_settings(&untrusted_auto, CliMode::Text, &env.cwd, false).is_err(),
+            "I10.3: untrusted workspace must reject --permission-mode auto"
+        );
+
+        // Untrusted workspace + --mode rpc must NOT default to PermissionMode::Auto
+        let untrusted_rpc = CliArgs::try_parse_from(["mehh", "--mode", "rpc"]).unwrap();
+        let (trusted, settings_rpc, overrides_rpc, session_overrides_rpc) =
+            resolve_trust_and_settings(&untrusted_rpc, CliMode::Rpc, &env.cwd, false).unwrap();
+        assert!(!trusted);
+        let _ = overrides_rpc;
+        assert_ne!(
+            settings_rpc.permission_mode,
+            Some(PermissionMode::Auto),
+            "I10.3: untrusted RPC must not default permission_mode to Auto"
+        );
+        assert_ne!(
+            session_overrides_rpc.default_permission_mode,
+            Some(PermissionMode::Auto),
+            "I10.3: untrusted RPC must not set default_permission_mode to Auto"
+        );
+
+        // Trusted workspace with --no-approve + --mode rpc must NOT default to Auto
+        let env_trusted = TempEnv::new("i10_3_no_app_rpc", None);
+        let no_app_rpc = CliArgs::try_parse_from([
+            "mehh",
+            "--no-approve",
+            "--mode",
+            "rpc",
+        ])
+        .unwrap();
+        let (_, settings_no_app, _, session_no_app) =
+            resolve_trust_and_settings(&no_app_rpc, CliMode::Rpc, &env_trusted.cwd, false).unwrap();
+        assert_ne!(
+            settings_no_app.permission_mode,
+            Some(PermissionMode::Auto),
+            "I10.3: --no-approve --mode rpc must not default permission_mode to Auto"
+        );
+        assert_ne!(
+            session_no_app.default_permission_mode,
+            Some(PermissionMode::Auto),
+            "I10.3: --no-approve --mode rpc must not set default_permission_mode to Auto"
+        );
+    }
+
+    #[tokio::test]
+    async fn wave5_rejects_approve_with_permission_mode() {
+        let _lock = ENV_LOCK.lock().await;
+        let env = TempEnv::new("approve_perm_conflict", None);
+        for mode in ["chat", "approve", "auto"] {
+            let args = CliArgs::try_parse_from([
+                "mehh",
+                "--approve",
+                "--permission-mode",
+                mode,
+            ])
+            .unwrap();
+            assert!(
+                resolve_trust_and_settings(&args, CliMode::Text, &env.cwd, false).is_err(),
+                "resolve_trust_and_settings must reject --approve with --permission-mode {mode}"
+            );
+        }
     }
 }

@@ -12,6 +12,9 @@ pub struct Skill {
     pub file_path: PathBuf,
     pub base_dir: PathBuf,
     pub disable_model_invocation: bool,
+    /// Canonical scan root recorded at discovery time so later expansions stay contained.
+    #[serde(skip, default)]
+    pub root_dir: Option<PathBuf>,
 }
 
 /// Parses YAML-style frontmatter from markdown text.
@@ -34,19 +37,19 @@ pub fn parse_frontmatter(content: &str) -> (HashMap<String, String>, &str) {
         return (map, clean);
     };
 
-    let (fm_str, body) = match after_nl.find("\n---") {
-        Some(idx) => {
-            let fm = &after_nl[..idx];
-            let rest = &after_nl[idx + 4..];
-            let body = if let Some(stripped) = rest.strip_prefix("\r\n") {
-                stripped
-            } else if let Some(stripped) = rest.strip_prefix('\n') {
-                stripped
-            } else {
-                rest.trim_start_matches('-')
-            };
-            (fm, body)
+    let mut offset = 0usize;
+    let mut found = None;
+    for raw_line in after_nl.split_inclusive('\n') {
+        let no_lf = raw_line.strip_suffix('\n').unwrap_or(raw_line);
+        let no_crlf = no_lf.strip_suffix('\r').unwrap_or(no_lf);
+        if no_crlf.trim_end_matches([' ', '\t']) == "---" {
+            found = Some((&after_nl[..offset], &after_nl[offset + raw_line.len()..]));
+            break;
         }
+        offset += raw_line.len();
+    }
+    let (fm_str, body) = match found {
+        Some(pair) => pair,
         None => return (map, clean),
     };
 
@@ -204,6 +207,7 @@ fn scan_dir_for_skills_inner(dir: &Path, canon_root: &Path, out: &mut Vec<Skill>
                         file_path: path,
                         base_dir,
                         disable_model_invocation,
+                        root_dir: Some(canon_root.to_path_buf()),
                     });
                 }
             }
@@ -301,7 +305,15 @@ pub fn expand_skill_command(input: &str, skills: &[Skill]) -> Option<String> {
     };
 
     let skill = skills.iter().find(|s| s.name == skill_name)?;
+    let meta = std::fs::symlink_metadata(&skill.file_path).ok()?;
     let canon_file = std::fs::canonicalize(&skill.file_path).ok()?;
+    if let Some(ref canon_root) = skill.root_dir {
+        if !canon_file.starts_with(canon_root) || !canon_file.is_file() {
+            return None;
+        }
+    } else if meta.file_type().is_symlink() || !canon_file.is_file() {
+        return None;
+    }
     let content = read_bounded_utf8_file(&canon_file, MAX_MARKDOWN_FILE_BYTES)?;
     let (_, body) = parse_frontmatter(&content);
 
@@ -366,6 +378,7 @@ Use Clippy and avoid unnecessary allocations.
                 file_path: PathBuf::from("C:/skills/test/SKILL.md"),
                 base_dir: PathBuf::from("C:/skills/test"),
                 disable_model_invocation: false,
+                root_dir: None,
             },
             Skill {
                 name: "hidden-skill".to_string(),
@@ -373,6 +386,7 @@ Use Clippy and avoid unnecessary allocations.
                 file_path: PathBuf::from("C:/skills/hidden/SKILL.md"),
                 base_dir: PathBuf::from("C:/skills/hidden"),
                 disable_model_invocation: true,
+                root_dir: None,
             },
         ];
 
@@ -400,6 +414,7 @@ Use Clippy and avoid unnecessary allocations.
             file_path: skill_file.clone(),
             base_dir: temp_dir.clone(),
             disable_model_invocation: false,
+            root_dir: None,
         }];
 
         let expanded = expand_skill_command("/skill:refactor target=src/main.rs", &skills).unwrap();
@@ -429,6 +444,7 @@ Use Clippy and avoid unnecessary allocations.
             file_path: skill_file,
             base_dir: dir.join("base_<weird>"),
             disable_model_invocation: false,
+            root_dir: None,
         }];
 
         let expanded = expand_skill_command("/skill:x\"on_error=\"bad", &skills).unwrap();
@@ -570,5 +586,22 @@ Use Clippy and avoid unnecessary allocations.
         assert_eq!(body_no_fm, "# Heading");
 
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn parse_frontmatter_handles_empty_and_strict_delimiter_line() {
+        let (fm_empty, body_empty) = parse_frontmatter("---\n---\nBody");
+        assert!(fm_empty.is_empty());
+        assert_eq!(body_empty, "Body");
+
+        let (fm_crlf, body_crlf) = parse_frontmatter("---\r\n---\r\nBody CRLF");
+        assert!(fm_crlf.is_empty());
+        assert_eq!(body_crlf, "Body CRLF");
+
+        let (fm_mid, body_mid) =
+            parse_frontmatter("---\nname: demo\n---not-a-delimiter\ndescription: kept\n---\nReal body");
+        assert_eq!(fm_mid.get("name").map(String::as_str), Some("demo"));
+        assert_eq!(fm_mid.get("description").map(String::as_str), Some("kept"));
+        assert_eq!(body_mid, "Real body");
     }
 }

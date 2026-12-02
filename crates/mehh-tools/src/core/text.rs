@@ -69,14 +69,42 @@ pub(crate) fn apply_replacements_to_original(
     // bytes inside string/char literals. A plain `find('\n')` can pick up the
     // CRLF inside `let s = "\r\n";` and wrongly rewrite new_text to CRLF.
     let get_line_ending_at = |content: &str, offset: usize| -> &'static str {
-        let line_start = content[..offset].rfind('\n').map_or(0, |pos| pos + 1);
         let bytes = content.as_bytes();
+        if offset == bytes.len() && offset > 0 && bytes[offset - 1] == b'\n' {
+            return if offset >= 2 && bytes[offset - 2] == b'\r' {
+                "\r\n"
+            } else {
+                "\n"
+            };
+        }
+        let line_start = content[..offset].rfind('\n').map_or(0, |pos| pos + 1);
         let mut i = line_start;
         let mut quote: Option<u8> = None;
+        let mut raw_hashes: Option<usize> = None;
+        let mut block_comment = false;
         let mut escaped = false;
 
         while i < bytes.len() {
             let byte = bytes[i];
+            let next = bytes.get(i + 1).copied();
+            if block_comment {
+                if byte == b'*' && next == Some(b'/') {
+                    block_comment = false;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            if let Some(hashes) = raw_hashes {
+                if byte == b'"' && (1..=hashes).all(|h| bytes.get(i + h) == Some(&b'#')) {
+                    raw_hashes = None;
+                    i += 1 + hashes;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
             if let Some(q) = quote {
                 if escaped {
                     escaped = false;
@@ -89,8 +117,64 @@ pub(crate) fn apply_replacements_to_original(
                 continue;
             }
             match byte {
+                b'/' if next == Some(b'/') => {
+                    while i < bytes.len() && bytes[i] != b'\n' {
+                        i += 1;
+                    }
+                }
+                b'/' if next == Some(b'*') => {
+                    block_comment = true;
+                    i += 2;
+                }
+                b'#' if i == line_start || bytes[i - 1].is_ascii_whitespace() => {
+                    while i < bytes.len() && bytes[i] != b'\n' {
+                        i += 1;
+                    }
+                }
+                b'r' | b'b' | b'c' => {
+                    let prev_ok = i == line_start
+                        || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+                    let mut j = i + 1;
+                    let mut valid_raw = prev_ok;
+                    if byte != b'r' {
+                        if bytes.get(j) == Some(&b'r') {
+                            j += 1;
+                        } else {
+                            valid_raw = false;
+                        }
+                    }
+                    if valid_raw {
+                        let start_hashes = j;
+                        while bytes.get(j) == Some(&b'#') {
+                            j += 1;
+                        }
+                        if bytes.get(j) == Some(&b'"') {
+                            raw_hashes = Some(j - start_hashes);
+                            i = j + 1;
+                            continue;
+                        }
+                    }
+                    i += 1;
+                }
                 b'"' => {
-                    quote = Some(byte);
+                    let limit = bytes.len().min(i + 4096);
+                    let mut j = i + 1;
+                    let mut esc = false;
+                    let mut closed = false;
+                    while j < limit {
+                        if esc {
+                            esc = false;
+                        } else if bytes[j] == b'\\' {
+                            esc = true;
+                        } else if bytes[j] == b'"' {
+                            closed = true;
+                            break;
+                        }
+                        j += 1;
+                    }
+                    if closed {
+                        quote = Some(byte);
+                    }
                     i += 1;
                 }
                 b'\'' => {
@@ -135,7 +219,7 @@ pub(crate) fn apply_replacements_to_original(
         }
         let crlf_count = crlf_indices.len();
         let lf_count = content.as_bytes().iter().filter(|&&b| b == b'\n').count();
-        if crlf_count == lf_count {
+        if crlf_count.saturating_mul(2) > lf_count {
             "\r\n"
         } else {
             "\n"
@@ -383,5 +467,83 @@ mod tests {
         )
         .unwrap();
         assert_eq!(ins, "START:a:MID\r\nb\r:END");
+
+        // Dominant CRLF file with one bare LF string literal still uses CRLF when appending at EOF.
+        let mixed_crlf = "a\r\nb = \"x\ny\";\r\nc\r\n";
+        let mixed_norm = normalize_crlf_cow(mixed_crlf);
+        let appended = apply_replacements_to_original(
+            mixed_crlf,
+            &[MatchedReplacement {
+                start: mixed_norm.len(),
+                end: mixed_norm.len(),
+                new_text: "d\ne\n".into(),
+            }],
+        )
+        .unwrap();
+        assert_eq!(appended, "a\r\nb = \"x\ny\";\r\nc\r\nd\r\ne\r\n");
+
+        // Exact 50/50 CRLF vs LF tie (e.g. LF file without trailing newline containing one `\r\n`
+        // inside a string literal) must preserve LF instead of converting appended text to CRLF.
+        let tied_lf = "a\nlet s = \"\r\n\";";
+        let tied_norm = normalize_crlf_cow(tied_lf);
+        let tied_appended = apply_replacements_to_original(
+            tied_lf,
+            &[MatchedReplacement {
+                start: tied_norm.len(),
+                end: tied_norm.len(),
+                new_text: "\nb\nc\n".into(),
+            }],
+        )
+        .unwrap();
+        assert_eq!(tied_appended, "a\nlet s = \"\r\n\";\nb\nc\n");
+
+        // Unmatched '"' in a comment line must NOT swallow '\n' into a later CRLF line.
+        let comment_quote_crlf = "a\r\n// unmatched \" quote in comment\r\nTARGET = 1\nnext\n";
+        let comment_quote = "// unmatched \" quote in comment\nTARGET = 1\r\nb\r\n";
+        let _ = comment_quote_crlf;
+        let start = comment_quote.find("TARGET").unwrap();
+        let end = start + "TARGET = 1".len();
+        let edited = apply_replacements_to_original(
+            comment_quote,
+            &[MatchedReplacement {
+                start,
+                end,
+                new_text: "X\nY".into(),
+            }],
+        )
+        .unwrap();
+        // Comment line used LF so the line containing '//' ended with LF; TARGET line ends with CRLF.
+        // Wait: test line ABOVE target having unmatched '"' before LF when TARGET has no EOL or wait:
+        assert!(edited.contains("X\r\nY\r\n"), "got: {edited:?}");
+
+        // Specifically: edit starts ON the line with unmatched '"' and file is predominantly CRLF:
+        let lf_comment = "// unmatched \" quote\nTARGET = 1\r\n// later\r\n";
+        let s2 = lf_comment.find("// unmatched").unwrap();
+        let e2 = s2 + "// unmatched \" quote".len();
+        let edited2 = apply_replacements_to_original(
+            lf_comment,
+            &[MatchedReplacement {
+                start: s2,
+                end: e2,
+                new_text: "// line1\n// line2".into(),
+            }],
+        )
+        .unwrap();
+        assert_eq!(edited2, "// line1\n// line2\nTARGET = 1\r\n// later\r\n");
+
+        // Block comment /* "unclosed */ must not poison following line endings or quotes.
+        let blk = "/* \"unclosed */\nTARGET = 1\r\n// tail\r\n";
+        let bs = blk.find("/*").unwrap();
+        let be = blk.find("*/").unwrap() + 2;
+        let blk_edited = apply_replacements_to_original(
+            blk,
+            &[MatchedReplacement {
+                start: bs,
+                end: be,
+                new_text: "// c1\n// c2".into(),
+            }],
+        )
+        .unwrap();
+        assert_eq!(blk_edited, "// c1\n// c2\nTARGET = 1\r\n// tail\r\n");
     }
 }

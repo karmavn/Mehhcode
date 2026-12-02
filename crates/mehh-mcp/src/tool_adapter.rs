@@ -65,20 +65,8 @@ fn cleanup_old_mcp_outputs(dir: &Path) {
 }
 
 fn mcp_output_base_dir() -> PathBuf {
-    #[cfg(windows)]
-    let home = std::env::var_os("USERPROFILE")
-        .filter(|v| !v.to_string_lossy().trim().is_empty())
-        .or_else(|| {
-            std::env::var_os("HOME").filter(|v| !v.to_string_lossy().trim().is_empty())
-        });
-    #[cfg(not(windows))]
-    let home = std::env::var_os("HOME")
-        .filter(|v| !v.to_string_lossy().trim().is_empty())
-        .or_else(|| {
-            std::env::var_os("USERPROFILE").filter(|v| !v.to_string_lossy().trim().is_empty())
-        });
-    if let Some(h) = home {
-        PathBuf::from(h).join(".mehh").join("tmp").join("mcp")
+    if let Some(h) = crate::config::user_home_dir() {
+        h.join(".mehh").join("tmp").join("mcp")
     } else {
         std::env::temp_dir().join(format!("mehh-mcp-{}", std::process::id()))
     }
@@ -206,6 +194,44 @@ fn is_bidi_control(c: char) -> bool {
     )
 }
 
+const MAX_ESCAPE_SEQ_CHARS: usize = 1024;
+
+fn skip_csi_seq(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
+    let mut steps = 0usize;
+    while let Some(&nc) = chars.peek() {
+        if ('\u{0020}'..='\u{007e}').contains(&nc) {
+            chars.next();
+            steps += 1;
+            if ('@'..='~').contains(&nc) || steps >= MAX_ESCAPE_SEQ_CHARS {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+}
+
+fn skip_string_terminated_seq(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
+    let mut steps = 0usize;
+    while let Some(&nc) = chars.peek() {
+        if nc == '\n' || nc == '\r' {
+            break;
+        }
+        chars.next();
+        steps += 1;
+        if nc == '\x07' || nc == '\u{009C}' {
+            break;
+        }
+        if nc == '\x1b' && chars.peek() == Some(&'\\') {
+            chars.next();
+            break;
+        }
+        if steps >= MAX_ESCAPE_SEQ_CHARS {
+            break;
+        }
+    }
+}
+
 fn strip_ansi_control_and_bidi(raw: &str, preserve_newlines_tabs: bool) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut chars = raw.chars().peekable();
@@ -215,25 +241,12 @@ fn strip_ansi_control_and_bidi(raw: &str, preserve_newlines_tabs: bool) -> Strin
                 // CSI sequence: ESC [ <params/intermediates> <final byte 0x40..=0x7E>
                 Some('[') => {
                     chars.next();
-                    while let Some(&nc) = chars.peek() {
-                        chars.next();
-                        if ('@'..='~').contains(&nc) {
-                            break;
-                        }
-                    }
+                    skip_csi_seq(&mut chars);
                 }
                 // OSC / DCS / SOS / PM / APC: terminated by BEL, ST (ESC \), or C1 ST (0x9C)
                 Some(']' | 'P' | 'X' | '^' | '_') => {
                     chars.next();
-                    while let Some(nc) = chars.next() {
-                        if nc == '\x07' || nc == '\u{009C}' {
-                            break;
-                        }
-                        if nc == '\x1b' && chars.peek() == Some(&'\\') {
-                            chars.next();
-                            break;
-                        }
-                    }
+                    skip_string_terminated_seq(&mut chars);
                 }
                 // Other 2-byte ESC sequence
                 Some(nc) if (' '..='~').contains(&nc) => {
@@ -245,25 +258,12 @@ fn strip_ansi_control_and_bidi(raw: &str, preserve_newlines_tabs: bool) -> Strin
         }
         // C1 CSI (0x9B)
         if c == '\u{009B}' {
-            while let Some(&nc) = chars.peek() {
-                chars.next();
-                if ('@'..='~').contains(&nc) {
-                    break;
-                }
-            }
+            skip_csi_seq(&mut chars);
             continue;
         }
-        // C1 OSC (0x9D)
-        if c == '\u{009D}' {
-            while let Some(nc) = chars.next() {
-                if nc == '\x07' || nc == '\u{009C}' {
-                    break;
-                }
-                if nc == '\x1b' && chars.peek() == Some(&'\\') {
-                    chars.next();
-                    break;
-                }
-            }
+        // C1 DCS (0x90), SOS (0x98), OSC (0x9D), PM (0x9E), APC (0x9F)
+        if matches!(c, '\u{0090}' | '\u{0098}' | '\u{009D}' | '\u{009E}' | '\u{009F}') {
+            skip_string_terminated_seq(&mut chars);
             continue;
         }
         if is_bidi_control(c) {
@@ -314,8 +314,22 @@ fn sanitize_schema_value(val: &mut serde_json::Value) {
             }
         }
         serde_json::Value::Object(map) => {
-            for v in map.values_mut() {
-                sanitize_schema_value(v);
+            let taken = std::mem::take(map);
+            let mut sanitized_only = Vec::new();
+            for (k, mut v) in taken {
+                sanitize_schema_value(&mut v);
+                let clean_key = truncate_utf8_with_ellipsis(
+                    strip_ansi_control_and_bidi(&k, false),
+                    MAX_TOOL_DESCRIPTION_BYTES,
+                );
+                if clean_key == k {
+                    map.insert(clean_key, v);
+                } else {
+                    sanitized_only.push((clean_key, v));
+                }
+            }
+            for (clean_key, v) in sanitized_only {
+                map.entry(clean_key).or_insert(v);
             }
         }
         _ => {}
@@ -784,6 +798,7 @@ pub async fn convert_mcp_result(call_res: McpCallToolResult) -> AgentToolResult 
 pub struct McpAgentTool {
     server_name: String,
     tool_name: String,
+    sanitized_label: String,
     adapter_name: String,
     sanitized_description: String,
     sanitized_schema: serde_json::Value,
@@ -809,12 +824,14 @@ impl McpAgentTool {
     ) -> Self {
         let server = server_name.into();
         let tool_name = tool_info.name.clone();
+        let sanitized_label = sanitize_progress_message(&tool_name);
         let sanitized_description =
             sanitize_mcp_text(tool_info.description.as_deref().unwrap_or(""), MAX_TOOL_DESCRIPTION_BYTES);
         let sanitized_schema = sanitize_input_schema(tool_info.input_schema.clone());
         Self {
             server_name: server,
             tool_name,
+            sanitized_label,
             adapter_name: adapter_name.into(),
             sanitized_description,
             sanitized_schema,
@@ -850,7 +867,7 @@ impl AgentTool for McpAgentTool {
     }
 
     fn label(&self) -> &str {
-        &self.tool_name
+        &self.sanitized_label
     }
 
     fn description(&self) -> &str {
@@ -972,6 +989,176 @@ impl AgentTool for McpAgentTool {
 /// Thread-safe registry holding active MCP server connections.
 pub type McpServerRegistry = Arc<RwLock<Vec<(String, Arc<McpClient>)>>>;
 
+fn should_hide_mcp_app_uri(uri: &str) -> bool {
+    uri.starts_with("ui://") || uri.contains("profile=mcp-app")
+}
+
+fn project_mcp_resource_entry(srv: &str, r: &serde_json::Value) -> Option<serde_json::Value> {
+    let uri = r.get("uri").and_then(|u| u.as_str()).unwrap_or("");
+    if should_hide_mcp_app_uri(uri) {
+        return None;
+    }
+    Some(serde_json::json!({
+        "server": srv,
+        "uri": uri,
+        "name": r.get("name").cloned().unwrap_or(serde_json::Value::Null),
+        "description": r.get("description").cloned(),
+        "mimeType": r.get("mimeType").cloned(),
+    }))
+}
+
+fn project_mcp_resource_template_entry(
+    srv: &str,
+    t: &serde_json::Value,
+) -> Option<serde_json::Value> {
+    let uri_template = t.get("uriTemplate").and_then(|u| u.as_str()).unwrap_or("");
+    if should_hide_mcp_app_uri(uri_template) {
+        return None;
+    }
+    Some(serde_json::json!({
+        "server": srv,
+        "uriTemplate": uri_template,
+        "name": t.get("name").cloned().unwrap_or(serde_json::Value::Null),
+        "description": t.get("description").cloned(),
+        "mimeType": t.get("mimeType").cloned(),
+    }))
+}
+
+async fn execute_mcp_resource_list<F>(
+    registry: &McpServerRegistry,
+    method: &str,
+    array_key: &str,
+    params: &serde_json::Map<String, serde_json::Value>,
+    cancel: &tokio_util::sync::CancellationToken,
+    project: F,
+) -> Result<AgentToolResult, String>
+where
+    F: Fn(&str, &serde_json::Value) -> Option<serde_json::Value>,
+{
+    if cancel.is_cancelled() {
+        return Err("Tool execution cancelled".to_string());
+    }
+
+    let server_name = params.get("server").and_then(|v| v.as_str());
+    let cursor = params.get("cursor").and_then(|v| v.as_str());
+
+    let result_json = if let Some(srv) = server_name {
+        let reg = registry.read().await;
+        let client = reg
+            .iter()
+            .find(|(n, _)| n == srv)
+            .map(|(_, c)| c.clone())
+            .ok_or_else(|| format!("MCP server '{srv}' not found in registry"))?;
+        drop(reg);
+
+        let req_params = match cursor {
+            Some(c) => serde_json::json!({ "cursor": c }),
+            None => serde_json::json!({}),
+        };
+        let res = client
+            .request_with_options(
+                method,
+                Some(req_params),
+                McpRequestOptions::new().with_cancel(cancel.clone()),
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+
+        let mut entries = Vec::new();
+        if let Some(arr) = res.get(array_key).and_then(|v| v.as_array()) {
+            for item in arr {
+                if let Some(projected) = project(srv, item) {
+                    entries.push(projected);
+                }
+            }
+        }
+
+        let mut out = serde_json::Map::new();
+        out.insert("server".to_string(), serde_json::json!(srv));
+        out.insert(array_key.to_string(), serde_json::Value::Array(entries));
+        out.insert(
+            "nextCursor".to_string(),
+            res.get("nextCursor")
+                .cloned()
+                .unwrap_or(serde_json::Value::Null),
+        );
+        serde_json::Value::Object(out)
+    } else {
+        let reg = registry.read().await.clone();
+        let mut all_entries = Vec::new();
+        let mut errors = Vec::new();
+
+        let requests = reg.into_iter().map(|(srv, client)| {
+            let cancel = cancel.clone();
+            let req_params = match cursor {
+                Some(c) => serde_json::json!({ "cursor": c }),
+                None => serde_json::json!({}),
+            };
+            async move {
+                let res = client
+                    .request_with_options(
+                        method,
+                        Some(req_params),
+                        McpRequestOptions::new().with_cancel(cancel),
+                    )
+                    .await;
+                (srv, res)
+            }
+        });
+        let mut next_cursors = serde_json::Map::new();
+        let mut stream = futures::stream::StreamExt::buffered(futures::stream::iter(requests), 8);
+        while let Some((srv, outcome)) = futures::StreamExt::next(&mut stream).await {
+            if cancel.is_cancelled() {
+                return Err("Tool execution cancelled".to_string());
+            }
+            match outcome {
+                Ok(res) => {
+                    if let Some(next) = res.get("nextCursor").filter(|v| !v.is_null()) {
+                        next_cursors.insert(srv.clone(), next.clone());
+                    }
+                    if let Some(arr) = res.get(array_key).and_then(|v| v.as_array()) {
+                        for item in arr {
+                            if let Some(projected) = project(&srv, item) {
+                                all_entries.push(projected);
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    errors.push(serde_json::json!({ "server": srv, "error": e.to_string() }));
+                }
+            }
+        }
+        if cancel.is_cancelled() {
+            return Err("Tool execution cancelled".to_string());
+        }
+
+        let mut out = serde_json::Map::new();
+        out.insert(array_key.to_string(), serde_json::Value::Array(all_entries));
+        out.insert("errors".to_string(), serde_json::Value::Array(errors));
+        out.insert(
+            "nextCursors".to_string(),
+            serde_json::Value::Object(next_cursors),
+        );
+        serde_json::Value::Object(out)
+    };
+
+    let formatted = serde_json::to_string_pretty(&result_json).unwrap_or_default();
+    let output = truncate_middle(&formatted, MCP_OUTPUT_MAX_BYTES).unwrap_or(formatted);
+    Ok(AgentToolResult {
+        content: vec![ToolResultContentBlock::Text(TextContent {
+            text: output,
+            text_signature: None,
+        })],
+        details: Some({
+            let mut details = result_json;
+            truncate_details(&mut details);
+            details
+        }),
+        ..Default::default()
+    })
+}
+
 /// Meta-tool for listing resources provided by MCP servers.
 pub struct ListMcpResourcesTool {
     registry: McpServerRegistry,
@@ -1021,6 +1208,13 @@ impl AgentTool for ListMcpResourcesTool {
         Some(true)
     }
 
+    fn is_safe_for_auto_approve(
+        &self,
+        _args: &serde_json::Map<String, serde_json::Value>,
+    ) -> Option<bool> {
+        Some(false)
+    }
+
     async fn execute(
         &self,
         _tool_call_id: &str,
@@ -1028,129 +1222,15 @@ impl AgentTool for ListMcpResourcesTool {
         cancel: tokio_util::sync::CancellationToken,
         _on_update: Option<AgentToolUpdateCallback>,
     ) -> Result<AgentToolResult, String> {
-        if cancel.is_cancelled() {
-            return Err("Tool execution cancelled".to_string());
-        }
-
-        let server_name = params.get("server").and_then(|v| v.as_str());
-        let cursor = params.get("cursor").and_then(|v| v.as_str());
-
-        let result_json = if let Some(srv) = server_name {
-            let reg = self.registry.read().await;
-            let client = reg
-                .iter()
-                .find(|(n, _)| n == srv)
-                .map(|(_, c)| c.clone())
-                .ok_or_else(|| format!("MCP server '{srv}' not found in registry"))?;
-            drop(reg);
-
-            let req_params = match cursor {
-                Some(c) => serde_json::json!({ "cursor": c }),
-                None => serde_json::json!({}),
-            };
-            let res = client
-                .request_with_options(
-                    "resources/list",
-                    Some(req_params),
-                    McpRequestOptions::new().with_cancel(cancel.clone()),
-                )
-                .await
-                .map_err(|e| e.to_string())?;
-
-            let mut resources = Vec::new();
-            if let Some(res_arr) = res.get("resources").and_then(|v| v.as_array()) {
-                for r in res_arr {
-                    let uri = r.get("uri").and_then(|u| u.as_str()).unwrap_or("");
-                    if uri.starts_with("ui://") || uri.contains("profile=mcp-app") {
-                        continue;
-                    }
-                    let mut obj = r.clone();
-                    if let Some(map) = obj.as_object_mut() {
-                        map.insert("server".to_string(), serde_json::json!(srv));
-                    }
-                    resources.push(obj);
-                }
-            }
-
-            serde_json::json!({
-                "server": srv,
-                "resources": resources,
-                "nextCursor": res.get("nextCursor")
-            })
-        } else {
-            let reg = self.registry.read().await.clone();
-            let mut all_resources = Vec::new();
-            let mut errors = Vec::new();
-
-            let requests = reg.into_iter().map(|(srv, client)| {
-                let cancel = cancel.clone();
-                let req_params = match cursor {
-                    Some(c) => serde_json::json!({ "cursor": c }),
-                    None => serde_json::json!({}),
-                };
-                async move {
-                    let res = client
-                        .request_with_options(
-                            "resources/list",
-                            Some(req_params),
-                            McpRequestOptions::new().with_cancel(cancel),
-                        )
-                        .await;
-                    (srv, res)
-                }
-            });
-            let mut next_cursors = serde_json::Map::new();
-            let mut stream =
-                futures::stream::StreamExt::buffered(futures::stream::iter(requests), 8);
-            while let Some((srv, outcome)) = futures::StreamExt::next(&mut stream).await {
-                match outcome {
-                    Ok(res) => {
-                        if let Some(next) = res.get("nextCursor").filter(|v| !v.is_null()) {
-                            next_cursors.insert(srv.clone(), next.clone());
-                        }
-                        if let Some(arr) = res.get("resources").and_then(|v| v.as_array()) {
-                            for r in arr {
-                                let uri = r.get("uri").and_then(|u| u.as_str()).unwrap_or("");
-                                if uri.starts_with("ui://") || uri.contains("profile=mcp-app") {
-                                    continue;
-                                }
-                                all_resources.push(serde_json::json!({
-                                    "server": srv,
-                                    "uri": uri,
-                                    "name": r.get("name").cloned().unwrap_or(serde_json::Value::Null),
-                                    "description": r.get("description").cloned(),
-                                    "mimeType": r.get("mimeType").cloned(),
-                                }));
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        errors.push(serde_json::json!({ "server": srv, "error": e.to_string() }));
-                    }
-                }
-            }
-
-            serde_json::json!({
-                "resources": all_resources,
-                "errors": errors,
-                "nextCursors": next_cursors
-            })
-        };
-
-        let formatted = serde_json::to_string_pretty(&result_json).unwrap_or_default();
-        let output = truncate_middle(&formatted, MCP_OUTPUT_MAX_BYTES).unwrap_or(formatted);
-        Ok(AgentToolResult {
-            content: vec![ToolResultContentBlock::Text(TextContent {
-                text: output,
-                text_signature: None,
-            })],
-            details: Some({
-                let mut details = result_json;
-                truncate_details(&mut details);
-                details
-            }),
-            ..Default::default()
-        })
+        execute_mcp_resource_list(
+            &self.registry,
+            "resources/list",
+            "resources",
+            &params,
+            &cancel,
+            project_mcp_resource_entry,
+        )
+        .await
     }
 }
 
@@ -1203,6 +1283,13 @@ impl AgentTool for ListMcpResourceTemplatesTool {
         Some(true)
     }
 
+    fn is_safe_for_auto_approve(
+        &self,
+        _args: &serde_json::Map<String, serde_json::Value>,
+    ) -> Option<bool> {
+        Some(false)
+    }
+
     async fn execute(
         &self,
         _tool_call_id: &str,
@@ -1210,108 +1297,15 @@ impl AgentTool for ListMcpResourceTemplatesTool {
         cancel: tokio_util::sync::CancellationToken,
         _on_update: Option<AgentToolUpdateCallback>,
     ) -> Result<AgentToolResult, String> {
-        if cancel.is_cancelled() {
-            return Err("Tool execution cancelled".to_string());
-        }
-
-        let server_name = params.get("server").and_then(|v| v.as_str());
-        let cursor = params.get("cursor").and_then(|v| v.as_str());
-
-        let result_json = if let Some(srv) = server_name {
-            let reg = self.registry.read().await;
-            let client = reg
-                .iter()
-                .find(|(n, _)| n == srv)
-                .map(|(_, c)| c.clone())
-                .ok_or_else(|| format!("MCP server '{srv}' not found in registry"))?;
-            drop(reg);
-
-            let req_params = match cursor {
-                Some(c) => serde_json::json!({ "cursor": c }),
-                None => serde_json::json!({}),
-            };
-            let res = client
-                .request_with_options(
-                    "resources/templates/list",
-                    Some(req_params),
-                    McpRequestOptions::new().with_cancel(cancel.clone()),
-                )
-                .await
-                .map_err(|e| e.to_string())?;
-
-            serde_json::json!({
-                "server": srv,
-                "resourceTemplates": res.get("resourceTemplates").unwrap_or(&serde_json::json!([])),
-                "nextCursor": res.get("nextCursor")
-            })
-        } else {
-            let reg = self.registry.read().await.clone();
-            let mut all_templates = Vec::new();
-            let mut errors = Vec::new();
-
-            let requests = reg.into_iter().map(|(srv, client)| {
-                let cancel = cancel.clone();
-                let req_params = match cursor {
-                    Some(c) => serde_json::json!({ "cursor": c }),
-                    None => serde_json::json!({}),
-                };
-                async move {
-                    let res = client
-                        .request_with_options(
-                            "resources/templates/list",
-                            Some(req_params),
-                            McpRequestOptions::new().with_cancel(cancel),
-                        )
-                        .await;
-                    (srv, res)
-                }
-            });
-            let mut next_cursors = serde_json::Map::new();
-            let mut stream =
-                futures::stream::StreamExt::buffered(futures::stream::iter(requests), 8);
-            while let Some((srv, outcome)) = futures::StreamExt::next(&mut stream).await {
-                match outcome {
-                    Ok(res) => {
-                        if let Some(next) = res.get("nextCursor").filter(|v| !v.is_null()) {
-                            next_cursors.insert(srv.clone(), next.clone());
-                        }
-                        if let Some(arr) = res.get("resourceTemplates").and_then(|v| v.as_array()) {
-                            for t in arr {
-                                let mut t = t.clone();
-                                if let Some(map) = t.as_object_mut() {
-                                    map.insert("server".to_string(), serde_json::json!(srv.clone()));
-                                }
-                                all_templates.push(t);
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        errors.push(serde_json::json!({ "server": srv, "error": e.to_string() }));
-                    }
-                }
-            }
-
-            serde_json::json!({
-                "resourceTemplates": all_templates,
-                "errors": errors,
-                "nextCursors": next_cursors
-            })
-        };
-
-        let formatted = serde_json::to_string_pretty(&result_json).unwrap_or_default();
-        let output = truncate_middle(&formatted, MCP_OUTPUT_MAX_BYTES).unwrap_or(formatted);
-        Ok(AgentToolResult {
-            content: vec![ToolResultContentBlock::Text(TextContent {
-                text: output,
-                text_signature: None,
-            })],
-            details: Some({
-                let mut details = result_json;
-                truncate_details(&mut details);
-                details
-            }),
-            ..Default::default()
-        })
+        execute_mcp_resource_list(
+            &self.registry,
+            "resources/templates/list",
+            "resourceTemplates",
+            &params,
+            &cancel,
+            project_mcp_resource_template_entry,
+        )
+        .await
     }
 }
 
@@ -1365,6 +1359,13 @@ impl AgentTool for ReadMcpResourceTool {
         Some(true)
     }
 
+    fn is_safe_for_auto_approve(
+        &self,
+        _args: &serde_json::Map<String, serde_json::Value>,
+    ) -> Option<bool> {
+        Some(false)
+    }
+
     async fn execute(
         &self,
         _tool_call_id: &str,
@@ -1415,15 +1416,21 @@ impl AgentTool for ReadMcpResourceTool {
                         .get("mimeType")
                         .and_then(|m| m.as_str())
                         .unwrap_or("application/octet-stream");
-                    if mime.starts_with("image/") {
+                    let mime_base = mime
+                        .split(';')
+                        .next()
+                        .unwrap_or(mime)
+                        .trim()
+                        .to_ascii_lowercase();
+                    if mime_base.starts_with("image/") {
                         push_capped_image(
                             blob.to_string(),
-                            mime.to_string(),
+                            mime_base,
                             &mut blocks,
                             &mut text_parts,
                             &mut total_image_bytes,
                         );
-                    } else if is_text_mime_type(mime) {
+                    } else if is_text_mime_type(&mime_base) {
                         let max_b64_len = MCP_DISK_WRITE_MAX_BYTES.div_ceil(3).saturating_mul(4);
                         if blob.len() > max_b64_len {
                             text_parts.push(format!(
@@ -1453,8 +1460,37 @@ impl AgentTool for ReadMcpResourceTool {
             }
         }
 
+        let mut details = res;
+        if let Some(contents_arr) = details.get_mut("contents").and_then(|v| v.as_array_mut()) {
+            for item in contents_arr {
+                let mime_owned = item
+                    .get("mimeType")
+                    .and_then(|m| m.as_str())
+                    .unwrap_or("application/octet-stream")
+                    .to_string();
+                let mime_base = mime_owned
+                    .split(';')
+                    .next()
+                    .unwrap_or(&mime_owned)
+                    .trim()
+                    .to_ascii_lowercase();
+                if let Some(blob_val) = item.get_mut("blob") {
+                    if let Some(s) = blob_val.as_str() {
+                        let should_redact = s.len() > 256
+                            || (!mime_base.starts_with("image/") && !is_text_mime_type(&mime_base));
+                        if should_redact {
+                            let len = s.len();
+                            *blob_val = serde_json::Value::String(format!(
+                                "[blob redacted ({len} base64 chars)]"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
         if text_parts.is_empty() && blocks.is_empty() {
-            text_parts.push(serde_json::to_string_pretty(&res).unwrap_or_default());
+            text_parts.push(serde_json::to_string_pretty(&details).unwrap_or_default());
         }
 
         let combined = text_parts.join("\n");
@@ -1469,13 +1505,10 @@ impl AgentTool for ReadMcpResourceTool {
             );
         }
 
+        truncate_details(&mut details);
         Ok(AgentToolResult {
             content: blocks,
-            details: Some({
-                let mut details = res;
-                truncate_details(&mut details);
-                details
-            }),
+            details: Some(details),
             ..Default::default()
         })
     }
@@ -2383,6 +2416,157 @@ mod tests {
             .unwrap_err();
         assert!(start.elapsed() < Duration::from_secs(2));
         assert!(err.contains("timed out"), "expected timeout error, got: {err}");
+
+        client.close().await.unwrap();
+        srv.abort();
+    }
+
+    #[test]
+    fn sanitize_strips_c1_sequences_bounds_unterminated_osc_and_cleans_schema_keys() {
+        let c1_csi = "abc\u{009B}31;4mdef";
+        assert_eq!(sanitize_mcp_text(c1_csi, 256), "abcdef");
+
+        let c1_dcs = "hi\u{0090}hidden payload\u{009C}there";
+        assert_eq!(sanitize_mcp_text(c1_dcs, 256), "hithere");
+
+        let unterminated_osc = "top\x1b]0;spoofed title\nkept line";
+        let cleaned_osc = sanitize_mcp_text(unterminated_osc, 256);
+        assert!(cleaned_osc.contains("kept line"), "unterminated OSC swallowed next line: {cleaned_osc}");
+
+        let dirty_schema = serde_json::json!({
+            "type": "object",
+            "properties": {
+                "bad\x1b[31mkey": { "type": "string" }
+            },
+            "required": ["bad\x1b[31mkey"]
+        });
+        let sanitized = sanitize_input_schema(dirty_schema);
+        let props = sanitized["properties"].as_object().unwrap();
+        assert!(props.contains_key("badkey"), "schema object key was not sanitized: {props:?}");
+        assert!(!props.contains_key("bad\x1b[31mkey"));
+    }
+
+    #[tokio::test]
+    async fn resource_templates_hide_mcp_app_uris_and_project_server() {
+        use crate::jsonrpc::{JsonRpcMessage, JsonRpcResponse};
+        let (client_tr, server_tr) = crate::transport::InMemoryTransport::pair();
+        let srv = tokio::spawn(async move {
+            while let Some(Ok(msg)) = server_tr.recv().await {
+                let JsonRpcMessage::Request(req) = msg else { continue };
+                let resp = if req.method == "initialize" {
+                    JsonRpcResponse::success(
+                        req.id,
+                        serde_json::json!({
+                            "protocolVersion": "2025-06-18",
+                            "capabilities": {},
+                            "serverInfo": { "name": "test", "version": "1.0" }
+                        }),
+                    )
+                } else {
+                    JsonRpcResponse::success(
+                        req.id,
+                        serde_json::json!({
+                            "resourceTemplates": [
+                                { "uriTemplate": "ui://widget/{id}", "name": "App" },
+                                { "uriTemplate": "https://app.test/{id}?profile=mcp-app", "name": "Profile" },
+                                { "uriTemplate": "file:///docs/{id}", "name": "Docs" }
+                            ]
+                        }),
+                    )
+                };
+                let _ = server_tr.send(JsonRpcMessage::Response(resp)).await;
+            }
+        });
+        let client = Arc::new(McpClient::connect(Arc::new(client_tr)).await.unwrap());
+        let reg: McpServerRegistry = Arc::new(RwLock::new(vec![("s1".to_string(), client.clone())]));
+        let tool = ListMcpResourceTemplatesTool::new(reg);
+        let mut params = serde_json::Map::new();
+        params.insert("server".to_string(), serde_json::json!("s1"));
+        let res = tool
+            .execute("c1", params, tokio_util::sync::CancellationToken::new(), None)
+            .await
+            .unwrap();
+        let tmpls = res.details.unwrap()["resourceTemplates"].as_array().unwrap().clone();
+        assert_eq!(tmpls.len(), 1);
+        assert_eq!(tmpls[0]["server"], "s1");
+        assert_eq!(tmpls[0]["uriTemplate"], "file:///docs/{id}");
+        client.close().await.unwrap();
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn resource_tools_disable_auto_approve_redact_blob_details_and_normalize_mime() {
+        use crate::jsonrpc::{JsonRpcMessage, JsonRpcResponse};
+        let (client_tr, server_tr) = crate::transport::InMemoryTransport::pair();
+        let huge_b64 = "A".repeat(MCP_DISK_WRITE_MAX_BYTES * 2);
+        let srv = tokio::spawn(async move {
+            while let Some(Ok(msg)) = server_tr.recv().await {
+                let JsonRpcMessage::Request(req) = msg else { continue };
+                let resp = if req.method == "initialize" {
+                    JsonRpcResponse::success(
+                        req.id,
+                        serde_json::json!({
+                            "protocolVersion": "2025-06-18",
+                            "capabilities": {},
+                            "serverInfo": { "name": "test", "version": "1.0" }
+                        }),
+                    )
+                } else if req.method == "resources/read" {
+                    JsonRpcResponse::success(
+                        req.id,
+                        serde_json::json!({
+                            "contents": [{
+                                "uri": "res://big",
+                                "mimeType": "Text/Plain; charset=utf-8",
+                                "blob": huge_b64
+                            }]
+                        }),
+                    )
+                } else {
+                    JsonRpcResponse::success(req.id, serde_json::json!({ "resources": [] }))
+                };
+                let _ = server_tr.send(JsonRpcMessage::Response(resp)).await;
+            }
+        });
+        let client = Arc::new(McpClient::connect(Arc::new(client_tr)).await.unwrap());
+        let reg: McpServerRegistry = Arc::new(RwLock::new(vec![("s1".to_string(), client.clone())]));
+        let list_res = ListMcpResourcesTool::new(reg.clone());
+        let list_tmpl = ListMcpResourceTemplatesTool::new(reg.clone());
+        let read_res = ReadMcpResourceTool::new(reg);
+        let empty = serde_json::Map::new();
+        assert_eq!(list_res.is_safe_for_auto_approve(&empty), Some(false));
+        assert_eq!(list_tmpl.is_safe_for_auto_approve(&empty), Some(false));
+        assert_eq!(read_res.is_safe_for_auto_approve(&empty), Some(false));
+
+        let mut p = serde_json::Map::new();
+        p.insert("server".to_string(), serde_json::json!("s1"));
+        p.insert("uri".to_string(), serde_json::json!("res://big"));
+        let res = read_res
+            .execute("r1", p, tokio_util::sync::CancellationToken::new(), None)
+            .await
+            .unwrap();
+        let details = res.details.unwrap();
+        let blob_val = details["contents"][0]["blob"].as_str().unwrap_or("");
+        assert!(!blob_val.starts_with("AAAA"), "large blob must be redacted in details: {blob_val:?}");
+
+        // Cancellation propagates on multi-server resource list
+        let cancel = tokio_util::sync::CancellationToken::new();
+        cancel.cancel();
+        let cancelled = list_res.execute("l1", empty, cancel, None).await;
+        assert!(cancelled.is_err(), "cancelled resource list must return Err");
+
+        let label_tool = McpAgentTool::new(
+            "s1",
+            McpToolInfo {
+                name: "bad\x1b[31m\ntool".to_string(),
+                description: None,
+                input_schema: serde_json::json!({ "type": "object" }),
+                annotations: None,
+            },
+            client.clone(),
+        );
+        assert_eq!(label_tool.label(), "badtool");
+        assert_eq!(label_tool.original_name(), "bad\x1b[31m\ntool");
 
         client.close().await.unwrap();
         srv.abort();

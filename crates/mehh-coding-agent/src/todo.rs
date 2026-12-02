@@ -75,29 +75,112 @@ pub(crate) const MOIM_END: &str = "</working_checklist>";
 pub const CLEARED_CHECKLIST_BLOCK: &str =
     "<working_checklist>\nAll working tasks cleared.\n</working_checklist>";
 
-/// Removes all `<working_checklist>...</working_checklist>` blocks from `text`.
-/// Returns whether `text` changed.
-pub(crate) fn strip_moim_text(text: &mut String) -> bool {
-    let mut changed = false;
-    while let Some(start) = text.find(MOIM_START) {
-        if let Some(rel_end) = text[start..].find(MOIM_END) {
-            let end = start + rel_end + MOIM_END.len();
-            text.replace_range(start..end, "");
-            changed = true;
+/// Returns the `(start, end)` byte range of the last innermost closed
+/// `<working_checklist>...</working_checklist>` block in `text`, if any.
+pub(crate) fn last_closed_moim_span(text: &str) -> Option<(usize, usize)> {
+    let mut search_end = text.len();
+    while let Some(end_pos) = text[..search_end].rfind(MOIM_END) {
+        let block_end = end_pos + MOIM_END.len();
+        if let Some(start_pos) = text[..end_pos].rfind(MOIM_START) {
+            return Some((start_pos, block_end));
+        }
+        search_end = end_pos;
+    }
+    None
+}
+
+/// Returns the `(start, end)` byte range of the final closed
+/// `<working_checklist>...</working_checklist>` block only when it sits at the
+/// trailing end of `text` (nothing but whitespace after it).
+pub(crate) fn trailing_closed_moim_span(text: &str) -> Option<(usize, usize)> {
+    let (start, end) = last_closed_moim_span(text)?;
+    if text[end..].trim().is_empty() {
+        Some((start, end))
+    } else {
+        None
+    }
+}
+
+/// Returns ascending `(start, end)` spans of consecutive trailing closed
+/// `<working_checklist>...</working_checklist>` blocks (stopping before any
+/// non-whitespace text so literal tags inside user prose are preserved).
+fn trailing_closed_moim_spans(text: &str) -> Vec<(usize, usize)> {
+    let Some((last_start, last_end)) = trailing_closed_moim_span(text) else {
+        return Vec::new();
+    };
+    let mut spans = vec![(last_start, last_end)];
+    let mut cur_start = last_start;
+    while let Some((prev_start, prev_end)) = last_closed_moim_span(&text[..cur_start]) {
+        if !text[prev_end..cur_start].trim().is_empty() {
+            break;
+        }
+        spans.push((prev_start, prev_end));
+        cur_start = prev_start;
+    }
+    spans.reverse();
+    spans
+}
+
+/// Returns ascending `(start, end)` spans of consecutive trailing system-generated
+/// `<working_checklist>...</working_checklist>` blocks, stopping before any user prose
+/// or non-generated `<working_checklist>` example block.
+pub(crate) fn trailing_generated_moim_spans(text: &str) -> Vec<(usize, usize)> {
+    let spans = trailing_closed_moim_spans(text);
+    let mut generated = Vec::new();
+    for &(s, e) in spans.iter().rev() {
+        if is_generated_checklist_block(&text[s..e]) {
+            generated.push((s, e));
         } else {
             break;
         }
     }
-    changed
+    generated.reverse();
+    generated
 }
 
-/// Strips `<working_checklist>` blocks when displaying stored messages to users.
+/// Returns true when a `<working_checklist>...</working_checklist>` span matches
+/// a system-generated checklist format rather than arbitrary user prose.
+pub(crate) fn is_generated_checklist_block(block: &str) -> bool {
+    let Some(inner) = block
+        .strip_prefix(MOIM_START)
+        .and_then(|s| s.strip_suffix(MOIM_END))
+    else {
+        return false;
+    };
+    let trimmed = inner.trim();
+    trimmed == "All working tasks cleared."
+        || trimmed.starts_with("Active tasks:")
+        || trimmed.starts_with("Project Memory & Goals (MOIM.md):")
+        || trimmed.starts_with("- [ ] ")
+        || trimmed.starts_with("- [/] ")
+        || trimmed.starts_with("- [x] ")
+        || trimmed.starts_with("[ ] ")
+        || trimmed.starts_with("[/] ")
+        || trimmed.starts_with("[x] ")
+}
+
+/// Removes trailing system-generated `<working_checklist>...</working_checklist>` blocks from `text`,
+/// stopping before any non-generated user prose block. Returns whether `text` changed.
+pub(crate) fn strip_generated_moim_text(text: &mut String) -> bool {
+    let spans = trailing_generated_moim_spans(text);
+    if spans.is_empty() {
+        return false;
+    }
+    let first_start = spans[0].0;
+    let last_end = spans[spans.len() - 1].1;
+    text.replace_range(first_start..last_end, "");
+    true
+}
+
+/// Strips trailing system-generated `<working_checklist>` blocks when displaying stored messages to users.
 pub(crate) fn strip_working_checklist_display(text: &str) -> String {
     if !text.contains(MOIM_START) {
         return text.to_string();
     }
     let mut out = text.to_string();
-    strip_moim_text(&mut out);
+    if !strip_generated_moim_text(&mut out) {
+        return text.to_string();
+    }
     if out.trim().is_empty() {
         String::new()
     } else {
@@ -131,11 +214,23 @@ fn escape_working_checklist_tags(input: &str) -> std::borrow::Cow<'_, str> {
 
 pub(crate) fn read_bounded_moim(cwd: &Path) -> Option<String> {
     use std::io::Read;
-    let moim_path = cwd.join(".mehh").join("MOIM.md");
-    let _meta = std::fs::symlink_metadata(&moim_path).ok()?;
-    let canon_moim = std::fs::canonicalize(&moim_path).ok()?;
+    let mehh_dir = cwd.join(".mehh");
+    let mehh_meta = std::fs::symlink_metadata(&mehh_dir).ok()?;
+    if mehh_meta.file_type().is_symlink() {
+        return None;
+    }
+    let moim_path = mehh_dir.join("MOIM.md");
+    let moim_meta = std::fs::symlink_metadata(&moim_path).ok()?;
+    if moim_meta.file_type().is_symlink() {
+        return None;
+    }
     let canon_cwd = std::fs::canonicalize(cwd).ok()?;
-    if !canon_moim.starts_with(&canon_cwd) || !canon_moim.is_file() {
+    let canon_mehh = std::fs::canonicalize(&mehh_dir).ok()?;
+    if !canon_mehh.starts_with(&canon_cwd) || !canon_mehh.is_dir() {
+        return None;
+    }
+    let canon_moim = std::fs::canonicalize(&moim_path).ok()?;
+    if !canon_moim.starts_with(&canon_mehh) || !canon_moim.is_file() {
         return None;
     }
 
@@ -646,5 +741,27 @@ mod tests {
         assert!(block.contains("&lt;/working_checklist&gt;"));
         assert!(!block.contains('\u{feff}'));
         assert!(block.len() < 10_000);
+    }
+
+    #[test]
+    fn wave4a_moim_rejects_symlink_mehh_dir_inside_cwd() {
+        let dir = crate::TempTestDir::new("wave4a_moim_symlink_dir");
+        let target_dir = dir.path().join("target_inside_cwd");
+        std::fs::create_dir_all(&target_dir).unwrap();
+        std::fs::write(target_dir.join("MOIM.md"), "Injected checklist").unwrap();
+        let link_mehh = dir.path().join(".mehh");
+
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&target_dir, &link_mehh).is_ok();
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_dir(&target_dir, &link_mehh).is_ok();
+
+        if linked {
+            assert_eq!(
+                read_bounded_moim(dir.path()),
+                None,
+                "symlink .mehh directory inside cwd must still be rejected by read_bounded_moim"
+            );
+        }
     }
 }

@@ -34,47 +34,53 @@ pub fn oauth_kind_for_provider(provider: &str) -> Option<OAuthProviderKind> {
 
 /// Helper to resolve environment variable for a provider.
 pub fn resolve_provider_env_var(provider: &str) -> Option<String> {
+    let non_empty_env = |name: &str| -> Option<String> {
+        std::env::var(name)
+            .ok()
+            .map(|val| val.trim().to_string())
+            .filter(|trimmed| !trimmed.is_empty())
+    };
     let trimmed_provider = provider.trim();
     if trimmed_provider.is_empty() {
         return None;
     }
     let p = trimmed_provider.to_ascii_lowercase();
+    if p == "bedrock" || p == "amazon-bedrock" {
+        if let Some(bearer) = non_empty_env("AWS_BEARER_TOKEN_BEDROCK") {
+            return Some(bearer);
+        }
+        if let Some(api_key) = non_empty_env("BEDROCK_API_KEY") {
+            return Some(api_key);
+        }
+        if let (Some(ak), Some(_sk)) = (
+            non_empty_env("AWS_ACCESS_KEY_ID"),
+            non_empty_env("AWS_SECRET_ACCESS_KEY"),
+        ) {
+            return Some(ak);
+        }
+        return None;
+    }
     let primary_var = env_api_key_name(&p);
-    if let Ok(val) = std::env::var(primary_var) {
-        let trimmed = val.trim().to_string();
-        if !trimmed.is_empty() {
+    if primary_var != "API_KEY" {
+        if let Some(trimmed) = non_empty_env(primary_var) {
+            return Some(trimmed);
+        }
+    } else {
+        // Dynamic lookup e.g. FOO_API_KEY for custom providers; never fall back
+        // to an unrelated ambient API_KEY environment variable.
+        let var_name = format!(
+            "{}_API_KEY",
+            trimmed_provider.to_ascii_uppercase().replace('-', "_")
+        );
+        if let Some(trimmed) = non_empty_env(&var_name) {
             return Some(trimmed);
         }
     }
 
     // Provider aliases and fallbacks
     if p == "google" || p == "gemini" {
-        if let Ok(val) = std::env::var("GOOGLE_API_KEY") {
-            let trimmed = val.trim().to_string();
-            if !trimmed.is_empty() {
-                return Some(trimmed);
-            }
-        }
-    } else if p == "bedrock" || p == "amazon-bedrock" {
-        if let Ok(val) = std::env::var("AWS_BEARER_TOKEN_BEDROCK") {
-            let trimmed = val.trim().to_string();
-            if !trimmed.is_empty() {
-                return Some(trimmed);
-            }
-        }
-    }
-
-    // Dynamic fallback e.g. FOO_API_KEY if primary_var was default "API_KEY"
-    if primary_var == "API_KEY" {
-        let var_name = format!(
-            "{}_API_KEY",
-            trimmed_provider.to_ascii_uppercase().replace('-', "_")
-        );
-        if let Ok(val) = std::env::var(var_name) {
-            let trimmed = val.trim().to_string();
-            if !trimmed.is_empty() {
-                return Some(trimmed);
-            }
+        if let Some(trimmed) = non_empty_env("GOOGLE_API_KEY") {
+            return Some(trimmed);
         }
     }
 
@@ -96,7 +102,7 @@ fn parse_stored_credential_value(val: serde_json::Value) -> Option<StoredCredent
                 env: None,
             });
         }
-    } else if let Some(obj) = val.as_object() {
+    } else if let Some(obj) = val.as_object().filter(|o| !o.contains_key("type")) {
         for field in &["apiKey", "api_key", "token", "accessToken"] {
             if let Some(s) = obj.get(*field).and_then(|v| v.as_str()) {
                 let trimmed = s.trim();
@@ -183,6 +189,11 @@ fn non_empty_trimmed_key(key: Option<&str>) -> Option<String> {
         .map(str::to_string)
 }
 
+fn is_key_like_env_name(name: &str) -> bool {
+    let upper = name.trim().to_ascii_uppercase();
+    upper.contains("KEY") || upper.contains("TOKEN") || upper.contains("SECRET")
+}
+
 fn resolve_stored_api_key(
     provider: &str,
     key: Option<&str>,
@@ -205,7 +216,7 @@ fn resolve_stored_api_key(
         .filter_map(|(k, v)| {
             let k_trim = k.trim();
             let v_trim = v.trim();
-            if k_trim.is_empty() || v_trim.is_empty() {
+            if k_trim.is_empty() || v_trim.is_empty() || !is_key_like_env_name(k_trim) {
                 None
             } else {
                 Some((k_trim, v_trim))
@@ -346,6 +357,14 @@ impl CredentialStore for FileCredentialStore {
         if key.is_empty() {
             return Ok(());
         }
+        match tokio::fs::metadata(&self.path).await {
+            Ok(_) => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(e) => {
+                return Err(e)
+                    .with_context(|| format!("Failed to stat auth file: {}", self.path.display()));
+            }
+        }
         let _lock = self.lock().await?;
         let path = self.path.clone();
         tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
@@ -402,6 +421,9 @@ fn acquire_auth_file_lock(path: &Path) -> anyhow::Result<std::fs::File> {
 
 /// Saves a credential to auth file, normalizing provider keys case-insensitively.
 /// Ensures parent directories exist and writes UTF-8 without BOM under advisory file lock.
+///
+/// NOTE: Sync-only helper that acquires only the OS file lock (not `FileCredentialStore`'s
+/// in-process mutex). Async/Tokio callers must use [`save_credential_async`] instead.
 pub fn save_credential(
     provider: &str,
     cred: &StoredCredential,
@@ -437,6 +459,9 @@ pub fn save_credential(
 
 /// Removes a credential for provider (case-insensitive) from auth file under advisory file lock.
 /// Returns true if an entry was found and removed, false otherwise.
+///
+/// NOTE: Sync-only helper that acquires only the OS file lock (not `FileCredentialStore`'s
+/// in-process mutex). Async/Tokio callers must use [`remove_credential_async`] instead.
 pub fn remove_credential(provider: &str, auth_file: Option<&Path>) -> anyhow::Result<bool> {
     let path_buf;
     let path = match auth_file {
@@ -517,6 +542,14 @@ pub async fn remove_credential_async(
         Some(p) => p.to_path_buf(),
         None => default_auth_path()?,
     };
+    match tokio::fs::metadata(&path).await {
+        Ok(_) => {}
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(e) => {
+            return Err(e)
+                .with_context(|| format!("Failed to stat auth file: {}", path.display()));
+        }
+    }
     let store = FileCredentialStore::for_path(path.clone());
     let _lock = store.lock().await?;
     tokio::task::spawn_blocking(move || -> anyhow::Result<bool> {
@@ -546,47 +579,41 @@ pub async fn remove_credential_async(
     .context("Credential removal task panicked")?
 }
 
-/// Resolves an API key for the requested provider following priority:
-/// 1. Explicit key argument
-/// 2. Provider environment variables
-/// 3. Auth credential file (`~/.mehh/agent/auth.json` or custom path)
-pub fn resolve_api_key(
+/// Resolves an API key for the requested provider synchronously, failing closed
+/// on unreadable or corrupt `auth.json`.
+pub fn try_resolve_api_key(
     provider: &str,
     explicit_key: Option<&str>,
     auth_file: Option<&Path>,
-) -> Option<String> {
+) -> anyhow::Result<Option<String>> {
     if let Some(key) = explicit_key {
         let trimmed = key.trim();
         if !trimmed.is_empty() {
-            return Some(trimmed.to_string());
+            return Ok(Some(trimmed.to_string()));
         }
     }
 
     let provider_trimmed = provider.trim();
     if provider_trimmed.is_empty() {
-        return None;
+        return Ok(None);
     }
 
     if let Some(val) = resolve_provider_env_var(provider_trimmed) {
-        return Some(val);
+        return Ok(Some(val));
     }
 
-    let entries = match load_auth_entries(auth_file) {
-        Ok(entries) => entries,
-        Err(e) => {
-            eprintln!("Warning: failed to read auth credentials: {e}");
-            return None;
-        }
-    };
+    let entries = load_auth_entries(auth_file)?;
     let normalized = provider_trimmed.to_ascii_lowercase();
-    let cred = entries.get(&normalized).or_else(|| {
+    let Some(cred) = entries.get(&normalized).or_else(|| {
         entries
             .iter()
             .find(|(k, _)| k.eq_ignore_ascii_case(&normalized))
             .map(|(_, v)| v)
-    })?;
+    }) else {
+        return Ok(None);
+    };
 
-    match cred {
+    Ok(match cred {
         StoredCredential::ApiKey { key, env } => {
             resolve_stored_api_key(provider_trimmed, key.as_deref(), env.as_ref())
         }
@@ -599,7 +626,21 @@ pub fn resolve_api_key(
                 non_empty_trimmed_key(Some(access.as_str()))
             }
         }
-    }
+    })
+}
+
+/// Resolves an API key for the requested provider following priority:
+/// 1. Explicit key argument
+/// 2. Provider environment variables
+/// 3. Auth credential file (`~/.mehh/agent/auth.json` or custom path)
+pub fn resolve_api_key(
+    provider: &str,
+    explicit_key: Option<&str>,
+    auth_file: Option<&Path>,
+) -> Option<String> {
+    try_resolve_api_key(provider, explicit_key, auth_file)
+        .ok()
+        .flatten()
 }
 
 /// Resolves an API key or OAuth access token asynchronously.
@@ -610,20 +651,54 @@ pub async fn resolve_api_key_async(
     explicit_key: Option<&str>,
     auth_file: Option<&Path>,
 ) -> anyhow::Result<Option<String>> {
+    resolve_api_key_async_with(provider, explicit_key, auth_file, |kind, cred| {
+        Box::pin(async move { refresh_oauth_credential(kind, &cred).await })
+    })
+    .await
+    .map(|(key, _)| key)
+}
+
+/// Resolves an API key or OAuth access token along with optional OAuth expiry (`expires` ms).
+pub async fn resolve_api_key_with_expiry_async(
+    provider: &str,
+    explicit_key: Option<&str>,
+    auth_file: Option<&Path>,
+) -> anyhow::Result<(Option<String>, Option<i64>)> {
+    resolve_api_key_async_with(provider, explicit_key, auth_file, |kind, cred| {
+        Box::pin(async move { refresh_oauth_credential(kind, &cred).await })
+    })
+    .await
+}
+
+async fn resolve_api_key_async_with<F>(
+    provider: &str,
+    explicit_key: Option<&str>,
+    auth_file: Option<&Path>,
+    refresher: F,
+) -> anyhow::Result<(Option<String>, Option<i64>)>
+where
+    F: Fn(
+            OAuthProviderKind,
+            StoredCredential,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<StoredCredential>> + Send>>
+        + Send
+        + Sync
+        + 'static,
+{
     if let Some(key) = explicit_key {
         let trimmed = key.trim();
         if !trimmed.is_empty() {
-            return Ok(Some(trimmed.to_string()));
+            return Ok((Some(trimmed.to_string()), None));
         }
     }
 
     let provider = provider.trim();
     if provider.is_empty() {
-        return Ok(None);
+        return Ok((None, None));
     }
 
     if let Some(val) = resolve_provider_env_var(provider) {
-        return Ok(Some(val));
+        return Ok((Some(val), None));
     }
 
     let auth_path = match auth_file {
@@ -635,14 +710,13 @@ pub async fn resolve_api_key_async(
     let cred = store.read(provider).await?;
     let cred = match cred {
         Some(c) => c,
-        None => return Ok(None),
+        None => return Ok((None, None)),
     };
 
     match cred {
-        StoredCredential::ApiKey { key, env } => Ok(resolve_stored_api_key(
-            provider,
-            key.as_deref(),
-            env.as_ref(),
+        StoredCredential::ApiKey { key, env } => Ok((
+            resolve_stored_api_key(provider, key.as_deref(), env.as_ref()),
+            None,
         )),
         StoredCredential::OAuth {
             access, expires, ..
@@ -650,8 +724,11 @@ pub async fn resolve_api_key_async(
             let now = now_ms();
             if now.saturating_add(60_000) >= expires || access.trim().is_empty() {
                 let Some(kind) = oauth_kind_for_provider(provider) else {
-                    // No refresh support: an expired or empty token is not usable.
-                    return Ok(None);
+                    // No refresh support: token remains valid right up until `expires`.
+                    if access.trim().is_empty() || now >= expires {
+                        return Ok((None, None));
+                    }
+                    return Ok((non_empty_trimmed_key(Some(access.as_str())), Some(expires)));
                 };
                 {
                     let refreshed_cred = store
@@ -677,8 +754,17 @@ pub async fn resolve_api_key_async(
                                         // Another task or process refreshed while we waited for lock
                                         return Ok(None);
                                     }
-                                    let refreshed = refresh_oauth_credential(kind, &current).await?;
-                                    Ok(Some(refreshed))
+                                    match refresher(kind, current.clone()).await {
+                                        Ok(refreshed) => Ok(Some(refreshed)),
+                                        Err(err) => {
+                                            if current_access_nonempty && now_ms() < current_expires
+                                            {
+                                                Ok(None)
+                                            } else {
+                                                Err(err)
+                                            }
+                                        }
+                                    }
                                 })
                             }),
                         )
@@ -689,22 +775,21 @@ pub async fn resolve_api_key_async(
                             access, expires, ..
                         }) => {
                             if now_ms() >= expires {
-                                return Ok(None);
+                                return Ok((None, None));
                             }
-                            return Ok(non_empty_trimmed_key(Some(access.as_str())));
+                            return Ok((non_empty_trimmed_key(Some(access.as_str())), Some(expires)));
                         }
                         Some(StoredCredential::ApiKey { key, env }) => {
-                            return Ok(resolve_stored_api_key(
-                                provider,
-                                key.as_deref(),
-                                env.as_ref(),
+                            return Ok((
+                                resolve_stored_api_key(provider, key.as_deref(), env.as_ref()),
+                                None,
                             ));
                         }
-                        None => return Ok(None),
+                        None => return Ok((None, None)),
                     }
                 }
             }
-            Ok(non_empty_trimmed_key(Some(access.as_str())))
+            Ok((non_empty_trimmed_key(Some(access.as_str())), Some(expires)))
         }
     }
 }
@@ -732,9 +817,14 @@ fn is_stored_credential_connected(provider: &str, cred: &StoredCredential) -> (b
             false,
         ),
         StoredCredential::OAuth {
-            access, refresh, ..
+            access,
+            refresh,
+            expires,
+            ..
         } => {
-            let active = !access.trim().is_empty() || !refresh.trim().is_empty();
+            let can_refresh =
+                oauth_kind_for_provider(provider).is_some() && !refresh.trim().is_empty();
+            let active = can_refresh || (!access.trim().is_empty() && now_ms() < *expires);
             (active, active)
         }
     }
@@ -770,6 +860,15 @@ pub fn list_connected_providers(
             continue;
         }
 
+        if resolve_provider_env_var(&id).is_some() {
+            connected.push(ConnectedProvider {
+                provider_id: id,
+                source: CredentialSource::EnvVar,
+                has_oauth: false,
+            });
+            continue;
+        }
+
         if let Some(cred) = entries.get(&id) {
             let (ok, has_oauth) = is_stored_credential_connected(&id, cred);
             if ok {
@@ -780,15 +879,6 @@ pub fn list_connected_providers(
                 });
                 continue;
             }
-        }
-
-        if resolve_provider_env_var(&id).is_some() {
-            connected.push(ConnectedProvider {
-                provider_id: id,
-                source: CredentialSource::EnvVar,
-                has_oauth: false,
-            });
-            continue;
         }
 
         let has_cfg_key = registry.provider_api_key(&id).is_some();
@@ -982,6 +1072,8 @@ mod tests {
         use std::time::Duration;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+        let _env_lock = crate::ENV_MUTEX.lock().await;
+
         let post_count = Arc::new(AtomicUsize::new(0));
         let post_count_clone = post_count.clone();
 
@@ -1025,10 +1117,14 @@ mod tests {
         }
 
         impl EnvVarGuard {
-            fn set(key: &'static str, value: &str) -> Self {
+            fn set(key: &'static str, value: Option<&str>) -> Self {
                 let prev = std::env::var(key).ok();
+                // SAFETY: Held under crate::ENV_MUTEX for the full guard lifetime.
                 unsafe {
-                    std::env::set_var(key, value);
+                    match value {
+                        Some(v) => std::env::set_var(key, v),
+                        None => std::env::remove_var(key),
+                    }
                 }
                 Self { key, prev }
             }
@@ -1036,6 +1132,7 @@ mod tests {
 
         impl Drop for EnvVarGuard {
             fn drop(&mut self) {
+                // SAFETY: Held under crate::ENV_MUTEX; restores original env value on drop.
                 unsafe {
                     match &self.prev {
                         Some(v) => std::env::set_var(self.key, v),
@@ -1045,11 +1142,13 @@ mod tests {
             }
         }
 
+        // Clear ambient ANTHROPIC_API_KEY so host credentials cannot bypass OAuth refresh.
+        let _api_key_guard = EnvVarGuard::set("ANTHROPIC_API_KEY", None);
         // Set ANTHROPIC_TOKEN_URL to point to local mock using RAII guard
         let token_url = format!("http://127.0.0.1:{port}/token");
-        let _env_guard = EnvVarGuard::set("ANTHROPIC_TOKEN_URL", &token_url);
+        let _env_guard = EnvVarGuard::set("ANTHROPIC_TOKEN_URL", Some(&token_url));
         // Test-only opt-in: the mock is plain HTTP on loopback.
-        let _insecure_guard = EnvVarGuard::set("MEHH_OAUTH_ALLOW_INSECURE_REFRESH", "1");
+        let _insecure_guard = EnvVarGuard::set("MEHH_OAUTH_ALLOW_INSECURE_REFRESH", Some("1"));
 
         let dir = crate::TempTestDir::new("auth_concurrent_refresh");
         let auth_path = dir.path().join("auth.json");
@@ -1094,6 +1193,19 @@ mod tests {
     #[tokio::test]
     async fn test_list_connected_providers_across_sources() {
         let _env_lock = crate::ENV_MUTEX.lock().await;
+        let prev_anth = std::env::var_os("ANTHROPIC_API_KEY");
+        std::env::remove_var("ANTHROPIC_API_KEY");
+        struct RestoreVar(&'static str, Option<std::ffi::OsString>);
+        impl Drop for RestoreVar {
+            fn drop(&mut self) {
+                match &self.1 {
+                    Some(v) => std::env::set_var(self.0, v),
+                    None => std::env::remove_var(self.0),
+                }
+            }
+        }
+        let _restore_anth = RestoreVar("ANTHROPIC_API_KEY", prev_anth);
+
         let dir = crate::TempTestDir::new("connected_providers");
         let auth_file = dir.path().join("auth.json");
         let models_file = dir.path().join("models.json");
@@ -1151,6 +1263,7 @@ mod tests {
         let _env_lock = crate::ENV_MUTEX.lock().await;
         let prev_openai = std::env::var_os("OPENAI_API_KEY");
         let prev_anth = std::env::var_os("ANTHROPIC_API_KEY");
+        // SAFETY: Held under crate::ENV_MUTEX.
         unsafe {
             std::env::remove_var("OPENAI_API_KEY");
             std::env::remove_var("ANTHROPIC_API_KEY");
@@ -1158,6 +1271,7 @@ mod tests {
         struct EnvRestore(Option<std::ffi::OsString>, Option<std::ffi::OsString>);
         impl Drop for EnvRestore {
             fn drop(&mut self) {
+                // SAFETY: Held under crate::ENV_MUTEX.
                 unsafe {
                     match &self.0 {
                         Some(v) => std::env::set_var("OPENAI_API_KEY", v),
@@ -1298,6 +1412,7 @@ mod tests {
         struct CustomEnvGuard(Option<std::ffi::OsString>);
         impl Drop for CustomEnvGuard {
             fn drop(&mut self) {
+                // SAFETY: Held under crate::ENV_MUTEX.
                 unsafe {
                     match &self.0 {
                         Some(v) => std::env::set_var("CUSTOM_PADDED_API_KEY", v),
@@ -1307,6 +1422,7 @@ mod tests {
             }
         }
         let _g = CustomEnvGuard(std::env::var_os("CUSTOM_PADDED_API_KEY"));
+        // SAFETY: Held under crate::ENV_MUTEX.
         unsafe {
             std::env::set_var("CUSTOM_PADDED_API_KEY", "sk-padded-ok");
         }
@@ -1332,6 +1448,7 @@ mod tests {
         }
         impl Drop for EnvRestore {
             fn drop(&mut self) {
+                // SAFETY: Held under crate::ENV_MUTEX.
                 unsafe {
                     for (k, v) in &self.vars {
                         match v {
@@ -1349,6 +1466,7 @@ mod tests {
                 ("AWS_BEARER_TOKEN_BEDROCK", prev_bedrock_bearer),
             ],
         };
+        // SAFETY: Held under crate::ENV_MUTEX.
         unsafe {
             std::env::remove_var("OPENAI_API_KEY");
             std::env::remove_var("AWS_ACCESS_KEY_ID");
@@ -1413,6 +1531,369 @@ mod tests {
                 .iter()
                 .any(|p| p.provider_id == "amazon-bedrock" && p.source == CredentialSource::AuthFile),
             "blank env map value must not be connected: {connected:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn ambient_api_key_does_not_hijack_custom_providers() {
+        let _env_lock = crate::ENV_MUTEX.lock().await;
+        let prev_api_key = std::env::var_os("API_KEY");
+        let prev_custom = std::env::var_os("MY_GATEWAY_API_KEY");
+        let prev_ollama = std::env::var_os("OLLAMA_API_KEY");
+        struct EnvRestore(Vec<(&'static str, Option<std::ffi::OsString>)>);
+        impl Drop for EnvRestore {
+            fn drop(&mut self) {
+                // SAFETY: Held under crate::ENV_MUTEX.
+                unsafe {
+                    for (k, v) in &self.0 {
+                        match v {
+                            Some(val) => std::env::set_var(k, val),
+                            None => std::env::remove_var(k),
+                        }
+                    }
+                }
+            }
+        }
+        let _guard = EnvRestore(vec![
+            ("API_KEY", prev_api_key),
+            ("MY_GATEWAY_API_KEY", prev_custom),
+            ("OLLAMA_API_KEY", prev_ollama),
+        ]);
+        // SAFETY: Held under crate::ENV_MUTEX.
+        unsafe {
+            std::env::set_var("API_KEY", "sk-unrelated-ambient");
+            std::env::set_var("MY_GATEWAY_API_KEY", "sk-my-gateway");
+            std::env::remove_var("OLLAMA_API_KEY");
+        }
+
+        // Provider-specific env var wins, and ambient API_KEY is never returned for custom providers.
+        assert_eq!(
+            resolve_provider_env_var("my-gateway").as_deref(),
+            Some("sk-my-gateway")
+        );
+        assert_eq!(resolve_provider_env_var("ollama"), None);
+
+        let dir = crate::TempTestDir::new("ambient_api_key");
+        let auth_file = dir.path().join("auth.json");
+        let models_file = dir.path().join("models.json");
+        save_credential(
+            "custom-auth",
+            &StoredCredential::ApiKey {
+                key: Some("sk-from-auth-file".to_string()),
+                env: None,
+            },
+            Some(&auth_file),
+        )
+        .unwrap();
+        std::fs::write(
+            &models_file,
+            r#"{"providers":{"ollama":{"baseUrl":"http://localhost:11434/v1","models":[{"id":"qwen3:8b"}]}}}"#,
+        )
+        .unwrap();
+        let reg = crate::models_config::ModelRegistry::load_with_path(&models_file).unwrap();
+
+        assert_eq!(
+            resolve_api_key("custom-auth", None, Some(&auth_file)).as_deref(),
+            Some("sk-from-auth-file")
+        );
+        assert_eq!(resolve_api_key("ollama", None, Some(&auth_file)), None);
+        let connected = list_connected_providers(Some(&auth_file), &reg).unwrap();
+        let ollama = connected.iter().find(|p| p.provider_id == "ollama").unwrap();
+        assert_eq!(ollama.source, CredentialSource::ModelsConfig);
+    }
+
+    #[tokio::test]
+    async fn non_refreshable_oauth_window_and_expired_refreshless_connection_status() {
+        let _env_lock = crate::ENV_MUTEX.lock().await;
+        let dir = crate::TempTestDir::new("oauth_non_refresh");
+        let auth_file = dir.path().join("auth.json");
+        let models_file = dir.path().join("models.json");
+        std::fs::write(&models_file, "{}").unwrap();
+        let reg = crate::models_config::ModelRegistry::load_with_path(&models_file).unwrap();
+
+        let prev_key = std::env::var_os("CUSTOM_OAUTH_VALID_API_KEY");
+        let prev_exp = std::env::var_os("CUSTOM_OAUTH_EXPIRED_API_KEY");
+        struct EnvGuard(Option<std::ffi::OsString>, Option<std::ffi::OsString>);
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                // SAFETY: Held under crate::ENV_MUTEX.
+                unsafe {
+                    match &self.0 {
+                        Some(v) => std::env::set_var("CUSTOM_OAUTH_VALID_API_KEY", v),
+                        None => std::env::remove_var("CUSTOM_OAUTH_VALID_API_KEY"),
+                    }
+                    match &self.1 {
+                        Some(v) => std::env::set_var("CUSTOM_OAUTH_EXPIRED_API_KEY", v),
+                        None => std::env::remove_var("CUSTOM_OAUTH_EXPIRED_API_KEY"),
+                    }
+                }
+            }
+        }
+        let _g = EnvGuard(prev_key, prev_exp);
+        // SAFETY: Held under crate::ENV_MUTEX.
+        unsafe {
+            std::env::remove_var("CUSTOM_OAUTH_VALID_API_KEY");
+            std::env::remove_var("CUSTOM_OAUTH_EXPIRED_API_KEY");
+        }
+
+        // Valid for 30s (within the 60s refresh window, but non-refreshable) -> must remain usable.
+        save_credential(
+            "custom-oauth-valid",
+            &StoredCredential::OAuth {
+                access: "tok-still-valid-30s".to_string(),
+                refresh: String::new(),
+                expires: now_ms().saturating_add(30_000),
+                client_id: None,
+                scopes: None,
+                available_model_ids: None,
+            },
+            Some(&auth_file),
+        )
+        .unwrap();
+
+        // Already expired and empty refresh token -> must NOT be reported as connected.
+        save_credential(
+            "custom-oauth-expired",
+            &StoredCredential::OAuth {
+                access: "tok-expired".to_string(),
+                refresh: "   ".to_string(),
+                expires: now_ms().saturating_sub(5_000),
+                client_id: None,
+                scopes: None,
+                available_model_ids: None,
+            },
+            Some(&auth_file),
+        )
+        .unwrap();
+
+        // Already expired with non-empty refresh token, but provider has NO OAuth refresh flow -> must NOT be connected.
+        save_credential(
+            "custom-oauth-expired-with-refresh",
+            &StoredCredential::OAuth {
+                access: "tok-expired".to_string(),
+                refresh: "unused-refresh-token".to_string(),
+                expires: now_ms().saturating_sub(5_000),
+                client_id: None,
+                scopes: None,
+                available_model_ids: None,
+            },
+            Some(&auth_file),
+        )
+        .unwrap();
+
+        // Already expired with non-empty refresh token on a refreshable OAuth provider -> MUST be connected.
+        save_credential(
+            "anthropic",
+            &StoredCredential::OAuth {
+                access: "tok-expired".to_string(),
+                refresh: "valid-anthropic-refresh".to_string(),
+                expires: now_ms().saturating_sub(5_000),
+                client_id: None,
+                scopes: None,
+                available_model_ids: None,
+            },
+            Some(&auth_file),
+        )
+        .unwrap();
+
+        let token = resolve_api_key_async("custom-oauth-valid", None, Some(&auth_file))
+            .await
+            .unwrap();
+        assert_eq!(token.as_deref(), Some("tok-still-valid-30s"));
+
+        let connected = list_connected_providers(Some(&auth_file), &reg).unwrap();
+        assert!(
+            connected.iter().any(|p| p.provider_id == "custom-oauth-valid"),
+            "valid non-refreshable OAuth must be connected"
+        );
+        assert!(
+            !connected.iter().any(|p| p.provider_id == "custom-oauth-expired"),
+            "expired OAuth with empty refresh token must not be marked connected: {connected:?}"
+        );
+        assert!(
+            !connected
+                .iter()
+                .any(|p| p.provider_id == "custom-oauth-expired-with-refresh"),
+            "expired OAuth for non-refreshable provider must not be marked connected even with refresh token: {connected:?}"
+        );
+        assert!(
+            connected
+                .iter()
+                .any(|p| p.provider_id == "anthropic" && p.has_oauth),
+            "expired OAuth for refreshable provider with refresh token must remain connected: {connected:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn c7_3_and_i7_4_reject_typed_legacy_fallback_respect_env_precedence_and_bedrock_pair() {
+        let _env_lock = crate::ENV_MUTEX.lock().await;
+        // C7.3: Typed credential missing required OAuth fields must NOT downgrade to ApiKey via legacy keys.
+        assert!(
+            parse_stored_credential_value(serde_json::json!({
+                "type": "oauth",
+                "accessToken": "stale-token"
+            }))
+            .is_none(),
+            "malformed typed oauth credential must fail closed"
+        );
+        assert!(
+            parse_stored_credential_value(serde_json::json!({
+                "type": "future_kind",
+                "token": "tok"
+            }))
+            .is_none(),
+            "unknown typed credential must fail closed"
+        );
+
+        let dir = crate::TempTestDir::new("auth_env_bedrock");
+        let auth_file = dir.path().join("auth.json");
+        let models_file = dir.path().join("models.json");
+        std::fs::write(&models_file, r#"{"providers":{}}"#).unwrap();
+        let reg = crate::models_config::ModelRegistry::load_with_path(&models_file).unwrap();
+
+        save_credential(
+            "openai",
+            &StoredCredential::ApiKey {
+                key: Some("file-key".into()),
+                env: None,
+            },
+            Some(&auth_file),
+        )
+        .unwrap();
+
+        let prev_openai = std::env::var_os("OPENAI_API_KEY");
+        let prev_bearer = std::env::var_os("AWS_BEARER_TOKEN_BEDROCK");
+        let prev_ak = std::env::var_os("AWS_ACCESS_KEY_ID");
+        let prev_sk = std::env::var_os("AWS_SECRET_ACCESS_KEY");
+        let prev_bedrock_api = std::env::var_os("BEDROCK_API_KEY");
+
+        std::env::set_var("OPENAI_API_KEY", "env-openai-key");
+        let list = list_connected_providers(Some(&auth_file), &reg).unwrap();
+        let openai = list.iter().find(|p| p.provider_id == "openai").unwrap();
+        assert_eq!(
+            openai.source,
+            CredentialSource::EnvVar,
+            "list_connected_providers must prioritize EnvVar over AuthFile to match runtime resolution"
+        );
+
+        // I7.4b: AWS_ACCESS_KEY_ID without AWS_SECRET_ACCESS_KEY must NOT resolve for Bedrock/amazon-bedrock.
+        std::env::remove_var("AWS_BEARER_TOKEN_BEDROCK");
+        std::env::remove_var("BEDROCK_API_KEY");
+        std::env::remove_var("AWS_SECRET_ACCESS_KEY");
+        std::env::set_var("AWS_ACCESS_KEY_ID", "AKIAONLYACCESS");
+        assert_eq!(resolve_provider_env_var("amazon-bedrock"), None);
+        assert_eq!(resolve_provider_env_var("bedrock"), None);
+
+        // With AWS_BEARER_TOKEN_BEDROCK + AWS_ACCESS_KEY_ID + AWS_SECRET_ACCESS_KEY, bearer wins on both aliases.
+        std::env::set_var("AWS_SECRET_ACCESS_KEY", "secret-key");
+        assert_eq!(
+            resolve_provider_env_var("bedrock").as_deref(),
+            Some("AKIAONLYACCESS")
+        );
+        std::env::set_var("AWS_BEARER_TOKEN_BEDROCK", "bearer-tok");
+        assert_eq!(
+            resolve_provider_env_var("amazon-bedrock").as_deref(),
+            Some("bearer-tok")
+        );
+        assert_eq!(
+            resolve_provider_env_var("bedrock").as_deref(),
+            Some("bearer-tok")
+        );
+
+        let restore = |k: &str, v: Option<std::ffi::OsString>| match v {
+            Some(val) => std::env::set_var(k, val),
+            None => std::env::remove_var(k),
+        };
+        restore("OPENAI_API_KEY", prev_openai);
+        restore("AWS_BEARER_TOKEN_BEDROCK", prev_bearer);
+        restore("AWS_ACCESS_KEY_ID", prev_ak);
+        restore("AWS_SECRET_ACCESS_KEY", prev_sk);
+        restore("BEDROCK_API_KEY", prev_bedrock_api);
+
+        // I7.4c: Proactive refresh failure while token is still unexpired (< 60s remaining)
+        // must fall back to the still-valid access token; expired tokens still fail closed.
+        let prev_anth = std::env::var_os("ANTHROPIC_API_KEY");
+        std::env::remove_var("ANTHROPIC_API_KEY");
+        save_credential(
+            "anthropic",
+            &StoredCredential::OAuth {
+                access: "still-valid-access".into(),
+                refresh: "r1".into(),
+                expires: now_ms() + 30_000,
+                client_id: None,
+                scopes: None,
+                available_model_ids: None,
+            },
+            Some(&auth_file),
+        )
+        .unwrap();
+        let valid_fallback = resolve_api_key_async_with("anthropic", None, Some(&auth_file), |_, _| {
+            Box::pin(async { Err(anyhow::anyhow!("simulated offline error")) })
+        })
+        .await
+        .expect("proactive refresh failure with unexpired access must fall back");
+        assert_eq!(valid_fallback.0.as_deref(), Some("still-valid-access"));
+        restore("ANTHROPIC_API_KEY", prev_anth);
+
+        let prev_codex = std::env::var_os("OPENAI_CHATGPT_OAUTH_TOKEN");
+        std::env::remove_var("OPENAI_CHATGPT_OAUTH_TOKEN");
+        std::env::remove_var("OPENAI_API_KEY");
+        save_credential(
+            "openai-codex",
+            &StoredCredential::OAuth {
+                access: "already-expired".into(),
+                refresh: "r2".into(),
+                expires: now_ms() - 5_000,
+                client_id: None,
+                scopes: None,
+                available_model_ids: None,
+            },
+            Some(&auth_file),
+        )
+        .unwrap();
+        let expired_err = resolve_api_key_async_with("openai-codex", None, Some(&auth_file), |_, _| {
+            Box::pin(async { Err(anyhow::anyhow!("simulated offline error")) })
+        })
+        .await
+        .expect_err("actually expired OAuth token must propagate refresh error");
+        assert!(expired_err.to_string().contains("simulated offline error"));
+        restore("OPENAI_CHATGPT_OAUTH_TOKEN", prev_codex);
+    }
+
+    #[tokio::test]
+    async fn wave4a_resolve_stored_api_key_filters_non_key_env_and_delete_missing_skips_lock() {
+        let mut non_key_env = HashMap::new();
+        non_key_env.insert("BASE_URL".to_string(), "https://proxy.example.com".to_string());
+        non_key_env.insert("AZURE_ENDPOINT".to_string(), "https://az.example.com".to_string());
+        non_key_env.insert("AWS_REGION".to_string(), "us-east-1".to_string());
+        assert_eq!(
+            resolve_stored_api_key("custom", None, Some(&non_key_env)),
+            None,
+            "non-key env vars like BASE_URL/ENDPOINT/REGION must never be returned as API keys"
+        );
+
+        non_key_env.insert("CUSTOM_API_KEY".to_string(), "sk-custom-ok".to_string());
+        assert_eq!(
+            resolve_stored_api_key("custom", None, Some(&non_key_env)).as_deref(),
+            Some("sk-custom-ok")
+        );
+
+        let dir = crate::TempTestDir::new("wave4a_auth_missing_del");
+        let missing_sub = dir.path().join("nonexistent").join("agent");
+        let missing_auth = missing_sub.join("auth.json");
+        let lock_file = lock_path_for(&missing_auth);
+
+        FileCredentialStore::for_path(missing_auth.clone())
+            .delete("anthropic")
+            .await
+            .unwrap();
+        let removed = remove_credential_async("anthropic", Some(&missing_auth))
+            .await
+            .unwrap();
+        assert!(!removed);
+        assert!(
+            !missing_sub.exists() && !lock_file.exists(),
+            "deleting from a missing auth file must not create parent dirs or .lock file"
         );
     }
 }

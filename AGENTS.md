@@ -30,9 +30,11 @@
 - Build outbound HTTP clients via `mehh_ai::http_safety::build_safe_http_client` (`redirect::Policy::none()`): validate every initial, redirect, and cached hop fail-closed (`normalize_and_validate_http_url` + `check_url_host_policy`) and reject any non-2xx status (`!(200..300)`).
 - Guard `&str` slicing at cached byte offsets with `is_char_boundary(idx)`, and shrink any paired/derived cache synchronously whenever its backing `Vec` shrinks (`truncate`/`clear`/`drain`).
 - Never split an index map and its backing slice across two independent locks; store both inside a single `Arc<Snapshot>` so readers observe one atomic snapshot.
-- Keep shared runtime policy and tool handles stable across `reload()` and setters using in-place interior mutability rather than replacing `Arc`s or splitting state across locks; when clearing credentials or session state, evict secondary/derived caches unconditionally.
+- Keep shared runtime policy and tool handles stable across `reload()` and setters using in-place interior mutability rather than replacing `Arc`s or splitting state across locks; reapply stored CLI overrides in `reload()` without loosening a stricter active `PermissionMode` from disk, and when clearing credentials or switching sessions, evict secondary/derived caches and ephemeral tool stores (e.g., codemode `kv_store`) unconditionally.
 - Pass structured block/escalation metadata across crate and module boundaries instead of substring-matching human-readable denial or error text.
 - Short-circuit disabled feature gates before cloning session history or large state, and keep `try_*` UI snapshot helpers strictly non-blocking (`try_lock()`) when the underlying lock guards synchronous filesystem I/O.
+- Keep sandbox/config builder invariants inside the builder via owned input structs (never overwrite builder-populated `Vec` fields such as `plan.extra_env` at call sites), and handle shell command/egress parsing across both POSIX (`\` escapes, backticks, `$(...)`) and Windows/PowerShell (`X:\...\cmd.exe`, backtick escapes, `-Param:Value`) semantics without weakening one OS to fix the other.
+- Never print to stdout/stderr (`println!`/`eprintln!`) from TUI-reachable agent/tool code; return non-fatal warnings to the caller or render via `TranscriptItem::System`.
 
 ## Design, Comparison, and Planning Evidence
 
@@ -69,11 +71,12 @@
 
 - Prove new bugfix or feature tests fail (`RED`) before applying the fix, or verify that breaking the guard turns the test red.
 - Keep test logic flat, lean, and exact: share small fixture builders inside each test module and extend cohesive scenario tests for related edge cases instead of copy-pasting verbose `SessionEntry`/`Message`/`AgentSession` setup blocks per finding. Assert on observable state with exact set/slice equality (`assert_eq!`) where duplicates matter (not loose `.any()` checks), anchor regex patterns, and verify string/slice bounds (`Option<usize>`, `is_char_boundary`, `<= len()`).
-- Isolate `HOME`, `USERPROFILE`, and provider API-key env vars behind a shared per-binary mutex (e.g., `crate::ENV_MUTEX` in `mehh-coding-agent`, `crate::bootstrap::tests::ENV_LOCK` in `mehh-cli`) in any test that mutates or reads them so host `~/.mehh/` credentials never leak and parallel tests never race.
+- Isolate `HOME`, `USERPROFILE`, `HOMEDRIVE`/`HOMEPATH` (cleared via `remove_var`/`env_remove`), and provider API-key env vars—behind a shared per-binary mutex (`crate::ENV_MUTEX`, `ENV_LOCK`) for in-process tests or in subprocess `Command` test helpers (`TempEnv`)—in any test that mutates or reads them, including indirect readers via `default_session_path` (`fork_at`/`clone_at_leaf`, `/fork`, `/clone`, RPC `fork`/`clone`) and `AgentSession::new`; always place temporary test `cwd` inside the fake `home` (e.g., `home.join("ws")`) or add a `.git` boundary so Windows `%TEMP%` (`C:\Users\<user>\AppData\Local\Temp`) ancestor walks (`trust_ancestors`, skills, context files) never escape into the real host profile and hang on stdin trust prompts or leak host config/skills.
 - For `FauxProvider` / `MEHH_FAUX_SCRIPT` tests and E2E suites, execute at least one prompt turn and assert on observable state (emitted `--mode json` / RPC events, returned messages, session files, or disk side effects) rather than inspecting static config fields alone.
 - **Real producer for cross-module tests:** Integration tests covering compaction, reload, resume, tool loops, or slash commands must derive their inputs from the real producer APIs (e.g., `SessionManager`, `AgentSession`, slash-command/autocomplete entrypoints) rather than hand-crafting synthetic `Vec<Message>` or calling private helpers.
 - In headless TUI frame tests, assert `lines.len() == height`, `visible_width(&strip_ansi(line)) <= width`, and pass `show_hardware_cursor = false` to `TuiRenderer::render_frame`.
 - In `tokio::select!` cancellation tests, remember non-biased `select!` may drop a losing branch before statements after `cancel.cancelled().await` run; observe cancellation via the `CancellationToken` or a `Drop` guard checking `cancel.is_cancelled()`.
+- Test cross-platform branches directly via parameterized `*_for_os` helpers rather than calling a `cfg!(target_os)` wrapper first and patching simulated OS state afterward.
 - Aim edits at root causes. If 2 consecutive fix attempts fail, stop and report the roadblock instead of churning files.
 - Do not repeat slow build/test cycles unchanged: narrow the loop to `cargo check -p <crate>` or a single `<test_name>`, and diagnose repeated timeouts or `target/` lock contention before re-running.
 - When a proposed fix fails an existing test that asserts intentional behavior, stop and report the conflict before weakening or rewriting the test.
@@ -89,17 +92,17 @@
   - **Architecture & hygiene guardrails:** `cargo test -p mehh-cli --test workspace_guardrails` enforces the 5-layer crate dependency boundaries, `[lints] workspace = true`, UTF-8 without BOM, stale-token checks on `AGENTS.md`, `FEATURE_MAP.md` path validity, and CI production guards.
   - **Dependency & license audit:** `deny.toml` is checked in CI via `cargo-deny`.
   - **Heavy builds & release:** Do NOT run full-workspace or release builds (`cargo build --release`) locally on low-resource machines. Windows release binary builds (`mehh.exe`) and full CI checks are handled by GitHub Actions (`.github/workflows/ci.yml`).
-  - **Crate dependency asymmetry:** Do not assume every crate depends on `tracing` (e.g., `mehh-mcp` does, while `mehh-coding-agent` and `mehh-cli` do not); verify each crate's `Cargo.toml` before introducing logging/macro imports.
+  - **Crate dependency & feature asymmetry:** Do not assume every crate enables the same deps or Cargo features (e.g., `mehh-mcp` depends on `tracing` while `mehh-coding-agent`/`mehh-cli` do not; `tokio/test-util` is not enabled workspace-wide); verify the target crate's `Cargo.toml` before introducing macros or test-util APIs.
 - **Windows PowerShell 5.1 shell:** Chain commands with `;` or `; if ($?) { ... }`, never `&&`.
   - `rg` may not be installed on Windows; use `git grep` or `Get-ChildItem -Recurse -Filter *.rs | Select-String` instead.
 - Never run full workspace test suites locally unless requested by the user. Run targeted tests for modified files and iterate until they pass; use `mehh_ai::FauxProvider` for offline provider tests (no real API keys or paid tokens).
 - For GitHub issue regression tests, add a comment with the issue number next to the test.
-- For ad-hoc scripts, write them to a temp file in the OS temp directory (`$env:TEMP` / `/tmp`, never inside the repo), run, and remove when done; do not embed multi-line scripts in shell commands.
+- For ad-hoc scripts, write them to a temp file in the OS temp directory (`$env:TEMP` / `/tmp`, never inside the repo), run, and remove when done; avoid multi-line scripts and `python -c` / native CLI args containing nested escaped quotes (PowerShell 5.1 strips inner quotes).
 - Never commit unless the user asks.
 
 ## File Hygiene (Windows / UTF-8)
 
-- Source files must be UTF-8 without BOM (`0xEF 0xBB 0xBF`). Never use default PowerShell `Out-File` or `Set-Content` (both inject BOM).
+- Source files and exported text artifacts must be UTF-8 without BOM (`0xEF 0xBB 0xBF`). Never use default PowerShell `Out-File`, `Set-Content`, or `>` / `>>` redirection (PowerShell 5.1 writes UTF-16LE/UTF-8 with BOM); use `[System.IO.File]::WriteAllText(..., [System.Text.UTF8Encoding]::new($false))` or Python with `encoding="utf-8"`.
 - After bulk edits, run `git diff --stat` and check for files rewritten wholesale without real content changes.
 - On Windows, never issue parallel `edit_file` calls targeting the exact same file (causes file-lock errors); batch edits across distinct files and sequence multiple edits per file.
 

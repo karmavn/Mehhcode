@@ -82,6 +82,17 @@ impl<W: Write> TextModeStreamPrinter<W> {
             _ => {}
         }
     }
+    fn finish(&mut self, final_text: &str) {
+        if self.streamed_any {
+            if !self.last_ended_with_newline {
+                let _ = writeln!(self.writer);
+                let _ = self.writer.flush();
+            }
+        } else if !final_text.is_empty() {
+            let _ = writeln!(self.writer, "{final_text}");
+            let _ = self.writer.flush();
+        }
+    }
 }
 
 /// Executes arbitrary user content in print mode, streaming events according to `mode`.
@@ -116,7 +127,20 @@ pub async fn run_print_mode_content(
         }
     };
 
-    let new_messages = session.prompt_content(content, Some(on_event)).await?;
+    let prompt_res = session.prompt_content(content, Some(on_event)).await;
+    let warnings = session.take_warnings();
+    let new_messages = match prompt_res {
+        Ok(msgs) => msgs,
+        Err(err) => {
+            if let Some(ref printer) = text_printer {
+                mehh_ai::lock_recover(printer).finish("");
+            }
+            for warning in warnings {
+                eprintln!("{warning}");
+            }
+            return Err(err);
+        }
+    };
 
     let final_assistant = new_messages.iter().rev().find_map(|m| match m {
         Message::Assistant(a) => Some(a),
@@ -125,6 +149,12 @@ pub async fn run_print_mode_content(
 
     if let Some(ast) = final_assistant {
         if matches!(ast.stop_reason, StopReason::Error | StopReason::Aborted) {
+            if let Some(ref printer) = text_printer {
+                mehh_ai::lock_recover(printer).finish("");
+            }
+            for warning in warnings {
+                eprintln!("{warning}");
+            }
             anyhow::bail!(
                 "{}",
                 ast.error_message
@@ -139,12 +169,10 @@ pub async fn run_print_mode_content(
         .unwrap_or_default();
 
     if let Some(printer) = text_printer {
-        let streamed = mehh_ai::lock_recover(&printer).streamed_any;
-        if streamed {
-            println!();
-        } else if !final_text.is_empty() {
-            println!("{final_text}");
-        }
+        mehh_ai::lock_recover(&printer).finish(&final_text);
+    }
+    for warning in warnings {
+        eprintln!("{warning}");
     }
 
     Ok(final_text)
@@ -229,6 +257,25 @@ mod tests {
         }
         let rendered = String::from_utf8(buf).unwrap();
         assert_eq!(rendered, "Step one.\nStep two.");
+
+        let mut out_with_nl = Vec::<u8>::new();
+        {
+            let mut printer = TextModeStreamPrinter::new(&mut out_with_nl);
+            printer.handle_event(&AgentEvent::MessageUpdate {
+                message: ast(StopReason::Stop),
+                assistant_message_event: AssistantMessageEvent::TextDelta {
+                    content_index: 0,
+                    delta: "Already terminated\n".to_string(),
+                    partial: ast(StopReason::Stop),
+                },
+            });
+            printer.finish("Already terminated\n");
+        }
+        assert_eq!(
+            String::from_utf8(out_with_nl).unwrap(),
+            "Already terminated\n",
+            "stream ending in newline must not append a duplicate blank line"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 }

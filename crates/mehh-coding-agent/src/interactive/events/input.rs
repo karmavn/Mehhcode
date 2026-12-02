@@ -14,7 +14,12 @@ pub(super) async fn apply_tool_approval_decision(
                 .args
                 .get("command")
                 .and_then(|v| v.as_str())
-                .and_then(mehh_execpolicy::safe_rule_prefix);
+                .and_then(|cmd| {
+                    mehh_execpolicy::safe_rule_prefix_with_dialect(
+                        cmd,
+                        mehh_execpolicy::ShellDialect::for_tool(&pending.tool_name),
+                    )
+                });
             if mehh_execpolicy::is_shell_tool(&pending.tool_name) && arg_prefix.is_none() {
                 state.items.push(TranscriptItem::System(
                     "No rule saved: command is compound or too broad to allow safely".to_string(),
@@ -47,11 +52,22 @@ pub(super) async fn apply_tool_approval_decision(
 
 /// Routes pasted text safely: into active `ConnectInput`, dropped when another modal/approval
 /// blocks editor input, or inserted into `editor` otherwise. Returns true when a re-render is needed.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(in crate::interactive) fn handle_interactive_paste(
     pasted: &str,
     session: &AgentSession,
     state: &mut InteractiveState,
     editor: &mut Editor,
+) -> bool {
+    handle_interactive_paste_with_tx(pasted, session, state, editor, None)
+}
+
+pub(in crate::interactive) fn handle_interactive_paste_with_tx(
+    pasted: &str,
+    session: &AgentSession,
+    state: &mut InteractiveState,
+    editor: &mut Editor,
+    agent_tx: Option<&tokio::sync::mpsc::UnboundedSender<AgentSignal>>,
 ) -> bool {
     if state.has_tool_approval() {
         return false;
@@ -64,7 +80,7 @@ pub(in crate::interactive) fn handle_interactive_paste(
     }
     editor.insert_text(pasted);
     let text = editor.text();
-    update_autocomplete_with_context(
+    super::super::commands::update_autocomplete_with_context_and_tx(
         editor,
         &text,
         &session.cwd,
@@ -74,6 +90,7 @@ pub(in crate::interactive) fn handle_interactive_paste(
             .theme
             .as_deref()
             .or(Some(state.theme.name.as_str())),
+        agent_tx,
     );
     true
 }
@@ -215,6 +232,16 @@ pub(in crate::interactive) async fn handle_connect_input_key(
                     provider_id,
                     base_url,
                 } => {
+                    if !val.is_empty() {
+                        if let Err(e) =
+                            perform_login(&provider_id, Some(&val), state.auth_file.as_deref()).await
+                        {
+                            if let Some(ref mut cur) = state.connect_input {
+                                cur.error = Some(format!("Failed to store API key: {e}"));
+                            }
+                            return;
+                        }
+                    }
                     if let Err(e) = crate::models_config::upsert_custom_provider_async(
                         &provider_id,
                         &base_url,
@@ -230,14 +257,6 @@ pub(in crate::interactive) async fn handle_connect_input_key(
                     }
                     let mut warning = None;
                     if !val.is_empty() {
-                        if let Err(e) =
-                            perform_login(&provider_id, Some(&val), state.auth_file.as_deref()).await
-                        {
-                            if let Some(ref mut cur) = state.connect_input {
-                                cur.error = Some(format!("Failed to store API key: {e}"));
-                            }
-                            return;
-                        }
                         if let Err(e) = refresh_session_api_key(
                             session,
                             &provider_id,
@@ -330,7 +349,11 @@ pub(in crate::interactive) async fn handle_non_approval_selector_key(
             }
             match kind {
                 Some(SelectorKind::Model) => {
-                    if item.id == "__action:connect_provider" {
+                    if state.is_busy {
+                        state.items.push(TranscriptItem::System(
+                            "Cannot switch models while a turn is running.".to_string(),
+                        ));
+                    } else if item.id == "__action:connect_provider" {
                         open_connect_provider_selector(session, state);
                     } else if item.id == "__action:refresh_models" {
                         trigger_model_refresh("__all__", session, state, true, agent_tx).await;
@@ -341,8 +364,7 @@ pub(in crate::interactive) async fn handle_non_approval_selector_key(
                 Some(SelectorKind::Mode) => {
                     match item.id.parse::<crate::tool_inspection::PermissionMode>() {
                         Ok(mode) => {
-                            session.inspection_manager.set_mode(mode).await;
-                            session.settings.permission_mode = Some(mode);
+                            session.set_permission_mode(mode).await;
                             state.items.push(TranscriptItem::System(format!(
                                 "Permission mode set to: {:?} — {} (this session; use /settings to save default)",
                                 mode,
@@ -408,10 +430,7 @@ pub(in crate::interactive) async fn handle_non_approval_selector_key(
                         {
                             Ok(mgr) => {
                                 session.session = mgr;
-                                session.clear_queues();
-                                session.todo_state.write().await.clear();
-                                session.undo_store.clear();
-                                session.on_session_switched();
+                                session.finish_session_switch().await;
                                 crate::interactive::state::sync_state_from_session(state, session);
                                 state.items.push(TranscriptItem::System(format!(
                                     "Resumed session {}",
@@ -651,7 +670,13 @@ pub(in crate::interactive) async fn handle_mouse_event_inner(
                     }
                 }
                 ClickAction::OpenConnectProvider => {
-                    open_connect_provider_selector(session, state);
+                    if state.is_busy {
+                        state.items.push(TranscriptItem::System(
+                            "Cannot connect a provider while a turn is running.".to_string(),
+                        ));
+                    } else {
+                        open_connect_provider_selector(session, state);
+                    }
                 }
                 ClickAction::CycleThinking => {
                     cycle_session_thinking(session, state);
@@ -734,7 +759,7 @@ pub(in crate::interactive) async fn handle_mouse_event_inner(
                     if let EditorOutput::Changed(current_text) =
                         editor.handle_editor_key("tab", keybindings)
                     {
-                        update_autocomplete_with_context(
+                        super::super::commands::update_autocomplete_with_context_and_tx(
                             editor,
                             &current_text,
                             &session.cwd,
@@ -744,6 +769,7 @@ pub(in crate::interactive) async fn handle_mouse_event_inner(
                                 .theme
                                 .as_deref()
                                 .or(Some(state.theme.name.as_str())),
+                            Some(agent_tx),
                         );
                     }
                 }

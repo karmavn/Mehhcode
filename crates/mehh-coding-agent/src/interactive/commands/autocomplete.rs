@@ -64,6 +64,36 @@ pub(super) fn theme_autocomplete_items(current_theme: Option<&str>) -> Vec<Selec
         .collect()
 }
 
+fn provider_autocomplete_items(desc_override: Option<&str>) -> Vec<SelectItem> {
+    let mut items: Vec<SelectItem> = mehh_ai::KNOWN_PROVIDERS
+        .iter()
+        .map(|spec| {
+            SelectItem::new(spec.id, spec.id)
+                .with_description(desc_override.unwrap_or(spec.display_name))
+        })
+        .collect();
+    if let Ok(reg) = crate::models_config::ModelRegistry::load_default() {
+        let mut custom_ids: Vec<String> = reg
+            .provider_configs()
+            .keys()
+            .filter(|id| {
+                !items
+                    .iter()
+                    .any(|existing| existing.id.eq_ignore_ascii_case(id))
+            })
+            .cloned()
+            .collect();
+        custom_ids.sort();
+        for id in custom_ids {
+            items.push(
+                SelectItem::new(id.clone(), id)
+                    .with_description(desc_override.unwrap_or("Custom provider")),
+            );
+        }
+    }
+    items
+}
+
 pub(super) fn settings_key_autocomplete_items() -> Vec<SelectItem> {
     [
         ("permission_mode", "Approval policy (chat / approve / smart_approve / auto)"),
@@ -435,19 +465,8 @@ pub(in crate::interactive) fn slash_argument_candidates(
                     SelectItem::new("resources", "resources")
                         .with_description("List resources exposed by MCP servers"),
                 ],
-                "/connect" | "/login" => mehh_ai::KNOWN_PROVIDERS
-                    .iter()
-                    .map(|spec| {
-                        SelectItem::new(spec.id, spec.id).with_description(spec.display_name)
-                    })
-                    .collect(),
-                "/logout" => mehh_ai::KNOWN_PROVIDERS
-                    .iter()
-                    .map(|spec| {
-                        SelectItem::new(spec.id, spec.id)
-                            .with_description("Remove stored credential")
-                    })
-                    .collect(),
+                "/connect" | "/login" => provider_autocomplete_items(None),
+                "/logout" => provider_autocomplete_items(Some("Remove stored credential")),
                 _ => Vec::new(),
             };
             Some(ArgAutocompletePlan {
@@ -498,12 +517,27 @@ pub(super) fn filter_command_or_arg_candidates(
 }
 
 /// Refreshes the slash command and argument autocomplete popup with optional session context.
+/// Refreshes the slash command and `@file` autocomplete popup for the current editor text.
+/// When `agent_tx` is provided (live TUI loop), `@file` completion never blocks on directory
+/// walks: cache misses trigger a background warmup and re-apply upon completion.
+#[cfg(test)]
 pub(in crate::interactive) fn update_autocomplete_with_context(
     editor: &mut Editor,
     current_text: &str,
     cwd: &Path,
     session: Option<&AgentSession>,
     current_theme: Option<&str>,
+) {
+    update_autocomplete_with_context_and_tx(editor, current_text, cwd, session, current_theme, None);
+}
+
+pub(in crate::interactive) fn update_autocomplete_with_context_and_tx(
+    editor: &mut Editor,
+    current_text: &str,
+    cwd: &Path,
+    session: Option<&AgentSession>,
+    current_theme: Option<&str>,
+    agent_tx: Option<&tokio::sync::mpsc::UnboundedSender<super::super::AgentSignal>>,
 ) {
     let total_chars = current_text.chars().count();
     if current_text.starts_with('/')
@@ -513,15 +547,16 @@ pub(in crate::interactive) fn update_autocomplete_with_context(
     {
         if BUILTIN_SLASH_COMMANDS
             .iter()
-            .any(|&(id, _)| id == current_text)
+            .any(|&(id, _)| id.eq_ignore_ascii_case(current_text))
         {
             editor.clear_autocomplete();
             return;
         }
 
+        let current_lower = current_text.to_ascii_lowercase();
         let mut matches: Vec<SelectItem> = BUILTIN_SLASH_COMMANDS
             .iter()
-            .filter(|&&(id, _)| id.starts_with(current_text))
+            .filter(|&&(id, _)| id.to_ascii_lowercase().starts_with(&current_lower))
             .map(|&(id, desc)| SelectItem::new(id, id).with_description(desc))
             .collect();
 
@@ -550,7 +585,7 @@ pub(in crate::interactive) fn update_autocomplete_with_context(
     }
 
     if current_text.starts_with('/')
-        && current_text.contains(' ')
+        && current_text.chars().any(char::is_whitespace)
         && editor.cursor_row == 0
         && editor.cursor_col == total_chars
     {
@@ -564,23 +599,34 @@ pub(in crate::interactive) fn update_autocomplete_with_context(
                 session,
                 current_theme,
             ) {
+                let settings_alias_match =
+                    plan.is_settings_key && canonical_setting_key(&plan.prefix).is_some();
+                let lower_prefix = plan.prefix.to_ascii_lowercase();
+                let prefix_match_count = if plan.prefix.is_empty() {
+                    0
+                } else {
+                    plan.candidates
+                        .iter()
+                        .filter(|c| {
+                            c.id.trim().to_ascii_lowercase().starts_with(&lower_prefix)
+                                || c.label.to_ascii_lowercase().starts_with(&lower_prefix)
+                        })
+                        .count()
+                };
                 let exact_match = !plan.prefix.is_empty()
-                    && (plan
+                    && plan
                         .candidates
                         .iter()
-                        .any(|c| c.id.trim().eq_ignore_ascii_case(&plan.prefix))
-                        || (plan.is_settings_key
-                            && canonical_setting_key(&plan.prefix).is_some()));
-                if exact_match {
-                    editor.clear_autocomplete();
-                    return;
-                }
+                        .any(|c| c.id.trim().eq_ignore_ascii_case(&plan.prefix));
                 let matches = filter_command_or_arg_candidates(
                     plan.candidates,
                     &plan.prefix,
                     !plan.is_settings_key,
                 );
-                if matches.is_empty() {
+                if matches.is_empty()
+                    || settings_alias_match
+                    || (exact_match && prefix_match_count <= 1)
+                {
                     editor.clear_autocomplete();
                 } else {
                     editor.set_autocomplete_replacing(matches, plan.replace_start);
@@ -603,7 +649,33 @@ pub(in crate::interactive) fn update_autocomplete_with_context(
             .query
             .trim_matches(|c| c == '"' || c == '\'')
             .replace('\\', "/");
-        let matches = crate::file_complete::complete_file_paths(cwd, &normalized_query, 15);
+        let matches = match agent_tx {
+            Some(tx) => {
+                let (cached_opt, needs_refresh) =
+                    crate::file_complete::complete_file_paths_cached_only(
+                        cwd,
+                        &normalized_query,
+                        15,
+                    );
+                if needs_refresh {
+                    let tx_done = tx.clone();
+                    crate::file_complete::spawn_warm_file_paths_cache(
+                        cwd.to_path_buf(),
+                        move || {
+                            let _ = tx_done.send(super::super::AgentSignal::FileCompletionWarmed);
+                        },
+                    );
+                }
+                match cached_opt {
+                    Some(m) => m,
+                    None => {
+                        editor.clear_autocomplete();
+                        return;
+                    }
+                }
+            }
+            None => crate::file_complete::complete_file_paths(cwd, &normalized_query, 15),
+        };
         if matches
             .iter()
             .any(|rel| rel.eq_ignore_ascii_case(&normalized_query))

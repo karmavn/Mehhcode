@@ -43,16 +43,19 @@ impl RetryPolicy {
     pub fn backoff_for_attempt(&self, attempt: u32) -> Duration {
         let mult = 1u64.checked_shl(attempt.min(10)).unwrap_or(1024);
         let base = self.initial_backoff.saturating_mul(mult as u32).min(self.max_backoff);
-        let base_ms = base.as_millis() as u64;
+        let base_ms = u64::try_from(base.as_millis()).unwrap_or(u64::MAX);
         if base_ms <= 5 {
             return base;
         }
+        static JITTER_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = JITTER_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .subsec_nanos() as u64;
+        let mix = nanos ^ seq.wrapping_mul(0x9E37_79B9_7F4A_7C15);
         // Map into [80%, 120%] of base_ms without exceeding max_backoff.
-        let pct = 80 + (nanos % 41);
+        let pct = 80 + (mix % 41);
         let jittered = Duration::from_millis((base_ms.saturating_mul(pct)) / 100);
         jittered.min(self.max_backoff)
     }
@@ -160,6 +163,12 @@ pub fn parse_retry_after(headers: &HeaderMap) -> Option<Duration> {
         if let Ok(secs) = value.parse::<u64>() {
             return Some(Duration::from_secs(secs).min(MAX_RETRY_DELAY));
         }
+        if let Ok(secs_f) = value.parse::<f64>() {
+            if secs_f.is_finite() && secs_f >= 0.0 {
+                let rounded = secs_f.ceil().min(MAX_RETRY_DELAY.as_secs() as f64) as u64;
+                return Some(Duration::from_secs(rounded));
+            }
+        }
         if let Some(epoch) = parse_http_date(value) {
             // HTTP-date is absolute: the delay is the time remaining, not the
             // epoch itself (which always exceeds the clamp).
@@ -203,7 +212,7 @@ pub(crate) fn redact_error_body_with_limit(
     });
     static TOKEN_SHAPED: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(
-            r"(?:sk-[A-Za-z0-9_-]+|AIza[0-9A-Za-z_-]{20,}|gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|(?:AKIA|ASIA)[0-9A-Z]{16}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})",
+            r"(?:\bsk-[A-Za-z0-9_-]{8,}|AIza[0-9A-Za-z_-]{20,}|gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|(?:AKIA|ASIA)[0-9A-Z]{16}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})",
         )
         .expect("valid token-shaped regex")
     });
@@ -222,6 +231,93 @@ pub(crate) fn redact_error_body_with_limit(
     // Truncate last: cutting first can remove the closing quote a regex needs,
     // leaving a secret prefix intact.
     truncate_error_body(&redacted, max_chars)
+}
+
+/// Collects credential-bearing values from custom request headers so transport/HTTP errors redact them.
+pub(crate) fn collect_header_secrets(
+    secrets: &mut Vec<String>,
+    headers: Option<&std::collections::HashMap<String, String>>,
+) {
+    let Some(map) = headers else {
+        return;
+    };
+    for (k, v) in map {
+        let lower_name = k.trim().to_ascii_lowercase();
+        let is_auth_header = lower_name.contains("auth")
+            || lower_name.contains("key")
+            || lower_name.contains("token")
+            || lower_name.contains("secret")
+            || lower_name.contains("password")
+            || lower_name.contains("credential")
+            || lower_name.contains("cookie");
+        if !is_auth_header {
+            continue;
+        }
+        let trimmed = v.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        secrets.push(trimmed.to_string());
+        if let Some(rest) = trimmed
+            .get(..7)
+            .filter(|p| p.eq_ignore_ascii_case("bearer "))
+            .map(|_| trimmed[7..].trim())
+            .filter(|s| !s.is_empty())
+        {
+            secrets.push(rest.to_string());
+        } else if let Some(rest) = trimmed
+            .get(..6)
+            .filter(|p| p.eq_ignore_ascii_case("basic "))
+            .map(|_| trimmed[6..].trim())
+            .filter(|s| !s.is_empty())
+        {
+            secrets.push(rest.to_string());
+        }
+    }
+}
+
+fn is_retryable_transport_error(err: &reqwest::Error) -> bool {
+    if err.is_builder() {
+        return false;
+    }
+    if err.is_timeout() || err.is_connect() {
+        return true;
+    }
+    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    while let Some(cur) = source {
+        let src_lower = cur.to_string().to_ascii_lowercase();
+        if src_lower.contains("tls")
+            || src_lower.contains("certificate")
+            || src_lower.contains("blocked ")
+            || src_lower.contains("invalid url")
+            || src_lower.contains("decode")
+        {
+            return false;
+        }
+        if let Some(io_err) = cur.downcast_ref::<std::io::Error>() {
+            if matches!(
+                io_err.kind(),
+                std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::ConnectionAborted
+                    | std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::UnexpectedEof
+                    | std::io::ErrorKind::TimedOut
+            ) {
+                return true;
+            }
+        }
+        if src_lower.contains("connection reset")
+            || src_lower.contains("connection aborted")
+            || src_lower.contains("broken pipe")
+            || src_lower.contains("unexpected eof")
+            || src_lower.contains("incomplete message")
+            || src_lower.contains("connection closed before message completed")
+        {
+            return true;
+        }
+        source = cur.source();
+    }
+    false
 }
 
 /// Reads at most `MAX_ERROR_BODY_BYTES` from a non-2xx response as raw text,
@@ -324,7 +420,7 @@ where
             Ok(Err(err)) => {
                 // Request-builder errors (bad URL, invalid header) are
                 // deterministic; retrying them only adds backoff delay.
-                if attempt < policy.max_retries && (err.is_timeout() || err.is_connect()) {
+                if attempt < policy.max_retries && is_retryable_transport_error(&err) {
                     let delay = policy.backoff_for_attempt(attempt);
                     attempt += 1;
                     tokio::select! {
@@ -841,5 +937,82 @@ mod tests {
             }
             other => panic!("expected HttpStatus, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn redact_preserves_hyphenated_identifiers_and_clamps_extreme_backoff() {
+        let harmless = "Error in task-runner on disk-full while ask-user for mask-id";
+        let out = redact_error_body_with_limit(harmless, &[], 4096);
+        assert_eq!(out, harmless);
+
+        let with_key = "Auth failed: sk-proj-99999 on task-runner";
+        let redacted = redact_error_body_with_limit(with_key, &[], 4096);
+        assert!(!redacted.contains("sk-proj-99999"));
+        assert!(redacted.contains("task-runner"));
+
+        let mut hdrs = std::collections::HashMap::new();
+        hdrs.insert("X-Custom-Auth".to_string(), "Bearer opaque-secret-value".to_string());
+        hdrs.insert("User-Agent".to_string(), "mehh/0.1".to_string());
+        let mut collected = Vec::new();
+        collect_header_secrets(&mut collected, Some(&hdrs));
+        assert!(collected.iter().any(|s| s == "opaque-secret-value"));
+        assert!(!collected.iter().any(|s| s == "mehh/0.1"));
+
+        let extreme = RetryPolicy {
+            max_retries: 1,
+            initial_backoff: Duration::from_secs(100),
+            max_backoff: Duration::from_secs(u64::MAX / 2),
+        };
+        let d = extreme.backoff_for_attempt(0);
+        assert!(d <= extreme.max_backoff && d >= Duration::from_secs(50));
+    }
+
+    #[tokio::test]
+    async fn parse_retry_after_float_basic_secret_and_transient_reset_retry() {
+        let mut h = HeaderMap::new();
+        h.insert("retry-after", "1.2".parse().unwrap());
+        assert_eq!(parse_retry_after(&h), Some(Duration::from_secs(2)));
+
+        let mut hdrs = std::collections::HashMap::new();
+        hdrs.insert("Authorization".to_string(), "Basic dXNlcjpwYXNz".to_string());
+        let mut secrets = Vec::new();
+        collect_header_secrets(&mut secrets, Some(&hdrs));
+        assert!(secrets.iter().any(|s| s == "dXNlcjpwYXNz"));
+
+        // First accepted socket drops immediately before writing headers; second returns 200 OK.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = Arc::clone(&hits);
+        tokio::spawn(async move {
+            for i in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                hits_bg.fetch_add(1, Ordering::SeqCst);
+                if i == 0 {
+                    drop(sock);
+                } else {
+                    let mut buf = [0u8; 512];
+                    let _ = sock.read(&mut buf).await;
+                    let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok").await;
+                }
+            }
+        });
+        let client = reqwest::Client::new();
+        let url = format!("http://{addr}/");
+        let policy = RetryPolicy {
+            max_retries: 1,
+            initial_backoff: Duration::from_millis(10),
+            max_backoff: Duration::from_millis(20),
+        };
+        let resp = send_with_retry_with_secrets(
+            || client.get(&url),
+            &policy,
+            &tokio_util::sync::CancellationToken::new(),
+            &[],
+        )
+        .await
+        .expect("transient EOF/reset on retryable GET should succeed on attempt 2");
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
     }
 }

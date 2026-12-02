@@ -1,5 +1,26 @@
 use super::*;
 
+const MAX_COPILOT_DEVICE_TTL_SECS: u64 = 3600;
+const MAX_COPILOT_POLL_INTERVAL: Duration = Duration::from_secs(60);
+
+pub(in crate::interactive) fn oauth_login_http_client() -> anyhow::Result<reqwest::Client> {
+    mehh_ai::http_safety::build_safe_http_client(
+        mehh_ai::http_safety::DnsPolicy::PublicOnly,
+        Duration::from_secs(30),
+        Some(Duration::from_secs(30)),
+    )
+}
+
+pub(in crate::interactive) fn bounded_copilot_device_ttl(expires_in_secs: u64) -> Duration {
+    Duration::from_secs(expires_in_secs.clamp(1, MAX_COPILOT_DEVICE_TTL_SECS))
+}
+
+pub(in crate::interactive) fn next_copilot_poll_interval(current: Duration) -> Duration {
+    current
+        .saturating_add(Duration::from_secs(5))
+        .min(MAX_COPILOT_POLL_INTERVAL)
+}
+
 /// Logs into a provider and stores the resulting credential, delivering any interactive
 /// OAuth URL or device code through `on_prompt` instead of writing directly to stdout.
 pub async fn perform_login_with_prompt<F>(
@@ -24,7 +45,7 @@ where
         anyhow::anyhow!("Provider '{provider}' does not support OAuth. Provide an API key instead.")
     })?;
 
-    let client = mehh_ai::default_http_client();
+    let client = oauth_login_http_client()?;
     let cred = match kind {
         OAuthProviderKind::Anthropic | OAuthProviderKind::OpenAiChatGpt => {
             login_via_pkce_with_prompt(&client, kind, on_prompt).await?
@@ -65,7 +86,15 @@ pub async fn refresh_session_api_key(
     provider: &str,
     auth_file: Option<&Path>,
 ) -> anyhow::Result<()> {
-    if !provider.eq_ignore_ascii_case(&session.model.provider) {
+    // Invalidate subagent key caches unconditionally so logging in to a
+    // secondary/worker/subagent provider drops stale credentials too.
+    session.clear_subagent_api_key_cache();
+
+    let matches_lead = provider.eq_ignore_ascii_case(&session.model.provider);
+    let matches_worker = mehh_ai::lock_recover(&session.lead_worker)
+        .worker_model()
+        .is_some_and(|w| provider.eq_ignore_ascii_case(&w.provider));
+    if !matches_lead && !matches_worker {
         return Ok(());
     }
 
@@ -85,7 +114,12 @@ pub async fn refresh_session_api_key(
         });
 
     if let Some(key) = key {
-        session.set_api_key(Some(key));
+        if matches_lead {
+            session.set_api_key(Some(key.clone()));
+        }
+        if matches_worker && !matches_lead {
+            session.set_worker_api_key_for_provider(provider, Some(key));
+        }
     }
     Ok(())
 }
@@ -135,16 +169,16 @@ where
         challenge.user_code, challenge.verification_uri
     ));
 
-    let deadline = std::time::Instant::now() + Duration::from_secs(challenge.expires_in_secs);
-    let interval = Duration::from_secs(challenge.interval_secs.max(1));
-
-    let mut poll_interval = interval;
-    while std::time::Instant::now() < deadline {
+    let deadline =
+        tokio::time::Instant::now() + bounded_copilot_device_ttl(challenge.expires_in_secs);
+    let mut poll_interval =
+        Duration::from_secs(challenge.interval_secs.max(1)).min(MAX_COPILOT_POLL_INTERVAL);
+    while tokio::time::Instant::now() < deadline {
         tokio::time::sleep(poll_interval).await;
         match oauth::poll_copilot_device_token(client, &challenge.device_code).await? {
             oauth::CopilotDevicePoll::Complete(cred) => return Ok(cred),
             oauth::CopilotDevicePoll::SlowDown => {
-                poll_interval += Duration::from_secs(5);
+                poll_interval = next_copilot_poll_interval(poll_interval);
             }
             oauth::CopilotDevicePoll::Pending => {}
         }
@@ -157,29 +191,21 @@ where
 pub(in crate::interactive) fn load_interactive_registry(
     state: &InteractiveState,
 ) -> (crate::models_config::ModelRegistry, Option<String>) {
-    match crate::models_config::ModelRegistry::load_with_discovered(
+    match crate::models_config::ModelRegistry::load_with_discovered_or_default(
         state.models_file.as_deref(),
         state.discovered_models_file.as_deref(),
     ) {
-        Ok(reg) => (reg, None),
-        Err(disc_err) => {
-            let base_res = match state.models_file.as_deref() {
-                Some(p) => crate::models_config::ModelRegistry::load_with_path(p),
-                None => crate::models_config::ModelRegistry::load_default(),
-            };
-            match base_res {
-                Ok(reg) => (
-                    reg,
-                    Some(format!(
-                        "Discovered models cache could not be read: {disc_err}"
-                    )),
-                ),
-                Err(base_err) => (
-                    crate::models_config::ModelRegistry::builtin_only(),
-                    Some(format!("Failed to load models registry: {base_err}")),
-                ),
-            }
-        }
+        Ok((reg, Some(disc_err))) => (
+            reg,
+            Some(format!(
+                "Discovered models cache could not be read: {disc_err}"
+            )),
+        ),
+        Ok((reg, None)) => (reg, None),
+        Err(base_err) => (
+            crate::models_config::ModelRegistry::builtin_only(),
+            Some(format!("Failed to load models registry: {base_err}")),
+        ),
     }
 }
 
@@ -601,29 +627,13 @@ pub(in crate::interactive) fn open_model_selector(session: &AgentSession, state:
     });
 }
 
-/// Switches the session's model via [`ModelRegistry`] and asynchronously refreshes credentials.
-pub(in crate::interactive) async fn apply_interactive_model_switch(
-    target: &str,
+/// Switches the session's model using an already-resolved [`mehh_ai::Model`] and registry.
+pub(in crate::interactive) async fn apply_interactive_resolved_model(
+    m: mehh_ai::Model,
+    reg: &crate::models_config::ModelRegistry,
     session: &mut AgentSession,
     state: &mut InteractiveState,
 ) {
-    let (reg, warn) = load_interactive_registry(state);
-    if let Some(w) = warn {
-        state.items.push(TranscriptItem::System(w));
-    }
-    let resolved = reg.resolve(target, None).or_else(|| {
-        reg.models()
-            .iter()
-            .find(|m| m.id.eq_ignore_ascii_case(target.trim()))
-            .cloned()
-    });
-    let Some(m) = resolved else {
-        state
-            .items
-            .push(TranscriptItem::System(format!("Unknown model: '{target}'")));
-        return;
-    };
-
     let resolved_key = if m.provider != "faux" && m.api != "faux" {
         match crate::auth::resolve_api_key_async(&m.provider, None, state.auth_file.as_deref())
             .await
@@ -679,4 +689,30 @@ pub(in crate::interactive) async fn apply_interactive_model_switch(
         "Switched model to {} ({}) · {thinking_note}",
         m.name, m.provider
     )));
+}
+
+/// Switches the session's model via [`ModelRegistry`] and asynchronously refreshes credentials.
+pub(in crate::interactive) async fn apply_interactive_model_switch(
+    target: &str,
+    session: &mut AgentSession,
+    state: &mut InteractiveState,
+) {
+    let (reg, warn) = load_interactive_registry(state);
+    if let Some(w) = warn {
+        state.items.push(TranscriptItem::System(w));
+    }
+    let resolved = reg.resolve_or_infer_known_family(target, None).or_else(|| {
+        reg.models()
+            .iter()
+            .find(|m| m.id.eq_ignore_ascii_case(target.trim()))
+            .cloned()
+    });
+    let Some(m) = resolved else {
+        state
+            .items
+            .push(TranscriptItem::System(format!("Unknown model: '{target}'")));
+        return;
+    };
+
+    apply_interactive_resolved_model(m, &reg, session, state).await;
 }

@@ -141,6 +141,7 @@ struct Frame {
     container: Container,
     slot: Option<Slot>,
     size: usize,
+    byte_weight: usize,
     key: Option<String>,
     phase: Phase,
 }
@@ -163,6 +164,7 @@ struct OpenString {
 const CREDIT_PER_APPEND: usize = 256;
 const CREDIT_PER_CHARACTER: usize = 8;
 const MAX_PENDING_SCALAR_LENGTH: usize = 64;
+const MAX_SCALAR_BYTES: usize = 256;
 const MAX_NESTING_DEPTH: usize = 128;
 
 fn simple_escape(ch: char) -> Option<&'static str> {
@@ -274,7 +276,9 @@ impl StreamingJsonParser {
     }
 
     pub fn append(&mut self, text: &str) {
-        self.credit += CREDIT_PER_APPEND + CREDIT_PER_CHARACTER * text.len();
+        self.credit = self.credit.saturating_add(
+            CREDIT_PER_APPEND.saturating_add(CREDIT_PER_CHARACTER.saturating_mul(text.len())),
+        );
         let mut index = 0;
         while index < text.len() && !self.done {
             if self.open_string.is_some() {
@@ -416,8 +420,8 @@ impl StreamingJsonParser {
             if let Ok(code) = u32::from_str_radix(&hex_str, 16) {
                 if let Some(c) = char::from_u32(code) {
                     let mut buf = [0u8; 4];
-                    let s = c.encode_utf8(&mut buf).to_string();
-                    self.append_string(&s);
+                    let s: &str = c.encode_utf8(&mut buf);
+                    self.append_string(s);
                 } else if (0xd800..=0xdbff).contains(&code) {
                     if let Some(open) = self.open_string.as_mut() {
                         open.pending_surrogate = Some(code as u16);
@@ -431,8 +435,8 @@ impl StreamingJsonParser {
                         let combined = 0x10000 + (((h as u32) - 0xd800) << 10) + (code - 0xdc00);
                         if let Some(c) = char::from_u32(combined) {
                             let mut buf = [0u8; 4];
-                            let s = c.encode_utf8(&mut buf).to_string();
-                            self.append_string(&s);
+                            let s: &str = c.encode_utf8(&mut buf);
+                            self.append_string(s);
                         }
                     }
                 }
@@ -515,7 +519,12 @@ impl StreamingJsonParser {
             end = start + offset + ch.len_utf8();
         }
         if end > start {
-            self.scalar.push_str(&text[start..end]);
+            let remaining = MAX_SCALAR_BYTES.saturating_sub(self.scalar.len());
+            if remaining > 0 {
+                let slice = &text[start..end];
+                let take = slice.floor_char_boundary(remaining);
+                self.scalar.push_str(&slice[..take]);
+            }
             if self.scalar_slot.is_some() {
                 self.dirty = true;
             }
@@ -636,6 +645,7 @@ impl StreamingJsonParser {
             container,
             slot,
             size: 0,
+            byte_weight: 0,
             key: None,
             phase: if is_array { Phase::Value } else { Phase::Key },
         });
@@ -645,12 +655,19 @@ impl StreamingJsonParser {
 
     fn close_container(&mut self) {
         let Some(frame) = self.stack.pop() else { return; };
-        self.path_cost = self.path_cost.saturating_sub(frame.size + 1);
+        self.path_cost = self
+            .path_cost
+            .saturating_sub(frame.size + frame.byte_weight + 1);
         self.dirty = true;
+        let closed_weight = (frame.size + frame.byte_weight) / 4;
         let val = match frame.container {
             Container::Object(m) => Value::Object(m),
             Container::Array(a) => Value::Array(a),
         };
+        if let Some(parent) = self.stack.last_mut() {
+            parent.byte_weight += closed_weight;
+            self.path_cost += closed_weight;
+        }
         self.place(frame.slot, val);
         self.value_ended();
     }
@@ -781,11 +798,19 @@ impl ToolCallArgumentsStream {
                 self.append_if_changed(delta)
             }
         } else {
+            let had_args = !self.arguments.is_empty();
             self.text.clear();
             self.parser = StreamingJsonParser::new();
             self.snapshot_rev = 0;
             self.arguments.clear();
-            self.append_if_changed(text)
+            if let Some(updated) = self.append_if_changed(text) {
+                let _ = updated;
+                Some(&self.arguments)
+            } else if had_args {
+                Some(&self.arguments)
+            } else {
+                None
+            }
         }
     }
 
@@ -971,5 +996,26 @@ mod tests {
                 "failed for input {input}"
             );
         }
+    }
+
+    #[test]
+    fn streaming_json_caps_delimiterless_scalar_and_enforces_bracket_matching() {
+        let mut scalar_parser = StreamingJsonParser::new();
+        let huge = "9".repeat(500);
+        scalar_parser.append(&huge);
+        assert!(scalar_parser.scalar.len() <= 256);
+
+        let mut mismatch = StreamingJsonParser::new();
+        mismatch.append(r#"{"a": [1}"#);
+        let snap = mismatch.snapshot().unwrap();
+        assert!(snap["a"].is_array(), "mismatched closing brace must not close array cleanly: {snap}");
+    }
+
+    #[test]
+    fn replace_if_changed_reports_clearing_non_empty_arguments() {
+        let mut acc = ToolCallArgumentsStream::new();
+        assert_eq!(acc.replace_if_changed(r#"{"a":1}"#).unwrap().get("a"), Some(&serde_json::json!(1)));
+        let cleared = acc.replace_if_changed("").expect("clearing non-empty arguments must signal change");
+        assert!(cleared.is_empty());
     }
 }

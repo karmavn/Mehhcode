@@ -40,6 +40,15 @@ pub fn can_retry_overflow_from_scratch(messages: &[Message]) -> bool {
 ///
 /// Unless disarmed, dropping the guard cancels its `CancellationToken` and
 /// clears the `active_cancel` slot (if the slot was owned by this guard).
+/// Outcome of asynchronously refreshing provider credentials.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ApiKeyRefreshOutcome {
+    /// Explicit CLI `--api-key` or offline `faux` provider: caller must keep current session key.
+    Skip,
+    /// Dynamic lookup from auth store / environment / models config (`None` when absent/removed).
+    Resolved(Option<String>),
+}
+
 struct ActiveCancelGuard {
     slot: Arc<Mutex<Option<CancellationToken>>>,
     token: CancellationToken,
@@ -76,10 +85,16 @@ impl ActiveCancelGuard {
         )
     }
 
-    /// Unconditionally installs a fresh token into `slot` (armed).
+    /// Installs a fresh token into `slot` (armed), inheriting prior cancellation if a concurrent abort fired first.
     fn install_fresh(slot: Arc<Mutex<Option<CancellationToken>>>) -> (CancellationToken, Self) {
         let tok = CancellationToken::new();
-        *mehh_ai::lock_recover(&slot) = Some(tok.clone());
+        {
+            let mut guard = mehh_ai::lock_recover(&slot);
+            if guard.as_ref().is_some_and(|prev| prev.is_cancelled()) {
+                tok.cancel();
+            }
+            *guard = Some(tok.clone());
+        }
         (
             tok.clone(),
             Self {
@@ -164,17 +179,20 @@ pub struct AgentSession {
     approval_handler_slot: crate::tool_inspection::ApprovalHandlerSlot,
     /// Credential cache shared across `SubagentTool` runs and invalidated on key/model changes.
     subagent_api_key_cache: Arc<Mutex<std::collections::HashMap<String, Option<String>>>>,
+    subagent_api_key_cache_meta: crate::subagent::ApiKeyCacheMeta,
     pub todo_state: Arc<tokio::sync::RwLock<crate::todo::TodoState>>,
     pub lead_worker: Arc<Mutex<crate::lead_worker::LeadWorkerManager>>,
     pub subagent_control: Arc<SubagentControl>,
     /// Custom child toolset set by CLI (`--tools subagent`); preserved across
     /// `refresh_subagent_tool` (e.g. `set_tools`, `sync_mcp_tools`, `reload`).
     subagent_child_tools: Option<Vec<Arc<dyn AgentTool>>>,
-    /// Explicit tool allowlist recorded by `set_tools` (e.g. CLI `--tools` / `--no-tools`)
-    /// so `reload()` never re-injects excluded web tools.
-    explicit_tool_allowlist: Option<std::collections::HashSet<String>>,
-    /// Explicit tool allowlist recorded by `set_subagent_with_child_tools`.
-    subagent_child_tool_allowlist: Option<std::collections::HashSet<String>>,
+    /// Tool reload filter recorded by `set_tools` or `set_tools_with_filter`
+    /// so `reload()` preserves CLI `--tools` / `--exclude-tools` / `--no-tools` intent
+    /// without freezing startup `web.enabled` state.
+    tool_reload_filter: Option<ToolReloadFilter>,
+    /// Tool reload filter recorded by `set_subagent_with_child_tools` or
+    /// `set_subagent_with_child_tools_and_filter`.
+    subagent_reload_filter: Option<ToolReloadFilter>,
     /// Session-scoped transactional file undo history shared across write/edit/apply_patch/undo_edit.
     pub undo_store: Arc<mehh_tools::EditUndoStore>,
     /// Shared runtime sandbox policy/network configuration across tools, MCP, and subagents.
@@ -187,8 +205,14 @@ pub struct AgentSession {
     session_denied_domains: Vec<String>,
     /// True when `/sandbox allow` promoted network mode from `Off` to `Allowlist` for this session.
     network_auto_promoted_by_session: bool,
+    /// True when an explicit `NetworkMode::Off` override suppresses CLI domain auto-promotion.
+    cli_network_suppressed: bool,
     /// CLI sandbox overrides applied on top of disk settings across `/sandbox`, `/settings`, and `reload()`.
     cli_sandbox_overrides: CliSandboxOverrides,
+    /// CLI session overrides (permission mode, worker model, lead turns, theme, skip flags) preserved across `reload()`.
+    cli_session_overrides: CliSessionOverrides,
+    /// Non-fatal warnings recorded during the most recent prompt turn (e.g. proactive compaction failure).
+    pending_warnings: Vec<String>,
 }
 
 /// CLI sandbox flag overrides preserved independently from persisted `settings.json`.
@@ -198,6 +222,54 @@ pub struct CliSandboxOverrides {
     pub network: Option<mehh_sandbox::NetworkMode>,
     pub allowed_domains: Vec<String>,
     pub strict: Option<bool>,
+}
+
+/// CLI session flag overrides preserved independently from persisted `settings.json`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CliSessionOverrides {
+    pub permission_mode: Option<crate::tool_inspection::PermissionMode>,
+    pub default_permission_mode: Option<crate::tool_inspection::PermissionMode>,
+    pub worker_model: Option<String>,
+    pub lead_turns: Option<usize>,
+    pub theme: Option<String>,
+    pub skip_skills: bool,
+    pub skip_prompt_templates: bool,
+}
+
+/// CLI tool selection filter preserved independently from the startup resolved tool list
+/// so `reload()` can toggle settings-gated tools (e.g. `web_search`/`web_fetch`) while
+/// still honoring `--no-tools`, `--no-builtin-tools`, `--tools`, and `--exclude-tools`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CliToolFilter {
+    pub no_builtin: bool,
+    pub include: Option<std::collections::HashSet<String>>,
+    pub exclude: std::collections::HashSet<String>,
+}
+
+impl CliToolFilter {
+    pub fn allows_tool(&self, name: &str) -> bool {
+        if self.no_builtin || self.exclude.contains(name) {
+            return false;
+        }
+        self.include.as_ref().is_none_or(|inc| inc.contains(name))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum ToolReloadFilter {
+    /// Direct `set_tools(...)` / `set_subagent_with_child_tools(...)` call without CLI filter metadata.
+    Allowlist(std::collections::HashSet<String>),
+    /// CLI `--no-tools` / `--no-builtin-tools` / `--tools` / `--exclude-tools` intent.
+    Cli(CliToolFilter),
+}
+
+impl ToolReloadFilter {
+    fn allows_web_tool(&self, name: &str) -> bool {
+        match self {
+            Self::Allowlist(set) => set.contains(name),
+            Self::Cli(filter) => filter.allows_tool(name),
+        }
+    }
 }
 
 /// Resolves the credential that a cross-provider subagent worker must use.
@@ -358,30 +430,29 @@ impl AgentSession {
             ),
         );
 
-        let (worker_model, worker_provider) = if let Some(ref wm) = settings.worker_model {
-            if let Ok(reg) = crate::models_config::ModelRegistry::load_default() {
-                if let Some(m) = reg.resolve(wm, None) {
-                    let p = Self::default_provider_for_model(&m);
-                    (Some(m), Some(p))
+        let (worker_model, worker_provider, worker_api_key) =
+            if let Some(ref wm) = settings.worker_model {
+                if let Ok((reg, _)) =
+                    crate::models_config::ModelRegistry::load_with_discovered_or_default(None, None)
+                {
+                    if let Some(m) = reg.resolve(wm, None) {
+                        let p = Self::default_provider_for_model(&m);
+                        let key = if m.provider == "faux" || m.api == "faux" {
+                            None
+                        } else {
+                            crate::auth::resolve_api_key(&m.provider, None, None)
+                                .or_else(|| reg.provider_api_key(&m.provider).map(str::to_string))
+                        };
+                        (Some(m), Some(p), key)
+                    } else {
+                        (None, None, None)
+                    }
                 } else {
-                    (None, None)
+                    (None, None, None)
                 }
             } else {
-                (None, None)
-            }
-        } else {
-            (None, None)
-        };
-
-        let worker_api_key = if let Some(ref wm) = worker_model {
-            if wm.provider == "faux" || wm.api == "faux" {
-                None
-            } else {
-                crate::auth::resolve_api_key(&wm.provider, None, None)
-            }
-        } else {
-            None
-        };
+                (None, None, None)
+            };
 
         let mut lw_mgr = crate::lead_worker::LeadWorkerManager::new(
             model.clone(),
@@ -399,6 +470,7 @@ impl AgentSession {
         inspection_manager.set_undo_store(undo_store.clone());
         let approval_handler_slot = Arc::new(RwLock::new(None));
         let subagent_api_key_cache = Arc::new(Mutex::new(std::collections::HashMap::new()));
+        let subagent_api_key_cache_meta = Arc::new(Mutex::new(std::collections::HashMap::new()));
         let initial_sb = settings.to_sandbox_config(&cwd, trusted);
         let sandbox_config: mehh_tools::SharedSandboxConfig =
             Arc::new(RwLock::new(initial_sb.clone()));
@@ -456,6 +528,7 @@ impl AgentSession {
                 .with_inspection_manager(inspection_manager.clone())
                 .with_approval_handler_slot(approval_handler_slot.clone())
                 .with_api_key_cache(subagent_api_key_cache.clone())
+                .with_api_key_cache_meta(subagent_api_key_cache_meta.clone())
                 .with_control(subagent_control.clone())
                 .with_lead_worker(lead_worker.clone())
                 .with_cache_retention(settings.cache_retention)
@@ -518,19 +591,27 @@ impl AgentSession {
             approval_handler: None,
             approval_handler_slot,
             subagent_api_key_cache,
+            subagent_api_key_cache_meta,
             todo_state,
             lead_worker,
             subagent_control,
             subagent_child_tools: None,
-            explicit_tool_allowlist: None,
-            subagent_child_tool_allowlist: None,
+            tool_reload_filter: None,
+            subagent_reload_filter: None,
             undo_store,
             sandbox_config,
             audit_log,
             session_allowed_domains: Vec::new(),
             session_denied_domains: Vec::new(),
             network_auto_promoted_by_session: false,
+            cli_network_suppressed: false,
             cli_sandbox_overrides: CliSandboxOverrides::default(),
+            cli_session_overrides: CliSessionOverrides {
+                skip_skills: options.skip_skills,
+                skip_prompt_templates: options.skip_prompt_templates,
+                ..CliSessionOverrides::default()
+            },
+            pending_warnings: Vec::new(),
         }
     }
 
@@ -591,26 +672,33 @@ impl AgentSession {
             cfg.network = network;
         }
         for dom in &self.cli_sandbox_overrides.allowed_domains {
-            if !cfg.allowed_domains.contains(dom) {
+            if !cfg.allowed_domains.iter().any(|d| d.eq_ignore_ascii_case(dom)) {
                 cfg.allowed_domains.push(dom.clone());
             }
-        }
-        if !self.cli_sandbox_overrides.allowed_domains.is_empty()
-            && self.cli_sandbox_overrides.network.is_none()
-            && cfg.network == mehh_sandbox::NetworkMode::Off
-        {
-            cfg.network = mehh_sandbox::NetworkMode::Allowlist;
         }
         if let Some(strict) = self.cli_sandbox_overrides.strict {
             cfg.strict = strict;
         }
 
-        cfg.allowed_domains
-            .retain(|d| !self.session_denied_domains.contains(d));
+        cfg.allowed_domains.retain(|d| {
+            !self
+                .session_denied_domains
+                .iter()
+                .any(|denied| domain_matches_denied_rule(d, denied))
+        });
         for dom in &self.session_allowed_domains {
-            if !cfg.allowed_domains.contains(dom) {
+            if !cfg.allowed_domains.iter().any(|d| d.eq_ignore_ascii_case(dom)) {
                 cfg.allowed_domains.push(dom.clone());
             }
+        }
+
+        if !self.cli_sandbox_overrides.allowed_domains.is_empty()
+            && !cfg.allowed_domains.is_empty()
+            && self.cli_sandbox_overrides.network.is_none()
+            && !self.cli_network_suppressed
+            && cfg.network == mehh_sandbox::NetworkMode::Off
+        {
+            cfg.network = mehh_sandbox::NetworkMode::Allowlist;
         }
 
         if self.network_auto_promoted_by_session {
@@ -641,9 +729,35 @@ impl AgentSession {
     }
 
     /// Applies CLI `--sandbox*` overrides on top of disk settings and updates runtime state.
-    pub fn set_cli_sandbox_overrides(&mut self, overrides: CliSandboxOverrides) {
+    pub fn set_cli_sandbox_overrides(&mut self, mut overrides: CliSandboxOverrides) {
+        overrides.allowed_domains = overrides
+            .allowed_domains
+            .into_iter()
+            .filter_map(|d| mehh_sandbox::normalize_domain_pattern(&d).ok())
+            .collect();
+        self.cli_network_suppressed = overrides.network == Some(mehh_sandbox::NetworkMode::Off);
         self.cli_sandbox_overrides = overrides;
         self.recompute_effective_sandbox_config();
+    }
+
+    /// Stores CLI session overrides (`--permission-mode`, `--approve`, `--worker-model`,
+    /// `--lead-turns`, `--use-theme`/`--no-themes`, `--no-skills`, `--no-prompt-templates`)
+    /// so `reload()` reapplies them on top of disk settings.
+    pub fn set_cli_session_overrides(&mut self, overrides: CliSessionOverrides) {
+        self.cli_session_overrides = overrides;
+    }
+
+    /// Updates the session permission mode interactively and clears any CLI permission override.
+    pub async fn set_permission_mode(&mut self, mode: crate::tool_inspection::PermissionMode) {
+        self.inspection_manager.set_mode(mode).await;
+        self.settings.permission_mode = Some(mode);
+        self.cli_session_overrides.permission_mode = None;
+    }
+
+    /// Updates the session theme setting interactively and clears any CLI theme override.
+    pub fn set_theme_setting(&mut self, theme: String) {
+        self.settings.theme = Some(theme);
+        self.cli_session_overrides.theme = None;
     }
 
     /// Updates sandbox policy setting and recomputes effective runtime sandbox configuration.
@@ -680,6 +794,7 @@ impl AgentSession {
             .get_or_insert_with(Default::default)
             .network = Some(network);
         self.cli_sandbox_overrides.network = None;
+        self.cli_network_suppressed = network == mehh_sandbox::NetworkMode::Off;
         self.network_auto_promoted_by_session = false;
         self.recompute_effective_sandbox_config();
         Ok(())
@@ -715,30 +830,89 @@ impl AgentSession {
         Ok(clean)
     }
 
+    pub fn clear_subagent_api_key_cache(&self) {
+        mehh_ai::lock_recover(&self.subagent_api_key_cache).clear();
+        mehh_ai::lock_recover(&self.subagent_api_key_cache_meta).clear();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seed_subagent_cache_for_test(&self, provider: &str, key: Option<String>) {
+        mehh_ai::lock_recover(&self.subagent_api_key_cache).insert(provider.to_string(), key);
+        mehh_ai::lock_recover(&self.subagent_api_key_cache_meta)
+            .insert(provider.to_string(), (std::time::Instant::now(), None));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn subagent_cache_counts_for_test(&self) -> (usize, usize) {
+        (
+            mehh_ai::lock_recover(&self.subagent_api_key_cache).len(),
+            mehh_ai::lock_recover(&self.subagent_api_key_cache_meta).len(),
+        )
+    }
+
     /// Revokes a domain from both session allowlist grants and active config for this session.
     pub fn deny_session_domain(&mut self, raw: &str) -> anyhow::Result<bool> {
         let clean = mehh_sandbox::normalize_domain_pattern(raw)
             .map_err(|e| anyhow::anyhow!("Invalid domain '{raw}': {e}"))?;
-        let was_present = self.session_allowed_domains.contains(&clean)
-            || self.sandbox_config_snapshot().allowed_domains.contains(&clean);
-        self.session_allowed_domains.retain(|d| d != &clean);
-        if !self.session_denied_domains.contains(&clean) {
+        let was_present = self
+            .session_allowed_domains
+            .iter()
+            .any(|d| domain_matches_denied_rule(d, &clean))
+            || self
+                .sandbox_config_snapshot()
+                .allowed_domains
+                .iter()
+                .any(|d| domain_matches_denied_rule(d, &clean));
+        self.session_allowed_domains
+            .retain(|d| !domain_matches_denied_rule(d, &clean));
+        if was_present && !self.session_denied_domains.contains(&clean) {
             self.session_denied_domains.push(clean);
         }
         self.recompute_effective_sandbox_config();
         Ok(was_present)
     }
+}
 
-    /// Resets session-only domain grants/denials, clears activated dynamic tools,
-    /// and rotates the audit log onto the active session ID.
+fn domain_matches_denied_rule(domain: &str, denied: &str) -> bool {
+    domain.eq_ignore_ascii_case(denied)
+        || mehh_sandbox::domain_matches_pattern(domain, denied)
+        || domain
+            .strip_prefix("*.")
+            .is_some_and(|sub| mehh_sandbox::domain_matches_pattern(sub, denied))
+}
+
+impl AgentSession {
+
+    /// Drains non-fatal warnings collected during the most recent prompt turn
+    /// (such as proactive auto-compaction failures) for callers to surface.
+    pub fn take_warnings(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.pending_warnings)
+    }
+
+    /// Resets session-only domain grants/denials, clears activated dynamic tools and
+    /// codemode KV storage, and rotates the audit log onto the active session ID.
     pub fn on_session_switched(&mut self) {
+        self.pending_warnings.clear();
         self.session_allowed_domains.clear();
         self.session_denied_domains.clear();
         self.network_auto_promoted_by_session = false;
+        self.inspection_manager.clear_session_rules();
         mehh_ai::write_recover(&self.dynamic_tools).clear();
+        if let Some(ref codemode) = self.codemode_tool {
+            mehh_ai::lock_recover(&codemode.kv_store()).clear();
+        }
         self.recompute_effective_sandbox_config();
         self.audit_log
             .set_session_id(self.session.session_id().to_string());
+    }
+
+    /// Clears all ephemeral per-session state (`queues`, `todo_state`, `undo_store`,
+    /// `dynamic_tools`, and session domain grants) after switching, forking, cloning, or importing.
+    pub async fn finish_session_switch(&mut self) {
+        self.clear_queues();
+        self.todo_state.write().await.clear();
+        self.undo_store.clear();
+        self.on_session_switched();
     }
 
     /// Returns the session's shared transactional edit undo store.
@@ -830,10 +1004,10 @@ impl AgentSession {
     pub fn cycle_model(&mut self) -> Result<Option<Model>> {
         let models_list: Vec<Model> = if !self.scoped_models.is_empty() {
             self.scoped_models.clone()
-        } else if let Ok(reg) = crate::models_config::ModelRegistry::load_default() {
-            reg.models().to_vec()
         } else {
-            Vec::new()
+            let (reg, _) =
+                crate::models_config::ModelRegistry::load_with_discovered_or_default(None, None)?;
+            reg.models().to_vec()
         };
 
         if models_list.is_empty() {
@@ -893,10 +1067,21 @@ impl AgentSession {
 
     /// Overrides active tools for the session.
     pub fn set_tools(&mut self, tools: Vec<Arc<dyn AgentTool>>) {
-        self.explicit_tool_allowlist = Some(tools.iter().map(|t| t.name().to_string()).collect());
+        let allowlist = tools.iter().map(|t| t.name().to_string()).collect();
+        self.set_tools_inner(tools, Some(ToolReloadFilter::Allowlist(allowlist)));
+    }
+
+    /// Overrides active tools while recording a [`CliToolFilter`] so `reload()` can
+    /// toggle settings-gated web tools without violating `--exclude-tools` or `--tools`.
+    pub fn set_tools_with_filter(&mut self, tools: Vec<Arc<dyn AgentTool>>, filter: CliToolFilter) {
+        self.set_tools_inner(tools, Some(ToolReloadFilter::Cli(filter)));
+    }
+
+    fn set_tools_inner(&mut self, tools: Vec<Arc<dyn AgentTool>>, filter: Option<ToolReloadFilter>) {
+        self.tool_reload_filter = filter;
         self.tools = tools;
         self.subagent_child_tools = None;
-        self.subagent_child_tool_allowlist = None;
+        self.subagent_reload_filter = None;
         if !self.tools.iter().any(|t| t.name() == "codemode") {
             self.codemode_tool = None;
             self.codemode_deferred_tools.clear();
@@ -961,37 +1146,60 @@ impl AgentSession {
     /// Reloads settings, permissions, tools, skills, and prompt templates from disk,
     /// then rebuilds inspection state and the system prompt.
     pub fn reload(&mut self) -> Result<()> {
-        let settings =
+        let mut settings =
             crate::settings::SettingsManager::try_load_with_trust(&self.cwd, self.trusted)?;
+        if let Some(ref wm) = self.cli_session_overrides.worker_model {
+            settings.worker_model = Some(wm.clone());
+        }
+        if let Some(lt) = self.cli_session_overrides.lead_turns {
+            settings.lead_turns = Some(lt);
+        }
+        if let Some(ref th) = self.cli_session_overrides.theme {
+            settings.theme = Some(th.clone());
+        }
         let worker_registry = if settings.worker_model.is_some() {
-            Some(crate::models_config::ModelRegistry::load_default()?)
+            Some(
+                crate::models_config::ModelRegistry::load_with_discovered_or_default(None, None)?
+                    .0,
+            )
         } else {
             None
         };
 
         self.settings = settings;
-        self.skills = crate::skills::load_skills_with_trust(&self.cwd, self.trusted);
-        self.prompt_templates =
-            crate::prompt_templates::load_prompt_templates_with_trust(&self.cwd, self.trusted);
+        self.skills = if self.cli_session_overrides.skip_skills {
+            Vec::new()
+        } else {
+            crate::skills::load_skills_with_trust(&self.cwd, self.trusted)
+        };
+        self.prompt_templates = if self.cli_session_overrides.skip_prompt_templates {
+            Vec::new()
+        } else {
+            crate::prompt_templates::load_prompt_templates_with_trust(&self.cwd, self.trusted)
+        };
         self.cached_context_files = None;
 
-        let default_mode = if self.model.provider == "faux" || self.model.api == "faux" {
-            crate::tool_inspection::PermissionMode::Auto
-        } else {
-            crate::tool_inspection::PermissionMode::SmartApprove
-        };
+        let default_mode = self.cli_session_overrides.default_permission_mode.unwrap_or(
+            if self.model.provider == "faux" || self.model.api == "faux" {
+                crate::tool_inspection::PermissionMode::Auto
+            } else {
+                crate::tool_inspection::PermissionMode::SmartApprove
+            },
+        );
         let prev_session_rules = self.inspection_manager.try_snapshot_session_rules();
         let prev_mode = self.inspection_manager.mode_sync();
-        let permission_mode = match self.settings.permission_mode {
-            Some(disk_mode) => disk_mode,
-            None => {
-                if crate::settings::permission_mode_rank(prev_mode)
-                    < crate::settings::permission_mode_rank(default_mode)
-                {
-                    prev_mode
-                } else {
-                    default_mode
-                }
+        let permission_mode = if let Some(cli_mode) = self.cli_session_overrides.permission_mode {
+            self.settings.permission_mode = Some(cli_mode);
+            cli_mode
+        } else {
+            let disk_mode = self.settings.permission_mode.unwrap_or(default_mode);
+            if crate::settings::permission_mode_rank(prev_mode)
+                < crate::settings::permission_mode_rank(disk_mode)
+            {
+                self.settings.permission_mode = Some(prev_mode);
+                prev_mode
+            } else {
+                disk_mode
             }
         };
         let mut perm_store =
@@ -999,7 +1207,7 @@ impl AgentSession {
         perm_store.restore_session_rules(prev_session_rules);
         self.inspection_manager
             .reload_policy(permission_mode, perm_store);
-        mehh_ai::lock_recover(&self.subagent_api_key_cache).clear();
+        self.clear_subagent_api_key_cache();
 
         self.recompute_effective_sandbox_config();
 
@@ -1014,8 +1222,20 @@ impl AgentSession {
                     let p = Self::default_provider_for_model(&m);
                     let key = if m.provider == "faux" || m.api == "faux" {
                         None
+                    } else if self.has_explicit_api_key
+                        && m.provider.eq_ignore_ascii_case(&self.model.provider)
+                    {
+                        self.api_key.clone()
                     } else {
-                        crate::auth::resolve_api_key(&m.provider, None, None)
+                        crate::auth::try_resolve_api_key(&m.provider, None, None)?
+                            .or_else(|| reg.provider_api_key(&m.provider).map(str::to_string))
+                            .or_else(|| {
+                                if m.provider.eq_ignore_ascii_case(&self.model.provider) {
+                                    self.api_key.clone()
+                                } else {
+                                    None
+                                }
+                            })
                     };
                     lw.worker_model = Some(m);
                     lw.worker_provider = Some(p);
@@ -1060,20 +1280,18 @@ impl AgentSession {
             })
         };
 
-        let sync_web = |tools: &mut Vec<Arc<dyn AgentTool>>,
-                        allowlist: Option<&std::collections::HashSet<String>>| {
+        let sync_web = |tools: &mut Vec<Arc<dyn AgentTool>>, filter: Option<&ToolReloadFilter>| {
             let had_core = has_core_tools(tools);
             tools.retain(|t| !matches!(t.name(), "web_search" | "web_fetch"));
             let allowed: Vec<Arc<dyn AgentTool>> = fresh_web_tools
                 .iter()
-                .filter(|wt| allowlist.is_none_or(|set| set.contains(wt.name())))
+                .filter(|wt| match filter {
+                    Some(f) => f.allows_web_tool(wt.name()),
+                    None => had_core,
+                })
                 .cloned()
                 .collect();
-            let should_insert = match allowlist {
-                Some(_) => !allowed.is_empty(),
-                None => had_core && !allowed.is_empty(),
-            };
-            if should_insert {
+            if !allowed.is_empty() {
                 let insert_pos = tools
                     .iter()
                     .position(|t| matches!(t.name(), "subagent" | "todo" | "codemode"))
@@ -1084,9 +1302,9 @@ impl AgentSession {
             }
         };
 
-        sync_web(&mut self.tools, self.explicit_tool_allowlist.as_ref());
+        sync_web(&mut self.tools, self.tool_reload_filter.as_ref());
         if let Some(ref mut child_tools) = self.subagent_child_tools {
-            sync_web(child_tools, self.subagent_child_tool_allowlist.as_ref());
+            sync_web(child_tools, self.subagent_reload_filter.as_ref());
         }
 
         self.refresh_subagent_tool_only();
@@ -1110,8 +1328,42 @@ impl AgentSession {
     pub fn set_api_key(&mut self, api_key: Option<String>) {
         self.has_explicit_api_key = false;
         self.api_key = api_key.clone();
-        mehh_ai::lock_recover(&self.lead_worker).set_lead_api_key(api_key);
-        mehh_ai::lock_recover(&self.subagent_api_key_cache).clear();
+        {
+            let mut mgr = mehh_ai::lock_recover(&self.lead_worker);
+            mgr.set_lead_api_key(api_key.clone());
+            if mgr
+                .worker_model()
+                .is_some_and(|w| w.provider.eq_ignore_ascii_case(&self.model.provider))
+            {
+                mgr.set_worker_api_key(api_key);
+            }
+        }
+        self.clear_subagent_api_key_cache();
+    }
+
+    /// Updates `worker_api_key` when the configured worker model belongs to `provider`.
+    pub fn set_worker_api_key_for_provider(
+        &mut self,
+        provider: &str,
+        api_key: Option<String>,
+    ) -> bool {
+        let updated = {
+            let mut mgr = mehh_ai::lock_recover(&self.lead_worker);
+            if mgr
+                .worker_model()
+                .is_some_and(|w| w.provider.eq_ignore_ascii_case(provider))
+                && mgr.worker_api_key != api_key
+            {
+                mgr.set_worker_api_key(api_key);
+                true
+            } else {
+                false
+            }
+        };
+        if updated {
+            self.clear_subagent_api_key_cache();
+        }
+        updated
     }
 
     /// Clears in-memory credentials for `provider` from both lead and worker state if matched.
@@ -1143,6 +1395,12 @@ impl AgentSession {
         {
             cleared = true;
         }
+        if mehh_ai::lock_recover(&self.subagent_api_key_cache_meta)
+            .remove(&key)
+            .is_some()
+        {
+            cleared = true;
+        }
         cleared
     }
 
@@ -1150,8 +1408,17 @@ impl AgentSession {
     pub fn set_explicit_api_key(&mut self, api_key: Option<String>) {
         self.has_explicit_api_key = api_key.as_deref().is_some_and(|k| !k.trim().is_empty());
         self.api_key = api_key.clone();
-        mehh_ai::lock_recover(&self.lead_worker).set_lead_api_key(api_key);
-        mehh_ai::lock_recover(&self.subagent_api_key_cache).clear();
+        {
+            let mut mgr = mehh_ai::lock_recover(&self.lead_worker);
+            mgr.set_lead_api_key(api_key.clone());
+            if mgr
+                .worker_model()
+                .is_some_and(|w| w.provider.eq_ignore_ascii_case(&self.model.provider))
+            {
+                mgr.set_worker_api_key(api_key);
+            }
+        }
+        self.clear_subagent_api_key_cache();
     }
 
     /// Returns whether the active key was explicitly pinned by CLI `--api-key`.
@@ -1189,7 +1456,7 @@ impl AgentSession {
             mgr.lead_model = self.model.clone();
             mgr.lead_provider = self.provider.clone();
         }
-        mehh_ai::lock_recover(&self.subagent_api_key_cache).clear();
+        self.clear_subagent_api_key_cache();
     }
 
     /// Returns a reference to the active session manager.
@@ -1240,27 +1507,37 @@ impl AgentSession {
 
     /// Resolves the default provider implementation for the given model metadata.
     pub fn default_provider_for_model(model: &Model) -> Arc<dyn LlmProvider> {
-        if model.provider == "faux" || model.api == "faux" {
+        let api = model.api.trim().to_ascii_lowercase();
+        let provider = model.provider.trim().to_ascii_lowercase();
+        if api == "faux" || provider == "faux" {
             Arc::new(FauxProvider::default())
-        } else if model.api == "mistral-conversations" || model.provider == "mistral" {
+        } else if !api.is_empty() {
+            match api.as_str() {
+                "mistral-conversations" => Arc::new(MistralProvider::new()),
+                "azure-openai-responses" => Arc::new(AzureOpenAiResponsesProvider::new()),
+                "bedrock-converse-stream" => Arc::new(BedrockProvider::new()),
+                "google-vertex" | "google-generative-ai" => Arc::new(GoogleProvider::new()),
+                "anthropic-messages" => Arc::new(AnthropicProvider::new(default_http_client())),
+                "openai-responses" => Arc::new(OpenAiResponsesProvider::new()),
+                "openai-completions" => Arc::new(OpenAiCompletionsProvider::new(default_http_client())),
+                _ => Self::default_provider_by_provider_name(&provider),
+            }
+        } else {
+            Self::default_provider_by_provider_name(&provider)
+        }
+    }
+
+    fn default_provider_by_provider_name(provider: &str) -> Arc<dyn LlmProvider> {
+        if provider == "mistral" {
             Arc::new(MistralProvider::new())
-        } else if model.api == "azure-openai-responses" || model.provider == "azure-openai" {
+        } else if mehh_ai::is_azure_openai_provider(provider) {
             Arc::new(AzureOpenAiResponsesProvider::new())
-        } else if model.api == "bedrock-converse-stream"
-            || model.provider == "amazon-bedrock"
-            || model.provider == "bedrock"
-        {
+        } else if provider == "amazon-bedrock" || provider == "bedrock" {
             Arc::new(BedrockProvider::new())
-        } else if model.api == "google-vertex"
-            || model.api == "google-generative-ai"
-            || model.provider == "google"
-            || model.provider == "gemini"
-        {
+        } else if provider == "google" || provider == "gemini" {
             Arc::new(GoogleProvider::new())
-        } else if model.api == "anthropic-messages" || model.provider == "anthropic" {
+        } else if provider == "anthropic" {
             Arc::new(AnthropicProvider::new(default_http_client()))
-        } else if model.api == "openai-responses" {
-            Arc::new(OpenAiResponsesProvider::new())
         } else {
             Arc::new(OpenAiCompletionsProvider::new(default_http_client()))
         }
@@ -1280,33 +1557,36 @@ impl AgentSession {
     }
 
     /// Resolves and refreshes credentials asynchronously for `provider` unless overridden by `--api-key`.
-    pub(crate) async fn refresh_resolved_api_key(
+    pub(crate) async fn refresh_resolved_api_key_outcome(
         provider: &str,
         model_api: &str,
         has_explicit_api_key: bool,
         auth_file: Option<&std::path::Path>,
-    ) -> Result<Option<String>> {
-        if has_explicit_api_key || provider == "faux" || model_api == "faux" {
-            return Ok(None);
+    ) -> Result<ApiKeyRefreshOutcome> {
+        if has_explicit_api_key
+            || provider.eq_ignore_ascii_case("faux")
+            || model_api.eq_ignore_ascii_case("faux")
+        {
+            return Ok(ApiKeyRefreshOutcome::Skip);
         }
         if let Some(key) = resolve_api_key_async(provider, None, auth_file).await? {
-            return Ok(Some(key));
+            return Ok(ApiKeyRefreshOutcome::Resolved(Some(key)));
         }
         match crate::models_config::lookup_provider_api_key(provider, None) {
-            Ok(key) => Ok(key),
+            Ok(key) => Ok(ApiKeyRefreshOutcome::Resolved(key)),
             Err(err) if crate::user_home_dir().is_none() => {
                 let _ = err;
-                Ok(None)
+                Ok(ApiKeyRefreshOutcome::Resolved(None))
             }
             Err(err) => Err(err),
         }
     }
 
     /// Resolves and refreshes `api_key` asynchronously for both Lead and Worker models
-    /// (refreshing expiring OAuth tokens across turns).
+    /// (refreshing expiring OAuth tokens across turns and clearing stale removed keys).
     pub async fn ensure_api_key(&mut self, auth_file: Option<&std::path::Path>) -> Result<()> {
         let mut changed = false;
-        if let Some(key) = Self::refresh_resolved_api_key(
+        if let ApiKeyRefreshOutcome::Resolved(next_key) = Self::refresh_resolved_api_key_outcome(
             &self.model.provider,
             &self.model.api,
             self.has_explicit_api_key,
@@ -1314,9 +1594,9 @@ impl AgentSession {
         )
         .await?
         {
-            if self.api_key.as_deref() != Some(key.as_str()) {
-                self.api_key = Some(key);
-                mehh_ai::lock_recover(&self.lead_worker).set_lead_api_key(self.api_key.clone());
+            if self.api_key != next_key {
+                self.api_key = next_key.clone();
+                mehh_ai::lock_recover(&self.lead_worker).set_lead_api_key(next_key);
                 changed = true;
             }
         }
@@ -1328,29 +1608,25 @@ impl AgentSession {
         };
         if let Some((worker_provider, worker_api)) = worker_info {
             if worker_provider.eq_ignore_ascii_case(&self.model.provider) {
-                if let Some(ref lead_key) = self.api_key {
-                    let mut mgr = mehh_ai::lock_recover(&self.lead_worker);
-                    if mgr.worker_api_key.as_deref() != Some(lead_key.as_str())
-                        && (self.has_explicit_api_key || mgr.worker_api_key.is_some())
-                    {
-                        mgr.set_worker_api_key(Some(lead_key.clone()));
-                        changed = true;
-                    }
+                let mut mgr = mehh_ai::lock_recover(&self.lead_worker);
+                if mgr.worker_api_key != self.api_key {
+                    mgr.set_worker_api_key(self.api_key.clone());
+                    changed = true;
                 }
-            } else if let Some(w_key) =
-                Self::refresh_resolved_api_key(&worker_provider, &worker_api, false, auth_file)
+            } else if let ApiKeyRefreshOutcome::Resolved(next_w_key) =
+                Self::refresh_resolved_api_key_outcome(&worker_provider, &worker_api, false, auth_file)
                     .await?
             {
                 let mut mgr = mehh_ai::lock_recover(&self.lead_worker);
-                if mgr.worker_api_key.as_deref() != Some(w_key.as_str()) {
-                    mgr.set_worker_api_key(Some(w_key));
+                if mgr.worker_api_key != next_w_key {
+                    mgr.set_worker_api_key(next_w_key);
                     changed = true;
                 }
             }
         }
 
         if changed {
-            mehh_ai::lock_recover(&self.subagent_api_key_cache).clear();
+            self.clear_subagent_api_key_cache();
         }
         Ok(())
     }

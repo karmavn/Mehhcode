@@ -117,6 +117,12 @@ impl ProviderExecutor for HttpProviderExecutor {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum CooldownScope {
+    Search,
+    Extract,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct SearchMemoKey {
     choice: WebProviderChoice,
@@ -130,7 +136,7 @@ struct MemoEntry {
 }
 
 struct RouterState {
-    cooldowns: HashMap<ProviderId, Instant>,
+    cooldowns: HashMap<(ProviderId, CooldownScope), Instant>,
     memo: HashMap<SearchMemoKey, MemoEntry>,
 }
 
@@ -296,7 +302,7 @@ impl WebRouter {
             ));
         }
 
-        let candidates = self.plan_extract_candidates(choice);
+        let candidates = self.plan_extract_candidates(choice)?;
         let mut attempted: Vec<ProviderId> = Vec::new();
         let mut last_err: Option<ProviderError> = None;
         let deadline = Instant::now() + timeout;
@@ -337,19 +343,21 @@ impl WebRouter {
                     if !err.should_failover() {
                         return Err(err);
                     }
-                    self.record_cooldown(provider, &err);
+                    self.record_cooldown(provider, CooldownScope::Extract, &err);
                     last_err = Some(err);
                 }
             }
         }
 
-        Err(annotate_attempted_error(
-            last_err.unwrap_or(ProviderError::VendorUnavailable {
-                status: None,
-                detail: "No extract provider available".to_string(),
-            }),
-            &attempted,
-        ))
+        let final_err = last_err.unwrap_or(ProviderError::VendorUnavailable {
+            status: None,
+            detail: "No extract provider available".to_string(),
+        });
+        if candidates.len() <= 1 {
+            Err(final_err)
+        } else {
+            Err(annotate_attempted_error(final_err, &attempted))
+        }
     }
 
     fn lookup_memo(&self, key: &SearchMemoKey) -> Option<SearchOutput> {
@@ -416,7 +424,9 @@ impl WebRouter {
             .await;
 
             if let Ok(ref output) = result {
-                store_memo(&state, key, output.clone());
+                if !output.hits.is_empty() {
+                    store_memo(&state, key, output.clone());
+                }
             }
             drop(cleanup);
             let _ = tx.send(Some(result));
@@ -425,46 +435,48 @@ impl WebRouter {
         slot
     }
 
-    fn plan_extract_candidates(&self, choice: WebProviderChoice) -> Vec<ProviderId> {
+    fn plan_extract_candidates(
+        &self,
+        choice: WebProviderChoice,
+    ) -> Result<Vec<ProviderId>, ProviderError> {
         let now = Instant::now();
         let mut state = mehh_ai::lock_recover(&self.state);
         state.cooldowns.retain(|_, until| *until > now);
 
         match choice {
-            WebProviderChoice::Fixed(id) if id.supports_extract() => {
-                let mut ordered = Vec::with_capacity(ProviderId::ALL_EXTRACT.len());
-                if !state.cooldowns.contains_key(&id) {
-                    ordered.push(id);
-                }
-                for p in ProviderId::ALL_EXTRACT {
-                    if p != id && !state.cooldowns.contains_key(&p) {
-                        ordered.push(p);
-                    }
-                }
-                if ordered.is_empty() {
-                    let earliest = ProviderId::ALL_EXTRACT
-                        .iter()
-                        .copied()
-                        .min_by_key(|p| state.cooldowns.get(p).copied())
-                        .unwrap_or(id);
-                    vec![earliest]
+            WebProviderChoice::Fixed(id) => {
+                if id.supports_extract() {
+                    Ok(vec![id])
                 } else {
-                    ordered
+                    Err(ProviderError::BadRequest(format!(
+                        "Provider '{}' does not support web extraction",
+                        id.display_name()
+                    )))
                 }
             }
-            _ => prioritized_candidates(&ProviderId::ALL_EXTRACT, &state.cooldowns),
+            WebProviderChoice::Auto => Ok(prioritized_candidates(
+                &ProviderId::ALL_EXTRACT,
+                CooldownScope::Extract,
+                &state.cooldowns,
+            )),
+            WebProviderChoice::Disabled => Err(ProviderError::BadRequest(
+                "Remote web extraction is disabled by settings".to_string(),
+            )),
         }
     }
 
     fn record_extract_success(&self, provider: ProviderId) {
         let mut state = mehh_ai::lock_recover(&self.state);
-        state.cooldowns.remove(&provider);
+        state.cooldowns.remove(&(provider, CooldownScope::Extract));
     }
 
-    fn record_cooldown(&self, provider: ProviderId, err: &ProviderError) {
+    fn record_cooldown(&self, provider: ProviderId, scope: CooldownScope, err: &ProviderError) {
         if let Some(dur) = err.cooldown_duration() {
+            let until = Instant::now()
+                .checked_add(dur)
+                .unwrap_or_else(Instant::now);
             let mut state = mehh_ai::lock_recover(&self.state);
-            state.cooldowns.insert(provider, Instant::now() + dur);
+            state.cooldowns.insert((provider, scope), until);
         }
     }
 }
@@ -551,12 +563,14 @@ async fn execute_search_with_failover(
             let now = Instant::now();
             let mut guard = mehh_ai::lock_recover(&state);
             guard.cooldowns.retain(|_, until| *until > now);
-            prioritized_candidates(&ProviderId::ALL_SEARCH, &guard.cooldowns)
+            prioritized_candidates(&ProviderId::ALL_SEARCH, CooldownScope::Search, &guard.cooldowns)
         }
     };
 
     let mut attempted: Vec<ProviderId> = Vec::new();
     let mut last_err: Option<ProviderError> = None;
+    let mut first_empty_provider: Option<ProviderId> = None;
+    let mut prev_had_error = false;
     let deadline = Instant::now() + timeouts.total;
 
     for (idx, provider) in candidates.iter().copied().enumerate() {
@@ -575,9 +589,12 @@ async fn execute_search_with_failover(
         }
         let msg = if idx == 0 {
             format!("Searching via {}...", provider.display_name())
-        } else {
+        } else if prev_had_error {
             let prev = candidates[idx - 1].display_name();
             format!("{prev} unavailable, retrying via {}...", provider.display_name())
+        } else {
+            let prev = candidates[idx - 1].display_name();
+            format!("{prev} returned no results, retrying via {}...", provider.display_name())
         };
         let _ = progress_tx.send(msg);
 
@@ -585,8 +602,17 @@ async fn execute_search_with_failover(
         let attempt_timeout = remaining.min(timeouts.per_attempt);
         match executor.search(provider, query, attempt_timeout, cancel).await {
             Ok(hits) => {
-                let mut guard = mehh_ai::lock_recover(&state);
-                guard.cooldowns.remove(&provider);
+                {
+                    let mut guard = mehh_ai::lock_recover(&state);
+                    guard.cooldowns.remove(&(provider, CooldownScope::Search));
+                }
+                if hits.is_empty() {
+                    prev_had_error = false;
+                    if first_empty_provider.is_none() {
+                        first_empty_provider = Some(provider);
+                    }
+                    continue;
+                }
                 return Ok(SearchOutput {
                     provider,
                     hits,
@@ -597,13 +623,25 @@ async fn execute_search_with_failover(
                 if !err.should_failover() {
                     return Err(err);
                 }
+                prev_had_error = true;
                 if let Some(dur) = err.cooldown_duration() {
+                    let until = Instant::now()
+                        .checked_add(dur)
+                        .unwrap_or_else(Instant::now);
                     let mut guard = mehh_ai::lock_recover(&state);
-                    guard.cooldowns.insert(provider, Instant::now() + dur);
+                    guard.cooldowns.insert((provider, CooldownScope::Search), until);
                 }
                 last_err = Some(err);
             }
         }
+    }
+
+    if let Some(provider) = first_empty_provider {
+        return Ok(SearchOutput {
+            provider,
+            hits: Vec::new(),
+            cached: false,
+        });
     }
 
     let final_err = last_err.unwrap_or(ProviderError::VendorUnavailable {
@@ -619,12 +657,13 @@ async fn execute_search_with_failover(
 
 fn prioritized_candidates(
     all: &[ProviderId],
-    cooldowns: &HashMap<ProviderId, Instant>,
+    scope: CooldownScope,
+    cooldowns: &HashMap<(ProviderId, CooldownScope), Instant>,
 ) -> Vec<ProviderId> {
     let healthy: Vec<ProviderId> = all
         .iter()
         .copied()
-        .filter(|p| !cooldowns.contains_key(p))
+        .filter(|p| !cooldowns.contains_key(&(*p, scope)))
         .collect();
     if !healthy.is_empty() {
         return healthy;
@@ -634,7 +673,7 @@ fn prioritized_candidates(
     let earliest = all
         .iter()
         .copied()
-        .min_by_key(|p| cooldowns.get(p).copied())
+        .min_by_key(|p| cooldowns.get(&(*p, scope)).copied())
         .unwrap_or(all[0]);
     vec![earliest]
 }
@@ -868,7 +907,7 @@ mod tests {
             .lock()
             .unwrap()
             .cooldowns
-            .insert(ProviderId::ALL_SEARCH[0], Instant::now() - Duration::from_secs(1));
+            .insert((ProviderId::ALL_SEARCH[0], CooldownScope::Search), Instant::now() - Duration::from_secs(1));
         let r4 = router
             .search(WebProviderChoice::Auto, "query four", Duration::from_secs(5), &cancel, None)
             .await
@@ -902,7 +941,7 @@ mod tests {
             .lock()
             .unwrap()
             .cooldowns
-            .contains_key(&ProviderId::Mehh));
+            .contains_key(&(ProviderId::Mehh, CooldownScope::Search)));
 
         let exec_bad = StubExecutor::new_search(Duration::ZERO, |_p, _q, _| {
             Err(ProviderError::BadRequest("invalid syntax".into()))
@@ -944,7 +983,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_extract_fallback_rotates_and_prioritizes_fixed_extractor() {
+    async fn test_extract_fallback_rotates_in_auto_and_enforces_fixed_extractor() {
         let exec = StubExecutor::new_extract(|p, url, _| {
             if p == ProviderId::Exa {
                 return Err(ProviderError::RateLimited {
@@ -962,7 +1001,7 @@ mod tests {
         let router = WebRouter::from_executor(exec.clone());
         let out = router
             .extract_fallback(
-                WebProviderChoice::Fixed(ProviderId::Exa),
+                WebProviderChoice::Auto,
                 "https://docs.rs",
                 Duration::from_secs(5),
                 &CancellationToken::new(),
@@ -973,7 +1012,21 @@ mod tests {
         assert_eq!(exec.calls.lock().unwrap()[0], ProviderId::Exa);
         assert_eq!(out.provider, ProviderId::Parallel);
 
-        // Search-only pin still rotates across extractors.
+        exec.calls.lock().unwrap().clear();
+        let err_fixed = router
+            .extract_fallback(
+                WebProviderChoice::Fixed(ProviderId::Exa),
+                "https://docs.rs",
+                Duration::from_secs(5),
+                &CancellationToken::new(),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err_fixed, ProviderError::RateLimited { .. }));
+        assert_eq!(*exec.calls.lock().unwrap(), vec![ProviderId::Exa]);
+
+        // Search-only pin is rejected fail-closed without invoking unrelated extractors.
         let exec_tavily = StubExecutor::new_extract(|p, url, _| {
             Ok(ExtractedPage {
                 url: url.to_string(),
@@ -983,7 +1036,7 @@ mod tests {
             })
         });
         let r_tavily = WebRouter::from_executor(exec_tavily.clone());
-        let out2 = r_tavily
+        let err_tavily = r_tavily
             .extract_fallback(
                 WebProviderChoice::Fixed(ProviderId::Tavily),
                 "https://docs.rs",
@@ -992,8 +1045,9 @@ mod tests {
                 None,
             )
             .await
-            .unwrap();
-        assert!(out2.provider.supports_extract());
+            .unwrap_err();
+        assert!(matches!(err_tavily, ProviderError::BadRequest(_)));
+        assert!(exec_tavily.calls.lock().unwrap().is_empty());
 
         // Disabled blocks remote fallback.
         let err_dis = r_tavily
@@ -1514,7 +1568,7 @@ mod tests {
                 .lock()
                 .unwrap()
                 .cooldowns
-                .contains_key(&ProviderId::Mehh),
+                .contains_key(&(ProviderId::Mehh, CooldownScope::Search)),
             "provider #1 must be placed on cooldown"
         );
 
@@ -1603,7 +1657,13 @@ mod tests {
             .lock()
             .unwrap()
             .cooldowns
-            .contains_key(&ProviderId::Mehh));
+            .contains_key(&(ProviderId::Mehh, CooldownScope::Search)));
+        assert!(!stall_router
+            .state
+            .lock()
+            .unwrap()
+            .cooldowns
+            .contains_key(&(ProviderId::Mehh, CooldownScope::Extract)));
 
         let stall_extract_exec = Arc::new(StallFirstExecutor {
             stalled: ProviderId::Exa,
@@ -1622,5 +1682,69 @@ mod tests {
             .await
             .expect("stalled extract must fail over");
         assert_ne!(e_out.provider, ProviderId::Exa);
+    }
+
+    #[tokio::test]
+    async fn cooldown_caps_duration_and_empty_search_fails_over_without_memoizing() {
+        let extreme = ProviderError::RateLimited {
+            retry_after: Some(Duration::MAX),
+            detail: "huge".into(),
+        };
+        let router_cap = WebRouter::from_executor(StubExecutor::new_search(Duration::ZERO, |_, _, _| Ok(vec![])));
+        router_cap.record_cooldown(ProviderId::Exa, CooldownScope::Search, &extreme);
+        assert!(extreme.cooldown_duration().unwrap() <= Duration::from_secs(300));
+
+        let call_count = Arc::new(AtomicUsize::new(0));
+        let cc = call_count.clone();
+        let exec = StubExecutor::new_search(Duration::ZERO, move |p, _q, _| {
+            cc.fetch_add(1, Ordering::SeqCst);
+            if p == ProviderId::Mehh {
+                Ok(vec![])
+            } else {
+                Ok(vec![SearchHit {
+                    url: "https://exa.example/hit".into(),
+                    title: None,
+                    published: None,
+                    content: None,
+                }])
+            }
+        });
+        let router = WebRouter::from_executor(exec.clone());
+        let msgs = Arc::new(Mutex::new(Vec::<String>::new()));
+        let msgs_cb = Arc::clone(&msgs);
+        let prog = move |m: &str| {
+            msgs_cb.lock().unwrap().push(m.to_string());
+        };
+        let first = router
+            .search(WebProviderChoice::Auto, "find hits", Duration::from_secs(5), &CancellationToken::new(), Some(&prog))
+            .await
+            .unwrap();
+        assert_eq!(first.provider, ProviderId::Exa, "empty result from Mehh must fail over to Exa");
+        assert_eq!(first.hits.len(), 1);
+        let logged = msgs.lock().unwrap().clone();
+        assert!(
+            logged.iter().any(|m| m.contains("returned no results")),
+            "0-hit failover must not say unavailable: {logged:?}"
+        );
+
+        // When every provider returns empty, do not memoize empty results for 15 minutes.
+        let empty_calls = Arc::new(AtomicUsize::new(0));
+        let ec = empty_calls.clone();
+        let empty_exec = StubExecutor::new_search(Duration::ZERO, move |_, _, _| {
+            ec.fetch_add(1, Ordering::SeqCst);
+            Ok(vec![])
+        });
+        let empty_router = WebRouter::from_executor(empty_exec);
+        let r1 = empty_router
+            .search(WebProviderChoice::Fixed(ProviderId::Exa), "rare query", Duration::from_secs(5), &CancellationToken::new(), None)
+            .await
+            .unwrap();
+        assert!(!r1.cached);
+        let r2 = empty_router
+            .search(WebProviderChoice::Fixed(ProviderId::Exa), "rare query", Duration::from_secs(5), &CancellationToken::new(), None)
+            .await
+            .unwrap();
+        assert!(!r2.cached, "empty search responses must not be cached for 15m");
+        assert_eq!(empty_calls.load(Ordering::SeqCst), 2);
     }
 }

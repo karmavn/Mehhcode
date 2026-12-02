@@ -1,5 +1,8 @@
 use super::*;
-use super::signals::{ManualCompactedPayload, ModelsDiscoveredPayload, OverflowCompactedPayload, ReadyForTurnPayload};
+use super::signals::{
+    ManualCompactedPayload, ModelsDiscoveredPayload, OverflowCompactedPayload, ReadyForTurnPayload,
+    TreeNavigatedPayload,
+};
 
 /// Scans `text` for `@"..."`, `@'...'`, and bare `@<non-whitespace>` tokens at
 /// token boundaries (start-of-string or after whitespace) and expands them via
@@ -20,12 +23,10 @@ pub(in crate::interactive) fn expand_prompt_with_files(
     let mut i = 0usize;
     while i < bytes.len() {
         if bytes[i] == b'@' {
-            let at_boundary = i == 0
-                || text[..i]
-                    .chars()
-                    .next_back()
-                    .is_some_and(char::is_whitespace);
+            let prev_ch = text[..i].chars().next_back();
+            let at_boundary = crate::file_complete::is_at_token_boundary(prev_ch);
             if at_boundary {
+                let outer_closer = crate::file_complete::paired_at_closer(prev_ch);
                 let after = &text[i + 1..];
                 let parsed = if let Some(q) = after.chars().next().filter(|c| *c == '"' || *c == '\'') {
                     let rest = &after[1..];
@@ -45,7 +46,7 @@ pub(in crate::interactive) fn expand_prompt_with_files(
                     None => {
                         let len = after
                             .char_indices()
-                            .find(|&(_, c)| c.is_whitespace())
+                            .find(|&(_, c)| c.is_whitespace() || outer_closer == Some(c))
                             .map(|(idx, _)| idx)
                             .unwrap_or(after.len());
                         (&after[..len], i + 1 + len)
@@ -123,6 +124,12 @@ pub(super) fn start_turn_preparation(
     let existing_key = session.api_key.clone();
     let model = session.model.clone();
     let provider = session.provider.clone();
+    let worker_info = {
+        let mgr = mehh_ai::lock_recover(&session.lead_worker);
+        mgr.worker_model()
+            .filter(|w| !w.provider.eq_ignore_ascii_case(&provider_name))
+            .map(|w| (w.provider.clone(), w.api.clone()))
+    };
     let proactive_prep = session.prepare_proactive_compaction();
     let tx = agent_tx.clone();
     let tx_panic = agent_tx.clone();
@@ -134,7 +141,7 @@ pub(super) fn start_turn_preparation(
                     let _ = tx.send(AgentSignal::PrepAborted);
                     return;
                 }
-                res = AgentSession::refresh_resolved_api_key(
+                res = AgentSession::refresh_resolved_api_key_outcome(
                     &provider_name,
                     &model_api,
                     has_explicit_key,
@@ -155,10 +162,45 @@ pub(super) fn start_turn_preparation(
                 }
             };
 
+            let mut new_worker_api_key = None;
+            if let Some((worker_provider, worker_api)) = worker_info {
+                let w_res = tokio::select! {
+                    _ = cancel.cancelled() => {
+                        let _ = tx.send(AgentSignal::PrepAborted);
+                        return;
+                    }
+                    res = AgentSession::refresh_resolved_api_key_outcome(
+                        &worker_provider,
+                        &worker_api,
+                        false,
+                        auth_file.as_deref(),
+                    ) => res,
+                };
+                if cancel.is_cancelled() {
+                    let _ = tx.send(AgentSignal::PrepAborted);
+                    return;
+                }
+                match w_res {
+                    Ok(crate::agent_session::ApiKeyRefreshOutcome::Resolved(k)) => {
+                        new_worker_api_key = Some((worker_provider, k));
+                    }
+                    Ok(crate::agent_session::ApiKeyRefreshOutcome::Skip) => {}
+                    Err(e) => {
+                        let _ = tx.send(AgentSignal::PrepFailed(format!(
+                            "Failed to resolve worker provider credentials: {e}"
+                        )));
+                        return;
+                    }
+                }
+            }
+
             let mut compaction = None;
             let mut warning = None;
             if let Some(prep) = proactive_prep {
-                let effective_key = new_api_key.as_deref().or(existing_key.as_deref());
+                let effective_key = match &new_api_key {
+                    crate::agent_session::ApiKeyRefreshOutcome::Resolved(k) => k.as_deref(),
+                    crate::agent_session::ApiKeyRefreshOutcome::Skip => existing_key.as_deref(),
+                };
                 match crate::compaction::compact_with_provider(
                     &prep,
                     &model,
@@ -190,6 +232,7 @@ pub(super) fn start_turn_preparation(
                     blocks,
                     provider_name,
                     new_api_key,
+                    new_worker_api_key,
                     compaction,
                     warning,
                     cancel,
@@ -213,40 +256,67 @@ pub(super) fn start_overflow_compaction(
     prep: crate::compaction::CompactionPreparation,
     original_messages: Vec<Message>,
     prefix_persisted: bool,
+    auth_file: Option<&Path>,
     agent_tx: &tokio::sync::mpsc::UnboundedSender<AgentSignal>,
-) {
+) -> tokio::task::AbortHandle {
     let cancel = CancellationToken::new();
     *mehh_ai::lock_recover(&session.active_cancel_slot()) = Some(cancel.clone());
 
     let model = session.model.clone();
     let provider = session.provider.clone();
-    let api_key = session.api_key.clone();
+    let existing_key = session.api_key.clone();
+    let has_explicit_key = session.has_explicit_api_key();
+    let auth_file = auth_file.map(Path::to_path_buf);
     let tx = agent_tx.clone();
     let tx_panic = agent_tx.clone();
     let prep_meta = (prep.first_kept_entry_id.clone(), prep.tokens_before);
 
-    tokio::spawn(async move {
-        let res = AssertUnwindSafe(crate::compaction::compact_with_provider(
-            &prep,
-            &model,
-            provider.as_ref(),
-            api_key.as_deref(),
-            None,
-            cancel.clone(),
-        ))
+    let handle = tokio::spawn(async move {
+        let res = AssertUnwindSafe(async {
+            let key_outcome = tokio::select! {
+                _ = cancel.cancelled() => return (Err("Operation aborted".to_string()), None),
+                key_res = AgentSession::refresh_resolved_api_key_outcome(
+                    &model.provider,
+                    &model.api,
+                    has_explicit_key,
+                    auth_file.as_deref(),
+                ) => match key_res {
+                    Ok(k) => k,
+                    Err(e) => return (Err(format!("Failed to resolve provider credentials: {e}")), None),
+                },
+            };
+            let (effective_key, refreshed_pair) = match &key_outcome {
+                crate::agent_session::ApiKeyRefreshOutcome::Resolved(k) => {
+                    (k.as_deref(), Some((model.provider.clone(), k.clone())))
+                }
+                crate::agent_session::ApiKeyRefreshOutcome::Skip => (existing_key.as_deref(), None),
+            };
+            let compact_res = crate::compaction::compact_with_provider(
+                &prep,
+                &model,
+                provider.as_ref(),
+                effective_key,
+                None,
+                cancel.clone(),
+            )
+            .await
+            .map_err(|e| e.to_string());
+            (compact_res, refreshed_pair)
+        })
         .catch_unwind()
         .await;
 
         match res {
-            Ok(compact_res) => {
+            Ok((compact_res, refreshed_api_key)) => {
                 let cancelled = cancel.is_cancelled();
                 let _ = tx.send(AgentSignal::OverflowCompacted(Box::new(
                     OverflowCompactedPayload {
                         original_messages,
                         prep: Some(prep_meta),
-                        result: compact_res.map_err(|e| e.to_string()),
+                        result: compact_res,
                         cancelled,
                         prefix_persisted,
+                        refreshed_api_key,
                     },
                 )));
             }
@@ -257,12 +327,14 @@ pub(super) fn start_overflow_compaction(
             }
         }
     });
+    handle.abort_handle()
 }
 
 pub(super) fn start_manual_compaction(
     session: &AgentSession,
     prep: crate::compaction::CompactionPreparation,
     custom_instructions: Option<String>,
+    auth_file: Option<&Path>,
     agent_tx: &tokio::sync::mpsc::UnboundedSender<AgentSignal>,
 ) -> tokio::task::AbortHandle {
     let cancel = CancellationToken::new();
@@ -270,37 +342,139 @@ pub(super) fn start_manual_compaction(
 
     let model = session.model.clone();
     let provider = session.provider.clone();
-    let api_key = session.api_key.clone();
+    let existing_key = session.api_key.clone();
+    let has_explicit_key = session.has_explicit_api_key();
+    let auth_file = auth_file.map(Path::to_path_buf);
     let tx = agent_tx.clone();
     let tx_panic = agent_tx.clone();
     let prep_meta = (prep.first_kept_entry_id.clone(), prep.tokens_before);
 
     let handle = tokio::spawn(async move {
-        let res = AssertUnwindSafe(crate::compaction::compact_with_provider(
-            &prep,
-            &model,
-            provider.as_ref(),
-            api_key.as_deref(),
-            custom_instructions.as_deref(),
-            cancel.clone(),
-        ))
+        let res = AssertUnwindSafe(async {
+            let key_outcome = tokio::select! {
+                _ = cancel.cancelled() => return (Err("Operation aborted".to_string()), None),
+                key_res = AgentSession::refresh_resolved_api_key_outcome(
+                    &model.provider,
+                    &model.api,
+                    has_explicit_key,
+                    auth_file.as_deref(),
+                ) => match key_res {
+                    Ok(k) => k,
+                    Err(e) => return (Err(format!("Failed to resolve provider credentials: {e}")), None),
+                },
+            };
+            let (effective_key, refreshed_pair) = match &key_outcome {
+                crate::agent_session::ApiKeyRefreshOutcome::Resolved(k) => {
+                    (k.as_deref(), Some((model.provider.clone(), k.clone())))
+                }
+                crate::agent_session::ApiKeyRefreshOutcome::Skip => (existing_key.as_deref(), None),
+            };
+            let compact_res = crate::compaction::compact_with_provider(
+                &prep,
+                &model,
+                provider.as_ref(),
+                effective_key,
+                custom_instructions.as_deref(),
+                cancel.clone(),
+            )
+            .await
+            .map_err(|e| e.to_string());
+            (compact_res, refreshed_pair)
+        })
         .catch_unwind()
         .await;
 
         match res {
-            Ok(compact_res) => {
+            Ok((compact_res, refreshed_api_key)) => {
                 let cancelled = cancel.is_cancelled();
                 let _ = tx.send(AgentSignal::ManualCompacted(Box::new(
                     ManualCompactedPayload {
                         prep: prep_meta,
-                        result: compact_res.map_err(|e| e.to_string()),
+                        result: compact_res,
                         cancelled,
+                        refreshed_api_key,
                     },
                 )));
             }
             Err(_) => {
                 let _ = tx_panic.send(AgentSignal::Failed(
                     "compaction panicked".to_string(),
+                ));
+            }
+        }
+    });
+    handle.abort_handle()
+}
+
+pub(in crate::interactive) fn start_tree_navigation(
+    session: &AgentSession,
+    entry_id: String,
+    old_leaf_id: Option<String>,
+    entries: Vec<crate::session::SessionEntry>,
+    auth_file: Option<&Path>,
+    agent_tx: &tokio::sync::mpsc::UnboundedSender<AgentSignal>,
+) -> tokio::task::AbortHandle {
+    let cancel = CancellationToken::new();
+    *mehh_ai::lock_recover(&session.active_cancel_slot()) = Some(cancel.clone());
+
+    let model = session.model.clone();
+    let provider = session.provider.clone();
+    let existing_key = session.api_key.clone();
+    let has_explicit_key = session.has_explicit_api_key();
+    let auth_file = auth_file.map(Path::to_path_buf);
+    let tx = agent_tx.clone();
+    let tx_panic = agent_tx.clone();
+
+    let handle = tokio::spawn(async move {
+        let res = AssertUnwindSafe(async {
+            let key_outcome = tokio::select! {
+                _ = cancel.cancelled() => return (Err("Operation aborted".to_string()), None),
+                key_res = AgentSession::refresh_resolved_api_key_outcome(
+                    &model.provider,
+                    &model.api,
+                    has_explicit_key,
+                    auth_file.as_deref(),
+                ) => match key_res {
+                    Ok(k) => k,
+                    Err(e) => return (Err(format!("Failed to resolve provider credentials: {e}")), None),
+                },
+            };
+            let (effective_key, refreshed_pair) = match &key_outcome {
+                crate::agent_session::ApiKeyRefreshOutcome::Resolved(k) => {
+                    (k.as_deref(), Some((model.provider.clone(), k.clone())))
+                }
+                crate::agent_session::ApiKeyRefreshOutcome::Skip => (existing_key.as_deref(), None),
+            };
+            let sum_res = crate::branch_summarization::generate_branch_summary(
+                &entries,
+                &model,
+                provider.as_ref(),
+                effective_key,
+                None,
+                None,
+                cancel.clone(),
+            )
+            .await
+            .map_err(|e| e.to_string());
+            (sum_res, refreshed_pair)
+        })
+        .catch_unwind()
+        .await;
+
+        match res {
+            Ok((result, refreshed_api_key)) => {
+                let cancelled = cancel.is_cancelled();
+                let _ = tx.send(AgentSignal::TreeNavigated(Box::new(TreeNavigatedPayload {
+                    entry_id,
+                    old_leaf_id,
+                    result,
+                    cancelled,
+                    refreshed_api_key,
+                })));
+            }
+            Err(_) => {
+                let _ = tx_panic.send(AgentSignal::Failed(
+                    "branch navigation panicked".to_string(),
                 ));
             }
         }
@@ -341,7 +515,7 @@ pub(in crate::interactive) fn start_turn(
         let _ = tx_events.send(AgentSignal::Event(Box::new(ev)));
     });
 
-    tokio::spawn(async move {
+    let handle = tokio::spawn(async move {
         // A panic inside the agent loop must not wedge the UI: it is reported as a
         // failed turn so the loop can return to the prompt.
         let outcome = AssertUnwindSafe(run_agent_loop(
@@ -362,6 +536,7 @@ pub(in crate::interactive) fn start_turn(
             }
         }
     });
+    state.push_turn_handle(handle.abort_handle());
 
     state.is_busy = true;
     state.status = Some("Working...".to_string());
@@ -383,7 +558,7 @@ pub(super) fn start_continuation_turn(
         let _ = tx_events.send(AgentSignal::Event(Box::new(ev)));
     });
 
-    tokio::spawn(async move {
+    let handle = tokio::spawn(async move {
         let outcome = AssertUnwindSafe(run_agent_loop(
             Vec::new(),
             history,
@@ -402,6 +577,7 @@ pub(super) fn start_continuation_turn(
             }
         }
     });
+    state.push_turn_handle(handle.abort_handle());
 
     state.is_busy = true;
     state.status = Some("Continuing after compaction...".to_string());
@@ -480,45 +656,153 @@ pub(super) fn spawn_mcp_auth(
     Some(handle.abort_handle())
 }
 
-pub(super) async fn finish_mcp_auth_signal(
-    server: String,
-    result: Result<(), String>,
+/// Spawns MCP server reconnection off the TUI event loop so rendering and Ctrl+C stay live.
+pub(in crate::interactive) fn spawn_mcp_reconnect(
+    target: Option<&str>,
+    mcp_manager: Option<&McpManager>,
+    state: &mut InteractiveState,
+    agent_tx: &tokio::sync::mpsc::UnboundedSender<AgentSignal>,
+) -> Option<tokio::task::AbortHandle> {
+    let Some(mgr) = mcp_manager else {
+        state.items.push(TranscriptItem::System(
+            "MCP is not enabled for this session.".to_string(),
+        ));
+        return None;
+    };
+    let plan = match mgr.prepare_reconnect_plan(target) {
+        Ok(p) => p,
+        Err(e) => {
+            state.items.push(TranscriptItem::System(format!(
+                "Reconnected 0 MCP server(s) — errors: {e}"
+            )));
+            return None;
+        }
+    };
+    let status_target = target.unwrap_or("all configured servers");
+    state.items.push(TranscriptItem::System(format!(
+        "Reconnecting MCP ({status_target})..."
+    )));
+    let tx_done = agent_tx.clone();
+    let handle = tokio::spawn(async move {
+        let res = AssertUnwindSafe(McpManager::execute_reconnect_plan(plan))
+            .catch_unwind()
+            .await;
+        match res {
+            Ok(outcomes) => {
+                let _ = tx_done.send(AgentSignal::McpReconnected(outcomes));
+            }
+            Err(_) => {
+                let _ = tx_done.send(AgentSignal::SystemMessage(
+                    "MCP reconnect failed unexpectedly (task panicked).".to_string(),
+                ));
+            }
+        }
+    });
+    Some(handle.abort_handle())
+}
+
+pub(in crate::interactive) async fn finish_mcp_reconnect_signal(
+    outcomes: Vec<(String, crate::mcp_manager::McpReconnectTargetResult)>,
     mcp_manager: Option<&mut McpManager>,
     session: &mut AgentSession,
     state: &mut InteractiveState,
     codemode_enabled: bool,
 ) {
-    match result {
-        Ok(()) => {
-            if let Some(mgr) = mcp_manager {
-                match mgr.reconnect_server(&server).await {
-                    Ok(summary) => {
-                        state.mcp_summaries = mgr.summaries().to_vec();
-                        let tools = mgr.tools().to_vec();
-                        sync_mcp_tools(session, tools, codemode_enabled);
-                        if let Some(err) = summary.error {
-                            state.items.push(TranscriptItem::System(format!(
-                                "Authenticated MCP server '{server}', but reconnect reported error: {err}"
-                            )));
-                            return;
+    let Some(mgr) = mcp_manager else {
+        return;
+    };
+    let summaries = mgr.apply_reconnect_outcomes(outcomes).await;
+    let count = summaries.iter().filter(|s| s.error.is_none()).count();
+    let errors: Vec<String> = summaries
+        .iter()
+        .filter_map(|s| s.error.as_ref().map(|e| format!("{}: {e}", s.server)))
+        .collect();
+    state.mcp_summaries = mgr.summaries().to_vec();
+    let tools = mgr.tools().to_vec();
+    sync_mcp_tools(session, tools, codemode_enabled);
+    let mut msg = format!("Reconnected {count} MCP server(s)");
+    if !errors.is_empty() {
+        msg.push_str(&format!(" — errors: {}", errors.join(", ")));
+    }
+    state.items.push(TranscriptItem::System(msg));
+}
+
+/// Spawns MCP resource listing off the TUI event loop.
+pub(in crate::interactive) fn spawn_mcp_resources(
+    mcp_manager: Option<&McpManager>,
+    state: &mut InteractiveState,
+    agent_tx: &tokio::sync::mpsc::UnboundedSender<AgentSignal>,
+) -> Option<tokio::task::AbortHandle> {
+    let Some(mgr) = mcp_manager else {
+        state.items.push(TranscriptItem::System(
+            "MCP is not enabled for this session.".to_string(),
+        ));
+        return None;
+    };
+    let registry = mgr.registry();
+    let tx_done = agent_tx.clone();
+    let handle = tokio::spawn(async move {
+        let outcome = AssertUnwindSafe(async move {
+            let entries = registry.read().await.clone();
+            if entries.is_empty() {
+                return "No MCP servers are connected.".to_string();
+            }
+            let mut out = String::from("MCP Resources:\n");
+            for (server, client) in entries {
+                match client.list_resources().await {
+                    Ok(resources) if resources.is_empty() => {
+                        out.push_str(&format!("  - {server}: no resources\n"));
+                    }
+                    Ok(resources) => {
+                        for r in resources {
+                            out.push_str(&format!("  - {server}: {} ({})\n", r.name, r.uri));
                         }
                     }
                     Err(e) => {
-                        state.mcp_summaries = mgr.summaries().to_vec();
-                        state.items.push(TranscriptItem::System(format!(
-                            "Authenticated MCP server '{server}', but reconnect failed: {e}"
-                        )));
-                        return;
+                        out.push_str(&format!("  - {server}: error: {e}\n"));
                     }
                 }
             }
-            state.items.push(TranscriptItem::System(format!(
-                "Authenticated MCP server '{server}'"
-            )));
+            out.trim_end().to_string()
+        })
+        .catch_unwind()
+        .await;
+        let msg = match outcome {
+            Ok(text) => text,
+            Err(_) => "Failed to list MCP resources (task panicked).".to_string(),
+        };
+        let _ = tx_done.send(AgentSignal::SystemMessage(msg));
+    });
+    Some(handle.abort_handle())
+}
+
+pub(in crate::interactive) fn finish_mcp_auth_signal(
+    server: String,
+    result: Result<(), String>,
+    mcp_manager: Option<&McpManager>,
+    state: &mut InteractiveState,
+    agent_tx: &tokio::sync::mpsc::UnboundedSender<AgentSignal>,
+) -> Option<tokio::task::AbortHandle> {
+    match result {
+        Ok(()) => {
+            if mcp_manager.is_some() {
+                state.items.push(TranscriptItem::System(format!(
+                    "Authenticated MCP server '{server}'; reconnecting..."
+                )));
+                spawn_mcp_reconnect(Some(&server), mcp_manager, state, agent_tx)
+            } else {
+                state.items.push(TranscriptItem::System(format!(
+                    "Authenticated MCP server '{server}'"
+                )));
+                None
+            }
         }
-        Err(e) => state.items.push(TranscriptItem::System(format!(
-            "MCP authentication failed for '{server}': {e}"
-        ))),
+        Err(e) => {
+            state.items.push(TranscriptItem::System(format!(
+                "MCP authentication failed for '{server}': {e}"
+            )));
+            None
+        }
     }
 }
 
@@ -544,7 +828,7 @@ pub(in crate::interactive) async fn cycle_active_setting_and_refresh(
         Ok(msg) => {
             if id == "permission_mode" {
                 if let Some(mode) = session.settings.permission_mode {
-                    session.inspection_manager.set_mode(mode).await;
+                    session.set_permission_mode(mode).await;
                 }
             }
             match persist_settings(&session.settings, id, state.settings_file.as_deref()) {
@@ -573,74 +857,90 @@ pub(super) fn spawn_model_discovery(
     agent_tx: &tokio::sync::mpsc::UnboundedSender<AgentSignal>,
 ) -> tokio::task::AbortHandle {
     let tx = agent_tx.clone();
+    let tx_panic = agent_tx.clone();
+    let provider_panic = provider.clone();
     let handle = tokio::spawn(async move {
-        let resolved_key = tokio::select! {
-            _ = cancel.cancelled() => return,
-            res = crate::auth::resolve_api_key_async(&provider, None, auth_file.as_deref()) => {
-                match res {
-                    Ok(Some(k)) => Some(k),
-                    Ok(None) => fallback_key,
-                    Err(e) => {
-                        if !cancel.is_cancelled() {
-                            let _ = tx.send(AgentSignal::ModelsDiscovered(Box::new(
-                                ModelsDiscoveredPayload {
-                                    batch_id,
-                                    provider,
-                                    result: Err(format!("Failed to resolve credentials: {e}")),
-                                },
-                            )));
+        let outcome = AssertUnwindSafe(async move {
+            let resolved_key = tokio::select! {
+                _ = cancel.cancelled() => return,
+                res = crate::auth::resolve_api_key_async(&provider, None, auth_file.as_deref()) => {
+                    match res {
+                        Ok(Some(k)) => Some(k),
+                        Ok(None) => fallback_key,
+                        Err(e) => {
+                            if !cancel.is_cancelled() {
+                                let _ = tx.send(AgentSignal::ModelsDiscovered(Box::new(
+                                    ModelsDiscoveredPayload {
+                                        batch_id,
+                                        provider,
+                                        result: Err(format!("Failed to resolve credentials: {e}")),
+                                    },
+                                )));
+                            }
+                            return;
                         }
-                        return;
                     }
                 }
-            }
-        };
+            };
 
-        let result = match client {
-            Ok(client) => {
-                let fetch_res = tokio::select! {
-                    _ = cancel.cancelled() => return,
-                    res = mehh_ai::fetch_provider_models(
-                        &client,
-                        &provider,
-                        &base_url,
-                        resolved_key.as_deref(),
-                        api_override.as_deref(),
-                    ) => res,
-                };
-                match fetch_res {
-                    Ok(models) => {
-                        match crate::models_config::save_discovered_provider_models_cancellable_async(
+            let result = match client {
+                Ok(client) => {
+                    let fetch_res = tokio::select! {
+                        _ = cancel.cancelled() => return,
+                        res = mehh_ai::fetch_provider_models(
+                            &client,
                             &provider,
-                            &models,
-                            discovered_file.as_deref(),
-                            cancel.clone(),
-                        )
-                        .await
-                        {
-                            Ok(true) => Ok((models, None)),
-                            Ok(false) => return,
-                            Err(e) => {
-                                let warn = format!(
-                                    "Fetched {} models for {}, failed to save cache: {e}",
-                                    models.len(),
-                                    provider
-                                );
-                                Ok((models, Some(warn)))
+                            &base_url,
+                            resolved_key.as_deref(),
+                            api_override.as_deref(),
+                        ) => res,
+                    };
+                    match fetch_res {
+                        Ok(models) => {
+                            match crate::models_config::save_discovered_provider_models_cancellable_async(
+                                &provider,
+                                &models,
+                                discovered_file.as_deref(),
+                                cancel.clone(),
+                            )
+                            .await
+                            {
+                                Ok(true) => Ok((models, None)),
+                                Ok(false) => return,
+                                Err(e) => {
+                                    let warn = format!(
+                                        "Fetched {} models for {}, failed to save cache: {e}",
+                                        models.len(),
+                                        provider
+                                    );
+                                    Ok((models, Some(warn)))
+                                }
                             }
                         }
+                        Err(e) => Err(e),
                     }
-                    Err(e) => Err(e),
                 }
+                Err(e) => Err(e),
+            };
+            if !cancel.is_cancelled() {
+                let _ = tx.send(AgentSignal::ModelsDiscovered(Box::new(
+                    ModelsDiscoveredPayload {
+                        batch_id,
+                        provider,
+                        result,
+                    },
+                )));
             }
-            Err(e) => Err(e),
-        };
-        if !cancel.is_cancelled() {
-            let _ = tx.send(AgentSignal::ModelsDiscovered(Box::new(
+        })
+        .catch_unwind()
+        .await;
+
+        if outcome.is_err() {
+            let _ = tx_panic.send(AgentSignal::ModelsDiscovered(Box::new(
                 ModelsDiscoveredPayload {
                     batch_id,
-                    provider,
-                    result,
+                    provider: provider_panic,
+                    result: Err("live model discovery panicked".to_string()),
                 },
             )));
         }
@@ -656,10 +956,6 @@ pub(in crate::interactive) async fn trigger_model_refresh(
     open_picker: bool,
     agent_tx: &tokio::sync::mpsc::UnboundedSender<AgentSignal>,
 ) {
-    state.cancel_active_discovery();
-    let batch_id = state.discovery_batch_id;
-    let batch_cancel = CancellationToken::new();
-
     let (reg, warn) = load_interactive_registry(state);
     if let Some(w) = warn {
         state.items.push(TranscriptItem::System(w));
@@ -677,6 +973,28 @@ pub(in crate::interactive) async fn trigger_model_refresh(
     } else {
         vec![target.trim().to_ascii_lowercase()]
     };
+    trigger_providers_model_refresh_with_registry(
+        providers,
+        &reg,
+        session,
+        state,
+        open_picker,
+        agent_tx,
+    );
+}
+
+/// Starts background model discovery for an explicit list of provider IDs.
+pub(in crate::interactive) fn trigger_providers_model_refresh_with_registry(
+    providers: Vec<String>,
+    reg: &crate::models_config::ModelRegistry,
+    session: &AgentSession,
+    state: &mut InteractiveState,
+    open_picker: bool,
+    agent_tx: &tokio::sync::mpsc::UnboundedSender<AgentSignal>,
+) {
+    state.cancel_active_discovery();
+    let batch_id = state.discovery_batch_id;
+    let batch_cancel = CancellationToken::new();
 
     if providers.is_empty() {
         if open_picker && !state.has_tool_approval() {
@@ -759,5 +1077,7 @@ pub(in crate::interactive) async fn trigger_model_refresh(
         } else {
             format!("Fetching models for {launched} providers...")
         });
+    } else if open_picker && !state.has_tool_approval() && state.selector.is_none() {
+        open_model_selector(session, state);
     }
 }

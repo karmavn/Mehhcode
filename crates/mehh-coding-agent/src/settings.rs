@@ -32,15 +32,16 @@ pub(crate) fn strip_windows_verbatim_prefix(path: &str) -> std::borrow::Cow<'_, 
     std::borrow::Cow::Borrowed(path)
 }
 
-/// Replaces the DACL on a freshly created temp file with a single entry for the
-/// current process user. On Windows there is no std API for this; without it
+/// Replaces the DACL on a freshly created file handle with a single entry for
+/// the current process user. On Windows there is no std API for this; without it
 /// `restricted` writes (credentials, permissions) inherit the parent ACL.
 #[cfg(windows)]
-pub(crate) fn restrict_to_current_user_windows(path: &Path) -> anyhow::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
+pub(crate) fn restrict_to_current_user_windows_handle(
+    handle: std::os::windows::io::RawHandle,
+) -> anyhow::Result<()> {
     use windows_sys::Win32::Foundation::{CloseHandle, LocalFree, ERROR_SUCCESS, HANDLE};
     use windows_sys::Win32::Security::Authorization::{
-        SetEntriesInAclW, SetNamedSecurityInfoW, EXPLICIT_ACCESS_W, GRANT_ACCESS, SE_FILE_OBJECT,
+        SetEntriesInAclW, SetSecurityInfo, EXPLICIT_ACCESS_W, GRANT_ACCESS, SE_FILE_OBJECT,
         TRUSTEE_IS_SID, TRUSTEE_IS_USER, TRUSTEE_W,
     };
     use windows_sys::Win32::Security::{
@@ -86,13 +87,8 @@ pub(crate) fn restrict_to_current_user_windows(path: &Path) -> anyhow::Result<()
         if status != ERROR_SUCCESS {
             anyhow::bail!("SetEntriesInAclW failed with {status}");
         }
-        let wide: Vec<u16> = path
-            .as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
-        let status = SetNamedSecurityInfoW(
-            wide.as_ptr(),
+        let status = SetSecurityInfo(
+            handle as HANDLE,
             SE_FILE_OBJECT,
             DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
             std::ptr::null_mut(),
@@ -102,7 +98,7 @@ pub(crate) fn restrict_to_current_user_windows(path: &Path) -> anyhow::Result<()
         );
         LocalFree(acl.cast());
         if status != ERROR_SUCCESS {
-            anyhow::bail!("SetNamedSecurityInfoW failed with {status}");
+            anyhow::bail!("SetSecurityInfo failed with {status}");
         }
     }
     Ok(())
@@ -132,6 +128,12 @@ pub(crate) fn write_file_atomic(path: &Path, bytes: &[u8], restricted: bool) -> 
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600);
         }
+        #[cfg(windows)]
+        if restricted {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::{FILE_GENERIC_WRITE, WRITE_DAC};
+            opts.access_mode(FILE_GENERIC_WRITE | WRITE_DAC);
+        }
         match opts.open(&candidate) {
             Ok(f) => break (candidate, f),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempt < 16 => {
@@ -145,10 +147,11 @@ pub(crate) fn write_file_atomic(path: &Path, bytes: &[u8], restricted: bool) -> 
         }
     };
 
-    // Restrict Windows DACL right after creating the temp file and before writing sensitive bytes.
+    // Restrict Windows DACL on the open handle before writing sensitive bytes.
     #[cfg(windows)]
     if restricted {
-        if let Err(e) = restrict_to_current_user_windows(&tmp_path) {
+        use std::os::windows::io::AsRawHandle;
+        if let Err(e) = restrict_to_current_user_windows_handle(file.as_raw_handle()) {
             drop(file);
             let _ = std::fs::remove_file(&tmp_path);
             return Err(e).with_context(|| {
@@ -514,13 +517,18 @@ impl SettingsManager {
             }
         }
         enforce_web_escalation_guard(&global.web, &mut local.web);
-        let project_cwd = project_path
-            .parent()
-            .and_then(Path::parent)
-            .unwrap_or(project_path);
+        let project_cwd = project_cwd_from_settings_path(project_path);
         enforce_sandbox_escalation_guard(&global.sandbox, &mut local.sandbox, project_cwd);
         Ok(Self::merge(global, local))
     }
+}
+
+fn project_cwd_from_settings_path(project_path: &Path) -> &Path {
+    project_path
+        .parent()
+        .and_then(Path::parent)
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
 }
 
 fn validate_sandbox_settings(settings: &mut Settings, path: &Path) -> anyhow::Result<()> {
@@ -1195,5 +1203,27 @@ mod tests {
         let tightened_cfg = tightened.to_sandbox_config(dir.path(), true);
         assert!(tightened_cfg.allowed_domains.is_empty());
         assert!(tightened_cfg.extra_writable_roots.is_empty());
+
+        // Relative project settings paths resolve project_cwd to "." rather than an empty Path.
+        assert_eq!(
+            project_cwd_from_settings_path(Path::new(".mehh/settings.json")),
+            Path::new(".")
+        );
+        assert_eq!(
+            project_cwd_from_settings_path(Path::new("settings.json")),
+            Path::new(".")
+        );
+        assert_eq!(
+            project_cwd_from_settings_path(Path::new("/repo/.mehh/settings.json")),
+            Path::new("/repo")
+        );
+    }
+
+    #[test]
+    fn write_file_atomic_restricted_roundtrips_with_handle_dacl() {
+        let dir = crate::TempTestDir::new("m10_6_atomic_acl");
+        let secret = dir.path().join("restricted.json");
+        write_file_atomic(&secret, br#"{"token":"secret"}"#, true).unwrap();
+        assert_eq!(std::fs::read_to_string(&secret).unwrap(), r#"{"token":"secret"}"#);
     }
 }

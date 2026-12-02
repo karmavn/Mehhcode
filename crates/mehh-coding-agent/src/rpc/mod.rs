@@ -9,12 +9,13 @@ pub use protocol::format_rpc_event;
 use protocol::handle_concurrent_command;
 use protocol::{
     run_with_concurrent_commands, RpcOutput, MAX_PENDING_LINES, MAX_QUEUED_OUTBOUND_EVENTS,
+    MAX_RPC_LINE_BYTES,
 };
 
 use anyhow::Result;
 use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite};
 use tokio_util::sync::CancellationToken;
 
@@ -24,8 +25,69 @@ use mehh_ai::{Message, StopReason, ThinkingLevel};
 use crate::agent_session::AgentSession;
 use crate::session::SessionManager;
 
+struct SlotResetGuard(Arc<StdMutex<Option<CancellationToken>>>);
+
+impl Drop for SlotResetGuard {
+    fn drop(&mut self) {
+        *mehh_ai::lock_recover(&self.0) = None;
+    }
+}
+
+async fn read_bounded_rpc_line<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    out: &mut String,
+    max_bytes: usize,
+) -> Result<usize> {
+    out.clear();
+    let mut raw = Vec::new();
+    loop {
+        let avail = reader.fill_buf().await?;
+        if avail.is_empty() {
+            break;
+        }
+        if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if raw.len().saturating_add(take) > max_bytes {
+                reader.consume(take);
+                anyhow::bail!("RPC input line exceeded maximum size of {max_bytes} bytes");
+            }
+            raw.extend_from_slice(&avail[..take]);
+            reader.consume(take);
+            break;
+        }
+        let len = avail.len();
+        if raw.len().saturating_add(len) > max_bytes {
+            anyhow::bail!("RPC input line exceeded maximum size of {max_bytes} bytes");
+        }
+        raw.extend_from_slice(avail);
+        reader.consume(len);
+    }
+    if raw.is_empty() {
+        return Ok(0);
+    }
+    *out = String::from_utf8(raw)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    Ok(out.len())
+}
+
 /// Runs the agent session in RPC mode, reading JSONL commands from `reader` and writing
 /// streamed events and command responses to `writer`.
+pub(crate) fn final_assistant_stop_error(new_messages: &[Message]) -> Option<String> {
+    new_messages
+        .iter()
+        .rev()
+        .find_map(|m| match m {
+            Message::Assistant(a) => Some(a),
+            _ => None,
+        })
+        .filter(|a| matches!(a.stop_reason, StopReason::Error | StopReason::Aborted))
+        .map(|a| {
+            a.error_message
+                .clone()
+                .unwrap_or_else(|| format!("Agent stopped with {:?}", a.stop_reason))
+        })
+}
+
 pub async fn run_rpc_mode<R, W>(session: &mut AgentSession, mut reader: R, writer: W) -> Result<()>
 where
     R: AsyncBufRead + Unpin,
@@ -39,7 +101,7 @@ where
         let mut buf = String::new();
         loop {
             buf.clear();
-            match reader.read_line(&mut buf).await {
+            match read_bounded_rpc_line(&mut reader, &mut buf, MAX_RPC_LINE_BYTES).await {
                 Ok(0) => break,
                 Ok(_) => {
                     if line_tx.send(Ok(std::mem::take(&mut buf))).await.is_err() {
@@ -47,7 +109,7 @@ where
                     }
                 }
                 Err(e) => {
-                    let _ = line_tx.send(Err(e.into())).await;
+                    let _ = line_tx.send(Err(e)).await;
                     break;
                 }
             }
@@ -136,6 +198,8 @@ where
                 });
 
                 let cancel_slot = session.active_cancel_slot();
+                *mehh_ai::lock_recover(&cancel_slot) = Some(CancellationToken::new());
+                let _prompt_cancel_guard = SlotResetGuard(cancel_slot.clone());
                 let sub_control = session.subagent_control();
                 let steering_queue = session.steering_queue();
                 let follow_queue = session.follow_up_queue();
@@ -159,21 +223,18 @@ where
                 // Allow event drain task to finish processing buffered events
                 let _ = drain_handle.await;
 
+                for warning in session.take_warnings() {
+                    output
+                        .send_raw(&serde_json::json!({
+                            "type": "warning",
+                            "message": warning,
+                        }))
+                        .await?;
+                }
+
                 match prompt_res {
                     Ok(new_messages) => {
-                        let stop_err = new_messages.iter().rev().find_map(|m| match m {
-                            Message::Assistant(a)
-                                if matches!(
-                                    a.stop_reason,
-                                    StopReason::Error | StopReason::Aborted
-                                ) =>
-                            {
-                                Some(a.error_message.clone().unwrap_or_else(|| {
-                                    format!("Agent stopped with {:?}", a.stop_reason)
-                                }))
-                            }
-                            _ => None,
-                        });
+                        let stop_err = final_assistant_stop_error(&new_messages);
                         if let Some(err_msg) = stop_err {
                             output.send_error(id, "prompt", &err_msg).await?;
                         } else if prompt_aborted {
@@ -207,8 +268,10 @@ where
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
 
-                let reg = match crate::models_config::ModelRegistry::load_default() {
-                    Ok(r) => r,
+                let reg = match crate::models_config::ModelRegistry::load_with_discovered_or_default(
+                    None, None,
+                ) {
+                    Ok((r, _)) => r,
                     Err(e) => {
                         output
                             .send_error(
@@ -221,7 +284,12 @@ where
                     }
                 };
 
-                let model = match reg.resolve_exact(provider, model_id) {
+                let model_opt = if provider.trim().is_empty() || model_id.trim().is_empty() {
+                    None
+                } else {
+                    reg.resolve_or_infer_known_family(provider, Some(model_id))
+                };
+                let model = match model_opt {
                     Some(m) => m,
                     None => {
                         output
@@ -287,8 +355,10 @@ where
                     output.send_success(id, "set_thinking_level", None).await?;
                 }
             }
-            "get_available_models" => match crate::models_config::ModelRegistry::load_default() {
-                Ok(reg) => {
+            "get_available_models" => match crate::models_config::ModelRegistry::load_with_discovered_or_default(
+                None, None,
+            ) {
+                Ok((reg, _)) => {
                     output
                         .send_success(
                             id,
@@ -359,6 +429,8 @@ where
                     .and_then(|v| v.as_str());
 
                 let cancel_slot = session.active_cancel_slot();
+                *mehh_ai::lock_recover(&cancel_slot) = Some(CancellationToken::new());
+                let _prompt_cancel_guard = SlotResetGuard(cancel_slot.clone());
                 let sub_control = session.subagent_control();
                 let steering_queue = session.steering_queue();
                 let follow_queue = session.follow_up_queue();
@@ -400,10 +472,7 @@ where
             }
             "new_session" => match session.session_mut().new_session() {
                 Ok(_) => {
-                    session.clear_queues();
-                    session.todo_state.write().await.clear();
-                    session.undo_store.clear();
-                    session.on_session_switched();
+                    session.finish_session_switch().await;
                     output.send_success(id, "new_session", None).await?;
                 }
                 Err(e) => {
@@ -558,7 +627,9 @@ where
                     continue;
                 };
                 let cancel = CancellationToken::new();
+                let bash_cancel = cancel.clone();
                 *mehh_ai::lock_recover(&session.active_bash_cancel) = Some(cancel.clone());
+                let _bash_cancel_guard = SlotResetGuard(session.active_bash_cancel.clone());
 
                 let mut args = serde_json::Map::new();
                 args.insert("command".to_string(), serde_json::json!(command));
@@ -586,7 +657,7 @@ where
                     .await;
                 let args_for_audit = inspect_ctx.args;
                 if decision.block {
-                    *mehh_ai::lock_recover(&session.active_bash_cancel) = None;
+                    drop(_bash_cancel_guard);
                     crate::audit::record_blocked_tool_call(
                         Some(&session.audit_log),
                         Some(&session.sandbox_config),
@@ -607,6 +678,7 @@ where
                     let steering_queue = session.steering_queue();
                     let follow_queue = session.follow_up_queue();
                     let bash_cancel_slot = session.active_bash_cancel.clone();
+                    let bash_start = std::time::Instant::now();
                     let (res, _) = run_with_concurrent_commands(
                         bash_tool.execute("rpc_bash", args, cancel, None),
                         &mut reader_fut,
@@ -622,7 +694,8 @@ where
                         &bash_cancel_slot,
                     )
                     .await?;
-                    *mehh_ai::lock_recover(&session.active_bash_cancel) = None;
+                    let bash_duration_ms = Some(bash_start.elapsed().as_millis() as u64);
+                    drop(_bash_cancel_guard);
                     let res = crate::audit::redact_and_audit_tool_outcome(
                         "rpc_bash",
                         "bash",
@@ -631,6 +704,7 @@ where
                         Some(&session.sandbox_config),
                         Some(&session.audit_log),
                         "",
+                        bash_duration_ms,
                     );
 
                     match res {
@@ -658,7 +732,7 @@ where
                                 .await?;
                         }
                         Err(e) => {
-                            if e.contains("Command aborted")
+                            if bash_cancel.is_cancelled()
                                 || e.contains("Missing required parameter")
                             {
                                 output.send_error(id, "bash", &e).await?;
@@ -691,7 +765,7 @@ where
                     Ok(forked) => {
                         let new_id = forked.session_id().to_string();
                         session.session = forked;
-                        session.on_session_switched();
+                        session.finish_session_switch().await;
                         output
                             .send_success(
                                 id,
@@ -709,7 +783,7 @@ where
                 Ok(cloned) => {
                     let new_id = cloned.session_id().to_string();
                     session.session = cloned;
-                    session.on_session_switched();
+                    session.finish_session_switch().await;
                     output
                         .send_success(
                             id,
@@ -735,10 +809,7 @@ where
                             Ok(opened) => {
                                 let sid = opened.session_id().to_string();
                                 session.session = opened;
-                                session.clear_queues();
-                                session.todo_state.write().await.clear();
-                                session.undo_store.clear();
-                                session.on_session_switched();
+                                session.finish_session_switch().await;
                                 output
                                     .send_success(
                                         id,

@@ -100,6 +100,20 @@ pub struct UndoTransaction {
     pub ops: Vec<UndoOp>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MoveTxState {
+    Latest,
+    OlderActive,
+    Detached,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TopMoveEndpoint {
+    pub from_path: PathBuf,
+    pub to_path: PathBuf,
+    pub state: MoveTxState,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UndoTarget {
     pub queue_key: String,
@@ -127,6 +141,12 @@ enum StoredSnapshot {
         target: PathBuf,
         tx_id: Option<u64>,
     },
+    MoveEndpoint {
+        from_path: PathBuf,
+        to_path: PathBuf,
+        pre_bytes: Option<Arc<[u8]>>,
+        tx_id: Option<u64>,
+    },
 }
 
 impl StoredSnapshot {
@@ -146,33 +166,38 @@ impl StoredSnapshot {
         }
     }
 
-    fn to_public(&self) -> FileSnapshot {
+    fn to_public(&self) -> Option<FileSnapshot> {
         match self {
             Self::Existed {
                 bytes,
                 timestamp_ms,
                 target,
                 ..
-            } => FileSnapshot::Existed {
+            } => Some(FileSnapshot::Existed {
                 bytes: bytes.to_vec(),
                 timestamp_ms: *timestamp_ms,
                 target: target.clone(),
-            },
-            Self::DidNotExist { target, .. } => FileSnapshot::DidNotExist {
+            }),
+            Self::DidNotExist { target, .. } => Some(FileSnapshot::DidNotExist {
                 target: target.clone(),
-            },
+            }),
+            Self::MoveEndpoint { .. } => None,
         }
     }
 
     fn tx_id(&self) -> Option<u64> {
         match self {
-            Self::Existed { tx_id, .. } | Self::DidNotExist { tx_id, .. } => *tx_id,
+            Self::Existed { tx_id, .. }
+            | Self::DidNotExist { tx_id, .. }
+            | Self::MoveEndpoint { tx_id, .. } => *tx_id,
         }
     }
 
     fn set_tx_id(&mut self, next: Option<u64>) {
         match self {
-            Self::Existed { tx_id, .. } | Self::DidNotExist { tx_id, .. } => *tx_id = next,
+            Self::Existed { tx_id, .. }
+            | Self::DidNotExist { tx_id, .. }
+            | Self::MoveEndpoint { tx_id, .. } => *tx_id = next,
         }
     }
 
@@ -180,6 +205,7 @@ impl StoredSnapshot {
         match self {
             Self::Existed { bytes, .. } => Some(bytes),
             Self::DidNotExist { .. } => None,
+            Self::MoveEndpoint { pre_bytes, .. } => pre_bytes.as_ref(),
         }
     }
 }
@@ -237,12 +263,35 @@ impl EditUndoStoreInner {
     }
 
     fn detach_tx_from_snapshots(&mut self, tx_id: u64) {
-        for history in self.snapshots.values_mut() {
-            for snapshot in history {
+        let mut bytes_changed = false;
+        for (key, history) in &mut self.snapshots {
+            let mut last_detached_move_pos: Option<usize> = None;
+            for (idx, snapshot) in history.iter_mut().enumerate() {
                 if snapshot.tx_id() == Some(tx_id) {
                     snapshot.set_tx_id(None);
+                    if let StoredSnapshot::MoveEndpoint { pre_bytes, .. } = snapshot {
+                        if pre_bytes.take().is_some() {
+                            bytes_changed = true;
+                        }
+                        last_detached_move_pos = Some(idx);
+                    }
                 }
             }
+            // Snapshots strictly older than a detached move boundary can never be popped across
+            // the rename barrier; drop them and their FIFO slots so they neither leak memory
+            // nor resurface if the tombstone is ever pruned.
+            if let Some(move_pos) = last_detached_move_pos.filter(|&pos| pos > 0) {
+                history.drain(..move_pos);
+                for _ in 0..move_pos {
+                    if let Some(order_pos) = self.order.iter().position(|k| k == key) {
+                        self.order.remove(order_pos);
+                    }
+                }
+                bytes_changed = true;
+            }
+        }
+        if bytes_changed {
+            self.recompute_total_bytes();
         }
     }
 
@@ -482,35 +531,27 @@ impl EditUndoStore {
                 UndoOp::RevertMove {
                     from_key,
                     to_key,
-                    from_target,
-                    to_target,
+                    from_path,
+                    to_path,
                     pre_bytes,
                     ..
                 } => {
-                    if from_key == to_key {
-                        inner.push_stored_snapshot(
-                            from_key.clone(),
-                            StoredSnapshot::Existed {
-                                bytes: Arc::clone(pre_bytes),
-                                timestamp_ms: ts,
-                                target: to_target.clone(),
-                                tx_id: Some(tx_id),
-                            },
-                        );
-                    } else {
-                        inner.push_stored_snapshot(
-                            from_key.clone(),
-                            StoredSnapshot::Existed {
-                                bytes: Arc::clone(pre_bytes),
-                                timestamp_ms: ts,
-                                target: from_target.clone(),
-                                tx_id: Some(tx_id),
-                            },
-                        );
+                    inner.push_stored_snapshot(
+                        from_key.clone(),
+                        StoredSnapshot::MoveEndpoint {
+                            from_path: from_path.clone(),
+                            to_path: to_path.clone(),
+                            pre_bytes: Some(Arc::clone(pre_bytes)),
+                            tx_id: Some(tx_id),
+                        },
+                    );
+                    if from_key != to_key {
                         inner.push_stored_snapshot(
                             to_key.clone(),
-                            StoredSnapshot::DidNotExist {
-                                target: to_target.clone(),
+                            StoredSnapshot::MoveEndpoint {
+                                from_path: from_path.clone(),
+                                to_path: to_path.clone(),
+                                pre_bytes: None,
                                 tx_id: Some(tx_id),
                             },
                         );
@@ -588,13 +629,41 @@ impl EditUndoStore {
         self.peek_snapshot_with_key(&key)
     }
 
+    pub(crate) fn top_move_endpoint_for_key(&self, key: &str) -> Option<TopMoveEndpoint> {
+        let inner = self.lock_inner();
+        match inner.snapshots.get(key).and_then(|history| history.last()) {
+            Some(StoredSnapshot::MoveEndpoint {
+                from_path,
+                to_path,
+                tx_id,
+                ..
+            }) => {
+                let state = match *tx_id {
+                    Some(tid) if inner.transactions.back().is_some_and(|t| t.id == tid) => {
+                        MoveTxState::Latest
+                    }
+                    Some(tid) if inner.transactions.iter().any(|t| t.id == tid) => {
+                        MoveTxState::OlderActive
+                    }
+                    _ => MoveTxState::Detached,
+                };
+                Some(TopMoveEndpoint {
+                    from_path: from_path.clone(),
+                    to_path: to_path.clone(),
+                    state,
+                })
+            }
+            _ => None,
+        }
+    }
+
     pub(crate) fn peek_snapshot_with_key(&self, key: &str) -> Option<FileSnapshot> {
         let inner = self.lock_inner();
         inner
             .snapshots
             .get(key)
             .and_then(|history| history.last())
-            .map(StoredSnapshot::to_public)
+            .and_then(StoredSnapshot::to_public)
     }
 
     pub fn pop_snapshot(&self, path: &Path) -> Option<FileSnapshot> {
@@ -606,6 +675,9 @@ impl EditUndoStore {
         let mut inner = self.lock_inner();
         let (snapshot, is_empty) = {
             if let Some(history) = inner.snapshots.get_mut(key) {
+                if matches!(history.last(), Some(StoredSnapshot::MoveEndpoint { .. })) {
+                    return None;
+                }
                 let popped = history.pop();
                 let empty = history.is_empty();
                 (popped, empty)
@@ -622,46 +694,23 @@ impl EditUndoStore {
                 inner.snapshots.remove(key);
             }
             if let Some(tid) = snapshot.tx_id() {
-                let mut sibling_keys_to_detach = Vec::new();
                 let mut drop_tx = false;
                 if let Some(tx) = inner.transactions.iter_mut().find(|t| t.id == tid) {
                     tx.ops.retain(|op| {
-                        if op.touches_key(key) {
-                            if let UndoOp::RevertMove {
-                                from_key, to_key, ..
-                            } = op
-                            {
-                                if from_key != to_key {
-                                    let sibling = if from_key == key {
-                                        to_key.clone()
-                                    } else {
-                                        from_key.clone()
-                                    };
-                                    sibling_keys_to_detach.push(sibling);
-                                }
-                            }
-                            false
-                        } else {
+                        if matches!(op, UndoOp::RevertMove { .. }) {
                             true
+                        } else {
+                            !op.touches_key(key)
                         }
                     });
                     drop_tx = tx.ops.is_empty();
-                }
-                for skey in sibling_keys_to_detach {
-                    if let Some(history) = inner.snapshots.get_mut(&skey) {
-                        for item in history {
-                            if item.tx_id() == Some(tid) {
-                                item.set_tx_id(None);
-                            }
-                        }
-                    }
                 }
                 if drop_tx {
                     inner.remove_tx_by_id(tid, false);
                 }
             }
             inner.recompute_total_bytes();
-            Some(snapshot.to_public())
+            snapshot.to_public()
         } else {
             None
         }
@@ -704,6 +753,25 @@ impl EditUndoStore {
         force: bool,
         inspected_targets: Option<&HashMap<String, PathBuf>>,
     ) -> Result<TransactionUndoReport, String> {
+        self.undo_last_transaction_cancellable(
+            path_policy,
+            force,
+            inspected_targets,
+            &CancellationToken::new(),
+        )
+        .await
+    }
+
+    pub async fn undo_last_transaction_cancellable(
+        &self,
+        path_policy: &PathPolicy,
+        force: bool,
+        inspected_targets: Option<&HashMap<String, PathBuf>>,
+        cancel: &CancellationToken,
+    ) -> Result<TransactionUndoReport, String> {
+        if cancel.is_cancelled() {
+            return Err("Tool execution cancelled".to_string());
+        }
         let (tx_id, lock_paths) = {
             let inner = self.lock_inner();
             let tx = inner
@@ -739,6 +807,9 @@ impl EditUndoStore {
         }
 
         with_file_mutation_queue_keys(&lock_paths, |_keys| async move {
+            if cancel.is_cancelled() {
+                return Err("Tool execution cancelled".to_string());
+            }
             let tx = {
                 let inner = self.lock_inner();
                 let back = inner.transactions.back().ok_or_else(|| {
@@ -802,17 +873,21 @@ enum DiskSnapshot {
 
 enum PreparedUndoOp {
     RestoreExisted {
+        queue_key: String,
         path: PathBuf,
         expected_target: PathBuf,
         pre_bytes: Arc<[u8]>,
         prev_disk: DiskSnapshot,
     },
     DeleteCreated {
+        queue_key: String,
         path: PathBuf,
         expected_target: PathBuf,
         prev_disk: DiskSnapshot,
     },
     RevertMove {
+        from_key: String,
+        to_key: String,
         from_path: PathBuf,
         to_path: PathBuf,
         from_expected: PathBuf,
@@ -900,6 +975,29 @@ async fn prepare_transaction_undo(
     force: bool,
     inspected_targets: Option<&HashMap<String, PathBuf>>,
 ) -> Result<Vec<PreparedUndoOp>, String> {
+    let mut vacated_by_tx = HashSet::new();
+    for op in &tx.ops {
+        match op {
+            UndoOp::DeleteCreated { queue_key, .. } => {
+                vacated_by_tx.insert(queue_key.clone());
+            }
+            UndoOp::RevertMove {
+                from_key,
+                to_key,
+                from_target,
+                to_target,
+                ..
+            } => {
+                let is_case_only = from_key == to_key
+                    || crate::core::fs::targets_match(from_target, to_target);
+                if !is_case_only {
+                    vacated_by_tx.insert(to_key.clone());
+                }
+            }
+            UndoOp::RestoreExisted { .. } => {}
+        }
+    }
+
     let mut prepared = Vec::with_capacity(tx.ops.len());
     for op in &tx.ops {
         match op {
@@ -910,7 +1008,7 @@ async fn prepare_transaction_undo(
                 pre_bytes,
                 expected_post_hash,
             } => {
-                let current_target = crate::core::fs::resolve_write_target(path).await;
+                let current_target = crate::core::fs::resolve_write_target_checked(path).await?;
                 path_policy.validate(&current_target)?;
                 if !crate::core::fs::targets_match(&current_target, target) {
                     return Err(format!(
@@ -933,7 +1031,7 @@ async fn prepare_transaction_undo(
                                 .await?
                         }
                         None => {
-                            if !force {
+                            if !force && !vacated_by_tx.contains(queue_key) {
                                 return Err(format!(
                                     "Refusing to undo deletion of {}: file exists on disk (pass force=true to overwrite)",
                                     path.display()
@@ -960,6 +1058,7 @@ async fn prepare_transaction_undo(
                 };
 
                 prepared.push(PreparedUndoOp::RestoreExisted {
+                    queue_key: queue_key.clone(),
                     path: path.clone(),
                     expected_target: current_target,
                     pre_bytes: Arc::clone(pre_bytes),
@@ -972,7 +1071,7 @@ async fn prepare_transaction_undo(
                 target,
                 post_hash,
             } => {
-                let current_target = crate::core::fs::resolve_write_target(path).await;
+                let current_target = crate::core::fs::resolve_write_target_checked(path).await?;
                 path_policy.validate(&current_target)?;
                 if !crate::core::fs::targets_match(&current_target, target) {
                     return Err(format!(
@@ -1003,6 +1102,7 @@ async fn prepare_transaction_undo(
                 };
 
                 prepared.push(PreparedUndoOp::DeleteCreated {
+                    queue_key: queue_key.clone(),
                     path: path.clone(),
                     expected_target: current_target,
                     prev_disk,
@@ -1018,8 +1118,8 @@ async fn prepare_transaction_undo(
                 pre_bytes,
                 post_hash,
             } => {
-                let current_from = crate::core::fs::resolve_write_target(from_path).await;
-                let current_to = crate::core::fs::resolve_write_target(to_path).await;
+                let current_from = crate::core::fs::resolve_write_target_checked(from_path).await?;
+                let current_to = crate::core::fs::resolve_write_target_checked(to_path).await?;
                 path_policy.validate(&current_from)?;
                 path_policy.validate(&current_to)?;
                 if !crate::core::fs::targets_match(&current_from, from_target)
@@ -1051,6 +1151,8 @@ async fn prepare_transaction_undo(
                                 read_checked_bytes_for_drift(to_path, to_path, *post_hash, force)
                                     .await?;
                             prepared.push(PreparedUndoOp::RevertMove {
+                                from_key: from_key.clone(),
+                                to_key: to_key.clone(),
                                 from_path: from_path.clone(),
                                 to_path: to_path.clone(),
                                 from_expected: current_from,
@@ -1070,6 +1172,7 @@ async fn prepare_transaction_undo(
                                 ));
                             }
                             prepared.push(PreparedUndoOp::RestoreExisted {
+                                queue_key: from_key.clone(),
                                 path: from_path.clone(),
                                 expected_target: current_from,
                                 pre_bytes: Arc::clone(pre_bytes),
@@ -1121,7 +1224,7 @@ async fn prepare_transaction_undo(
                             ));
                         }
                         Ok(_) => {
-                            if !force {
+                            if !force && !vacated_by_tx.contains(from_key) {
                                 return Err(format!(
                                     "Refusing to revert move to {}: source path already exists on disk (pass force=true to overwrite)",
                                     from_path.display()
@@ -1139,6 +1242,8 @@ async fn prepare_transaction_undo(
                     };
 
                     prepared.push(PreparedUndoOp::RevertMove {
+                        from_key: from_key.clone(),
+                        to_key: to_key.clone(),
                         from_path: from_path.clone(),
                         to_path: to_path.clone(),
                         from_expected: current_from,
@@ -1166,6 +1271,7 @@ fn record_write_rollback(
             req: req.to_path_buf(),
             expected_target: expected_target.to_path_buf(),
             bytes: prev.clone(),
+            permissions: None,
         }),
         DiskSnapshot::Absent => rollback_log.push(RollbackStep::RemoveCreatedFile {
             req: req.to_path_buf(),
@@ -1186,7 +1292,7 @@ async fn delete_checked_target(
     if matches!(prev_disk, DiskSnapshot::Absent) {
         return Ok(());
     }
-    let current = crate::core::fs::resolve_write_target(req).await;
+    let current = crate::core::fs::resolve_write_target_checked(req).await?;
     if !crate::core::fs::targets_match(&current, expected_target) {
         return Err(format!(
             "Refusing to remove {}: target changed before delete",
@@ -1201,6 +1307,7 @@ async fn delete_checked_target(
             req: req.to_path_buf(),
             expected_target: expected_target.to_path_buf(),
             bytes: prev.clone(),
+            permissions: None,
         }),
         DiskSnapshot::PresentOversized => {
             rollback_log.push(RollbackStep::UnrestorableOversized(req.to_path_buf()));
@@ -1212,12 +1319,14 @@ async fn delete_checked_target(
 
 async fn execute_transaction_undo_phase2(prepared: &[PreparedUndoOp]) -> Result<(), String> {
     let mut rollback_log = Vec::new();
+    let mut restored_keys: HashSet<&str> = HashSet::new();
 
     let res: Result<(), String> = async {
         // Pass 1a: normal restores and cross-path move writes before case renames and deletions.
         for item in prepared {
             match item {
                 PreparedUndoOp::RestoreExisted {
+                    queue_key,
                     path,
                     expected_target,
                     pre_bytes,
@@ -1226,8 +1335,10 @@ async fn execute_transaction_undo_phase2(prepared: &[PreparedUndoOp]) -> Result<
                     create_parent_dirs_with_rollback(expected_target, &mut rollback_log).await?;
                     atomic_write_checked(path, expected_target, pre_bytes).await?;
                     record_write_rollback(&mut rollback_log, path, expected_target, prev_disk);
+                    restored_keys.insert(queue_key.as_str());
                 }
                 PreparedUndoOp::RevertMove {
+                    from_key,
                     from_path,
                     from_expected,
                     is_case_only: false,
@@ -1243,6 +1354,7 @@ async fn execute_transaction_undo_phase2(prepared: &[PreparedUndoOp]) -> Result<
                         from_expected,
                         prev_from_disk,
                     );
+                    restored_keys.insert(from_key.as_str());
                 }
                 PreparedUndoOp::RevertMove {
                     is_case_only: true, ..
@@ -1254,6 +1366,7 @@ async fn execute_transaction_undo_phase2(prepared: &[PreparedUndoOp]) -> Result<
         // Pass 1b: case-only renames only after all normal writes succeed.
         for item in prepared {
             if let PreparedUndoOp::RevertMove {
+                from_key,
                 from_path,
                 to_path,
                 from_expected,
@@ -1272,6 +1385,7 @@ async fn execute_transaction_undo_phase2(prepared: &[PreparedUndoOp]) -> Result<
                     pre_bytes,
                 )
                 .await?;
+                restored_keys.insert(from_key.as_str());
                 match prev_to_disk {
                     DiskSnapshot::Present(prev) => rollback_log.push(RollbackStep::CaseRenameBack {
                         from_req: from_path.clone(),
@@ -1289,30 +1403,37 @@ async fn execute_transaction_undo_phase2(prepared: &[PreparedUndoOp]) -> Result<
         }
 
         // Pass 2: file deletions only after every write and case rename has succeeded.
+        // Skip paths restored by Pass 1a/1b (e.g., overlapping move+create or chained renames).
         for item in prepared {
             match item {
                 PreparedUndoOp::DeleteCreated {
+                    queue_key,
                     path,
                     expected_target,
                     prev_disk,
                 } => {
-                    delete_checked_target(path, expected_target, prev_disk, &mut rollback_log)
-                        .await?;
+                    if !restored_keys.contains(queue_key.as_str()) {
+                        delete_checked_target(path, expected_target, prev_disk, &mut rollback_log)
+                            .await?;
+                    }
                 }
                 PreparedUndoOp::RevertMove {
+                    to_key,
                     to_path,
                     to_expected,
                     is_case_only: false,
                     prev_to_disk,
                     ..
                 } => {
-                    delete_checked_target(
-                        to_path,
-                        to_expected,
-                        prev_to_disk,
-                        &mut rollback_log,
-                    )
-                    .await?;
+                    if !restored_keys.contains(to_key.as_str()) {
+                        delete_checked_target(
+                            to_path,
+                            to_expected,
+                            prev_to_disk,
+                            &mut rollback_log,
+                        )
+                        .await?;
+                    }
                 }
                 PreparedUndoOp::RestoreExisted { .. }
                 | PreparedUndoOp::RevertMove {
@@ -1337,6 +1458,11 @@ async fn build_transaction_undo_diff(
     prepared: Vec<PreparedUndoOp>,
 ) -> Result<String, tokio::task::JoinError> {
     tokio::task::spawn_blocking(move || {
+        let push_non_empty = |chunks: &mut Vec<String>, rendered: String| {
+            if !rendered.is_empty() {
+                chunks.push(rendered);
+            }
+        };
         let mut chunks = Vec::with_capacity(prepared.len());
         for item in prepared {
             match item {
@@ -1351,7 +1477,8 @@ async fn build_transaction_undo_diff(
                         DiskSnapshot::Present(prev) => {
                             let before = String::from_utf8_lossy(&prev);
                             let after = String::from_utf8_lossy(&pre_bytes);
-                            chunks.push(
+                            push_non_empty(
+                                &mut chunks,
                                 similar::TextDiff::from_lines(before.as_ref(), after.as_ref())
                                     .unified_diff()
                                     .context_radius(3)
@@ -1361,7 +1488,8 @@ async fn build_transaction_undo_diff(
                         }
                         DiskSnapshot::Absent => {
                             let after = String::from_utf8_lossy(&pre_bytes);
-                            chunks.push(
+                            push_non_empty(
+                                &mut chunks,
                                 similar::TextDiff::from_lines("", after.as_ref())
                                     .unified_diff()
                                     .context_radius(3)
@@ -1383,7 +1511,8 @@ async fn build_transaction_undo_diff(
                     match prev_disk {
                         DiskSnapshot::Present(prev) => {
                             let before = String::from_utf8_lossy(&prev);
-                            chunks.push(
+                            push_non_empty(
+                                &mut chunks,
                                 similar::TextDiff::from_lines(before.as_ref(), "")
                                     .unified_diff()
                                     .context_radius(3)
@@ -1412,7 +1541,8 @@ async fn build_transaction_undo_diff(
                         DiskSnapshot::Present(prev) => {
                             let before = String::from_utf8_lossy(&prev);
                             let after = String::from_utf8_lossy(&pre_bytes);
-                            chunks.push(
+                            push_non_empty(
+                                &mut chunks,
                                 similar::TextDiff::from_lines(before.as_ref(), after.as_ref())
                                     .unified_diff()
                                     .context_radius(3)
@@ -1422,7 +1552,8 @@ async fn build_transaction_undo_diff(
                         }
                         DiskSnapshot::Absent => {
                             let after = String::from_utf8_lossy(&pre_bytes);
-                            chunks.push(
+                            push_non_empty(
+                                &mut chunks,
                                 similar::TextDiff::from_lines("", after.as_ref())
                                     .unified_diff()
                                     .context_radius(3)
@@ -1499,11 +1630,31 @@ impl UndoEditTool {
                 return Err("Tool execution cancelled".to_string());
             }
 
-            let current_target = crate::core::fs::resolve_write_target(&full_path).await;
+            let current_target = crate::core::fs::resolve_write_target_checked(&full_path).await?;
             if !crate::core::fs::targets_match(&current_target, &inspected_target) {
                 return Err(format!(
                     "Refusing to undo {}: target changed since it was inspected",
                     path_owned
+                ));
+            }
+
+            if let Some(move_ep) = undo_store.top_move_endpoint_for_key(&queue_key) {
+                let advice = match move_ep.state {
+                    MoveTxState::Latest => {
+                        "omit `path` or pass scope=\"last_tx\" to revert the move atomically"
+                    }
+                    MoveTxState::OlderActive => {
+                        "newer edit transactions exist after this move; pass scope=\"last_tx\" repeatedly to revert newer edits first (LIFO) before reverting this move"
+                    }
+                    MoveTxState::Detached => {
+                        "the move transaction is no longer in transaction history (it was evicted or invalidated); single-file undo cannot cross a rename boundary"
+                    }
+                };
+                return Err(format!(
+                    "Cannot single-file undo moved/renamed file {} ({} -> {}): {advice}",
+                    path_owned,
+                    move_ep.from_path.display(),
+                    move_ep.to_path.display(),
                 ));
             }
 
@@ -1703,7 +1854,12 @@ impl AgentTool for UndoEditTool {
                 let inspected_targets = parse_inspected_targets(&params)?;
                 let report = self
                     .undo_store
-                    .undo_last_transaction(&self.path_policy, force, inspected_targets.as_ref())
+                    .undo_last_transaction_cancellable(
+                        &self.path_policy,
+                        force,
+                        inspected_targets.as_ref(),
+                        &cancel,
+                    )
                     .await?;
                 let file_list: Vec<String> = report
                     .files_reverted
@@ -2589,5 +2745,158 @@ mod tests {
             vec!["src/old_name.rs", "src/new_name.rs"],
             "RevertMove must emit both relative source and destination paths: {list:?}"
         );
+    }
+
+    #[test]
+    fn detaching_move_tx_prunes_pre_move_snapshots_and_keeps_order_and_bytes_consistent() {
+        let dir = crate::TempTestDir::new("undo_detach_move_prune");
+        let src = dir.path().join("src.txt");
+        let dst = dir.path().join("dst.txt");
+        let k_src = get_mutation_queue_key(&src);
+        let k_dst = get_mutation_queue_key(&dst);
+        let store = EditUndoStore::new();
+
+        // Pre-move snapshots exist under dst, followed by RevertMove(src -> dst), then post-move edit on dst.
+        assert!(store.push_single_file_tx(
+            k_dst.clone(),
+            dst.clone(),
+            dst.clone(),
+            Some(vec![1u8; 64]),
+            [1u8; 32],
+            "pre-move dst".to_string(),
+        ));
+        assert!(store.push_transaction(
+            "move src -> dst".to_string(),
+            vec![UndoOp::RevertMove {
+                from_key: k_src.clone(),
+                to_key: k_dst.clone(),
+                from_path: src.clone(),
+                to_path: dst.clone(),
+                from_target: src.clone(),
+                to_target: dst.clone(),
+                pre_bytes: Arc::from(vec![2u8; 128]),
+                post_hash: [2u8; 32],
+            }],
+        ));
+
+        // Evicting tx1 (pre-move dst) first keeps its 64-byte snapshot plus move tx's 128 bytes (192);
+        // detaching move tx then prunes MoveEndpoint.pre_bytes and the unreachable pre-move snapshot,
+        // immediately recomputing total_bytes to 0.
+        {
+            let mut inner = store.lock_inner();
+            let pre_tx_id = inner.transactions.front().unwrap().id;
+            let move_tx_id = inner.transactions.back().unwrap().id;
+            assert_eq!(inner.total_bytes, 192);
+            inner.remove_tx_by_id(pre_tx_id, false);
+            inner.recompute_total_bytes();
+            assert_eq!(inner.total_bytes, 192);
+
+            inner.remove_tx_by_id(move_tx_id, false);
+            assert_eq!(
+                inner.total_bytes, 0,
+                "detach_tx_from_snapshots must recompute total_bytes when pruning pre-move snapshots or pre_bytes"
+            );
+            assert_eq!(
+                inner.snapshots.get(&k_dst).map(Vec::len),
+                Some(1),
+                "pre-move snapshot under detached MoveEndpoint must be pruned"
+            );
+            assert_eq!(
+                inner.snapshots.get(&k_src).and_then(|v| v.last()).and_then(StoredSnapshot::bytes).map(|b| b.len()),
+                None,
+                "detached MoveEndpoint must release pre_bytes"
+            );
+            let total_snap_count: usize = inner.snapshots.values().map(Vec::len).sum();
+            assert_eq!(inner.order.len(), total_snap_count);
+        }
+
+        // Also verify full MAX_TRANSACTIONS eviction keeps order consistent.
+        for i in 0..MAX_TRANSACTIONS {
+            let p = dir.path().join(format!("unrelated_{i}.txt"));
+            let k = get_mutation_queue_key(&p);
+            assert!(store.push_single_file_tx(
+                k,
+                p.clone(),
+                p,
+                None,
+                [i as u8; 32],
+                format!("tx {i}"),
+            ));
+        }
+
+        let inner = store.lock_inner();
+        let total_snap_count: usize = inner.snapshots.values().map(Vec::len).sum();
+        assert_eq!(inner.order.len(), total_snap_count);
+        drop(inner);
+
+        assert_eq!(
+            store.top_move_endpoint_for_key(&k_dst),
+            Some(TopMoveEndpoint {
+                from_path: src,
+                to_path: dst,
+                state: MoveTxState::Detached,
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn single_file_undo_on_recreated_move_source_preserves_revert_move_op() {
+        let dir = crate::TempTestDir::new("undo_recreated_move_src");
+        let src = dir.path().join("a.txt");
+        let dst = dir.path().join("b.txt");
+        std::fs::write(&src, "orig\n").unwrap();
+        let store = Arc::new(EditUndoStore::new());
+        let k_src = get_mutation_queue_key(&src);
+        let k_dst = get_mutation_queue_key(&dst);
+
+        std::fs::rename(&src, &dst).unwrap();
+        std::fs::write(&src, "new_a\n").unwrap();
+        let ok = store.push_transaction(
+            "move a->b + add a".into(),
+            vec![
+                UndoOp::RevertMove {
+                    from_key: k_src.clone(),
+                    to_key: k_dst.clone(),
+                    from_path: src.clone(),
+                    to_path: dst.clone(),
+                    from_target: src.clone(),
+                    to_target: dst.clone(),
+                    pre_bytes: Arc::from(b"orig\n".as_slice()),
+                    post_hash: mehh_ai::sha256_bytes(b"orig\n"),
+                },
+                UndoOp::DeleteCreated {
+                    queue_key: k_src.clone(),
+                    path: src.clone(),
+                    target: src.clone(),
+                    post_hash: mehh_ai::sha256_bytes(b"new_a\n"),
+                },
+            ],
+        );
+        assert!(ok);
+
+        // Single-file undo on recreated a.txt deletes new a.txt without destroying RevertMove.
+        let undo = UndoEditTool::new(dir.path().to_path_buf(), store.clone());
+        undo.execute(
+            "u1",
+            serde_json::json!({ "path": "a.txt" }).as_object().unwrap().clone(),
+            CancellationToken::new(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(!src.exists());
+        assert!(dst.exists());
+
+        // Subsequent last_tx undo still reverts a.txt -> b.txt cleanly!
+        undo.execute(
+            "u2",
+            serde_json::json!({ "scope": "last_tx" }).as_object().unwrap().clone(),
+            CancellationToken::new(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(&src).unwrap(), "orig\n");
+        assert!(!dst.exists());
     }
 }

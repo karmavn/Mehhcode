@@ -14,12 +14,15 @@ pub fn ansi_code_len(s: &str, pos: usize) -> usize {
     }
 
     match b[pos + 1] {
-        // CSI sequence: ESC [ ... FinalByte (0x40..=0x7E)
+        // CSI sequence: ESC [ <param/intermediate 0x20..=0x3F>* <FinalByte 0x40..=0x7E>
         b'[' => {
             let mut j = pos + 2;
             while j < b.len() {
                 if (0x40..=0x7e).contains(&b[j]) {
                     return j + 1 - pos;
+                }
+                if !(0x20..=0x3f).contains(&b[j]) {
+                    return 0;
                 }
                 j += 1;
             }
@@ -348,7 +351,29 @@ impl AnsiCodeTracker {
 
             let mut parts = params.split(';');
             while let Some(part) = parts.next() {
-                let num: u32 = part.parse().unwrap_or(0);
+                if part.contains(':') {
+                    // Handle common colon-delimited sub-parameters (e.g., `4:3` curly underline,
+                    // `4:0` underline off, `38:2::R:G:B` / `48:5:N`) without defaulting to `0` reset.
+                    let mut sub = part.split(':');
+                    if let Ok(primary) = sub.next().unwrap_or("").parse::<u32>() {
+                        match primary {
+                            4 => {
+                                self.underline = sub.next() != Some("0");
+                            }
+                            38 => self.fg_color = Some(part.to_string()),
+                            48 => self.bg_color = Some(part.to_string()),
+                            _ => {}
+                        }
+                    }
+                    continue;
+                }
+                let num: u32 = if part.is_empty() {
+                    0
+                } else if let Ok(n) = part.parse::<u32>() {
+                    n
+                } else {
+                    continue;
+                };
                 if num == 38 || num == 48 {
                     let mut look = parts.clone();
                     match look.next() {
@@ -563,17 +588,52 @@ pub fn truncate_to_width(s: &str, max_width: usize, ellipsis: &str, pad: bool) -
     if ell_width >= max_width {
         let mut clipped = String::new();
         let mut cur = 0;
-        for g in ellipsis.graphemes(true) {
-            let w = grapheme_width(g);
-            if cur + w <= max_width {
-                clipped.push_str(g);
-                cur += w;
-            } else {
+        let mut ell_tracker = AnsiCodeTracker::default();
+        let mut pending = String::new();
+        let ebytes = ellipsis.as_bytes();
+        let mut ei = 0;
+        while ei < ebytes.len() {
+            if ebytes[ei] == 0x1b {
+                let code_len = ansi_code_len(ellipsis, ei);
+                if code_len > 0 {
+                    pending.push_str(&ellipsis[ei..ei + code_len]);
+                    ei += code_len;
+                    continue;
+                }
+            }
+            let chunk_end = next_ansi_pos(ellipsis, ei);
+            let chunk = &ellipsis[ei..chunk_end];
+            let mut broke = false;
+            for g in chunk.graphemes(true) {
+                let w = grapheme_width(g);
+                if cur + w <= max_width {
+                    if !pending.is_empty() {
+                        process_ansi_in_str(&pending, &mut ell_tracker);
+                        clipped.push_str(&pending);
+                        pending.clear();
+                    }
+                    clipped.push_str(g);
+                    cur += w;
+                } else {
+                    broke = true;
+                    break;
+                }
+            }
+            if broke {
                 break;
             }
+            ei = chunk_end;
         }
         let pad_len = if pad { max_width.saturating_sub(cur) } else { 0 };
-        let reset = if s.contains('\x1b') { "\x1b[0m" } else { "" };
+        if let Some((_, _, ref term)) = ell_tracker.active_hyperlink {
+            clipped.push_str("\x1b]8;;");
+            clipped.push_str(term);
+        }
+        let reset = if ell_tracker.has_active_codes() || s.contains('\x1b') {
+            "\x1b[0m"
+        } else {
+            ""
+        };
         return format!("{clipped}{reset}{}", " ".repeat(pad_len));
     }
 
@@ -679,6 +739,44 @@ fn is_cjk(c: char) -> bool {
     )
 }
 
+/// Returns true when `seq` resets or closes an SGR attribute or OSC 8 hyperlink.
+fn is_style_reset_seq(seq: &str) -> bool {
+    if matches!(seq, "\x1b[m" | "\x1b]8;;\x07" | "\x1b]8;;\x1b\\") {
+        return true;
+    }
+    if let Some(params) = seq.strip_prefix("\x1b[").and_then(|s| s.strip_suffix('m')) {
+        return !params.is_empty()
+            && params
+                .split(';')
+                .all(|p| matches!(p, "0" | "22" | "23" | "24" | "27" | "29" | "39" | "49"));
+    }
+    false
+}
+
+/// Move leading style/hyperlink reset sequences from `pending_ansi` onto `owned`
+/// when closing a non-empty word token before whitespace or a CJK break.
+fn attach_trailing_resets(pending_ansi: &mut String, owned: &mut String) {
+    if pending_ansi.is_empty() || owned.is_empty() {
+        return;
+    }
+    let mut split_at = 0;
+    while split_at < pending_ansi.len() {
+        let len = ansi_code_len(pending_ansi, split_at);
+        if len == 0 {
+            break;
+        }
+        let seq = &pending_ansi[split_at..split_at + len];
+        if !is_style_reset_seq(seq) {
+            break;
+        }
+        split_at += len;
+    }
+    if split_at > 0 {
+        owned.push_str(&pending_ansi[..split_at]);
+        pending_ansi.drain(..split_at);
+    }
+}
+
 /// Split text into tokens with attached ANSI codes.
 /// CJK characters are split into single-character tokens.
 fn split_tokens_with_ansi(text: &str) -> Vec<Cow<'_, str>> {
@@ -730,6 +828,9 @@ fn split_tokens_with_ansi(text: &str) -> Vec<Cow<'_, str>> {
         let is_space = ch == ' ' || ch == '\t';
 
         if !is_space && is_cjk(ch) {
+            if current_is_space == Some(false) {
+                attach_trailing_resets(&mut pending_ansi, &mut owned);
+            }
             flush_token(
                 &mut tokens,
                 text,
@@ -751,6 +852,9 @@ fn split_tokens_with_ansi(text: &str) -> Vec<Cow<'_, str>> {
 
         if let Some(curr_space) = current_is_space {
             if curr_space != is_space {
+                if !curr_space {
+                    attach_trailing_resets(&mut pending_ansi, &mut owned);
+                }
                 flush_token(
                     &mut tokens,
                     text,
@@ -914,7 +1018,7 @@ fn has_non_ansi_content(s: &str) -> bool {
     false
 }
 
-fn process_ansi_in_str(s: &str, tracker: &mut AnsiCodeTracker) {
+pub(crate) fn process_ansi_in_str(s: &str, tracker: &mut AnsiCodeTracker) {
     let bytes = s.as_bytes();
     let mut i = 0;
     while let Some(rel_esc) = bytes[i..].iter().position(|&b| b == 0x1b) {
@@ -996,6 +1100,19 @@ fn wrap_single_line_into(
                 current_len = 0;
             }
 
+            if is_space {
+                let token_has_esc = token_ref.as_bytes().contains(&0x1b);
+                if token_has_esc {
+                    process_ansi_in_str(token_ref, tracker);
+                }
+                current_line = tracker.get_active_codes();
+                if token_has_esc {
+                    current_line.push_str(&extract_apc_sequences(token_ref));
+                }
+                current_len = 0;
+                continue;
+            }
+
             let broken = break_long_word(token_ref, width, tracker);
             let broken_len = broken.len();
             for (idx, b_line) in broken.into_iter().enumerate() {
@@ -1073,7 +1190,13 @@ pub fn wrap_text_with_ansi(text: &str, width: usize) -> Vec<String> {
 
     if !text.as_bytes().iter().any(|&b| b == b'\n' || b == b'\r') {
         if visible_width(text) <= width {
-            return vec![text.to_string()];
+            let mut out = text.to_string();
+            if text.as_bytes().contains(&0x1b) {
+                let mut tracker = AnsiCodeTracker::default();
+                process_ansi_in_str(text, &mut tracker);
+                tracker.write_line_end_reset(&mut out);
+            }
+            return vec![out];
         }
         let mut result = Vec::new();
         wrap_single_line_into(text, width, &mut AnsiCodeTracker::default(), &mut result);
@@ -1107,6 +1230,7 @@ pub fn slice_by_column(line: &str, start_col: usize, end_col: usize) -> String {
     let mut result = String::new();
     let mut current_col = 0;
     let mut pending_ansi = String::new();
+    let mut emitted_visible = false;
     let mut tracker = AnsiCodeTracker::default();
     let mut i = 0;
 
@@ -1118,13 +1242,8 @@ pub fn slice_by_column(line: &str, start_col: usize, end_col: usize) -> String {
                 let code = &line[i..i + code_len];
                 tracker.process(code);
 
-                if current_col >= start_col && current_col < end_col {
-                    if !pending_ansi.is_empty() {
-                        result.push_str(&pending_ansi);
-                        pending_ansi.clear();
-                    }
-                    result.push_str(code);
-                } else if current_col < start_col && !code.starts_with("\x1b_") {
+                if !code.starts_with("\x1b_") || (current_col >= start_col && current_col < end_col)
+                {
                     pending_ansi.push_str(code);
                 }
                 i += code_len;
@@ -1147,6 +1266,7 @@ pub fn slice_by_column(line: &str, start_col: usize, end_col: usize) -> String {
                 let skip = vis_start - current_col;
                 let take_end = vis_end - current_col;
                 result.push_str(&chunk[skip..take_end]);
+                emitted_visible = true;
             }
             current_col = run_end_col;
             i += ascii_len;
@@ -1158,17 +1278,32 @@ pub fn slice_by_column(line: &str, start_col: usize, end_col: usize) -> String {
 
         for g in chunk.graphemes(true) {
             let w = grapheme_width(g);
-            let in_range = if w == 0 {
-                current_col >= start_col && current_col < end_col
-            } else {
-                current_col >= start_col && current_col + w <= end_col
-            };
-            if in_range {
-                if !pending_ansi.is_empty() {
-                    result.push_str(&pending_ansi);
-                    pending_ansi.clear();
+            if w > 0 && current_col < start_col && current_col + w > start_col {
+                let overlap = (current_col + w).min(end_col) - start_col;
+                if overlap > 0 {
+                    if !pending_ansi.is_empty() {
+                        result.push_str(&pending_ansi);
+                        pending_ansi.clear();
+                    }
+                    result.extend(std::iter::repeat_n(' ', overlap));
+                    emitted_visible = true;
                 }
-                result.push_str(g);
+            } else {
+                let in_range = if w == 0 {
+                    current_col >= start_col && current_col < end_col
+                } else {
+                    current_col >= start_col && current_col + w <= end_col
+                };
+                if in_range {
+                    if !pending_ansi.is_empty() {
+                        result.push_str(&pending_ansi);
+                        pending_ansi.clear();
+                    }
+                    result.push_str(g);
+                    if w > 0 {
+                        emitted_visible = true;
+                    }
+                }
             }
 
             current_col += w;
@@ -1183,7 +1318,7 @@ pub fn slice_by_column(line: &str, start_col: usize, end_col: usize) -> String {
         }
     }
 
-    if tracker.has_active_codes() && !result.is_empty() {
+    if tracker.has_active_codes() && emitted_visible {
         if let Some((_, _, ref term)) = tracker.active_hyperlink {
             result.push_str(&format!("\x1b]8;;{term}"));
         }
@@ -1349,6 +1484,20 @@ mod tests {
         let wrapped_reset = wrap_text_with_ansi(reset_in_space, 5);
         assert_eq!(wrapped_reset.len(), 2, "{wrapped_reset:?}");
         assert!(!wrapped_reset[1].contains("\x1b[31m"), "{wrapped_reset:?}");
+        let reset_before_space = wrap_text_with_ansi("\x1b[31mhello\x1b[0m world", 5);
+        assert_eq!(reset_before_space.len(), 2, "{reset_before_space:?}");
+        assert!(
+            reset_before_space[0].ends_with("\x1b[0m"),
+            "trailing reset before wrapped space must not be dropped: {reset_before_space:?}"
+        );
+        assert!(!reset_before_space[1].contains("\x1b[31m"), "{reset_before_space:?}");
+
+        // 6. Malformed CSI with newline/text stays bounded; colon SGR sub-params do not reset fg color.
+        assert_eq!(ansi_code_len("\x1b[123\nhello", 0), 0);
+        let mut sub_tracker = AnsiCodeTracker::default();
+        sub_tracker.process("\x1b[31;4:3m");
+        assert_eq!(sub_tracker.fg_color.as_deref(), Some("31"));
+        assert!(sub_tracker.underline);
 
         // 3. Do not emit phantom trailing style-only blank lines
         let trailing_style = "\x1b[31mhello world   ";
@@ -1397,5 +1546,27 @@ mod tests {
         let s2 = "\u{4E16}\x1b[31m\u{754C}";
         let out2 = truncate_to_width(s2, 3, "\u{2026}", false);
         assert_eq!(out2, "\u{4E16}\u{2026}");
+    }
+
+    #[test]
+    fn ansi_single_line_wrap_wide_space_ellipsis_and_slice_fixes() {
+        // 1. Single-line fast path must still close underline/strikethrough/OSC8
+        let ul = wrap_text_with_ansi("\x1b[4mhi", 20);
+        assert_eq!(ul, vec!["\x1b[4mhi\x1b[24m"]);
+
+        // 2. Wide whitespace tokens must not emit extra blank lines
+        let ws = wrap_text_with_ansi("hello          world", 6);
+        assert_eq!(ws, vec!["hello".to_string(), "world".to_string()]);
+
+        // 3. ANSI-styled ellipsis when ell_width >= max_width stays width-bounded & resets
+        let ell = truncate_to_width("hello", 2, "\x1b[31m...\x1b[0m", false);
+        assert!(visible_width(&ell) <= 2, "{ell:?}");
+        assert!(ell.ends_with("\x1b[0m"), "{ell:?}");
+        assert!(!ell.contains("..."), "{ell:?}");
+
+        // 4. slice_by_column past visible end must not emit empty ANSI pairs, and wide char straddling start_col pads 1 col
+        assert_eq!(slice_by_column("ab\x1b[31m", 2, 5), "");
+        let straddle = slice_by_column("\u{4E16}xy", 1, 3);
+        assert_eq!(straddle, " x");
     }
 }

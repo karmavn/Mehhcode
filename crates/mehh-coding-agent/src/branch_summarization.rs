@@ -148,7 +148,10 @@ pub fn prepare_branch_entries(entries: &[SessionEntry], token_budget: usize) -> 
     let mut messages = Vec::new();
     let mut total_tokens = 0;
 
-    for entry in entries.iter().rev() {
+    let project_msg = |entry: &SessionEntry,
+                       removed_result_ids: &mut HashSet<String>,
+                       removed_call_ids: &mut HashSet<String>|
+     -> Option<Message> {
         if let Some(edit) = edits.get(entry.id.as_str()) {
             if edit.is_none() {
                 if let SessionEntryKind::Message { message } = &entry.kind {
@@ -166,12 +169,12 @@ pub fn prepare_branch_entries(entries: &[SessionEntry], token_budget: usize) -> 
                         _ => {}
                     }
                 }
-                continue;
+                return None;
             }
         }
         let replacement = edits.get(entry.id.as_str()).and_then(|r| r.as_ref());
 
-        let entry_msg = match &entry.kind {
+        match &entry.kind {
             SessionEntryKind::Message { message } => {
                 if let Some(rep) = replacement {
                     let mut msg = message.clone();
@@ -215,38 +218,87 @@ pub fn prepare_branch_entries(entries: &[SessionEntry], token_budget: usize) -> 
                     timestamp: ts,
                 }))
             }
-            SessionEntryKind::Compaction { summary, .. } => {
-                let ts = crate::session::parse_iso8601_or_now(&entry.timestamp);
-                Some(Message::User(UserMessage {
-                    content: UserContent::Text(format!(
-                        "The following is a summary of earlier conversation in this branch:\n\n<summary>\n{summary}\n</summary>"
-                    )),
-                    timestamp: ts,
-                }))
-            }
             _ => None,
-        };
+        }
+    };
 
-        let Some(msg) = entry_msg else {
-            continue;
-        };
-
+    let push_within_budget = |messages: &mut Vec<Message>,
+                              total_tokens: &mut usize,
+                              msg: Message,
+                              is_summary: bool,
+                              allow_last_fallback: bool|
+     -> bool {
         let entry_tokens = estimate_message_tokens(&msg);
-        let within_budget = total_tokens + entry_tokens <= token_budget;
-        let allow_summary_overrun = matches!(
-            &entry.kind,
-            SessionEntryKind::Compaction { .. } | SessionEntryKind::BranchSummary { .. }
-        ) && total_tokens < (token_budget * 9 / 10);
-        let must_keep_latest = messages.is_empty();
+        let within_budget = *total_tokens + entry_tokens <= token_budget;
+        let allow_summary_overrun = is_summary && *total_tokens < (token_budget * 9 / 10);
+        let must_keep_latest = allow_last_fallback && messages.is_empty();
 
         if !within_budget && !allow_summary_overrun && !must_keep_latest {
-            break;
+            return false;
         }
-
         messages.push(msg);
-        total_tokens += entry_tokens;
-        if !within_budget {
-            break;
+        *total_tokens += entry_tokens;
+        within_budget
+    };
+
+    let last_compaction_pos = entries
+        .iter()
+        .rposition(|e| matches!(&e.kind, SessionEntryKind::Compaction { .. }));
+
+    if let Some(comp_pos) = last_compaction_pos {
+        let comp_entry = &entries[comp_pos];
+        let (summary, first_kept_entry_id) = match &comp_entry.kind {
+            SessionEntryKind::Compaction {
+                summary,
+                first_kept_entry_id,
+                ..
+            } => (summary, first_kept_entry_id),
+            _ => unreachable!(),
+        };
+        let start_pos = entries[..comp_pos]
+            .iter()
+            .position(|e| e.id == *first_kept_entry_id)
+            .unwrap_or(0);
+
+        let mut stopped = false;
+        // 1. Newest entries after compaction first (reversed at the end).
+        for entry in entries[comp_pos + 1..].iter().rev() {
+            if let Some(msg) = project_msg(entry, &mut removed_result_ids, &mut removed_call_ids) {
+                let is_summary = matches!(entry.kind, SessionEntryKind::BranchSummary { .. });
+                if !push_within_budget(&mut messages, &mut total_tokens, msg, is_summary, true) {
+                    stopped = true;
+                    break;
+                }
+            }
+        }
+        // 2. Kept slice [start_pos..comp_pos], deferring last-fallback to the compaction summary.
+        if !stopped {
+            for entry in entries[start_pos..comp_pos].iter().rev() {
+                if let Some(msg) = project_msg(entry, &mut removed_result_ids, &mut removed_call_ids) {
+                    let is_summary = matches!(entry.kind, SessionEntryKind::BranchSummary { .. });
+                    if !push_within_budget(&mut messages, &mut total_tokens, msg, is_summary, false) {
+                        break;
+                    }
+                }
+            }
+        }
+        // 3. Compaction summary goes before kept entries (pushed last, reversed first).
+        let comp_ts = crate::session::parse_iso8601_or_now(&comp_entry.timestamp);
+        let comp_msg = Message::User(UserMessage {
+            content: UserContent::Text(format!(
+                "The following is a summary of earlier conversation in this branch:\n\n<summary>\n{summary}\n</summary>"
+            )),
+            timestamp: comp_ts,
+        });
+        let _ = push_within_budget(&mut messages, &mut total_tokens, comp_msg, true, true);
+    } else {
+        for entry in entries.iter().rev() {
+            if let Some(msg) = project_msg(entry, &mut removed_result_ids, &mut removed_call_ids) {
+                let is_summary = matches!(entry.kind, SessionEntryKind::BranchSummary { .. });
+                if !push_within_budget(&mut messages, &mut total_tokens, msg, is_summary, true) {
+                    break;
+                }
+            }
         }
     }
     messages.reverse();
@@ -301,21 +353,28 @@ pub async fn generate_branch_summary(
         return Ok("No content to summarize".to_string());
     }
 
-    let mut conversation_text = serialize_conversation(&prep.messages);
-    let instructions = if let Some(ci) = custom_instructions {
-        if !ci.trim().is_empty() {
-            format!("{BRANCH_SUMMARY_PROMPT}\n\nAdditional focus: {}", ci.trim())
-        } else {
-            BRANCH_SUMMARY_PROMPT.to_string()
-        }
-    } else {
-        BRANCH_SUMMARY_PROMPT.to_string()
-    };
-
+    const MAX_CUSTOM_INSTRUCTIONS_CHARS: usize = 4_000;
     let total_budget_chars = context_window
         .saturating_sub(8192)
         .saturating_mul(3)
         .max(4096);
+    let max_instr_chars = MAX_CUSTOM_INSTRUCTIONS_CHARS.min((total_budget_chars / 5).max(256));
+
+    let mut conversation_text = serialize_conversation(&prep.messages);
+    let instructions = if let Some(ci) = custom_instructions.map(str::trim).filter(|s| !s.is_empty()) {
+        let capped_ci = if ci.chars().count() > max_instr_chars {
+            let end = ci
+                .char_indices()
+                .nth(max_instr_chars)
+                .map_or(ci.len(), |(idx, _)| idx);
+            format!("{}\n[... custom instructions truncated]", &ci[..end])
+        } else {
+            ci.to_string()
+        };
+        format!("{BRANCH_SUMMARY_PROMPT}\n\nAdditional focus: {capped_ci}")
+    } else {
+        BRANCH_SUMMARY_PROMPT.to_string()
+    };
     let overhead_chars =
         SUMMARIZATION_SYSTEM_PROMPT.chars().count() + instructions.chars().count() + 64;
     let conv_budget_chars = total_budget_chars.saturating_sub(overhead_chars).max(1024);
@@ -344,6 +403,9 @@ pub async fn generate_branch_summary(
 
     let stream_opts = mehh_ai::StreamOptions {
         api_key: api_key.map(str::to_string),
+        reasoning: mehh_ai::model_thinking_profile(model)
+            .can_disable
+            .then_some(mehh_ai::ThinkingLevel::Off),
         ..Default::default()
     };
 
@@ -365,7 +427,7 @@ pub async fn generate_branch_summary(
 
     let mut summary = final_msg.text_content().trim().to_string();
     if summary.is_empty() {
-        summary = "No summary generated".to_string();
+        return Err(anyhow!("Branch summarization model returned empty summary"));
     }
 
     summary = format!("{BRANCH_SUMMARY_PREAMBLE}{summary}");
@@ -373,7 +435,7 @@ pub async fn generate_branch_summary(
     if !prep.read_files.is_empty() {
         summary.push_str("\n\n<read-files>\n");
         for f in &prep.read_files {
-            summary.push_str(&format!("- {f}\n"));
+            summary.push_str(&format!("{f}\n"));
         }
         summary.push_str("</read-files>");
     }
@@ -381,7 +443,7 @@ pub async fn generate_branch_summary(
     if !prep.modified_files.is_empty() {
         summary.push_str("\n\n<modified-files>\n");
         for f in &prep.modified_files {
-            summary.push_str(&format!("- {f}\n"));
+            summary.push_str(&format!("{f}\n"));
         }
         summary.push_str("</modified-files>");
     }
@@ -831,6 +893,241 @@ mod tests {
         assert_eq!(
             prep.modified_files,
             vec!["branch_new.rs".to_string(), "branch_old.rs".to_string()]
+        );
+    }
+
+    #[test]
+    fn prepare_branch_entries_stops_at_first_kept_and_orders_compaction_first() {
+        let mut pre_compact_ast = mehh_ai::faux_assistant_message("pre-compaction read");
+        pre_compact_ast
+            .content
+            .push(mehh_ai::AssistantContentBlock::ToolCall(ToolCall {
+                id: "pre_call".to_string(),
+                name: "read".to_string(),
+                arguments: [("path".to_string(), serde_json::json!("src/pre_compacted.rs"))]
+                    .into_iter()
+                    .collect(),
+                arguments_error: None,
+                thought_signature: None,
+            }));
+
+        let entries = vec![
+            SessionEntry {
+                id: "u0".to_string(),
+                parent_id: None,
+                timestamp: "2026-11-15T10:00:00.000Z".to_string(),
+                kind: SessionEntryKind::Message {
+                    message: Message::User(UserMessage {
+                        content: UserContent::Text("PRE_COMPACT_RAW_MARKER".to_string()),
+                        timestamp: now_ms(),
+                    }),
+                },
+            },
+            SessionEntry {
+                id: "a0".to_string(),
+                parent_id: Some("u0".to_string()),
+                timestamp: "2026-11-15T10:00:30.000Z".to_string(),
+                kind: SessionEntryKind::Message {
+                    message: Message::Assistant(pre_compact_ast),
+                },
+            },
+            SessionEntry {
+                id: "a1".to_string(),
+                parent_id: Some("a0".to_string()),
+                timestamp: "2026-11-15T10:01:00.000Z".to_string(),
+                kind: SessionEntryKind::Message {
+                    message: Message::User(UserMessage {
+                        content: UserContent::Text("KEPT_ENTRY_MARKER".to_string()),
+                        timestamp: now_ms(),
+                    }),
+                },
+            },
+            SessionEntry {
+                id: "c1".to_string(),
+                parent_id: Some("a1".to_string()),
+                timestamp: "2026-11-15T10:02:00.000Z".to_string(),
+                kind: SessionEntryKind::Compaction {
+                    summary: "COMPACTION_SUMMARY_MARKER".to_string(),
+                    first_kept_entry_id: "a1".to_string(),
+                    tokens_before: 500,
+                },
+            },
+            SessionEntry {
+                id: "u2".to_string(),
+                parent_id: Some("c1".to_string()),
+                timestamp: "2026-11-15T10:03:00.000Z".to_string(),
+                kind: SessionEntryKind::Message {
+                    message: Message::User(UserMessage {
+                        content: UserContent::Text("POST_COMPACT_MARKER".to_string()),
+                        timestamp: now_ms(),
+                    }),
+                },
+            },
+        ];
+
+        let prep = prepare_branch_entries(&entries, 100_000);
+        let texts: Vec<String> = prep
+            .messages
+            .iter()
+            .filter_map(|m| match m {
+                Message::User(u) => Some(u.content.text()),
+                _ => None,
+            })
+            .collect();
+
+        assert_eq!(texts.len(), 3, "pre-compaction u0/a0 must not be duplicated: {texts:?}");
+        assert!(texts[0].contains("COMPACTION_SUMMARY_MARKER"), "summary must come first: {texts:?}");
+        assert_eq!(texts[1], "KEPT_ENTRY_MARKER");
+        assert_eq!(texts[2], "POST_COMPACT_MARKER");
+        assert!(
+            prep.read_files.is_empty(),
+            "pre-compaction read_files must not leak: {:?}",
+            prep.read_files
+        );
+    }
+
+    #[tokio::test]
+    async fn summarize_branch_errors_on_empty_model_output_and_formats_plain_file_lists() {
+        let faux = std::sync::Arc::new(mehh_ai::FauxProvider::new());
+        faux.add_response(mehh_ai::faux_assistant_message("   "));
+        let model = mehh_ai::faux_model();
+        let entries = vec![
+            SessionEntry {
+                id: "u1".into(),
+                parent_id: None,
+                timestamp: "2026-01-01T00:00:00.000Z".into(),
+                kind: SessionEntryKind::Message {
+                    message: Message::User(UserMessage {
+                        content: UserContent::Text("hello".into()),
+                        timestamp: 1,
+                    }),
+                },
+            },
+            SessionEntry {
+                id: "a1".into(),
+                parent_id: Some("u1".into()),
+                timestamp: "2026-01-01T00:00:01.000Z".into(),
+                kind: SessionEntryKind::Message {
+                    message: Message::Assistant(mehh_ai::faux_tool_call_message(vec![
+                        ToolCall {
+                            id: "tc_r".into(),
+                            name: "read".into(),
+                            arguments: serde_json::json!({"path": "src/a.rs"})
+                                .as_object()
+                                .unwrap()
+                                .clone(),
+                            arguments_error: None,
+                            thought_signature: None,
+                        },
+                        ToolCall {
+                            id: "tc_w".into(),
+                            name: "write".into(),
+                            arguments: serde_json::json!({"path": "src/b.rs", "content": "x"})
+                                .as_object()
+                                .unwrap()
+                                .clone(),
+                            arguments_error: None,
+                            thought_signature: None,
+                        },
+                    ])),
+                },
+            },
+        ];
+        let err = generate_branch_summary(
+            &entries,
+            &model,
+            faux.as_ref(),
+            None,
+            None,
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("empty branch summary must return error instead of placeholder");
+        assert!(err.to_string().to_lowercase().contains("empty"), "got: {err}");
+
+        let faux2 = std::sync::Arc::new(mehh_ai::FauxProvider::new());
+        faux2.add_response(mehh_ai::faux_assistant_message("Did X"));
+        let summary = generate_branch_summary(
+            &entries,
+            &model,
+            faux2.as_ref(),
+            None,
+            None,
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert!(
+            summary.contains("<read-files>\nsrc/a.rs\n</read-files>"),
+            "got: {summary}"
+        );
+        assert!(
+            summary.contains("<modified-files>\nsrc/b.rs\n</modified-files>"),
+            "got: {summary}"
+        );
+    }
+
+    #[tokio::test]
+    async fn wave4a_generate_branch_summary_caps_custom_instructions_and_disables_reasoning() {
+        let faux = std::sync::Arc::new(mehh_ai::FauxProvider::with_responses(vec![
+            mehh_ai::faux_assistant_message("## Branch\nDone."),
+        ]));
+        let model = mehh_ai::Model {
+            id: "claude-sonnet-4-5".to_string(),
+            name: "Claude Sonnet 4.5".to_string(),
+            api: "anthropic-messages".to_string(),
+            provider: "anthropic".to_string(),
+            base_url: "https://api.anthropic.com".to_string(),
+            reasoning: true,
+            input: vec!["text".to_string()],
+            cost: Default::default(),
+            context_window: 8_192,
+            max_tokens: 4_096,
+            headers: None,
+            compat: None,
+            thinking_level_map: None,
+        };
+        let entries = vec![SessionEntry {
+            id: "u1".to_string(),
+            parent_id: None,
+            timestamp: "2026-11-15T10:00:00.000Z".to_string(),
+            kind: SessionEntryKind::Message {
+                message: Message::User(UserMessage {
+                    content: UserContent::Text("try alternative approach".to_string()),
+                    timestamp: 1,
+                }),
+            },
+        }];
+        let huge_instructions = "J".repeat(20_000);
+        let summary = generate_branch_summary(
+            &entries,
+            &model,
+            faux.as_ref(),
+            None,
+            Some(&huge_instructions),
+            Some(2_048),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert!(summary.contains("## Branch\nDone."), "got: {summary}");
+
+        let reqs = faux.recorded_requests();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(
+            reqs[0].options.reasoning,
+            Some(mehh_ai::ThinkingLevel::Off),
+            "branch summary must explicitly disable thinking when model supports it"
+        );
+        let prompt_len = match &reqs[0].context.messages[0] {
+            Message::User(u) => u.content.text().chars().count(),
+            _ => panic!("expected user prompt"),
+        };
+        assert!(
+            prompt_len <= 6_000,
+            "custom_instructions must be bounded in branch summarization, got {prompt_len} chars"
         );
     }
 }

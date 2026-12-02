@@ -194,6 +194,38 @@ pub type SandboxToolExecutor = Arc<
         + Sync,
 >;
 
+struct NamespaceMatcher {
+    name: String,
+    is_builtin: bool,
+    prefix: String,
+    prefix_sanitized: String,
+}
+
+impl NamespaceMatcher {
+    fn new(name: &str) -> Self {
+        let is_builtin = name == "builtin";
+        let prefix = format!("mcp__{name}__");
+        let sanitized = name.replace('-', "_");
+        let prefix_sanitized = format!("mcp__{sanitized}__");
+        Self {
+            name: name.to_string(),
+            is_builtin,
+            prefix,
+            prefix_sanitized,
+        }
+    }
+
+    fn matches(&self, tool_name: &str) -> bool {
+        if self.is_builtin {
+            !tool_name.starts_with("mcp__")
+        } else {
+            tool_name == self.name
+                || tool_name.starts_with(&self.prefix)
+                || tool_name.starts_with(&self.prefix_sanitized)
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct ResolvedToolMeta {
     pub(crate) name: String,
@@ -210,16 +242,29 @@ pub(crate) struct PreparedToolMeta {
 
 pub(crate) fn resolve_tool_meta(defs: Arc<[ToolDefinition]>) -> PreparedToolMeta {
     let mut used_js_names = std::collections::HashSet::with_capacity(defs.len());
+    // Pass 1: reserve exact valid JS identifier tool names so sanitized aliases
+    // like `foo-bar` never shadow a real `foo_bar` tool.
+    for t in defs.iter() {
+        let base = to_identifier(&t.name);
+        if base == t.name {
+            used_js_names.insert(base);
+        }
+    }
     let resolved: Vec<ResolvedToolMeta> = defs
         .iter()
         .map(|t| {
             let base = to_identifier(&t.name);
-            let mut js_name = base.clone();
-            let mut suffix = 2;
-            while !used_js_names.insert(js_name.clone()) {
-                js_name = format!("{base}_{suffix}");
-                suffix += 1;
-            }
+            let js_name = if base == t.name {
+                base
+            } else {
+                let mut candidate = base.clone();
+                let mut suffix = 2;
+                while !used_js_names.insert(candidate.clone()) {
+                    candidate = format!("{base}_{suffix}");
+                    suffix += 1;
+                }
+                candidate
+            };
             ResolvedToolMeta {
                 name: t.name.clone(),
                 js_name,
@@ -804,7 +849,10 @@ fn run_codemode_blocking(
                 let res = handle_tool.block_on(async {
                     tokio::select! {
                         _ = call_cancel.cancelled() => Err("Execution was cancelled".to_string()),
-                        _ = tokio::time::sleep(remaining) => Err("Execution timed out".to_string()),
+                        _ = tokio::time::sleep(remaining) => {
+                            call_cancel.cancel();
+                            Err("Execution timed out".to_string())
+                        }
                         out = (executor_tool)(&name, args_val, call_cancel.clone()) => out,
                     }
                 });
@@ -1140,31 +1188,13 @@ fn run_codemode_blocking(
                     .filter(|s| !s.is_empty())
                     .collect();
 
-                let ns_filter = opts.namespace.as_deref().map(|ns| {
-                    if ns == "builtin" {
-                        (ns, None)
-                    } else {
-                        let ns_prefix = format!("mcp__{ns}__");
-                        let ns_sanitized = ns.replace('-', "_");
-                        let ns_prefix_sanitized = format!("mcp__{ns_sanitized}__");
-                        (ns, Some((ns_prefix, ns_prefix_sanitized)))
-                    }
-                });
+                let ns_filter = opts.namespace.as_deref().map(NamespaceMatcher::new);
 
                 let mut scored: Vec<(f64, usize)> = Vec::new();
 
                 for (idx, tool) in tool_defs_search.iter().enumerate() {
-                    if let Some((ns, ref prefixes)) = ns_filter {
-                        if let Some((ns_prefix, ns_prefix_sanitized)) = prefixes {
-                            let exact = tool.name == ns;
-                            if !exact
-                                && !tool.name.starts_with(ns_prefix)
-                                && !tool.name.starts_with(ns_prefix_sanitized)
-                                && !tool.name.starts_with(ns)
-                            {
-                                continue;
-                            }
-                        } else if tool.name.starts_with("mcp__") {
+                    if let Some(ref filter) = ns_filter {
+                        if !filter.matches(&tool.name) {
                             continue;
                         }
                     }
@@ -1285,26 +1315,12 @@ fn run_codemode_blocking(
         let host_describe_namespace = match rquickjs::Function::new(
             ctx.clone(),
             move |name: String| -> String {
-                let tools: Vec<String> = if name == "builtin" {
-                    resolved_ns
-                        .iter()
-                        .filter(|t| !t.name.starts_with("mcp__"))
-                        .map(|t| t.js_name.clone())
-                        .collect()
-                } else {
-                    let prefix = format!("mcp__{name}__");
-                    let sanitized = name.replace('-', "_");
-                    let prefix_sanitized = format!("mcp__{sanitized}__");
-                    resolved_ns
-                        .iter()
-                        .filter(|t| {
-                            t.name.starts_with(&prefix)
-                                || t.name.starts_with(&prefix_sanitized)
-                                || t.name == name
-                        })
-                        .map(|t| t.js_name.clone())
-                        .collect()
-                };
+                let matcher = NamespaceMatcher::new(&name);
+                let tools: Vec<String> = resolved_ns
+                    .iter()
+                    .filter(|t| matcher.matches(&t.name))
+                    .map(|t| t.js_name.clone())
+                    .collect();
 
                 if tools.is_empty() && name != "builtin" {
                     String::new()
@@ -1737,6 +1753,14 @@ fn finalize_codemode_value<'js>(
                 } else {
                     e.to_string()
                 };
+                if is_clean_exit(exited, &detail) {
+                    return CodemodeResult {
+                        ok: true,
+                        value: None,
+                        error: None,
+                        items: std::mem::take(&mut *lock_or_recover(items)),
+                    };
+                }
                 return CodemodeResult {
                     ok: false,
                     value: None,
@@ -1982,5 +2006,19 @@ mod tests {
             err.contains("exceeds maximum output size"),
             "unexpected error message: {err}"
         );
+    }
+
+    #[tokio::test]
+    async fn tojson_calling_exit_is_treated_as_clean_exit() {
+        let res = run_codemode(
+            "return { toJSON() { exit(); } };",
+            &[],
+            noop_executor(),
+            Arc::new(Mutex::new(HashMap::new())),
+            &CodemodeConfig::default(),
+            CancellationToken::new(),
+        )
+        .await;
+        assert!(res.ok, "toJSON calling exit() should succeed cleanly: {:?}", res.error);
     }
 }

@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use crate::types::{
     AssistantContentBlock, AssistantMessage, ImageContent, Message, Model, StopReason,
     TextContent, ToolResultContentBlock, ToolResultMessage, UserContent,
@@ -188,6 +188,7 @@ where
                 transformed.push(msg.clone());
             }
             Message::User(u) => {
+                tool_call_id_map.clear();
                 if !supports_images {
                     if let UserContent::Blocks(ref blocks) = u.content {
                         transformed.push(Message::User(UserMessage {
@@ -228,6 +229,7 @@ where
                 }));
             }
             Message::Assistant(assistant_msg) => {
+                tool_call_id_map.clear();
                 let is_same_model = assistant_msg.provider == model.provider
                     && assistant_msg.api == model.api
                     && assistant_msg.model == model.id;
@@ -284,7 +286,7 @@ where
                     }
                 }
 
-                if !is_same_model && transformed_content.is_empty() {
+                if transformed_content.is_empty() {
                     continue;
                 }
                 let mut assistant_out = assistant_msg.metadata_clone();
@@ -297,16 +299,22 @@ where
     // Second pass: insert synthetic empty tool results for orphaned tool calls
     let mut result = Vec::with_capacity(transformed.len());
     let mut pending_tool_calls: Vec<(String, String)> = Vec::new();
-    let mut existing_tool_result_ids: HashSet<String> = HashSet::new();
+    let mut expected_tool_result_counts: HashMap<String, usize> = HashMap::new();
+    let mut seen_tool_result_counts: HashMap<String, usize> = HashMap::new();
     let mut held_system_messages: Vec<Message> = Vec::new();
 
     let close_pending_tool_calls = |result: &mut Vec<Message>,
                                         pending_tool_calls: &mut Vec<(String, String)>,
-                                        existing_tool_result_ids: &mut HashSet<String>,
+                                        expected_tool_result_counts: &mut HashMap<String, usize>,
+                                        seen_tool_result_counts: &mut HashMap<String, usize>,
                                         held_system_messages: &mut Vec<Message>| {
         if !pending_tool_calls.is_empty() {
+            let mut emitted_missing: HashMap<String, usize> = HashMap::new();
             for (tc_id, tc_name) in pending_tool_calls.iter() {
-                if !existing_tool_result_ids.contains(tc_id) {
+                let seen = seen_tool_result_counts.get(tc_id).copied().unwrap_or(0);
+                let nth = emitted_missing.entry(tc_id.clone()).or_insert(0);
+                *nth += 1;
+                if *nth > seen {
                     result.push(Message::ToolResult(ToolResultMessage {
                         tool_call_id: tc_id.clone(),
                         tool_name: tc_name.clone(),
@@ -323,7 +331,8 @@ where
                 }
             }
             pending_tool_calls.clear();
-            existing_tool_result_ids.clear();
+            expected_tool_result_counts.clear();
+            seen_tool_result_counts.clear();
         }
         result.append(held_system_messages);
     };
@@ -334,7 +343,8 @@ where
                 close_pending_tool_calls(
                     &mut result,
                     &mut pending_tool_calls,
-                    &mut existing_tool_result_ids,
+                    &mut expected_tool_result_counts,
+                    &mut seen_tool_result_counts,
                     &mut held_system_messages,
                 );
 
@@ -348,24 +358,30 @@ where
                 for block in &assistant_msg.content {
                     if let AssistantContentBlock::ToolCall(tc) = block {
                         pending_tool_calls.push((tc.id.clone(), tc.name.clone()));
+                        *expected_tool_result_counts.entry(tc.id.clone()).or_insert(0) += 1;
                     }
                 }
                 if !pending_tool_calls.is_empty() {
-                    existing_tool_result_ids.clear();
+                    seen_tool_result_counts.clear();
                 }
 
                 result.push(Message::Assistant(assistant_msg));
             }
             Message::ToolResult(tr) => {
-                if !pending_tool_calls
-                    .iter()
-                    .any(|(tc_id, _)| tc_id == &tr.tool_call_id)
-                {
+                let expected = expected_tool_result_counts
+                    .get(&tr.tool_call_id)
+                    .copied()
+                    .unwrap_or(0);
+                if expected == 0 {
                     continue;
                 }
-                if !existing_tool_result_ids.insert(tr.tool_call_id.clone()) {
+                let seen = seen_tool_result_counts
+                    .entry(tr.tool_call_id.clone())
+                    .or_insert(0);
+                if *seen >= expected {
                     continue;
                 }
+                *seen += 1;
                 result.push(Message::ToolResult(tr));
             }
             Message::System(_) => {
@@ -379,7 +395,8 @@ where
                 close_pending_tool_calls(
                     &mut result,
                     &mut pending_tool_calls,
-                    &mut existing_tool_result_ids,
+                    &mut expected_tool_result_counts,
+                    &mut seen_tool_result_counts,
                     &mut held_system_messages,
                 );
                 result.push(msg);
@@ -390,7 +407,8 @@ where
     close_pending_tool_calls(
         &mut result,
         &mut pending_tool_calls,
-        &mut existing_tool_result_ids,
+        &mut expected_tool_result_counts,
+        &mut seen_tool_result_counts,
         &mut held_system_messages,
     );
 
@@ -1235,5 +1253,152 @@ mod tests {
         assert!(n1
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'));
+    }
+
+    #[test]
+    fn tool_call_id_map_does_not_leak_cross_model_mapping_into_later_same_model_turn() {
+        let target = make_test_model("claude-sonnet-4-5", "anthropic", "anthropic-messages", false);
+        let messages = vec![
+            Message::Assistant(AssistantMessage {
+                content: vec![AssistantContentBlock::ToolCall(ToolCall {
+                    id: "call_1".to_string(),
+                    name: "read".to_string(),
+                    arguments: serde_json::Map::new(),
+                    arguments_error: None,
+                    thought_signature: None,
+                })],
+                api: "openai-responses".to_string(),
+                provider: "openai".to_string(),
+                model: "gpt-5".to_string(),
+                response_id: None,
+                usage: Usage::default(),
+                stop_reason: StopReason::ToolUse,
+                error_message: None,
+                timestamp: 1,
+            }),
+            Message::ToolResult(ToolResultMessage {
+                tool_call_id: "call_1".to_string(),
+                tool_name: "read".to_string(),
+                content: vec![],
+                details: None,
+                is_error: false,
+                timestamp: 2,
+                duration_ms: None,
+                usage: None,
+            }),
+            Message::User(UserMessage {
+                content: UserContent::Text("next".to_string()),
+                timestamp: 3,
+            }),
+            Message::Assistant(AssistantMessage {
+                content: vec![AssistantContentBlock::ToolCall(ToolCall {
+                    id: "call_1".to_string(),
+                    name: "read".to_string(),
+                    arguments: serde_json::Map::new(),
+                    arguments_error: None,
+                    thought_signature: None,
+                })],
+                api: target.api.clone(),
+                provider: target.provider.clone(),
+                model: target.id.clone(),
+                response_id: None,
+                usage: Usage::default(),
+                stop_reason: StopReason::ToolUse,
+                error_message: None,
+                timestamp: 4,
+            }),
+            Message::ToolResult(ToolResultMessage {
+                tool_call_id: "call_1".to_string(),
+                tool_name: "read".to_string(),
+                content: vec![ToolResultContentBlock::Text(TextContent {
+                    text: "real output".to_string(),
+                    text_signature: None,
+                })],
+                details: None,
+                is_error: false,
+                timestamp: 5,
+                duration_ms: None,
+                usage: None,
+            }),
+        ];
+
+        let out = transform_messages(
+            &messages,
+            &target,
+            Some(|id: &str, _m: &Model, _a: &AssistantMessage| format!("{id}_norm")),
+        );
+        let tr2 = match &out[4] {
+            Message::ToolResult(tr) => tr,
+            other => panic!("expected ToolResult at index 4, got {other:?}"),
+        };
+        assert_eq!(tr2.tool_call_id, "call_1");
+        assert!(!tr2.is_error, "real tool result must not be replaced by synthetic error");
+        let text = tr2
+            .content
+            .iter()
+            .filter_map(|b| match b {
+                ToolResultContentBlock::Text(t) => Some(t.text.as_str()),
+                _ => None,
+            })
+            .collect::<String>();
+        assert_eq!(text, "real output");
+    }
+
+    #[test]
+    fn duplicate_tool_call_ids_keep_matching_count_and_strip_whitespace_thinking_only_assistant() {
+        let model = make_test_model("claude-sonnet-4.6", "anthropic", "anthropic-messages", true);
+        let tc = |id: &str| {
+            AssistantContentBlock::ToolCall(ToolCall {
+                id: id.to_string(),
+                name: "read".to_string(),
+                arguments: serde_json::Map::new(),
+                arguments_error: None,
+                thought_signature: None,
+            })
+        };
+        let tr = |id: &str, text: &str| {
+            Message::ToolResult(ToolResultMessage {
+                tool_call_id: id.to_string(),
+                tool_name: "read".to_string(),
+                content: vec![ToolResultContentBlock::Text(TextContent {
+                    text: text.to_string(),
+                    text_signature: None,
+                })],
+                details: None,
+                is_error: false,
+                timestamp: 2,
+                duration_ms: None,
+                usage: None,
+            })
+        };
+        let messages = vec![
+            Message::Assistant(make_assistant_message(
+                &model,
+                vec![AssistantContentBlock::Thinking(ThinkingContent {
+                    thinking: "   ".to_string(),
+                    thinking_signature: None,
+                    redacted: None,
+                })],
+                StopReason::Stop,
+            )),
+            Message::Assistant(make_assistant_message(
+                &model,
+                vec![tc("dup_id"), tc("dup_id")],
+                StopReason::ToolUse,
+            )),
+            tr("dup_id", "first"),
+            tr("dup_id", "second"),
+            tr("dup_id", "excess_third"),
+        ];
+        let out = transform_messages(
+            &messages,
+            &model,
+            None::<fn(&str, &Model, &AssistantMessage) -> String>,
+        );
+        // Empty whitespace-only thinking assistant dropped; 2 tool results kept, 3rd excess dropped.
+        assert_eq!(out.len(), 3, "{out:?}");
+        assert!(matches!(out[0], Message::Assistant(_)));
+        assert!(matches!(out[1], Message::ToolResult(ref tr) if matches!(&tr.content[0], ToolResultContentBlock::Text(t) if t.text == "first")));
+        assert!(matches!(out[2], Message::ToolResult(ref tr) if matches!(&tr.content[0], ToolResultContentBlock::Text(t) if t.text == "second")));
     }
 }

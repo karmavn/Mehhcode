@@ -286,21 +286,34 @@ impl Theme {
         Self::try_load(name_str).unwrap_or_else(|_| Self::from_name(name_str))
     }
 
-    fn theme_file_path(name: &str) -> Option<PathBuf> {
-        let home = std::env::var_os("USERPROFILE")
-            .filter(|s| !s.is_empty())
-            .or_else(|| std::env::var_os("HOME").filter(|s| !s.is_empty()))
-            .map(PathBuf::from)?;
+    fn theme_file_path_for_os(
+        name: &str,
+        is_windows: bool,
+        home: Option<&std::ffi::OsStr>,
+        userprofile: Option<&std::ffi::OsStr>,
+    ) -> Option<PathBuf> {
+        let non_empty = |v: Option<&std::ffi::OsStr>| v.filter(|s| !s.is_empty()).map(PathBuf::from);
+        let dir = if is_windows {
+            non_empty(userprofile).or_else(|| non_empty(home))?
+        } else {
+            non_empty(home).or_else(|| non_empty(userprofile))?
+        };
         let filename = if name.ends_with(".json") {
             name.to_string()
         } else {
             format!("{name}.json")
         };
-        Some(
-            home.join(".mehh")
-                .join("agent")
-                .join("themes")
-                .join(filename),
+        Some(dir.join(".mehh").join("agent").join("themes").join(filename))
+    }
+
+    fn theme_file_path(name: &str) -> Option<PathBuf> {
+        let home = std::env::var_os("HOME");
+        let userprofile = std::env::var_os("USERPROFILE");
+        Self::theme_file_path_for_os(
+            name,
+            cfg!(windows),
+            home.as_deref(),
+            userprofile.as_deref(),
         )
     }
 
@@ -557,5 +570,46 @@ mod tests {
         let _ = std::fs::remove_file(&p2);
         assert!(!t2.name.trim().is_empty());
         assert!(!t2.name.contains("only-osc"));
+    }
+
+    #[test]
+    fn theme_file_path_for_os_prefers_home_on_unix_and_userprofile_on_windows() {
+        use std::ffi::OsStr;
+        let unix_path = Theme::theme_file_path_for_os(
+            "custom",
+            false,
+            Some(OsStr::new("/home/alice")),
+            Some(OsStr::new("C:\\Users\\bob")),
+        );
+        assert_eq!(
+            unix_path,
+            Some(
+                PathBuf::from("/home/alice")
+                    .join(".mehh")
+                    .join("agent")
+                    .join("themes")
+                    .join("custom.json")
+            )
+        );
+        let win_path = Theme::theme_file_path_for_os(
+            "custom.json",
+            true,
+            Some(OsStr::new("/home/alice")),
+            Some(OsStr::new("C:\\Users\\bob")),
+        );
+        assert_eq!(
+            win_path,
+            Some(
+                PathBuf::from("C:\\Users\\bob")
+                    .join(".mehh")
+                    .join("agent")
+                    .join("themes")
+                    .join("custom.json")
+            )
+        );
+        assert_eq!(
+            Theme::theme_file_path_for_os("custom", true, None, Some(OsStr::new(""))),
+            None
+        );
     }
 }

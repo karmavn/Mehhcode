@@ -10,9 +10,9 @@ use tokio_util::sync::CancellationToken;
 use super::{apply_update_chunks, extract_patch_input, parse_patch, PatchHunk};
 use crate::core::context::{self, PathPolicy};
 use crate::core::fs::{
-    atomic_case_rename_with_bytes, atomic_write_checked, create_parent_dirs_with_rollback,
-    parse_inspected_targets, read_file_bounded, resolve_write_target, run_rollback, targets_match,
-    RollbackStep,
+    atomic_case_rename_with_bytes, atomic_write_checked, atomic_write_checked_with_permissions,
+    create_parent_dirs_with_rollback, parse_inspected_targets, read_file_bounded,
+    resolve_write_target_checked, run_rollback, targets_match, RollbackStep,
 };
 use crate::core::output::truncate_head;
 use crate::file_mutation_queue::{get_mutation_queue_key, with_file_mutation_queue_keys};
@@ -105,7 +105,6 @@ enum DeleteBytes {
 
 enum PreparedHunk {
     Add {
-        raw_path: String,
         queue_key: String,
         full_path: PathBuf,
         expected_target: PathBuf,
@@ -118,9 +117,9 @@ enum PreparedHunk {
         full_path: PathBuf,
         expected_target: PathBuf,
         orig_bytes: DeleteBytes,
+        orig_permissions: std::fs::Permissions,
     },
     Update {
-        raw_path: String,
         queue_key: String,
         full_path: PathBuf,
         expected_target: PathBuf,
@@ -130,7 +129,6 @@ enum PreparedHunk {
     },
     Move {
         raw_from: String,
-        raw_to: String,
         from_key: String,
         to_key: String,
         full_from: PathBuf,
@@ -138,6 +136,7 @@ enum PreparedHunk {
         expected_from: PathBuf,
         expected_to: PathBuf,
         is_case_only: bool,
+        from_permissions: std::fs::Permissions,
         orig_bytes: Vec<u8>,
         new_bytes: Vec<u8>,
         post_hash: [u8; 32],
@@ -258,7 +257,7 @@ async fn prepare_patch_hunks(
                 full_path,
                 contents,
             } => {
-                let current_target = resolve_write_target(&full_path).await;
+                let current_target = resolve_write_target_checked(&full_path).await?;
                 path_policy.validate(&current_target)?;
                 let expected_target =
                     validate_inspected_path(inspected_targets, &raw_path, &current_target)?;
@@ -270,7 +269,6 @@ async fn prepare_patch_hunks(
                 let new_bytes = contents.into_bytes();
                 let post_hash = sha256_bytes(&new_bytes);
                 prepared.push(PreparedHunk::Add {
-                    raw_path,
                     queue_key,
                     full_path,
                     expected_target,
@@ -282,7 +280,7 @@ async fn prepare_patch_hunks(
                 raw_path,
                 full_path,
             } => {
-                let current_target = resolve_write_target(&full_path).await;
+                let current_target = resolve_write_target_checked(&full_path).await?;
                 path_policy.validate(&current_target)?;
                 let expected_target =
                     validate_inspected_path(inspected_targets, &raw_path, &current_target)?;
@@ -326,6 +324,7 @@ async fn prepare_patch_hunks(
                     full_path,
                     expected_target,
                     orig_bytes,
+                    orig_permissions: meta.permissions(),
                 });
             }
             ResolvedHunk::Update {
@@ -333,7 +332,7 @@ async fn prepare_patch_hunks(
                 full_path,
                 chunks,
             } => {
-                let current_target = resolve_write_target(&full_path).await;
+                let current_target = resolve_write_target_checked(&full_path).await?;
                 path_policy.validate(&current_target)?;
                 let queue_key = get_mutation_queue_key(&current_target);
                 ensure_locked_key(locked_keys, &queue_key, &raw_path)?;
@@ -358,7 +357,6 @@ async fn prepare_patch_hunks(
                 let new_bytes = new_text.into_bytes();
                 let post_hash = sha256_bytes(&new_bytes);
                 prepared.push(PreparedHunk::Update {
-                    raw_path,
                     queue_key,
                     full_path,
                     expected_target,
@@ -374,8 +372,8 @@ async fn prepare_patch_hunks(
                 full_to,
                 chunks,
             } => {
-                let current_from = resolve_write_target(&full_from).await;
-                let current_to = resolve_write_target(&full_to).await;
+                let current_from = resolve_write_target_checked(&full_from).await?;
+                let current_to = resolve_write_target_checked(&full_to).await?;
                 path_policy.validate(&current_from)?;
                 path_policy.validate(&current_to)?;
                 let expected_from =
@@ -471,7 +469,6 @@ async fn prepare_patch_hunks(
                 let post_hash = sha256_bytes(&new_bytes);
                 prepared.push(PreparedHunk::Move {
                     raw_from,
-                    raw_to,
                     from_key,
                     to_key,
                     full_from,
@@ -479,6 +476,7 @@ async fn prepare_patch_hunks(
                     expected_from,
                     expected_to,
                     is_case_only,
+                    from_permissions: from_meta.permissions(),
                     orig_bytes,
                     new_bytes,
                     post_hash,
@@ -503,7 +501,7 @@ async fn remove_regular_file_checked(
             "Refusing to delete '{raw_label}': target is no longer a regular file"
         ));
     }
-    let current = resolve_write_target(full_path).await;
+    let current = resolve_write_target_checked(full_path).await?;
     if !targets_match(&current, expected_target) {
         return Err(format!(
             "Refusing to delete '{raw_label}': target changed before delete"
@@ -514,7 +512,13 @@ async fn remove_regular_file_checked(
         .map_err(|e| format!("Failed to delete '{raw_label}': {e}"))
 }
 
-async fn execute_patch_phase2(prepared: &[PreparedHunk]) -> Result<(), String> {
+#[derive(Debug)]
+struct Phase2Error {
+    message: String,
+    rollback_failed: bool,
+}
+
+async fn execute_patch_phase2(prepared: &[PreparedHunk]) -> Result<(), Phase2Error> {
     let mut rollback_log = Vec::new();
 
     let res: Result<(), String> = async {
@@ -546,17 +550,25 @@ async fn execute_patch_phase2(prepared: &[PreparedHunk]) -> Result<(), String> {
                         req: full_path.clone(),
                         expected_target: expected_target.clone(),
                         bytes: orig_bytes.clone(),
+                        permissions: None,
                     });
                 }
                 PreparedHunk::Move {
                     full_to,
                     expected_to,
+                    from_permissions,
                     new_bytes,
                     is_case_only: false,
                     ..
                 } => {
                     create_parent_dirs_with_rollback(full_to, &mut rollback_log).await?;
-                    atomic_write_checked(full_to, expected_to, new_bytes).await?;
+                    atomic_write_checked_with_permissions(
+                        full_to,
+                        expected_to,
+                        new_bytes,
+                        Some(from_permissions.clone()),
+                    )
+                    .await?;
                     rollback_log.push(RollbackStep::RemoveCreatedFile {
                         req: full_to.clone(),
                         expected_target: expected_to.clone(),
@@ -608,6 +620,7 @@ async fn execute_patch_phase2(prepared: &[PreparedHunk]) -> Result<(), String> {
                     full_path,
                     expected_target,
                     orig_bytes: DeleteBytes::Present(bytes),
+                    orig_permissions,
                     ..
                 } => {
                     remove_regular_file_checked(full_path, expected_target, raw_path).await?;
@@ -615,6 +628,7 @@ async fn execute_patch_phase2(prepared: &[PreparedHunk]) -> Result<(), String> {
                         req: full_path.clone(),
                         expected_target: expected_target.clone(),
                         bytes: bytes.clone(),
+                        permissions: Some(orig_permissions.clone()),
                     });
                 }
                 PreparedHunk::Move {
@@ -622,6 +636,7 @@ async fn execute_patch_phase2(prepared: &[PreparedHunk]) -> Result<(), String> {
                     full_from,
                     expected_from,
                     is_case_only: false,
+                    from_permissions,
                     orig_bytes,
                     ..
                 } => {
@@ -630,6 +645,7 @@ async fn execute_patch_phase2(prepared: &[PreparedHunk]) -> Result<(), String> {
                         req: full_from.clone(),
                         expected_target: expected_from.clone(),
                         bytes: orig_bytes.clone(),
+                        permissions: Some(from_permissions.clone()),
                     });
                 }
                 PreparedHunk::Add { .. }
@@ -665,9 +681,33 @@ async fn execute_patch_phase2(prepared: &[PreparedHunk]) -> Result<(), String> {
 
     if let Err(err) = res {
         if let Some(rb_err) = run_rollback(rollback_log).await {
-            return Err(format!("{err}; rollback also failed: {rb_err}"));
+            return Err(Phase2Error {
+                message: format!("{err}; rollback also failed: {rb_err}"),
+                rollback_failed: true,
+            });
         }
-        return Err(err);
+        return Err(Phase2Error {
+            message: err,
+            rollback_failed: false,
+        });
+    }
+    Ok(())
+}
+
+async fn execute_patch_phase2_with_undo_guard(
+    prepared: &[PreparedHunk],
+    undo_store: Option<&crate::EditUndoStore>,
+    touched_keys: &[String],
+) -> Result<(), String> {
+    if let Err(err) = execute_patch_phase2(prepared).await {
+        if err.rollback_failed {
+            if let Some(store) = undo_store {
+                for key in touched_keys {
+                    store.invalidate_file_with_key(key);
+                }
+            }
+        }
+        return Err(err.message);
     }
     Ok(())
 }
@@ -717,6 +757,7 @@ async fn build_patch_diff(inputs: Vec<DiffInput>) -> Result<String, tokio::task:
 }
 
 fn collect_outputs_and_undo_ops(
+    cwd: &Path,
     prepared: Vec<PreparedHunk>,
     record_undo: bool,
     undo_unavailable: &mut bool,
@@ -734,15 +775,16 @@ fn collect_outputs_and_undo_ops(
     for item in prepared {
         match item {
             PreparedHunk::Add {
-                raw_path,
                 queue_key,
                 full_path,
                 expected_target,
                 new_bytes,
                 post_hash,
+                ..
             } => {
-                summary_lines.push(format!("A {raw_path}"));
-                files_json.push(json!({ "op": "add", "path": raw_path }));
+                let disp = context::display_relative_path(&full_path, cwd);
+                summary_lines.push(format!("A {disp}"));
+                files_json.push(json!({ "op": "add", "path": disp }));
                 let oversized = new_bytes.len() > MAX_TOTAL_UNDO_BYTES;
                 if record_undo && !*undo_unavailable {
                     undo_ops.push(UndoOp::DeleteCreated {
@@ -754,22 +796,23 @@ fn collect_outputs_and_undo_ops(
                 }
                 diff_inputs.push(DiffInput {
                     kind: "A",
-                    header_old: raw_path.clone(),
-                    header_new: raw_path,
+                    header_old: disp.clone(),
+                    header_new: disp,
                     orig: None,
                     new: (!oversized).then_some(new_bytes),
                     oversized,
                 });
             }
             PreparedHunk::Delete {
-                raw_path,
                 queue_key,
                 full_path,
                 expected_target,
                 orig_bytes,
+                ..
             } => {
-                summary_lines.push(format!("D {raw_path}"));
-                files_json.push(json!({ "op": "delete", "path": raw_path }));
+                let disp = context::display_relative_path(&full_path, cwd);
+                summary_lines.push(format!("D {disp}"));
+                files_json.push(json!({ "op": "delete", "path": disp }));
                 match orig_bytes {
                     DeleteBytes::Present(bytes) => {
                         if record_undo && !*undo_unavailable {
@@ -787,8 +830,8 @@ fn collect_outputs_and_undo_ops(
                         }
                         diff_inputs.push(DiffInput {
                             kind: "D",
-                            header_old: raw_path.clone(),
-                            header_new: raw_path,
+                            header_old: disp.clone(),
+                            header_new: disp,
                             orig: Some(bytes),
                             new: None,
                             oversized: false,
@@ -800,8 +843,8 @@ fn collect_outputs_and_undo_ops(
                         }
                         diff_inputs.push(DiffInput {
                             kind: "D",
-                            header_old: raw_path.clone(),
-                            header_new: raw_path,
+                            header_old: disp.clone(),
+                            header_new: disp,
                             orig: None,
                             new: None,
                             oversized: true,
@@ -810,16 +853,17 @@ fn collect_outputs_and_undo_ops(
                 }
             }
             PreparedHunk::Update {
-                raw_path,
                 queue_key,
                 full_path,
                 expected_target,
                 orig_bytes,
                 new_bytes,
                 post_hash,
+                ..
             } => {
-                summary_lines.push(format!("M {raw_path}"));
-                files_json.push(json!({ "op": "update", "path": raw_path }));
+                let disp = context::display_relative_path(&full_path, cwd);
+                summary_lines.push(format!("M {disp}"));
+                files_json.push(json!({ "op": "update", "path": disp }));
                 let oversized = orig_bytes.len() > MAX_TOTAL_UNDO_BYTES
                     || new_bytes.len() > MAX_TOTAL_UNDO_BYTES;
                 if record_undo && !*undo_unavailable {
@@ -837,16 +881,14 @@ fn collect_outputs_and_undo_ops(
                 }
                 diff_inputs.push(DiffInput {
                     kind: "M",
-                    header_old: raw_path.clone(),
-                    header_new: raw_path,
+                    header_old: disp.clone(),
+                    header_new: disp,
                     orig: (!oversized).then_some(orig_bytes),
                     new: (!oversized).then_some(new_bytes),
                     oversized,
                 });
             }
             PreparedHunk::Move {
-                raw_from,
-                raw_to,
                 from_key,
                 to_key,
                 full_from,
@@ -858,8 +900,10 @@ fn collect_outputs_and_undo_ops(
                 post_hash,
                 ..
             } => {
-                summary_lines.push(format!("R {raw_from} -> {raw_to}"));
-                files_json.push(json!({ "op": "move", "from": raw_from, "path": raw_to }));
+                let disp_from = context::display_relative_path(&full_from, cwd);
+                let disp_to = context::display_relative_path(&full_to, cwd);
+                summary_lines.push(format!("R {disp_from} -> {disp_to}"));
+                files_json.push(json!({ "op": "move", "from": disp_from, "path": disp_to }));
                 let oversized = orig_bytes.len() > MAX_TOTAL_UNDO_BYTES
                     || new_bytes.len() > MAX_TOTAL_UNDO_BYTES;
                 if record_undo && !*undo_unavailable {
@@ -880,8 +924,8 @@ fn collect_outputs_and_undo_ops(
                 }
                 diff_inputs.push(DiffInput {
                     kind: "R",
-                    header_old: raw_from,
-                    header_new: raw_to,
+                    header_old: disp_from,
+                    header_new: disp_to,
                     orig: (!oversized).then_some(orig_bytes),
                     new: (!oversized).then_some(new_bytes),
                     oversized,
@@ -967,7 +1011,7 @@ impl AgentTool for ApplyPatchTool {
                     chunks,
                 } => {
                     let full_path = self.resolve_path(&path)?;
-                    let lock_target = resolve_write_target(&full_path).await;
+                    let lock_target = resolve_write_target_checked(&full_path).await?;
                     self.path_policy.validate(&lock_target)?;
                     lock_paths.push(lock_target);
                     resolved.push(ResolvedHunk::Update {
@@ -1017,11 +1061,12 @@ impl AgentTool for ApplyPatchTool {
                 return Err("Tool execution cancelled".to_string());
             }
 
-            execute_patch_phase2(&prepared).await?;
+            execute_patch_phase2_with_undo_guard(&prepared, undo_store.as_deref(), &touched_keys)
+                .await?;
 
             let file_count = prepared.len();
             let (summary_lines, files_json, undo_ops, diff_inputs) =
-                collect_outputs_and_undo_ops(prepared, record_undo, &mut undo_unavailable);
+                collect_outputs_and_undo_ops(&self.cwd, prepared, record_undo, &mut undo_unavailable);
 
             let unit = if file_count == 1 { "file" } else { "files" };
             if let Some(store) = undo_store.as_ref() {
@@ -1871,6 +1916,8 @@ mod tests {
         let missing_path = dir.path().join("missing.txt");
         std::fs::write(&from_path, b"fn old() {}\n").unwrap();
 
+        let huge_perms = std::fs::metadata(&huge_path).unwrap().permissions();
+        let from_perms = std::fs::metadata(&from_path).unwrap().permissions();
         let prepared = vec![
             PreparedHunk::Delete {
                 raw_path: "huge.bin".to_string(),
@@ -1878,10 +1925,10 @@ mod tests {
                 full_path: huge_path.clone(),
                 expected_target: context::canonicalize_lossy(&huge_path),
                 orig_bytes: DeleteBytes::PresentOversized,
+                orig_permissions: huge_perms.clone(),
             },
             PreparedHunk::Move {
                 raw_from: "case_dir/foo.rs".to_string(),
-                raw_to: "case_dir/Foo.rs".to_string(),
                 from_key: get_mutation_queue_key(&from_path),
                 to_key: get_mutation_queue_key(&to_path),
                 full_from: from_path.clone(),
@@ -1889,6 +1936,7 @@ mod tests {
                 expected_from: context::canonicalize_lossy(&from_path),
                 expected_to: context::canonicalize_lossy(&to_path),
                 is_case_only: true,
+                from_permissions: from_perms,
                 orig_bytes: b"fn old() {}\n".to_vec(),
                 new_bytes: b"fn renamed() {}\n".to_vec(),
                 post_hash: sha256_bytes(b"fn renamed() {}\n"),
@@ -1899,13 +1947,15 @@ mod tests {
                 full_path: missing_path.clone(),
                 expected_target: context::canonicalize_lossy(&missing_path),
                 orig_bytes: DeleteBytes::Present(b"x".to_vec()),
+                orig_permissions: huge_perms.clone(),
             },
         ];
 
         let err = execute_patch_phase2(&prepared)
             .await
             .expect_err("missing.txt delete must fail Phase 2");
-        assert!(err.contains("missing.txt"), "unexpected error: {err}");
+        assert!(!err.rollback_failed);
+        assert!(err.message.contains("missing.txt"), "unexpected error: {:?}", err);
         assert!(
             huge_path.exists(),
             "oversized delete must NOT run before restorable delete failure"
@@ -1923,5 +1973,109 @@ mod tests {
             "CaseRenameBack rollback must restore exact original filename casing"
         );
         assert_eq!(std::fs::read(&from_path).unwrap(), b"fn old() {}\n");
+
+        // 3. When an un-rollbackable PresentOversized step runs before a failing step,
+        //    execute_patch_phase2_with_undo_guard must invalidate touched keys in EditUndoStore.
+        let seeded_path = dir.path().join("seeded.txt");
+        let seeded_key = get_mutation_queue_key(&seeded_path);
+        std::fs::write(&seeded_path, b"new").unwrap();
+        let seeded_snap = crate::FileSnapshot::Existed {
+            bytes: b"old".to_vec(),
+            timestamp_ms: 0,
+            target: context::canonicalize_lossy(&seeded_path),
+        };
+        assert!(store.push_snapshot(&seeded_path, seeded_snap));
+        assert!(store.has_snapshot(&seeded_path));
+
+        let unrollbackable_prepared = vec![
+            PreparedHunk::Delete {
+                raw_path: "huge.bin".to_string(),
+                queue_key: get_mutation_queue_key(&huge_path),
+                full_path: huge_path.clone(),
+                expected_target: context::canonicalize_lossy(&huge_path),
+                orig_bytes: DeleteBytes::PresentOversized,
+                orig_permissions: huge_perms.clone(),
+            },
+            PreparedHunk::Delete {
+                raw_path: "missing.txt".to_string(),
+                queue_key: get_mutation_queue_key(&missing_path),
+                full_path: missing_path.clone(),
+                expected_target: context::canonicalize_lossy(&missing_path),
+                orig_bytes: DeleteBytes::PresentOversized,
+                orig_permissions: huge_perms,
+            },
+        ];
+        let touched = vec![seeded_key.clone()];
+        let guard_err =
+            execute_patch_phase2_with_undo_guard(&unrollbackable_prepared, Some(&store), &touched)
+                .await
+                .expect_err("un-rollbackable Phase 2 failure must return Err");
+        assert!(guard_err.contains("rollback also failed"), "got: {guard_err}");
+        assert!(
+            !store.has_snapshot(&seeded_path),
+            "stale undo snapshots for touched keys must be invalidated on rollback failure"
+        );
+    }
+
+    #[tokio::test]
+    async fn apply_patch_normalizes_details_files_with_display_relative_path() {
+        let dir = crate::TempTestDir::new("apply_patch_rel_details");
+        let sub = dir.path().join("src");
+        std::fs::create_dir_all(&sub).unwrap();
+        let file_path = sub.join("lib.rs");
+        std::fs::write(&file_path, "pub fn x() {}\n").unwrap();
+
+        let abs_str = file_path.to_string_lossy().into_owned();
+        let patch = format!(
+            "*** Begin Patch\n*** Update File: {abs_str}\n@@\n-pub fn x() {{}}\n+pub fn y() {{}}\n*** End Patch\n"
+        );
+        let tool = ApplyPatchTool::new(dir.path().to_path_buf());
+        let res = tool
+            .execute(
+                "rel1",
+                json!({ "patch": patch }).as_object().unwrap().clone(),
+                CancellationToken::new(),
+                None,
+            )
+            .await
+            .unwrap();
+        let files = res
+            .details
+            .as_ref()
+            .and_then(|d| d.get("files"))
+            .and_then(|v| v.as_array())
+            .unwrap();
+        assert_eq!(files[0]["path"], "src/lib.rs");
+    }
+
+    #[tokio::test]
+    async fn cross_path_move_and_rollback_preserve_permissions() {
+        let dir = crate::TempTestDir::new("apply_patch_move_perms");
+        let src = dir.path().join("src_exec.sh");
+        let dst = dir.path().join("dst_exec.sh");
+        std::fs::write(&src, "hello\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&src, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let tool = ApplyPatchTool::new(dir.path().to_path_buf());
+        let patch = "*** Begin Patch\n*** Update File: src_exec.sh\n*** Move to: dst_exec.sh\n@@\n-hello\n+world\n*** End Patch\n";
+        tool.execute(
+            "mv_perms",
+            json!({ "patch": patch }).as_object().unwrap().clone(),
+            CancellationToken::new(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(dst.exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&dst).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o755, "cross-path move must preserve executable mode");
+        }
     }
 }

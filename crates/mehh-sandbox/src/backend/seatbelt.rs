@@ -116,6 +116,10 @@ pub(crate) fn seatbelt_profile(plan: &SandboxPlan, prepared: &PreparedSandbox) -
            (global-name \"com.apple.SystemConfiguration.DNSConfiguration\"))\n\
          (allow file-read-metadata)\n\
          (allow file-read* (literal \"/tmp\") (literal \"/etc\") (literal \"/var\"))\n\
+         (allow file-read* (subpath \"/private/var/select\") \
+           (literal \"/private/var/db/xcode_select_link\") \
+           (subpath \"/private/var/db/timezone\") \
+           (literal \"/private/var/run/resolv.conf\"))\n\
          (allow file-read* (subpath \"/usr\") (subpath \"/System\") \
          (subpath \"/bin\") (subpath \"/sbin\") (subpath \"/dev\") \
          (subpath \"/Library\") (subpath \"/Applications\") (subpath \"/nix\") \

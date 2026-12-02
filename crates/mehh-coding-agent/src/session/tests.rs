@@ -1145,3 +1145,161 @@ fn append_entries_chains_parent_ids_and_is_atomic_on_error() {
     assert_eq!(failing.entries().len(), 3);
     assert_eq!(failing.leaf_id(), Some(ids[2].as_str()));
 }
+
+#[test]
+fn i9_1_i9_4_i10_6_m10_1_session_integrity_and_roundtrips() {
+    // [M10.1] Timezone offsets and malformed suffixes.
+    assert_eq!(
+        parse_iso8601_or_now("2026-11-12T13:17:17.000+02:00"),
+        parse_iso8601_or_now("2026-11-12T11:17:17.000Z"),
+        "+02:00 offset must convert cleanly to UTC epoch ms"
+    );
+    assert_eq!(
+        parse_iso8601_or_now("1970-01-01T00:00:00z"),
+        0,
+        "lowercase z suffix must be accepted"
+    );
+    assert!(
+        parse_iso8601_or_now("1970-01-01T00:00:00:99Z") > 1_000_000_000_000,
+        "trailing extra colon segment must fall back to now_ms()"
+    );
+
+    // [I10.6] ContextEditableContent JSON roundtrip preserves multi-block Assistant signatures and empty vec.
+    let edited = ContextEditableContent::Assistant(vec![
+        mehh_ai::AssistantContentBlock::Text(mehh_ai::TextContent {
+            text: "part 1".to_string(),
+            text_signature: Some("sig-1".to_string()),
+        }),
+        mehh_ai::AssistantContentBlock::Text(mehh_ai::TextContent {
+            text: "part 2".to_string(),
+            text_signature: None,
+        }),
+    ]);
+    let decoded: ContextEditableContent =
+        serde_json::from_str(&serde_json::to_string(&edited).unwrap()).unwrap();
+    let roundtripped = decoded.to_assistant_content();
+    assert_eq!(roundtripped.len(), 2);
+    match &roundtripped[0] {
+        mehh_ai::AssistantContentBlock::Text(t) => {
+            assert_eq!(t.text, "part 1");
+            assert_eq!(t.text_signature.as_deref(), Some("sig-1"));
+        }
+        other => panic!("expected text block, got {other:?}"),
+    }
+    let empty_decoded: ContextEditableContent =
+        serde_json::from_str(&serde_json::to_string(&ContextEditableContent::Assistant(Vec::new())).unwrap())
+            .unwrap();
+    assert!(empty_decoded.to_assistant_content().is_empty());
+
+    // [I9.1b] Orphaned ToolResult must be stripped even with zero ContextEdit entries.
+    let mut sm_orphan = SessionManager::in_memory(std::path::Path::new("."));
+    sm_orphan
+        .append_message(Message::User(UserMessage {
+            content: UserContent::Text("hi".into()),
+            timestamp: 1,
+        }))
+        .unwrap();
+    sm_orphan
+        .append_message(Message::ToolResult(mehh_ai::ToolResultMessage {
+            tool_call_id: "missing-call".into(),
+            tool_name: "read".into(),
+            content: vec![],
+            details: None,
+            is_error: false,
+            duration_ms: None,
+            usage: None,
+            timestamp: 2,
+        }))
+        .unwrap();
+    let built = sm_orphan.build_context_messages();
+    assert_eq!(
+        built.len(),
+        1,
+        "orphaned ToolResult must be pruned even without ContextEdits: {built:?}"
+    );
+
+    // [I9.4b & c] fork_at/clone_at_leaf keep same directory (or in-memory), new_session clears parent_session.
+    let _env_lock = crate::ENV_MUTEX.blocking_lock();
+    let dir = crate::TempTestDir::new("i9_4_session_fork");
+    let home = dir.path().join("home");
+    let custom_dir = home.join("custom_sessions");
+    create_dir_all(&custom_dir).unwrap();
+    let _home_guard = crate::HomeGuard::enter(&home, &_env_lock);
+
+    let mut sm = SessionManager::open_file(custom_dir.join("base.jsonl"), &home).unwrap();
+    sm.append_message(Message::User(UserMessage {
+        content: UserContent::Text("u1".into()),
+        timestamp: 10,
+    }))
+    .unwrap();
+    let mut forked = sm.fork_at(None).unwrap();
+    assert_eq!(
+        forked.file_path().and_then(|p| p.parent()),
+        Some(custom_dir.as_path()),
+        "fork_at must write into the session's own directory, not ~/.mehh/sessions"
+    );
+    let cloned = sm.clone_at_leaf().unwrap();
+    assert_eq!(
+        cloned.file_path().and_then(|p| p.parent()),
+        Some(custom_dir.as_path()),
+        "clone_at_leaf must write into the session's own directory"
+    );
+
+    assert!(forked.header().parent_session.is_some());
+    forked.new_session().unwrap();
+    assert_eq!(
+        forked.header().parent_session,
+        None,
+        "new_session after fork must clear parent_session"
+    );
+
+    let mem_sm = SessionManager::in_memory(&home);
+    assert_eq!(mem_sm.fork_at(None).unwrap().file_path(), None);
+    assert_eq!(mem_sm.clone_at_leaf().unwrap().file_path(), None);
+}
+
+#[test]
+fn wave4a_list_sessions_resolves_branched_name_and_guards_iso_year_overflow() {
+    let _env_lock = crate::ENV_MUTEX.blocking_lock();
+    let dir = crate::TempTestDir::new("wave4a_session_branch_name");
+    let home = dir.path().join("home");
+    let ws = home.join("ws");
+    create_dir_all(&ws).unwrap();
+    let _home_guard = crate::HomeGuard::enter(&home, &_env_lock);
+
+    let mut sm = SessionManager::create_default_file(&ws).unwrap();
+    let root = sm
+        .append_message(Message::User(UserMessage {
+            content: UserContent::Text("root prompt".into()),
+            timestamp: 10,
+        }))
+        .unwrap();
+    sm.append_entry(SessionEntryKind::SessionInfo {
+        name: Some("Abandoned Branch Name".to_string()),
+    })
+    .unwrap();
+    sm.branch_from(&root).unwrap();
+    sm.append_message(Message::User(UserMessage {
+        content: UserContent::Text("active branch msg".into()),
+        timestamp: 20,
+    }))
+    .unwrap();
+
+    let listed = list_sessions(&ws).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(
+        listed[0].name, None,
+        "list_sessions must ignore SessionInfo on abandoned branch"
+    );
+
+    sm.append_entry(SessionEntryKind::SessionInfo {
+        name: Some("Active Branch Name".to_string()),
+    })
+    .unwrap();
+    let listed2 = list_sessions(&ws).unwrap();
+    assert_eq!(listed2[0].name.as_deref(), Some("Active Branch Name"));
+
+    // Extreme year must fall back cleanly instead of overflowing i64 arithmetic.
+    let parsed_extreme = parse_iso8601_or_now("9999999999999-01-01T00:00:00Z");
+    assert!(parsed_extreme > 0);
+}

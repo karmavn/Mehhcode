@@ -1,6 +1,5 @@
 //! Google Generative AI API client, request builder, and SSE event processing.
 
-use std::collections::HashMap;
 use futures::StreamExt;
 
 use crate::oauth::redact_error_body_with_limit;
@@ -37,36 +36,8 @@ impl Default for GoogleProvider {
     }
 }
 
-fn non_empty_trimmed(val: Option<&str>) -> Option<String> {
-    val.map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-}
+use crate::http_safety::{insert_custom_headers, non_empty_env, non_empty_trimmed};
 
-fn non_empty_env(name: &str) -> Option<String> {
-    std::env::var(name)
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-}
-
-fn insert_custom_headers(
-    header_map: &mut reqwest::header::HeaderMap,
-    headers: Option<&HashMap<String, String>>,
-) -> Result<(), String> {
-    if let Some(map) = headers {
-        for (k, v) in map {
-            let name = reqwest::header::HeaderName::from_bytes(k.as_bytes())
-                .map_err(|e| format!("Invalid header name '{k}': {e}"))?;
-            let value = reqwest::header::HeaderValue::from_str(v)
-                .map_err(|e| format!("Invalid header value for '{k}': {e}"))?;
-            header_map.insert(name, value);
-        }
-    }
-    Ok(())
-}
-
-#[async_trait::async_trait]
 impl LlmProvider for GoogleProvider {
     fn stream(
         &self,
@@ -114,13 +85,19 @@ impl LlmProvider for GoogleProvider {
                 }
             };
 
-            let api_key = if model.api == "google-vertex" {
-                non_empty_trimmed(options.api_key.as_deref())
-                    .or_else(|| non_empty_env("GOOGLE_CLOUD_API_KEY"))
+            let (api_key, is_vertex_api_key) = if model.api == "google-vertex" {
+                if let Some(opt_key) = non_empty_trimmed(options.api_key.as_deref()) {
+                    let is_api_key = opt_key.starts_with("AIza") || opt_key.starts_with("AQ.");
+                    (Some(opt_key), is_api_key)
+                } else {
+                    (non_empty_env("GOOGLE_CLOUD_API_KEY"), true)
+                }
             } else {
-                non_empty_trimmed(options.api_key.as_deref())
+                (non_empty_trimmed(options.api_key.as_deref()), false)
             };
-            let secrets_owned: Vec<String> = api_key.clone().into_iter().collect();
+            let mut secrets_owned: Vec<String> = api_key.clone().into_iter().collect();
+            crate::retry::collect_header_secrets(&mut secrets_owned, model.headers.as_ref());
+            crate::retry::collect_header_secrets(&mut secrets_owned, options.headers.as_ref());
             let secret_refs: Vec<&str> = secrets_owned.iter().map(String::as_str).collect();
 
             let mut header_map = reqwest::header::HeaderMap::new();
@@ -129,7 +106,7 @@ impl LlmProvider for GoogleProvider {
                 reqwest::header::HeaderValue::from_static("application/json"),
             );
             if let Some(ref key) = api_key {
-                let (h_name, h_val_res) = if model.api == "google-vertex" {
+                let (h_name, h_val_res) = if model.api == "google-vertex" && !is_vertex_api_key {
                     (
                         reqwest::header::AUTHORIZATION,
                         reqwest::header::HeaderValue::from_str(&format!("Bearer {key}")),
@@ -280,8 +257,12 @@ impl LlmProvider for GoogleProvider {
 }
 
 fn ensure_alt_sse(raw_url: &str) -> anyhow::Result<String> {
-    let mut url = reqwest::Url::parse(raw_url.trim())
-        .map_err(|e| anyhow::anyhow!("Invalid Google endpoint URL '{raw_url}': {e}"))?;
+    let mut url = reqwest::Url::parse(raw_url.trim()).map_err(|e| {
+        anyhow::anyhow!(
+            "Invalid Google endpoint URL '{}': {e}",
+            crate::http_safety::sanitize_url_for_error(raw_url)
+        )
+    })?;
     if url.scheme() != "http" && url.scheme() != "https" {
         anyhow::bail!("Unsupported scheme '{}' in Google endpoint URL", url.scheme());
     }
@@ -308,6 +289,9 @@ fn validate_gcp_location(location: &str) -> anyhow::Result<()> {
 
 fn validate_gcp_project(project: &str) -> anyhow::Result<()> {
     if project.is_empty()
+        || project == "."
+        || project.starts_with('.')
+        || project.ends_with('.')
         || project.contains("..")
         || !project
             .chars()
@@ -331,7 +315,11 @@ fn resolve_google_base_with_path(trimmed_base: &str, suffix_path: &str) -> anyho
 
 /// Resolves and validates the endpoint URL for Google Generative AI or Google Vertex AI.
 pub fn try_resolve_google_endpoint(model: &Model) -> anyhow::Result<String> {
-    let encoded_model = crate::oauth::percent_encode(&model.id);
+    let trimmed_id = model.id.trim();
+    if trimmed_id.is_empty() {
+        anyhow::bail!("Google model ID must not be empty");
+    }
+    let encoded_model = crate::oauth::percent_encode(trimmed_id);
     let trimmed_base = model.base_url.trim();
 
     if model.api == "google-vertex" {
@@ -361,6 +349,47 @@ pub fn try_resolve_google_endpoint(model: &Model) -> anyhow::Result<String> {
                 "https://{host}/v1/projects/{project}/locations/{location}/publishers/google/models/{encoded_model}:streamGenerateContent?alt=sse"
             ))
         } else {
+            if let Ok(mut parsed) = reqwest::Url::parse(trimmed_base) {
+                let is_vertex_root = parsed
+                    .host_str()
+                    .is_some_and(|h| {
+                        h.eq_ignore_ascii_case("aiplatform.googleapis.com")
+                            || h.to_ascii_lowercase().ends_with("-aiplatform.googleapis.com")
+                    })
+                    && !parsed.path().contains("/projects/");
+                if is_vertex_root {
+                    if !matches!(parsed.scheme(), "http" | "https") {
+                        anyhow::bail!("Unsupported scheme '{}' in Google endpoint URL", parsed.scheme());
+                    }
+                    let host_lower = parsed.host_str().unwrap_or_default().to_ascii_lowercase();
+                    let host_location = if host_lower == "aiplatform.googleapis.com" {
+                        Some("global".to_string())
+                    } else {
+                        host_lower
+                            .strip_suffix("-aiplatform.googleapis.com")
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                    };
+                    let location = host_location
+                        .or_else(|| non_empty_env("GOOGLE_CLOUD_LOCATION"))
+                        .unwrap_or_else(|| "us-central1".to_string());
+                    validate_gcp_location(&location)?;
+                    let project = non_empty_env("GOOGLE_CLOUD_PROJECT")
+                        .or_else(|| non_empty_env("GCLOUD_PROJECT"))
+                        .ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "Google Vertex AI project is not configured: set GOOGLE_CLOUD_PROJECT or GCLOUD_PROJECT"
+                            )
+                        })?;
+                    validate_gcp_project(&project)?;
+                    let base_path = parsed.path().trim_end_matches('/');
+                    let ver_path = if base_path.is_empty() { "/v1" } else { base_path };
+                    parsed.set_path(&format!(
+                        "{ver_path}/projects/{project}/locations/{location}/publishers/google/models/{encoded_model}:streamGenerateContent"
+                    ));
+                    return ensure_alt_sse(parsed.as_str());
+                }
+            }
             resolve_google_base_with_path(
                 trimmed_base,
                 &format!("publishers/google/models/{encoded_model}:streamGenerateContent"),
@@ -387,7 +416,7 @@ pub fn resolve_google_endpoint(model: &Model) -> String {
 }
 
 fn get_gemini_major_version(model_id: &str) -> Option<u32> {
-    let lower = model_id.to_lowercase();
+    let lower = crate::model_discovery::bare_gemini_id(model_id);
     let prefix = if let Some(stripped) = lower.strip_prefix("gemini-live-") {
         stripped
     } else {
@@ -398,9 +427,10 @@ fn get_gemini_major_version(model_id: &str) -> Option<u32> {
 }
 
 pub fn requires_tool_call_id(model_id: &str) -> bool {
-    model_id.starts_with("claude-")
-        || model_id.starts_with("gpt-oss-")
-        || get_gemini_major_version(model_id).map(|v| v >= 3).unwrap_or(false)
+    let bare = crate::model_discovery::bare_gemini_id(model_id);
+    bare.starts_with("claude-")
+        || bare.starts_with("gpt-oss-")
+        || get_gemini_major_version(&bare).map(|v| v >= 3).unwrap_or(false)
 }
 
 fn normalize_google_tool_call_id(id: &str, model: &Model) -> String {
@@ -410,31 +440,100 @@ fn normalize_google_tool_call_id(id: &str, model: &Model) -> String {
     crate::transform_messages::sanitize_and_cap_tool_call_id(id, 64)
 }
 
-/// Strips JSON Schema keywords Gemini rejects from a tool parameter schema.
+/// Resolves local `#/$defs/...` and `#/definitions/...` JSON Schema references and strips keywords Gemini rejects.
 fn gemini_tool_parameters(value: &serde_json::Value, is_property_map: bool) -> serde_json::Value {
-    match value {
-        serde_json::Value::Object(map) => {
-            let mut out = serde_json::Map::new();
-            for (k, v) in map {
-                if !is_property_map
-                    && matches!(
-                        k.as_str(),
-                        "$schema" | "additionalProperties" | "default" | "$defs" | "definitions"
-                    )
-                {
-                    continue;
+    fn collect_defs(
+        root: &serde_json::Value,
+    ) -> std::collections::HashMap<String, &serde_json::Value> {
+        let mut defs = std::collections::HashMap::new();
+        for (bucket, prefix) in [("$defs", "#/$defs/"), ("definitions", "#/definitions/")] {
+            if let Some(obj) = root.get(bucket).and_then(|v| v.as_object()) {
+                for (k, v) in obj {
+                    defs.insert(format!("{prefix}{k}"), v);
                 }
-                let child_is_property_map = !is_property_map
-                    && (k == "properties" || k == "patternProperties");
-                out.insert(k.clone(), gemini_tool_parameters(v, child_is_property_map));
             }
-            serde_json::Value::Object(out)
         }
-        serde_json::Value::Array(arr) => serde_json::Value::Array(
-            arr.iter().map(|v| gemini_tool_parameters(v, false)).collect(),
-        ),
-        other => other.clone(),
+        defs
     }
+
+    fn clean_inner(
+        value: &serde_json::Value,
+        is_property_map: bool,
+        defs: &std::collections::HashMap<String, &serde_json::Value>,
+        depth: usize,
+        active_refs: &mut std::collections::HashSet<String>,
+    ) -> serde_json::Value {
+        match value {
+            serde_json::Value::Object(map) => {
+                if !is_property_map {
+                    if let Some(ref_target) = map.get("$ref").and_then(|v| v.as_str()) {
+                        if depth < 8
+                            && defs.contains_key(ref_target)
+                            && active_refs.insert(ref_target.to_string())
+                        {
+                            let mut merged = match defs.get(ref_target).copied() {
+                                Some(serde_json::Value::Object(def_map)) => def_map.clone(),
+                                _ => serde_json::Map::new(),
+                            };
+                            for (k, v) in map {
+                                if k != "$ref" {
+                                    merged.insert(k.clone(), v.clone());
+                                }
+                            }
+                            let cleaned = clean_inner(
+                                &serde_json::Value::Object(merged),
+                                false,
+                                defs,
+                                depth + 1,
+                                active_refs,
+                            );
+                            active_refs.remove(ref_target);
+                            return cleaned;
+                        }
+                    }
+                }
+                let mut out = serde_json::Map::new();
+                for (k, v) in map {
+                    if !is_property_map
+                        && matches!(
+                            k.as_str(),
+                            "$schema"
+                                | "additionalProperties"
+                                | "default"
+                                | "$defs"
+                                | "definitions"
+                                | "patternProperties"
+                                | "const"
+                                | "$id"
+                                | "$ref"
+                        )
+                    {
+                        continue;
+                    }
+                    let child_is_property_map = !is_property_map && k == "properties";
+                    out.insert(
+                        k.clone(),
+                        clean_inner(v, child_is_property_map, defs, depth + 1, active_refs),
+                    );
+                }
+                serde_json::Value::Object(out)
+            }
+            serde_json::Value::Array(arr) => serde_json::Value::Array(
+                arr.iter()
+                    .map(|v| clean_inner(v, false, defs, depth + 1, active_refs))
+                    .collect(),
+            ),
+            other => other.clone(),
+        }
+    }
+
+    let defs = if !is_property_map {
+        collect_defs(value)
+    } else {
+        std::collections::HashMap::new()
+    };
+    let mut active_refs = std::collections::HashSet::new();
+    clean_inner(value, is_property_map, &defs, 0, &mut active_refs)
 }
 
 fn push_google_turn(
@@ -459,10 +558,44 @@ fn push_google_turn(
     }));
 }
 
-fn google_model_can_disable_thinking(model: &Model) -> bool {
-    let id_lower = model.id.trim().to_ascii_lowercase();
-    let bare_id = id_lower.rsplit('/').next().unwrap_or(&id_lower);
-    !(bare_id.starts_with("gemini-2.5-pro") || bare_id.starts_with("gemini-3-pro"))
+fn resolve_gemini_thinking_level(
+    requested: ThinkingLevel,
+    profile: &crate::model_discovery::ModelThinkingProfile,
+) -> ThinkingLevel {
+    if profile.levels.contains(&requested) {
+        return requested;
+    }
+    match requested {
+        ThinkingLevel::Max | ThinkingLevel::Xhigh => {
+            if profile.levels.contains(&ThinkingLevel::Xhigh) {
+                ThinkingLevel::Xhigh
+            } else if profile.levels.contains(&ThinkingLevel::High) {
+                ThinkingLevel::High
+            } else {
+                profile.default_level
+            }
+        }
+        ThinkingLevel::Minimal | ThinkingLevel::Off => {
+            if profile.levels.contains(&ThinkingLevel::Minimal) {
+                ThinkingLevel::Minimal
+            } else if profile.levels.contains(&ThinkingLevel::Low) {
+                ThinkingLevel::Low
+            } else {
+                profile.default_level
+            }
+        }
+        ThinkingLevel::Low | ThinkingLevel::Medium | ThinkingLevel::High => profile.default_level,
+    }
+}
+
+fn gemini_thinking_level_str(level: ThinkingLevel) -> &'static str {
+    match level {
+        ThinkingLevel::Off | ThinkingLevel::Minimal => "MINIMAL",
+        ThinkingLevel::Low => "LOW",
+        ThinkingLevel::Medium => "MEDIUM",
+        ThinkingLevel::High => "HIGH",
+        ThinkingLevel::Xhigh | ThinkingLevel::Max => "XHIGH",
+    }
 }
 
 /// Builds the JSON request payload for Google Generative AI API.
@@ -497,6 +630,9 @@ pub fn build_google_request(
     let mut has_seen_non_system = false;
 
     for msg in &transformed_messages {
+        if !matches!(msg, Message::System(_)) {
+            has_seen_non_system = true;
+        }
         match msg {
             Message::System(sys) => {
                 if !has_seen_non_system {
@@ -513,7 +649,6 @@ pub fn build_google_request(
                 }
             }
             Message::User(u) => {
-                has_seen_non_system = true;
                 let parts: Vec<serde_json::Value> = match &u.content {
                     UserContent::Text(text) => {
                         vec![serde_json::json!({ "text": sanitize_surrogates_cow(text) })]
@@ -678,39 +813,71 @@ pub fn build_google_request(
 
     let mut gen_config = serde_json::Map::new();
     if let Some(temp) = options.temperature {
-        gen_config.insert("temperature".to_string(), serde_json::json!(temp));
+        if !crate::model_discovery::gemini_ignores_sampling_params(&model.id) {
+            gen_config.insert("temperature".to_string(), serde_json::json!(temp));
+        }
     }
     if let Some(max_tokens) = options.max_tokens {
         gen_config.insert("maxOutputTokens".to_string(), serde_json::json!(max_tokens));
     }
-    if model.reasoning && options.reasoning == Some(ThinkingLevel::Off) {
-        // Omitting thinkingConfig leaves Gemini 2.5 Flash thinking enabled by default,
-        // whereas Pro models cannot disable thinking and reject thinkingBudget: 0.
-        if google_model_can_disable_thinking(model) {
+    if model.reasoning {
+        let profile = crate::model_discovery::model_thinking_profile(model);
+        let uses_thinking_level = crate::model_discovery::gemini_uses_thinking_level(&model.id);
+        if options.reasoning == Some(ThinkingLevel::Off) {
+            // Gemini 2.5 Flash / Flash-Lite disable thinking via thinkingBudget: 0.
+            // Gemini 3+ Flash/Lite cannot truly turn off thinking; map Off to nearest-off MINIMAL
+            // when supported, and omit thinkingConfig on models where minimal is unsupported.
+            if profile.can_disable {
+                gen_config.insert(
+                    "thinkingConfig".to_string(),
+                    serde_json::json!({ "thinkingBudget": 0 }),
+                );
+            } else if uses_thinking_level && profile.levels.contains(&ThinkingLevel::Minimal) {
+                gen_config.insert(
+                    "thinkingConfig".to_string(),
+                    serde_json::json!({ "thinkingLevel": "MINIMAL" }),
+                );
+            }
+        } else {
+            let mut thinking_config = serde_json::Map::new();
+            thinking_config.insert("includeThoughts".to_string(), serde_json::json!(true));
+            if uses_thinking_level {
+                if let Some(requested) = options.reasoning {
+                    let mapped = resolve_gemini_thinking_level(requested, &profile);
+                    thinking_config.insert(
+                        "thinkingLevel".to_string(),
+                        serde_json::json!(gemini_thinking_level_str(mapped)),
+                    );
+                }
+            } else {
+                let bare = crate::model_discovery::bare_gemini_id(&model.id);
+                let max_budget = if bare.starts_with("gemini-2.5-flash") {
+                    24_576
+                } else {
+                    32_768
+                };
+                let mut budget = match options.reasoning {
+                    Some(ThinkingLevel::Minimal) => 128,
+                    Some(ThinkingLevel::Low) => 2048,
+                    Some(ThinkingLevel::Medium) => 8192,
+                    Some(ThinkingLevel::High)
+                    | Some(ThinkingLevel::Xhigh)
+                    | Some(ThinkingLevel::Max) => max_budget,
+                    _ => -1,
+                };
+                if bare.starts_with("gemini-2.5-flash-lite") && budget > 0 {
+                    budget = budget.max(512);
+                }
+                if budget >= 0 {
+                    thinking_config
+                        .insert("thinkingBudget".to_string(), serde_json::json!(budget));
+                }
+            }
             gen_config.insert(
                 "thinkingConfig".to_string(),
-                serde_json::json!({ "thinkingBudget": 0 }),
+                serde_json::Value::Object(thinking_config),
             );
         }
-    } else if model.reasoning {
-        let budget = match options.reasoning {
-            Some(ThinkingLevel::Minimal) => 128,
-            Some(ThinkingLevel::Low) => 2048,
-            Some(ThinkingLevel::Medium) => 8192,
-            Some(ThinkingLevel::High) | Some(ThinkingLevel::Xhigh) | Some(ThinkingLevel::Max) => {
-                32768
-            }
-            _ => -1,
-        };
-        let mut thinking_config = serde_json::Map::new();
-        thinking_config.insert("includeThoughts".to_string(), serde_json::json!(true));
-        if budget >= 0 {
-            thinking_config.insert("thinkingBudget".to_string(), serde_json::json!(budget));
-        }
-        gen_config.insert(
-            "thinkingConfig".to_string(),
-            serde_json::Value::Object(thinking_config),
-        );
     }
 
     if !gen_config.is_empty() {
@@ -795,11 +962,18 @@ impl GoogleStreamState {
         }
         if trimmed == "[DONE]" {
             self.received_terminal = true;
+            self.finish_into(events);
             return;
         }
 
-        let Ok(json) = serde_json::from_str::<serde_json::Value>(trimmed) else {
-            return;
+        let json = match serde_json::from_str::<serde_json::Value>(trimmed) {
+            Ok(v) => v,
+            Err(e) => {
+                self.received_terminal = true;
+                self.mark_error(format!("Malformed Google SSE JSON payload: {e}"));
+                self.finish_into(events);
+                return;
+            }
         };
 
         if let Some(err_val) = json.get("error").filter(|v| !v.is_null()) {
@@ -900,7 +1074,13 @@ impl GoogleStreamState {
                             | "BLOCKLIST"
                             | "PROHIBITED_CONTENT"
                             | "SPII"
-                            | "MALFORMED_FUNCTION_CALL" => {
+                            | "MALFORMED_FUNCTION_CALL"
+                            | "UNEXPECTED_TOOL_CALL"
+                            | "TOO_MANY_TOOL_CALLS"
+                            | "IMAGE_SAFETY"
+                            | "IMAGE_PROHIBITED_CONTENT"
+                            | "MISSING_THOUGHT_SIGNATURE"
+                            | "MALFORMED_RESPONSE" => {
                                 self.output.error_message =
                                     Some(format!("Provider finishReason: {finish_reason}"));
                                 StopReason::Error
@@ -1376,7 +1556,7 @@ mod tests {
         assert_eq!(req["generationConfig"]["temperature"], 0.4);
         assert_eq!(req["generationConfig"]["maxOutputTokens"], 4096);
         assert_eq!(req["generationConfig"]["thinkingConfig"]["includeThoughts"], true);
-        assert_eq!(req["generationConfig"]["thinkingConfig"]["thinkingBudget"], 32768);
+        assert_eq!(req["generationConfig"]["thinkingConfig"]["thinkingBudget"], 24576);
     }
 
     #[test]
@@ -1947,7 +2127,20 @@ mod tests {
             ..Default::default()
         };
 
-        for id in ["gemini-2.5-pro", "gemini-3-pro"] {
+        for id in [
+            "gemini-2.5-pro",
+            "gemini-3-pro",
+            "gemini-3.1-pro-preview",
+            "gemini-3.5-pro",
+            "gemini-3.8-flash",
+            "gemini-4-carbon",
+            "gemini-4-argon",
+            "gemini-4-neon",
+            "gemini-4-hydrogen",
+            "gemini-4.0-pro",
+            "gemini-4-pro-preview",
+            "models/gemini-4.0-pro",
+        ] {
             let mut pro = test_gemini_model();
             pro.id = id.to_string();
             pro.reasoning = true;
@@ -1960,13 +2153,17 @@ mod tests {
             );
         }
 
-        // Flash can disable thinking and still sends thinkingBudget: 0.
-        let flash = test_gemini_model();
-        let req_flash = build_google_request(&flash, &Context::default(), &opts_off);
-        assert_eq!(
-            req_flash["generationConfig"]["thinkingConfig"]["thinkingBudget"],
-            0
-        );
+        // Only Gemini 2.5 Flash / Flash-Lite disable thinking via thinkingBudget: 0.
+        for flash_id in ["gemini-2.5-flash", "gemini-2.5-flash-lite"] {
+            let mut flash = test_gemini_model();
+            flash.id = flash_id.to_string();
+            let req_flash = build_google_request(&flash, &Context::default(), &opts_off);
+            assert_eq!(
+                req_flash["generationConfig"]["thinkingConfig"]["thinkingBudget"],
+                0,
+                "{flash_id} must allow disabling thinking with thinkingBudget: 0"
+            );
+        }
     }
 
     #[test]
@@ -2013,5 +2210,341 @@ mod tests {
         assert_eq!(contents.len(), 1);
         assert_eq!(contents[0]["role"], "user");
         assert_eq!(contents[0]["parts"][1]["text"], "Mid-session update");
+    }
+
+    #[test]
+    fn google_keeps_system_after_assistant_and_tool_result_out_of_system_instruction() {
+        let model = test_gemini_model();
+        let context = Context {
+            system_prompt: Some("Top rules".to_string()),
+            messages: vec![
+                Message::Assistant(AssistantMessage {
+                    content: vec![AssistantContentBlock::ToolCall(ToolCall {
+                        id: "tc1".to_string(),
+                        name: "read".to_string(),
+                        arguments: serde_json::Map::new(),
+                        arguments_error: None,
+                        thought_signature: None,
+                    })],
+                    api: model.api.clone(),
+                    provider: model.provider.clone(),
+                    model: model.id.clone(),
+                    response_id: None,
+                    usage: Usage::default(),
+                    stop_reason: StopReason::ToolUse,
+                    error_message: None,
+                    timestamp: 1,
+                }),
+                Message::ToolResult(ToolResultMessage {
+                    tool_call_id: "tc1".to_string(),
+                    tool_name: "read".to_string(),
+                    content: vec![ToolResultContentBlock::Text(TextContent {
+                        text: "ok".to_string(),
+                        text_signature: None,
+                    })],
+                    details: None,
+                    is_error: false,
+                    timestamp: 2,
+                    duration_ms: None,
+                    usage: None,
+                }),
+                Message::System(SystemMessage {
+                    content: "Mid-turn notice".to_string(),
+                    timestamp: 3,
+                }),
+            ],
+            tools: None,
+        };
+        let req = build_google_request(&model, &context, &StreamOptions::default());
+        assert_eq!(req["systemInstruction"]["parts"].as_array().unwrap().len(), 1);
+        assert_eq!(req["systemInstruction"]["parts"][0]["text"], "Top rules");
+        assert!(
+            req["contents"].to_string().contains("Mid-turn notice"),
+            "{}",
+            req["contents"]
+        );
+    }
+
+    #[test]
+    fn google_gemini_3_and_4_use_thinking_level_and_omit_deprecated_sampling() {
+        let check_level = |id: &str, requested: Option<ThinkingLevel>, expected_level: &str| {
+            let mut m = test_gemini_model();
+            m.id = id.to_string();
+            let opts = StreamOptions {
+                temperature: Some(0.4),
+                reasoning: requested,
+                ..Default::default()
+            };
+            let req = build_google_request(&m, &Context::default(), &opts);
+            let tc = &req["generationConfig"]["thinkingConfig"];
+            assert_eq!(tc["includeThoughts"], true, "{id} ({requested:?}) includeThoughts: {req}");
+            assert!(
+                tc.get("thinkingBudget").is_none(),
+                "{id} ({requested:?}) must not send thinkingBudget: {req}"
+            );
+            assert_eq!(
+                tc["thinkingLevel"], expected_level,
+                "{id} ({requested:?}) thinkingLevel: {req}"
+            );
+            req
+        };
+
+        for high_tier in ["gemini-4-neon", "gemini-4-hydrogen"] {
+            let req_xhigh = check_level(high_tier, Some(ThinkingLevel::Xhigh), "XHIGH");
+            assert!(
+                req_xhigh["generationConfig"].get("temperature").is_none(),
+                "{high_tier} must omit deprecated temperature: {req_xhigh}"
+            );
+            check_level(high_tier, Some(ThinkingLevel::Max), "XHIGH");
+            check_level(high_tier, Some(ThinkingLevel::High), "HIGH");
+            check_level(high_tier, Some(ThinkingLevel::Medium), "MEDIUM");
+            check_level(high_tier, Some(ThinkingLevel::Low), "LOW");
+            check_level(high_tier, Some(ThinkingLevel::Minimal), "LOW");
+        }
+
+        for med_tier in [
+            "gemini-4-carbon",
+            "gemini-4-argon",
+            "gemini-3.8-flash",
+            "gemini-3.1-pro-preview",
+        ] {
+            let req = check_level(med_tier, Some(ThinkingLevel::Xhigh), "HIGH");
+            if med_tier != "gemini-3.1-pro-preview" {
+                assert!(
+                    req["generationConfig"].get("temperature").is_none(),
+                    "{med_tier} must omit deprecated temperature: {req}"
+                );
+            } else {
+                assert_eq!(req["generationConfig"]["temperature"], 0.4);
+            }
+            check_level(med_tier, Some(ThinkingLevel::Max), "HIGH");
+            check_level(med_tier, Some(ThinkingLevel::Medium), "MEDIUM");
+            check_level(med_tier, Some(ThinkingLevel::Minimal), "LOW");
+        }
+
+        check_level("gemini-3-pro", Some(ThinkingLevel::Low), "LOW");
+        check_level("gemini-3-pro", Some(ThinkingLevel::Medium), "HIGH");
+        check_level("gemini-3-pro", Some(ThinkingLevel::High), "HIGH");
+
+        for minimal_capable in [
+            "gemini-3.6-flash",
+            "gemini-3.5-flash",
+            "gemini-3.5-flash-lite",
+            "gemini-3.1-flash-lite",
+            "gemini-3-flash-preview",
+        ] {
+            let req_min = check_level(minimal_capable, Some(ThinkingLevel::Minimal), "MINIMAL");
+            if matches!(minimal_capable, "gemini-3.6-flash" | "gemini-3.5-flash-lite") {
+                assert!(
+                    req_min["generationConfig"].get("temperature").is_none(),
+                    "{minimal_capable} must omit deprecated temperature: {req_min}"
+                );
+            }
+            check_level(minimal_capable, Some(ThinkingLevel::High), "HIGH");
+
+            let mut m = test_gemini_model();
+            m.id = minimal_capable.to_string();
+            let req_off = build_google_request(
+                &m,
+                &Context::default(),
+                &StreamOptions {
+                    reasoning: Some(ThinkingLevel::Off),
+                    ..Default::default()
+                },
+            );
+            let tc = &req_off["generationConfig"]["thinkingConfig"];
+            assert!(
+                tc.get("thinkingBudget").is_none(),
+                "{minimal_capable} Off must not send thinkingBudget: {req_off}"
+            );
+            assert_eq!(
+                tc["thinkingLevel"], "MINIMAL",
+                "{minimal_capable} Off maps to nearest-off MINIMAL: {req_off}"
+            );
+        }
+
+        // Unspecified reasoning leaves model default dynamic level (omits explicit thinkingLevel).
+        let mut neon = test_gemini_model();
+        neon.id = "gemini-4-neon".to_string();
+        let req_default = build_google_request(&neon, &Context::default(), &StreamOptions::default());
+        assert_eq!(
+            req_default["generationConfig"]["thinkingConfig"]["includeThoughts"],
+            true
+        );
+        assert!(
+            req_default["generationConfig"]["thinkingConfig"]
+                .get("thinkingLevel")
+                .is_none()
+        );
+        assert!(
+            req_default["generationConfig"]["thinkingConfig"]
+                .get("thinkingBudget")
+                .is_none()
+        );
+
+        assert!(requires_tool_call_id("models/gemini-4-neon"));
+        assert!(requires_tool_call_id("models/gemini-live-3-flash"));
+        assert!(!requires_tool_call_id("models/gemini-2.5-pro"));
+    }
+
+    #[test]
+    fn vertex_bare_base_url_thinking_budget_caps_and_done_terminal_work() {
+        let _lock = GOOGLE_ENV_MUTEX.lock().unwrap();
+        let _g1 = EnvGuard::set("GOOGLE_CLOUD_PROJECT", Some("test-project"));
+
+        let vertex = Model {
+            id: "gemini-2.5-flash".to_string(),
+            api: "google-vertex".to_string(),
+            provider: "google-vertex".to_string(),
+            base_url: "https://europe-west4-aiplatform.googleapis.com/v1".to_string(),
+            reasoning: true,
+            ..Default::default()
+        };
+        let resolved = try_resolve_google_endpoint(&vertex).unwrap();
+        assert_eq!(
+            resolved,
+            "https://europe-west4-aiplatform.googleapis.com/v1/projects/test-project/locations/europe-west4/publishers/google/models/gemini-2.5-flash:streamGenerateContent?alt=sse"
+        );
+
+        let ctx = Context {
+            system_prompt: None,
+            messages: vec![Message::User(UserMessage {
+                content: UserContent::Text("hi".to_string()),
+                timestamp: 1,
+            })],
+            tools: None,
+        };
+        let flash_req = build_google_request(
+            &vertex,
+            &ctx,
+            &StreamOptions {
+                reasoning: Some(ThinkingLevel::High),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            flash_req["generationConfig"]["thinkingConfig"]["thinkingBudget"],
+            24_576
+        );
+
+        let mut pro = vertex.clone();
+        pro.id = "gemini-2.5-pro".to_string();
+        let pro_req = build_google_request(
+            &pro,
+            &ctx,
+            &StreamOptions {
+                reasoning: Some(ThinkingLevel::High),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            pro_req["generationConfig"]["thinkingConfig"]["thinkingBudget"],
+            32_768
+        );
+
+        let mut state = GoogleStreamState::new(&vertex);
+        let mut events = Vec::new();
+        state.process_chunk_into("[DONE]", &mut events);
+        assert!(state.done, "[DONE] must finalize stream state immediately");
+        assert!(events.iter().any(|e| matches!(e, AssistantMessageEvent::Done { .. })));
+    }
+
+    #[tokio::test]
+    async fn vertex_api_key_vs_oauth_and_schema_ref_and_malformed_sse_guards() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let _ = tx.send(String::from_utf8_lossy(&buf[..n]).into_owned()).await;
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: [DONE]\n\n")
+                    .await;
+            }
+        });
+
+        let mut vertex = Model {
+            id: "gemini-2.5-flash".to_string(),
+            name: "Gemini 2.5 Flash".to_string(),
+            api: "google-vertex".to_string(),
+            provider: "google-vertex".to_string(),
+            base_url: format!("http://{addr}/v1/projects/p/locations/us-central1/publishers/google/models/gemini-2.5-flash:streamGenerateContent?alt=sse"),
+            reasoning: true,
+            ..Default::default()
+        };
+        let ctx = Context {
+            system_prompt: None,
+            messages: vec![Message::User(UserMessage {
+                content: UserContent::Text("hi".to_string()),
+                timestamp: 1,
+            })],
+            tools: None,
+        };
+        let prov = GoogleProvider::new();
+        let mut s1 = prov.stream(
+            &vertex,
+            &ctx,
+            &StreamOptions {
+                api_key: Some("AIzaTestVertexApiKey1234567890".to_string()),
+                ..Default::default()
+            },
+            tokio_util::sync::CancellationToken::new(),
+        );
+        let _ = s1.collect_final_message().await;
+        let req1 = rx.recv().await.unwrap().to_ascii_lowercase();
+        assert!(req1.contains("x-goog-api-key: aizatestvertexapikey1234567890"), "{req1}");
+        assert!(!req1.contains("authorization: bearer"), "{req1}");
+
+        let mut s2 = prov.stream(
+            &vertex,
+            &ctx,
+            &StreamOptions {
+                api_key: Some("ya29.oauth-token".to_string()),
+                ..Default::default()
+            },
+            tokio_util::sync::CancellationToken::new(),
+        );
+        let _ = s2.collect_final_message().await;
+        let req2 = rx.recv().await.unwrap().to_ascii_lowercase();
+        assert!(req2.contains("authorization: bearer ya29.oauth-token"), "{req2}");
+
+        // Schema ref resolution + forbidden keywords
+        let schema = serde_json::json!({
+            "type": "object",
+            "$defs": { "Leaf": { "type": "string", "const": "x", "$id": "leaf" } },
+            "properties": { "a": { "$ref": "#/$defs/Leaf" }, "b": { "$ref": "#/$defs/Missing" } },
+            "patternProperties": { "^x_": { "type": "string" } }
+        });
+        let clean = gemini_tool_parameters(&schema, false);
+        assert_eq!(clean["properties"]["a"]["type"], "string");
+        assert!(clean["properties"]["a"].get("$ref").is_none());
+        assert!(clean["properties"]["a"].get("const").is_none());
+        assert!(clean["properties"]["b"].get("$ref").is_none());
+        assert!(clean.get("patternProperties").is_none());
+
+        // Malformed SSE JSON surfaces error; flash-lite floors non-zero budget at 512; "." invalid project
+        let mut state = GoogleStreamState::new(&vertex);
+        let mut events = Vec::new();
+        state.process_chunk_into("{not-json", &mut events);
+        assert_eq!(state.output.stop_reason, StopReason::Error);
+
+        assert!(validate_gcp_project(".").is_err());
+        vertex.id = "gemini-2.5-flash-lite".to_string();
+        let req_lite = build_google_request(
+            &vertex,
+            &ctx,
+            &StreamOptions {
+                reasoning: Some(ThinkingLevel::Minimal),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            req_lite["generationConfig"]["thinkingConfig"]["thinkingBudget"],
+            512
+        );
     }
 }

@@ -245,9 +245,15 @@ impl AgentTool for WebFetchTool {
                     )
                     .await
                     {
-                        Ok((provider_id, extracted)) => {
-                            (provider_id, "text/markdown".to_string(), extracted)
-                        }
+                        Ok((provider_id, extracted)) => (
+                            provider_id,
+                            if format == FetchFormat::Text {
+                                "text/plain".to_string()
+                            } else {
+                                "text/markdown".to_string()
+                            },
+                            extracted,
+                        ),
                         Err(Stage2Error::Cancelled) => return Err("Web fetch aborted".to_string()),
                         Err(Stage2Error::PolicyBlocked(err)) => return Err(err),
                         Err(Stage2Error::Failed(_)) => ("local".to_string(), content_type, rendered),
@@ -272,9 +278,15 @@ impl AgentTool for WebFetchTool {
                     )
                     .await
                     {
-                        Ok((provider_id, extracted)) => {
-                            (provider_id, "text/markdown".to_string(), extracted)
-                        }
+                        Ok((provider_id, extracted)) => (
+                            provider_id,
+                            if format == FetchFormat::Text {
+                                "text/plain".to_string()
+                            } else {
+                                "text/markdown".to_string()
+                            },
+                            extracted,
+                        ),
                         Err(Stage2Error::Cancelled) => return Err("Web fetch aborted".to_string()),
                         Err(Stage2Error::PolicyBlocked(err)) => return Err(err),
                         Err(Stage2Error::Failed(fallback_err)) => {
@@ -336,6 +348,11 @@ async fn check_local_hop_policy(runtime: &WebRuntime, target: &Url) -> Result<()
     Ok(())
 }
 
+enum RedirectError {
+    Terminal(Stage1Outcome),
+    Transient(String),
+}
+
 async fn execute_with_manual_redirects(
     runtime: &WebRuntime,
     start_url: &Url,
@@ -343,10 +360,10 @@ async fn execute_with_manual_redirects(
     user_agent: &str,
     deadline: Instant,
     cancel: &CancellationToken,
-) -> Result<(Url, reqwest::Response, bool), Stage1Outcome> {
+) -> Result<(Url, reqwest::Response, bool), RedirectError> {
     let mut current = start_url.clone();
     if let Err(err) = check_local_hop_policy(runtime, &current).await {
-        return Err(Stage1Outcome::TerminalError(err));
+        return Err(RedirectError::Terminal(Stage1Outcome::TerminalError(err)));
     }
     let mut remote_extract_allowed = is_hop_remote_extract_eligible(runtime, &current);
 
@@ -361,10 +378,12 @@ async fn execute_with_manual_redirects(
         let resp = match send_cancellable_request(req, deadline, cancel).await {
             Ok(r) => r,
             Err(ProviderError::Cancelled) => {
-                return Err(Stage1Outcome::TerminalError("Web fetch aborted".to_string()));
+                return Err(RedirectError::Terminal(Stage1Outcome::TerminalError(
+                    "Web fetch aborted".to_string(),
+                )));
             }
             Err(err) => {
-                return Err(Stage1Outcome::TerminalError(format!(
+                return Err(RedirectError::Transient(format!(
                     "Unable to fetch {current}: {err}"
                 )));
             }
@@ -396,22 +415,24 @@ async fn execute_with_manual_redirects(
                 .filter(|s| !s.is_empty())
                 .map(str::to_string)
             else {
-                return Err(Stage1Outcome::TerminalError(format!(
+                return Err(RedirectError::Terminal(Stage1Outcome::TerminalError(format!(
                     "HTTP {status} redirect from {current} is missing a valid Location header"
-                )));
+                ))));
             };
             if hop >= MAX_REDIRECTS {
-                return Err(Stage1Outcome::TerminalError(format!(
+                return Err(RedirectError::Terminal(Stage1Outcome::TerminalError(format!(
                     "Too many redirects (more than {MAX_REDIRECTS})"
-                )));
+                ))));
             }
-            let joined = current
-                .join(&loc)
-                .map_err(|e| Stage1Outcome::TerminalError(format!("Invalid redirect URL: {e}")))?;
+            let joined = current.join(&loc).map_err(|e| {
+                RedirectError::Terminal(Stage1Outcome::TerminalError(format!(
+                    "Invalid redirect URL: {e}"
+                )))
+            })?;
             let next = normalize_and_validate_http_url(joined.as_str())
-                .map_err(Stage1Outcome::TerminalError)?;
+                .map_err(|e| RedirectError::Terminal(Stage1Outcome::TerminalError(e)))?;
             if let Err(err) = check_local_hop_policy(runtime, &next).await {
-                return Err(Stage1Outcome::TerminalError(err));
+                return Err(RedirectError::Terminal(Stage1Outcome::TerminalError(err)));
             }
             remote_extract_allowed &= is_hop_remote_extract_eligible(runtime, &next);
             current = next;
@@ -421,9 +442,9 @@ async fn execute_with_manual_redirects(
         return Ok((current, resp, remote_extract_allowed));
     }
 
-    Err(Stage1Outcome::TerminalError(format!(
+    Err(RedirectError::Terminal(Stage1Outcome::TerminalError(format!(
         "Too many redirects (more than {MAX_REDIRECTS})"
-    )))
+    ))))
 }
 
 async fn run_stage1_local(
@@ -445,7 +466,8 @@ async fn run_stage1_local(
         .await
         {
             Ok(ok) => ok,
-            Err(outcome) => return outcome,
+            Err(RedirectError::Terminal(outcome)) => return outcome,
+            Err(RedirectError::Transient(msg)) => return Stage1Outcome::TerminalError(msg),
         };
 
     let mut status = response.status().as_u16();
@@ -473,11 +495,18 @@ async fn run_stage1_local(
                 remote_extract_allowed &= retry_remote_allowed;
                 status = response.status().as_u16();
             }
-            Err(outcome) => return outcome,
+            Err(RedirectError::Terminal(outcome)) => return outcome,
+            Err(RedirectError::Transient(detail)) => {
+                return Stage1Outcome::BlockedHttp {
+                    status,
+                    detail,
+                    remote_extract_allowed,
+                };
+            }
         }
     }
 
-    if status >= 400 {
+    if !(200..300).contains(&status) {
         let reason = response
             .status()
             .canonical_reason()
@@ -564,16 +593,21 @@ async fn run_stage1_local(
         }
     };
 
+    let effective_content_type = if format == FetchFormat::Text {
+        "text/plain".to_string()
+    } else {
+        content_type
+    };
     if is_empty_spa {
         return Stage1Outcome::EmptySpaShell {
-            content_type,
+            content_type: effective_content_type,
             rendered: converted,
             remote_extract_allowed,
         };
     }
 
     Stage1Outcome::Ready {
-        content_type,
+        content_type: effective_content_type,
         body: converted,
     }
 }
@@ -1201,5 +1235,86 @@ mod tests {
             lower.contains("policy") || lower.contains("private") || lower.contains("loopback") || lower.contains("restricted"),
             "got: {err}"
         );
+    }
+
+    #[tokio::test]
+    async fn stage1_fetch_rejects_non_2xx_304_response() {
+        let (addr, _) = spawn_one_shot_server(vec![http_resp(
+            "304 Not Modified",
+            "Content-Type: text/plain\r\n",
+            b"cached",
+        )])
+        .await;
+        let cfg = WebConfig {
+            allow_private_urls: true,
+            ..Default::default()
+        };
+        let tool = WebFetchTool::from_runtime(Arc::new(WebRuntime::for_tests(cfg)));
+        let mut params = Map::new();
+        params.insert("url".into(), json!(format!("http://{addr}/item")));
+        let err = tool
+            .execute("f304", params, CancellationToken::new(), None)
+            .await
+            .expect_err("304 non-2xx response must be rejected");
+        assert!(err.contains("304"), "got: {err}");
+    }
+
+    #[tokio::test]
+    async fn fetch_text_format_sets_text_plain_and_cf_retry_transient_falls_back() {
+        let (addr_txt, _) = spawn_one_shot_server(vec![http_resp(
+            "200 OK",
+            "Content-Type: text/html; charset=utf-8\r\n",
+            b"<html><body><p>Hello world</p></body></html>",
+        )])
+        .await;
+        let tool_txt = WebFetchTool::from_runtime(Arc::new(WebRuntime::for_tests(WebConfig {
+            allow_private_urls: true,
+            ..Default::default()
+        })));
+        let mut p_txt = Map::new();
+        p_txt.insert("url".into(), json!(format!("http://{addr_txt}/page")));
+        p_txt.insert("format".into(), json!("text"));
+        let res_txt = tool_txt
+            .execute("ftext", p_txt, CancellationToken::new(), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            res_txt.details.as_ref().and_then(|d| d.get("contentType")).and_then(|v| v.as_str()),
+            Some("text/plain")
+        );
+
+        // CF challenge retry transient error falls back to remote extract (Stage 2) instead of TerminalError.
+        let (addr_cf, _) = spawn_one_shot_server(vec![http_resp(
+            "403 Forbidden",
+            "cf-mitigated: challenge\r\n",
+            b"challenge",
+        )])
+        .await;
+        let (addr_ext, _) = spawn_one_shot_server(vec![http_resp(
+            "200 OK",
+            "Content-Type: application/json\r\n",
+            br#"{"url":"https://example.com","title":"Docs","content":"Extracted ok"}"#,
+        )])
+        .await;
+        let mut cfg = WebConfig {
+            allow_private_urls: true,
+            fetch_fallback: true,
+            provider: WebProviderChoice::Fixed(ProviderId::Keenable),
+            allow_remote_extract_for_loopback_tests: true,
+            ..Default::default()
+        };
+        cfg.endpoints.keenable_base = format!("http://{addr_ext}");
+        let tool_cf = WebFetchTool::from_runtime(Arc::new(WebRuntime::for_tests(cfg)));
+        let mut p_cf = Map::new();
+        p_cf.insert("url".into(), json!(format!("http://{addr_cf}/cf")));
+        let res_cf = tool_cf
+            .execute("cf_fallback", p_cf, CancellationToken::new(), None)
+            .await
+            .expect("transient CF retry failure must fall back to remote extract");
+        let txt = match &res_cf.content[0] {
+            ToolResultContentBlock::Text(t) => t.text.as_str(),
+            _ => panic!(),
+        };
+        assert!(txt.contains("Extracted ok"), "got: {txt}");
     }
 }

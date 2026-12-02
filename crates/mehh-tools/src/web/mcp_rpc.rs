@@ -317,7 +317,7 @@ pub fn classify_http_status(status: u16, retry_after: Option<&str>, body_snippet
 /// Splits strictly on SSE line endings (`\r\n`, `\r`, `\n`), preserving U+2028 / U+2029 inside JSON.
 fn split_sse_lines(body: &str) -> impl Iterator<Item = &str> {
     body.split('\n')
-        .flat_map(|line| line.split('\r'))
+        .flat_map(|line| line.strip_suffix('\r').unwrap_or(line).split('\r'))
 }
 
 fn decode_mcp_payload(payload: &str) -> Option<Result<McpToolResult, ProviderError>> {
@@ -374,9 +374,9 @@ fn decode_mcp_payload(payload: &str) -> Option<Result<McpToolResult, ProviderErr
     let structured = result.get("structuredContent").filter(|v| !v.is_null()).cloned();
     let text = texts
         .into_iter()
-        .find(|s| !s.is_empty())
-        .unwrap_or("")
-        .to_string();
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
 
     if text.is_empty() && structured.is_none() {
         return Some(Err(ProviderError::VendorUnavailable {
@@ -400,12 +400,26 @@ pub fn parse_mcp_response_body(body: &str) -> Result<McpToolResult, ProviderErro
         }
     }
 
+    let mut event_data: Vec<&str> = Vec::new();
     for line in split_sse_lines(body) {
-        if let Some(rest) = line.strip_prefix("data:") {
-            let candidate = rest.trim_start();
-            if let Some(parsed) = decode_mcp_payload(candidate) {
-                return parsed;
+        if line.is_empty() {
+            if !event_data.is_empty() {
+                let candidate = event_data.join("\n");
+                event_data.clear();
+                if let Some(parsed) = decode_mcp_payload(&candidate) {
+                    return parsed;
+                }
             }
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("data:") {
+            event_data.push(rest.strip_prefix(' ').unwrap_or(rest));
+        }
+    }
+    if !event_data.is_empty() {
+        let candidate = event_data.join("\n");
+        if let Some(parsed) = decode_mcp_payload(&candidate) {
+            return parsed;
         }
     }
 
@@ -455,7 +469,7 @@ pub async fn call_mcp_tool(
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
 
-    if status >= 400 {
+    if !(200..300).contains(&status) {
         let text =
             read_error_body_snippet(response, MAX_PROVIDER_ERROR_BODY_BYTES, deadline, cancel)
                 .await?;
@@ -714,5 +728,53 @@ mod tests {
             ),
             "expected RateLimited(42s) despite stalled body, got: {err:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn mcp_rpc_joins_multi_text_blocks_parses_multiline_sse_and_rejects_non_2xx() {
+        // 1. Multiple text blocks joined on success.
+        let multi_block = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {
+                "content": [
+                    { "type": "text", "text": "part1" },
+                    { "type": "text", "text": "part2" }
+                ]
+            }
+        })
+        .to_string();
+        let parsed_multi = parse_mcp_response_body(&multi_block).unwrap();
+        assert_eq!(parsed_multi.text, "part1\npart2");
+
+        // 2. Multi-line SSE data: event with CRLF.
+        let sse = "event: message\r\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\r\ndata: \"result\":{\"content\":[{\"type\":\"text\",\"text\":\"sse-ok\"}]}}\r\n\r\n";
+        let parsed_sse = parse_mcp_response_body(sse).unwrap();
+        assert_eq!(parsed_sse.text, "sse-ok");
+
+        // 3. Non-2xx 304 / 302 rejected cleanly instead of decoded.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req_buf = [0u8; 1024];
+            let _ = sock.read(&mut req_buf).await;
+            let _ = sock
+                .write_all(b"HTTP/1.1 304 Not Modified\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await;
+        });
+        let client = reqwest::Client::new();
+        let err = call_mcp_tool(
+            &client,
+            &format!("http://{addr}/mcp"),
+            "t",
+            json!({}),
+            &[],
+            Duration::from_secs(5),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, ProviderError::VendorUnavailable { status: Some(304), .. }), "got: {err:?}");
     }
 }

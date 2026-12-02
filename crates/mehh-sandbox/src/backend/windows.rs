@@ -63,7 +63,7 @@ const JOB_OBJECT_UILIMIT_DESKTOP: Dword = 0x0000_0040;
 const JOB_OBJECT_UILIMIT_EXITWINDOWS: Dword = 0x0000_0080;
 
 #[repr(C)]
-struct SecurityAttributes {
+pub(crate) struct SecurityAttributes {
     n_length: Dword,
     lp_security_descriptor: *mut c_void,
     b_inherit_handle: Bool,
@@ -157,7 +157,7 @@ struct ProcessInformation {
 #[link(name = "kernel32")]
 extern "system" {
     fn GetCurrentProcess() -> Handle;
-    fn CloseHandle(h_object: Handle) -> Bool;
+    pub(crate) fn CloseHandle(h_object: Handle) -> Bool;
     fn LocalFree(h_mem: *mut c_void) -> *mut c_void;
     fn CreatePipe(
         h_read_pipe: *mut Handle,
@@ -191,15 +191,18 @@ extern "system" {
         lp_return_size: *mut usize,
     ) -> Bool;
     fn DeleteProcThreadAttributeList(lp_attribute_list: *mut c_void);
-    fn CreateJobObjectW(lp_job_attributes: *mut SecurityAttributes, lp_name: *const u16) -> Handle;
-    fn SetInformationJobObject(
+    pub(crate) fn CreateJobObjectW(
+        lp_job_attributes: *mut SecurityAttributes,
+        lp_name: *const u16,
+    ) -> Handle;
+    pub(crate) fn SetInformationJobObject(
         h_job: Handle,
         job_object_information_class: i32,
         lp_job_object_information: *const c_void,
         cb_job_object_information_length: Dword,
     ) -> Bool;
-    fn AssignProcessToJobObject(h_job: Handle, h_process: Handle) -> Bool;
-    fn TerminateJobObject(h_job: Handle, u_exit_code: u32) -> Bool;
+    pub(crate) fn AssignProcessToJobObject(h_job: Handle, h_process: Handle) -> Bool;
+    pub(crate) fn TerminateJobObject(h_job: Handle, u_exit_code: u32) -> Bool;
     fn ResumeThread(h_thread: Handle) -> Dword;
     fn TerminateProcess(h_process: Handle, u_exit_code: u32) -> Bool;
     fn WaitForSingleObject(h_handle: Handle, dw_milliseconds: Dword) -> Dword;
@@ -294,8 +297,14 @@ impl Drop for SidLocalAllocGuard {
 }
 
 /// Resource and UI restrictions applied to Windows sandboxed children via Job Objects.
+///
+/// Setting `job_memory_limit_bytes` to `0` (the default) leaves virtual commit memory uncapped so
+/// runtimes with large virtual address reservations (JVM, Node, `rustc`) do not hit false
+/// `STATUS_COMMITMENT_LIMIT` crashes; any non-zero value enforces both per-process and job-wide
+/// commit limits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WindowsSandboxLimits {
+    /// Combined per-process and job commit memory cap in bytes, or `0` to disable memory capping.
     pub job_memory_limit_bytes: usize,
     pub max_active_processes: Dword,
 }
@@ -303,7 +312,7 @@ pub struct WindowsSandboxLimits {
 impl Default for WindowsSandboxLimits {
     fn default() -> Self {
         Self {
-            job_memory_limit_bytes: 2 * 1024 * 1024 * 1024, // 2 GiB
+            job_memory_limit_bytes: 0,
             max_active_processes: 64,
         }
     }
@@ -567,10 +576,28 @@ pub fn build_windows_command_line(program: &OsStr, args: &[OsString]) -> Vec<u16
     out
 }
 
-fn build_unicode_env_block(
+pub(crate) fn build_unicode_env_block(
     extra_env: &[(String, String)],
     explicit_env: &[(String, String)],
 ) -> Result<Vec<u16>, SandboxError> {
+    // Keep uppercase proxy names (e.g., `HTTP_PROXY`) when a lowercase duplicate with identical value
+    // follows, so case-sensitive MSYS2/Git Bash children see both Win32 lookup and `$HTTP_PROXY`.
+    let insert_case_aware = |entries: &mut BTreeMap<String, (OsString, OsString)>, k: OsString, v: OsString| {
+        let k_str = k.to_string_lossy();
+        let upper = k_str.to_ascii_uppercase();
+        if let Some((prev_k, prev_v)) = entries.get(&upper) {
+            if *prev_v == v {
+                let prev_str = prev_k.to_string_lossy();
+                let prev_has_upper = prev_str.bytes().any(|b| b.is_ascii_uppercase());
+                let new_has_upper = k_str.bytes().any(|b| b.is_ascii_uppercase());
+                if prev_has_upper && !new_has_upper {
+                    return;
+                }
+            }
+        }
+        entries.insert(upper, (k, v));
+    };
+
     // Windows requires case-insensitive ASCII/Unicode sorted environment blocks (`CREATE_UNICODE_ENVIRONMENT`).
     let mut entries: BTreeMap<String, (OsString, OsString)> = BTreeMap::new();
     for (k, v) in std::env::vars_os() {
@@ -580,20 +607,31 @@ fn build_unicode_env_block(
         }
         validate_no_nul("inherited environment key", &k)?;
         validate_no_nul("inherited environment value", &v)?;
-        entries.insert(key_str.to_ascii_uppercase(), (k, v));
+        insert_case_aware(&mut entries, k, v);
+    }
+    // Explicit MCP config env overrides apply after inherited secret scrubbing,
+    // followed by sandbox proxy overrides so configs cannot bypass Allowlist proxies.
+    for (k, v) in explicit_env {
+        if k.is_empty() || k.contains('=') {
+            return Err(SandboxError::new(format!(
+                "Invalid explicit environment key '{k}': must be non-empty without '='"
+            )));
+        }
+        validate_no_nul("explicit environment key", OsStr::new(k))?;
+        validate_no_nul("explicit environment value", OsStr::new(v))?;
+        insert_case_aware(&mut entries, OsString::from(k), OsString::from(v));
     }
     for (k, v) in extra_env {
+        if k.is_empty() || k.contains('=') {
+            return Err(SandboxError::new(format!(
+                "Invalid sandbox environment key '{k}': must be non-empty without '='"
+            )));
+        }
         validate_no_nul("sandbox environment key", OsStr::new(k))?;
         validate_no_nul("sandbox environment value", OsStr::new(v))?;
         if !is_secret_env_key(k) {
-            entries.insert(k.to_ascii_uppercase(), (OsString::from(k), OsString::from(v)));
+            insert_case_aware(&mut entries, OsString::from(k), OsString::from(v));
         }
-    }
-    // Explicit MCP config env overrides apply after inherited secret scrubbing.
-    for (k, v) in explicit_env {
-        validate_no_nul("explicit environment key", OsStr::new(k))?;
-        validate_no_nul("explicit environment value", OsStr::new(v))?;
-        entries.insert(k.to_ascii_uppercase(), (OsString::from(k), OsString::from(v)));
     }
 
     let mut block = Vec::new();
@@ -731,12 +769,14 @@ fn create_hardened_job(limits: WindowsSandboxLimits) -> Result<RawHandleGuard, S
     let mut ext: JobObjectExtendedLimitInformation = unsafe { std::mem::zeroed() };
     ext.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
         | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION
-        | JOB_OBJECT_LIMIT_ACTIVE_PROCESS
-        | JOB_OBJECT_LIMIT_PROCESS_MEMORY
-        | JOB_OBJECT_LIMIT_JOB_MEMORY;
+        | JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
+    if limits.job_memory_limit_bytes > 0 {
+        ext.basic_limit_information.limit_flags |=
+            JOB_OBJECT_LIMIT_PROCESS_MEMORY | JOB_OBJECT_LIMIT_JOB_MEMORY;
+        ext.process_memory_limit = limits.job_memory_limit_bytes;
+        ext.job_memory_limit = limits.job_memory_limit_bytes;
+    }
     ext.basic_limit_information.active_process_limit = limits.max_active_processes.max(1);
-    ext.process_memory_limit = limits.job_memory_limit_bytes;
-    ext.job_memory_limit = limits.job_memory_limit_bytes;
 
     // SAFETY: `job.as_raw()` is valid and `ext` size matches `JobObjectExtendedLimitInformation`.
     let ok_ext = unsafe {

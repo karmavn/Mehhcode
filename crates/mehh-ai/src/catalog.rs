@@ -8,7 +8,7 @@ pub fn builtin_models_slice() -> &'static [Model] {
     &BUILTIN_MODELS
 }
 
-/// Builtin catalog of popular LLM models across 15 providers.
+/// Builtin catalog of popular LLM models across 16 providers.
 pub fn builtin_models() -> Vec<Model> {
     BUILTIN_MODELS.clone()
 }
@@ -52,6 +52,54 @@ fn build_builtin_models() -> Vec<Model> {
             context_window: 200_000,
             max_tokens: 32_000,
             headers: None,
+            ..Default::default()
+        },
+        Model {
+            id: "claude-opus-5-5".to_string(),
+            name: "Claude Opus 5.5".to_string(),
+            api: "anthropic-messages".to_string(),
+            provider: "anthropic".to_string(),
+            base_url: "https://api.anthropic.com/v1".to_string(),
+            reasoning: true,
+            input: vec!["text".to_string(), "image".to_string()],
+            cost: ModelCost {
+                input: 4.0,
+                output: 20.0,
+                cache_read: 0.4,
+                cache_write: 5.0,
+            },
+            context_window: 1_000_000,
+            max_tokens: 128_000,
+            headers: None,
+            compat: Some(ModelCompat {
+                supports_long_cache_retention: Some(true),
+                force_adaptive_thinking: Some(true),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        Model {
+            id: "claude-fable-5-2".to_string(),
+            name: "Claude Fable 5.2".to_string(),
+            api: "anthropic-messages".to_string(),
+            provider: "anthropic".to_string(),
+            base_url: "https://api.anthropic.com/v1".to_string(),
+            reasoning: true,
+            input: vec!["text".to_string(), "image".to_string()],
+            cost: ModelCost {
+                input: 8.0,
+                output: 40.0,
+                cache_read: 0.8,
+                cache_write: 10.0,
+            },
+            context_window: 1_000_000,
+            max_tokens: 128_000,
+            headers: None,
+            compat: Some(ModelCompat {
+                supports_long_cache_retention: Some(true),
+                force_adaptive_thinking: Some(true),
+                ..Default::default()
+            }),
             ..Default::default()
         },
         Model {
@@ -243,6 +291,75 @@ fn build_builtin_models() -> Vec<Model> {
             }),
             ..Default::default()
         },
+        Model {
+            id: "gpt-6-astra".to_string(),
+            name: "GPT-6 Astra".to_string(),
+            api: "openai-completions".to_string(),
+            provider: "openai".to_string(),
+            base_url: "https://api.openai.com/v1".to_string(),
+            reasoning: true,
+            input: vec!["text".to_string(), "image".to_string()],
+            cost: ModelCost {
+                input: 10.0,
+                output: 50.0,
+                cache_read: 1.0,
+                cache_write: 0.0,
+            },
+            context_window: 1_050_000,
+            max_tokens: 128_000,
+            headers: None,
+            compat: Some(ModelCompat {
+                supports_long_cache_retention: Some(true),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        Model {
+            id: "gpt-6-sol".to_string(),
+            name: "GPT-6 Sol".to_string(),
+            api: "openai-completions".to_string(),
+            provider: "openai".to_string(),
+            base_url: "https://api.openai.com/v1".to_string(),
+            reasoning: true,
+            input: vec!["text".to_string(), "image".to_string()],
+            cost: ModelCost {
+                input: 2.0,
+                output: 10.0,
+                cache_read: 0.2,
+                cache_write: 0.0,
+            },
+            context_window: 1_050_000,
+            max_tokens: 128_000,
+            headers: None,
+            compat: Some(ModelCompat {
+                supports_long_cache_retention: Some(true),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        Model {
+            id: "gpt-6-luna".to_string(),
+            name: "GPT-6 Luna".to_string(),
+            api: "openai-completions".to_string(),
+            provider: "openai".to_string(),
+            base_url: "https://api.openai.com/v1".to_string(),
+            reasoning: true,
+            input: vec!["text".to_string(), "image".to_string()],
+            cost: ModelCost {
+                input: 0.10,
+                output: 0.50,
+                cache_read: 0.01,
+                cache_write: 0.0,
+            },
+            context_window: 1_050_000,
+            max_tokens: 128_000,
+            headers: None,
+            compat: Some(ModelCompat {
+                supports_long_cache_retention: Some(true),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
 
         // 3. OpenAI Responses models (openai-responses)
         Model {
@@ -333,6 +450,75 @@ fn build_builtin_models() -> Vec<Model> {
             }),
             ..Default::default()
         },
+        Model {
+            id: "gpt-6-astra".to_string(),
+            name: "GPT-6 Astra (Responses)".to_string(),
+            api: "openai-responses".to_string(),
+            provider: "openai-responses".to_string(),
+            base_url: "https://api.openai.com/v1".to_string(),
+            reasoning: true,
+            input: vec!["text".to_string(), "image".to_string()],
+            cost: ModelCost {
+                input: 10.0,
+                output: 50.0,
+                cache_read: 1.0,
+                cache_write: 0.0,
+            },
+            context_window: 1_050_000,
+            max_tokens: 128_000,
+            headers: None,
+            compat: Some(ModelCompat {
+                supports_long_cache_retention: Some(true),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        Model {
+            id: "gpt-6-sol".to_string(),
+            name: "GPT-6 Sol (Responses)".to_string(),
+            api: "openai-responses".to_string(),
+            provider: "openai-responses".to_string(),
+            base_url: "https://api.openai.com/v1".to_string(),
+            reasoning: true,
+            input: vec!["text".to_string(), "image".to_string()],
+            cost: ModelCost {
+                input: 2.0,
+                output: 10.0,
+                cache_read: 0.2,
+                cache_write: 0.0,
+            },
+            context_window: 1_050_000,
+            max_tokens: 128_000,
+            headers: None,
+            compat: Some(ModelCompat {
+                supports_long_cache_retention: Some(true),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        Model {
+            id: "gpt-6-luna".to_string(),
+            name: "GPT-6 Luna (Responses)".to_string(),
+            api: "openai-responses".to_string(),
+            provider: "openai-responses".to_string(),
+            base_url: "https://api.openai.com/v1".to_string(),
+            reasoning: true,
+            input: vec!["text".to_string(), "image".to_string()],
+            cost: ModelCost {
+                input: 0.10,
+                output: 0.50,
+                cache_read: 0.01,
+                cache_write: 0.0,
+            },
+            context_window: 1_050_000,
+            max_tokens: 128_000,
+            headers: None,
+            compat: Some(ModelCompat {
+                supports_long_cache_retention: Some(true),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
 
         // 4. Google models (google-generative-ai)
         Model {
@@ -373,6 +559,101 @@ fn build_builtin_models() -> Vec<Model> {
             headers: None,
             ..Default::default()
         },
+        Model {
+            id: "gemini-3.8-flash".to_string(),
+            name: "Gemini 3.8 Flash".to_string(),
+            api: "google-generative-ai".to_string(),
+            provider: "google".to_string(),
+            base_url: "https://generativelanguage.googleapis.com/v1beta".to_string(),
+            reasoning: true,
+            input: vec!["text".to_string(), "image".to_string()],
+            cost: ModelCost {
+                input: 0.75,
+                output: 3.75,
+                cache_read: 0.075,
+                cache_write: 0.0,
+            },
+            context_window: 1_048_576,
+            max_tokens: 65_536,
+            headers: None,
+            ..Default::default()
+        },
+        Model {
+            id: "gemini-4-hydrogen".to_string(),
+            name: "Gemini 4 Hydrogen".to_string(),
+            api: "google-generative-ai".to_string(),
+            provider: "google".to_string(),
+            base_url: "https://generativelanguage.googleapis.com/v1beta".to_string(),
+            reasoning: true,
+            input: vec!["text".to_string(), "image".to_string()],
+            cost: ModelCost {
+                input: 1.5,
+                output: 7.5,
+                cache_read: 0.075,
+                cache_write: 0.0,
+            },
+            context_window: 1_048_576,
+            max_tokens: 65_536,
+            headers: None,
+            ..Default::default()
+        },
+        Model {
+            id: "gemini-4-argon".to_string(),
+            name: "Gemini 4 Argon".to_string(),
+            api: "google-generative-ai".to_string(),
+            provider: "google".to_string(),
+            base_url: "https://generativelanguage.googleapis.com/v1beta".to_string(),
+            reasoning: true,
+            input: vec!["text".to_string(), "image".to_string()],
+            cost: ModelCost {
+                input: 2.0,
+                output: 10.0,
+                cache_read: 0.1,
+                cache_write: 0.0,
+            },
+            context_window: 1_048_576,
+            max_tokens: 65_536,
+            headers: None,
+            ..Default::default()
+        },
+        Model {
+            id: "gemini-4-carbon".to_string(),
+            name: "Gemini 4 Carbon".to_string(),
+            api: "google-generative-ai".to_string(),
+            provider: "google".to_string(),
+            base_url: "https://generativelanguage.googleapis.com/v1beta".to_string(),
+            reasoning: true,
+            input: vec!["text".to_string(), "image".to_string()],
+            cost: ModelCost {
+                input: 2.0,
+                output: 10.0,
+                cache_read: 0.1,
+                cache_write: 0.0,
+            },
+            context_window: 1_048_576,
+            max_tokens: 65_536,
+            headers: None,
+            ..Default::default()
+        },
+        Model {
+            id: "gemini-4-neon".to_string(),
+            name: "Gemini 4 Neon".to_string(),
+            api: "google-generative-ai".to_string(),
+            provider: "google".to_string(),
+            base_url: "https://generativelanguage.googleapis.com/v1beta".to_string(),
+            reasoning: true,
+            input: vec!["text".to_string(), "image".to_string()],
+            cost: ModelCost {
+                input: 3.0,
+                output: 15.0,
+                cache_read: 0.15,
+                cache_write: 0.0,
+            },
+            context_window: 1_048_576,
+            max_tokens: 65_536,
+            headers: None,
+            ..Default::default()
+        },
 
         // 5. Google Vertex models (google-vertex)
         Model {
@@ -409,6 +690,101 @@ fn build_builtin_models() -> Vec<Model> {
                 cache_write: 0.0,
             },
             context_window: 1_000_000,
+            max_tokens: 65_536,
+            headers: None,
+            ..Default::default()
+        },
+        Model {
+            id: "gemini-3.8-flash".to_string(),
+            name: "Gemini 3.8 Flash (Vertex)".to_string(),
+            api: "google-vertex".to_string(),
+            provider: "google-vertex".to_string(),
+            base_url: "".to_string(),
+            reasoning: true,
+            input: vec!["text".to_string(), "image".to_string()],
+            cost: ModelCost {
+                input: 0.75,
+                output: 3.75,
+                cache_read: 0.075,
+                cache_write: 0.0,
+            },
+            context_window: 1_048_576,
+            max_tokens: 65_536,
+            headers: None,
+            ..Default::default()
+        },
+        Model {
+            id: "gemini-4-hydrogen".to_string(),
+            name: "Gemini 4 Hydrogen (Vertex)".to_string(),
+            api: "google-vertex".to_string(),
+            provider: "google-vertex".to_string(),
+            base_url: "".to_string(),
+            reasoning: true,
+            input: vec!["text".to_string(), "image".to_string()],
+            cost: ModelCost {
+                input: 1.5,
+                output: 7.5,
+                cache_read: 0.075,
+                cache_write: 0.0,
+            },
+            context_window: 1_048_576,
+            max_tokens: 65_536,
+            headers: None,
+            ..Default::default()
+        },
+        Model {
+            id: "gemini-4-argon".to_string(),
+            name: "Gemini 4 Argon (Vertex)".to_string(),
+            api: "google-vertex".to_string(),
+            provider: "google-vertex".to_string(),
+            base_url: "".to_string(),
+            reasoning: true,
+            input: vec!["text".to_string(), "image".to_string()],
+            cost: ModelCost {
+                input: 2.0,
+                output: 10.0,
+                cache_read: 0.1,
+                cache_write: 0.0,
+            },
+            context_window: 1_048_576,
+            max_tokens: 65_536,
+            headers: None,
+            ..Default::default()
+        },
+        Model {
+            id: "gemini-4-carbon".to_string(),
+            name: "Gemini 4 Carbon (Vertex)".to_string(),
+            api: "google-vertex".to_string(),
+            provider: "google-vertex".to_string(),
+            base_url: "".to_string(),
+            reasoning: true,
+            input: vec!["text".to_string(), "image".to_string()],
+            cost: ModelCost {
+                input: 2.0,
+                output: 10.0,
+                cache_read: 0.1,
+                cache_write: 0.0,
+            },
+            context_window: 1_048_576,
+            max_tokens: 65_536,
+            headers: None,
+            ..Default::default()
+        },
+        Model {
+            id: "gemini-4-neon".to_string(),
+            name: "Gemini 4 Neon (Vertex)".to_string(),
+            api: "google-vertex".to_string(),
+            provider: "google-vertex".to_string(),
+            base_url: "".to_string(),
+            reasoning: true,
+            input: vec!["text".to_string(), "image".to_string()],
+            cost: ModelCost {
+                input: 3.0,
+                output: 15.0,
+                cache_read: 0.15,
+                cache_write: 0.0,
+            },
+            context_window: 1_048_576,
             max_tokens: 65_536,
             headers: None,
             ..Default::default()
@@ -457,6 +833,54 @@ fn build_builtin_models() -> Vec<Model> {
             headers: None,
             compat: Some(ModelCompat {
                 supports_long_cache_retention: Some(false),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        Model {
+            id: "anthropic.claude-opus-5-5".to_string(),
+            name: "Claude Opus 5.5 (Bedrock)".to_string(),
+            api: "bedrock-converse-stream".to_string(),
+            provider: "amazon-bedrock".to_string(),
+            base_url: "".to_string(),
+            reasoning: true,
+            input: vec!["text".to_string(), "image".to_string()],
+            cost: ModelCost {
+                input: 4.0,
+                output: 20.0,
+                cache_read: 0.4,
+                cache_write: 5.0,
+            },
+            context_window: 1_000_000,
+            max_tokens: 128_000,
+            headers: None,
+            compat: Some(ModelCompat {
+                supports_long_cache_retention: Some(true),
+                force_adaptive_thinking: Some(true),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        Model {
+            id: "global.anthropic.claude-fable-5-2".to_string(),
+            name: "Claude Fable 5.2 (Bedrock)".to_string(),
+            api: "bedrock-converse-stream".to_string(),
+            provider: "amazon-bedrock".to_string(),
+            base_url: "".to_string(),
+            reasoning: true,
+            input: vec!["text".to_string(), "image".to_string()],
+            cost: ModelCost {
+                input: 8.0,
+                output: 40.0,
+                cache_read: 0.8,
+                cache_write: 10.0,
+            },
+            context_window: 1_000_000,
+            max_tokens: 128_000,
+            headers: None,
+            compat: Some(ModelCompat {
+                supports_long_cache_retention: Some(true),
+                force_adaptive_thinking: Some(true),
                 ..Default::default()
             }),
             ..Default::default()
@@ -1017,7 +1441,7 @@ pub fn env_api_key_name(provider: &str) -> &'static str {
         "google-vertex" => "GOOGLE_CLOUD_API_KEY",
         "amazon-bedrock" => "AWS_ACCESS_KEY_ID",
         "mistral" => "MISTRAL_API_KEY",
-        "azure" | "azure-openai-responses" => "AZURE_OPENAI_API_KEY",
+        "azure" | "azure-openai" | "azure-openai-responses" => "AZURE_OPENAI_API_KEY",
         "openrouter" => "OPENROUTER_API_KEY",
         "groq" => "GROQ_API_KEY",
         "deepseek" => "DEEPSEEK_API_KEY",
@@ -1054,22 +1478,36 @@ pub fn default_base_url(provider: &str) -> Option<&'static str> {
 /// Resolves a model given either (provider, Some(model_id)) or a single identifier string
 /// (e.g., "anthropic/claude-sonnet-4-5", "gpt-4o", or "google").
 pub fn resolve_model(provider_or_id: &str, model_id: Option<&str>) -> Option<Model> {
+    fn normalize_provider(raw: &str) -> &str {
+        let trimmed = raw.trim();
+        if crate::azure_openai::is_azure_openai_provider(trimmed) {
+            "azure-openai-responses"
+        } else {
+            trimmed
+        }
+    }
     let models = builtin_models_slice();
 
     if let Some(id) = model_id {
+        let prov = normalize_provider(provider_or_id);
+        let id_trimmed = id.trim();
         return models
             .iter()
             .find(|m| {
-                m.provider.eq_ignore_ascii_case(provider_or_id) && m.id.eq_ignore_ascii_case(id)
+                m.provider.eq_ignore_ascii_case(prov) && m.id.eq_ignore_ascii_case(id_trimmed)
             })
             .cloned();
     }
 
+    let trimmed = provider_or_id.trim();
+
     // 1. Check slash notation: "provider/model_id"
-    if let Some((prov, id)) = provider_or_id.split_once('/') {
+    if let Some((prov, id)) = trimmed.split_once('/') {
+        let norm_prov = normalize_provider(prov);
+        let id_trimmed = id.trim();
         if let Some(found) = models
             .iter()
-            .find(|m| m.provider.eq_ignore_ascii_case(prov) && m.id.eq_ignore_ascii_case(id))
+            .find(|m| m.provider.eq_ignore_ascii_case(norm_prov) && m.id.eq_ignore_ascii_case(id_trimmed))
         {
             return Some(found.clone());
         }
@@ -1078,15 +1516,16 @@ pub fn resolve_model(provider_or_id: &str, model_id: Option<&str>) -> Option<Mod
     // 2. Check exact model id match
     if let Some(found) = models
         .iter()
-        .find(|m| m.id.eq_ignore_ascii_case(provider_or_id))
+        .find(|m| m.id.eq_ignore_ascii_case(trimmed))
     {
         return Some(found.clone());
     }
 
     // 3. Check provider default fallback
+    let norm_prov = normalize_provider(trimmed);
     models
         .iter()
-        .find(|m| m.provider.eq_ignore_ascii_case(provider_or_id))
+        .find(|m| m.provider.eq_ignore_ascii_case(norm_prov))
         .cloned()
 }
 
@@ -1162,6 +1601,8 @@ mod tests {
         assert_eq!(env_api_key_name("google-vertex"), "GOOGLE_CLOUD_API_KEY");
         assert_eq!(env_api_key_name("amazon-bedrock"), "AWS_ACCESS_KEY_ID");
         assert_eq!(env_api_key_name("mistral"), "MISTRAL_API_KEY");
+        assert_eq!(env_api_key_name("azure"), "AZURE_OPENAI_API_KEY");
+        assert_eq!(env_api_key_name("azure-openai"), "AZURE_OPENAI_API_KEY");
         assert_eq!(env_api_key_name("azure-openai-responses"), "AZURE_OPENAI_API_KEY");
         assert_eq!(env_api_key_name("groq"), "GROQ_API_KEY");
         assert_eq!(env_api_key_name("deepseek"), "DEEPSEEK_API_KEY");
@@ -1211,5 +1652,66 @@ mod tests {
             default_base_url(" Anthropic "),
             Some("https://api.anthropic.com/v1")
         );
+    }
+
+    #[test]
+    fn test_catalog_includes_2026_claude5_and_gpt6_while_keeping_provider_defaults() {
+        let fable = resolve_model("anthropic", Some("claude-fable-5-2")).expect("claude-fable-5-2");
+        assert_eq!(fable.context_window, 1_000_000);
+        assert_eq!(fable.max_tokens, 128_000);
+        assert!(fable.reasoning);
+
+        let opus55 = resolve_model("anthropic", Some("claude-opus-5-5")).expect("claude-opus-5-5");
+        assert_eq!(opus55.context_window, 1_000_000);
+        assert_eq!(opus55.max_tokens, 128_000);
+
+        for (prov, id) in [
+            ("openai", "gpt-6-astra"),
+            ("openai", "gpt-6-sol"),
+            ("openai", "gpt-6-luna"),
+            ("openai-responses", "gpt-6-astra"),
+            ("openai-responses", "gpt-6-sol"),
+            ("openai-responses", "gpt-6-luna"),
+        ] {
+            let m = resolve_model(prov, Some(id)).unwrap_or_else(|| panic!("missing {prov}/{id}"));
+            assert_eq!(m.context_window, 1_050_000, "{prov}/{id} ctx");
+            assert_eq!(m.max_tokens, 128_000, "{prov}/{id} max_tokens");
+            assert!(m.reasoning, "{prov}/{id} reasoning");
+        }
+
+        assert!(resolve_model("amazon-bedrock", Some("global.anthropic.claude-fable-5-2")).is_some());
+        assert!(resolve_model("amazon-bedrock", Some("anthropic.claude-opus-5-5")).is_some());
+
+        // Provider index-0 defaults remain stable for existing callers.
+        assert_eq!(resolve_model("anthropic", None).unwrap().id, "claude-sonnet-4-5");
+        assert_eq!(resolve_model("openai", None).unwrap().id, "gpt-4o");
+        assert_eq!(resolve_model("google", None).unwrap().id, "gemini-2.5-pro");
+    }
+
+    #[test]
+    fn test_catalog_includes_gemini_4_and_38_while_keeping_provider_defaults() {
+        for prov in ["google", "google-vertex"] {
+            for id in [
+                "gemini-4-carbon",
+                "gemini-4-argon",
+                "gemini-4-neon",
+                "gemini-4-hydrogen",
+                "gemini-3.8-flash",
+            ] {
+                let m = resolve_model(prov, Some(id))
+                    .unwrap_or_else(|| panic!("missing {prov}/{id}"));
+                assert_eq!(m.context_window, 1_048_576, "{prov}/{id} ctx");
+                assert_eq!(m.max_tokens, 65_536, "{prov}/{id} max_tokens");
+                assert!(m.reasoning, "{prov}/{id} reasoning");
+            }
+        }
+        assert_eq!(resolve_model("google", None).unwrap().id, "gemini-2.5-pro");
+        assert_eq!(
+            resolve_model("google-vertex", None).unwrap().id,
+            "gemini-2.5-pro"
+        );
+        let azure = resolve_model(" azure ", Some(" gpt-4o ")).expect("azure alias resolves");
+        assert_eq!(azure.provider, "azure-openai-responses");
+        assert_eq!(azure.id, "gpt-4o");
     }
 }

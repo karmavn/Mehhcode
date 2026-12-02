@@ -523,7 +523,27 @@ async fn prepare_request_replaces_moim_block_instead_of_appending() {
     let (user, _history, config) = session.prepare_prompt("hello");
     let hook = config.prepare_request.expect("prepare hook");
     let mut messages = vec![user];
-    for _ in 0..3 {
+    // Unchanged Turn 0 must short-circuit with None (avoiding unnecessary history clones).
+    let noop = hook(
+        mehh_agent::types::PrepareRequestContext {
+            context: mehh_agent::types::AgentContext {
+                messages: Arc::new(messages.clone()),
+                tools: None,
+            },
+            model: faux_model(),
+            thinking_level: None,
+        },
+        CancellationToken::new(),
+    )
+    .await;
+    assert!(
+        noop.is_none(),
+        "unchanged checklist must return None without cloning messages"
+    );
+
+    // Updating todo state must replace the trailing block in place rather than appending.
+    for task in ["second task", "third task"] {
+        session.todo_state.write().await.add(task.to_string());
         let ctx = mehh_agent::types::PrepareRequestContext {
             context: mehh_agent::types::AgentContext {
                 messages: Arc::new(messages.clone()),
@@ -547,6 +567,7 @@ async fn prepare_request_replaces_moim_block_instead_of_appending() {
         1,
         "moim block duplicated across turns: {text}"
     );
+    assert!(text.contains("third task"), "latest task missing: {text}");
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -682,6 +703,7 @@ async fn after_tool_call_records_lead_worker_outcome() {
         args: serde_json::Map::new(),
         result: mehh_agent::AgentToolResult::text("failed"),
         is_error: true,
+        duration_ms: Some(5),
         context: mehh_agent::types::AgentContext {
             messages: Arc::new(Vec::new()),
             tools: None,
@@ -1080,14 +1102,14 @@ async fn prepare_request_deduplicates_moim_blocks_across_messages() {
     let hook = config.prepare_request.expect("prepare hook");
     let stale_msg = Message::User(UserMessage {
         content: UserContent::Text(
-            "old prompt\n\n<working_checklist>\nstale\n</working_checklist>".to_string(),
+            "old prompt\n\n<working_checklist>\nActive tasks:\n[ ] #1 stale (pending)\n</working_checklist>".to_string(),
         ),
         timestamp: now_ms(),
     });
     let dup_latest = match user {
         Message::User(mut u) => {
             u.content = UserContent::Text(
-                "latest\n\n<working_checklist>\ndup1\n</working_checklist>\n\n<working_checklist>\ndup2\n</working_checklist>".to_string(),
+                "latest\n\n<working_checklist>\nActive tasks:\n[ ] #1 dup1 (pending)\n</working_checklist>\n\n<working_checklist>\nActive tasks:\n[ ] #2 dup2 (pending)\n</working_checklist>".to_string(),
             );
             Message::User(u)
         }
@@ -2877,26 +2899,7 @@ async fn same_length_moim_edit_across_turns_and_mid_loop_delta_persist_exact_wir
 async fn sandbox_redacts_secrets_from_tool_output_and_records_audit_log() {
     let _env_lock = crate::ENV_MUTEX.lock().await;
     let dir = crate::TempTestDir::new("sandbox_redact_turn");
-    struct HomeGuard(Option<std::ffi::OsString>, Option<std::ffi::OsString>);
-    impl Drop for HomeGuard {
-        fn drop(&mut self) {
-            unsafe {
-                match self.0.take() {
-                    Some(v) => std::env::set_var("USERPROFILE", v),
-                    None => std::env::remove_var("USERPROFILE"),
-                }
-                match self.1.take() {
-                    Some(v) => std::env::set_var("HOME", v),
-                    None => std::env::remove_var("HOME"),
-                }
-            }
-        }
-    }
-    let _home = HomeGuard(std::env::var_os("USERPROFILE"), std::env::var_os("HOME"));
-    unsafe {
-        std::env::set_var("USERPROFILE", dir.path());
-        std::env::set_var("HOME", dir.path());
-    }
+    let _home = crate::HomeGuard::enter(dir.path(), &_env_lock);
 
     let secret_file = dir.path().join("creds.txt");
     std::fs::write(&secret_file, "API_TOKEN=sk-proj-AbCdEf1234567890GhIjKlMnOpQrStUvWxYz\n").unwrap();
@@ -2978,26 +2981,7 @@ async fn sandbox_redacts_secrets_from_tool_output_and_records_audit_log() {
 async fn sandbox_reload_and_session_switch_lifecycle_respects_trust() {
     let _env_lock = crate::ENV_MUTEX.lock().await;
     let dir = crate::TempTestDir::new("sandbox_lifecycle");
-    struct HomeGuard(Option<std::ffi::OsString>, Option<std::ffi::OsString>);
-    impl Drop for HomeGuard {
-        fn drop(&mut self) {
-            unsafe {
-                match self.0.take() {
-                    Some(v) => std::env::set_var("USERPROFILE", v),
-                    None => std::env::remove_var("USERPROFILE"),
-                }
-                match self.1.take() {
-                    Some(v) => std::env::set_var("HOME", v),
-                    None => std::env::remove_var("HOME"),
-                }
-            }
-        }
-    }
-    let _home = HomeGuard(std::env::var_os("USERPROFILE"), std::env::var_os("HOME"));
-    unsafe {
-        std::env::set_var("USERPROFILE", dir.path());
-        std::env::set_var("HOME", dir.path());
-    }
+    let _home = crate::HomeGuard::enter(dir.path(), &_env_lock);
 
     let untrusted = AgentSession::new_with_trust(
         dir.path().to_path_buf(),
@@ -3182,6 +3166,7 @@ fn cache_opt_worker_context_window_triggers_proactive_compaction() {
     {
         let mut lw = mehh_ai::lock_recover(&session.lead_worker);
         lw.worker_model = Some(worker);
+        lw.worker_provider = Some(Arc::new(FauxProvider::new()));
         lw.lead_turns = 1;
         lw.current_turn_in_prompt = 1;
         assert!(lw.should_use_worker());
@@ -3205,5 +3190,1498 @@ fn cache_opt_worker_context_window_triggers_proactive_compaction() {
     assert!(
         session.prepare_proactive_compaction().is_some(),
         "proactive compaction must use active Worker's 10k context window instead of Lead's 200k"
+    );
+}
+
+#[test]
+fn sandbox_cli_allow_domain_respects_explicit_network_off_override() {
+    let dir = crate::TempTestDir::new("sandbox_cli_net_off");
+    let mut session = AgentSession::new_with_trust(
+        dir.path().to_path_buf(),
+        faux_model(),
+        Arc::new(FauxProvider::new()),
+        SessionManager::in_memory(dir.path()),
+        Settings::default(),
+        true,
+    );
+    session.set_cli_sandbox_overrides(crate::agent_session::CliSandboxOverrides {
+        allowed_domains: vec!["api.example.com".to_string()],
+        ..Default::default()
+    });
+    assert_eq!(
+        session.sandbox_config_snapshot().network,
+        mehh_sandbox::NetworkMode::Allowlist
+    );
+
+    session
+        .set_sandbox_network_setting(mehh_sandbox::NetworkMode::Off)
+        .unwrap();
+    session.recompute_effective_sandbox_config();
+    assert_eq!(
+        session.sandbox_config_snapshot().network,
+        mehh_sandbox::NetworkMode::Off,
+        "explicit NetworkMode::Off must not be re-promoted to Allowlist by CLI allowed_domains"
+    );
+}
+
+#[tokio::test]
+async fn case_b_overflow_persists_working_checklist_via_context_edit() {
+    let dir = crate::TempTestDir::new("case_b_moim_persist");
+    let mut sm = SessionManager::in_memory(dir.path());
+    for i in 0..3 {
+        sm.append_message(Message::User(UserMessage {
+            content: UserContent::Text(format!("prior {i}: {}", "word ".repeat(600))),
+            timestamp: now_ms(),
+        }))
+        .unwrap();
+        sm.append_message(Message::Assistant(mehh_ai::faux_assistant_message(
+            format!("reply {i}: {}", "word ".repeat(600)),
+        )))
+        .unwrap();
+    }
+
+    let faux = Arc::new(FauxProvider::with_responses(vec![
+        mehh_ai::faux_assistant_message("Turn 0 completed before overflow"),
+        mehh_ai::AssistantMessage {
+            content: Vec::new(),
+            api: "faux".to_string(),
+            provider: "faux".to_string(),
+            model: "faux-model".to_string(),
+            response_id: None,
+            usage: mehh_ai::Usage::default(),
+            stop_reason: StopReason::Error,
+            error_message: Some("prompt is too long: exceeded context length".to_string()),
+            timestamp: now_ms(),
+        },
+        mehh_ai::faux_assistant_message("## Goal\nCompacted summary."),
+        mehh_ai::faux_assistant_message("Continued cleanly"),
+    ]));
+
+    let mut session = AgentSession::new_with_trust(
+        dir.path().to_path_buf(),
+        faux_model(),
+        faux,
+        sm,
+        Settings::default(),
+        true,
+    );
+    session
+        .todo_state
+        .write()
+        .await
+        .add("Persist across Case B compaction".to_string());
+    session.follow_up("follow-up step");
+
+    let _ = session.prompt("start work", None).await.unwrap();
+    let persisted_context = session.session.build_context_messages();
+    let rendered = serde_json::to_string(&persisted_context).unwrap();
+    assert!(
+        rendered.contains("Persist across Case B compaction"),
+        "Case B overflow compaction must persist active <working_checklist> via ContextEdit: {rendered}"
+    );
+}
+
+#[tokio::test]
+async fn manual_compact_persists_working_checklist_and_missing_first_kept_does_not_edit_old_entry() {
+    let dir = crate::TempTestDir::new("manual_compact_moim");
+    let mut sm = SessionManager::in_memory(dir.path());
+    for i in 0..3 {
+        sm.append_message(Message::User(UserMessage {
+            content: UserContent::Text(format!("prior {i}: {}", "word ".repeat(600))),
+            timestamp: now_ms(),
+        }))
+        .unwrap();
+        sm.append_message(Message::Assistant(mehh_ai::faux_assistant_message(
+            format!("reply {i}: {}", "word ".repeat(600)),
+        )))
+        .unwrap();
+    }
+
+    let faux = Arc::new(FauxProvider::with_responses(vec![
+        mehh_ai::faux_assistant_message("## Goal\nCompacted summary."),
+    ]));
+    let mut session = AgentSession::new_with_trust(
+        dir.path().to_path_buf(),
+        faux_model(),
+        faux,
+        sm,
+        Settings::default(),
+        true,
+    );
+    session
+        .todo_state
+        .write()
+        .await
+        .add("Survive manual compact".to_string());
+
+    let summary = session.compact(None).await.unwrap();
+    assert!(summary.is_some());
+    let persisted = serde_json::to_string(&session.session.build_context_messages()).unwrap();
+    assert!(
+        persisted.contains("Survive manual compact"),
+        "manual compact must persist active <working_checklist> into kept branch: {persisted}"
+    );
+
+    // If first_kept_entry_id is missing, persist_working_checklist_after_compaction must NOT
+    // attach a ContextEdit onto pre-compaction entry 0.
+    let mut broken_sm = SessionManager::in_memory(dir.path());
+    broken_sm
+        .append_message(Message::User(UserMessage {
+            content: UserContent::Text("dropped early msg".to_string()),
+            timestamp: now_ms(),
+        }))
+        .unwrap();
+    let mut broken_session = AgentSession::new_with_trust(
+        dir.path().to_path_buf(),
+        faux_model(),
+        Arc::new(FauxProvider::new()),
+        broken_sm,
+        Settings::default(),
+        true,
+    );
+    broken_session
+        .todo_state
+        .write()
+        .await
+        .add("Must not attach to missing kept id".to_string());
+    broken_session
+        .apply_prepared_compaction("sum".to_string(), "nonexistent-id".to_string(), 100)
+        .unwrap();
+    let has_context_edit = broken_session
+        .session
+        .active_path_entries()
+        .iter()
+        .any(|e| matches!(e.kind, crate::session::SessionEntryKind::ContextEdit { .. }));
+    assert!(
+        !has_context_edit,
+        "missing first_kept_entry_id must not attach a ContextEdit to pre-compaction entry 0"
+    );
+}
+
+#[tokio::test]
+async fn on_session_switched_clears_codemode_kv_store() {
+    let dir = crate::TempTestDir::new("codemode_kv_switch");
+    let mut session = AgentSession::new_with_trust(
+        dir.path().to_path_buf(),
+        faux_model(),
+        Arc::new(FauxProvider::new()),
+        SessionManager::in_memory(dir.path()),
+        Settings::default(),
+        true,
+    );
+    session.enable_mcp_and_codemode(Vec::new(), true);
+    let cm = session.codemode_tool().expect("codemode enabled");
+    cm.kv_store()
+        .lock()
+        .unwrap()
+        .insert("secret".to_string(), serde_json::json!("leaked"));
+
+    session.finish_session_switch().await;
+
+    assert!(
+        cm.kv_store().lock().unwrap().is_empty(),
+        "finish_session_switch must clear codemode kv_store so data does not leak across sessions"
+    );
+}
+
+#[tokio::test]
+async fn reload_does_not_loosen_stricter_active_permission_mode_from_disk() {
+    let _env_lock = crate::ENV_MUTEX.lock().await;
+    let dir = crate::TempTestDir::new("reload_no_loosen");
+    let _home = crate::HomeGuard::enter(dir.path(), &_env_lock);
+
+    let global_dir = dir.path().join(".mehh").join("agent");
+    std::fs::create_dir_all(&global_dir).unwrap();
+    std::fs::write(
+        global_dir.join("settings.json"),
+        r#"{"permissionMode":"auto"}"#,
+    )
+    .unwrap();
+
+    let mut session = AgentSession::new_with_trust(
+        dir.path().to_path_buf(),
+        faux_model(),
+        Arc::new(FauxProvider::new()),
+        SessionManager::in_memory(dir.path()),
+        Settings {
+            permission_mode: Some(crate::tool_inspection::PermissionMode::Auto),
+            ..Default::default()
+        },
+        true,
+    );
+    // User tightens session mode to Chat (e.g. via /mode chat)
+    session
+        .inspection_manager
+        .set_mode(crate::tool_inspection::PermissionMode::Chat)
+        .await;
+    session.settings.permission_mode = Some(crate::tool_inspection::PermissionMode::Chat);
+
+    session.reload().unwrap();
+
+    assert_eq!(
+        session.inspection_manager.mode().await,
+        crate::tool_inspection::PermissionMode::Chat,
+        "reload must not silently loosen a stricter active permission mode back to disk settings"
+    );
+}
+
+#[tokio::test]
+async fn set_api_key_syncs_stale_same_provider_worker_api_key() {
+    let dir = crate::TempTestDir::new("sync_same_prov_worker_key");
+    let reg = crate::models_config::ModelRegistry::builtin_only();
+    let claude = reg.resolve("anthropic", Some("claude-sonnet-4-5")).unwrap();
+    let mut haiku = claude.clone();
+    haiku.id = "claude-haiku-4-5".to_string();
+
+    let mut session = AgentSession::new_with_trust(
+        dir.path().to_path_buf(),
+        claude,
+        Arc::new(FauxProvider::new()),
+        SessionManager::in_memory(dir.path()),
+        Settings::default(),
+        false,
+    );
+    {
+        let mut mgr = session.lead_worker.lock().unwrap();
+        mgr.worker_model = Some(haiku);
+        mgr.worker_provider = Some(Arc::new(FauxProvider::new()));
+        mgr.set_lead_api_key(Some("sk-old".to_string()));
+        mgr.set_worker_api_key(Some("sk-old".to_string()));
+        mgr.lead_turns = 0;
+    }
+
+    session.set_api_key(Some("sk-new".to_string()));
+
+    let active_key = session.lead_worker.lock().unwrap().active_api_key();
+    assert_eq!(
+        active_key.as_deref(),
+        Some("sk-new"),
+        "set_api_key must not leave a stale same-provider worker_api_key overriding lead_api_key"
+    );
+}
+
+#[tokio::test]
+async fn try_overflow_compaction_refreshes_api_key_before_compacting() {
+    use mehh_ai::{AssistantMessageEvent, Context, LlmProvider, StreamOptions};
+    use tokio_util::sync::CancellationToken;
+
+    struct KeyCaptureProvider {
+        seen_keys: Arc<std::sync::Mutex<Vec<Option<String>>>>,
+    }
+
+    impl LlmProvider for KeyCaptureProvider {
+        fn stream(
+            &self,
+            model: &mehh_ai::Model,
+            _context: &Context,
+            options: &StreamOptions,
+            _cancel: CancellationToken,
+        ) -> mehh_ai::AssistantEventStream {
+            self.seen_keys
+                .lock()
+                .unwrap()
+                .push(options.api_key.clone());
+            let (tx, stream) = mehh_ai::create_event_stream();
+            let mut msg = mehh_ai::faux_assistant_message("## Goal\nCompacted.");
+            msg.model = model.id.clone();
+            msg.provider = model.provider.clone();
+            msg.api = model.api.clone();
+            tokio::spawn(async move {
+                let _ = tx
+                    .send(AssistantMessageEvent::Done {
+                        reason: mehh_ai::StopReason::Stop,
+                        message: msg,
+                    })
+                    .await;
+            });
+            stream
+        }
+    }
+
+    let _env_lock = crate::ENV_MUTEX.lock().await;
+    let dir = crate::TempTestDir::new("overflow_refresh_key");
+    let _home = crate::HomeGuard::enter(dir.path(), &_env_lock);
+
+    let prev_anth = std::env::var_os("ANTHROPIC_API_KEY");
+    struct AnthRestore(Option<std::ffi::OsString>);
+    impl Drop for AnthRestore {
+        fn drop(&mut self) {
+            // SAFETY: Held under crate::ENV_MUTEX.
+            unsafe {
+                match &self.0 {
+                    Some(v) => std::env::set_var("ANTHROPIC_API_KEY", v),
+                    None => std::env::remove_var("ANTHROPIC_API_KEY"),
+                }
+            }
+        }
+    }
+    let _anth_guard = AnthRestore(prev_anth);
+    // SAFETY: Held under crate::ENV_MUTEX.
+    unsafe {
+        std::env::remove_var("ANTHROPIC_API_KEY");
+    }
+
+    let auth_path = dir.path().join(".mehh").join("agent").join("auth.json");
+    crate::auth::save_credential(
+        "anthropic",
+        &mehh_ai::oauth::StoredCredential::ApiKey {
+            key: Some("sk-refreshed-overflow".to_string()),
+            env: None,
+        },
+        Some(&auth_path),
+    )
+    .unwrap();
+
+    let mut sm = SessionManager::in_memory(dir.path());
+    for i in 0..4 {
+        sm.append_message(Message::User(UserMessage {
+            content: UserContent::Text(format!("prompt {i}: {}", "word ".repeat(300))),
+            timestamp: now_ms(),
+        }))
+        .unwrap();
+        sm.append_message(Message::Assistant(mehh_ai::faux_assistant_message(
+            format!("reply {i}: {}", "word ".repeat(300)),
+        )))
+        .unwrap();
+    }
+
+    let reg = crate::models_config::ModelRegistry::builtin_only();
+    let claude = reg.resolve("anthropic", Some("claude-sonnet-4-5")).unwrap();
+    let seen_keys = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let provider = Arc::new(KeyCaptureProvider {
+        seen_keys: seen_keys.clone(),
+    });
+    let mut session = AgentSession::new_with_trust(
+        dir.path().to_path_buf(),
+        claude,
+        provider,
+        sm,
+        Settings::default(),
+        true,
+    );
+    session.set_api_key(Some("sk-stale-expired".to_string()));
+
+    let compacted = session.try_overflow_compaction().await.unwrap();
+    assert!(compacted);
+    assert_eq!(
+        seen_keys.lock().unwrap().as_slice(),
+        &[Some("sk-refreshed-overflow".to_string())],
+        "try_overflow_compaction must refresh credentials via ensure_api_key before calling provider"
+    );
+}
+
+#[tokio::test]
+async fn literal_working_checklist_in_user_prompt_is_preserved_across_turns() {
+    let dir = crate::TempTestDir::new("literal_moim_prompt");
+    let faux = Arc::new(FauxProvider::with_responses(vec![
+        mehh_ai::faux_assistant_message("Parsed cleanly."),
+    ]));
+    let mut session = AgentSession::new_with_trust(
+        dir.path().to_path_buf(),
+        faux_model(),
+        faux.clone(),
+        SessionManager::in_memory(dir.path()),
+        Settings::default(),
+        true,
+    );
+    session
+        .todo_state
+        .write()
+        .await
+        .add("Active todo item".to_string());
+
+    let user_prompt = "Fix the <working_checklist> parser in src/todo.rs";
+    let _ = session.prompt(user_prompt, None).await.unwrap();
+
+    let reqs = faux.recorded_requests();
+    let wire_user = match reqs[0].context.messages.last().unwrap() {
+        Message::User(u) => u.content.text(),
+        other => panic!("expected User message, got {other:?}"),
+    };
+    assert!(
+        wire_user.starts_with(user_prompt),
+        "user prompt text after literal <working_checklist> must not be deleted: {wire_user:?}"
+    );
+    assert!(wire_user.contains("Active todo item"));
+
+    let display = crate::todo::strip_working_checklist_display(&wire_user);
+    assert_eq!(
+        display, user_prompt,
+        "display stripping must keep user literal <working_checklist> intact"
+    );
+}
+
+#[tokio::test]
+async fn reload_preserves_explicit_api_key_for_same_provider_worker() {
+    let _env_lock = crate::ENV_MUTEX.lock().await;
+    let dir = crate::TempTestDir::new("reload_explicit_worker_key");
+    let _home = crate::HomeGuard::enter(dir.path(), &_env_lock);
+
+    let prev_anth = std::env::var_os("ANTHROPIC_API_KEY");
+    struct AnthRestore(Option<std::ffi::OsString>);
+    impl Drop for AnthRestore {
+        fn drop(&mut self) {
+            // SAFETY: Held under crate::ENV_MUTEX.
+            unsafe {
+                match &self.0 {
+                    Some(v) => std::env::set_var("ANTHROPIC_API_KEY", v),
+                    None => std::env::remove_var("ANTHROPIC_API_KEY"),
+                }
+            }
+        }
+    }
+    let _anth_guard = AnthRestore(prev_anth);
+    // SAFETY: Held under crate::ENV_MUTEX.
+    unsafe {
+        std::env::set_var("ANTHROPIC_API_KEY", "sk-ambient-env-should-not-win");
+    }
+
+    let agent_dir = dir.path().join(".mehh").join("agent");
+    std::fs::create_dir_all(&agent_dir).unwrap();
+    std::fs::write(
+        agent_dir.join("settings.json"),
+        serde_json::json!({
+            "workerModel": "claude-3-5-haiku-latest",
+            "leadTurns": 1
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let reg = crate::models_config::ModelRegistry::builtin_only();
+    let claude = reg.resolve("anthropic", Some("claude-sonnet-4-5")).unwrap();
+    let settings = Settings {
+        worker_model: Some("claude-3-5-haiku-latest".to_string()),
+        lead_turns: Some(1),
+        ..Default::default()
+    };
+    let mut session = AgentSession::new_with_trust(
+        dir.path().to_path_buf(),
+        claude,
+        Arc::new(FauxProvider::new()),
+        SessionManager::in_memory(dir.path()),
+        settings,
+        true,
+    );
+    session.set_explicit_api_key(Some("sk-explicit-cli-key".to_string()));
+
+    session.reload().unwrap();
+
+    let mut lw = session.lead_worker.lock().unwrap();
+    assert_eq!(
+        lw.worker_model().map(|m| m.id.as_str()),
+        Some("claude-3-5-haiku-latest"),
+        "reload must keep same-provider worker model active"
+    );
+    lw.current_turn_in_prompt = 1;
+    assert_eq!(
+        lw.active_api_key().as_deref(),
+        Some("sk-explicit-cli-key"),
+        "reload must preserve explicit CLI --api-key for same-provider worker over ambient env/auth"
+    );
+}
+
+#[tokio::test]
+async fn reload_and_init_resolve_worker_api_key_from_models_json() {
+    let _env_lock = crate::ENV_MUTEX.lock().await;
+    let dir = crate::TempTestDir::new("reload_models_json_worker_key");
+    let _home = crate::HomeGuard::enter(dir.path(), &_env_lock);
+
+    let agent_dir = dir.path().join(".mehh").join("agent");
+    std::fs::create_dir_all(&agent_dir).unwrap();
+    std::fs::write(
+        agent_dir.join("models.json"),
+        serde_json::json!({
+            "providers": {
+                "custom-worker-gw": {
+                    "baseUrl": "https://worker.example.invalid/v1",
+                    "api": "openai-completions",
+                    "apiKey": "sk-worker-from-models-json",
+                    "models": [
+                        { "id": "worker-fast", "name": "Worker Fast" }
+                    ]
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let settings_json = serde_json::json!({
+        "workerModel": "custom-worker-gw/worker-fast",
+        "leadTurns": 1
+    });
+    std::fs::write(agent_dir.join("settings.json"), settings_json.to_string()).unwrap();
+
+    let reg = crate::models_config::ModelRegistry::builtin_only();
+    let claude = reg.resolve("anthropic", Some("claude-sonnet-4-5")).unwrap();
+    let settings = Settings {
+        worker_model: Some("custom-worker-gw/worker-fast".to_string()),
+        lead_turns: Some(1),
+        ..Default::default()
+    };
+    let mut session = AgentSession::new_with_trust(
+        dir.path().to_path_buf(),
+        claude,
+        Arc::new(FauxProvider::new()),
+        SessionManager::in_memory(dir.path()),
+        settings,
+        true,
+    );
+
+    {
+        let mut lw = session.lead_worker.lock().unwrap();
+        lw.current_turn_in_prompt = 1;
+        assert_eq!(
+            lw.active_api_key().as_deref(),
+            Some("sk-worker-from-models-json"),
+            "AgentSession::new_with_options must resolve worker apiKey from models.json"
+        );
+    }
+
+    session.reload().unwrap();
+
+    {
+        let mut lw = session.lead_worker.lock().unwrap();
+        lw.current_turn_in_prompt = 1;
+        assert_eq!(
+            lw.active_api_key().as_deref(),
+            Some("sk-worker-from-models-json"),
+            "reload must preserve worker apiKey from models.json"
+        );
+    }
+}
+
+#[tokio::test]
+async fn closed_literal_working_checklist_in_user_prose_is_preserved_and_unchanged_turn_skips_clone() {
+    let dir = crate::TempTestDir::new("closed_literal_moim_prompt");
+
+    // 1. No todos: closed literal block at end of user prompt must NOT be stripped.
+    let faux_empty = Arc::new(FauxProvider::with_responses(vec![
+        mehh_ai::faux_assistant_message("Explained."),
+    ]));
+    let mut empty_session = AgentSession::new_with_trust(
+        dir.path().to_path_buf(),
+        faux_model(),
+        faux_empty.clone(),
+        SessionManager::in_memory(dir.path()),
+        Settings::default(),
+        false,
+    );
+    let pasted = "Explain:\n<working_checklist>\nfoo\n</working_checklist>";
+    let _ = empty_session.prompt(pasted, None).await.unwrap();
+    let reqs_empty = faux_empty.recorded_requests();
+    let wire_empty = match reqs_empty[0].context.messages.last().unwrap() {
+        Message::User(u) => u.content.text(),
+        other => panic!("expected User, got {other:?}"),
+    };
+    assert_eq!(
+        wire_empty, pasted,
+        "closed user-pasted <working_checklist> must not be deleted when no todos exist"
+    );
+    assert_eq!(
+        crate::todo::strip_working_checklist_display(&wire_empty),
+        pasted,
+        "display stripping must not delete user-pasted non-system <working_checklist>"
+    );
+
+    // 2. Active todos: pasted trailing block must survive both prepare_request and display stripping,
+    //    and unchanged Turn 0 prepare_request must return None (no unnecessary history clone).
+    let faux_active = Arc::new(FauxProvider::with_responses(vec![
+        mehh_ai::faux_assistant_message("Turn 1 ok."),
+        mehh_ai::faux_assistant_message("Turn 2 ok."),
+    ]));
+    let mut active_session = AgentSession::new_with_trust(
+        dir.path().to_path_buf(),
+        faux_model(),
+        faux_active.clone(),
+        SessionManager::in_memory(dir.path()),
+        Settings::default(),
+        false,
+    );
+    active_session
+        .todo_state
+        .write()
+        .await
+        .add("Real active task".to_string());
+
+    let (user0, history0, cfg0) = active_session.prepare_prompt(pasted);
+    let hook0 = cfg0.prepare_request.expect("prepare_request hook");
+    let mut msgs0 = history0;
+    msgs0.push(user0);
+    let unchanged_update = hook0(
+        mehh_agent::types::PrepareRequestContext {
+            context: mehh_agent::types::AgentContext {
+                messages: Arc::new(msgs0),
+                tools: None,
+            },
+            model: faux_model(),
+            thinking_level: None,
+        },
+        CancellationToken::new(),
+    )
+    .await;
+    assert!(
+        unchanged_update.is_none(),
+        "unchanged Turn 0 must short-circuit without cloning message history"
+    );
+
+    let _ = active_session.prompt(pasted, None).await.unwrap();
+    // 3. Turn 2 unchanged todos with closed literal tags mid-sentence must NOT spuriously append a checklist.
+    let mid_sentence = "Check <working_checklist>foo</working_checklist> in src/todo.rs";
+    let _ = active_session.prompt(mid_sentence, None).await.unwrap();
+
+    let reqs_active = faux_active.recorded_requests();
+    let wire_turn1 = match reqs_active[0].context.messages.last().unwrap() {
+        Message::User(u) => u.content.text(),
+        other => panic!("expected User on turn 1, got {other:?}"),
+    };
+    assert!(
+        wire_turn1.starts_with(pasted),
+        "pasted user block must not be merged/deleted when active todos exist: {wire_turn1:?}"
+    );
+    assert!(wire_turn1.contains("Real active task"));
+    assert_eq!(
+        crate::todo::strip_working_checklist_display(&wire_turn1),
+        pasted,
+        "display stripping must strip only the appended system checklist and preserve user prose"
+    );
+
+    let wire_turn2 = match reqs_active[1].context.messages.last().unwrap() {
+        Message::User(u) => u.content.text(),
+        other => panic!("expected User on turn 2, got {other:?}"),
+    };
+    assert_eq!(
+        wire_turn2, mid_sentence,
+        "unchanged Turn 2 with closed literal tag mid-sentence must not append duplicate checklist"
+    );
+}
+
+#[tokio::test]
+async fn steering_and_post_compaction_user_messages_preserve_closed_literal_working_checklist() {
+    let dir = crate::TempTestDir::new("steering_post_compact_literal_moim");
+    let pasted = "Explain:\n<working_checklist>\nfoo\n</working_checklist>";
+
+    // 1. Untracked steering/follow-up User message with closed literal block:
+    //    - when prev_block already carries the current checklist -> no-op (None) and foo preserved
+    //    - when todos change -> appends active checklist after foo without overwriting foo
+    let session = AgentSession::new_with_trust(
+        dir.path().to_path_buf(),
+        faux_model(),
+        Arc::new(FauxProvider::new()),
+        SessionManager::in_memory(dir.path()),
+        Settings::default(),
+        false,
+    );
+    session.todo_state.write().await.add("Task 1".to_string());
+    let (primary_user, _hist, cfg) = session.prepare_prompt("start");
+    let hook = cfg.prepare_request.expect("prepare_request hook");
+
+    let steering_msg = Message::User(UserMessage {
+        content: UserContent::Text(pasted.to_string()),
+        timestamp: now_ms() + 1,
+    });
+    let unchanged_steering = hook(
+        mehh_agent::types::PrepareRequestContext {
+            context: mehh_agent::types::AgentContext {
+                messages: Arc::new(vec![
+                    primary_user.clone(),
+                    Message::Assistant(mehh_ai::faux_assistant_message("working")),
+                    steering_msg.clone(),
+                ]),
+                tools: None,
+            },
+            model: faux_model(),
+            thinking_level: None,
+        },
+        CancellationToken::new(),
+    )
+    .await;
+    assert!(
+        unchanged_steering.is_none(),
+        "steering message ending with user prose <working_checklist> must not be overwritten when checklist is unchanged"
+    );
+
+    session.todo_state.write().await.add("Task 2".to_string());
+    let updated_steering = hook(
+        mehh_agent::types::PrepareRequestContext {
+            context: mehh_agent::types::AgentContext {
+                messages: Arc::new(vec![
+                    primary_user,
+                    Message::Assistant(mehh_ai::faux_assistant_message("working")),
+                    steering_msg,
+                ]),
+                tools: None,
+            },
+            model: faux_model(),
+            thinking_level: None,
+        },
+        CancellationToken::new(),
+    )
+    .await
+    .expect("expected update when todo list changed");
+    let steering_wire = match updated_steering.context.unwrap().messages.last().unwrap() {
+        Message::User(u) => u.content.text(),
+        other => panic!("expected User, got {other:?}"),
+    };
+    assert!(
+        steering_wire.starts_with(pasted),
+        "steering message user prose <working_checklist> must not be overwritten: {steering_wire:?}"
+    );
+    assert!(steering_wire.contains("Task 2"), "got: {steering_wire:?}");
+
+    // 2. Post-compaction persist_working_checklist_after_compaction on a kept User message
+    //    ending with a pasted closed <working_checklist> must append rather than overwrite.
+    let mut sm = SessionManager::in_memory(dir.path());
+    sm.append_message(Message::User(UserMessage {
+        content: UserContent::Text("old ask".to_string()),
+        timestamp: now_ms(),
+    }))
+    .unwrap();
+    let kept_id = sm
+        .append_message(Message::User(UserMessage {
+            content: UserContent::Text(pasted.to_string()),
+            timestamp: now_ms() + 2,
+        }))
+        .unwrap();
+    sm.append_entry(crate::session::SessionEntryKind::Compaction {
+        summary: "summary".to_string(),
+        first_kept_entry_id: kept_id,
+        tokens_before: 1000,
+    })
+    .unwrap();
+
+    let mut compact_session = AgentSession::new_with_trust(
+        dir.path().to_path_buf(),
+        faux_model(),
+        Arc::new(FauxProvider::new()),
+        sm,
+        Settings::default(),
+        false,
+    );
+    compact_session
+        .todo_state
+        .write()
+        .await
+        .add("Post-compaction task".to_string());
+    compact_session
+        .persist_working_checklist_after_compaction()
+        .unwrap();
+
+    let ctx_msgs = compact_session.session.build_context_messages();
+    let kept_user_text = match ctx_msgs.last().unwrap() {
+        Message::User(u) => u.content.text(),
+        other => panic!("expected kept User message, got {other:?}"),
+    };
+    assert!(
+        kept_user_text.starts_with(pasted),
+        "post-compaction persistence must preserve user prose <working_checklist>: {kept_user_text:?}"
+    );
+    assert!(
+        kept_user_text.contains("Post-compaction task"),
+        "post-compaction task must be appended: {kept_user_text:?}"
+    );
+}
+
+#[tokio::test]
+async fn cycle_model_fails_closed_and_resolves_discovered_models_alongside_worker_reload() {
+    let _env_lock = crate::ENV_MUTEX.lock().await;
+    let dir = crate::TempTestDir::new("cycle_and_worker_discovered");
+    let _home = crate::HomeGuard::enter(dir.path(), &_env_lock);
+
+    let agent_dir = dir.path().join(".mehh").join("agent");
+    std::fs::create_dir_all(&agent_dir).unwrap();
+
+    // 1. Malformed models.json must fail closed in cycle_model() instead of returning Ok(None).
+    std::fs::write(agent_dir.join("models.json"), b"{corrupt-models-json").unwrap();
+    let mut corrupt_session = AgentSession::new_with_trust(
+        dir.path().to_path_buf(),
+        faux_model(),
+        Arc::new(FauxProvider::new()),
+        SessionManager::in_memory(dir.path()),
+        Settings::default(),
+        true,
+    );
+    assert!(
+        corrupt_session.cycle_model().is_err(),
+        "cycle_model must propagate models.json parse errors fail-closed"
+    );
+
+    // 2. Valid models.json + discovered-models.json: both worker_model (init & reload) and cycle_model see discovered models.
+    std::fs::write(agent_dir.join("models.json"), "{}").unwrap();
+    crate::models_config::save_discovered_provider_models(
+        "openrouter",
+        &[mehh_ai::Model {
+            id: "vendor/discovered-worker-7".to_string(),
+            name: "Discovered Worker 7".to_string(),
+            api: "openai-completions".to_string(),
+            provider: "openrouter".to_string(),
+            base_url: "https://openrouter.ai/api/v1".to_string(),
+            context_window: 128_000,
+            max_tokens: 8_192,
+            ..Default::default()
+        }],
+        None,
+    )
+    .unwrap();
+    std::fs::write(
+        agent_dir.join("settings.json"),
+        serde_json::json!({
+            "workerModel": "openrouter/vendor/discovered-worker-7",
+            "leadTurns": 1
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let settings = Settings {
+        worker_model: Some("openrouter/vendor/discovered-worker-7".to_string()),
+        lead_turns: Some(1),
+        ..Default::default()
+    };
+    let mut session = AgentSession::new_with_trust(
+        dir.path().to_path_buf(),
+        faux_model(),
+        Arc::new(FauxProvider::new()),
+        SessionManager::in_memory(dir.path()),
+        settings,
+        true,
+    );
+
+    assert_eq!(
+        session
+            .lead_worker
+            .lock()
+            .unwrap()
+            .worker_model()
+            .map(|m| m.id.as_str()),
+        Some("vendor/discovered-worker-7"),
+        "new_with_options must resolve worker_model from discovered-models.json"
+    );
+
+    session.reload().unwrap();
+    assert_eq!(
+        session
+            .lead_worker
+            .lock()
+            .unwrap()
+            .worker_model()
+            .map(|m| m.id.as_str()),
+        Some("vendor/discovered-worker-7"),
+        "reload must resolve worker_model from discovered-models.json"
+    );
+
+    // Verify cycle_model sees the discovered model in the registry.
+    let reg = crate::models_config::ModelRegistry::load_with_discovered(None, None).unwrap();
+    let idx = reg
+        .models()
+        .iter()
+        .position(|m| m.id == "vendor/discovered-worker-7")
+        .expect("discovered model in registry");
+    let prev_model = reg.models()[idx.saturating_sub(1)].clone();
+    session.set_model(prev_model, Arc::new(FauxProvider::new()));
+    let next = session
+        .cycle_model()
+        .unwrap()
+        .expect("cycle_model must return next model");
+    assert_eq!(
+        next.id, "vendor/discovered-worker-7",
+        "cycle_model must include models from discovered-models.json"
+    );
+
+    // 3. Corrupt discovered-models.json (with valid models.json) must fall back to built-ins + models.json
+    // across new_with_options, reload, and cycle_model instead of aborting or dropping built-in worker_model.
+    std::fs::write(agent_dir.join("discovered-models.json"), b"{corrupt-cache").unwrap();
+    std::fs::write(
+        agent_dir.join("settings.json"),
+        serde_json::json!({
+            "workerModel": "claude-3-5-haiku-latest",
+            "leadTurns": 1
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let fallback_session = AgentSession::new_with_trust(
+        dir.path().to_path_buf(),
+        faux_model(),
+        Arc::new(FauxProvider::new()),
+        SessionManager::in_memory(dir.path()),
+        Settings {
+            worker_model: Some("claude-3-5-haiku-latest".to_string()),
+            lead_turns: Some(1),
+            ..Default::default()
+        },
+        true,
+    );
+    assert_eq!(
+        fallback_session
+            .lead_worker
+            .lock()
+            .unwrap()
+            .worker_model()
+            .map(|m| m.id.as_str()),
+        Some("claude-3-5-haiku-latest"),
+        "corrupt discovered-models.json must not disable built-in worker_model on startup"
+    );
+    session.reload().unwrap();
+    assert_eq!(
+        session
+            .lead_worker
+            .lock()
+            .unwrap()
+            .worker_model()
+            .map(|m| m.id.as_str()),
+        Some("claude-3-5-haiku-latest"),
+        "corrupt discovered-models.json must not fail reload()"
+    );
+    assert!(
+        session.cycle_model().unwrap().is_some(),
+        "corrupt discovered-models.json must not fail cycle_model()"
+    );
+}
+
+#[tokio::test]
+async fn aborted_proactive_compaction_does_not_record_stale_warning() {
+    let dir = crate::TempTestDir::new("aborted_proactive_warn");
+    let mut model = faux_model();
+    model.context_window = 4_000;
+
+    let mut sm = SessionManager::in_memory(dir.path());
+    for i in 0..4 {
+        sm.append_message(Message::User(UserMessage {
+            content: UserContent::Text(format!("prompt {i}: {}", "word ".repeat(400))),
+            timestamp: now_ms(),
+        }))
+        .unwrap();
+        let mut ast = mehh_ai::faux_assistant_message(format!("reply {i}: {}", "word ".repeat(400)));
+        ast.usage.input = 3_600;
+        ast.usage.total_tokens = 3_800;
+        sm.append_message(Message::Assistant(ast)).unwrap();
+    }
+
+    struct AbortDuringStreamProvider {
+        cancel_slot: Arc<std::sync::Mutex<Option<CancellationToken>>>,
+    }
+    impl mehh_ai::LlmProvider for AbortDuringStreamProvider {
+        fn stream(
+            &self,
+            model: &mehh_ai::Model,
+            _context: &mehh_ai::Context,
+            _options: &mehh_ai::StreamOptions,
+            _cancel: CancellationToken,
+        ) -> mehh_ai::AssistantEventStream {
+            if let Some(tok) = self.cancel_slot.lock().unwrap().as_ref() {
+                tok.cancel();
+            }
+            let (tx, stream) = mehh_ai::create_event_stream();
+            let mut err = mehh_ai::AssistantMessage::empty_for_model(model);
+            err.stop_reason = mehh_ai::StopReason::Aborted;
+            err.error_message = Some("Operation aborted".to_string());
+            tokio::spawn(async move {
+                let _ = tx
+                    .send(mehh_ai::AssistantMessageEvent::Error {
+                        reason: mehh_ai::StopReason::Aborted,
+                        error: err,
+                    })
+                    .await;
+            });
+            stream
+        }
+    }
+
+    let mut session = AgentSession::new_with_trust(
+        dir.path().to_path_buf(),
+        model.clone(),
+        Arc::new(FauxProvider::new()),
+        sm,
+        Settings::default(),
+        false,
+    );
+    let cancel_slot = session.active_cancel_slot();
+    session.set_model(model, Arc::new(AbortDuringStreamProvider { cancel_slot }));
+
+    let err = session.prompt("hello", None).await.unwrap_err();
+    assert!(
+        err.to_string().contains("aborted"),
+        "expected abort error, got: {err}"
+    );
+    assert!(
+        session.take_warnings().is_empty(),
+        "aborted proactive compaction must not leave a stale warning in pending_warnings"
+    );
+}
+
+#[tokio::test]
+async fn i7_1_i7_5b_m7_4_subagent_excludes_tool_search_finish_prompt_clears_cancel_and_domain_denial() {
+    let dir = crate::TempTestDir::new("batch3_session_red");
+    let mut session = AgentSession::new_with_trust(
+        dir.path().to_path_buf(),
+        faux_model(),
+        Arc::new(FauxProvider::new()),
+        SessionManager::in_memory(dir.path()),
+        Settings::default(),
+        true,
+    );
+
+    // [I7.1] Enable deferred tools (codemode disabled -> tool_search) + custom subagent child tools: child tools must NOT get tool_search.
+    let deferred_mcp: Vec<Arc<dyn mehh_agent::AgentTool>> = (0..25)
+        .map(|i| {
+            Arc::new(MockTool {
+                name: format!("mcp__srv__t_{i}"),
+            }) as Arc<dyn mehh_agent::AgentTool>
+        })
+        .collect();
+    session.set_subagent_with_child_tools(vec![Arc::new(MockTool {
+        name: "read".to_string(),
+    })]);
+    session.enable_mcp_and_codemode(deferred_mcp, false);
+    let sub_child_has_tool_search = session
+        .subagent_child_tools
+        .as_ref()
+        .is_some_and(|v| v.iter().any(|t| t.name() == "tool_search"));
+    assert!(
+        !sub_child_has_tool_search,
+        "subagent child tools must NOT receive parent's tool_search"
+    );
+
+    // [I7.5b] finish_prompt clears active_cancel slot when caller installed one externally.
+    let cancel_token = tokio_util::sync::CancellationToken::new();
+    *mehh_ai::lock_recover(&session.active_cancel) = Some(cancel_token);
+    session.finish_prompt(&[]).unwrap();
+    assert!(
+        mehh_ai::lock_recover(&session.active_cancel).is_none(),
+        "finish_prompt must clear active_cancel"
+    );
+
+    // [M7.4] Case-insensitive CLI domain normalization, wildcard domain denial, unpresent domain no-op, and Allowlist demotion.
+    session.set_cli_sandbox_overrides(CliSandboxOverrides {
+        allowed_domains: vec!["API.Example.COM".to_string()],
+        ..Default::default()
+    });
+    assert!(
+        !session.deny_session_domain("never-added.test").unwrap(),
+        "denying an unpresent domain must return false"
+    );
+    assert!(
+        session.session_denied_domains.is_empty(),
+        "denying an unpresent domain must not pollute session_denied_domains"
+    );
+    assert!(
+        session.deny_session_domain("*.example.com").unwrap(),
+        "wildcard denial must match existing domain"
+    );
+    let sb = session.sandbox_config_snapshot();
+    assert!(
+        sb.allowed_domains.is_empty(),
+        "wildcard *.example.com denial must strip API.Example.COM: {:?}",
+        sb.allowed_domains
+    );
+    assert_eq!(
+        sb.network,
+        mehh_sandbox::NetworkMode::Off,
+        "when all allowed domains are denied, Allowlist must not stay active over Off"
+    );
+}
+
+#[test]
+fn i10_1_set_model_and_reload_clear_subagent_api_key_cache_meta() {
+    let dir = crate::TempTestDir::new("i10_1_meta_clear");
+    let mut session = AgentSession::new_with_trust(
+        dir.path().to_path_buf(),
+        faux_model(),
+        Arc::new(FauxProvider::new()),
+        SessionManager::in_memory(dir.path()),
+        Settings::default(),
+        false,
+    );
+    mehh_ai::lock_recover(&session.subagent_api_key_cache)
+        .insert("openai".to_string(), Some("k".to_string()));
+    mehh_ai::lock_recover(&session.subagent_api_key_cache_meta)
+        .insert("openai".to_string(), (std::time::Instant::now(), None));
+
+    session.reload().unwrap();
+    assert!(
+        mehh_ai::lock_recover(&session.subagent_api_key_cache_meta).is_empty(),
+        "reload() must also clear subagent_api_key_cache_meta"
+    );
+
+    mehh_ai::lock_recover(&session.subagent_api_key_cache)
+        .insert("anthropic".to_string(), Some("k2".to_string()));
+    mehh_ai::lock_recover(&session.subagent_api_key_cache_meta)
+        .insert("anthropic".to_string(), (std::time::Instant::now(), None));
+    session.set_model(faux_model(), Arc::new(FauxProvider::new()));
+    assert!(
+        mehh_ai::lock_recover(&session.subagent_api_key_cache_meta).is_empty(),
+        "set_model() must also clear subagent_api_key_cache_meta"
+    );
+}
+
+#[tokio::test]
+async fn wave4a_default_provider_matches_api_first_and_normalizes_case() {
+    use tokio::io::AsyncReadExt;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let mut buf = [0u8; 1024];
+        let n = sock.read(&mut buf).await.unwrap();
+        String::from_utf8_lossy(&buf[..n]).to_string()
+    });
+
+    let mut model = faux_model();
+    model.provider = "anthropic".to_string();
+    model.api = " OpenAI-Completions ".to_string();
+    model.base_url = format!("http://{addr}/v1");
+
+    let provider = AgentSession::default_provider_for_model(&model);
+    let ctx = mehh_ai::Context {
+        system_prompt: None,
+        messages: vec![Message::User(UserMessage {
+            content: UserContent::Text("hi".to_string()),
+            timestamp: now_ms(),
+        })],
+        tools: None,
+    };
+    let opts = mehh_ai::StreamOptions {
+        api_key: Some("test-key".to_string()),
+        ..Default::default()
+    };
+    let mut stream = provider.stream(&model, &ctx, &opts, tokio_util::sync::CancellationToken::new());
+    let _ = stream.collect_final_message().await;
+
+    let req_head = server.await.unwrap();
+    let first_line = req_head.lines().next().unwrap_or("");
+    assert!(
+        first_line.contains("/v1/chat/completions"),
+        "normalized model.api 'OpenAI-Completions' must select OpenAiCompletionsProvider even when provider='anthropic', got: {first_line}"
+    );
+}
+
+#[tokio::test]
+async fn wave4a_ensure_api_key_clears_stale_keys_when_credentials_disappear() {
+    let _env_lock = crate::ENV_MUTEX.lock().await;
+    let dir = crate::TempTestDir::new("wave4a_clear_stale_key");
+    let _home = crate::HomeGuard::enter(dir.path(), &_env_lock);
+
+    struct EnvRestore(&'static str, Option<std::ffi::OsString>);
+    impl Drop for EnvRestore {
+        fn drop(&mut self) {
+            // SAFETY: Held under crate::ENV_MUTEX.
+            unsafe {
+                match &self.1 {
+                    Some(v) => std::env::set_var(self.0, v),
+                    None => std::env::remove_var(self.0),
+                }
+            }
+        }
+    }
+    let _g1 = EnvRestore("ANTHROPIC_API_KEY", std::env::var_os("ANTHROPIC_API_KEY"));
+    let _g2 = EnvRestore("OPENAI_API_KEY", std::env::var_os("OPENAI_API_KEY"));
+    // SAFETY: Held under crate::ENV_MUTEX.
+    unsafe {
+        std::env::remove_var("ANTHROPIC_API_KEY");
+        std::env::remove_var("OPENAI_API_KEY");
+    }
+
+    let auth_file = dir.path().join(".mehh").join("agent").join("auth.json");
+    crate::auth::save_credential(
+        "anthropic",
+        &mehh_ai::StoredCredential::ApiKey {
+            key: Some("sk-ant-temp".into()),
+            env: None,
+        },
+        Some(&auth_file),
+    )
+    .unwrap();
+    crate::auth::save_credential(
+        "openai",
+        &mehh_ai::StoredCredential::ApiKey {
+            key: Some("sk-openai-temp".into()),
+            env: None,
+        },
+        Some(&auth_file),
+    )
+    .unwrap();
+
+    let reg = crate::models_config::ModelRegistry::builtin_only();
+    let claude = reg.resolve("anthropic", Some("claude-sonnet-4-5")).unwrap();
+    let gpt4o = reg.resolve("openai", Some("gpt-4o")).unwrap();
+
+    let mut session = AgentSession::new_with_trust(
+        dir.path().to_path_buf(),
+        claude,
+        Arc::new(FauxProvider::new()),
+        SessionManager::in_memory(dir.path()),
+        Settings::default(),
+        false,
+    );
+    {
+        let mut mgr = session.lead_worker.lock().unwrap();
+        mgr.worker_model = Some(gpt4o);
+        mgr.worker_provider = Some(Arc::new(FauxProvider::new()));
+    }
+
+    session.ensure_api_key(Some(&auth_file)).await.unwrap();
+    assert_eq!(session.api_key.as_deref(), Some("sk-ant-temp"));
+    assert_eq!(
+        session.lead_worker.lock().unwrap().worker_api_key.as_deref(),
+        Some("sk-openai-temp")
+    );
+    mehh_ai::lock_recover(&session.subagent_api_key_cache)
+        .insert("anthropic".to_string(), Some("sk-ant-temp".to_string()));
+
+    crate::auth::remove_credential("anthropic", Some(&auth_file)).unwrap();
+    crate::auth::remove_credential("openai", Some(&auth_file)).unwrap();
+
+    session.ensure_api_key(Some(&auth_file)).await.unwrap();
+    assert!(session.api_key.is_none(), "deleted credential must clear session.api_key");
+    assert!(
+        session.lead_worker.lock().unwrap().lead_api_key.is_none(),
+        "deleted credential must clear lead_api_key"
+    );
+    assert!(
+        session.lead_worker.lock().unwrap().worker_api_key.is_none(),
+        "deleted credential must clear worker_api_key"
+    );
+    assert!(
+        mehh_ai::lock_recover(&session.subagent_api_key_cache).is_empty(),
+        "credential removal must evict subagent_api_key_cache"
+    );
+}
+
+#[tokio::test]
+async fn wave4a_navigate_tree_skips_summary_and_auth_when_branch_has_only_metadata() {
+    let dir = crate::TempTestDir::new("wave4a_tree_meta_only");
+    let mut session = AgentSession::new_with_trust(
+        dir.path().to_path_buf(),
+        faux_model(),
+        Arc::new(FauxProvider::new()),
+        SessionManager::in_memory(dir.path()),
+        Settings::default(),
+        false,
+    );
+    let root = session
+        .session_mut()
+        .append_message(Message::User(UserMessage {
+            content: UserContent::Text("root".to_string()),
+            timestamp: now_ms(),
+        }))
+        .unwrap();
+    session
+        .session_mut()
+        .append_entry(crate::session::SessionEntryKind::Custom {
+            custom_type: "meta".to_string(),
+            data: Some(serde_json::json!({"note": "only metadata"})),
+        })
+        .unwrap();
+
+    let summary = session.navigate_tree(&root, true, None).await.unwrap();
+    assert!(
+        summary.is_none(),
+        "metadata-only branch must not generate a synthetic 'No content to summarize' summary, got: {summary:?}"
+    );
+    assert!(
+        !session.session().entries().iter().any(|e| matches!(
+            e.kind,
+            crate::session::SessionEntryKind::BranchSummary { .. }
+        )),
+        "metadata-only branch must not persist a BranchSummary entry"
+    );
+}
+
+#[tokio::test]
+async fn wave4a_overflow_compaction_truncates_oversized_kept_tool_result_via_context_edit() {
+    let dir = crate::TempTestDir::new("wave4a_overflow_tool_result_edit");
+    let mut model = faux_model();
+    model.context_window = 4_000;
+
+    let mut sm = SessionManager::in_memory(dir.path());
+    sm.append_message(Message::User(UserMessage {
+        content: UserContent::Text("check large log".to_string()),
+        timestamp: now_ms(),
+    }))
+    .unwrap();
+    let mut ast_msg = mehh_ai::faux_assistant_message("reading file");
+    ast_msg.content.push(mehh_ai::AssistantContentBlock::ToolCall(
+        mehh_ai::ToolCall {
+            id: "call_big".to_string(),
+            name: "read".to_string(),
+            arguments: [("path".to_string(), serde_json::json!("big.log"))]
+                .into_iter()
+                .collect(),
+            arguments_error: None,
+            thought_signature: None,
+        },
+    ));
+    sm.append_message(Message::Assistant(ast_msg)).unwrap();
+    sm.append_message(Message::ToolResult(mehh_ai::ToolResultMessage {
+        tool_call_id: "call_big".to_string(),
+        tool_name: "read".to_string(),
+        content: vec![mehh_ai::ToolResultContentBlock::Text(mehh_ai::TextContent {
+            text: format!("HEAD_MARKER\n{}\nTAIL_MARKER", "x".repeat(40_000)),
+            text_signature: None,
+        })],
+        details: None,
+        is_error: false,
+        duration_ms: None,
+        usage: None,
+        timestamp: now_ms(),
+    }))
+    .unwrap();
+
+    let faux = Arc::new(FauxProvider::with_responses(vec![
+        mehh_ai::faux_assistant_message("## Goal\nCompacted summary."),
+    ]));
+    let mut session = AgentSession::new_with_trust(
+        dir.path().to_path_buf(),
+        model,
+        faux,
+        sm,
+        Settings::default(),
+        false,
+    );
+
+    let compacted = session.try_overflow_compaction().await.unwrap();
+    assert!(compacted, "overflow compaction must succeed even on single huge ToolResult");
+
+    let active_entries = session.session().active_path_entries();
+    let has_tool_edit = active_entries.iter().any(|e| matches!(
+        e.kind,
+        crate::session::SessionEntryKind::ContextEdit { replacement: Some(_), .. }
+    ));
+    assert!(
+        has_tool_edit,
+        "oversized kept ToolResult exceeding overflow budget must be truncated via ContextEdit"
+    );
+
+    let ctx_msgs = session.session().build_context_messages();
+    let effective_tokens = crate::compaction::effective_context_tokens_for_entries(
+        &active_entries,
+        &ctx_msgs,
+        0,
+    );
+    assert!(
+        effective_tokens < 4_000,
+        "effective tokens after emergency ToolResult ContextEdit truncation must fit context window (<4000), got {effective_tokens}"
+    );
+}
+
+#[tokio::test]
+async fn wave4a_prompt_content_honors_cancel_before_overflow_compaction() {
+    use mehh_ai::{AssistantMessageEvent, Context, LlmProvider, StreamOptions};
+    use tokio_util::sync::CancellationToken;
+
+    struct CancelAfterFirstCallProvider {
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+        cancel_slot: Arc<std::sync::Mutex<Option<CancellationToken>>>,
+    }
+
+    impl LlmProvider for CancelAfterFirstCallProvider {
+        fn stream(
+            &self,
+            model: &mehh_ai::Model,
+            _context: &Context,
+            _options: &StreamOptions,
+            _cancel: CancellationToken,
+        ) -> mehh_ai::AssistantEventStream {
+            let n = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let (tx, stream) = mehh_ai::create_event_stream();
+            let mut msg = mehh_ai::faux_assistant_message("");
+            msg.model = model.id.clone();
+            msg.provider = model.provider.clone();
+            msg.api = model.api.clone();
+            msg.stop_reason = mehh_ai::StopReason::Error;
+            msg.error_message = Some("prompt is too long: 200000 tokens > 100000".to_string());
+            if n == 0 {
+                if let Some(tok) = self.cancel_slot.lock().unwrap().clone() {
+                    tok.cancel();
+                }
+            }
+            tokio::spawn(async move {
+                let _ = tx
+                    .send(AssistantMessageEvent::Done {
+                        reason: mehh_ai::StopReason::Error,
+                        message: msg,
+                    })
+                    .await;
+            });
+            stream
+        }
+    }
+
+    let dir = crate::TempTestDir::new("wave4a_cancel_before_overflow");
+    let mut sm = SessionManager::in_memory(dir.path());
+    for i in 0..3 {
+        sm.append_message(Message::User(UserMessage {
+            content: UserContent::Text(format!("old {i}: {}", "word ".repeat(300))),
+            timestamp: now_ms(),
+        }))
+        .unwrap();
+        sm.append_message(Message::Assistant(mehh_ai::faux_assistant_message(
+            format!("old reply {i}: {}", "word ".repeat(300)),
+        )))
+        .unwrap();
+    }
+
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut session = AgentSession::new_with_trust(
+        dir.path().to_path_buf(),
+        faux_model(),
+        Arc::new(FauxProvider::new()),
+        sm,
+        Settings::default(),
+        false,
+    );
+    let slot = session.active_cancel_slot();
+    let prov = Arc::new(CancelAfterFirstCallProvider {
+        calls: calls.clone(),
+        cancel_slot: slot,
+    });
+    session.set_model(faux_model(), prov);
+
+    let err = session
+        .prompt("trigger overflow", None)
+        .await
+        .expect_err("cancelled turn before overflow compaction must abort rather than compact/retry");
+    assert!(
+        err.to_string().to_lowercase().contains("abort"),
+        "expected abort error, got: {err}"
+    );
+    assert_eq!(
+        calls.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "provider must not be called a second time for compaction once cancelled"
+    );
+}
+
+#[tokio::test]
+async fn wave4a_on_session_switched_clears_session_permission_rules() {
+    let dir = crate::TempTestDir::new("wave4a_switch_clears_session_rules");
+    let mut session = AgentSession::new_with_trust(
+        dir.path().to_path_buf(),
+        faux_model(),
+        Arc::new(FauxProvider::new()),
+        SessionManager::in_memory(dir.path()),
+        Settings::default(),
+        false,
+    );
+    session
+        .inspection_manager
+        .add_session_permission_rule(crate::permissions::PermissionRule {
+            tool_name: "bash".to_string(),
+            arg_prefix: Some("cargo check".to_string()),
+            path_glob: None,
+            action: crate::permissions::PermissionAction::AlwaysAllow,
+        })
+        .await;
+    assert_eq!(
+        session.inspection_manager.try_snapshot_session_rules().len(),
+        1
+    );
+
+    session.on_session_switched();
+    assert!(
+        session.inspection_manager.try_snapshot_session_rules().is_empty(),
+        "switching sessions must clear session-scoped permission rules"
     );
 }

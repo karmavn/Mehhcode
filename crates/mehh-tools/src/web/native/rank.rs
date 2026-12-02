@@ -173,7 +173,6 @@ fn is_tracking_param(key: &str) -> bool {
         || key.eq_ignore_ascii_case("msclkid")
         || key.eq_ignore_ascii_case("mc_cid")
         || key.eq_ignore_ascii_case("mc_eid")
-        || key.eq_ignore_ascii_case("ref")
         || key.eq_ignore_ascii_case("ref_src")
         || key.eq_ignore_ascii_case("igshid")
         || key.eq_ignore_ascii_case("si")
@@ -545,7 +544,6 @@ pub(crate) fn extract_relevant_passages_scored(
             has_scored_match = true;
             current_heading.take()
         } else {
-            current_heading = None;
             None
         };
         candidates.push(Candidate {
@@ -754,5 +752,27 @@ Tài liệu tiếng Việt hỗ trợ tìm kiếm nhanh chóng với `spawn_bloc
         let vi_only = "Hướng dẫn lập trình tiếng Việt rất chi tiết về bất đồng bộ trong Rust với Tokio runtime.";
         let cut = extract_relevant_passages("tiếng Việt Rust", vi_only, 30).unwrap();
         assert!(cut.chars().count() <= 30);
+    }
+
+    #[test]
+    fn canonicalize_url_keeps_ref_param_and_passages_preserve_heading_across_gap() {
+        assert_ne!(
+            canonicalize_url("https://github.com/org/repo/blob/main/lib.rs?ref=v1"),
+            canonicalize_url("https://github.com/org/repo/blob/main/lib.rs?ref=v2")
+        );
+
+        let md = "\
+# Memory Safety Details
+
+This first introductory paragraph has no search keywords at all.
+
+When writing unsafe Rust blocks, check alignment invariants carefully.
+
+Unrelated trailing paragraph.";
+        let passage = extract_relevant_passages("alignment invariants", md, 400).unwrap();
+        assert!(
+            passage.contains("### Memory Safety Details"),
+            "heading was lost across non-matching gap paragraph: {passage}"
+        );
     }
 }

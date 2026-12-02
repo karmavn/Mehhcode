@@ -32,14 +32,16 @@ impl BashTool {
         self
     }
 
-    pub fn with_sandbox_policy(self, policy: SandboxPolicy) -> Self {
-        {
-            let mut guard = mehh_ai::write_recover(&self.sandbox_config);
-            guard.policy = policy;
-            if policy == SandboxPolicy::DangerFullAccess {
-                guard.network = NetworkMode::Full;
-            }
+    /// Replaces `self.sandbox_config` with a detached clone updated to `policy`.
+    /// Intended for standalone tools and tests; session-wired builders must use
+    /// [`Self::with_sandbox_config`] so runtime `/sandbox` and `/reload` updates stay shared.
+    pub fn with_sandbox_policy(mut self, policy: SandboxPolicy) -> Self {
+        let mut cfg = mehh_ai::read_recover(&self.sandbox_config).clone();
+        cfg.policy = policy;
+        if policy == SandboxPolicy::DangerFullAccess {
+            cfg.network = NetworkMode::Full;
         }
+        self.sandbox_config = Arc::new(RwLock::new(cfg));
         self
     }
 

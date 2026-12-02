@@ -112,7 +112,7 @@ impl AgentTool for WriteTool {
                 return Err("Tool execution cancelled".to_string());
             }
 
-            let current_target = crate::core::fs::resolve_write_target(&full_path).await;
+            let current_target = crate::core::fs::resolve_write_target_checked(&full_path).await?;
             if !crate::core::fs::targets_match(&current_target, &inspected_target) {
                 return Err(format!(
                     "Refusing to write {}: target changed since it was inspected",
@@ -120,11 +120,19 @@ impl AgentTool for WriteTool {
                 ));
             }
 
-            if let Ok(meta) = tokio::fs::metadata(&full_path).await {
-                if meta.is_dir() {
-                    return Err(format!("Path is a directory: {}", path_str));
+            let existing_file_len = match tokio::fs::metadata(&full_path).await {
+                Ok(meta) => {
+                    if meta.is_dir() {
+                        return Err(format!("Path is a directory: {}", path_str));
+                    }
+                    if !meta.file_type().is_file() {
+                        return Err(format!("Path is not a regular file: {}", path_str));
+                    }
+                    Some(meta.len())
                 }
-            }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => return Err(format!("Failed to stat {}: {}", path_str, e)),
+            };
 
             if let Some(parent) = full_path.parent() {
                 if !parent.as_os_str().is_empty() {
@@ -139,16 +147,16 @@ impl AgentTool for WriteTool {
             }
 
             // Snapshot must be captured before the replacement, but only
-            // recorded after the atomic write succeeds. Stat first so huge
-            // files are not read into RAM just to be rejected by push_transaction.
+            // recorded after the atomic write succeeds. Reuse initial stat so
+            // huge files are not read into RAM just to be rejected by push_transaction.
             let mut undo_unavailable = false;
             let pre_bytes: Option<Option<Vec<u8>>> = if undo_store.is_some() {
-                match tokio::fs::metadata(&full_path).await {
-                    Ok(meta) if meta.len() > crate::undo_edit::MAX_SNAPSHOT_BYTES as u64 => {
+                match existing_file_len {
+                    Some(len) if len > crate::undo_edit::MAX_SNAPSHOT_BYTES as u64 => {
                         undo_unavailable = true;
                         None
                     }
-                    Ok(_) => match read_file_bounded(&full_path, crate::undo_edit::MAX_SNAPSHOT_BYTES as u64).await {
+                    Some(_) => match read_file_bounded(&full_path, crate::undo_edit::MAX_SNAPSHOT_BYTES as u64).await {
                         Ok(Some(bytes)) => Some(Some(bytes)),
                         Ok(None) => {
                             undo_unavailable = true;
@@ -162,13 +170,7 @@ impl AgentTool for WriteTool {
                             ));
                         }
                     },
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(None),
-                    Err(e) => {
-                        return Err(format!(
-                            "Failed to stat {} for undo snapshot: {}",
-                            path_str, e
-                        ));
-                    }
+                    None => Some(None),
                 }
             } else {
                 None

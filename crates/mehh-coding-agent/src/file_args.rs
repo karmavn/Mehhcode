@@ -53,12 +53,6 @@ fn escape_xml_attribute(value: &str) -> String {
         .replace('\'', "&apos;")
 }
 
-/// Escapes text placed inside the `<file>` body so file content cannot close
-/// the wrapper and pass itself off as a new instruction.
-fn escape_xml_text(value: &str) -> String {
-    value.replace('&', "&amp;").replace('<', "&lt;")
-}
-
 /// Reads each `@path` argument into a text block or a base64 image block.
 /// Non-`@` arguments are joined into the text prompt verbatim.
 pub fn process_file_arguments(cwd: &Path, args: &[String]) -> Result<ProcessedPromptArgs> {
@@ -123,7 +117,7 @@ pub fn process_file_arguments(cwd: &Path, args: &[String]) -> Result<ProcessedPr
                     let tag = format!(
                         "<file name=\"{}\">\n{}\n</file>",
                         escape_xml_attribute(path_str),
-                        escape_xml_text(clean)
+                        clean
                     );
                     text_parts.push(tag);
                     continue;
@@ -149,13 +143,26 @@ pub fn process_file_arguments(cwd: &Path, args: &[String]) -> Result<ProcessedPr
 
 #[cfg(test)]
 mod tests {
-    use super::escape_xml_attribute;
+    use super::{escape_xml_attribute, process_file_arguments};
 
     #[test]
     fn escape_xml_attribute_neutralizes_markup_characters() {
         assert_eq!(
             escape_xml_attribute("a\"b&c<d>'e"),
             "a&quot;b&amp;c&lt;d&gt;&apos;e"
+        );
+    }
+
+    #[test]
+    fn process_file_arguments_preserves_code_punctuation_verbatim() {
+        let dir = crate::TempTestDir::new("file_args_verbatim");
+        let code = "fn f(&self, xs: Vec<T>) -> bool { a && b && a < c }\n";
+        std::fs::write(dir.path().join("lib.rs"), code).unwrap();
+        let processed = process_file_arguments(dir.path(), &["@lib.rs".to_string()]).unwrap();
+        assert!(
+            processed.text.contains(code),
+            "attached file body must stay verbatim without XML entity escaping: {}",
+            processed.text
         );
     }
 }

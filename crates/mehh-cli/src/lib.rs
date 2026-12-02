@@ -10,7 +10,8 @@ use tokio::time::{timeout, timeout_at, Instant};
 
 pub const MAX_STDIN_BYTES: usize = 16 * 1024 * 1024;
 const STDIN_READ_CHUNK_BYTES: usize = 64 * 1024;
-const SUPPLEMENTARY_READ_BUDGET: Duration = Duration::from_secs(5);
+const SUPPLEMENTARY_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
+const SUPPLEMENTARY_MAX_WALL_BUDGET: Duration = Duration::from_secs(30);
 const FIRST_READ_IDLE_WINDOW: Duration = Duration::from_millis(500);
 
 #[derive(clap::Parser, Debug, Clone, PartialEq, Eq)]
@@ -184,6 +185,20 @@ impl CliArgs {
         if (self.approve || self.trust) && self.no_approve {
             anyhow::bail!("Cannot specify both --approve/--trust and --no-approve");
         }
+        let parsed_perm_mode = if let Some(ref mode) = self.permission_mode {
+            Some(
+                mode.parse::<mehh_coding_agent::PermissionMode>()
+                    .map_err(|e| anyhow::anyhow!("Invalid --permission-mode: {e}"))?,
+            )
+        } else {
+            None
+        };
+        if self.approve && parsed_perm_mode.is_some() {
+            anyhow::bail!("Cannot combine --approve with --permission-mode");
+        }
+        if self.no_approve && parsed_perm_mode == Some(mehh_coding_agent::PermissionMode::Auto) {
+            anyhow::bail!("Cannot combine --no-approve with --permission-mode auto");
+        }
         let parsed_policy = if let Some(ref policy) = self.sandbox {
             Some(
                 policy
@@ -230,8 +245,11 @@ impl CliArgs {
                 self.mode.trim()
             );
         }
-        if cli_mode == CliMode::Rpc && !self.prompt.is_empty() {
-            anyhow::bail!("Cannot pass prompt arguments with --mode rpc");
+        if matches!(cli_mode, CliMode::Rpc | CliMode::Interactive) && !self.prompt.is_empty() {
+            anyhow::bail!(
+                "Cannot pass prompt arguments with --mode {}",
+                self.mode.trim()
+            );
         }
         if self.no_session
             && (self.continue_session || self.resume.is_some() || self.session.is_some())
@@ -249,8 +267,12 @@ impl CliArgs {
         if self.resume.is_some() && self.session.is_some() {
             anyhow::bail!("Cannot specify both -r/--resume and --session");
         }
-        if self.fork.is_some() && self.no_session {
-            anyhow::bail!("Cannot specify --fork with --no-session");
+        if self.fork.is_some()
+            && !(self.continue_session || self.resume.is_some() || self.session.is_some())
+        {
+            anyhow::bail!(
+                "--fork requires an existing session (-c/--continue, -r/--resume, or --session)"
+            );
         }
         if self.session_dir.is_some()
             && (self.no_session
@@ -327,12 +349,24 @@ pub fn should_run_interactive(
     stdin_is_terminal: bool,
     stdout_is_terminal: bool,
 ) -> bool {
-    stdout_is_terminal
+    stdin_is_terminal
+        && stdout_is_terminal
         && (cli_mode == CliMode::Interactive
-            || (cli_mode == CliMode::Text
-                && !args.print
-                && args.prompt.is_empty()
-                && stdin_is_terminal))
+            || (cli_mode == CliMode::Text && !args.print && args.prompt.is_empty()))
+}
+
+/// Fails closed when `--mode interactive` / `--mode tui` is requested without TTY stdin and stdout.
+pub fn validate_interactive_tty(
+    cli_mode: CliMode,
+    stdin_is_terminal: bool,
+    stdout_is_terminal: bool,
+) -> anyhow::Result<()> {
+    if cli_mode == CliMode::Interactive && (!stdin_is_terminal || !stdout_is_terminal) {
+        anyhow::bail!(
+            "Interactive mode requires TTY stdin and stdout (redirected input/output is not supported)."
+        );
+    }
+    Ok(())
 }
 
 fn spawn_stdin_reader<R>(
@@ -396,26 +430,71 @@ pub async fn read_piped_stdin_from_with_limit<R>(
 where
     R: Read + Send + 'static,
 {
+    read_piped_stdin_from_with_timeouts(
+        reader,
+        supplementary,
+        max_bytes,
+        FIRST_READ_IDLE_WINDOW,
+        SUPPLEMENTARY_IDLE_TIMEOUT,
+        SUPPLEMENTARY_MAX_WALL_BUDGET,
+    )
+    .await
+}
+
+async fn read_piped_stdin_from_with_timeouts<R>(
+    reader: R,
+    supplementary: bool,
+    max_bytes: usize,
+    first_idle: Duration,
+    chunk_idle: Duration,
+    max_wall: Duration,
+) -> anyhow::Result<String>
+where
+    R: Read + Send + 'static,
+{
     let mut rx = spawn_stdin_reader(reader)?;
     let mut bytes = Vec::new();
+    let mut truncated_on_timeout = false;
 
     if supplementary {
         // A short idle window on the *first* read only decides whether anything
-        // is piped at all. Later chunks get one overall budget, so a producer
-        // that pauses between writes is not cut off.
-        let first = match timeout(FIRST_READ_IDLE_WINDOW, rx.recv()).await {
+        // is piped at all. Once bytes start arriving, wait up to `chunk_idle`
+        // between active writes, bounded overall by `max_wall`.
+        let first = match timeout(first_idle, rx.recv()).await {
             Ok(Some(res)) => res?,
-            Ok(None) | Err(_) => return Ok(String::new()),
+            Ok(None) => return Ok(String::new()),
+            Err(_) => {
+                eprintln!(
+                    "Warning: supplementary piped stdin produced no data within {}ms while the pipe remained open; continuing with prompt argument only.",
+                    first_idle.as_millis()
+                );
+                return Ok(String::new());
+            }
         };
         if first.is_empty() {
             return Ok(String::new());
         }
         append_capped_chunk(&mut bytes, &first, max_bytes)?;
 
-        let deadline = Instant::now() + SUPPLEMENTARY_READ_BUDGET;
-        while let Ok(Some(res)) = timeout_at(deadline, rx.recv()).await {
-            let chunk = res?;
-            append_capped_chunk(&mut bytes, &chunk, max_bytes)?;
+        let wall_deadline = Instant::now() + max_wall;
+        loop {
+            let now = Instant::now();
+            if now >= wall_deadline {
+                truncated_on_timeout = true;
+                break;
+            }
+            let step_deadline = (now + chunk_idle).min(wall_deadline);
+            match timeout_at(step_deadline, rx.recv()).await {
+                Ok(Some(res)) => {
+                    let chunk = res?;
+                    append_capped_chunk(&mut bytes, &chunk, max_bytes)?;
+                }
+                Ok(None) => break,
+                Err(_) => {
+                    truncated_on_timeout = true;
+                    break;
+                }
+            }
         }
     } else {
         while let Some(res) = rx.recv().await {
@@ -424,10 +503,22 @@ where
         }
     }
 
-    match String::from_utf8(bytes) {
-        Ok(text) => Ok(text),
-        Err(err) => Ok(String::from_utf8_lossy(err.as_bytes()).into_owned()),
+    let mut text = match String::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(err) => String::from_utf8_lossy(err.as_bytes()).into_owned(),
+    };
+    if truncated_on_timeout {
+        eprintln!(
+            "Warning: supplementary piped stdin was truncated after timeout while the pipe remained open."
+        );
+        if !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(
+            "\n[... supplementary piped stdin truncated after timeout while stream remained open ...]\n",
+        );
     }
+    Ok(text)
 }
 
 /// Reads piped input from an arbitrary reader capped at [`MAX_STDIN_BYTES`] (16 MiB).
@@ -781,6 +872,8 @@ mod tests {
             &["mehh", "--print", "--mode", "interactive"],
             &["mehh", "-p", "--mode", "tui"],
             &["mehh", "--mode", "rpc", "prompt-arg"],
+            &["mehh", "--mode", "interactive", "prompt-arg"],
+            &["mehh", "--mode", "tui", "prompt-arg"],
             &["mehh", "--mode", "invalid"],
             &["mehh", "--login", "anthropic", "--logout", "openai"],
             &["mehh", "-r", "--session", "s.jsonl"],
@@ -790,12 +883,18 @@ mod tests {
             &["mehh", "--no-session", "-r"],
             &["mehh", "--no-session", "--session", "s.jsonl"],
             &["mehh", "--no-session", "--fork", "entry-1"],
+            &["mehh", "--fork", "entry-1"],
+            &["mehh", "--session-id", "abc", "--fork", "entry-1"],
             &["mehh", "--session-id", "abc", "--no-session"],
             &["mehh", "--session-id", "abc", "--session", "s.jsonl"],
             &["mehh", "--session-id", "abc", "-c"],
             &["mehh", "--session-id", "abc", "-r"],
             &["mehh", "--approve", "--no-approve"],
             &["mehh", "--trust", "--no-approve"],
+            &["mehh", "--approve", "--permission-mode", "chat"],
+            &["mehh", "--approve", "--permission-mode", "auto"],
+            &["mehh", "--permission-mode", "bogus"],
+            &["mehh", "--no-approve", "--permission-mode", "auto"],
         ];
 
         for argv in invalid_cases {
@@ -862,7 +961,7 @@ mod tests {
             true,
             true
         ));
-        assert!(should_run_interactive(
+        assert!(!should_run_interactive(
             &interactive_args,
             CliMode::Interactive,
             false,
@@ -877,6 +976,11 @@ mod tests {
 
         let rpc_args = CliArgs::try_parse_from(["mehh", "--mode", "rpc"]).unwrap();
         assert!(!should_run_interactive(&rpc_args, CliMode::Rpc, true, true));
+
+        assert!(validate_interactive_tty(CliMode::Interactive, true, true).is_ok());
+        assert!(validate_interactive_tty(CliMode::Interactive, false, true).is_err());
+        assert!(validate_interactive_tty(CliMode::Interactive, true, false).is_err());
+        assert!(validate_interactive_tty(CliMode::Text, false, false).is_ok());
     }
 
     #[test]
@@ -1011,5 +1115,50 @@ mod tests {
         ])
         .unwrap();
         no_approve_ro.validate().unwrap();
+    }
+
+    #[tokio::test]
+    async fn supplementary_stdin_resets_idle_on_activity_and_marks_timeout_truncation() {
+        // 1. Active stream producing chunks every 45ms > chunk_idle (90ms total > 80ms) completes cleanly without truncation notice.
+        let (tx1, r1) = ChannelReader::pair();
+        let prod1 = tokio::spawn(async move {
+            tx1.send(Ok(b"chunk1\n".to_vec())).unwrap();
+            tokio::time::sleep(Duration::from_millis(45)).await;
+            tx1.send(Ok(b"chunk2\n".to_vec())).unwrap();
+            tokio::time::sleep(Duration::from_millis(45)).await;
+            let _ = tx1.send(Ok(b"chunk3\n".to_vec()));
+        });
+        let full = read_piped_stdin_from_with_timeouts(
+            r1,
+            true,
+            MAX_STDIN_BYTES,
+            Duration::from_millis(200),
+            Duration::from_millis(80),
+            Duration::from_millis(500),
+        )
+        .await
+        .unwrap();
+        prod1.await.unwrap();
+        assert_eq!(full, "chunk1\nchunk2\nchunk3\n");
+
+        // 2. Open stalled stream after initial chunk emits explicit truncation notice.
+        let (tx2, r2) = ChannelReader::pair();
+        tx2.send(Ok(b"partial line".to_vec())).unwrap();
+        let truncated = read_piped_stdin_from_with_timeouts(
+            r2,
+            true,
+            MAX_STDIN_BYTES,
+            Duration::from_millis(200),
+            Duration::from_millis(60),
+            Duration::from_millis(120),
+        )
+        .await
+        .unwrap();
+        drop(tx2);
+        assert!(truncated.starts_with("partial line\n"));
+        assert!(
+            truncated.contains("truncated after timeout"),
+            "timeout cut-off must notify model in stdin payload: {truncated:?}"
+        );
     }
 }

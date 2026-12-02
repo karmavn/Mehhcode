@@ -10,6 +10,71 @@ pub enum PathPolicy {
     WorkspaceOnly(Vec<PathBuf>),
 }
 
+fn resolve_lossy_components(anchored: &Path, depth: u8) -> Result<(PathBuf, bool), String> {
+    const MAX_SYMLINK_HOPS: u8 = 40;
+    let mut acc = PathBuf::new();
+    let mut escaped_above_root = false;
+    let comps: Vec<Component<'_>> = anchored.components().collect();
+
+    for (idx, component) in comps.iter().enumerate() {
+        match component {
+            Component::Prefix(prefix) => {
+                acc.push(prefix.as_os_str());
+            }
+            Component::RootDir => {
+                acc.push(Component::RootDir);
+                if let Ok(canon) = acc.canonicalize() {
+                    acc = canon;
+                }
+            }
+            Component::CurDir => {}
+            Component::Normal(seg) => {
+                acc.push(seg);
+                match std::fs::symlink_metadata(&acc) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        if depth >= MAX_SYMLINK_HOPS {
+                            return Err(format!(
+                                "Too many levels of symbolic links resolving {}",
+                                anchored.display()
+                            ));
+                        }
+                        let raw_target = std::fs::read_link(&acc).map_err(|e| {
+                            format!("Failed to read symbolic link {}: {e}", acc.display())
+                        })?;
+                        let mut next_path = if raw_target.is_absolute() {
+                            raw_target
+                        } else {
+                            acc.parent().unwrap_or_else(|| Path::new("")).join(raw_target)
+                        };
+                        for rem in &comps[idx + 1..] {
+                            next_path.push(rem.as_os_str());
+                        }
+                        let (resolved, sub_escaped) =
+                            resolve_lossy_components(&next_path, depth + 1)?;
+                        return Ok((resolved, escaped_above_root || sub_escaped));
+                    }
+                    Ok(_) => {
+                        if let Ok(canon) = acc.canonicalize() {
+                            acc = canon;
+                        }
+                    }
+                    Err(_) => {}
+                }
+            }
+            Component::ParentDir => {
+                if matches!(acc.components().next_back(), Some(Component::Normal(_))) {
+                    acc.pop();
+                } else {
+                    escaped_above_root = true;
+                    acc.push(Component::ParentDir);
+                }
+            }
+        }
+    }
+
+    Ok((acc, escaped_above_root))
+}
+
 fn canonicalize_lossy_checked(path: &Path) -> Result<(PathBuf, bool), String> {
     let anchored = if path.is_absolute() {
         path.to_path_buf()
@@ -31,55 +96,9 @@ fn canonicalize_lossy_checked(path: &Path) -> Result<(PathBuf, bool), String> {
         if let Ok(canon) = anchored.canonicalize() {
             return Ok((canon, false));
         }
-        let mut cur = anchored.as_path();
-        let mut tail: Vec<&std::ffi::OsStr> = Vec::new();
-        while let Some(parent) = cur.parent() {
-            if let Some(Component::Normal(seg)) = cur.components().next_back() {
-                tail.push(seg);
-            }
-            if let Ok(mut canon) = parent.canonicalize() {
-                for seg in tail.into_iter().rev() {
-                    canon.push(seg);
-                }
-                return Ok((canon, false));
-            }
-            cur = parent;
-        }
     }
 
-    let mut acc = PathBuf::new();
-    let mut escaped_above_root = false;
-
-    for component in anchored.components() {
-        match component {
-            Component::Prefix(prefix) => {
-                acc.push(prefix.as_os_str());
-            }
-            Component::RootDir => {
-                acc.push(Component::RootDir);
-                if let Ok(canon) = acc.canonicalize() {
-                    acc = canon;
-                }
-            }
-            Component::CurDir => {}
-            Component::Normal(seg) => {
-                acc.push(seg);
-                if let Ok(canon) = acc.canonicalize() {
-                    acc = canon;
-                }
-            }
-            Component::ParentDir => {
-                if matches!(acc.components().next_back(), Some(Component::Normal(_))) {
-                    acc.pop();
-                } else {
-                    escaped_above_root = true;
-                    acc.push(Component::ParentDir);
-                }
-            }
-        }
-    }
-
-    Ok((acc, escaped_above_root))
+    resolve_lossy_components(&anchored, 0)
 }
 
 /// Resolve an existing or not-yet-created path to an absolute form. Relative
@@ -173,9 +192,20 @@ pub fn display_relative_path(path: &Path, cwd: &Path) -> String {
         return rel;
     }
     if path.is_absolute() {
-        if let Some(rel) =
-            relative_components_if_within(&canonicalize_lossy(path), &canonicalize_lossy(cwd))
+        let canon_path = if std::fs::symlink_metadata(path)
+            .map(|m| !m.file_type().is_symlink())
+            .unwrap_or(true)
         {
+            match (path.parent(), path.file_name()) {
+                (Some(parent), Some(name)) if !parent.as_os_str().is_empty() => {
+                    canonicalize_lossy(parent).join(name)
+                }
+                _ => canonicalize_lossy(path),
+            }
+        } else {
+            canonicalize_lossy(path)
+        };
+        if let Some(rel) = relative_components_if_within(&canon_path, &canonicalize_lossy(cwd)) {
             return rel;
         }
     }
@@ -186,17 +216,18 @@ pub fn display_relative_path(path: &Path, cwd: &Path) -> String {
 }
 
 pub(crate) fn is_protected_credential_name(name: &str) -> bool {
-    name.eq_ignore_ascii_case(".mehh")
-        || name.eq_ignore_ascii_case(".ssh")
-        || name.eq_ignore_ascii_case(".env")
-        || (name.len() > 5
-            && name
+    let cleaned = name.trim_end_matches(['.', ' ']);
+    cleaned.eq_ignore_ascii_case(".mehh")
+        || cleaned.eq_ignore_ascii_case(".ssh")
+        || cleaned.eq_ignore_ascii_case(".env")
+        || (cleaned.len() >= 5
+            && cleaned
                 .as_bytes()
                 .get(..5)
                 .is_some_and(|p| p.eq_ignore_ascii_case(b".env.")))
-        || name.eq_ignore_ascii_case("auth.json")
-        || name.eq_ignore_ascii_case("mcp-auth.json")
-        || name.eq_ignore_ascii_case("trust.json")
+        || cleaned.eq_ignore_ascii_case("auth.json")
+        || cleaned.eq_ignore_ascii_case("mcp-auth.json")
+        || cleaned.eq_ignore_ascii_case("trust.json")
 }
 
 pub(crate) fn path_targets_protected_credential(raw_path: &str, resolved: &Path) -> bool {
@@ -477,5 +508,53 @@ mod tests {
                 "/outside/other.rs"
             }
         );
+    }
+
+    #[test]
+    fn workspace_only_rejects_dangling_symlink_and_intermediate_dangling_chain() {
+        let ws = crate::TempTestDir::new("policy_dangling_sym");
+        let outside = crate::TempTestDir::new("policy_dangling_out");
+        let missing_file = outside.path().join("missing_target.txt");
+        let missing_dir = outside.path().join("missing_dir");
+        let link_file = ws.path().join("escape.txt");
+        let link_dir = ws.path().join("escape_dir");
+
+        #[cfg(unix)]
+        let (r1, r2) = (
+            std::os::unix::fs::symlink(&missing_file, &link_file),
+            std::os::unix::fs::symlink(&missing_dir, &link_dir),
+        );
+        #[cfg(windows)]
+        let (r1, r2) = (
+            std::os::windows::fs::symlink_file(&missing_file, &link_file),
+            std::os::windows::fs::symlink_dir(&missing_dir, &link_dir),
+        );
+        #[cfg(not(any(unix, windows)))]
+        let (r1, r2): (std::io::Result<()>, std::io::Result<()>) = (
+            Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "u")),
+            Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "u")),
+        );
+
+        if r1.is_err() || r2.is_err() {
+            eprintln!("skipping dangling symlink test on restricted environment");
+            return;
+        }
+
+        let policy = PathPolicy::WorkspaceOnly(vec![ws.path().to_path_buf()]);
+        let err1 = resolve_path(ws.path(), &policy, "escape.txt").unwrap_err();
+        assert!(err1.contains("outside the allowed workspace"), "got: {err1}");
+
+        let err2 = resolve_path(ws.path(), &policy, "escape_dir/sub/new.txt").unwrap_err();
+        assert!(err2.contains("outside the allowed workspace"), "got: {err2}");
+    }
+
+    #[test]
+    fn protected_credential_names_trim_trailing_dots_and_spaces_but_allow_backups() {
+        assert!(is_protected_credential_name(".env."));
+        assert!(is_protected_credential_name(".env "));
+        assert!(is_protected_credential_name(".mehh."));
+        assert!(is_protected_credential_name("trust.json. "));
+        assert!(is_protected_credential_name(".env.prod."));
+        assert!(!is_protected_credential_name("trust.json.bak"));
     }
 }

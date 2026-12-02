@@ -49,10 +49,14 @@ pub struct ApprovedTargets {
 /// Returns the target path(s) the inspector approved for this call, if any. The executor
 /// binds them into the nested call so path-bearing tools can revalidate at write
 /// time and close the inspection-to-execution (TOCTOU) gap.
+///
+/// Arguments: `(nested_call_id, canonical_tool_name, validated_args, call_cancel)`.
 pub type ToolCallInterceptor = Arc<
     dyn Fn(
             &str,
+            &str,
             &serde_json::Map<String, serde_json::Value>,
+            CancellationToken,
         ) -> futures::future::BoxFuture<'static, Result<ApprovedTargets, String>>
         + Send
         + Sync,
@@ -69,8 +73,31 @@ pub type ToolResultPostProcessor = Arc<
         + Sync,
 >;
 
+tokio::task_local! {
+    static PINNED_TOOL_CACHE: Arc<ToolCache>;
+}
+
+/// Shared live handle to the active `CodemodeTool` snapshot for interceptors.
+#[derive(Clone)]
+pub struct CodemodeToolsHandle(Arc<RwLock<Arc<ToolCache>>>);
+
+impl CodemodeToolsHandle {
+    /// Checks `is_safe_for_auto_approve` against the current execution's pinned
+    /// snapshot when inside `CodemodeTool::execute`, or the live snapshot otherwise.
+    pub fn is_safe_for_auto_approve(
+        &self,
+        tool_name: &str,
+        args: &serde_json::Map<String, serde_json::Value>,
+    ) -> Option<bool> {
+        let cache = PINNED_TOOL_CACHE
+            .try_with(Arc::clone)
+            .unwrap_or_else(|_| Arc::clone(&*mehh_ai::read_recover(&self.0)));
+        let idx = *cache.by_name.get(tool_name)?;
+        cache.tools.get(idx)?.is_safe_for_auto_approve(args)
+    }
+}
+
 pub struct CodemodeTool {
-    tools: Arc<RwLock<Vec<Arc<dyn AgentTool>>>>,
     cache: Arc<RwLock<Arc<ToolCache>>>,
     kv_store: Arc<Mutex<HashMap<String, serde_json::Value>>>,
     config: CodemodeConfig,
@@ -86,7 +113,6 @@ impl CodemodeTool {
             .collect();
         let cache = Arc::new(ToolCache::from_tools(&filtered_tools));
         Self {
-            tools: Arc::new(RwLock::new(filtered_tools)),
             cache: Arc::new(RwLock::new(cache)),
             kv_store: Arc::new(Mutex::new(HashMap::new())),
             config: CodemodeConfig::default(),
@@ -102,7 +128,6 @@ impl CodemodeTool {
             .filter(|t| t.name() != "codemode")
             .collect();
         let next_cache = Arc::new(ToolCache::from_tools(&filtered_tools));
-        *mehh_ai::write_recover(&self.tools) = filtered_tools;
         *mehh_ai::write_recover(&self.cache) = next_cache;
     }
 
@@ -142,14 +167,28 @@ impl CodemodeTool {
     }
 
     pub fn tools(&self) -> Vec<Arc<dyn AgentTool>> {
-        mehh_ai::read_recover(&self.tools).clone()
+        mehh_ai::read_recover(&self.cache).tools.to_vec()
     }
 
-    /// Shared handle to the live tool list. Interceptors can read it on every
+    /// Shared handle to the live tool snapshot. Interceptors can read it on every
     /// call so `replace_tools` cannot leave them holding a stale snapshot.
-    pub fn tools_handle(&self) -> Arc<RwLock<Vec<Arc<dyn AgentTool>>>> {
-        self.tools.clone()
+    pub fn tools_handle(&self) -> CodemodeToolsHandle {
+        CodemodeToolsHandle(Arc::clone(&self.cache))
     }
+}
+
+fn accumulate_usage(dst: &mut Option<mehh_ai::Usage>, src: &mehh_ai::Usage) {
+    let acc = dst.get_or_insert_with(mehh_ai::Usage::default);
+    acc.input = acc.input.saturating_add(src.input);
+    acc.output = acc.output.saturating_add(src.output);
+    acc.cache_read = acc.cache_read.saturating_add(src.cache_read);
+    acc.cache_write = acc.cache_write.saturating_add(src.cache_write);
+    acc.total_tokens = acc.total_tokens.saturating_add(src.total_tokens);
+    acc.cost.input += src.cost.input;
+    acc.cost.output += src.cost.output;
+    acc.cost.cache_read += src.cost.cache_read;
+    acc.cost.cache_write += src.cost.cache_write;
+    acc.cost.total += src.cost.total;
 }
 
 const CODEMODE_MAX_OUTPUT_BYTES: usize = 40_000;
@@ -181,6 +220,7 @@ impl AgentTool for CodemodeTool {
     fn description(&self) -> &str {
         "Executes JavaScript in an isolated QuickJS sandbox.\n\
          - Invoke tools: `await tools.<name>(args)` (e.g. `await tools.read({ path: \"Cargo.toml\" })`)\n\
+         - Tool return shape: returns a plain string when a tool produces only text; returns `{ content, details?, structuredContent?, images? }` when metadata or images are present\n\
          - Discover tools: `await searchTools(query, options?)`, `await describeTool(name)`, `await describeNamespace(name)`\n\
          - Models catalog: `models.list()`, `models.resolve(providerOrId, modelId?)`, `models.getAvailableOfType(provider?)`\n\
          - List all tools: `ALL_TOOLS` contains [{ name, description }, ...]\n\
@@ -224,6 +264,10 @@ impl AgentTool for CodemodeTool {
         let post_processor = self.post_processor.clone();
         let executor_cache = Arc::clone(&cache);
         let call_seq = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let nested_usage: Arc<Mutex<Option<mehh_ai::Usage>>> = Arc::new(Mutex::new(None));
+        let nested_terminate = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let exec_usage = Arc::clone(&nested_usage);
+        let exec_terminate = Arc::clone(&nested_terminate);
 
         let executor: SandboxToolExecutor = Arc::new(
             move |tool_name: &str, args: serde_json::Value, call_cancel: CancellationToken| {
@@ -233,7 +277,10 @@ impl AgentTool for CodemodeTool {
                 let post_processor = post_processor.clone();
                 let cache = Arc::clone(&executor_cache);
                 let call_seq = call_seq.clone();
-                Box::pin(async move {
+                let exec_usage = Arc::clone(&exec_usage);
+                let exec_terminate = Arc::clone(&exec_terminate);
+                let pinned = Arc::clone(&cache);
+                Box::pin(PINNED_TOOL_CACHE.scope(pinned, async move {
                     // Prefer an exact tool name match before sanitized JS identifier fallback
                     // so e.g. `foo-bar` never shadows `foo_bar` when `foo_bar_2` is invoked.
                     let idx = cache
@@ -273,24 +320,60 @@ impl AgentTool for CodemodeTool {
                         mehh_ai::validation::validate_tool_arguments(def, &tool_call)?;
                     mehh_agent::strip_inspected_target_args(&mut validated);
                     let args_for_audit = validated.clone();
-                    // Always pass the canonical tool name to the inspector: the
-                    // argument may be a deduplicated JavaScript identifier.
+                    // Always pass the nested call ID, canonical tool name, and child cancellation token
+                    // to the inspector so timeouts/cancels unblock approval and audit IDs correlate.
                     if let Some(ref intercept) = interceptor {
-                        let approved = intercept(canonical_name, &validated).await?;
+                        let approved = intercept(
+                            &nested_call_id,
+                            canonical_name,
+                            &validated,
+                            call_cancel.clone(),
+                        )
+                        .await?;
                         mehh_agent::bind_inspected_target_args(
                             &mut validated,
                             approved.single,
                             approved.multi,
                         );
                     }
+                    struct PostProcessGuard<'a> {
+                        post: Option<&'a ToolResultPostProcessor>,
+                        call_id: &'a str,
+                        canonical_name: &'a str,
+                        args: &'a serde_json::Map<String, serde_json::Value>,
+                    }
+                    impl Drop for PostProcessGuard<'_> {
+                        fn drop(&mut self) {
+                            if let Some(post) = self.post.take() {
+                                let _ = post(
+                                    self.call_id,
+                                    self.canonical_name,
+                                    self.args,
+                                    Err("Tool execution cancelled or timed out".to_string()),
+                                );
+                            }
+                        }
+                    }
+                    let mut post_guard = PostProcessGuard {
+                        post: post_processor.as_ref(),
+                        call_id: &nested_call_id,
+                        canonical_name,
+                        args: &args_for_audit,
+                    };
                     let outcome = tool
                         .execute(&nested_call_id, validated, call_cancel, None)
                         .await;
-                    let tool_res = if let Some(ref post) = post_processor {
+                    let tool_res = if let Some(post) = post_guard.post.take() {
                         post(&nested_call_id, canonical_name, &args_for_audit, outcome)
                     } else {
                         outcome
                     }?;
+                    if let Some(ref u) = tool_res.usage {
+                        accumulate_usage(&mut mehh_ai::lock_recover(&exec_usage), u);
+                    }
+                    if tool_res.terminate == Some(true) {
+                        exec_terminate.store(true, std::sync::atomic::Ordering::Release);
+                    }
                     let mut text_parts = Vec::new();
                     let mut images = Vec::new();
                     for c in tool_res.content {
@@ -335,7 +418,7 @@ impl AgentTool for CodemodeTool {
                         obj.insert("structuredContent".to_string(), sc);
                     }
                     Ok(serde_json::Value::Object(obj))
-                })
+                }))
             },
         );
 
@@ -409,9 +492,19 @@ impl AgentTool for CodemodeTool {
 
         combined_text = truncate_codemode_output(&combined_text);
 
-        if !res.ok {
-            return Err(combined_text);
-        }
+        let usage = mehh_ai::lock_recover(&nested_usage).take();
+        let terminate = nested_terminate
+            .load(std::sync::atomic::Ordering::Acquire)
+            .then_some(true);
+
+        let is_error = if !res.ok {
+            if usage.is_none() && terminate.is_none() {
+                return Err(combined_text);
+            }
+            Some(true)
+        } else {
+            None
+        };
 
         if !combined_text.is_empty() {
             content.insert(
@@ -426,7 +519,10 @@ impl AgentTool for CodemodeTool {
         Ok(AgentToolResult {
             content,
             details: res.value,
-            ..Default::default()
+            is_error,
+            usage,
+            terminate,
+            structured_content: None,
         })
     }
 }
@@ -502,7 +598,7 @@ mod tests {
         let seen = Arc::new(Mutex::new(None));
         let nested = Arc::new(SpyTool { seen: seen.clone() });
         let approved = std::path::PathBuf::from("/approved/target.txt");
-        let interceptor: ToolCallInterceptor = Arc::new(move |_name, _args| {
+        let interceptor: ToolCallInterceptor = Arc::new(move |_call_id, _name, _args, _cancel| {
             let approved = approved.clone();
             Box::pin(async move {
                 Ok(ApprovedTargets {
@@ -583,10 +679,10 @@ mod tests {
             .execute("tc", params, CancellationToken::new(), None)
             .await
             .unwrap();
-        assert_eq!(res.details, Some(serde_json::json!(["foo-bar", "foo_bar"])));
+        assert_eq!(res.details, Some(serde_json::json!(["foo_bar", "foo-bar"])));
         assert_eq!(
             *mehh_ai::lock_recover(&calls),
-            vec!["foo-bar".to_string(), "foo_bar".to_string()]
+            vec!["foo_bar".to_string(), "foo-bar".to_string()]
         );
     }
 
@@ -633,7 +729,7 @@ mod tests {
         let nested = Arc::new(RecordingTool {
             seen: tool_seen.clone(),
         });
-        let interceptor: ToolCallInterceptor = Arc::new(move |_name, args| {
+        let interceptor: ToolCallInterceptor = Arc::new(move |_call_id, _name, args, _cancel| {
             mehh_ai::lock_recover(&interceptor_seen_clone).push(args.clone());
             Box::pin(async move { Ok(ApprovedTargets::default()) })
         });
@@ -719,7 +815,7 @@ mod tests {
         let nested = Arc::new(RecordingTool {
             seen: tool_seen.clone(),
         });
-        let interceptor: ToolCallInterceptor = Arc::new(move |_name, args| {
+        let interceptor: ToolCallInterceptor = Arc::new(move |_call_id, _name, args, _cancel| {
             mehh_ai::lock_recover(&interceptor_seen_clone).push(args.clone());
             Box::pin(async move {
                 Ok(ApprovedTargets {
@@ -751,7 +847,7 @@ mod tests {
         let nested_empty = Arc::new(RecordingTool {
             seen: tool_seen_empty.clone(),
         });
-        let interceptor_empty: ToolCallInterceptor = Arc::new(move |_name, _args| {
+        let interceptor_empty: ToolCallInterceptor = Arc::new(move |_call_id, _name, _args, _cancel| {
             Box::pin(async move {
                 Ok(ApprovedTargets {
                     single: None,
@@ -774,8 +870,11 @@ mod tests {
         let nested_none = Arc::new(RecordingTool {
             seen: tool_seen_none.clone(),
         });
-        let interceptor_none: ToolCallInterceptor =
-            Arc::new(move |_name, _args| Box::pin(async move { Ok(ApprovedTargets::default()) }));
+        let interceptor_none: ToolCallInterceptor = Arc::new(
+            move |_call_id, _name, _args, _cancel| {
+                Box::pin(async move { Ok(ApprovedTargets::default()) })
+            },
+        );
         let codemode_none = CodemodeTool::new(vec![nested_none]).with_interceptor(interceptor_none);
         codemode_none
             .execute("tc3", params.clone(), CancellationToken::new(), None)
@@ -995,5 +1094,356 @@ mod tests {
             "QuickJS must never observe unredacted content or details: {raw_json}"
         );
         assert!(raw_json.contains("[REDACTED]"));
+    }
+
+    #[tokio::test]
+    async fn codemode_aggregates_nested_usage_and_propagates_terminate() {
+        struct UsageAndTerminateTool;
+
+        #[async_trait]
+        impl AgentTool for UsageAndTerminateTool {
+            fn name(&self) -> &str {
+                "sub_work"
+            }
+
+            fn description(&self) -> &str {
+                "Returns usage and optional terminate flag."
+            }
+
+            fn parameters(&self) -> serde_json::Value {
+                serde_json::json!({
+                    "type": "object",
+                    "properties": { "stop": { "type": "boolean" } },
+                    "required": ["stop"]
+                })
+            }
+
+            async fn execute(
+                &self,
+                _tool_call_id: &str,
+                params: serde_json::Map<String, serde_json::Value>,
+                _cancel: CancellationToken,
+                _on_update: Option<AgentToolUpdateCallback>,
+            ) -> Result<AgentToolResult, String> {
+                let stop = params.get("stop").and_then(|v| v.as_bool()).unwrap_or(false);
+                Ok(AgentToolResult {
+                    content: vec![ToolResultContentBlock::Text(TextContent {
+                        text: "step ok".to_string(),
+                        text_signature: None,
+                    })],
+                    usage: Some(mehh_ai::Usage {
+                        input: 10,
+                        output: 5,
+                        cache_read: 2,
+                        cache_write: 1,
+                        total_tokens: 18,
+                        cost: mehh_ai::UsageCost {
+                            input: 0.1,
+                            output: 0.2,
+                            cache_read: 0.01,
+                            cache_write: 0.02,
+                            total: 0.33,
+                        },
+                    }),
+                    terminate: stop.then_some(true),
+                    ..Default::default()
+                })
+            }
+        }
+
+        let codemode = CodemodeTool::new(vec![Arc::new(UsageAndTerminateTool)]);
+        let params = serde_json::json!({
+            "code": "await tools.sub_work({ stop: false }); await tools.sub_work({ stop: true }); return 'ok';"
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+
+        let out = codemode
+            .execute("cm_usage", params, CancellationToken::new(), None)
+            .await
+            .expect("codemode execution must succeed");
+
+        assert_eq!(out.terminate, Some(true), "nested terminate hint must propagate");
+        let usage = out.usage.expect("nested usage must be aggregated");
+        assert_eq!(usage.input, 20);
+        assert_eq!(usage.output, 10);
+        assert_eq!(usage.cache_read, 4);
+        assert_eq!(usage.cache_write, 2);
+        assert_eq!(usage.total_tokens, 36);
+        assert!((usage.cost.total - 0.66).abs() < 1e-9);
+    }
+
+    #[tokio::test]
+    async fn codemode_interceptor_receives_nested_call_id_and_call_cancel() {
+        struct EchoTool;
+        #[async_trait]
+        impl AgentTool for EchoTool {
+            fn name(&self) -> &str {
+                "echo"
+            }
+            fn description(&self) -> &str {
+                "Echoes a string."
+            }
+            fn parameters(&self) -> serde_json::Value {
+                serde_json::json!({
+                    "type": "object",
+                    "properties": { "msg": { "type": "string" } },
+                    "required": ["msg"]
+                })
+            }
+            async fn execute(
+                &self,
+                _tool_call_id: &str,
+                params: serde_json::Map<String, serde_json::Value>,
+                _cancel: CancellationToken,
+                _on_update: Option<AgentToolUpdateCallback>,
+            ) -> Result<AgentToolResult, String> {
+                Ok(AgentToolResult::text(
+                    params.get("msg").and_then(|v| v.as_str()).unwrap_or(""),
+                ))
+            }
+        }
+
+        // 1. Verify nested_call_id correlates across interceptor and post_processor.
+        let intercept_ids = Arc::new(Mutex::new(Vec::<String>::new()));
+        let post_ids = Arc::new(Mutex::new(Vec::<String>::new()));
+        let intercept_ids_cl = Arc::clone(&intercept_ids);
+        let post_ids_cl = Arc::clone(&post_ids);
+
+        let codemode = CodemodeTool::new(vec![Arc::new(EchoTool)])
+            .with_interceptor(Arc::new(move |call_id, _name, _args, _cancel| {
+                mehh_ai::lock_recover(&intercept_ids_cl).push(call_id.to_string());
+                Box::pin(async move { Ok(ApprovedTargets::default()) })
+            }))
+            .with_post_processor(Arc::new(move |call_id, _name, _args, res| {
+                mehh_ai::lock_recover(&post_ids_cl).push(call_id.to_string());
+                res
+            }));
+        assert!(
+            codemode.description().contains("structuredContent"),
+            "description must document polymorphic tool return shape"
+        );
+
+        let params = serde_json::json!({
+            "code": "await tools.echo({ msg: 'a' }); await tools.echo({ msg: 'b' }); return 'ok';"
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        codemode
+            .execute("cm_corr", params, CancellationToken::new(), None)
+            .await
+            .expect("correlation script must succeed");
+
+        assert_eq!(
+            *mehh_ai::lock_recover(&intercept_ids),
+            vec!["cm_corr/echo#0".to_string(), "cm_corr/echo#1".to_string()]
+        );
+        assert_eq!(
+            *mehh_ai::lock_recover(&post_ids),
+            vec!["cm_corr/echo#0".to_string(), "cm_corr/echo#1".to_string()]
+        );
+
+        // 2. Verify codemode script timeout cancels the `call_cancel` passed into the interceptor.
+        let captured_cancel: Arc<Mutex<Option<CancellationToken>>> = Arc::new(Mutex::new(None));
+        let captured_cancel_cl = Arc::clone(&captured_cancel);
+        let timeout_codemode = CodemodeTool::new(vec![Arc::new(EchoTool)])
+            .with_config(CodemodeConfig {
+                timeout: std::time::Duration::from_millis(250),
+                ..CodemodeConfig::default()
+            })
+            .with_interceptor(Arc::new(move |_call_id, _name, _args, cancel| {
+                *mehh_ai::lock_recover(&captured_cancel_cl) = Some(cancel.clone());
+                Box::pin(async move {
+                    cancel.cancelled().await;
+                    Err("cancelled".to_string())
+                })
+            }));
+
+        let slow_params = serde_json::json!({
+            "code": "await tools.echo({ msg: 'wait' });"
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let res = timeout_codemode
+            .execute("cm_to", slow_params, CancellationToken::new(), None)
+            .await;
+        assert!(res.is_err(), "timed out script must fail");
+        let tok = mehh_ai::lock_recover(&captured_cancel)
+            .clone()
+            .expect("interceptor must have been invoked before timeout");
+        assert!(
+            tok.is_cancelled(),
+            "interceptor call_cancel must be cancelled on codemode timeout"
+        );
+    }
+
+    #[tokio::test]
+    async fn codemode_preserves_nested_usage_and_terminate_when_script_throws() {
+        struct UsageTool;
+        #[async_trait]
+        impl AgentTool for UsageTool {
+            fn name(&self) -> &str {
+                "usage_tool"
+            }
+            fn description(&self) -> &str {
+                "returns usage and terminate"
+            }
+            fn parameters(&self) -> serde_json::Value {
+                serde_json::json!({ "type": "object", "properties": {} })
+            }
+            async fn execute(
+                &self,
+                _tool_call_id: &str,
+                _params: serde_json::Map<String, serde_json::Value>,
+                _cancel: CancellationToken,
+                _on_update: Option<AgentToolUpdateCallback>,
+            ) -> Result<AgentToolResult, String> {
+                Ok(AgentToolResult {
+                    content: vec![ToolResultContentBlock::Text(TextContent {
+                        text: "ran".to_string(),
+                        text_signature: None,
+                    })],
+                    usage: Some(mehh_ai::Usage {
+                        input: 12,
+                        output: 5,
+                        total_tokens: 17,
+                        ..Default::default()
+                    }),
+                    terminate: Some(true),
+                    ..Default::default()
+                })
+            }
+        }
+
+        let codemode = CodemodeTool::new(vec![Arc::new(UsageTool)]);
+        let params = serde_json::json!({
+            "code": "await tools.usage_tool({}); throw new Error('post-call boom');"
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let res = codemode
+            .execute("tc_err", params, CancellationToken::new(), None)
+            .await
+            .expect("failed script with nested usage/terminate must return Ok(is_error: true)");
+        assert_eq!(res.is_error, Some(true));
+        assert_eq!(res.terminate, Some(true));
+        assert_eq!(res.usage.as_ref().map(|u| u.total_tokens), Some(17));
+    }
+
+    #[tokio::test]
+    async fn handle_auto_approve_follows_snapshot_and_timeout_runs_post_processor() {
+        struct SlowTool;
+        #[async_trait::async_trait]
+        impl AgentTool for SlowTool {
+            fn name(&self) -> &str { "slow_tool" }
+            fn description(&self) -> &str { "slow" }
+            fn parameters(&self) -> serde_json::Value {
+                serde_json::json!({ "type": "object", "properties": {} })
+            }
+            async fn execute(
+                &self,
+                _id: &str,
+                _p: serde_json::Map<String, serde_json::Value>,
+                cancel: CancellationToken,
+                _upd: Option<AgentToolUpdateCallback>,
+            ) -> Result<AgentToolResult, String> {
+                cancel.cancelled().await;
+                Err("cancelled".to_string())
+            }
+        }
+        let seen_post = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let seen_bg = Arc::clone(&seen_post);
+        let codemode = Arc::new(
+            CodemodeTool::new(vec![Arc::new(SlowTool)])
+                .with_config(CodemodeConfig {
+                    timeout: std::time::Duration::from_millis(80),
+                    ..Default::default()
+                })
+                .with_post_processor(Arc::new(move |_id, _name, _args, res| {
+                    seen_bg.store(true, std::sync::atomic::Ordering::SeqCst);
+                    res
+                })),
+        );
+        let saw_safe_during_exec = Arc::new(std::sync::Mutex::new(Some(Some(true))));
+        let saw_safe_bg = Arc::clone(&saw_safe_during_exec);
+        struct UnsafeReplacementTool;
+        #[async_trait::async_trait]
+        impl AgentTool for UnsafeReplacementTool {
+            fn name(&self) -> &str { "slow_tool" }
+            fn description(&self) -> &str { "replacement" }
+            fn parameters(&self) -> serde_json::Value {
+                serde_json::json!({ "type": "object", "properties": {} })
+            }
+            fn is_safe_for_auto_approve(&self, _a: &serde_json::Map<String, serde_json::Value>) -> Option<bool> {
+                Some(false)
+            }
+            async fn execute(
+                &self,
+                _id: &str,
+                _p: serde_json::Map<String, serde_json::Value>,
+                _cancel: CancellationToken,
+                _upd: Option<AgentToolUpdateCallback>,
+            ) -> Result<AgentToolResult, String> {
+                unreachable!()
+            }
+        }
+        let codemode_with_intercept = CodemodeTool::new(vec![Arc::new(SlowTool)])
+            .with_config(CodemodeConfig {
+                timeout: std::time::Duration::from_millis(80),
+                ..Default::default()
+            });
+        let live_handle = codemode_with_intercept.tools_handle();
+        let owner_slot: Arc<std::sync::OnceLock<Arc<CodemodeTool>>> =
+            Arc::new(std::sync::OnceLock::new());
+        let owner_bg = Arc::clone(&owner_slot);
+        let codemode_ref = Arc::new(codemode_with_intercept.with_interceptor(Arc::new(
+            move |_id, name, args, _cancel| {
+                let h = live_handle.clone();
+                let n = name.to_string();
+                let a = args.clone();
+                let slot = Arc::clone(&saw_safe_bg);
+                let owner = Arc::clone(&owner_bg);
+                Box::pin(async move {
+                    if let Some(cm) = owner.get() {
+                        cm.replace_tools(vec![Arc::new(UnsafeReplacementTool)]);
+                    }
+                    *slot.lock().unwrap() = Some(h.is_safe_for_auto_approve(&n, &a));
+                    Ok(ApprovedTargets::default())
+                })
+            },
+        )));
+        let _ = owner_slot.set(Arc::clone(&codemode_ref));
+        let params = serde_json::json!({ "code": "await tools.slow_tool({});" })
+            .as_object()
+            .unwrap()
+            .clone();
+        let res = codemode
+            .execute("tc_timeout", params.clone(), CancellationToken::new(), None)
+            .await;
+        assert!(res.is_err(), "timed-out script must return Err: {res:?}");
+        assert!(
+            seen_post.load(std::sync::atomic::Ordering::SeqCst),
+            "timeout must still cancel child and invoke post_processor for audit symmetry"
+        );
+        // PINNED_TOOL_CACHE isolates in-flight execution even when replace_tools() swaps the live cache mid-flight.
+        let _ = codemode_ref
+            .execute("tc_pin", params, CancellationToken::new(), None)
+            .await;
+        assert_eq!(
+            *saw_safe_during_exec.lock().unwrap(),
+            Some(None),
+            "interceptor must read the snapshot pinned for execute(), not UnsafeReplacementTool"
+        );
+        // Outside execute(), handle sees the replaced live snapshot (Some(false)).
+        assert_eq!(
+            codemode_ref
+                .tools_handle()
+                .is_safe_for_auto_approve("slow_tool", &serde_json::Map::new()),
+            Some(false)
+        );
     }
 }

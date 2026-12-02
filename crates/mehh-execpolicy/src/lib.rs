@@ -27,7 +27,7 @@ pub struct PrefixEval {
 }
 
 impl PrefixEval {
-    fn from_subcommands(rule: &[String], commands: &[Vec<String>]) -> Self {
+    fn from_subcommands(rule: &[String], commands: &[Vec<String>], dialect: ShellDialect) -> Self {
         if rule.is_empty() {
             return Self {
                 all_covered: false,
@@ -39,7 +39,7 @@ impl PrefixEval {
         let mut all_covered = true;
         let mut matched = false;
         for cmd in commands {
-            if prefix_matches_with_exec(rule, &rule_exec, cmd) {
+            if prefix_matches_with_exec(rule, &rule_exec, cmd, dialect) {
                 matched = true;
             } else {
                 all_covered = false;
@@ -103,13 +103,78 @@ fn push_token(current: &mut Vec<String>, token: &mut String) -> bool {
     true
 }
 
-/// Tokenize a shell command line into concrete sub-commands.
+/// Shell syntax dialect used when tokenizing commands for rule matching.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShellDialect {
+    Posix,
+    PowerShell,
+    Cmd,
+}
+
+impl ShellDialect {
+    /// Default dialect for the current host OS (`PowerShell` on Windows, `Posix` elsewhere).
+    pub fn host_default() -> Self {
+        Self::for_host(cfg!(windows))
+    }
+
+    /// Host-parameterized default dialect for deterministic cross-OS tests.
+    pub fn for_host(is_windows: bool) -> Self {
+        if is_windows {
+            Self::PowerShell
+        } else {
+            Self::Posix
+        }
+    }
+
+    /// Infers the shell dialect from the invoking tool name on the current OS.
+    pub fn for_tool(name: &str) -> Self {
+        Self::for_tool_on_host(name, cfg!(windows))
+    }
+
+    /// Infers the shell dialect from `name` for a given host OS.
+    pub fn for_tool_on_host(name: &str, is_windows: bool) -> Self {
+        let key = executable_key_cow(name);
+        if key.as_ref() == "cmd" {
+            Self::Cmd
+        } else if key.as_ref() == "powershell" || is_versioned_key(&key, "pwsh") {
+            Self::PowerShell
+        } else if matches!(key.as_ref(), "sh" | "zsh" | "dash") {
+            Self::Posix
+        } else if key.as_ref() == "bash" {
+            if is_windows {
+                Self::PowerShell
+            } else {
+                Self::Posix
+            }
+        } else {
+            Self::for_host(is_windows)
+        }
+    }
+
+    fn is_powershell(self) -> bool {
+        self == Self::PowerShell
+    }
+
+    fn is_cmd(self) -> bool {
+        self == Self::Cmd
+    }
+
+    fn uses_backslash_escape(self) -> bool {
+        self == Self::Posix
+    }
+
+    fn is_case_insensitive_tokens(self) -> bool {
+        self != Self::Posix
+    }
+}
+
+/// Tokenize a shell command line into concrete sub-commands for `dialect`.
 ///
 /// Returns `None` for constructs that cannot be scored safely: command or
 /// parameter expansion, backticks, redirection, assignment words in executable
 /// position, unterminated quotes, comments, or ambiguous escapes. Shell `&&`,
 /// `||`, `;`, `|`, `&` and newlines split sub-commands.
-fn split_commands(input: &str) -> Option<Vec<Vec<String>>> {
+fn split_commands_for_dialect(input: &str, dialect: ShellDialect) -> Option<Vec<Vec<String>>> {
     let mut commands: Vec<Vec<String>> = Vec::new();
     let mut current: Vec<String> = Vec::new();
     let mut token = String::new();
@@ -120,14 +185,18 @@ fn split_commands(input: &str) -> Option<Vec<Vec<String>>> {
     while let Some(ch) = chars.next() {
         match quote {
             Some(q) => {
-                if cfg!(windows) && matches!(ch, '\u{2018}'..='\u{201E}') {
+                if dialect.is_powershell() && matches!(ch, '\u{2018}'..='\u{201E}') {
                     // PowerShell treats Unicode curly quotes as string delimiters.
                     return None;
                 }
+                if dialect.is_cmd() && matches!(ch, '%' | '!' | '^') {
+                    // cmd.exe expands `%VAR%` and `!VAR!` even inside double quotes.
+                    return None;
+                }
                 if ch == q {
-                    if cfg!(windows) {
+                    if dialect.is_powershell() || dialect.is_cmd() {
                         if chars.peek() == Some(&q) {
-                            // PowerShell escapes `""` / `''` inside quoted strings.
+                            // PowerShell escapes `""` / `''`; doubled quotes in cmd are ambiguous.
                             return None;
                         }
                         if let Some(&next) = chars.peek() {
@@ -142,9 +211,9 @@ fn split_commands(input: &str) -> Option<Vec<Vec<String>>> {
                     }
                     quote = None;
                 } else if ch == '\\' && q == '"' {
-                    if cfg!(windows) {
-                        // In PowerShell double quotes, `\` is literal, NOT an escape.
-                        // Fail closed on `\"` to prevent parser differential with PowerShell.
+                    if !dialect.uses_backslash_escape() {
+                        // In PowerShell/cmd double quotes, `\` is literal, NOT an escape.
+                        // Fail closed on `\"` to prevent parser differential.
                         if chars.peek() == Some(&'"') {
                             return None;
                         }
@@ -168,23 +237,29 @@ fn split_commands(input: &str) -> Option<Vec<Vec<String>>> {
             }
             None => match ch {
                 '#' => return None,
+                '\'' if dialect.is_cmd() => {
+                    // cmd.exe does not treat `'` as a quote delimiter: `'&& calc.exe'`
+                    // executes `calc.exe`.
+                    token.push('\'');
+                    has_token = true;
+                }
                 '\'' | '"' => {
-                    if cfg!(windows) && has_token {
-                        // In PowerShell argument mode, a mid-token quote like `a'b; calc.exe`
-                        // is literal rather than a quote opener, so `;` still splits commands.
+                    if (dialect.is_powershell() || dialect.is_cmd()) && has_token {
+                        // In PowerShell argument mode (and cmd), a mid-token quote like
+                        // `a'b; calc.exe` is literal rather than a quote opener.
                         return None;
                     }
                     quote = Some(ch);
                     has_token = true;
                 }
-                c if cfg!(windows)
+                c if dialect.is_powershell()
                     && matches!(c, '\u{2018}'..='\u{201E}' | '\u{2013}'..='\u{2015}') =>
                 {
                     return None;
                 }
                 '\\' => {
-                    if cfg!(windows) {
-                        // On Windows/PowerShell, `\` is a literal path separator, never an escape.
+                    if !dialect.uses_backslash_escape() {
+                        // On PowerShell/cmd, `\` is a literal path separator, never an escape.
                         token.push('\\');
                     } else {
                         let next = chars.next()?;
@@ -196,6 +271,7 @@ fn split_commands(input: &str) -> Option<Vec<Vec<String>>> {
                     }
                     has_token = true;
                 }
+                '%' | '!' | '^' if dialect.is_cmd() => return None,
                 '$' => return None,
                 // PowerShell evaluates bare `(...)` and `@(...)` as expressions.
                 // POSIX groups `{ ...; }` and expands `~`.
@@ -271,18 +347,23 @@ pub fn executable_key(name: &str) -> String {
     executable_key_cow(name).into_owned()
 }
 
-fn token_eq(a: &str, b: &str) -> bool {
-    // On Windows every token is case-insensitive (`/K` vs `/k`). On POSIX
+fn token_eq_for_dialect(a: &str, b: &str, dialect: ShellDialect) -> bool {
+    // On PowerShell/cmd every token is case-insensitive (`/K` vs `/k`). On POSIX
     // flags are case-sensitive too: `-x` and `-X` are different options.
     // Absolute paths such as `/tmp/Foo` stay case-sensitive on POSIX.
-    if cfg!(windows) {
+    if dialect.is_case_insensitive_tokens() {
         a.eq_ignore_ascii_case(b)
     } else {
         a == b
     }
 }
 
-fn prefix_matches_with_exec(rule: &[String], rule_exec: &str, command: &[String]) -> bool {
+fn prefix_matches_with_exec(
+    rule: &[String],
+    rule_exec: &str,
+    command: &[String],
+    dialect: ShellDialect,
+) -> bool {
     if rule.is_empty() || command.is_empty() || rule.len() > command.len() {
         return false;
     }
@@ -292,7 +373,7 @@ fn prefix_matches_with_exec(rule: &[String], rule_exec: &str, command: &[String]
     rule[1..]
         .iter()
         .zip(&command[1..])
-        .all(|(a, b)| token_eq(a, b))
+        .all(|(a, b)| token_eq_for_dialect(a, b, dialect))
 }
 
 fn push_best_effort_token(current: &mut Vec<String>, token: &mut String) {
@@ -303,11 +384,61 @@ fn push_best_effort_token(current: &mut Vec<String>, token: &mut String) {
     current.push(tok);
 }
 
+fn collect_balanced_parens(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> String {
+    let mut inner = String::new();
+    let mut depth = 1usize;
+    while let Some(c) = chars.next() {
+        match c {
+            '(' => {
+                depth += 1;
+                inner.push(c);
+            }
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+                inner.push(c);
+            }
+            '\\' => {
+                inner.push(c);
+                if let Some(&next) = chars.peek() {
+                    if next != '\n' && next != '\r' {
+                        if let Some(esc) = chars.next() {
+                            inner.push(esc);
+                        }
+                    }
+                }
+            }
+            _ => inner.push(c),
+        }
+    }
+    inner
+}
+
+fn collect_until_backtick(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> String {
+    let mut inner = String::new();
+    while let Some(c) = chars.next() {
+        if c == '`' {
+            break;
+        }
+        if c == '\\' {
+            if let Some(esc) = chars.next() {
+                inner.push(esc);
+            }
+        } else {
+            inner.push(c);
+        }
+    }
+    inner
+}
+
 /// Best-effort segmentation when `split_commands` refuses unsafe syntax:
 /// extracts leading executable/argument tokens per top-level segment while
 /// ignoring leading `NAME=val` assignments and reserved shell keywords.
-fn best_effort_segments(input: &str) -> Vec<Vec<String>> {
+fn best_effort_segments_for_dialect(input: &str, dialect: ShellDialect) -> Vec<Vec<String>> {
     let mut segments: Vec<Vec<String>> = Vec::new();
+    let mut embedded_segments: Vec<Vec<String>> = Vec::new();
     let mut current: Vec<String> = Vec::new();
     let mut token = String::new();
     let mut has_token = false;
@@ -319,8 +450,15 @@ fn best_effort_segments(input: &str) -> Vec<Vec<String>> {
             Some(q) => {
                 if ch == q {
                     quote = None;
+                } else if q == '"' && ch == '$' && chars.peek() == Some(&'(') {
+                    let _ = chars.next();
+                    let inner = collect_balanced_parens(&mut chars);
+                    embedded_segments.extend(best_effort_segments_for_dialect(&inner, dialect));
+                } else if q == '"' && ch == '`' && dialect == ShellDialect::Posix {
+                    let inner = collect_until_backtick(&mut chars);
+                    embedded_segments.extend(best_effort_segments_for_dialect(&inner, dialect));
                 } else if ch == '\\' && q == '"' {
-                    if cfg!(windows) {
+                    if !dialect.uses_backslash_escape() {
                         token.push('\\');
                     } else if let Some(next) = chars.next() {
                         if next != '\n' && next != '\r' {
@@ -347,12 +485,20 @@ fn best_effort_segments(input: &str) -> Vec<Vec<String>> {
                         }
                     }
                 }
+                '\'' if dialect.is_cmd() => {
+                    token.push('\'');
+                    has_token = true;
+                }
                 '\'' | '"' => {
-                    quote = Some(ch);
+                    if (dialect.is_powershell() || dialect.is_cmd()) && has_token {
+                        token.push(ch);
+                    } else {
+                        quote = Some(ch);
+                    }
                     has_token = true;
                 }
                 '\\' => {
-                    if cfg!(windows) {
+                    if !dialect.uses_backslash_escape() {
                         token.push('\\');
                     } else if let Some(next) = chars.next() {
                         if next != '\n' && next != '\r' {
@@ -390,27 +536,36 @@ fn best_effort_segments(input: &str) -> Vec<Vec<String>> {
     if !current.is_empty() {
         segments.push(current);
     }
+    segments.extend(embedded_segments);
     segments
 }
 
 /// Pre-parsed shell command reused across multiple prefix rule checks.
 #[derive(Debug, Clone)]
 pub struct ParsedCommand {
+    dialect: ShellDialect,
     subcommands: Option<Vec<Vec<String>>>,
     fallback_segments: Vec<Vec<String>>,
 }
 
 impl ParsedCommand {
-    /// Parse a command line once for repeated [`Self::check_prefix`] evaluations.
+    /// Parse a command line once for repeated [`Self::check_prefix`] evaluations using the host dialect.
     pub fn parse(command: &str) -> Self {
-        match split_commands(command) {
+        Self::parse_with_dialect(command, ShellDialect::host_default())
+    }
+
+    /// Parse a command line once for repeated [`Self::check_prefix`] evaluations under an explicit `dialect`.
+    pub fn parse_with_dialect(command: &str, dialect: ShellDialect) -> Self {
+        match split_commands_for_dialect(command, dialect) {
             Some(c) => Self {
+                dialect,
                 subcommands: Some(c),
                 fallback_segments: Vec::new(),
             },
             None => Self {
+                dialect,
                 subcommands: None,
-                fallback_segments: best_effort_segments(command),
+                fallback_segments: best_effort_segments_for_dialect(command, dialect),
             },
         }
     }
@@ -422,7 +577,7 @@ impl ParsedCommand {
 
     /// Compare a persisted `arg_prefix` with this pre-parsed command.
     pub fn check_prefix(&self, rule_prefix: &str) -> PrefixEval {
-        let rule = match split_commands(rule_prefix) {
+        let rule = match split_commands_for_dialect(rule_prefix, self.dialect) {
             Some(mut c) if c.len() == 1 => c.remove(0),
             _ => {
                 return PrefixEval {
@@ -433,7 +588,7 @@ impl ParsedCommand {
             }
         };
         match &self.subcommands {
-            Some(commands) => PrefixEval::from_subcommands(&rule, commands),
+            Some(commands) => PrefixEval::from_subcommands(&rule, commands, self.dialect),
             None => {
                 let matched = if rule.is_empty() {
                     false
@@ -441,7 +596,7 @@ impl ParsedCommand {
                     let rule_exec = executable_key_cow(&rule[0]);
                     self.fallback_segments
                         .iter()
-                        .any(|seg| prefix_matches_with_exec(&rule, &rule_exec, seg))
+                        .any(|seg| prefix_matches_with_exec(&rule, &rule_exec, seg, self.dialect))
                 };
                 PrefixEval {
                     matched,
@@ -453,13 +608,25 @@ impl ParsedCommand {
     }
 }
 
-/// Compare a persisted `arg_prefix` with a command line.
+/// Compare a persisted `arg_prefix` with a command line under the host default dialect.
 pub fn check_prefix(rule_prefix: &str, command: &str) -> PrefixEval {
     ParsedCommand::parse(command).check_prefix(rule_prefix)
 }
 
+/// Compare a persisted `arg_prefix` with a command line under an explicit `dialect`.
+pub fn check_prefix_for_dialect(
+    rule_prefix: &str,
+    command: &str,
+    dialect: ShellDialect,
+) -> PrefixEval {
+    ParsedCommand::parse_with_dialect(command, dialect).check_prefix(rule_prefix)
+}
+
 /// Turn a verdict from a rule into the verdict for the whole command line.
 pub fn verdict_for(eval: PrefixEval, action_allows: bool) -> Verdict {
+    if !action_allows && eval.matched {
+        return Verdict::Deny;
+    }
     if !eval.safe_parse {
         return Verdict::Prompt;
     }
@@ -469,8 +636,6 @@ pub fn verdict_for(eval: PrefixEval, action_allows: bool) -> Verdict {
         } else {
             Verdict::Prompt
         }
-    } else if eval.matched {
-        Verdict::Deny
     } else {
         Verdict::Allow
     }
@@ -577,7 +742,12 @@ fn is_dangerous_argv(argv: &[String]) -> bool {
 /// interpreter prefix can run arbitrary code, and a bare executable leaves
 /// every flag unconstrained.
 pub fn is_dangerous_prefix(prefix: &str) -> bool {
-    let commands = match split_commands(prefix) {
+    is_dangerous_prefix_with_dialect(prefix, ShellDialect::host_default())
+}
+
+/// Dialect-aware variant of [`is_dangerous_prefix`].
+pub fn is_dangerous_prefix_with_dialect(prefix: &str, dialect: ShellDialect) -> bool {
+    let commands = match split_commands_for_dialect(prefix, dialect) {
         Some(c) => c,
         None => return true,
     };
@@ -590,7 +760,12 @@ pub fn is_dangerous_prefix(prefix: &str) -> bool {
 /// Build a safe rule prefix from an approved command, or `None` when the
 /// command is compound, unparseable, or too broad to persist.
 pub fn safe_rule_prefix(command: &str) -> Option<String> {
-    let commands = split_commands(command)?;
+    safe_rule_prefix_with_dialect(command, ShellDialect::host_default())
+}
+
+/// Dialect-aware variant of [`safe_rule_prefix`].
+pub fn safe_rule_prefix_with_dialect(command: &str, dialect: ShellDialect) -> Option<String> {
+    let commands = split_commands_for_dialect(command, dialect)?;
     if commands.len() != 1 {
         return None;
     }
@@ -614,7 +789,7 @@ pub fn safe_rule_prefix(command: &str) -> Option<String> {
             b,
             b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'/' | b':' | b' '
         )
-    }) && is_dangerous_prefix(&prefix)
+    }) && is_dangerous_prefix_with_dialect(&prefix, dialect)
     {
         return None;
     }
@@ -639,6 +814,23 @@ mod tests {
         let eval = check_prefix("git status", "git status && rm -rf /");
         assert!(eval.matched && !eval.all_covered && eval.safe_parse);
         assert_eq!(verdict_for(eval, true), Verdict::Prompt);
+
+        // Dialect-specific checks stay strict across OSes (Posix escapes vs Cmd single quotes & %VAR%).
+        let posix_escape =
+            check_prefix_for_dialect("git push", r"g\it push origin main", ShellDialect::Posix);
+        assert_eq!(verdict_for(posix_escape, false), Verdict::Deny);
+        let cmd_single_quote = check_prefix_for_dialect(
+            "git status",
+            "git status '&& calc.exe'",
+            ShellDialect::Cmd,
+        );
+        assert_eq!(verdict_for(cmd_single_quote, true), Verdict::Prompt);
+        let cmd_percent = check_prefix_for_dialect(
+            "git status",
+            "git status %COMSPEC%",
+            ShellDialect::Cmd,
+        );
+        assert_eq!(verdict_for(cmd_percent, true), Verdict::Prompt);
     }
 
     #[test]
@@ -662,21 +854,37 @@ mod tests {
             let eval = check_prefix("echo", cmd);
             assert!(!eval.safe_parse, "{cmd}");
             assert_eq!(verdict_for(eval, true), Verdict::Prompt);
-            assert_eq!(verdict_for(eval, false), Verdict::Prompt);
+            // When a Deny rule (`action_allows = false`) matched the leading segment
+            // via best-effort parsing, it must stay Verdict::Deny rather than downgrading to Prompt.
+            assert_eq!(verdict_for(eval, false), Verdict::Deny, "{cmd}");
+
+            let unmatched = check_prefix("git status", cmd);
+            assert!(!unmatched.safe_parse, "{cmd}");
+            assert!(!unmatched.matched, "{cmd}");
+            assert_eq!(verdict_for(unmatched, false), Verdict::Prompt, "{cmd}");
         }
     }
 
     #[test]
     fn parameter_expansion_and_assignment_fail_closed() {
-        for (rule, cmd) in [
-            ("rm -rf", "rm -rf$X /"),
-            ("rm -rf", "rm -rf${X} /"),
-            ("rm -rf", "FOO=bar rm -rf /"),
-            ("rm -rf", "git status && FOO=bar rm -rf /"),
+        for (rule, cmd, expect_matched) in [
+            ("rm -rf", "rm -rf$X /", false),
+            ("rm -rf", "rm -rf${X} /", false),
+            ("rm -rf", "FOO=bar rm -rf /", true),
+            ("rm -rf", "git status && FOO=bar rm -rf /", true),
         ] {
             let eval = check_prefix(rule, cmd);
             assert!(!eval.safe_parse, "{cmd} must be refused");
-            assert_eq!(verdict_for(eval, false), Verdict::Prompt, "{cmd}");
+            assert_eq!(eval.matched, expect_matched, "{cmd}");
+            assert_eq!(
+                verdict_for(eval, false),
+                if expect_matched {
+                    Verdict::Deny
+                } else {
+                    Verdict::Prompt
+                },
+                "{cmd}"
+            );
         }
         // Quoted dollars are literal, so they remain scorable.
         assert!(check_prefix("echo", "echo '$HOME'").safe_parse);
@@ -974,5 +1182,43 @@ mod tests {
                 safe_parse: false,
             }
         );
+    }
+
+    #[test]
+    fn windows_interpreter_paths_and_embedded_deny_segments_fail_closed() {
+        // Default `is_dangerous_prefix` / `safe_rule_prefix` follow `host_default()`.
+        assert_eq!(
+            is_dangerous_prefix(r"C:\Windows\System32\powershell.exe -NoProfile"),
+            cfg!(windows)
+                || is_dangerous_prefix_with_dialect(
+                    r"C:\Windows\System32\powershell.exe -NoProfile",
+                    ShellDialect::host_default(),
+                )
+        );
+        if cfg!(windows) {
+            assert!(is_dangerous_prefix(
+                r"C:\Windows\System32\powershell.exe -NoProfile"
+            ));
+            assert!(
+                safe_rule_prefix(r"C:\Windows\System32\powershell.exe -NoProfile").is_none()
+            );
+            assert_eq!(
+                safe_rule_prefix(r"C:\tools\git.exe status"),
+                Some(r"C:\tools\git.exe status".to_string())
+            );
+        }
+
+        // Double-quoted `$(...)` and backtick substitutions must still expose embedded Deny rules.
+        for (dialect, cmd) in [
+            (ShellDialect::Posix, r#"echo "$(rm -rf /tmp/x)""#),
+            (ShellDialect::Posix, r#"echo "`rm -rf /tmp/x`""#),
+            (ShellDialect::PowerShell, "echo a'b; rm -rf /tmp/x"),
+            (ShellDialect::Cmd, r#"echo a"b && rm -rf /tmp/x"#),
+        ] {
+            let eval = check_prefix_for_dialect("rm -rf", cmd, dialect);
+            assert!(!eval.safe_parse, "{dialect:?}: {cmd}");
+            assert!(eval.matched, "must match deny rule in {dialect:?}: {cmd}");
+            assert_eq!(verdict_for(eval, false), Verdict::Deny, "{dialect:?}: {cmd}");
+        }
     }
 }

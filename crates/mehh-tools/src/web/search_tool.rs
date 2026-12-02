@@ -13,7 +13,7 @@ use super::router::ProgressFn;
 use super::types::WebProviderChoice;
 use super::{LazyWebRuntime, WebRuntime, WebRuntimeHandle};
 
-/// Built-in web search tool using Mehhcode's 6 keyless search providers.
+/// Built-in web search tool using Mehhcode's 7 keyless search providers.
 #[derive(Clone)]
 pub struct WebSearchTool {
     runtime: WebRuntimeHandle,

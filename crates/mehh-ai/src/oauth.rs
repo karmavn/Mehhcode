@@ -119,10 +119,10 @@ pub fn generate_pkce() -> PkcePair {
     PkcePair { verifier, challenge }
 }
 
-/// Percent-encodes a string according to RFC 3986 unreserved characters.
-pub fn percent_encode(s: &str) -> String {
-    let mut res = String::with_capacity(s.len() * 3 / 2);
-    for b in s.bytes() {
+/// Percent-encodes raw bytes according to RFC 3986 unreserved characters.
+pub(crate) fn percent_encode_bytes(bytes: &[u8]) -> String {
+    let mut res = String::with_capacity(bytes.len() * 3 / 2);
+    for &b in bytes {
         match b {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
                 res.push(b as char);
@@ -134,6 +134,11 @@ pub fn percent_encode(s: &str) -> String {
         }
     }
     res
+}
+
+/// Percent-encodes a string according to RFC 3986 unreserved characters.
+pub fn percent_encode(s: &str) -> String {
+    percent_encode_bytes(s.as_bytes())
 }
 
 /// Supported OAuth provider targets.
@@ -410,7 +415,8 @@ fn html_escape(s: &str) -> String {
         .replace('\'', "&#39;")
 }
 
-/// Percent-decodes a string, leaving malformed escapes untouched.
+/// Percent-decodes an `application/x-www-form-urlencoded` string (`+` maps to ASCII space),
+/// leaving malformed `%` escapes untouched.
 pub fn percent_decode(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -550,8 +556,14 @@ pub async fn refresh_oauth_credential(
                 policy,
             )?;
             let mut params = HashMap::new();
+            let client_id = client_id_opt
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("9d1c250a-e61b-44d9-88ed-5944d1962f5e")
+                .to_string();
             params.insert("grant_type", "refresh_token");
-            params.insert("client_id", "9d1c250a-e61b-44d9-88ed-5944d1962f5e");
+            params.insert("client_id", client_id.as_str());
             params.insert("refresh_token", &refresh_token);
 
             let res = send_oauth_request(client.post(url).form(&params), &[refresh_token.as_str()]).await?;
@@ -571,7 +583,7 @@ pub async fn refresh_oauth_credential(
                 access,
                 refresh: new_refresh,
                 expires: expiry_from_ttl_secs(expires_in),
-                client_id: client_id_opt.or_else(|| Some("9d1c250a-e61b-44d9-88ed-5944d1962f5e".to_string())),
+                client_id: Some(client_id),
                 scopes,
                 available_model_ids: models,
             })
@@ -630,10 +642,10 @@ pub async fn refresh_oauth_credential(
                 client
                     .get("https://api.github.com/copilot_internal/v2/token")
                     .header("Authorization", format!("Bearer {refresh_token}"))
-                    .header("User-Agent", "GitHubCopilotChat/0.35.0")
-                    .header("Editor-Version", "vscode/1.107.0")
-                    .header("Editor-Plugin-Version", "copilot-chat/0.35.0")
-                    .header("Copilot-Integration-Id", "vscode-chat")
+                    .header("User-Agent", crate::openai::COPILOT_USER_AGENT)
+                    .header("Editor-Version", crate::openai::COPILOT_EDITOR_VERSION)
+                    .header("Editor-Plugin-Version", crate::openai::COPILOT_PLUGIN_VERSION)
+                    .header("Copilot-Integration-Id", crate::openai::COPILOT_INTEGRATION_ID)
                     .header("Accept", "application/json"),
                 &[refresh_token.as_str()],
             )
@@ -689,7 +701,7 @@ pub async fn start_copilot_device_flow(client: &reqwest::Client) -> anyhow::Resu
         .as_str()
         .unwrap_or("https://github.com/login/device")
         .to_string();
-    let interval = json["interval"].as_u64().unwrap_or(5);
+    let interval = json["interval"].as_u64().unwrap_or(5).max(1);
     let expires_in = json["expires_in"].as_u64().unwrap_or(900);
 
     Ok(DeviceCodeChallenge {
@@ -759,10 +771,10 @@ pub async fn poll_copilot_device_token(
         client
             .get("https://api.github.com/copilot_internal/v2/token")
             .header("Authorization", format!("Bearer {github_token}"))
-            .header("User-Agent", "GitHubCopilotChat/0.35.0")
-            .header("Editor-Version", "vscode/1.107.0")
-            .header("Editor-Plugin-Version", "copilot-chat/0.35.0")
-            .header("Copilot-Integration-Id", "vscode-chat")
+            .header("User-Agent", crate::openai::COPILOT_USER_AGENT)
+            .header("Editor-Version", crate::openai::COPILOT_EDITOR_VERSION)
+            .header("Editor-Plugin-Version", crate::openai::COPILOT_PLUGIN_VERSION)
+            .header("Copilot-Integration-Id", crate::openai::COPILOT_INTEGRATION_ID)
             .header("Accept", "application/json"),
         &[github_token.as_str()],
     )
@@ -798,127 +810,154 @@ pub async fn wait_for_loopback_callback(
 ) -> anyhow::Result<String> {
     let port = listener.local_addr().ok().map(|a| a.port());
     tokio::time::timeout(timeout, async {
-        // Browsers open preconnect sockets and request /favicon.ico. Ignore
-        // anything that is not the OAuth callback instead of failing login.
+        // Browsers open preconnect sockets and request /favicon.ico. Process sockets
+        // concurrently (bounded) and ignore transient accept/preconnect errors so a
+        // stalled preconnect cannot block the real OAuth callback.
+        const MAX_INFLIGHT_CALLBACK_SOCKETS: usize = 16;
+        let expected_state = expected_state.to_string();
+        let mut in_flight: tokio::task::JoinSet<Option<anyhow::Result<String>>> =
+            tokio::task::JoinSet::new();
+
         loop {
-            let (mut socket, _) = listener.accept().await?;
-            // A browser request can span several TCP segments; one read() may
-            // cut the URL mid-parameter. Accumulate until the header terminator
-            // is present, with a hard cap, so a partial request is never parsed.
-            const MAX_CALLBACK_REQUEST_BYTES: usize = 16 * 1024;
-            let mut request_buf: Vec<u8> = Vec::new();
-            let mut chunk = [0u8; 4096];
-            let mut complete_request: Option<String> = None;
-            loop {
-                let n = match tokio::time::timeout(CALLBACK_READ_TIMEOUT, socket.read(&mut chunk)).await {
-                    Ok(Ok(n)) => n,
-                    // A browser speculative preconnect or transient peer RST must not kill the login flow.
-                    Ok(Err(_)) => break,
-                    // A preconnect or stalled socket must not block the real
-                    // callback behind it.
-                    Err(_) => break,
-                };
-                if n == 0 {
-                    break;
-                }
-                request_buf.extend_from_slice(&chunk[..n]);
-                if request_buf.len() > MAX_CALLBACK_REQUEST_BYTES {
-                    let _ = socket
-                        .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-                        .await;
-                    break;
-                }
-                if let Some(end) = request_buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                    complete_request =
-                        Some(String::from_utf8_lossy(&request_buf[..end]).into_owned());
-                    break;
+            while in_flight.len() >= MAX_INFLIGHT_CALLBACK_SOCKETS {
+                match in_flight.join_next().await {
+                    Some(Ok(Some(res))) => return res,
+                    Some(_) => {}
+                    None => break,
                 }
             }
-            let Some(request_str) = complete_request else {
-                continue;
-            };
 
-            let mut req_parts = request_str
-                .lines()
-                .next()
-                .unwrap_or("")
-                .split_whitespace();
-            let method = req_parts.next().unwrap_or("");
-            let path = req_parts.next().unwrap_or("");
-            if method != "GET" {
-                let _ = socket
-                    .write_all(b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-                    .await;
-                continue;
-            }
-            let query = path.split_once('?').map(|(_, q)| q).unwrap_or("");
-
-            let mut code_opt = None;
-            let mut state_opt = None;
-            let mut error_opt = None;
-            let mut error_desc = None;
-            for pair in query.split('&') {
-                if let Some((k, v)) = pair.split_once('=') {
-                    let decoded = percent_decode(v);
-                    match k {
-                        "code" => code_opt = Some(decoded),
-                        "state" => state_opt = Some(decoded),
-                        "error" => error_opt = Some(decoded),
-                        "error_description" => error_desc = Some(decoded),
-                        _ => {}
+            tokio::select! {
+                done = in_flight.join_next(), if !in_flight.is_empty() => {
+                    if let Some(Ok(Some(res))) = done {
+                        return res;
                     }
                 }
-            }
+                accept_res = listener.accept() => {
+                    let (mut socket, _) = match accept_res {
+                        Ok(pair) => pair,
+                        Err(_) => {
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                            continue;
+                        }
+                    };
+                    let expected_state = expected_state.clone();
+                    in_flight.spawn(async move {
+                        const MAX_CALLBACK_REQUEST_BYTES: usize = 16 * 1024;
+                        let deadline = tokio::time::Instant::now() + CALLBACK_READ_TIMEOUT;
+                        let mut request_buf: Vec<u8> = Vec::new();
+                        let mut chunk = [0u8; 4096];
+                        let mut complete_request: Option<String> = None;
+                        loop {
+                            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                            if remaining.is_zero() {
+                                break;
+                            }
+                            let n = match tokio::time::timeout(remaining, socket.read(&mut chunk)).await {
+                                Ok(Ok(n)) => n,
+                                Ok(Err(_)) | Err(_) => break,
+                            };
+                            if n == 0 {
+                                break;
+                            }
+                            if request_buf.len().saturating_add(n) > MAX_CALLBACK_REQUEST_BYTES {
+                                let _ = socket
+                                    .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                                    .await;
+                                break;
+                            }
+                            request_buf.extend_from_slice(&chunk[..n]);
+                            if let Some(end) = request_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                complete_request =
+                                    Some(String::from_utf8_lossy(&request_buf[..end]).into_owned());
+                                break;
+                            }
+                        }
+                        let request_str = complete_request?;
+                        let mut req_parts = request_str
+                            .lines()
+                            .next()
+                            .unwrap_or("")
+                            .split_whitespace();
+                        let method = req_parts.next().unwrap_or("");
+                        let path = req_parts.next().unwrap_or("");
+                        if method != "GET" {
+                            let _ = socket
+                                .write_all(b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                                .await;
+                            return None;
+                        }
+                        let query = path.split_once('?').map(|(_, q)| q).unwrap_or("");
 
-            if code_opt.is_none() && state_opt.is_none() && error_opt.is_none() {
-                let _ = socket
-                    .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-                    .await;
-                continue;
-            }
+                        let mut code_opt = None;
+                        let mut state_opt = None;
+                        let mut error_opt = None;
+                        let mut error_desc = None;
+                        for pair in query.split('&') {
+                            if let Some((k, v)) = pair.split_once('=') {
+                                let decoded = percent_decode(v);
+                                match k {
+                                    "code" => code_opt = Some(decoded),
+                                    "state" => state_opt = Some(decoded),
+                                    "error" => error_opt = Some(decoded),
+                                    "error_description" => error_desc = Some(decoded),
+                                    _ => {}
+                                }
+                            }
+                        }
 
-            if state_opt.as_deref() != Some(expected_state) {
-                let _ = socket
-                    .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-                    .await;
-                continue;
-            }
+                        if code_opt.is_none() && state_opt.is_none() && error_opt.is_none() {
+                            let _ = socket
+                                .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                                .await;
+                            return None;
+                        }
 
-            if let Some(error) = error_opt {
-                let html = format!(
-                    "<!DOCTYPE html><html><body><h1>Authentication Failed</h1><p>{}</p></body></html>",
-                    html_escape(&error)
-                );
-                let response = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    html.len(),
-                    html
-                );
-                let _ = socket.write_all(response.as_bytes()).await;
-                let _ = socket.flush().await;
-                match error_desc {
-                    Some(desc) => anyhow::bail!("OAuth provider error: {error} - {desc}"),
-                    None => anyhow::bail!("OAuth provider error: {error}"),
+                        if state_opt.as_deref() != Some(expected_state.as_str()) {
+                            let _ = socket
+                                .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                                .await;
+                            return None;
+                        }
+
+                        if let Some(error) = error_opt {
+                            let html = format!(
+                                "<!DOCTYPE html><html><body><h1>Authentication Failed</h1><p>{}</p></body></html>",
+                                html_escape(&error)
+                            );
+                            let response = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                html.len(),
+                                html
+                            );
+                            let _ = socket.write_all(response.as_bytes()).await;
+                            let _ = socket.flush().await;
+                            return Some(Err(match error_desc {
+                                Some(desc) => anyhow::anyhow!("OAuth provider error: {error} - {desc}"),
+                                None => anyhow::anyhow!("OAuth provider error: {error}"),
+                            }));
+                        }
+
+                        let Some(code) = code_opt.filter(|c| !c.is_empty()) else {
+                            let _ = socket
+                                .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                                .await;
+                            return Some(Err(anyhow::anyhow!("Missing code in callback URL")));
+                        };
+
+                        let html = "<!DOCTYPE html><html><body><h1>Authentication Successful</h1><p>You can close this tab and return to the application.</p></body></html>";
+                        let response = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            html.len(),
+                            html
+                        );
+                        let _ = socket.write_all(response.as_bytes()).await;
+                        let _ = socket.flush().await;
+
+                        Some(Ok(code))
+                    });
                 }
             }
-
-            let Some(code) = code_opt.filter(|c| !c.is_empty()) else {
-                let _ = socket
-                    .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-                    .await;
-                anyhow::bail!("Missing code in callback URL");
-            };
-
-            let html = "<!DOCTYPE html><html><body><h1>Authentication Successful</h1><p>You can close this tab and return to the application.</p></body></html>";
-            let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                html.len(),
-                html
-            );
-            let _ = socket.write_all(response.as_bytes()).await;
-            let _ = socket.flush().await;
-
-            return Ok(code);
         }
     })
     .await
@@ -1005,20 +1044,25 @@ pub fn normalize_lock_path(path: &std::path::Path) -> std::path::PathBuf {
     for part in tail.into_iter().rev() {
         resolved.push(part);
     }
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     {
         let s = resolved.to_string_lossy();
-        let bytes = s.as_bytes();
-        let stripped = if bytes.len() >= 8 && bytes[..8].eq_ignore_ascii_case(br"\\?\UNC\") {
-            format!(r"\\{}", &s[8..])
-        } else if let Some(rest) = s.strip_prefix(r"\\?\") {
-            rest.to_string()
-        } else {
-            s.into_owned()
+        #[cfg(windows)]
+        let stripped = {
+            let bytes = s.as_bytes();
+            if bytes.len() >= 8 && bytes[..8].eq_ignore_ascii_case(br"\\?\UNC\") {
+                format!(r"\\{}", &s[8..])
+            } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+                rest.to_string()
+            } else {
+                s.into_owned()
+            }
         };
+        #[cfg(not(windows))]
+        let stripped = s.into_owned();
         std::path::PathBuf::from(stripped.to_ascii_lowercase())
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         resolved
     }
@@ -1094,8 +1138,19 @@ impl InMemoryCredentialStore {
     }
 
     pub fn with_credentials(initial: HashMap<String, StoredCredential>) -> Self {
+        let mut deduped: HashMap<String, StoredCredential> = HashMap::new();
+        let mut keys_ci: HashMap<String, String> = HashMap::new();
+        let mut sorted: Vec<(String, StoredCredential)> = initial.into_iter().collect();
+        sorted.sort_by(|a, b| a.0.cmp(&b.0));
+        for (k, v) in sorted {
+            let lower = k.to_ascii_lowercase();
+            if let Some(prev) = keys_ci.insert(lower, k.clone()) {
+                deduped.remove(&prev);
+            }
+            deduped.insert(k, v);
+        }
         Self {
-            credentials: std::sync::Arc::new(tokio::sync::RwLock::new(initial)),
+            credentials: std::sync::Arc::new(tokio::sync::RwLock::new(deduped)),
             provider_locks: std::sync::Arc::new(tokio::sync::Mutex::new(HashMap::new())),
         }
     }
@@ -1847,5 +1902,26 @@ mod tests {
                 .is_err(),
             "PublicOnly refresh client must reject metadata hostnames at connect time"
         );
+    }
+
+    #[tokio::test]
+    async fn in_memory_credential_store_deduplicates_case_conflicting_initial_keys() {
+        let mut init = HashMap::new();
+        init.insert(
+            "OpenAI".to_string(),
+            StoredCredential::ApiKey {
+                key: Some("k1".to_string()),
+                env: None,
+            },
+        );
+        init.insert(
+            "openai".to_string(),
+            StoredCredential::ApiKey {
+                key: Some("k2".to_string()),
+                env: None,
+            },
+        );
+        let store = InMemoryCredentialStore::with_credentials(init);
+        assert_eq!(store.list().await.unwrap().len(), 1);
     }
 }

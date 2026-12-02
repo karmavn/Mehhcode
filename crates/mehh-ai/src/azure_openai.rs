@@ -1,6 +1,5 @@
 //! Azure OpenAI Responses API client, URL builder, and SSE event processing.
 
-use std::collections::HashMap;
 use futures::StreamExt;
 
 use crate::oauth::redact_error_body_with_limit;
@@ -38,34 +37,7 @@ impl Default for AzureOpenAiResponsesProvider {
     }
 }
 
-fn non_empty_trimmed(val: Option<&str>) -> Option<String> {
-    val.map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-}
-
-fn non_empty_env(name: &str) -> Option<String> {
-    std::env::var(name)
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-}
-
-fn insert_custom_headers(
-    header_map: &mut reqwest::header::HeaderMap,
-    headers: Option<&HashMap<String, String>>,
-) -> Result<(), String> {
-    if let Some(map) = headers {
-        for (k, v) in map {
-            let name = reqwest::header::HeaderName::from_bytes(k.as_bytes())
-                .map_err(|e| format!("Invalid header name '{k}': {e}"))?;
-            let value = reqwest::header::HeaderValue::from_str(v)
-                .map_err(|e| format!("Invalid header value for '{k}': {e}"))?;
-            header_map.insert(name, value);
-        }
-    }
-    Ok(())
-}
+use crate::http_safety::{insert_custom_headers, non_empty_env, non_empty_trimmed};
 
 fn append_api_version(url: &mut reqwest::Url, encoded_api_version: &str) {
     if !url.query_pairs().any(|(k, _)| k == "api-version") {
@@ -97,6 +69,51 @@ fn build_resource_responses_url(
     Ok(url.to_string())
 }
 
+/// Returns true for all recognized Azure OpenAI provider identifiers.
+pub fn is_azure_openai_provider(provider: &str) -> bool {
+    matches!(
+        provider.trim().to_ascii_lowercase().as_str(),
+        "azure" | "azure-openai" | "azure-openai-responses"
+    )
+}
+
+fn finalize_terminal_responses_url(
+    url: &mut reqwest::Url,
+    encoded_api_version: &str,
+) -> Option<String> {
+    let clean_path = url.path().trim_end_matches('/');
+    if clean_path.rsplit('/').next() != Some("responses") {
+        return None;
+    }
+    let clean_path_owned = clean_path.to_string();
+    if url.path() != clean_path_owned {
+        url.set_path(&clean_path_owned);
+    }
+    append_api_version(url, encoded_api_version);
+    Some(url.to_string())
+}
+
+/// Appends the Azure OpenAI Responses path to `url` without duplicating trailing
+/// `/openai`, `/openai/v1`, `/openai/deployments`, or `/openai/deployments/{deployment}` segments.
+fn append_azure_responses_path(url: &mut reqwest::Url, encoded_deployment: &str) {
+    let base_path = url.path().trim_end_matches('/');
+    let next_path = if base_path == "/openai/v1"
+        || base_path.ends_with("/openai/v1")
+        || base_path
+            .rsplit_once("/openai/deployments/")
+            .is_some_and(|(_, dep)| !dep.is_empty() && !dep.contains('/'))
+    {
+        format!("{base_path}/responses")
+    } else if base_path == "/openai/deployments" || base_path.ends_with("/openai/deployments") {
+        format!("{base_path}/{encoded_deployment}/responses")
+    } else if base_path == "/openai" || base_path.ends_with("/openai") {
+        format!("{base_path}/deployments/{encoded_deployment}/responses")
+    } else {
+        format!("{base_path}/openai/deployments/{encoded_deployment}/responses")
+    };
+    url.set_path(&next_path);
+}
+
 /// Builds the Azure OpenAI Responses endpoint URL.
 /// Format: `https://{resource}.openai.azure.com/openai/deployments/{deployment}/responses?api-version={version}`
 pub fn build_azure_openai_url(
@@ -111,8 +128,12 @@ pub fn build_azure_openai_url(
 
     let trimmed_base = model.base_url.trim();
     let parsed_base = if !trimmed_base.is_empty() {
-        let u = reqwest::Url::parse(trimmed_base)
-            .map_err(|e| anyhow::anyhow!("Invalid Azure OpenAI base_url '{trimmed_base}': {e}"))?;
+        let u = reqwest::Url::parse(trimmed_base).map_err(|e| {
+            anyhow::anyhow!(
+                "Invalid Azure OpenAI base_url '{}': {e}",
+                crate::http_safety::sanitize_url_for_error(trimmed_base)
+            )
+        })?;
         if u.scheme() != "http" && u.scheme() != "https" {
             anyhow::bail!("Unsupported scheme '{}' in Azure OpenAI base_url", u.scheme());
         }
@@ -121,49 +142,37 @@ pub fn build_azure_openai_url(
         None
     };
 
-    // If model.base_url already terminates at the `/responses` segment, preserve it.
-    if let Some(mut url) = parsed_base.clone() {
-        let clean_path = url.path().trim_end_matches('/');
-        if clean_path.rsplit('/').next() == Some("responses") {
-            let clean_path_owned = clean_path.to_string();
-            if url.path() != clean_path_owned {
-                url.set_path(&clean_path_owned);
-            }
-            append_api_version(&mut url, &encoded_api_version);
-            return Ok(url.to_string());
-        }
-    }
-
     let deployment = model.id.trim();
     if deployment.is_empty() {
         anyhow::bail!("Azure OpenAI deployment (model.id) is empty");
     }
     let encoded_deployment = crate::oauth::percent_encode(deployment);
 
-    // Per-model configuration wins over global environment variables.
-    let explicit_resource = non_empty_trimmed(resource_override).or_else(|| {
-        parsed_base.as_ref().and_then(|u| {
-            u.host_str()
-                .and_then(|h| h.strip_suffix(".openai.azure.com"))
-                .filter(|sub| !sub.is_empty())
-                .map(str::to_string)
-        })
-    });
-
-    if let Some(resource) = explicit_resource {
+    // Explicit resource override wins over base URL and env vars.
+    if let Some(resource) = non_empty_trimmed(resource_override) {
         return build_resource_responses_url(&resource, &encoded_deployment, &encoded_api_version);
     }
 
-    // Any deliberately configured base URL (proxy, gateway, etc.) is
-    // authoritative over ambient env vars; the generic OpenAI fallback is not a real configuration.
+    // Any deliberately configured base URL (`*.openai.azure.com`, proxy, gateway, etc.)
+    // stays intact (preserving existing query parameters like api-version) and is
+    // authoritative over ambient env vars; the generic OpenAI fallback is not.
     if let Some(mut url) = parsed_base {
-        if url.host_str() != Some("api.openai.com") {
-            let base_path = url.path().trim_end_matches('/').to_string();
-            url.set_path(&format!(
-                "{base_path}/openai/deployments/{encoded_deployment}/responses"
-            ));
-            append_api_version(&mut url, &encoded_api_version);
-            return Ok(url.to_string());
+        if let Some(host) = url.host_str() {
+            if host.strip_suffix(".openai.azure.com").is_some_and(str::is_empty) {
+                anyhow::bail!("Invalid Azure OpenAI resource host '{host}'");
+            }
+            if host != "api.openai.com" {
+                if let Some(final_url) =
+                    finalize_terminal_responses_url(&mut url, &encoded_api_version)
+                {
+                    return Ok(final_url);
+                }
+                append_azure_responses_path(&mut url, &encoded_deployment);
+                if !url.path().ends_with("/openai/v1/responses") {
+                    append_api_version(&mut url, &encoded_api_version);
+                }
+                return Ok(url.to_string());
+            }
         }
     }
 
@@ -173,19 +182,25 @@ pub fn build_azure_openai_url(
 
     // Global endpoint is only a fallback when the model has no configuration.
     if let Some(endpoint) = non_empty_env("AZURE_OPENAI_ENDPOINT") {
-        let mut url = reqwest::Url::parse(&endpoint)
-            .map_err(|e| anyhow::anyhow!("Invalid AZURE_OPENAI_ENDPOINT '{endpoint}': {e}"))?;
+        let mut url = reqwest::Url::parse(&endpoint).map_err(|e| {
+            anyhow::anyhow!(
+                "Invalid AZURE_OPENAI_ENDPOINT '{}': {e}",
+                crate::http_safety::sanitize_url_for_error(&endpoint)
+            )
+        })?;
         if url.scheme() != "http" && url.scheme() != "https" {
             anyhow::bail!(
                 "Unsupported scheme '{}' in AZURE_OPENAI_ENDPOINT",
                 url.scheme()
             );
         }
-        let base_path = url.path().trim_end_matches('/').to_string();
-        url.set_path(&format!(
-            "{base_path}/openai/deployments/{encoded_deployment}/responses"
-        ));
-        append_api_version(&mut url, &encoded_api_version);
+        if let Some(final_url) = finalize_terminal_responses_url(&mut url, &encoded_api_version) {
+            return Ok(final_url);
+        }
+        append_azure_responses_path(&mut url, &encoded_deployment);
+        if !url.path().ends_with("/openai/v1/responses") {
+            append_api_version(&mut url, &encoded_api_version);
+        }
         return Ok(url.to_string());
     }
 
@@ -194,7 +209,6 @@ pub fn build_azure_openai_url(
     )
 }
 
-#[async_trait::async_trait]
 impl LlmProvider for AzureOpenAiResponsesProvider {
     fn stream(
         &self,
@@ -244,7 +258,9 @@ impl LlmProvider for AzureOpenAiResponsesProvider {
 
             let api_key = non_empty_trimmed(options.api_key.as_deref())
                 .or_else(|| non_empty_env("AZURE_OPENAI_API_KEY"));
-            let secrets_owned: Vec<String> = api_key.clone().into_iter().collect();
+            let mut secrets_owned: Vec<String> = api_key.clone().into_iter().collect();
+            crate::retry::collect_header_secrets(&mut secrets_owned, model.headers.as_ref());
+            crate::retry::collect_header_secrets(&mut secrets_owned, options.headers.as_ref());
             let secret_refs: Vec<&str> = secrets_owned.iter().map(String::as_str).collect();
 
             let mut header_map = reqwest::header::HeaderMap::new();
@@ -405,6 +421,7 @@ mod tests {
     impl EnvGuard {
         fn set(key: &'static str, val: Option<&str>) -> Self {
             let prev = std::env::var_os(key);
+            // SAFETY: Callers hold AZURE_ENV_MUTEX for the full guard lifetime.
             unsafe {
                 match val {
                     Some(v) => std::env::set_var(key, v),
@@ -417,6 +434,7 @@ mod tests {
 
     impl Drop for EnvGuard {
         fn drop(&mut self) {
+            // SAFETY: Callers hold AZURE_ENV_MUTEX for the full guard lifetime.
             unsafe {
                 match &self.1 {
                     Some(v) => std::env::set_var(self.0, v),
@@ -468,6 +486,8 @@ mod tests {
     #[test]
     fn build_azure_openai_url_fails_closed_when_unconfigured() {
         let _lock = AZURE_ENV_MUTEX.blocking_lock();
+        let _res_guard = EnvGuard::set("AZURE_OPENAI_RESOURCE_NAME", None);
+        let _ep_guard = EnvGuard::set("AZURE_OPENAI_ENDPOINT", None);
         let model = Model {
             id: "gpt-4o".to_string(),
             name: "GPT-4o (Azure)".to_string(),
@@ -477,18 +497,9 @@ mod tests {
             ..Default::default()
         };
 
-        // Only assert fail-closed when ambient AZURE_OPENAI_* env vars are absent.
-        let has_env = std::env::var("AZURE_OPENAI_RESOURCE_NAME")
-            .ok()
-            .is_some_and(|v| !v.trim().is_empty())
-            || std::env::var("AZURE_OPENAI_ENDPOINT")
-                .ok()
-                .is_some_and(|v| !v.trim().is_empty());
-        if !has_env {
-            let err = build_azure_openai_url(&model, Some(""), Some(""))
-                .expect_err("unconfigured Azure endpoint must fail closed");
-            assert!(err.to_string().contains("not configured"));
-        }
+        let err = build_azure_openai_url(&model, Some(""), Some(""))
+            .expect_err("unconfigured Azure endpoint must fail closed");
+        assert!(err.to_string().contains("not configured"));
     }
 
     #[test]
@@ -523,15 +534,8 @@ mod tests {
     #[tokio::test]
     async fn azure_provider_stream_emits_error_when_unconfigured() {
         let _lock = AZURE_ENV_MUTEX.lock().await;
-        let has_env = std::env::var("AZURE_OPENAI_RESOURCE_NAME")
-            .ok()
-            .is_some_and(|v| !v.trim().is_empty())
-            || std::env::var("AZURE_OPENAI_ENDPOINT")
-                .ok()
-                .is_some_and(|v| !v.trim().is_empty());
-        if has_env {
-            return;
-        }
+        let _res_guard = EnvGuard::set("AZURE_OPENAI_RESOURCE_NAME", None);
+        let _ep_guard = EnvGuard::set("AZURE_OPENAI_ENDPOINT", None);
         let model = Model {
             id: "gpt-4o".to_string(),
             api: "azure-openai-responses".to_string(),
@@ -635,6 +639,122 @@ mod tests {
         assert_eq!(
             env_url,
             "https://ambient-res.openai.azure.com/openai/deployments/gpt-4o/responses?api-version=2025-03-01-preview"
+        );
+    }
+
+    #[test]
+    fn azure_openai_endpoint_env_preserves_terminal_responses_path() {
+        let _lock = AZURE_ENV_MUTEX.blocking_lock();
+        let _res_guard = EnvGuard::set("AZURE_OPENAI_RESOURCE_NAME", None);
+        let _ep_guard = EnvGuard::set(
+            "AZURE_OPENAI_ENDPOINT",
+            Some("https://foundry.openai.azure.com/openai/deployments/my-deploy/responses/"),
+        );
+
+        let model = Model {
+            id: "gpt-4o".to_string(),
+            api: "azure-openai-responses".to_string(),
+            provider: "azure-openai-responses".to_string(),
+            base_url: String::new(),
+            ..Default::default()
+        };
+        let url = build_azure_openai_url(&model, None, Some("2025-03-01-preview"))
+            .expect("endpoint env URL");
+        assert_eq!(
+            url,
+            "https://foundry.openai.azure.com/openai/deployments/my-deploy/responses?api-version=2025-03-01-preview"
+        );
+    }
+
+    #[test]
+    fn azure_openai_base_url_preserves_custom_query_params_and_api_version() {
+        let model = Model {
+            id: "gpt-4o".to_string(),
+            api: "azure-openai-responses".to_string(),
+            provider: "azure-openai-responses".to_string(),
+            base_url: "https://my-res.openai.azure.com/?custom=1&api-version=2025-04-01-preview"
+                .to_string(),
+            ..Default::default()
+        };
+        let url = build_azure_openai_url(&model, None, Some("2025-03-01-preview"))
+            .expect("base_url with custom query params");
+        assert_eq!(
+            url,
+            "https://my-res.openai.azure.com/openai/deployments/gpt-4o/responses?custom=1&api-version=2025-04-01-preview"
+        );
+    }
+
+    #[test]
+    fn azure_openai_normalizes_path_prefixed_endpoints_without_duplicating_openai() {
+        let _lock = AZURE_ENV_MUTEX.blocking_lock();
+        let _res_guard = EnvGuard::set("AZURE_OPENAI_RESOURCE_NAME", None);
+        let _ep_guard = EnvGuard::set(
+            "AZURE_OPENAI_ENDPOINT",
+            Some("https://env-res.openai.azure.com/openai/"),
+        );
+
+        let make = |base_url: &str| Model {
+            id: "gpt-4o".to_string(),
+            api: "azure-openai-responses".to_string(),
+            provider: "azure-openai-responses".to_string(),
+            base_url: base_url.to_string(),
+            ..Default::default()
+        };
+
+        assert_eq!(
+            build_azure_openai_url(&make("https://my-res.openai.azure.com/openai"), None, Some("2025-03-01-preview")).unwrap(),
+            "https://my-res.openai.azure.com/openai/deployments/gpt-4o/responses?api-version=2025-03-01-preview"
+        );
+        assert_eq!(
+            build_azure_openai_url(&make("https://gw.example.com/proxy/openai/"), None, Some("2025-03-01-preview")).unwrap(),
+            "https://gw.example.com/proxy/openai/deployments/gpt-4o/responses?api-version=2025-03-01-preview"
+        );
+        assert_eq!(
+            build_azure_openai_url(&make("https://my-res.openai.azure.com/openai/deployments/custom-dep/"), None, Some("2025-03-01-preview")).unwrap(),
+            "https://my-res.openai.azure.com/openai/deployments/custom-dep/responses?api-version=2025-03-01-preview"
+        );
+        assert_eq!(
+            build_azure_openai_url(&make("https://my-res.openai.azure.com/openai/deployments"), None, Some("2025-03-01-preview")).unwrap(),
+            "https://my-res.openai.azure.com/openai/deployments/gpt-4o/responses?api-version=2025-03-01-preview"
+        );
+        // Fallback AZURE_OPENAI_ENDPOINT with trailing `/openai/` must also not duplicate `/openai`.
+        assert_eq!(
+            build_azure_openai_url(&make(""), None, Some("2025-03-01-preview")).unwrap(),
+            "https://env-res.openai.azure.com/openai/deployments/gpt-4o/responses?api-version=2025-03-01-preview"
+        );
+    }
+
+    #[test]
+    fn azure_openai_url_applies_resource_override_and_validation_before_terminal_responses() {
+        let _lock = AZURE_ENV_MUTEX.blocking_lock();
+        let mut empty_id = Model {
+            id: "".to_string(),
+            api: "azure-openai-responses".to_string(),
+            provider: "azure-openai-responses".to_string(),
+            base_url: "https://api.openai.com/v1/responses".to_string(),
+            ..Default::default()
+        };
+        assert!(
+            build_azure_openai_url(&empty_id, None, None).is_err(),
+            "empty model.id must fail even with terminal /responses base_url"
+        );
+
+        empty_id.id = "my-deploy".to_string();
+        assert_eq!(
+            build_azure_openai_url(&empty_id, Some("custom-res"), Some("2025-03-01-preview")).unwrap(),
+            "https://custom-res.openai.azure.com/openai/deployments/my-deploy/responses?api-version=2025-03-01-preview"
+        );
+
+        let v1_model = Model {
+            id: "gpt-4o".to_string(),
+            api: "azure-openai-responses".to_string(),
+            provider: "azure-openai-responses".to_string(),
+            base_url: "https://my-res.openai.azure.com/openai/v1".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            build_azure_openai_url(&v1_model, None, None).unwrap(),
+            "https://my-res.openai.azure.com/openai/v1/responses"
         );
     }
 }

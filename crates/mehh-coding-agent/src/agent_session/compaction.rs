@@ -38,9 +38,12 @@ impl AgentSession {
             auto_compact_enabled,
         };
         let context_messages = self.session.build_context_messages();
-        let comp_settings =
-            crate::compaction::proactive_compaction_settings_for_budget(&context_messages, budget)?;
         let active_entries = self.session.active_path_entries();
+        let comp_settings = crate::compaction::proactive_compaction_settings_for_entries(
+            &active_entries,
+            &context_messages,
+            budget,
+        )?;
         crate::compaction::prepare_compaction_refs(
             &active_entries,
             comp_settings.keep_recent_tokens,
@@ -64,8 +67,7 @@ impl AgentSession {
         .or_else(|| crate::compaction::prepare_compaction_refs(&active_entries, 1024))
     }
 
-    /// Persists a completed compaction entry into the active session branch.
-    pub fn apply_prepared_compaction(
+    fn append_compaction_entry(
         &mut self,
         summary: String,
         first_kept_entry_id: String,
@@ -80,13 +82,32 @@ impl AgentSession {
         Ok(())
     }
 
+    /// Persists a completed compaction entry into the active session branch.
+    /// Returns an optional non-fatal warning if post-compaction working-checklist persistence failed.
+    pub fn apply_prepared_compaction(
+        &mut self,
+        summary: String,
+        first_kept_entry_id: String,
+        tokens_before: u64,
+    ) -> Result<Option<String>> {
+        self.append_compaction_entry(summary, first_kept_entry_id, tokens_before)?;
+        let warn = self
+            .persist_working_checklist_after_compaction()
+            .err()
+            .map(|e| format!("Warning: failed to persist working checklist after compaction: {e}"));
+        Ok(warn)
+    }
+
     /// Runs proactive auto-compaction before a turn when enabled (default `true`).
-    pub async fn run_proactive_compaction(&mut self) {
+    /// Returns a non-fatal warning string if compaction failed (never writes directly to stderr).
+    #[must_use]
+    pub async fn run_proactive_compaction(&mut self) -> Option<String> {
         if let Some(prep) = self.prepare_proactive_compaction() {
             if let Err(e) = self.run_prepared_compaction(prep, None).await {
-                eprintln!("Warning: proactive auto-compaction failed: {e}");
+                return Some(format!("Warning: proactive auto-compaction failed: {e}"));
             }
         }
+        None
     }
 
     /// Returns true if `messages` ended due to context overflow and auto-compaction is enabled.
@@ -105,13 +126,158 @@ impl AgentSession {
         crate::compaction::is_overflow_messages(std::slice::from_ref(last_msg), context_window, true)
     }
 
+    /// Truncates oversized `ToolResult` entries still kept after the latest compaction
+    /// boundary via `ContextEdit` when the active tail exceeds the context window budget.
+    pub fn truncate_oversized_kept_tool_results(&mut self) -> Result<bool> {
+        if !self.settings.auto_compact.unwrap_or(true) {
+            return Ok(false);
+        }
+        let context_window = self.active_context_window() as usize;
+        if context_window == 0 {
+            return Ok(false);
+        }
+        let active_entries = self.session.active_path_entries();
+        let ctx_msgs = self.session.build_context_messages();
+        let overhead_tokens = self.effective_overhead_tokens();
+        let current_tokens = crate::compaction::effective_context_tokens_for_entries(
+            &active_entries,
+            &ctx_msgs,
+            overhead_tokens,
+        );
+        let budget = context_window.saturating_sub(256).max(1);
+        if current_tokens < budget {
+            return Ok(false);
+        }
+
+        let kept_start = active_entries
+            .iter()
+            .rposition(|e| matches!(e.kind, crate::session::SessionEntryKind::Compaction { .. }))
+            .and_then(|compact_pos| {
+                if let crate::session::SessionEntryKind::Compaction {
+                    first_kept_entry_id,
+                    ..
+                } = &active_entries[compact_pos].kind
+                {
+                    active_entries[..compact_pos]
+                        .iter()
+                        .position(|e| e.id == *first_kept_entry_id)
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(0);
+
+        let mut edits: std::collections::HashMap<&str, &Option<crate::session::ContextEditReplacement>> =
+            std::collections::HashMap::new();
+        for entry in &active_entries {
+            if let crate::session::SessionEntryKind::ContextEdit {
+                target_id,
+                replacement,
+            } = &entry.kind
+            {
+                edits.insert(target_id.as_str(), replacement);
+            }
+        }
+
+        // Collect oversized kept ToolResult entries (> 1/4 context budget in chars, min 1024 chars).
+        let max_tool_chars = context_window.clamp(1_024, 4_000);
+        let mut pending_edits: Vec<(String, crate::session::ContextEditableContent)> = Vec::new();
+        for entry in &active_entries[kept_start..] {
+            if edits.get(entry.id.as_str()).is_some_and(|rep| rep.is_none()) {
+                continue;
+            }
+            let existing_rep = edits.get(entry.id.as_str()).and_then(|rep| rep.as_ref());
+            if let crate::session::SessionEntryKind::Message {
+                message: Message::ToolResult(tr),
+            } = &entry.kind
+            {
+                let mut blocks = existing_rep.map_or_else(
+                    || tr.content.clone(),
+                    |rep| rep.content.to_tool_result_content(),
+                );
+                let mut total_chars = 0usize;
+                for b in &blocks {
+                    if let mehh_ai::ToolResultContentBlock::Text(t) = b {
+                        total_chars = total_chars.saturating_add(t.text.chars().count());
+                    }
+                }
+                if total_chars <= max_tool_chars {
+                    continue;
+                }
+                let head_keep = (max_tool_chars / 2).max(256);
+                let tail_keep = (max_tool_chars / 4).max(128);
+                let mut truncated_any_block = false;
+                for b in &mut blocks {
+                    if let mehh_ai::ToolResultContentBlock::Text(t) = b {
+                        let len = t.text.chars().count();
+                        if len > head_keep.saturating_add(tail_keep).saturating_add(96) {
+                            let head_end = t
+                                .text
+                                .char_indices()
+                                .nth(head_keep)
+                                .map_or(t.text.len(), |(idx, _)| idx);
+                            let tail_start = t
+                                .text
+                                .char_indices()
+                                .rev()
+                                .nth(tail_keep.saturating_sub(1))
+                                .map_or(0, |(idx, _)| idx);
+                            if head_end < tail_start {
+                                let head = &t.text[..head_end];
+                                let tail = &t.text[tail_start..];
+                                t.text = format!(
+                                    "{head}\n\n[... truncated oversized tool output ({len} chars) during overflow recovery ...]\n\n{tail}"
+                                );
+                                truncated_any_block = true;
+                            }
+                        }
+                    }
+                }
+                if truncated_any_block {
+                    pending_edits.push((
+                        entry.id.clone(),
+                        crate::session::ContextEditableContent::ToolResult(blocks),
+                    ));
+                }
+            }
+        }
+
+        if pending_edits.is_empty() {
+            return Ok(false);
+        }
+        for (target_id, content) in pending_edits {
+            self.session.append_context_edit(
+                target_id,
+                Some(crate::session::ContextEditReplacement { content }),
+            )?;
+        }
+        Ok(true)
+    }
+
     /// Attempts emergency compaction after a context overflow turn. Propagates provider/cancel errors.
     pub async fn try_overflow_compaction(&mut self) -> Result<bool> {
-        let Some(prep) = self.prepare_overflow_compaction() else {
-            return Ok(false);
+        let prep_opt = self.prepare_overflow_compaction();
+        let (cancel, mut guard) = ActiveCancelGuard::acquire(self.active_cancel.clone());
+        let compacted = if let Some(prep) = prep_opt {
+            let auth_res = tokio::select! {
+                _ = cancel.cancelled() => anyhow::bail!("Operation aborted"),
+                res = self.ensure_api_key(None) => res,
+            };
+            auth_res?;
+            if cancel.is_cancelled() {
+                anyhow::bail!("Operation aborted");
+            }
+            self.run_prepared_compaction(prep, None).await?;
+            true
+        } else {
+            false
         };
-        self.run_prepared_compaction(prep, None).await?;
-        Ok(true)
+        if cancel.is_cancelled() {
+            anyhow::bail!("Operation aborted");
+        }
+        let truncated = self.truncate_oversized_kept_tool_results()?;
+        guard.disarm_and_clear();
+        Ok(compacted || truncated)
     }
 
     /// Manually triggers compaction on the active branch history, saving the summary entry.
@@ -171,12 +337,63 @@ impl AgentSession {
         )
         .await?;
         guard.disarm_and_clear();
-        self.apply_prepared_compaction(
+        self.append_compaction_entry(
             summary.clone(),
             prep.first_kept_entry_id,
             prep.tokens_before,
         )?;
+        if let Err(err) = self.persist_working_checklist_after_compaction_async().await {
+            self.pending_warnings.push(format!(
+                "Warning: failed to persist working checklist after compaction: {err}"
+            ));
+        }
         Ok(summary)
+    }
+
+    /// Validates `target_id` and collects abandoned branch entries when `--summarize` needs an LLM call.
+    pub(crate) fn prepare_tree_navigation_summary(
+        &self,
+        target_id: &str,
+    ) -> Result<Option<(Option<String>, Vec<crate::session::SessionEntry>)>> {
+        if self.session.get_entry(target_id).is_none() {
+            return Err(anyhow!("Target entry ID not found: {target_id}"));
+        }
+        let old_leaf_id = self.session.leaf_id().map(str::to_string);
+        let collected = crate::branch_summarization::collect_entries_for_branch_summary(
+            &self.session,
+            old_leaf_id.as_deref(),
+            target_id,
+        );
+        let has_messages = !crate::branch_summarization::prepare_branch_entries(
+            &collected.entries,
+            usize::MAX,
+        )
+        .messages
+        .is_empty();
+        if has_messages {
+            Ok(Some((old_leaf_id, collected.entries)))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Completes branching to `target_id` and optionally appends a precomputed `BranchSummary`.
+    pub(crate) fn apply_tree_navigation(
+        &mut self,
+        target_id: &str,
+        old_leaf_id: Option<String>,
+        summary: Option<String>,
+    ) -> Result<()> {
+        self.session.branch_from(target_id)?;
+        if let Some(sum) = summary {
+            let from_id = old_leaf_id.unwrap_or_else(|| "root".to_string());
+            self.session
+                .append_entry(crate::session::SessionEntryKind::BranchSummary {
+                    from_id,
+                    summary: sum,
+                })?;
+        }
+        Ok(())
     }
 
     /// Navigates to a target entry in the session tree, optionally summarizing the abandoned branch.
@@ -198,7 +415,13 @@ impl AgentSession {
                 old_leaf_id.as_deref(),
                 target_id,
             );
-            if !collected.entries.is_empty() {
+            let has_messages = !crate::branch_summarization::prepare_branch_entries(
+                &collected.entries,
+                usize::MAX,
+            )
+            .messages
+            .is_empty();
+            if has_messages {
                 let (cancel, mut guard) = ActiveCancelGuard::acquire(self.active_cancel.clone());
 
                 let auth_res = tokio::select! {

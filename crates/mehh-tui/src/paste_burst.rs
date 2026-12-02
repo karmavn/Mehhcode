@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 const BURST_INTERVAL: Duration = Duration::from_millis(15);
-const PENDING_CHAR_FLUSH: Duration = Duration::from_millis(10);
+const PENDING_CHAR_FLUSH: Duration = Duration::from_millis(20);
 const PENDING_ENTER_FLUSH: Duration = Duration::from_millis(25);
 const ACTIVE_IDLE_FLUSH: Duration = Duration::from_millis(50);
 const ACTIVE_CHAR_THRESHOLD: usize = 8;
@@ -397,6 +397,24 @@ mod tests {
         emitted.extend(pb.flush_if_due(t3 + Duration::from_millis(60)));
 
         assert_eq!(emitted, vec![Event::Paste(full_prompt.clone())]);
+
+        // Initial ConPTY jitter between 10-14 ms (<= BURST_INTERVAL 15ms) must stay one paste.
+        let mut pb_jitter = PasteBurst::new();
+        let mut out_jitter = Vec::new();
+        let tj = feed_text_burst(
+            &mut pb_jitter,
+            "line1\nline2",
+            t0,
+            Duration::from_millis(12),
+            false,
+            &mut out_jitter,
+        );
+        assert!(
+            !out_jitter.iter().any(|e| matches!(e, Event::Key(_))),
+            "12ms burst jitter must not split into raw Key events: {out_jitter:?}"
+        );
+        out_jitter.extend(pb_jitter.flush_if_due(tj + Duration::from_millis(60)));
+        assert_eq!(out_jitter, vec![Event::Paste("line1\nline2".to_string())]);
 
         let mut editor = crate::Editor::new();
         if let Event::Paste(pasted) = &emitted[0] {

@@ -149,19 +149,7 @@ impl AgentTool for LsTool {
                 return Ok(AgentToolResult::text("(empty directory)"));
             }
 
-            if entries.iter().all(|s| s.is_ascii()) {
-                entries.sort_by(|a, b| {
-                    for (&ba, &bb) in a.as_bytes().iter().zip(b.as_bytes()) {
-                        let cmp = ba.to_ascii_lowercase().cmp(&bb.to_ascii_lowercase());
-                        if cmp != std::cmp::Ordering::Equal {
-                            return cmp;
-                        }
-                    }
-                    a.len().cmp(&b.len())
-                });
-            } else {
-                entries.sort_by_cached_key(|s| s.to_lowercase());
-            }
+            sort_entries(&mut entries);
 
             let limit_reached = entries.len() > limit;
             if limit_reached {
@@ -188,28 +176,62 @@ impl AgentTool for LsTool {
                 output.push_str(&entry);
                 total_bytes += add_bytes;
             }
-            if byte_cap_reached {
-                output.push_str(&format!(
-                    "\n\n[Output truncated at {} byte limit]",
-                    LS_MAX_OUTPUT_BYTES
-                ));
-            } else if entry_cap_reached {
-                output.push_str(&format!(
-                    "\n\n[Stopped after scanning {} entries]",
-                    LS_MAX_ENTRIES
-                ));
-            } else if limit_reached {
-                output.push_str(&format!(
-                    "\n\n[{} entries limit reached. Use limit={} for more]",
-                    limit,
-                    limit.saturating_mul(2)
-                ));
-            }
+            append_truncation_notice(
+                &mut output,
+                byte_cap_reached,
+                entry_cap_reached,
+                limit_reached,
+                limit,
+            );
 
             Ok(AgentToolResult::text(output))
         })
         .await
         .map_err(|e| format!("Ls task failed: {e}"))?
+    }
+}
+
+fn sort_entries(entries: &mut [String]) {
+    if entries.iter().all(|s| s.is_ascii()) {
+        entries.sort_by(|a, b| {
+            for (&ba, &bb) in a.as_bytes().iter().zip(b.as_bytes()) {
+                let cmp = ba.to_ascii_lowercase().cmp(&bb.to_ascii_lowercase());
+                if cmp != std::cmp::Ordering::Equal {
+                    return cmp;
+                }
+            }
+            a.len().cmp(&b.len()).then_with(|| a.cmp(b))
+        });
+    } else {
+        entries.sort_by_cached_key(|s| (s.to_lowercase(), s.clone()));
+    }
+}
+
+fn append_truncation_notice(
+    output: &mut String,
+    byte_cap_reached: bool,
+    entry_cap_reached: bool,
+    limit_reached: bool,
+    limit: usize,
+) {
+    if byte_cap_reached {
+        output.push_str(&format!(
+            "\n\n[Output truncated at {} byte limit]",
+            LS_MAX_OUTPUT_BYTES
+        ));
+    }
+    if entry_cap_reached {
+        output.push_str(&format!(
+            "\n\n[Stopped after scanning {} entries]",
+            LS_MAX_ENTRIES
+        ));
+    }
+    if !byte_cap_reached && limit_reached {
+        output.push_str(&format!(
+            "\n\n[{} entries limit reached. Use limit={} for more]",
+            limit,
+            limit.saturating_mul(2)
+        ));
     }
 }
 
@@ -288,5 +310,22 @@ mod tests {
             _ => panic!("expected text"),
         };
         assert!(txt.contains("dir_link/"), "expected trailing slash on symlinked dir: {txt}");
+    }
+
+    #[test]
+    fn ls_sort_breaks_case_ties_deterministically_and_notices_dual_caps() {
+        let mut names = vec!["foo.txt".to_string(), "Foo.txt".to_string()];
+        sort_entries(&mut names);
+        let first = names.clone();
+        names.reverse();
+        sort_entries(&mut names);
+        assert_eq!(names, first, "case-collision sort order must be deterministic");
+
+        let mut output = String::from("a");
+        append_truncation_notice(&mut output, false, true, true, 500);
+        assert!(
+            output.contains("Stopped after scanning") && output.contains("500 entries limit"),
+            "dual cap notice must report both scan cap and display limit: {output}"
+        );
     }
 }

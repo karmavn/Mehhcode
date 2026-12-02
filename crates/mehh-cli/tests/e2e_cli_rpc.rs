@@ -21,10 +21,11 @@ impl TempEnv {
             std::process::id(),
             seq
         ));
-        let cwd = root.join("workspace");
         let home = root.join("home");
+        // Keep `cwd` inside isolated `home` so Windows `%TEMP%` ancestor walks
+        // never escape into the real host user profile (`~/.mehh` / `~/.agents`).
+        let cwd = home.join("workspace");
         fs::create_dir_all(&cwd).expect("create temp workspace");
-        fs::create_dir_all(&home).expect("create temp home");
         Self { root, cwd, home }
     }
 
@@ -33,6 +34,8 @@ impl TempEnv {
         cmd.current_dir(&self.cwd)
             .env("HOME", &self.home)
             .env("USERPROFILE", &self.home)
+            .env_remove("HOMEDRIVE")
+            .env_remove("HOMEPATH")
             .env_remove("MEHH_FAUX_SCRIPT")
             .env_remove("ANTHROPIC_API_KEY")
             .env_remove("OPENAI_API_KEY")
@@ -470,5 +473,72 @@ fn e2e_cli_sandbox_flags_execute_prompt_and_reject_invalid_policy() {
     assert!(
         !conflict.status.success(),
         "conflicting --sandbox-allow-domain and --sandbox-net off must fail closed"
+    );
+}
+
+#[test]
+fn e2e_cli_interactive_mode_rejects_prompt_and_non_tty_stdout() {
+    let env = TempEnv::new("interactive_guards");
+
+    let with_prompt = env
+        .cmd()
+        .args(["--mode", "interactive", "fix tests"])
+        .output()
+        .expect("run mehh --mode interactive with prompt");
+    assert!(
+        !with_prompt.status.success(),
+        "passing prompt args with --mode interactive must fail"
+    );
+    let prompt_err = String::from_utf8_lossy(&with_prompt.stderr);
+    assert!(
+        prompt_err.contains("Cannot pass prompt arguments"),
+        "expected prompt conflict message, got: {prompt_err}"
+    );
+
+    let non_tty = env
+        .cmd()
+        .args([
+            "--mode",
+            "interactive",
+            "--provider",
+            "faux",
+            "--no-mcp",
+            "--no-session",
+        ])
+        .output()
+        .expect("run mehh --mode interactive without TTY stdout");
+    assert!(
+        !non_tty.status.success(),
+        "--mode interactive with piped stdout must fail"
+    );
+    let non_tty_err = String::from_utf8_lossy(&non_tty.stderr);
+    assert!(
+        non_tty_err.to_ascii_lowercase().contains("tty"),
+        "expected explicit TTY stdout error, got: {non_tty_err}"
+    );
+}
+
+#[test]
+fn e2e_cli_standalone_fork_fails_without_creating_session_file() {
+    let env = TempEnv::new("standalone_fork");
+    let sess_dir = env.home.join(".mehh").join("agent").join("sessions");
+
+    let out = env
+        .cmd()
+        .args(["--fork", "entry-1", "-p", "hi"])
+        .output()
+        .expect("run mehh --fork without source session");
+    assert!(
+        !out.status.success(),
+        "standalone --fork without -c/-r/--session must fail"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("--fork requires"),
+        "expected standalone --fork validation error, got: {stderr}"
+    );
+    assert!(
+        !sess_dir.exists(),
+        "standalone --fork must not create empty session directory/files on disk"
     );
 }

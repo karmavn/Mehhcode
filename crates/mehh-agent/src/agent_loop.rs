@@ -985,6 +985,7 @@ async fn execute_single_tool(
             args: args_for_after.unwrap_or_default(),
             result: result.clone(),
             is_error,
+            duration_ms,
             context: agent_ctx.expect("agent context required by after_tool_call"),
         };
         let after_res = hook(after_ctx, config.cancel.clone()).await;
@@ -1465,9 +1466,15 @@ mod tests {
 
         let events = Arc::new(Mutex::new(Vec::new()));
         let events_clone = events.clone();
+        let after_duration = Arc::new(Mutex::new(None));
+        let after_duration_clone = after_duration.clone();
 
         let mut config = AgentLoopConfig::new(faux_model(), provider);
         config.tools = vec![dummy_tool];
+        config.after_tool_call = Some(Arc::new(move |ctx, _cancel| {
+            *after_duration_clone.lock().unwrap() = ctx.duration_ms;
+            Box::pin(async { crate::types::AfterToolCallResult::default() })
+        }));
 
         let prompt = Message::User(UserMessage {
             content: UserContent::Text("run tool".to_string()),
@@ -1492,6 +1499,11 @@ mod tests {
             .collect();
         assert_eq!(results.len(), 1);
         assert!(results[0].duration_ms.is_some(), "persisted ToolResultMessage must have duration_ms");
+        assert_eq!(
+            *after_duration.lock().unwrap(),
+            results[0].duration_ms,
+            "AfterToolCallContext must receive measured duration_ms"
+        );
 
         let recorded_events = events.lock().unwrap();
         let end_event = recorded_events.iter().find_map(|ev| match ev {

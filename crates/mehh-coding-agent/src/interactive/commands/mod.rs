@@ -6,9 +6,14 @@ mod settings_ui;
 
 pub use auth::{perform_login, perform_login_with_prompt, perform_logout, refresh_session_api_key};
 pub(super) use auth::{
-    apply_interactive_model_switch, connected_providers_with_session, disconnect_provider,
-    load_interactive_registry, open_connect_for_provider, open_connect_provider_selector,
-    open_connect_provider_selector_with, open_model_selector, refresh_connected_state,
+    apply_interactive_model_switch, apply_interactive_resolved_model,
+    connected_providers_with_session, disconnect_provider, load_interactive_registry,
+    open_connect_for_provider, open_connect_provider_selector, open_connect_provider_selector_with,
+    open_model_selector, refresh_connected_state,
+};
+#[cfg(test)]
+pub(super) use auth::{
+    bounded_copilot_device_ttl, next_copilot_poll_interval, oauth_login_http_client,
 };
 
 pub use settings_ui::{copy_toggle, persist_settings, persist_settings_keys, theme_source_exists, thinking_level_label};
@@ -31,8 +36,10 @@ use settings_ui::{
 };
 
 #[cfg(test)]
-pub(super) use autocomplete::{slash_argument_candidates, update_autocomplete_with_cwd};
-pub(super) use autocomplete::update_autocomplete_with_context;
+pub(super) use autocomplete::{
+    slash_argument_candidates, update_autocomplete_with_context, update_autocomplete_with_cwd,
+};
+pub(super) use autocomplete::update_autocomplete_with_context_and_tx;
 
 const BUILTIN_SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/connect", "Connect a provider (OAuth, API key, or custom endpoint)"),
@@ -79,7 +86,7 @@ pub fn builtin_slash_commands() -> Vec<SelectItem> {
 
 pub(super) fn format_sandbox_status(session: &AgentSession) -> String {
     let cfg = session.sandbox_config_snapshot();
-    let status = mehh_sandbox::probe_status_for_config(cfg.policy);
+    let status = mehh_sandbox::probe_status_for_sandbox_config(&cfg);
     let backend_name = status.backend_name().unwrap_or("none");
     let status_detail = match &status {
         mehh_sandbox::SandboxStatus::Active { .. } => "active".to_string(),
@@ -170,8 +177,11 @@ pub(super) fn tool_approval_decision(
     })
 }
 
-/// Converts a persisted message into its transcript representation.
-fn message_to_transcript_item(message: &Message) -> TranscriptItem {
+/// Converts a persisted message into its transcript representation, attaching tool call args when available.
+fn message_to_transcript_item(
+    message: &Message,
+    tool_args_by_id: &std::collections::HashMap<String, &serde_json::Map<String, serde_json::Value>>,
+) -> TranscriptItem {
     match message {
         Message::User(u) => {
             TranscriptItem::User(crate::todo::strip_working_checklist_display(&u.content.text()))
@@ -188,81 +198,139 @@ fn message_to_transcript_item(message: &Message) -> TranscriptItem {
                 .join("\n"),
             text: a.text_content(),
         },
-        Message::ToolResult(tr) => TranscriptItem::ToolCall {
-            id: tr.tool_call_id.clone(),
-            name: tr.tool_name.clone(),
-            status: if tr.is_error {
-                "failed".to_string()
-            } else {
-                "completed".to_string()
-            },
-            is_error: tr.is_error,
-            args_summary: String::new(),
-            output_preview: Vec::new(),
-            diff: tr
-                .details
-                .as_ref()
-                .and_then(|d| d.get("diff"))
-                .and_then(|v| v.as_str())
-                .map(str::to_string),
-            duration_ms: tr.duration_ms,
-        },
+        Message::ToolResult(tr) => {
+            if tr.tool_name == "subagent" {
+                let mode = tool_args_by_id
+                    .get(&tr.tool_call_id)
+                    .and_then(|a| a.get("mode"))
+                    .and_then(|v| v.as_str())
+                    .or_else(|| {
+                        tr.details
+                            .as_ref()
+                            .and_then(|d| d.get("mode"))
+                            .and_then(|v| v.as_str())
+                    })
+                    .unwrap_or("research")
+                    .to_string();
+                return TranscriptItem::Subagent {
+                    id: tr.tool_call_id.clone(),
+                    mode,
+                    status: if tr.is_error {
+                        "failed".to_string()
+                    } else {
+                        "completed".to_string()
+                    },
+                    is_error: tr.is_error,
+                    children: Vec::new(),
+                };
+            }
+            let args_summary = tool_args_by_id
+                .get(&tr.tool_call_id)
+                .map(|args| super::events::format_tool_args_summary(&tr.tool_name, args))
+                .unwrap_or_default();
+            TranscriptItem::ToolCall {
+                id: tr.tool_call_id.clone(),
+                name: tr.tool_name.clone(),
+                status: if tr.is_error {
+                    "failed".to_string()
+                } else {
+                    "completed".to_string()
+                },
+                is_error: tr.is_error,
+                args_summary,
+                output_preview: Vec::new(),
+                diff: tr
+                    .details
+                    .as_ref()
+                    .and_then(|d| d.get("diff"))
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string),
+                duration_ms: tr.duration_ms,
+            }
+        }
         Message::System(s) => TranscriptItem::System(s.content.clone()),
     }
 }
 
 /// Rebuilds the transcript entries from the session's active branch.
 pub fn rebuild_transcript_items(session: &AgentSession) -> Vec<TranscriptItem> {
-    session
-        .session()
-        .active_path_entries()
-        .iter()
-        .filter_map(|entry| match &entry.kind {
-            SessionEntryKind::Message { message } => Some(message_to_transcript_item(message)),
-            _ => None,
-        })
-        .collect()
+    let active_entries = session.session().active_path_entries();
+    let mut tool_args_by_id: std::collections::HashMap<
+        String,
+        &serde_json::Map<String, serde_json::Value>,
+    > = std::collections::HashMap::new();
+    let mut items = Vec::with_capacity(active_entries.len());
+    for entry in active_entries {
+        if let SessionEntryKind::Message { message } = &entry.kind {
+            if let Message::Assistant(a) = message {
+                for block in &a.content {
+                    if let AssistantContentBlock::ToolCall(tc) = block {
+                        tool_args_by_id.insert(tc.id.clone(), &tc.arguments);
+                    }
+                }
+            }
+            items.push(message_to_transcript_item(message, &tool_args_by_id));
+        }
+    }
+    items
 }
 
 
 /// Splits a rendered system prompt into its preamble and its addendum.
 pub(super) fn split_system_prompt(prompt: &str) -> (Option<String>, Option<String>) {
-    let mut sections = prompt.split("\n\n");
-    let preamble = sections.next().unwrap_or("").trim().to_string();
-    let custom = if preamble.is_empty() {
+    let preamble_end = [
+        "\n\n<tools>\n",
+        "\n\n<rules>\n",
+        "\n\n<project_context>\n",
+        "\n\n<addendum>\n",
+        "\n\n<available_skills>\n",
+        "\n\n<current_date>",
+        "\n\n<cwd>",
+    ]
+    .iter()
+    .filter_map(|marker| prompt.find(marker))
+    .min()
+    .unwrap_or(prompt.len());
+
+    let preamble_raw = prompt[..preamble_end].trim();
+    let custom = if preamble_raw.is_empty() {
         None
     } else {
-        Some(preamble)
+        Some(preamble_raw.to_string())
     };
 
-    let mut addendum = None;
-    for section in sections {
-        if let Some(inner) = section
-            .strip_prefix("<addendum>\n")
-            .and_then(|s| s.strip_suffix("\n</addendum>"))
-        {
-            addendum = Some(inner.to_string());
-        }
-    }
+    let addendum = prompt
+        .find("<addendum>\n")
+        .and_then(|start| {
+            let inner = &prompt[start + "<addendum>\n".len()..];
+            inner
+                .find("\n</addendum>")
+                .map(|end| inner[..end].to_string())
+        });
 
     (custom, addendum)
 }
 
 /// Replaces the MCP-derived tools on the session with a freshly synchronized set.
 ///
-/// Preserves multi-paragraph custom/append system prompts when stored on `AgentSession`,
-/// falling back to `split_system_prompt` only when no explicit overrides were recorded.
+/// Preserves custom/append system prompts when stored on `AgentSession`, falling
+/// back to `split_system_prompt` only when an explicit non-default preamble or
+/// `<addendum>` was rendered into `session.system_prompt`.
 pub(super) fn sync_mcp_tools(
     session: &mut AgentSession,
     mcp_tools: Vec<Arc<dyn AgentTool>>,
     codemode_enabled: bool,
 ) {
     // `AgentSession::sync_mcp_tools` preserves the CodemodeTool and deferred
-    // catalog handles. Carry rendered prompt overrides into its explicit slots
-    // so rebuilding the system prompt does not drop them.
+    // catalog handles. Carry explicit custom prompt overrides into its slots
+    // without freezing the dynamic default preamble across `/reload`.
     if session.custom_system_prompt.is_none() && session.append_system_prompt.is_none() {
         let (preamble, addendum) = split_system_prompt(&session.system_prompt);
-        session.custom_system_prompt = preamble;
+        if let Some(p) = preamble {
+            if !crate::system_prompt::is_default_preamble(&p) {
+                session.custom_system_prompt = Some(p);
+            }
+        }
         session.append_system_prompt = addendum;
     }
     session.sync_mcp_tools(mcp_tools, codemode_enabled);
@@ -366,6 +434,7 @@ pub fn format_hotkeys(keybindings: &Keybindings) -> String {
         ),
         (TuiAction::ScrollUp, "Scroll up"),
         (TuiAction::ScrollDown, "Scroll down"),
+        (TuiAction::ToggleThinking, "Toggle thinking expansion"),
         (TuiAction::HistoryPrev, "Previous history item"),
         (TuiAction::HistoryNext, "Next history item"),
         (TuiAction::Undo, "Undo"),
@@ -388,7 +457,7 @@ pub async fn handle_slash_command(
     session: &mut AgentSession,
     state: &mut InteractiveState,
     mcp_manager: Option<&mut McpManager>,
-    codemode_enabled: bool,
+    _codemode_enabled: bool,
 ) -> SlashCommandOutcome {
     let trimmed = input.trim();
     if !trimmed.starts_with('/') {
@@ -409,6 +478,7 @@ pub async fn handle_slash_command(
         "/clear" => {
             state.items.clear();
             state.reset_transcript_metadata();
+            state.recompute_usage_totals(session);
             state.status = None;
             SlashCommandOutcome::Handled
         }
@@ -472,8 +542,7 @@ Keybindings:
             if let Some(mode_str) = full_arg {
                 match mode_str.parse::<PermissionMode>() {
                     Ok(new_mode) => {
-                        session.inspection_manager.set_mode(new_mode).await;
-                        session.settings.permission_mode = Some(new_mode);
+                        session.set_permission_mode(new_mode).await;
                         state.items.push(TranscriptItem::System(format!(
                             "Permission mode set to: {:?} — {} (this session; use /settings to save default)",
                             new_mode,
@@ -523,23 +592,25 @@ Keybindings:
             let parts: Vec<&str> = full_arg
                 .map(|s| s.split_whitespace().collect())
                 .unwrap_or_default();
-            let msg = match parts.as_slice() {
-                [] | ["status"] => format_sandbox_status(session),
-                ["policy", val] => match val.parse::<mehh_sandbox::SandboxPolicy>() {
+            let subcmd = parts.first().map(|s| s.to_ascii_lowercase());
+            let rest = parts.get(1..).unwrap_or(&[]);
+            let msg = match (subcmd.as_deref(), rest) {
+                (None, []) | (Some("status"), []) => format_sandbox_status(session),
+                (Some("policy"), [val]) => match val.parse::<mehh_sandbox::SandboxPolicy>() {
                     Ok(policy) => match session.set_sandbox_policy_setting(policy) {
-                        Ok(()) => format!("Sandbox policy set to: {policy}"),
+                        Ok(()) => format!("Sandbox policy set to: {policy} (for this session)"),
                         Err(e) => e.to_string(),
                     },
                     Err(e) => e.to_string(),
                 },
-                ["net" | "network", val] => match val.parse::<mehh_sandbox::NetworkMode>() {
+                (Some("net" | "network"), [val]) => match val.parse::<mehh_sandbox::NetworkMode>() {
                     Ok(net) => match session.set_sandbox_network_setting(net) {
-                        Ok(()) => format!("Sandbox network mode set to: {net}"),
+                        Ok(()) => format!("Sandbox network mode set to: {net} (for this session)"),
                         Err(e) => e.to_string(),
                     },
                     Err(e) => e.to_string(),
                 },
-                ["allow", dom] => match session.allow_session_domain(dom) {
+                (Some("allow"), [dom]) => match session.allow_session_domain(dom) {
                     Ok(clean) => {
                         let net = session.sandbox_config_snapshot().network;
                         format!(
@@ -548,12 +619,12 @@ Keybindings:
                     }
                     Err(e) => e.to_string(),
                 },
-                ["deny", dom] => match session.deny_session_domain(dom) {
+                (Some("deny"), [dom]) => match session.deny_session_domain(dom) {
                     Ok(true) => format!("Removed domain from session allowlist: {dom}"),
                     Ok(false) => format!("Domain was not in active allowlist: {dom}"),
                     Err(e) => e.to_string(),
                 },
-                ["strict", val] => {
+                (Some("strict"), [val]) => {
                     match settings_ui::parse_bool_toggle(
                         val,
                         &["on", "true", "yes", "1"],
@@ -563,14 +634,14 @@ Keybindings:
                         Ok(strict) => {
                             session.set_sandbox_strict_setting(strict);
                             format!(
-                                "Sandbox strict mode set to: {}",
+                                "Sandbox strict mode set to: {} (for this session)",
                                 if strict { "on" } else { "off" }
                             )
                         }
                         Err(e) => e.to_string(),
                     }
                 }
-                ["audit"] => {
+                (Some("audit"), []) => {
                     let stats = session.audit_log.stats();
                     let recent = session.audit_log.recent_entries(10);
                     let mut lines = vec![format!(
@@ -607,14 +678,11 @@ Keybindings:
             SlashCommandOutcome::Handled
         }
         "/new" => {
-            session.clear_queues();
             match session.session_mut().new_session() {
                 Ok(()) => {
-                    session.todo_state.write().await.clear();
-                    session.undo_store.clear();
-                    session.on_session_switched();
-                    state.items.clear();
-                    state.reset_transcript_metadata();
+                    session.finish_session_switch().await;
+                    state.status = None;
+                    super::state::sync_state_from_session(state, session);
                     state.items.push(TranscriptItem::System(format!(
                         "Started new session: {}",
                         session.session().session_id()
@@ -962,35 +1030,9 @@ Keybindings:
                         None => state.items.push(TranscriptItem::System(
                             "MCP is not enabled for this session.".to_string(),
                         )),
-                        Some(mgr) => {
-                            let mut count = 0usize;
-                            let mut errors: Vec<String> = Vec::new();
-                            if name.is_empty() {
-                                for summary in mgr.reconnect_all().await {
-                                    count += 1;
-                                    if let Some(ref err) = summary.error {
-                                        errors.push(format!("{}: {err}", summary.server));
-                                    }
-                                }
-                            } else {
-                                match mgr.reconnect_server(&name).await {
-                                    Ok(summary) => {
-                                        count = 1;
-                                        if let Some(ref err) = summary.error {
-                                            errors.push(format!("{name}: {err}"));
-                                        }
-                                    }
-                                    Err(e) => errors.push(format!("{name}: {e}")),
-                                }
-                            }
-                            state.mcp_summaries = mgr.summaries().to_vec();
-                            let tools = mgr.tools().to_vec();
-                            sync_mcp_tools(session, tools, codemode_enabled);
-                            let mut msg = format!("Reconnected {count} MCP server(s)");
-                            if !errors.is_empty() {
-                                msg.push_str(&format!(" — errors: {}", errors.join(", ")));
-                            }
-                            state.items.push(TranscriptItem::System(msg));
+                        Some(_) => {
+                            let target = (!name.is_empty()).then_some(name);
+                            return SlashCommandOutcome::StartMcpReconnect(target);
                         }
                     }
                 }
@@ -1012,38 +1054,7 @@ Keybindings:
                     None => state.items.push(TranscriptItem::System(
                         "MCP is not enabled for this session.".to_string(),
                     )),
-                    Some(mgr) => {
-                        let registry = mgr.registry();
-                        let entries = registry.read().await.clone();
-                        if entries.is_empty() {
-                            state.items.push(TranscriptItem::System(
-                                "No MCP servers are connected.".to_string(),
-                            ));
-                        } else {
-                            let mut out = String::from("MCP Resources:\n");
-                            for (server, client) in entries {
-                                match client.list_resources().await {
-                                    Ok(resources) if resources.is_empty() => {
-                                        out.push_str(&format!("  - {server}: no resources\n"));
-                                    }
-                                    Ok(resources) => {
-                                        for r in resources {
-                                            out.push_str(&format!(
-                                                "  - {server}: {} ({})\n",
-                                                r.name, r.uri
-                                            ));
-                                        }
-                                    }
-                                    Err(e) => {
-                                        out.push_str(&format!("  - {server}: error: {e}\n"));
-                                    }
-                                }
-                            }
-                            state
-                                .items
-                                .push(TranscriptItem::System(out.trim_end().to_string()));
-                        }
-                    }
+                    Some(_) => return SlashCommandOutcome::StartMcpResources,
                 },
                 Some(other) => {
                     state.items.push(TranscriptItem::System(format!(
@@ -1067,18 +1078,18 @@ Keybindings:
                         }
                     }
                     if let Some(id) = entry_id {
-                        match session.navigate_tree(id, summarize, None).await {
-                            Ok(summary_opt) => {
+                        if summarize {
+                            return SlashCommandOutcome::StartTreeNavigate {
+                                entry_id: id.to_string(),
+                                summarize: true,
+                            };
+                        }
+                        match session.navigate_tree(id, false, None).await {
+                            Ok(_) => {
                                 super::state::sync_state_from_session(state, session);
-                                let msg = if let Some(s) = summary_opt {
-                                    format!(
-                                        "Switched to branch at {id} with branch summary ({})",
-                                        s.len()
-                                    )
-                                } else {
-                                    format!("Switched to branch at {id}")
-                                };
-                                state.items.push(TranscriptItem::System(msg));
+                                state
+                                    .items
+                                    .push(TranscriptItem::System(format!("Switched to branch at {id}")));
                             }
                             Err(e) => state.items.push(TranscriptItem::System(format!(
                                 "Failed to switch branch: {e}"
@@ -1143,7 +1154,7 @@ Keybindings:
                     Ok(new_session) => {
                         let new_id = new_session.session_id().to_string();
                         session.session = new_session;
-                        session.on_session_switched();
+                        session.finish_session_switch().await;
                         super::state::sync_state_from_session(state, session);
                         state.items.push(TranscriptItem::System(format!(
                             "Forked session into {new_id}"
@@ -1161,7 +1172,7 @@ Keybindings:
                 Ok(new_session) => {
                     let new_id = new_session.session_id().to_string();
                     session.session = new_session;
-                    session.on_session_switched();
+                    session.finish_session_switch().await;
                     super::state::sync_state_from_session(state, session);
                     state.items.push(TranscriptItem::System(format!(
                         "Cloned session into {new_id}"
@@ -1260,15 +1271,18 @@ Keybindings:
         }
         "/follow-up" => {
             let text = full_arg.unwrap_or_default().trim();
+            let peeled = super::state::peel_follow_up_prefixes(text);
             if text.is_empty() {
                 state.items.push(TranscriptItem::System(
                     "Usage: /follow-up <text>".to_string(),
                 ));
-            } else if super::events::is_login_slash_command(
-                super::state::peel_follow_up_prefixes(text),
-            ) {
+            } else if super::events::is_login_slash_command(peeled) {
                 state.items.push(TranscriptItem::System(
                     "Cannot queue /login as a follow-up; run /login directly.".to_string(),
+                ));
+            } else if super::events::is_undo_slash_command(peeled) {
+                state.items.push(TranscriptItem::System(
+                    "Cannot queue /undo as a follow-up; run /undo directly.".to_string(),
                 ));
             } else {
                 session.follow_up(text.to_string());
@@ -1287,9 +1301,15 @@ Keybindings:
             match last_assistant {
                 Some(text) if !text.trim().is_empty() => {
                     match crate::clipboard::copy_to_clipboard_async(text).await {
-                        Ok(()) => {
+                        Ok(crate::clipboard::ClipboardCopyOutcome::Platform) => {
                             state.items.push(TranscriptItem::System(
                                 "Copied message to clipboard.".to_string(),
+                            ));
+                        }
+                        Ok(crate::clipboard::ClipboardCopyOutcome::Osc52(seq)) => {
+                            state.pending_terminal_sequences.push(seq);
+                            state.items.push(TranscriptItem::System(
+                                "Copied message to clipboard (OSC 52).".to_string(),
                             ));
                         }
                         Err(err) => {
@@ -1396,7 +1416,7 @@ Keybindings:
                 Ok(()) => {
                     state.theme_preview_cache.clear();
                     state.set_theme(Theme::load(session.settings.theme.as_deref()));
-                    state.keybindings = Keybindings::default_bindings();
+                    refresh_connected_state(session, state);
                     state.items.push(TranscriptItem::System(
                         "Reloaded settings, skills, and prompt templates.".to_string(),
                     ));
@@ -1417,25 +1437,34 @@ Keybindings:
                         state.items.push(TranscriptItem::System(w));
                     }
                     let mut resolved = Vec::new();
+                    let mut unknown = Vec::new();
                     for token in arg_str
                         .split(|c: char| c == ',' || c.is_whitespace())
                         .filter(|t| !t.is_empty())
                     {
-                        let parts: Vec<&str> = token.split('/').collect();
-                        let model_opt = if parts.len() == 2 {
-                            reg.resolve_exact(parts[0], parts[1])
-                        } else {
-                            reg.resolve(token, None)
-                        };
-                        if let Some(m) = model_opt {
+                        if let Some(m) = reg.resolve_or_infer_known_family(token, None) {
                             resolved.push(m);
+                        } else {
+                            unknown.push(token);
                         }
                     }
-                    let count = resolved.len();
-                    session.set_scoped_models(resolved);
-                    state.items.push(TranscriptItem::System(format!(
-                        "Configured {count} scoped models for cycling."
-                    )));
+                    if resolved.is_empty() && !unknown.is_empty() {
+                        state.items.push(TranscriptItem::System(format!(
+                            "No valid scoped models found; unknown model token(s): {} (keeping existing scoped models).",
+                            unknown.join(", ")
+                        )));
+                    } else {
+                        let count = resolved.len();
+                        session.set_scoped_models(resolved);
+                        let mut msg = format!("Configured {count} scoped models for cycling.");
+                        if !unknown.is_empty() {
+                            msg.push_str(&format!(
+                                " Skipped unknown model token(s): {}.",
+                                unknown.join(", ")
+                            ));
+                        }
+                        state.items.push(TranscriptItem::System(msg));
+                    }
                 }
                 None => {
                     let current = session.scoped_models();
@@ -1493,10 +1522,7 @@ Keybindings:
                                 .map(|p| p.display().to_string())
                                 .unwrap_or_else(|| path.display().to_string());
                             session.session = new_session;
-                            session.clear_queues();
-                            session.todo_state.write().await.clear();
-                            session.undo_store.clear();
-                            session.on_session_switched();
+                            session.finish_session_switch().await;
                             super::state::sync_state_from_session(state, session);
                             state.items.push(TranscriptItem::System(format!(
                                 "Imported session {id} from {display_path}"

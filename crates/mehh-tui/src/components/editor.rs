@@ -414,15 +414,23 @@ impl Editor {
         while let Some(pos) = rest.find("[paste #") {
             out.push_str(&rest[..pos]);
             let tail = &rest[pos..];
-            match tail.find(']') {
-                Some(end) => {
-                    out.push_str(&theme.fg(&theme.accent, &tail[..=end]));
-                    rest = &tail[end + 1..];
+            if let Some(end) = tail.find(']') {
+                let candidate = &tail[..=end];
+                let clean = candidate.replace(crate::tui::CURSOR_MARKER, "");
+                let inner = clean.strip_prefix("[paste #").and_then(|s| s.strip_suffix(']'));
+                let valid = inner.is_some_and(|body| {
+                    let digits = body.split(|c: char| !c.is_ascii_digit()).next().unwrap_or("");
+                    !digits.is_empty()
+                });
+                if valid {
+                    out.push_str(&theme.fg(&theme.accent, candidate));
+                } else {
+                    out.push_str(candidate);
                 }
-                None => {
-                    out.push_str(tail);
-                    rest = "";
-                }
+                rest = &tail[end + 1..];
+            } else {
+                out.push_str(tail);
+                rest = "";
             }
         }
         out.push_str(rest);
@@ -724,7 +732,7 @@ impl Editor {
         }
     }
 
-    fn delete_word_backward(&mut self) {
+    fn delete_word_backward(&mut self) -> bool {
         let was_kill = self.last_action == Some(EditorLastAction::Kill);
         if self.cursor_col == 0 {
             if self.cursor_row > 0 {
@@ -735,8 +743,9 @@ impl Editor {
                 self.cursor_col = self.lines[self.cursor_row].chars().count();
                 self.lines[self.cursor_row].push_str(&current_line);
                 self.last_action = Some(EditorLastAction::Kill);
+                return true;
             }
-            return;
+            return false;
         }
 
         self.push_undo();
@@ -752,9 +761,10 @@ impl Editor {
         };
         self.cursor_col = target;
         self.last_action = Some(EditorLastAction::Kill);
+        true
     }
 
-    fn delete_word_forward(&mut self) {
+    fn delete_word_forward(&mut self) -> bool {
         let len = self.lines[self.cursor_row].chars().count();
         let was_kill = self.last_action == Some(EditorLastAction::Kill);
         if self.cursor_col >= len {
@@ -764,8 +774,9 @@ impl Editor {
                 let next_line = self.lines.remove(self.cursor_row + 1);
                 self.lines[self.cursor_row].push_str(&next_line);
                 self.last_action = Some(EditorLastAction::Kill);
+                return true;
             }
-            return;
+            return false;
         }
 
         self.push_undo();
@@ -779,50 +790,46 @@ impl Editor {
         };
         self.lines[self.cursor_row] = updated;
         self.last_action = Some(EditorLastAction::Kill);
+        true
     }
 
-    fn kill_to_end(&mut self) {
-        self.push_undo();
+    fn kill_to_end(&mut self) -> bool {
         let was_kill = self.last_action == Some(EditorLastAction::Kill);
-        let keep_len = {
-            let cur = &self.lines[self.cursor_row];
-            let (before, after) = split_char_at(cur, self.cursor_col);
-            if !after.is_empty() {
-                self.kill_ring.push(after, false, was_kill);
-                Some(before.len())
-            } else {
-                None
-            }
-        };
-
-        if let Some(len) = keep_len {
-            self.lines[self.cursor_row].truncate(len);
-        } else if self.cursor_row + 1 < self.lines.len() {
+        let cur = &self.lines[self.cursor_row];
+        let (before, after) = split_char_at(cur, self.cursor_col);
+        if after.is_empty() && self.cursor_row + 1 >= self.lines.len() {
+            return false;
+        }
+        let after_owned = (!after.is_empty()).then(|| after.to_string());
+        let keep_len = before.len();
+        self.push_undo();
+        if let Some(killed) = after_owned {
+            self.kill_ring.push(&killed, false, was_kill);
+            self.lines[self.cursor_row].truncate(keep_len);
+        } else {
             self.kill_ring.push("\n", false, was_kill);
             let next_line = self.lines.remove(self.cursor_row + 1);
             self.lines[self.cursor_row].push_str(&next_line);
         }
         self.last_action = Some(EditorLastAction::Kill);
+        true
     }
 
-    fn kill_to_start(&mut self) {
-        self.push_undo();
+    fn kill_to_start(&mut self) -> bool {
         let was_kill = self.last_action == Some(EditorLastAction::Kill);
-        let drop_len = {
-            let cur = &self.lines[self.cursor_row];
-            let (before, _) = split_char_at(cur, self.cursor_col);
-            if !before.is_empty() {
-                self.kill_ring.push(before, true, was_kill);
-                Some(before.len())
-            } else {
-                None
-            }
-        };
-
-        if let Some(len) = drop_len {
-            self.lines[self.cursor_row].replace_range(..len, "");
+        let cur = &self.lines[self.cursor_row];
+        let (before, _) = split_char_at(cur, self.cursor_col);
+        if before.is_empty() && self.cursor_row == 0 {
+            return false;
+        }
+        let before_owned = (!before.is_empty()).then(|| before.to_string());
+        let drop_len = before.len();
+        self.push_undo();
+        if let Some(killed) = before_owned {
+            self.kill_ring.push(&killed, true, was_kill);
+            self.lines[self.cursor_row].replace_range(..drop_len, "");
             self.cursor_col = 0;
-        } else if self.cursor_row > 0 {
+        } else {
             self.kill_ring.push("\n", true, was_kill);
             let current_line = self.lines.remove(self.cursor_row);
             self.cursor_row -= 1;
@@ -830,6 +837,7 @@ impl Editor {
             self.lines[self.cursor_row].push_str(&current_line);
         }
         self.last_action = Some(EditorLastAction::Kill);
+        true
     }
 
     fn insert_yanked_text(&mut self, text: &str) {
@@ -947,10 +955,10 @@ impl Editor {
         }
     }
 
-    fn history_prev(&mut self) {
+    fn history_prev(&mut self) -> bool {
         self.last_action = None;
-        if self.history.is_empty() {
-            return;
+        if self.history.is_empty() || self.history_idx == Some(0) {
+            return false;
         }
         self.push_undo();
         if self.history_idx.is_none() {
@@ -958,7 +966,6 @@ impl Editor {
         }
         let new_idx = match self.history_idx {
             None => self.history.len() - 1,
-            Some(0) => 0,
             Some(i) => i - 1,
         };
         self.history_idx = Some(new_idx);
@@ -969,9 +976,10 @@ impl Editor {
             .collect();
         self.cursor_row = self.lines.len() - 1;
         self.cursor_col = self.lines[self.cursor_row].chars().count();
+        true
     }
 
-    fn history_next(&mut self) {
+    fn history_next(&mut self) -> bool {
         self.last_action = None;
         if let Some(i) = self.history_idx {
             self.push_undo();
@@ -997,6 +1005,9 @@ impl Editor {
                     self.cursor_col = 0;
                 }
             }
+            true
+        } else {
+            false
         }
     }
 
@@ -1099,9 +1110,10 @@ impl Editor {
                     .cursor_col
                     .min(self.lines[self.cursor_row].chars().count());
                 return EditorOutput::None;
-            } else {
-                self.history_prev();
+            } else if self.history_prev() {
                 return EditorOutput::Changed(self.text());
+            } else {
+                return EditorOutput::None;
             }
         }
 
@@ -1113,9 +1125,10 @@ impl Editor {
                     .cursor_col
                     .min(self.lines[self.cursor_row].chars().count());
                 return EditorOutput::None;
-            } else {
-                self.history_next();
+            } else if self.history_next() {
                 return EditorOutput::Changed(self.text());
+            } else {
+                return EditorOutput::None;
             }
         }
 
@@ -1210,23 +1223,31 @@ impl Editor {
         }
 
         if bindings.matches(key, TuiAction::DeleteWordBackward) {
-            self.delete_word_backward();
-            return EditorOutput::Changed(self.text());
+            if self.delete_word_backward() {
+                return EditorOutput::Changed(self.text());
+            }
+            return EditorOutput::None;
         }
 
         if bindings.matches(key, TuiAction::DeleteWordForward) {
-            self.delete_word_forward();
-            return EditorOutput::Changed(self.text());
+            if self.delete_word_forward() {
+                return EditorOutput::Changed(self.text());
+            }
+            return EditorOutput::None;
         }
 
         if bindings.matches(key, TuiAction::KillToEnd) {
-            self.kill_to_end();
-            return EditorOutput::Changed(self.text());
+            if self.kill_to_end() {
+                return EditorOutput::Changed(self.text());
+            }
+            return EditorOutput::None;
         }
 
         if bindings.matches(key, TuiAction::KillToStart) {
-            self.kill_to_start();
-            return EditorOutput::Changed(self.text());
+            if self.kill_to_start() {
+                return EditorOutput::Changed(self.text());
+            }
+            return EditorOutput::None;
         }
 
         if bindings.matches(key, TuiAction::Yank) {
@@ -1253,14 +1274,18 @@ impl Editor {
 
         if bindings.matches(key, TuiAction::HistoryPrev) {
             self.last_action = Some(EditorLastAction::Other);
-            self.history_prev();
-            return EditorOutput::Changed(self.text());
+            if self.history_prev() {
+                return EditorOutput::Changed(self.text());
+            }
+            return EditorOutput::None;
         }
 
         if bindings.matches(key, TuiAction::HistoryNext) {
             self.last_action = Some(EditorLastAction::Other);
-            self.history_next();
-            return EditorOutput::Changed(self.text());
+            if self.history_next() {
+                return EditorOutput::Changed(self.text());
+            }
+            return EditorOutput::None;
         }
 
         if bindings.matches(key, TuiAction::Interrupt) {
@@ -1822,5 +1847,30 @@ mod tests {
         editor.set_autocomplete(vec![SelectItem::new("id", "label")]);
         let _ = editor.handle_editor_key("enter", &kb);
         assert_eq!(editor.last_action, None);
+    }
+
+    #[test]
+    fn editor_noop_keys_skip_undo_and_changed_and_paste_marker_keeps_color() {
+        let mut editor = Editor::new();
+        let kb = Keybindings::default_bindings();
+        editor.set_text("abc");
+        let undo_before = editor.undo_stack.len();
+        assert_eq!(editor.handle_editor_key("up", &kb), EditorOutput::None);
+        assert_eq!(editor.handle_editor_key("down", &kb), EditorOutput::None);
+        assert_eq!(editor.handle_editor_key("ctrl+k", &kb), EditorOutput::None);
+        editor.cursor_col = 0;
+        assert_eq!(editor.handle_editor_key("ctrl+u", &kb), EditorOutput::None);
+        assert_eq!(editor.undo_stack.len(), undo_before);
+
+        // Non-numeric literal `[paste #foo]` stays uncolored; valid marker with cursor inside keeps accent color.
+        let theme = Theme::dark();
+        let lit = editor.colorize_paste_markers_with_theme("say [paste #foo]", &theme);
+        assert_eq!(lit, "say [paste #foo]");
+        let cur_in_marker = format!("[paste #1{}: 3 lines]", crate::tui::CURSOR_MARKER);
+        let colored = editor.colorize_paste_markers_with_theme(&cur_in_marker, &theme);
+        assert!(
+            colored.contains(&theme.accent),
+            "valid paste marker with cursor inside must remain colored: {colored:?}"
+        );
     }
 }

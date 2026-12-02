@@ -83,6 +83,12 @@ pub struct McpConfigFile {
 /// Validates and normalizes `allowed_domains` for each server fail-closed.
 fn validate_mcp_config_file(parsed: &mut McpConfigFile, path: &Path) -> anyhow::Result<()> {
     for (name, cfg) in &mut parsed.mcp_servers {
+        if cfg.command.is_some() && cfg.url.is_some() {
+            anyhow::bail!(
+                "MCP server '{name}' in '{}' cannot specify both 'command' and 'url'",
+                path.display()
+            );
+        }
         let Some(ref mut domains) = cfg.allowed_domains else {
             continue;
         };
@@ -138,8 +144,7 @@ pub fn merge_server_config(base: &mut McpServerConfig, override_cfg: McpServerCo
     if let Some(timeout) = override_cfg.timeout_ms {
         base.timeout_ms = Some(timeout);
         base.timeout_secs = None;
-    }
-    if let Some(timeout) = override_cfg.timeout_secs {
+    } else if let Some(timeout) = override_cfg.timeout_secs {
         base.timeout_secs = Some(timeout);
         base.timeout_ms = None;
     }
@@ -199,7 +204,7 @@ where
     get_var(name).filter(|v| !v.to_string_lossy().trim().is_empty())
 }
 
-fn resolve_home_dir_with<F>(mut get_var: F, windows_precedence: bool) -> Option<PathBuf>
+pub(crate) fn resolve_home_dir_with<F>(mut get_var: F, windows_precedence: bool) -> Option<PathBuf>
 where
     F: FnMut(&str) -> Option<std::ffi::OsString>,
 {
@@ -220,9 +225,14 @@ where
     home.map(PathBuf::from)
 }
 
+/// Resolves the user home directory consistently with environment precedence.
+pub(crate) fn user_home_dir() -> Option<PathBuf> {
+    resolve_home_dir_with(|k| std::env::var_os(k), cfg!(windows))
+}
+
 /// Returns the path to the global user MCP configuration: `~/.mehh/agent/mcp.json`.
 pub fn global_mcp_config_path() -> Option<PathBuf> {
-    let home = resolve_home_dir_with(|k| std::env::var_os(k), cfg!(windows))?;
+    let home = user_home_dir()?;
     Some(home.join(".mehh").join("agent").join("mcp.json"))
 }
 
@@ -260,6 +270,7 @@ pub(crate) fn load_mcp_configs_from_paths(
         }
     }
 
+    servers.retain(|_, cfg| !cfg.is_override());
     Ok(servers)
 }
 
@@ -525,6 +536,47 @@ mod tests {
         assert_eq!(
             wildcard_base.allowed_domains,
             Some(vec!["api.github.com".to_string()])
+        );
+    }
+
+    #[test]
+    fn merge_server_config_preserves_timeout_ms_precedence_over_timeout_secs() {
+        let mut base = McpServerConfig {
+            command: Some("npx".to_string()),
+            ..Default::default()
+        };
+        let ov = McpServerConfig {
+            timeout_ms: Some(1500),
+            timeout_secs: Some(30),
+            ..Default::default()
+        };
+        merge_server_config(&mut base, ov);
+        assert_eq!(base.timeout_ms, Some(1500));
+        assert_eq!(base.timeout_secs, None);
+        assert_eq!(base.effective_timeout_ms(), Some(1500));
+    }
+
+    #[test]
+    fn reject_both_command_and_url_and_override_only_global_servers() {
+        let dir = crate::TempTestDir::new("reject_both_and_override");
+        let global = dir.path().join("global.json");
+        std::fs::write(
+            &global,
+            r#"{"mcpServers": {"ov": {"enabled": false}}}"#,
+        )
+        .unwrap();
+        let merged = load_mcp_configs_from_paths(Some(&global), dir.path(), false).unwrap();
+        assert!(!merged.contains_key("ov"), "override-only global server must not be returned: {merged:?}");
+
+        let both = dir.path().join("both.json");
+        std::fs::write(
+            &both,
+            r#"{"mcpServers": {"bad": {"command": "npx", "url": "https://mcp.example.com"}}}"#,
+        )
+        .unwrap();
+        assert!(
+            load_mcp_configs_from_paths(Some(&both), dir.path(), false).is_err(),
+            "config with both command and url must fail validation"
         );
     }
 }

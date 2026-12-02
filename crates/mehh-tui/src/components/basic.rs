@@ -23,13 +23,28 @@ impl Text {
     }
 }
 
+fn close_trailing_styles(line: &str, out: &mut String) {
+    if !line.as_bytes().contains(&0x1b) {
+        return;
+    }
+    let mut tracker = crate::ansi::AnsiCodeTracker::default();
+    crate::ansi::process_ansi_in_str(line, &mut tracker);
+    if tracker.has_active_codes() {
+        if let Some((_, _, ref term)) = tracker.active_hyperlink {
+            out.push_str("\x1b]8;;");
+            out.push_str(term);
+        }
+        out.push_str("\x1b[0m");
+    }
+}
+
 impl Component for Text {
     fn render(&self, width: usize) -> Vec<String> {
         if width == 0 {
             return Vec::new();
         }
         let pad_x = self.padding_x;
-        let inner_width = width.saturating_sub(pad_x * 2);
+        let inner_width = width.saturating_sub(pad_x.saturating_mul(2));
         if inner_width == 0 {
             return Vec::new();
         }
@@ -40,9 +55,10 @@ impl Component for Text {
             wrapped
                 .into_iter()
                 .map(|line| {
-                    let mut out = String::with_capacity(line.len() + pad_x * 2);
+                    let mut out = String::with_capacity(line.len().saturating_add(pad_x.saturating_mul(2) + 8));
                     out.extend(std::iter::repeat_n(' ', pad_x));
                     out.push_str(&line);
+                    close_trailing_styles(&line, &mut out);
                     out.extend(std::iter::repeat_n(' ', pad_x));
                     out
                 })
@@ -157,12 +173,13 @@ impl Component for BorderedBox {
 
         // Top line with optional title
         let top_line = if let Some(ref title) = self.title {
-            let title_w = crate::ansi::visible_width(title);
+            let sanitized_title = crate::ansi::sanitize_terminal_text(title, false);
+            let title_w = crate::ansi::visible_width(&sanitized_title);
             let fitted = if title_w + 4 <= inner_width {
-                Some((std::borrow::Cow::Borrowed(title.as_str()), title_w))
+                Some((std::borrow::Cow::Borrowed(sanitized_title.as_str()), title_w))
             } else if inner_width >= 6 {
                 let truncated =
-                    truncate_to_width(title, inner_width.saturating_sub(4), "…", false);
+                    truncate_to_width(&sanitized_title, inner_width.saturating_sub(4), "…", false);
                 let trunc_w = crate::ansi::visible_width(&truncated);
                 Some((std::borrow::Cow::Owned(truncated), trunc_w))
             } else {
@@ -175,12 +192,16 @@ impl Component for BorderedBox {
                 top_inner.push(h);
                 top_inner.push(' ');
                 if !self.title_color.is_empty() {
+                    top_inner.push_str("\x1b[0m");
                     top_inner.push_str(&self.title_color);
                     top_inner.push_str(&display_title);
                     top_inner.push_str("\x1b[0m");
                     top_inner.push_str(&self.border_color);
                 } else {
                     top_inner.push_str(&display_title);
+                    if !self.border_color.is_empty() {
+                        top_inner.push_str(&self.border_color);
+                    }
                 }
                 top_inner.push(' ');
                 top_inner.extend(std::iter::repeat_n(h, right_pad));
@@ -211,9 +232,10 @@ impl Component for BorderedBox {
                 (line, line_w)
             };
             let pad = inner_width.saturating_sub(fitted_w);
-            let mut row = String::with_capacity(left.len() + fitted.len() + pad + right.len());
+            let mut row = String::with_capacity(left.len() + fitted.len() + pad + right.len() + 16);
             row.push_str(&left);
             row.push_str(&fitted);
+            close_trailing_styles(&fitted, &mut row);
             row.extend(std::iter::repeat_n(' ', pad));
             row.push_str(&right);
             lines.push(row);
@@ -278,6 +300,9 @@ impl Loader {
 
 impl Component for Loader {
     fn render(&self, width: usize) -> Vec<String> {
+        if width == 0 {
+            return Vec::new();
+        }
         let spinner = BRAILLE_FRAMES[self.frame % BRAILLE_FRAMES.len()];
         let line = format!(
             "{} {}",
@@ -485,8 +510,9 @@ impl SelectList {
 
         let max_label_width = filtered
             .iter()
-            .map(|&idx| {
-                let clean = crate::ansi::sanitize_terminal_text_cow(&self.items[idx].label, false);
+            .filter_map(|&idx| self.items.get(idx))
+            .map(|item| {
+                let clean = crate::ansi::sanitize_terminal_text_cow(&item.label, false);
                 crate::ansi::visible_width(&clean)
             })
             .max()
@@ -498,16 +524,42 @@ impl SelectList {
         let bg = theme.selected_bg.as_str();
         for (vis_idx, &item_idx) in filtered[start..end].iter().enumerate() {
             let actual_idx = start + vis_idx;
-            let item = &self.items[item_idx];
+            let Some(item) = self.items.get(item_idx) else {
+                continue;
+            };
             let is_selected = actual_idx == selected;
 
-            let clean_label = crate::ansi::sanitize_terminal_text_cow(&item.label, false);
+            let raw_clean_label = crate::ansi::sanitize_terminal_text_cow(&item.label, false);
+            let raw_label_len = crate::ansi::visible_width(&raw_clean_label);
+            let clean_label = if raw_label_len > max_label_width {
+                std::borrow::Cow::Owned(truncate_to_width(
+                    &raw_clean_label,
+                    max_label_width,
+                    "...",
+                    false,
+                ))
+            } else {
+                raw_clean_label
+            };
             let label_len = crate::ansi::visible_width(&clean_label);
             let label_pad_len = max_label_width.saturating_sub(label_len);
-            let clean_desc = crate::ansi::sanitize_terminal_text_cow(
+            let raw_clean_desc = crate::ansi::sanitize_terminal_text_cow(
                 item.description.as_deref().unwrap_or(""),
                 false,
             );
+            let desc_budget = width.saturating_sub(2 + max_label_width + 2);
+            let clean_desc = if desc_budget > 0
+                && crate::ansi::visible_width(&raw_clean_desc) > desc_budget
+            {
+                std::borrow::Cow::Owned(truncate_to_width(
+                    &raw_clean_desc,
+                    desc_budget,
+                    "...",
+                    false,
+                ))
+            } else {
+                raw_clean_desc
+            };
             let desc_len = crate::ansi::visible_width(&clean_desc);
             let used = 2 + label_len + label_pad_len + 2 + desc_len;
             let tail_pad_len = width.saturating_sub(used);
@@ -544,7 +596,11 @@ impl SelectList {
                 line.push_str(reset);
             }
 
-            lines.push(truncate_to_width(&line, width, "...", false));
+            if crate::ansi::visible_width(&line) > width {
+                lines.push(truncate_to_width(&line, width, "...", false));
+            } else {
+                lines.push(line);
+            }
         }
 
         (lines, start, end)
@@ -807,6 +863,35 @@ mod tests {
         assert!(
             !out.contains("\x1b[7m│\x1b[27m"),
             "fake cursor must not invert right border: {out:?}"
+        );
+
+        // Background/inverse child styling must reset before padding & right border; title resets border attrs.
+        let bg_box = BorderedBox::new(Box::new(FixedLines(vec!["\x1b[41mhi".to_string()])))
+            .with_border_color("\x1b[2;37m")
+            .with_title_color("\x1b[33m")
+            .with_title("T");
+        let bg_lines = bg_box.render(10);
+        assert!(
+            bg_lines[0].contains("\x1b[0m\x1b[33mT"),
+            "title must reset border attributes first: {:?}",
+            bg_lines[0]
+        );
+        assert!(
+            bg_lines[1].contains("\x1b[41mhi\x1b[0m"),
+            "child bg must reset before pad and right border: {:?}",
+            bg_lines[1]
+        );
+
+        // SelectList must ignore out-of-bounds filtered indices and clamp labels > 36 cols.
+        let sl = SelectList::new(
+            vec![SelectItem::new("id", "x".repeat(50)).with_description("desc")],
+            5,
+        );
+        let (sl_lines, _, _) = sl.render_with_filtered(60, &Theme::dark(), 5, &[0, 99]);
+        let plain_row = crate::ansi::strip_ansi(&sl_lines[0]);
+        assert!(
+            plain_row.contains("desc"),
+            "long label must truncate to max_label_width so description aligns: {plain_row:?}"
         );
     }
 }

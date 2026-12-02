@@ -33,6 +33,33 @@ pub struct McpRefreshReport {
     pub errors: Vec<String>,
 }
 
+/// Snapshot of a single server configuration scheduled for background reconnection.
+#[derive(Debug, Clone)]
+pub struct McpReconnectTarget {
+    pub server: String,
+    pub config: McpServerConfig,
+}
+
+/// Self-contained reconnect plan that can execute off the interactive UI thread.
+#[derive(Clone)]
+pub struct McpReconnectPlan {
+    pub cwd: PathBuf,
+    pub auth_store: Arc<McpAuthStore>,
+    pub trusted: bool,
+    pub sandbox_config: Option<mehh_tools::SharedSandboxConfig>,
+    pub targets: Vec<McpReconnectTarget>,
+}
+
+/// Outcome for a single target server after background reconnection.
+pub enum McpReconnectTargetResult {
+    Disabled,
+    Connected {
+        client: Arc<McpClient>,
+        tool_infos: Vec<McpToolInfo>,
+    },
+    Failed(String),
+}
+
 fn is_method_not_found_error(err: &anyhow::Error) -> bool {
     let msg = err.to_string();
     msg.starts_with("MCP error -32601:") || msg.starts_with("MCP error -32601 ")
@@ -52,16 +79,6 @@ async fn list_tools_if_supported(client: &McpClient) -> anyhow::Result<Vec<McpTo
         Err(err) if is_method_not_found_error(&err) => Ok(Vec::new()),
         Err(err) => Err(err),
     }
-}
-
-fn redact_token_error_body(raw: &str, secrets: &[&str]) -> String {
-    let mut s = raw.to_string();
-    for secret in secrets {
-        if !secret.is_empty() {
-            s = s.replace(secret, "[REDACTED]");
-        }
-    }
-    s.chars().take(512).collect()
 }
 
 /// Converts a local filesystem path (including Windows verbatim `\\?\` and UNC paths)
@@ -130,8 +147,9 @@ async fn read_bounded_oauth_json_bytes(
             );
         }
     }
+    let deadline = tokio::time::Instant::now() + OAUTH_BODY_READ_TIMEOUT;
     let mut buf = Vec::new();
-    while let Some(chunk) = tokio::time::timeout(OAUTH_BODY_READ_TIMEOUT, resp.chunk())
+    while let Some(chunk) = tokio::time::timeout_at(deadline, resp.chunk())
         .await
         .map_err(|_| anyhow::anyhow!("Timed out reading OAuth token response body"))??
     {
@@ -162,14 +180,7 @@ pub struct McpManager {
 impl Default for McpManager {
     fn default() -> Self {
         let registry: McpServerRegistry = Arc::new(tokio::sync::RwLock::new(Vec::new()));
-        let auth_store = Arc::new(McpAuthStore::try_new().unwrap_or_else(|_| {
-            let fallback = std::env::temp_dir().join(format!(
-                "mehh-mcp-auth-fallback-{}.json",
-                std::process::id()
-            ));
-            McpAuthStore::try_with_path(fallback)
-                .expect("temp-dir MCP auth store fallback must initialize")
-        }));
+        let auth_store = Arc::new(McpAuthStore::try_new().unwrap_or_else(|_| McpAuthStore::ephemeral()));
         let resource_tools: Vec<Arc<dyn AgentTool>> = vec![
             Arc::new(ListMcpResourcesTool::new(registry.clone())),
             Arc::new(ListMcpResourceTemplatesTool::new(registry.clone())),
@@ -409,10 +420,13 @@ impl McpManager {
                 .await
                 .map(|t| Arc::new(t) as Arc<dyn McpTransport>)
         } else if let Some(ref url) = cfg.url {
-            let needs_oauth = cfg.auth.as_deref() == Some("oauth")
+            let needs_oauth = cfg
+                .auth
+                .as_deref()
+                .is_some_and(|a| a.trim().eq_ignore_ascii_case("oauth"))
                 || auth_store
-                    .get(name, url)
-                    .await
+                    .try_get(name, url)
+                    .await?
                     .is_some_and(|e| e.tokens.is_some());
 
             let mut http_transport = StreamableHttpTransport::new(url.clone(), cfg.headers.clone());
@@ -512,6 +526,21 @@ impl McpManager {
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
+    fn adapted_tools_match(old: Option<&Vec<Arc<dyn AgentTool>>>, new: &[Arc<dyn AgentTool>]) -> bool {
+        match old {
+            None => new.is_empty(),
+            Some(prev) => {
+                prev.len() == new.len()
+                    && prev.iter().zip(new.iter()).all(|(a, b)| {
+                        a.name() == b.name()
+                            && a.description() == b.description()
+                            && a.parameters() == b.parameters()
+                            && a.is_read_only() == b.is_read_only()
+                    })
+            }
+        }
+    }
+
     /// Fetches the latest tools from all connected MCP clients and returns a structured report.
     pub async fn refresh_server_tools_report(&mut self) -> McpRefreshReport {
         let mut changed = false;
@@ -532,8 +561,10 @@ impl McpManager {
                         &mut used,
                         timeout,
                     );
-                    self.server_tools.insert(name.clone(), adapted);
-                    changed = true;
+                    if !Self::adapted_tools_match(self.server_tools.get(name), &adapted) {
+                        self.server_tools.insert(name.clone(), adapted);
+                        changed = true;
+                    }
                 }
                 Err(err) => {
                     errors.push(format!("{name}: {err:#}"));
@@ -575,78 +606,224 @@ impl McpManager {
         names
     }
 
-    /// Reconnects a specific server by name, updating active tools and registry.
-    pub async fn reconnect_server(&mut self, name: &str) -> anyhow::Result<McpConnectionSummary> {
-        let cfg = self
-            .configs
-            .get(name)
-            .cloned()
-            .ok_or_else(|| anyhow::anyhow!("Server '{name}' is not configured"))?;
-
-        // Close and remove existing client for this server
-        if let Some(pos) = self.clients.iter().position(|(n, _)| n == name) {
-            let (_, client) = self.clients.remove(pos);
-            let _ = client.close().await;
-        }
-
-        // Remove all prior tools belonging to this configured server (handles truncated >=64-byte names)
-        self.server_tools.remove(name);
-
-        // Remove old summary
-        self.summaries.retain(|s| s.server != name);
-
-        let summary = if cfg.enabled == Some(false) {
-            McpConnectionSummary {
-                server: name.to_string(),
-                tool_count: 0,
-                error: Some("Server is disabled".to_string()),
-            }
+    fn upsert_summary_in_order(&mut self, summary: McpConnectionSummary) {
+        if let Some(existing) = self
+            .summaries
+            .iter_mut()
+            .find(|s| s.server == summary.server)
+        {
+            *existing = summary;
         } else {
-            match Self::connect_server_internal(
-                name,
-                &cfg,
-                &self.cwd,
-                &self.auth_store,
-                self.trusted,
-                self.sandbox_config.as_ref(),
-            )
-            .await
-            {
-                Ok((client, tool_infos)) => {
-                    let dirty = self.tools_dirty.clone();
-                    client.on_notification(
-                        "notifications/tools/list_changed",
-                        Arc::new(move |_params| {
-                            dirty.store(true, std::sync::atomic::Ordering::SeqCst);
-                        }),
-                    );
-                    let mut used = self.names_used_by_other_servers(Some(name));
-                    let timeout = cfg.effective_timeout_ms().map(Duration::from_millis);
-                    let adapted = create_mcp_agent_tools_with_shared_names_and_timeout(
-                        name,
-                        tool_infos,
-                        client.clone(),
-                        &mut used,
-                        timeout,
-                    );
-                    let tool_count = adapted.len();
-                    self.server_tools.insert(name.to_string(), adapted);
-                    self.clients.push((name.to_string(), client));
+            let idx = self
+                .summaries
+                .partition_point(|s| s.server.as_str() < summary.server.as_str());
+            self.summaries.insert(idx, summary);
+        }
+    }
+
+    /// Builds an immutable reconnect plan for one server or all configured servers.
+    pub fn prepare_reconnect_plan(&self, name: Option<&str>) -> anyhow::Result<McpReconnectPlan> {
+        let targets = match name {
+            Some(srv) => {
+                let cfg = self
+                    .configs
+                    .get(srv)
+                    .cloned()
+                    .ok_or_else(|| anyhow::anyhow!("Server '{srv}' is not configured"))?;
+                vec![McpReconnectTarget {
+                    server: srv.to_string(),
+                    config: cfg,
+                }]
+            }
+            None => self
+                .configured_server_names()
+                .into_iter()
+                .filter_map(|srv| {
+                    self.configs.get(&srv).cloned().map(|cfg| McpReconnectTarget {
+                        server: srv,
+                        config: cfg,
+                    })
+                })
+                .collect(),
+        };
+        Ok(McpReconnectPlan {
+            cwd: self.cwd.clone(),
+            auth_store: self.auth_store.clone(),
+            trusted: self.trusted,
+            sandbox_config: self.sandbox_config.clone(),
+            targets,
+        })
+    }
+
+    /// Executes network/process connection work for `plan` without holding `&mut McpManager`.
+    pub async fn execute_reconnect_plan(
+        plan: McpReconnectPlan,
+    ) -> Vec<(String, McpReconnectTargetResult)> {
+        let cwd = plan.cwd;
+        let auth_store = plan.auth_store;
+        let trusted = plan.trusted;
+        let sandbox_config = plan.sandbox_config;
+        let futs = plan.targets.into_iter().map(|target| {
+            let cwd = cwd.clone();
+            let auth_store = Arc::clone(&auth_store);
+            let sandbox_config = sandbox_config.clone();
+            async move {
+                let outcome = if target.config.enabled == Some(false) {
+                    McpReconnectTargetResult::Disabled
+                } else {
+                    match Self::connect_server_internal(
+                        &target.server,
+                        &target.config,
+                        &cwd,
+                        &auth_store,
+                        trusted,
+                        sandbox_config.as_ref(),
+                    )
+                    .await
+                    {
+                        Ok((client, tool_infos)) => {
+                            McpReconnectTargetResult::Connected { client, tool_infos }
+                        }
+                        Err(e) => McpReconnectTargetResult::Failed(e.to_string()),
+                    }
+                };
+                (target.server, outcome)
+            }
+        });
+        futures::future::join_all(futs).await
+    }
+
+    fn apply_single_reconnect_outcome(
+        &mut self,
+        name: &str,
+        cfg: &McpServerConfig,
+        outcome: McpReconnectTargetResult,
+    ) -> (McpConnectionSummary, Option<Arc<McpClient>>) {
+        match outcome {
+            McpReconnectTargetResult::Disabled => {
+                let old_client = self
+                    .clients
+                    .iter()
+                    .position(|(n, _)| n == name)
+                    .map(|pos| self.clients.remove(pos).1);
+                self.server_tools.remove(name);
+                (
+                    McpConnectionSummary {
+                        server: name.to_string(),
+                        tool_count: 0,
+                        error: Some("Server is disabled".to_string()),
+                    },
+                    old_client,
+                )
+            }
+            McpReconnectTargetResult::Connected { client, tool_infos } => {
+                let dirty = self.tools_dirty.clone();
+                client.on_notification(
+                    "notifications/tools/list_changed",
+                    Arc::new(move |_params| {
+                        dirty.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }),
+                );
+                let mut used = self.names_used_by_other_servers(Some(name));
+                let timeout = cfg.effective_timeout_ms().map(Duration::from_millis);
+                let adapted = create_mcp_agent_tools_with_shared_names_and_timeout(
+                    name,
+                    tool_infos,
+                    client.clone(),
+                    &mut used,
+                    timeout,
+                );
+                let tool_count = adapted.len();
+                self.server_tools.insert(name.to_string(), adapted);
+                let old_client = if let Some(pos) = self.clients.iter().position(|(n, _)| n == name)
+                {
+                    Some(std::mem::replace(&mut self.clients[pos].1, client))
+                } else {
+                    let idx = self.clients.partition_point(|(n, _)| n.as_str() < name);
+                    self.clients.insert(idx, (name.to_string(), client));
+                    None
+                };
+                (
                     McpConnectionSummary {
                         server: name.to_string(),
                         tool_count,
                         error: None,
-                    }
-                }
-                Err(e) => McpConnectionSummary {
+                    },
+                    old_client,
+                )
+            }
+            McpReconnectTargetResult::Failed(err) => (
+                McpConnectionSummary {
                     server: name.to_string(),
-                    tool_count: 0,
-                    error: Some(e.to_string()),
+                    tool_count: self.server_tools.get(name).map_or(0, Vec::len),
+                    error: Some(err),
                 },
+                None,
+            ),
+        }
+    }
+
+    /// Applies completed reconnect outcomes to active clients, tools, and summaries without
+    /// blocking on old client teardown.
+    pub async fn apply_reconnect_outcomes(
+        &mut self,
+        outcomes: Vec<(String, McpReconnectTargetResult)>,
+    ) -> Vec<McpConnectionSummary> {
+        let mut summaries = Vec::with_capacity(outcomes.len());
+        let mut old_clients = Vec::new();
+        for (name, outcome) in outcomes {
+            let Some(cfg) = self.configs.get(&name).cloned() else {
+                continue;
+            };
+            let (summary, old_client) =
+                self.apply_single_reconnect_outcome(&name, &cfg, outcome);
+            if let Some(old) = old_client {
+                old_clients.push(old);
+            }
+            self.upsert_summary_in_order(summary.clone());
+            summaries.push(summary);
+        }
+        *self.registry.write().await = self.clients.clone();
+        self.rebuild_tools();
+        for old in old_clients {
+            tokio::spawn(async move {
+                let _ = old.close().await;
+            });
+        }
+        summaries
+    }
+
+    /// Reconnects a specific server by name, updating active tools and registry.
+    /// Preserves alphabetical server order and keeps the existing connection alive
+    /// if establishing the replacement connection fails.
+    pub async fn reconnect_server(&mut self, name: &str) -> anyhow::Result<McpConnectionSummary> {
+        let plan = self.prepare_reconnect_plan(Some(name))?;
+        let target = &plan.targets[0];
+        let outcome = if target.config.enabled == Some(false) {
+            McpReconnectTargetResult::Disabled
+        } else {
+            match Self::connect_server_internal(
+                name,
+                &target.config,
+                &plan.cwd,
+                &plan.auth_store,
+                plan.trusted,
+                plan.sandbox_config.as_ref(),
+            )
+            .await
+            {
+                Ok((client, tool_infos)) => {
+                    McpReconnectTargetResult::Connected { client, tool_infos }
+                }
+                Err(e) => McpReconnectTargetResult::Failed(e.to_string()),
             }
         };
-
-        self.summaries.push(summary.clone());
+        let (summary, old_client) =
+            self.apply_single_reconnect_outcome(name, &target.config, outcome);
+        if let Some(old) = old_client {
+            let _ = old.close().await;
+        }
+        self.upsert_summary_in_order(summary.clone());
         *self.registry.write().await = self.clients.clone();
         self.rebuild_tools();
 
@@ -695,7 +872,7 @@ impl McpManager {
     where
         F: FnOnce(&str),
     {
-        let http_client = mehh_mcp::oauth::oauth_http_client()?;
+        let http_client = mehh_mcp::oauth::oauth_http_client_for_url(url)?;
         let meta = mehh_mcp::oauth::discover_oauth_metadata(&http_client, url).await?;
 
         // Bind an ephemeral loopback port for the OAuth callback
@@ -713,7 +890,8 @@ impl McpManager {
 
         let existing_entry = auth_store.try_get(name, url).await?;
         let (client_id, client_secret) = if meta.registration_endpoint.is_some() {
-            mehh_mcp::oauth::register_dynamic_client(
+            mehh_mcp::oauth::register_dynamic_client_for_server(
+                url,
                 &http_client,
                 &meta,
                 &redirect_uri,
@@ -756,7 +934,7 @@ impl McpManager {
             form_params.insert("client_secret", secret);
         }
 
-        mehh_mcp::oauth::validate_oauth_request_url(&meta.token_endpoint).await?;
+        mehh_mcp::oauth::validate_oauth_request_url_for_server(url, &meta.token_endpoint).await?;
         let token_resp = http_client
             .post(&meta.token_endpoint)
             .header("Accept", "application/json")
@@ -775,7 +953,10 @@ impl McpManager {
             if let Some(ref secret) = client_secret {
                 secrets.push(secret.as_str());
             }
-            let safe_body = redact_token_error_body(&err_body, &secrets);
+            let safe_body: String = mehh_mcp::oauth::redact_oauth_error_body(&err_body, &secrets)
+                .chars()
+                .take(512)
+                .collect();
             anyhow::bail!("Token endpoint returned error status ({status}): {safe_body}");
         }
 
@@ -812,7 +993,10 @@ impl McpManager {
     {
         let (url, auth_store) = self.prepare_server_oauth(name)?;
         Self::complete_server_oauth_flow(name, &url, &auth_store, on_url).await?;
-        self.reconnect_server(name).await?;
+        let summary = self.reconnect_server(name).await?;
+        if let Some(err) = summary.error {
+            anyhow::bail!("MCP OAuth authenticated but reconnecting '{name}' failed: {err}");
+        }
         Ok(())
     }
 
@@ -1556,5 +1740,165 @@ mod tests {
         mgr.close_all().await;
         ok_srv.abort();
         bad_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn m9_2_refresh_noop_does_not_report_changed_and_reconnect_preserves_order() {
+        use mehh_mcp::jsonrpc::{JsonRpcMessage, JsonRpcResponse};
+        use mehh_mcp::transport::{InMemoryTransport, McpTransport};
+
+        let (c1, s1) = InMemoryTransport::pair();
+        let s1_task = tokio::spawn(async move {
+            while let Some(Ok(msg)) = s1.recv().await {
+                if let JsonRpcMessage::Request(req) = msg {
+                    let resp = if req.method == "initialize" {
+                        JsonRpcResponse::success(
+                            req.id,
+                            serde_json::json!({
+                                "protocolVersion": "2025-06-18",
+                                "capabilities": { "tools": {} },
+                                "serverInfo": { "name": "alpha", "version": "1.0" }
+                            }),
+                        )
+                    } else {
+                        JsonRpcResponse::success(
+                            req.id,
+                            serde_json::json!({
+                                "tools": [{
+                                    "name": "ping",
+                                    "description": "Ping",
+                                    "inputSchema": { "type": "object" }
+                                }]
+                            }),
+                        )
+                    };
+                    let _ = s1.send(JsonRpcMessage::Response(resp)).await;
+                }
+            }
+        });
+
+        let client1 = Arc::new(McpClient::connect(Arc::new(c1)).await.unwrap());
+        let mut mgr = McpManager::default();
+        let disabled_cfg: McpServerConfig =
+            serde_json::from_str(r#"{"enabled":false}"#).unwrap();
+        mgr.configs.insert("alpha".to_string(), disabled_cfg);
+        mgr.clients.push(("alpha".to_string(), client1));
+        mgr.summaries.push(McpConnectionSummary {
+            server: "alpha".to_string(),
+            tool_count: 0,
+            error: None,
+        });
+        mgr.summaries.push(McpConnectionSummary {
+            server: "beta".to_string(),
+            tool_count: 0,
+            error: None,
+        });
+
+        let r1 = mgr.refresh_server_tools_report().await;
+        assert!(r1.changed, "initial tool discovery changes server_tools");
+        let r2 = mgr.refresh_server_tools_report().await;
+        assert!(
+            !r2.changed,
+            "second refresh with identical tools must report changed=false"
+        );
+
+        let _ = mgr.reconnect_server("alpha").await.unwrap();
+        let summary_names: Vec<&str> = mgr.summaries().iter().map(|s| s.server.as_str()).collect();
+        assert_eq!(
+            summary_names,
+            vec!["alpha", "beta"],
+            "reconnect_server must preserve server ordering instead of moving to the end"
+        );
+
+        mgr.close_all().await;
+        s1_task.abort();
+    }
+
+    #[tokio::test]
+    async fn wave4a_mcp_oauth_case_insensitive_try_get_and_concurrent_reconnect() {
+        let dir = crate::TempTestDir::new("wave4a_mcp_oauth_conc");
+        let auth_path = dir.path().join("mcp-auth.json");
+        std::fs::write(&auth_path, "{}").unwrap();
+        let store = Arc::new(McpAuthStore::try_with_path(auth_path.clone()).unwrap());
+        std::fs::write(&auth_path, "{corrupt json").unwrap();
+
+        let mut cfg = McpServerConfig {
+            url: Some("https://mcp.example.com/sse".to_string()),
+            auth: None,
+            ..Default::default()
+        };
+
+        let err = match McpManager::create_transport_for_server(
+            "srv",
+            &cfg,
+            dir.path(),
+            &store,
+            false,
+            None,
+        )
+        .await
+        {
+            Ok(_) => panic!("corrupt mcp-auth.json must fail closed via try_get"),
+            Err(e) => e,
+        };
+        let _ = err;
+
+        // Case-insensitive " OAuth " attaches OAuth without failing on clean ephemeral store
+        cfg.auth = Some(" OAuth ".to_string());
+        assert!(McpManager::create_transport_for_server(
+            "srv",
+            &cfg,
+            dir.path(),
+            &Arc::new(McpAuthStore::ephemeral()),
+            false,
+            None,
+        )
+        .await
+        .is_ok());
+
+        // Concurrent reconnect test using two local TCP listeners that synchronize via Barrier.
+        // Sequential execution would deadlock waiting for the second socket before first returns.
+        let l1 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let l2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a1 = l1.local_addr().unwrap();
+        let a2 = l2.local_addr().unwrap();
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let b1 = barrier.clone();
+        let b2 = barrier;
+
+        let t1 = tokio::spawn(async move {
+            if let Ok((sock, _)) = l1.accept().await {
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(2), b1.wait()).await;
+                drop(sock);
+            }
+        });
+        let t2 = tokio::spawn(async move {
+            if let Ok((sock, _)) = l2.accept().await {
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(2), b2.wait()).await;
+                drop(sock);
+            }
+        });
+
+        let clean_store = Arc::new(McpAuthStore::ephemeral());
+        let mut mgr = McpManager::default();
+        let c1: McpServerConfig =
+            serde_json::from_str(&format!(r#"{{"url":"http://{a1}/mcp","timeout":1000}}"#))
+                .unwrap();
+        let c2: McpServerConfig =
+            serde_json::from_str(&format!(r#"{{"url":"http://{a2}/mcp","timeout":1000}}"#))
+                .unwrap();
+        mgr.configs.insert("s1".to_string(), c1);
+        mgr.configs.insert("s2".to_string(), c2);
+        mgr.auth_store = clean_store;
+
+        let plan = mgr.prepare_reconnect_plan(None).unwrap();
+        let outcomes = tokio::time::timeout(
+            std::time::Duration::from_millis(1_500),
+            McpManager::execute_reconnect_plan(plan),
+        )
+        .await
+        .expect("execute_reconnect_plan must connect targets concurrently instead of deadlocking");
+        assert_eq!(outcomes.len(), 2);
+        let _ = (t1.await, t2.await);
     }
 }

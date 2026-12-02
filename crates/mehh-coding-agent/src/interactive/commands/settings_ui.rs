@@ -62,11 +62,7 @@ pub fn persist_settings(settings: &Settings, key: &str, path: Option<&Path>) -> 
 }
 
 pub(super) fn mehh_themes_dir() -> Option<PathBuf> {
-    let home = std::env::var_os("USERPROFILE")
-        .filter(|s| !s.is_empty())
-        .or_else(|| std::env::var_os("HOME").filter(|s| !s.is_empty()))
-        .map(PathBuf::from)?;
-    Some(home.join(".mehh").join("agent").join("themes"))
+    crate::user_home_dir().map(|home| home.join(".mehh").join("agent").join("themes"))
 }
 
 /// Returns true when a theme name can be resolved to a valid theme.
@@ -334,7 +330,7 @@ pub(in crate::interactive) fn apply_theme_choice(
         Err(e) => return format!("Failed to load theme '{name}': {e}"),
     };
     state.set_theme(theme.clone());
-    session.settings.theme = Some(name.to_string());
+    session.set_theme_setting(name.to_string());
     match persist_settings(&session.settings, "theme", state.settings_file.as_deref()) {
         Ok(()) => format!("Theme set to '{name}' (active: {})", theme.name),
         Err(e) => format!("Theme set to '{name}' but saving settings failed: {e}"),
@@ -796,8 +792,10 @@ pub(in crate::interactive) fn apply_setting_cycle_dir(
                 .position(|t| t.eq_ignore_ascii_case(&current))
                 .unwrap_or(0);
             let next = themes[cycle_index(themes.len(), curr_idx, forward)].clone();
-            state.set_theme(Theme::load(Some(&next)));
-            session.settings.theme = Some(next.clone());
+            let theme = Theme::try_load(&next)
+                .map_err(|e| anyhow::anyhow!("Failed to load theme '{next}': {e}"))?;
+            state.set_theme(theme);
+            session.set_theme_setting(next.clone());
             Ok(format!("Color theme → {next}"))
         }
         "steering_mode" => {
@@ -991,8 +989,7 @@ pub(in crate::interactive) async fn apply_setting_value(
     let summary = match key {
         "permission_mode" => {
             let mode = val.parse::<crate::tool_inspection::PermissionMode>().map_err(|e| anyhow::anyhow!(e))?;
-            session.inspection_manager.set_mode(mode).await;
-            session.settings.permission_mode = Some(mode);
+            session.set_permission_mode(mode).await;
             format!("Permission mode → {}", permission_mode_label(mode))
         }
         "default_thinking_level" => {
@@ -1017,7 +1014,7 @@ pub(in crate::interactive) async fn apply_setting_value(
         "theme" => {
             let theme = Theme::try_load(val).map_err(|e| anyhow::anyhow!("{e}"))?;
             state.set_theme(theme);
-            session.settings.theme = Some(val.to_string());
+            session.set_theme_setting(val.to_string());
             format!("Color theme → {val}")
         }
         "hide_thinking_block" => {

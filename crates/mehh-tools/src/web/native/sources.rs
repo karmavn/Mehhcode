@@ -162,7 +162,7 @@ pub(crate) async fn fetch_source_url(
     deadline: Instant,
     cancel: &CancellationToken,
 ) -> SourceOutcome {
-    let mut current_url = match Url::parse(endpoint) {
+    let mut current_url = match normalize_and_validate_http_url(endpoint) {
         Ok(url) => url,
         Err(err) => {
             return SourceOutcome::Failed {
@@ -171,6 +171,12 @@ pub(crate) async fn fetch_source_url(
             };
         }
     };
+    if let Err(err) = check_url_host_policy(dns_policy, &current_url) {
+        return SourceOutcome::Failed {
+            reason: format!("{}: {err}", source.label()),
+            cooldown: Some(TRANSIENT_SOURCE_COOLDOWN),
+        };
+    }
 
     let mut final_resp = None;
     for hop in 0..=MAX_SOURCE_REDIRECTS {
@@ -311,7 +317,12 @@ pub(crate) async fn fetch_source_url(
         let len = bytes.len();
         let parse_html = move || {
             let text = String::from_utf8_lossy(&bytes);
-            if looks_like_captcha(&text) {
+            let hits = match source {
+                SourceId::DuckDuckGo => parse_ddg_html(&text),
+                SourceId::Bing => parse_bing_html(&text),
+                _ => Vec::new(),
+            };
+            if hits.is_empty() && looks_like_captcha(&text) {
                 let msg = if source == SourceId::DuckDuckGo {
                     "duckduckgo served CAPTCHA"
                 } else {
@@ -322,11 +333,6 @@ pub(crate) async fn fetch_source_url(
                     cooldown: Some(BLOCKED_SOURCE_COOLDOWN),
                 };
             }
-            let hits = match source {
-                SourceId::DuckDuckGo => parse_ddg_html(&text),
-                SourceId::Bing => parse_bing_html(&text),
-                _ => Vec::new(),
-            };
             SourceOutcome::Hits(hits)
         };
         if len > HTML_OFFLOAD_THRESHOLD_BYTES {
@@ -1073,9 +1079,40 @@ mod tests {
             &cancel,
         )
         .await;
+        match &blocked_out {
+            SourceOutcome::Failed { reason, cooldown: Some(_) } => {
+                let lower = reason.to_ascii_lowercase();
+                assert!(
+                    lower.contains("private") || lower.contains("loopback") || lower.contains("local"),
+                    "hop 0 PublicOnly must reject loopback before connecting: {reason}"
+                );
+            }
+            other => panic!("expected hop-0 PublicOnly rejection, got {other:?}"),
+        }
+        // Redirect target blocking (when initial URL host is permitted under AllowLocal? Loopback->bad scheme/no-loc covered above;
+        // also confirm 3xx to ftp:// is rejected on redirect hop).
+        let ftp_url = serve_once(
+            302,
+            &[("Location", "ftp://example.com/file")],
+            Vec::new(),
+        )
+        .await;
+        endpoints.ddg_html = ftp_url;
         assert!(matches!(
-            blocked_out,
+            fetch_source(&client, &endpoints, SourceId::DuckDuckGo, "rust", deadline, &cancel).await,
             SourceOutcome::Failed { cooldown: Some(_), .. }
         ));
+
+        // 5. Organic SERP results whose snippet/query mentions CAPTCHA text must NOT trigger 120s CAPTCHA cooldown.
+        let serp_with_phrase = b"<html><body><div class=\"result\"><a class=\"result__a\" href=\"https://example.org/guide\">Captcha guide</a><a class=\"result__snippet\">Do not verify you are human in scripts</a></div></body></html>".to_vec();
+        endpoints.ddg_html =
+            serve_once(200, &[("Content-Type", "text/html")], serp_with_phrase).await;
+        match fetch_source(&client, &endpoints, SourceId::DuckDuckGo, "verify you are human", deadline, &cancel).await {
+            SourceOutcome::Hits(hits) => {
+                assert_eq!(hits.len(), 1);
+                assert_eq!(hits[0].url, "https://example.org/guide");
+            }
+            other => panic!("organic SERP with captcha keywords must not trip CAPTCHA gate: {other:?}"),
+        }
     }
 }

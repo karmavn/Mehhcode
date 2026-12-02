@@ -285,6 +285,7 @@ pub struct InteractiveState {
     pub last_max_scroll: AtomicUsize,
     pub(crate) prev_transcript_len: AtomicUsize,
     pub(crate) scroll_anchor: AtomicUsize,
+    pub(crate) last_render_layout: AtomicUsize,
     pub(crate) turn_started_at: Mutex<Option<std::time::Instant>>,
     pub(crate) turn_completed_at: Mutex<Option<std::time::Instant>>,
     pub(crate) thinking_expanded: bool,
@@ -331,6 +332,8 @@ pub struct InteractiveState {
     pub discovery_cancel: Option<CancellationToken>,
     /// Reusable hardened HTTP client for live model discovery.
     pub(super) discovery_client: Option<reqwest::Client>,
+    /// Abort handles for active agent turn/compaction background tasks.
+    pub(crate) turn_handles: Vec<tokio::task::AbortHandle>,
     pub(super) transcript_cache: Mutex<TranscriptCache>,
     pub(super) cached_ctx_tokens: Mutex<Option<u64>>,
     /// Original theme saved while `/theme` picker previews choices live.
@@ -341,6 +344,11 @@ pub struct InteractiveState {
     pub(crate) theme_generation: u64,
     /// Timestamp when the active tool approval prompt was first painted on screen.
     pub(crate) approval_first_rendered_at: Option<std::time::Instant>,
+    /// Terminal escape sequences (e.g., OSC 52 clipboard fallback) queued for synchronized
+    /// flushing through the active `Terminal` between frames.
+    pub pending_terminal_sequences: Vec<String>,
+    /// Set by `drain_agent_signals_report_async` when `FileCompletionWarmed` arrives during key drain.
+    pub(in crate::interactive) file_completion_warmed: bool,
 }
 
 impl InteractiveState {
@@ -364,6 +372,7 @@ impl InteractiveState {
             last_max_scroll: AtomicUsize::new(0),
             prev_transcript_len: AtomicUsize::new(0),
             scroll_anchor: AtomicUsize::new(0),
+            last_render_layout: AtomicUsize::new(usize::MAX),
             turn_started_at: Mutex::new(None),
             turn_completed_at: Mutex::new(None),
             thinking_expanded: false,
@@ -390,12 +399,15 @@ impl InteractiveState {
             discovery_handles: Vec::new(),
             discovery_cancel: None,
             discovery_client: None,
+            turn_handles: Vec::new(),
             transcript_cache: Mutex::new(Vec::new()),
             cached_ctx_tokens: Mutex::new(None),
             theme_preview_restore: None,
             theme_preview_cache: std::collections::HashMap::new(),
             theme_generation: 0,
             approval_first_rendered_at: None,
+            pending_terminal_sequences: Vec::new(),
+            file_completion_warmed: false,
         }
     }
 
@@ -413,6 +425,9 @@ impl InteractiveState {
     }
 
     pub fn close_modal(&mut self) {
+        if self.has_tool_approval() {
+            return;
+        }
         self.selector = None;
         self.connect_input = None;
         self.connect_provider_target = None;
@@ -456,6 +471,7 @@ impl InteractiveState {
         self.last_max_scroll.store(0, Ordering::Relaxed);
         self.prev_transcript_len.store(0, Ordering::Relaxed);
         self.scroll_anchor.store(0, Ordering::Relaxed);
+        self.last_render_layout.store(usize::MAX, Ordering::Relaxed);
         *mehh_ai::lock_recover(&self.turn_started_at) = None;
         *mehh_ai::lock_recover(&self.turn_completed_at) = None;
         mehh_ai::lock_recover(&self.thinking_elapsed).clear();
@@ -492,31 +508,54 @@ impl InteractiveState {
     }
 }
 
+impl InteractiveState {
+    pub(crate) fn push_turn_handle(&mut self, handle: tokio::task::AbortHandle) {
+        self.turn_handles.retain(|h| !h.is_finished());
+        self.turn_handles.push(handle);
+    }
+
+    pub(crate) fn abort_turn_tasks(&mut self) {
+        for handle in self.turn_handles.drain(..) {
+            handle.abort();
+        }
+    }
+
+    pub(crate) fn recompute_usage_totals(&mut self, session: &AgentSession) {
+        self.total_input_tokens = 0;
+        self.total_output_tokens = 0;
+        self.total_cache_read_tokens = 0;
+        self.total_cache_write_tokens = 0;
+        self.total_cost = 0.0;
+        for entry in session.session().active_path_entries() {
+            let usage = match &entry.kind {
+                SessionEntryKind::Message {
+                    message: Message::Assistant(a),
+                } => Some(&a.usage),
+                SessionEntryKind::Usage { usage, .. } => Some(usage),
+                _ => None,
+            };
+            if let Some(u) = usage {
+                let turn_in = u
+                    .input
+                    .saturating_add(u.cache_read)
+                    .saturating_add(u.cache_write);
+                self.total_input_tokens = self.total_input_tokens.saturating_add(turn_in);
+                self.total_cache_read_tokens =
+                    self.total_cache_read_tokens.saturating_add(u.cache_read);
+                self.total_cache_write_tokens =
+                    self.total_cache_write_tokens.saturating_add(u.cache_write);
+                self.total_output_tokens = self.total_output_tokens.saturating_add(u.output);
+                self.total_cost += u.cost.total;
+            }
+        }
+    }
+}
+
 /// Rebuilds transcript items and recomputes token/cost totals from the active session branch.
 pub(super) fn sync_state_from_session(state: &mut InteractiveState, session: &AgentSession) {
     state.reset_transcript_metadata();
     state.items = rebuild_transcript_items(session);
-    for entry in session.session().active_path_entries() {
-        let usage = match &entry.kind {
-            SessionEntryKind::Message {
-                message: Message::Assistant(a),
-            } => Some(&a.usage),
-            SessionEntryKind::Usage { usage, .. } => Some(usage),
-            _ => None,
-        };
-        if let Some(u) = usage {
-            let turn_in = u
-                .input
-                .saturating_add(u.cache_read)
-                .saturating_add(u.cache_write);
-            state.total_input_tokens = state.total_input_tokens.saturating_add(turn_in);
-            state.total_cache_read_tokens = state.total_cache_read_tokens.saturating_add(u.cache_read);
-            state.total_cache_write_tokens =
-                state.total_cache_write_tokens.saturating_add(u.cache_write);
-            state.total_output_tokens = state.total_output_tokens.saturating_add(u.output);
-            state.total_cost += u.cost.total;
-        }
-    }
+    state.recompute_usage_totals(session);
 }
 
 impl Drop for InteractiveState {
@@ -527,6 +566,7 @@ impl Drop for InteractiveState {
         for handle in self.discovery_handles.drain(..) {
             handle.abort();
         }
+        self.abort_turn_tasks();
     }
 }
 
@@ -538,6 +578,9 @@ pub enum SlashCommandOutcome {
     Compact(Option<String>),
     StartOAuthLogin(String),
     StartMcpAuth(String),
+    StartMcpReconnect(Option<String>),
+    StartMcpResources,
+    StartTreeNavigate { entry_id: String, summarize: bool },
     Quit,
 }
 

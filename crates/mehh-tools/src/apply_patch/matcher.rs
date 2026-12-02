@@ -239,6 +239,7 @@ pub(crate) fn apply_update_chunks(
             .collect();
 
         let mut search_from = cursor;
+        let mut ctx_idx_opt = None;
         if let Some(ref ctx) = chunk.change_context {
             let ctx_idx = seek_context(&lines, ctx, cursor).ok_or_else(|| {
                 let hint = closest_line_hint(body_norm.as_ref(), ctx)
@@ -251,6 +252,7 @@ pub(crate) fn apply_update_chunks(
                     path_label
                 )
             })?;
+            ctx_idx_opt = Some(ctx_idx);
             search_from = if old_lines.is_empty() {
                 (ctx_idx + 1).min(lines.len())
             } else {
@@ -260,7 +262,26 @@ pub(crate) fn apply_update_chunks(
 
         let match_start = seek_sequence(&lines, &old_lines, search_from, chunk.is_end_of_file)
             .or_else(|| {
-                if chunk.change_context.is_none() && search_from > 0 {
+                if let (Some(ref ctx), Some(ctx_idx)) = (&chunk.change_context, ctx_idx_opt) {
+                    if cursor > 0 {
+                        if let Some(ctx_idx_0) = seek_context(&lines, ctx, 0) {
+                            if ctx_idx_0 < ctx_idx {
+                                let search_from_0 = if old_lines.is_empty() {
+                                    (ctx_idx_0 + 1).min(lines.len())
+                                } else {
+                                    ctx_idx_0
+                                };
+                                return seek_sequence(
+                                    &lines,
+                                    &old_lines,
+                                    search_from_0,
+                                    chunk.is_end_of_file,
+                                );
+                            }
+                        }
+                    }
+                    None
+                } else if search_from > 0 {
                     seek_sequence(&lines, &old_lines, 0, chunk.is_end_of_file)
                 } else {
                     None
@@ -758,5 +779,123 @@ mod tests {
         let src_pipe = "impl Bar {\nfn one() {}\n\nlet old = 1;\n}";
         let out_pipe = apply_update_chunks(src_pipe, "demo.rs", chunks).unwrap();
         assert_eq!(out_pipe, "impl Bar {\nfn one_v2() {}\n\nlet new = 2;\n}");
+
+        // 6. Preserve leading indentation in `@@` context header so indented method is targeted instead of top-level fn.
+        let indent_patch = concat!(
+            "*** Begin Patch\n",
+            "*** Update File: cfg.rs\n",
+            "@@     pub fn default_port() -> u16 {\n",
+            "-        8080\n",
+            "+        9090\n",
+            "*** End Patch\n",
+        );
+        let indent_hunks = crate::apply_patch::parse_patch(indent_patch).unwrap();
+        let crate::apply_patch::PatchHunk::UpdateFile {
+            chunks: indent_chunks,
+            ..
+        } = &indent_hunks[0]
+        else {
+            panic!("expected UpdateFile");
+        };
+        let src_indent = concat!(
+            "impl Config {\n",
+            "    pub fn default_port() -> u16 {\n",
+            "        8080\n",
+            "    }\n",
+            "}\n",
+            "pub fn default_port() -> u16 {\n",
+            "    8080\n",
+            "}\n",
+        );
+        let out_indent = apply_update_chunks(src_indent, "cfg.rs", indent_chunks).unwrap();
+        assert_eq!(
+            out_indent,
+            concat!(
+                "impl Config {\n",
+                "    pub fn default_port() -> u16 {\n",
+                "        9090\n",
+                "    }\n",
+                "}\n",
+                "pub fn default_port() -> u16 {\n",
+                "    8080\n",
+                "}\n",
+            )
+        );
+
+        // 7. Merged/out-of-order Update File blocks under repeated `@@ #[test]` headers resolve via wrap-around.
+        let out_of_order_patch = concat!(
+            "*** Begin Patch\n",
+            "*** Update File: tests.rs\n",
+            "@@ #[test]\n",
+            "-    let b = 2;\n",
+            "+    let b = 20;\n",
+            "*** Update File: tests.rs\n",
+            "@@ #[test]\n",
+            "-    let a = 1;\n",
+            "+    let a = 10;\n",
+            "*** End Patch\n",
+        );
+        let ooo_hunks = crate::apply_patch::parse_patch(out_of_order_patch).unwrap();
+        let crate::apply_patch::PatchHunk::UpdateFile {
+            chunks: ooo_chunks, ..
+        } = &ooo_hunks[0]
+        else {
+            panic!("expected UpdateFile");
+        };
+        let src_ooo = concat!(
+            "#[test]\nfn first() {\n    let a = 1;\n}\n",
+            "#[test]\nfn second() {\n    let b = 2;\n}\n",
+            "#[test]\nfn third() {\n    let c = 3;\n}\n",
+        );
+        let out_ooo = apply_update_chunks(src_ooo, "tests.rs", ooo_chunks).unwrap();
+        assert_eq!(
+            out_ooo,
+            concat!(
+                "#[test]\nfn first() {\n    let a = 10;\n}\n",
+                "#[test]\nfn second() {\n    let b = 20;\n}\n",
+                "#[test]\nfn third() {\n    let c = 3;\n}\n",
+            )
+        );
+
+        // 8. Out-of-order wrap-around works without a trailing third decoy and with unique headers.
+        let src_two = concat!(
+            "#[test]\nfn first() {\n    let a = 1;\n}\n",
+            "#[test]\nfn second() {\n    let b = 2;\n}\n",
+        );
+        let out_two = apply_update_chunks(src_two, "tests.rs", ooo_chunks).unwrap();
+        assert_eq!(
+            out_two,
+            concat!(
+                "#[test]\nfn first() {\n    let a = 10;\n}\n",
+                "#[test]\nfn second() {\n    let b = 20;\n}\n",
+            )
+        );
+
+        let unique_ooo_patch = concat!(
+            "*** Begin Patch\n",
+            "*** Update File: tests.rs\n",
+            "@@ fn second()\n",
+            "-    let b = 2;\n",
+            "+    let b = 200;\n",
+            "@@ fn first()\n",
+            "-    let a = 1;\n",
+            "+    let a = 100;\n",
+            "*** End Patch\n",
+        );
+        let u_hunks = crate::apply_patch::parse_patch(unique_ooo_patch).unwrap();
+        let crate::apply_patch::PatchHunk::UpdateFile {
+            chunks: u_chunks, ..
+        } = &u_hunks[0]
+        else {
+            panic!("expected UpdateFile");
+        };
+        let out_u = apply_update_chunks(src_two, "tests.rs", u_chunks).unwrap();
+        assert_eq!(
+            out_u,
+            concat!(
+                "#[test]\nfn first() {\n    let a = 100;\n}\n",
+                "#[test]\nfn second() {\n    let b = 200;\n}\n",
+            )
+        );
     }
 }

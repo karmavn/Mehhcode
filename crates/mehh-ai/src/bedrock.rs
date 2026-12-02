@@ -4,7 +4,9 @@ use std::collections::HashMap;
 use std::time::SystemTime;
 use futures::StreamExt;
 use hmac::{Hmac, Mac};
-use sha2::{Digest, Sha256};
+use sha2::Sha256;
+
+use crate::sha256_hex;
 
 use crate::oauth::redact_error_body_with_limit;
 use crate::retry::{
@@ -27,36 +29,92 @@ fn hex_encode(data: &[u8]) -> String {
     s
 }
 
-fn sha256_hex(data: &[u8]) -> String {
-    hex_encode(&Sha256::digest(data))
-}
-
 fn hmac_sha256(key: &[u8], data: &[u8]) -> Vec<u8> {
     let mut mac = HmacSha256::new_from_slice(key).expect("HMAC can take key of any size");
     mac.update(data);
     mac.finalize().into_bytes().to_vec()
 }
 
+fn decode_percent_bytes(raw: &str) -> Vec<u8> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            ) {
+                out.push(((hi << 4) | lo) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    out
+}
+
+fn canonicalize_sigv4_query(raw_query: &str) -> String {
+    if raw_query.is_empty() {
+        return String::new();
+    }
+    let mut pairs: Vec<(String, String)> = raw_query
+        .split('&')
+        .filter(|pair| !pair.is_empty())
+        .map(|pair| {
+            let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+            let ek = crate::oauth::percent_encode_bytes(&decode_percent_bytes(k));
+            let ev = crate::oauth::percent_encode_bytes(&decode_percent_bytes(v));
+            (ek, ev)
+        })
+        .collect();
+    pairs.sort();
+    pairs
+        .into_iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
 fn parse_url_parts(url: &str) -> (String, String, String) {
-    let without_scheme = if let Some(stripped) = url.strip_prefix("https://") {
-        stripped
-    } else if let Some(stripped) = url.strip_prefix("http://") {
-        stripped
+    let lower_prefix_len = if url
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+    {
+        8
+    } else if url
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+    {
+        7
     } else {
-        url
+        0
+    };
+    let without_scheme = &url[lower_prefix_len..];
+
+    let (before_frag, _) = without_scheme
+        .split_once('#')
+        .unwrap_or((without_scheme, ""));
+
+    let (host_port, path, raw_query) = match before_frag.find(['/', '?']) {
+        Some(idx) if before_frag.as_bytes()[idx] == b'/' => {
+            let (h, pq) = before_frag.split_at(idx);
+            match pq.split_once('?') {
+                Some((p, q)) => (h, p, q),
+                None => (h, pq, ""),
+            }
+        }
+        Some(idx) => (&before_frag[..idx], "/", &before_frag[idx + 1..]),
+        None => (before_frag, "/", ""),
     };
 
-    let (host_port, path_query) = match without_scheme.split_once('/') {
-        Some((h, pq)) => (h, format!("/{pq}")),
-        None => (without_scheme, "/".to_string()),
-    };
-
-    let (path, query) = match path_query.split_once('?') {
-        Some((p, q)) => (p.to_string(), q.to_string()),
-        None => (path_query, "".to_string()),
-    };
-
-    (host_port.to_string(), path, query)
+    (
+        host_port.to_ascii_lowercase(),
+        path.to_string(),
+        canonicalize_sigv4_query(raw_query),
+    )
 }
 
 struct SigV4Request<'a> {
@@ -218,7 +276,7 @@ fn decode_eventstream_headers(mut bytes: &[u8]) -> Result<HashMap<String, String
                 if bytes.is_empty() {
                     anyhow::bail!("Header byte underflow");
                 }
-                headers.insert(name, bytes[0].to_string());
+                headers.insert(name, (bytes[0] as i8).to_string());
                 bytes = &bytes[1..];
             }
             3 => {
@@ -277,21 +335,35 @@ fn decode_eventstream_headers(mut bytes: &[u8]) -> Result<HashMap<String, String
     Ok(headers)
 }
 
-/// Helper encoding an EventStream message into a binary frame with CRC32 checksums.
-pub fn encode_eventstream_frame(headers: &[(&str, &str)], payload: &[u8]) -> Vec<u8> {
+/// Encodes an EventStream message into a binary frame with CRC32 checksums, failing closed on oversized headers or payloads.
+pub fn try_encode_eventstream_frame(
+    headers: &[(&str, &str)],
+    payload: &[u8],
+) -> anyhow::Result<Vec<u8>> {
     let mut headers_buf = Vec::new();
     for (name, val) in headers {
-        headers_buf.push(name.len() as u8);
+        let name_len = u8::try_from(name.len())
+            .map_err(|_| anyhow::anyhow!("EventStream header name exceeds 255 bytes"))?;
+        let val_len = u16::try_from(val.len())
+            .map_err(|_| anyhow::anyhow!("EventStream header value exceeds 65535 bytes"))?;
+        headers_buf.push(name_len);
         headers_buf.extend_from_slice(name.as_bytes());
         headers_buf.push(7u8); // type 7 = string
-        headers_buf.extend_from_slice(&(val.len() as u16).to_be_bytes());
+        headers_buf.extend_from_slice(&val_len.to_be_bytes());
         headers_buf.extend_from_slice(val.as_bytes());
     }
 
-    let headers_len = headers_buf.len() as u32;
-    let total_len = (12 + headers_len as usize + payload.len() + 4) as u32;
+    let headers_len = u32::try_from(headers_buf.len())
+        .map_err(|_| anyhow::anyhow!("EventStream headers exceed u32 length"))?;
+    let total_usize = 12usize
+        .checked_add(headers_buf.len())
+        .and_then(|n| n.checked_add(payload.len()))
+        .and_then(|n| n.checked_add(4))
+        .ok_or_else(|| anyhow::anyhow!("EventStream frame length overflow"))?;
+    let total_len = u32::try_from(total_usize)
+        .map_err(|_| anyhow::anyhow!("EventStream frame exceeds u32 length"))?;
 
-    let mut buf = Vec::with_capacity(total_len as usize);
+    let mut buf = Vec::with_capacity(total_usize);
     buf.extend_from_slice(&total_len.to_be_bytes());
     buf.extend_from_slice(&headers_len.to_be_bytes());
     let prelude_crc = crc32fast::hash(&buf[0..8]);
@@ -303,7 +375,12 @@ pub fn encode_eventstream_frame(headers: &[(&str, &str)], payload: &[u8]) -> Vec
     let message_crc = crc32fast::hash(&buf);
     buf.extend_from_slice(&message_crc.to_be_bytes());
 
-    buf
+    Ok(buf)
+}
+
+/// Helper encoding an EventStream message into a binary frame with CRC32 checksums.
+pub fn encode_eventstream_frame(headers: &[(&str, &str)], payload: &[u8]) -> Vec<u8> {
+    try_encode_eventstream_frame(headers, payload).unwrap_or_default()
 }
 
 /// Maximum buffered bytes allowed in EventStream parser before failing closed.
@@ -413,16 +490,6 @@ impl Default for EventStreamParser {
     }
 }
 
-fn is_anthropic_claude_model(model: &Model) -> bool {
-    let id = model.id.to_lowercase();
-    let name = model.name.to_lowercase();
-    id.contains("anthropic.claude")
-        || id.contains("anthropic/claude")
-        || name.contains("anthropic.claude")
-        || name.contains("anthropic/claude")
-        || name.contains("claude")
-}
-
 fn supports_prompt_caching(model: &Model) -> bool {
     if std::env::var("AWS_BEDROCK_FORCE_CACHE").as_deref() == Ok("1") {
         return true;
@@ -447,7 +514,8 @@ fn supports_prompt_caching(model: &Model) -> bool {
     }
 
     if candidates.iter().any(|s| {
-        s.contains("fable-5") || s.contains("opus-5") || s.contains("sonnet-5") || s.contains("haiku-5")
+        crate::model_discovery::parse_claude_version(s)
+            .is_some_and(|v| v.major >= 4 || (v.major == 3 && v.minor == Some(7)))
     }) {
         return true;
     }
@@ -474,6 +542,20 @@ fn supports_prompt_caching(model: &Model) -> bool {
     }
 
     false
+}
+
+fn is_bedrock_1h_cache_model(model: &Model) -> bool {
+    let candidates = [
+        model.id.to_ascii_lowercase(),
+        model.name.to_ascii_lowercase(),
+    ];
+    if !candidates.iter().any(|s| s.contains("claude")) {
+        return false;
+    }
+    candidates.iter().any(|c| {
+        crate::model_discovery::parse_claude_version(c)
+            .is_some_and(|v| v.major >= 5 || (v.major == 4 && v.minor.unwrap_or(0) >= 5))
+    })
 }
 
 fn normalize_bedrock_tool_call_id(id: &str) -> String {
@@ -525,12 +607,15 @@ pub fn build_bedrock_request(
     );
 
     let mut messages: Vec<serde_json::Value> = Vec::new();
-    let is_claude = is_anthropic_claude_model(model);
+    let is_claude = crate::model_discovery::is_anthropic_claude_model(model);
     let mut has_seen_non_system = false;
 
     let mut i = 0;
     while i < transformed_messages.len() {
         let msg = &transformed_messages[i];
+        if !matches!(msg, Message::System(_)) {
+            has_seen_non_system = true;
+        }
         match msg {
             Message::System(sys) => {
                 let sanitized = sanitize_surrogates_cow(&sys.content);
@@ -548,13 +633,24 @@ pub fn build_bedrock_request(
                 i += 1;
             }
             Message::User(u) => {
-                has_seen_non_system = true;
-                let content_parts: Vec<serde_json::Value> = match &u.content {
-                    UserContent::Text(text) => vec![serde_json::json!({ "text": sanitize_surrogates_cow(text) })],
+                let mut content_parts: Vec<serde_json::Value> = match &u.content {
+                    UserContent::Text(text) => {
+                        if text.trim().is_empty() {
+                            Vec::new()
+                        } else {
+                            vec![serde_json::json!({ "text": sanitize_surrogates_cow(text) })]
+                        }
+                    }
                     UserContent::Blocks(blocks) => blocks
                         .iter()
-                        .map(|b| match b {
-                            UserContentBlock::Text(tc) => serde_json::json!({ "text": sanitize_surrogates_cow(&tc.text) }),
+                        .filter_map(|b| match b {
+                            UserContentBlock::Text(tc) => {
+                                if tc.text.trim().is_empty() {
+                                    None
+                                } else {
+                                    Some(serde_json::json!({ "text": sanitize_surrogates_cow(&tc.text) }))
+                                }
+                            }
                             UserContentBlock::Image(img) => {
                                 let format = match img.mime_type.as_str() {
                                     "image/png" => "png",
@@ -563,16 +659,19 @@ pub fn build_bedrock_request(
                                     "image/webp" => "webp",
                                     _ => "png",
                                 };
-                                serde_json::json!({
+                                Some(serde_json::json!({
                                     "image": {
                                         "format": format,
                                         "source": { "bytes": img.data }
                                     }
-                                })
+                                }))
                             }
                         })
                         .collect(),
                 };
+                if content_parts.is_empty() {
+                    content_parts.push(serde_json::json!({ "text": "<empty>" }));
+                }
                 // A steering user can follow a ToolResult, which is also emitted
                 // as role=user. Converse requires alternating roles, so merge
                 // the parts into the existing user message instead.
@@ -640,7 +739,9 @@ pub fn build_bedrock_request(
                         for b in content_blocks {
                             match b {
                                 ToolResultContentBlock::Text(tc) => {
-                                    contents.push(serde_json::json!({ "text": sanitize_surrogates_cow(&tc.text) }));
+                                    if !tc.text.trim().is_empty() {
+                                        contents.push(serde_json::json!({ "text": sanitize_surrogates_cow(&tc.text) }));
+                                    }
                                 }
                                 ToolResultContentBlock::Image(img) => {
                                     let format = match img.mime_type.as_str() {
@@ -708,7 +809,7 @@ pub fn build_bedrock_request(
         .compat
         .as_ref()
         .and_then(|c| c.supports_long_cache_retention)
-        .unwrap_or(true);
+        .unwrap_or_else(|| is_bedrock_1h_cache_model(model));
     let cache_point = if resolved_cache_retention == CacheRetention::Long && supports_long {
         serde_json::json!({ "type": "default", "ttl": "1h" })
     } else {
@@ -739,18 +840,32 @@ pub fn build_bedrock_request(
         );
     }
 
-    let thinking_enabled =
-        is_claude && model.reasoning && options.reasoning.is_some_and(|r| r != ThinkingLevel::Off);
+    let profile = crate::model_discovery::model_thinking_profile(model);
+    let adaptive_only_default = is_claude
+        && model.reasoning
+        && options.reasoning.is_none()
+        && crate::anthropic::uses_adaptive_thinking(model)
+        && !profile.can_disable;
+    let effective_reasoning = if adaptive_only_default {
+        Some(profile.default_level)
+    } else if is_claude && model.reasoning {
+        options.reasoning.filter(|r| *r != ThinkingLevel::Off)
+    } else {
+        None
+    };
+    let thinking_requested = effective_reasoning.is_some();
     let max_tokens = options.max_tokens.unwrap_or(model.max_tokens);
+    let thinking_emitted = thinking_requested
+        && (crate::anthropic::uses_adaptive_thinking(model) || max_tokens > MIN_ANSWER_TOKENS);
 
     let mut inference_config = serde_json::Map::new();
     // Claude on Bedrock rejects temperature != 1 when extended thinking is on.
     if let Some(temp) = options.temperature {
-        if !thinking_enabled {
+        if !thinking_emitted {
             inference_config.insert("temperature".to_string(), serde_json::json!(temp));
         }
     }
-    if options.max_tokens.is_some() || thinking_enabled {
+    if options.max_tokens.is_some() || thinking_emitted {
         inference_config.insert("maxTokens".to_string(), serde_json::json!(max_tokens));
     }
     if !inference_config.is_empty() {
@@ -792,33 +907,43 @@ pub fn build_bedrock_request(
         }
     }
 
-    // The API requires budget_tokens >= MIN_ANSWER_TOKENS and
-    // budget_tokens < maxTokens. If the ceiling cannot fit both, omit
-    // the thinking block entirely instead of emitting a sub-floor
-    // budget that makes every request fail with HTTP 400.
-    if thinking_enabled && max_tokens > MIN_ANSWER_TOKENS {
-        let budget = match options.reasoning {
-            Some(ThinkingLevel::Minimal) => MIN_ANSWER_TOKENS,
-            Some(ThinkingLevel::Low) => 2048,
-            Some(ThinkingLevel::Medium) => 8192,
-            Some(ThinkingLevel::High) | Some(ThinkingLevel::Xhigh) | Some(ThinkingLevel::Max) => {
-                32768
+    // Legacy models require budget_tokens >= MIN_ANSWER_TOKENS and < maxTokens;
+    // Claude 5+ uses adaptive thinking + output_config.effort instead.
+    if let Some(ref reasoning_level) = effective_reasoning.filter(|_| thinking_emitted) {
+        if crate::anthropic::uses_adaptive_thinking(model) {
+            let (thinking_val, output_config_val) =
+                crate::anthropic::adaptive_thinking_payload(options, reasoning_level);
+            let mut fields = serde_json::Map::new();
+            fields.insert("thinking".to_string(), thinking_val);
+            if let Some(cfg) = output_config_val {
+                fields.insert("output_config".to_string(), cfg);
             }
-            _ => 2048,
-        };
-        // Bedrock caps budget_tokens at 32768 and requires it below maxTokens.
-        let budget = budget
-            .clamp(MIN_ANSWER_TOKENS, 32768)
-            .min(max_tokens - 1);
-        req_map.insert(
-            "additionalModelRequestFields".to_string(),
-            serde_json::json!({
-                "thinking": {
-                    "type": "enabled",
-                    "budget_tokens": budget
-                }
-            }),
-        );
+            req_map.insert(
+                "additionalModelRequestFields".to_string(),
+                serde_json::Value::Object(fields),
+            );
+        } else if max_tokens > MIN_ANSWER_TOKENS {
+            let budget = match reasoning_level {
+                ThinkingLevel::Minimal => MIN_ANSWER_TOKENS,
+                ThinkingLevel::Low => 2048,
+                ThinkingLevel::Medium => 8192,
+                ThinkingLevel::High | ThinkingLevel::Xhigh | ThinkingLevel::Max => 32768,
+                ThinkingLevel::Off => 2048,
+            };
+            // Bedrock caps budget_tokens at 32768 and requires it below maxTokens.
+            let budget = budget
+                .clamp(MIN_ANSWER_TOKENS, 32768)
+                .min(max_tokens - 1);
+            req_map.insert(
+                "additionalModelRequestFields".to_string(),
+                serde_json::json!({
+                    "thinking": {
+                        "type": "enabled",
+                        "budget_tokens": budget
+                    }
+                }),
+            );
+        }
     }
 
     serde_json::Value::Object(req_map)
@@ -1234,39 +1359,21 @@ impl BedrockStreamState {
     }
 }
 
-fn non_empty_env(name: &str) -> Option<String> {
-    std::env::var(name)
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-}
+use crate::http_safety::{insert_custom_headers, non_empty_env};
 
 fn extract_bedrock_region_from_base_url(base_url: &str) -> Option<String> {
     let parsed = reqwest::Url::parse(base_url.trim()).ok()?;
     let host = parsed.host_str()?;
-    let region = host
-        .strip_prefix("bedrock-runtime.")?
-        .strip_suffix(".amazonaws.com")?;
+    let without_prefix = host
+        .strip_prefix("bedrock-runtime.")
+        .or_else(|| host.strip_prefix("bedrock-runtime-fips."))?;
+    let region = without_prefix
+        .strip_suffix(".amazonaws.com.cn")
+        .or_else(|| without_prefix.strip_suffix(".amazonaws.com"))?;
     if region.is_empty() || region.contains('.') {
         return None;
     }
     Some(region.to_string())
-}
-
-fn insert_custom_headers(
-    header_map: &mut reqwest::header::HeaderMap,
-    headers: Option<&HashMap<String, String>>,
-) -> Result<(), String> {
-    if let Some(map) = headers {
-        for (k, v) in map {
-            let name = reqwest::header::HeaderName::from_bytes(k.as_bytes())
-                .map_err(|e| format!("Invalid header name '{k}': {e}"))?;
-            let value = reqwest::header::HeaderValue::from_str(v)
-                .map_err(|e| format!("Invalid header value for '{k}': {e}"))?;
-            header_map.insert(name, value);
-        }
-    }
-    Ok(())
 }
 
 /// Dispatches a decoded Bedrock EventStream frame into `BedrockStreamState`.
@@ -1337,11 +1444,16 @@ fn validate_bedrock_endpoint(model_base_url: &str, region: &str) -> Result<Strin
     } else {
         model_base_url.trim().trim_end_matches('/').to_string()
     };
-    let parsed = reqwest::Url::parse(&base_url)
-        .map_err(|e| format!("Invalid AWS Bedrock base URL '{base_url}': {e}"))?;
+    let parsed = reqwest::Url::parse(&base_url).map_err(|e| {
+        format!(
+            "Invalid AWS Bedrock base URL '{}': {e}",
+            crate::http_safety::sanitize_url_for_error(&base_url)
+        )
+    })?;
     if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
         return Err(format!(
-            "Invalid AWS Bedrock base URL '{base_url}': must use http or https with a host"
+            "Invalid AWS Bedrock base URL '{}': must use http or https with a host",
+            crate::http_safety::sanitize_url_for_error(&base_url)
         ));
     }
     Ok(parsed.as_str().trim_end_matches('/').to_string())
@@ -1439,7 +1551,6 @@ impl Default for BedrockProvider {
     }
 }
 
-#[async_trait::async_trait]
 impl LlmProvider for BedrockProvider {
     fn stream(
         &self,
@@ -1452,10 +1563,37 @@ impl LlmProvider for BedrockProvider {
         let client = self.client.clone();
         let model = model.clone();
         let options = options.clone();
-        let body_bytes = serde_json::to_vec(&build_bedrock_request(&model, context, &options))
-            .unwrap_or_default();
+        let body_res = serde_json::to_vec(&build_bedrock_request(&model, context, &options))
+            .map_err(|e| format!("Failed to serialize Bedrock request body: {e}"));
 
         tokio::spawn(async move {
+            let body_bytes = match body_res {
+                Ok(b) => b,
+                Err(msg) => {
+                    let mut err_msg = AssistantMessage::empty_for_model(&model);
+                    err_msg.stop_reason = StopReason::Error;
+                    err_msg.error_message = Some(msg);
+                    let _ = sender
+                        .send(AssistantMessageEvent::Error {
+                            reason: StopReason::Error,
+                            error: err_msg,
+                        })
+                        .await;
+                    return;
+                }
+            };
+            if model.id.trim().is_empty() {
+                let mut err_msg = AssistantMessage::empty_for_model(&model);
+                err_msg.stop_reason = StopReason::Error;
+                err_msg.error_message = Some("AWS Bedrock model ID is empty".to_string());
+                let _ = sender
+                    .send(AssistantMessageEvent::Error {
+                        reason: StopReason::Error,
+                        error: err_msg,
+                    })
+                    .await;
+                return;
+            }
 
             let (region, base_url) = match resolve_bedrock_region_and_base_url(&model.base_url) {
                 Ok(pair) => pair,
@@ -1475,23 +1613,50 @@ impl LlmProvider for BedrockProvider {
 
             // Bedrock model IDs can contain ':' or '/' (e.g. "...-v1:0" or inference profile ARNs),
             // which must be percent-encoded in the path. The signer double-encodes '%'.
-            let encoded_model_id = crate::oauth::percent_encode(&model.id);
-            let url = format!("{base_url}/model/{encoded_model_id}/converse-stream");
+            let encoded_model_id = crate::oauth::percent_encode(model.id.trim());
+            let url = match reqwest::Url::parse(&base_url) {
+                Ok(mut parsed) => {
+                    let base_path = parsed.path().trim_end_matches('/').to_string();
+                    parsed.set_path(&format!("{base_path}/model/{encoded_model_id}/converse-stream"));
+                    parsed.to_string()
+                }
+                Err(_) => format!("{base_url}/model/{encoded_model_id}/converse-stream"),
+            };
 
-            let bearer = non_empty_env("AWS_BEARER_TOKEN_BEDROCK");
-            let sigv4_creds = if bearer.is_none() {
-                let access_key = non_empty_env("AWS_ACCESS_KEY_ID").or_else(|| {
-                    options
-                        .api_key
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string)
-                });
-                let secret_key = non_empty_env("AWS_SECRET_ACCESS_KEY");
-                let session_token = non_empty_env("AWS_SESSION_TOKEN");
-                match (access_key, secret_key) {
-                    (Some(ak), Some(sk)) => Some((ak, sk, session_token)),
+            let explicit_key = crate::http_safety::non_empty_trimmed(options.api_key.as_deref());
+            let env_secret_key = crate::http_safety::non_empty_env("AWS_SECRET_ACCESS_KEY");
+            let explicit_is_iam = explicit_key
+                .as_deref()
+                .is_some_and(|k| k.starts_with("AKIA") || k.starts_with("ASIA"));
+            let (bearer, sigv4_creds) = if let Some(ref key) = explicit_key {
+                if explicit_is_iam {
+                    let Some(sk) = env_secret_key else {
+                        let mut err_msg = AssistantMessage::empty_for_model(&model);
+                        err_msg.stop_reason = StopReason::Error;
+                        err_msg.error_message = Some(
+                            "AWS_SECRET_ACCESS_KEY must be set when authenticating with an IAM access key ID (AKIA/ASIA)"
+                                .to_string(),
+                        );
+                        let _ = sender
+                            .send(AssistantMessageEvent::Error {
+                                reason: StopReason::Error,
+                                error: err_msg,
+                            })
+                            .await;
+                        return;
+                    };
+                    let st = crate::http_safety::non_empty_env("AWS_SESSION_TOKEN");
+                    (None, Some((key.clone(), sk, st)))
+                } else {
+                    (Some(key.clone()), None)
+                }
+            } else if let Some(b) = crate::http_safety::non_empty_env("AWS_BEARER_TOKEN_BEDROCK") {
+                (Some(b), None)
+            } else {
+                let ak = crate::http_safety::non_empty_env("AWS_ACCESS_KEY_ID");
+                let st = crate::http_safety::non_empty_env("AWS_SESSION_TOKEN");
+                match (ak, env_secret_key) {
+                    (Some(ak), Some(sk)) => (None, Some((ak, sk, st))),
                     _ => {
                         let mut err_msg = AssistantMessage::empty_for_model(&model);
                         err_msg.stop_reason = StopReason::Error;
@@ -1508,8 +1673,6 @@ impl LlmProvider for BedrockProvider {
                         return;
                     }
                 }
-            } else {
-                None
             };
 
             let mut secrets_owned: Vec<String> = Vec::new();
@@ -1523,6 +1686,8 @@ impl LlmProvider for BedrockProvider {
                     secrets_owned.push(token.clone());
                 }
             }
+            crate::retry::collect_header_secrets(&mut secrets_owned, model.headers.as_ref());
+            crate::retry::collect_header_secrets(&mut secrets_owned, options.headers.as_ref());
             let secret_refs: Vec<&str> = secrets_owned.iter().map(String::as_str).collect();
 
             let mut base_headers = reqwest::header::HeaderMap::new();
@@ -1573,7 +1738,7 @@ impl LlmProvider for BedrockProvider {
                 }
             }
 
-            let payload_hash = sha256_hex(&body_bytes);
+            let payload_hash = crate::sha256_hex(&body_bytes);
             if let Some((ref access_key, ref secret_key, ref session_token)) = sigv4_creds {
                 let now = SystemTime::now()
                     .duration_since(SystemTime::UNIX_EPOCH)
@@ -2012,8 +2177,8 @@ mod tests {
     #[test]
     fn test_bedrock_prompt_cache_point_added_for_supported_models() {
         let mut model = Model {
-            id: "anthropic.claude-3-7-sonnet-20250219-v1:0".to_string(),
-            name: "Anthropic Claude 3.7 Sonnet".to_string(),
+            id: "anthropic.claude-sonnet-4-5-20250929-v1:0".to_string(),
+            name: "Anthropic Claude Sonnet 4.5".to_string(),
             api: "bedrock-converse-stream".to_string(),
             provider: "amazon-bedrock".to_string(),
             base_url: "".to_string(),
@@ -2911,5 +3076,460 @@ mod tests {
             resolve_bedrock_region_and_base_url(custom_url).unwrap();
         assert_eq!(custom_region, "ap-northeast-1");
         assert_eq!(resolved_custom_url, custom_url);
+    }
+
+    #[test]
+    fn bedrock_long_cache_ttl_and_mid_history_system_after_assistant_or_tool_result() {
+        let long_opts = StreamOptions {
+            cache_retention: Some(CacheRetention::Long),
+            ..Default::default()
+        };
+
+        // Nova and Claude <4.5 with compat: None must omit "ttl": "1h".
+        for non_1h_id in [
+            "amazon.nova-pro-v1:0",
+            "us.anthropic.claude-3-7-sonnet-20250219-v1:0",
+            "eu.anthropic.claude-sonnet-4-20250514-v1:0",
+        ] {
+            let m = Model {
+                id: non_1h_id.to_string(),
+                name: non_1h_id.to_string(),
+                api: "bedrock-converse-stream".to_string(),
+                provider: "amazon-bedrock".to_string(),
+                ..Default::default()
+            };
+            let req = build_bedrock_request(
+                &m,
+                &Context {
+                    system_prompt: Some("sys".to_string()),
+                    messages: vec![Message::User(UserMessage {
+                        content: UserContent::Text("hi".to_string()),
+                        timestamp: 1,
+                    })],
+                    tools: None,
+                },
+                &long_opts,
+            );
+            assert_eq!(
+                req["system"][1]["cachePoint"],
+                serde_json::json!({ "type": "default" }),
+                "{non_1h_id} must not emit ttl=1h: {req}"
+            );
+        }
+
+        // Claude 4.5+ defaults to 1h TTL when compat is None.
+        let claude45 = Model {
+            id: "us.anthropic.claude-sonnet-4-5-20250929-v1:0".to_string(),
+            name: "Claude Sonnet 4.5".to_string(),
+            api: "bedrock-converse-stream".to_string(),
+            provider: "amazon-bedrock".to_string(),
+            ..Default::default()
+        };
+        let req45 = build_bedrock_request(
+            &claude45,
+            &Context {
+                system_prompt: Some("sys".to_string()),
+                messages: vec![Message::User(UserMessage {
+                    content: UserContent::Text("hi".to_string()),
+                    timestamp: 1,
+                })],
+                tools: None,
+            },
+            &long_opts,
+        );
+        assert_eq!(
+            req45["system"][1]["cachePoint"],
+            serde_json::json!({ "type": "default", "ttl": "1h" }),
+            "{req45}"
+        );
+
+        // Inference profile ARN where Claude 4.5 identity is in model.name must also enable 1h TTL.
+        let arn_profile = Model {
+            id: "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/custom-profile-1"
+                .to_string(),
+            name: "Claude Sonnet 4.5".to_string(),
+            api: "bedrock-converse-stream".to_string(),
+            provider: "amazon-bedrock".to_string(),
+            ..Default::default()
+        };
+        let req_arn = build_bedrock_request(
+            &arn_profile,
+            &Context {
+                system_prompt: Some("sys".to_string()),
+                messages: vec![Message::User(UserMessage {
+                    content: UserContent::Text("hi".to_string()),
+                    timestamp: 1,
+                })],
+                tools: None,
+            },
+            &long_opts,
+        );
+        assert_eq!(
+            req_arn["system"][1]["cachePoint"],
+            serde_json::json!({ "type": "default", "ttl": "1h" }),
+            "application inference profile matching model.name must emit ttl=1h: {req_arn}"
+        );
+
+        let claude5_profile = Model {
+            id: "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/claude5-prof"
+                .to_string(),
+            name: "Claude Sonnet 5".to_string(),
+            api: "bedrock-converse-stream".to_string(),
+            provider: "amazon-bedrock".to_string(),
+            ..Default::default()
+        };
+        let req5 = build_bedrock_request(
+            &claude5_profile,
+            &Context {
+                system_prompt: Some("sys".to_string()),
+                messages: vec![Message::User(UserMessage {
+                    content: UserContent::Text("hi".to_string()),
+                    timestamp: 1,
+                })],
+                tools: None,
+            },
+            &long_opts,
+        );
+        assert_eq!(
+            req5["system"][1]["cachePoint"],
+            serde_json::json!({ "type": "default", "ttl": "1h" }),
+            "space-separated Claude 5 display name must emit ttl=1h: {req5}"
+        );
+
+        // Mid-history System after [Assistant, ToolResult] must NOT hoist into top-level system.
+        let ctx_mid = Context {
+            system_prompt: Some("Top rules".to_string()),
+            messages: vec![
+                Message::Assistant(AssistantMessage {
+                    content: vec![AssistantContentBlock::ToolCall(ToolCall {
+                        id: "tc1".to_string(),
+                        name: "read".to_string(),
+                        arguments: serde_json::Map::new(),
+                        arguments_error: None,
+                        thought_signature: None,
+                    })],
+                    api: "bedrock-converse-stream".to_string(),
+                    provider: "amazon-bedrock".to_string(),
+                    model: claude45.id.clone(),
+                    response_id: None,
+                    usage: Usage::default(),
+                    stop_reason: StopReason::ToolUse,
+                    error_message: None,
+                    timestamp: 1,
+                }),
+                Message::ToolResult(ToolResultMessage {
+                    tool_call_id: "tc1".to_string(),
+                    tool_name: "read".to_string(),
+                    content: vec![ToolResultContentBlock::Text(TextContent {
+                        text: "ok".to_string(),
+                        text_signature: None,
+                    })],
+                    details: None,
+                    is_error: false,
+                    timestamp: 2,
+                    duration_ms: None,
+                    usage: None,
+                }),
+                Message::System(SystemMessage {
+                    content: "Mid-turn notice".to_string(),
+                    timestamp: 3,
+                }),
+            ],
+            tools: None,
+        };
+        let req_mid = build_bedrock_request(&claude45, &ctx_mid, &StreamOptions::default());
+        assert_eq!(req_mid["system"][0]["text"], "Top rules");
+        assert!(req_mid["system"][1].get("cachePoint").is_some());
+        let msgs_str = req_mid["messages"].to_string();
+        assert!(msgs_str.contains("Mid-turn notice"), "{msgs_str}");
+    }
+
+    #[test]
+    fn bedrock_future_claude_6_gets_1h_prompt_cache() {
+        let ctx = Context {
+            system_prompt: Some("Rules".to_string()),
+            messages: vec![Message::User(UserMessage {
+                content: UserContent::Text("Hi".to_string()),
+                timestamp: 0,
+            })],
+            tools: None,
+        };
+        let opts = StreamOptions {
+            cache_retention: Some(CacheRetention::Long),
+            ..Default::default()
+        };
+        for (id, name) in [
+            ("global.anthropic.claude-mythos-6-0-v1:0", "Claude Mythos 6"),
+            (
+                "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/abc",
+                "Claude Sonnet 6.1",
+            ),
+        ] {
+            let m = Model {
+                id: id.to_string(),
+                name: name.to_string(),
+                api: "bedrock-converse-stream".to_string(),
+                provider: "amazon-bedrock".to_string(),
+                reasoning: true,
+                max_tokens: 8192,
+                ..Default::default()
+            };
+            let req = build_bedrock_request(&m, &ctx, &opts);
+            assert_eq!(
+                req["system"][1]["cachePoint"],
+                serde_json::json!({ "type": "default", "ttl": "1h" }),
+                "{id} / {name} must automatically receive 1h cache TTL"
+            );
+        }
+    }
+
+    #[test]
+    fn bedrock_claude_5_plus_uses_adaptive_thinking_and_output_config() {
+        let context = Context {
+            system_prompt: None,
+            messages: vec![Message::User(UserMessage {
+                content: UserContent::Text("Solve".to_string()),
+                timestamp: 0,
+            })],
+            tools: None,
+        };
+        let opts_xhigh = StreamOptions {
+            reasoning: Some(ThinkingLevel::Xhigh),
+            cache_retention: Some(CacheRetention::None),
+            ..Default::default()
+        };
+
+        for (id, name) in [
+            ("anthropic.claude-opus-5-5", "Claude Opus 5.5 (Bedrock)"),
+            ("global.anthropic.claude-fable-5-2", "Claude Fable 5.2 (Bedrock)"),
+            (
+                "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/fable5",
+                "Claude Fable 5.2",
+            ),
+        ] {
+            let model = Model {
+                id: id.to_string(),
+                name: name.to_string(),
+                api: "bedrock-converse-stream".to_string(),
+                provider: "amazon-bedrock".to_string(),
+                reasoning: true,
+                max_tokens: 128_000,
+                ..Default::default()
+            };
+            let req = build_bedrock_request(&model, &context, &opts_xhigh);
+            assert_eq!(
+                req["additionalModelRequestFields"]["thinking"],
+                serde_json::json!({ "type": "adaptive", "display": "summarized" }),
+                "{id} / {name} must emit adaptive thinking on Bedrock: {req}"
+            );
+            assert_eq!(
+                req["additionalModelRequestFields"]["output_config"],
+                serde_json::json!({ "effort": "xhigh" }),
+                "{id} / {name} must map Xhigh to output_config.effort on Bedrock: {req}"
+            );
+            assert!(
+                req["additionalModelRequestFields"]["thinking"]
+                    .get("budget_tokens")
+                    .is_none(),
+                "{id} / {name} must not emit legacy budget_tokens: {req}"
+            );
+
+            let req_off = build_bedrock_request(
+                &model,
+                &context,
+                &StreamOptions {
+                    reasoning: Some(ThinkingLevel::Off),
+                    cache_retention: Some(CacheRetention::None),
+                    ..Default::default()
+                },
+            );
+            assert!(
+                req_off.get("additionalModelRequestFields").is_none(),
+                "{id} / {name} must omit thinking fields when Off: {req_off}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_url_parts_handles_query_before_slash_and_sorts_sigv4_query() {
+        let (host, path, query) =
+            parse_url_parts("https://bedrock-runtime.us-east-1.amazonaws.com?z=last&a=second&a=first&flag#frag");
+        assert_eq!(host, "bedrock-runtime.us-east-1.amazonaws.com");
+        assert_eq!(path, "/");
+        assert_eq!(query, "a=first&a=second&flag=&z=last");
+
+        let (h2, p2, q2) =
+            parse_url_parts("https://example.com/model/a%3Ab/converse?k=hello%20world&b=1");
+        assert_eq!(h2, "example.com");
+        assert_eq!(p2, "/model/a%3Ab/converse");
+        assert_eq!(q2, "b=1&k=hello%20world");
+    }
+
+    #[tokio::test]
+    async fn bedrock_temperature_signed_byte_header_and_empty_model_id_checks() {
+        // 1. Legacy non-adaptive Claude with max_tokens <= MIN_ANSWER_TOKENS skips thinking, so keep temperature.
+        let model = Model {
+            id: "anthropic.claude-3-7-sonnet-20250219-v1:0".to_string(),
+            api: "bedrock-converse-stream".to_string(),
+            provider: "amazon-bedrock".to_string(),
+            reasoning: true,
+            max_tokens: 1024,
+            context_window: 200_000,
+            ..Default::default()
+        };
+        let ctx = Context {
+            system_prompt: None,
+            messages: vec![Message::User(UserMessage {
+                content: UserContent::Text("hi".to_string()),
+                timestamp: 1,
+            })],
+            tools: None,
+        };
+        let req = build_bedrock_request(
+            &model,
+            &ctx,
+            &StreamOptions {
+                temperature: Some(0.3),
+                max_tokens: Some(1024),
+                reasoning: Some(ThinkingLevel::High),
+                ..Default::default()
+            },
+        );
+        assert!(
+            req.get("additionalModelRequestFields").is_none(),
+            "legacy thinking is skipped when max_tokens <= 1024"
+        );
+        assert_eq!(
+            req["inferenceConfig"]["temperature"], 0.3,
+            "temperature must be preserved when thinking block is skipped"
+        );
+
+        // 2. EventStream header type 2 (BYTE) is signed int8 (-1).
+        let name = b":flag";
+        let mut hdrs = Vec::new();
+        hdrs.push(name.len() as u8);
+        hdrs.extend_from_slice(name);
+        hdrs.push(2u8); // BYTE (signed i8)
+        hdrs.push(0xFFu8); // -1
+        let headers_len = hdrs.len() as u32;
+        let total_len = 12 + headers_len + 4;
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&total_len.to_be_bytes());
+        frame.extend_from_slice(&headers_len.to_be_bytes());
+        let prelude_crc = crc32fast::hash(&frame[..8]);
+        frame.extend_from_slice(&prelude_crc.to_be_bytes());
+        frame.extend_from_slice(&hdrs);
+        let msg_crc = crc32fast::hash(&frame);
+        frame.extend_from_slice(&msg_crc.to_be_bytes());
+
+        let mut parser = EventStreamParser::new();
+        let msgs = parser.feed(&frame).unwrap();
+        assert_eq!(msgs[0].headers.get(":flag").map(String::as_str), Some("-1"));
+
+        // 3. Empty model.id fails closed at stream entry.
+        let mut empty_model = model.clone();
+        empty_model.id = "   ".to_string();
+        let provider = BedrockProvider::new();
+        let mut stream = provider.stream(
+            &empty_model,
+            &ctx,
+            &StreamOptions::default(),
+            tokio_util::sync::CancellationToken::new(),
+        );
+        let err_msg = stream.collect_final_message().await.unwrap();
+        assert_eq!(err_msg.stop_reason, StopReason::Error);
+        assert!(
+            err_msg
+                .error_message
+                .as_deref()
+                .is_some_and(|m| m.contains("model")),
+            "expected empty model error, got {:?}",
+            err_msg.error_message
+        );
+        assert!(try_encode_eventstream_frame(&[(&"a".repeat(256), "x")], b"").is_err());
+    }
+
+    #[tokio::test]
+    async fn bedrock_iam_fail_closed_whitespace_blocks_adaptive_default_and_fips_cn_regions() {
+        static SECRET_ENV_MUTEX: std::sync::LazyLock<std::sync::Mutex<()>> =
+            std::sync::LazyLock::new(|| std::sync::Mutex::new(()));
+        struct RemoveGuard(&'static str, Option<std::ffi::OsString>);
+        impl Drop for RemoveGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    if let Some(v) = &self.1 {
+                        std::env::set_var(self.0, v);
+                    }
+                }
+            }
+        }
+        let model = Model {
+            id: "anthropic.claude-opus-5-5-v1:0".to_string(),
+            name: "Claude Opus 5.5".to_string(),
+            api: "bedrock-converse-stream".to_string(),
+            provider: "amazon-bedrock".to_string(),
+            reasoning: true,
+            max_tokens: 8192,
+            compat: Some(ModelCompat {
+                force_adaptive_thinking: Some(true),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let ctx = Context {
+            system_prompt: None,
+            messages: vec![Message::User(UserMessage {
+                content: UserContent::Blocks(vec![UserContentBlock::Text(TextContent {
+                    text: "   \n ".to_string(),
+                    text_signature: None,
+                })]),
+                timestamp: 1,
+            })],
+            tools: None,
+        };
+        let req = build_bedrock_request(&model, &ctx, &StreamOptions::default());
+        assert_eq!(req["messages"][0]["content"][0]["text"], "<empty>");
+        assert_eq!(
+            req["additionalModelRequestFields"]["thinking"]["type"],
+            "adaptive"
+        );
+
+        assert_eq!(
+            extract_bedrock_region_from_base_url("https://bedrock-runtime-fips.us-gov-west-1.amazonaws.com").as_deref(),
+            Some("us-gov-west-1")
+        );
+        assert_eq!(
+            extract_bedrock_region_from_base_url("https://bedrock-runtime.cn-north-1.amazonaws.com.cn").as_deref(),
+            Some("cn-north-1")
+        );
+        let (host, _, _) = parse_url_parts("HTTPS://BEDROCK-RUNTIME.US-EAST-1.AMAZONAWS.COM/model/m/converse-stream");
+        assert_eq!(host, "bedrock-runtime.us-east-1.amazonaws.com");
+
+        let mut s = {
+            let _lock = SECRET_ENV_MUTEX.lock().unwrap();
+            let prev = std::env::var_os("AWS_SECRET_ACCESS_KEY");
+            unsafe { std::env::remove_var("AWS_SECRET_ACCESS_KEY"); }
+            let _g = RemoveGuard("AWS_SECRET_ACCESS_KEY", prev);
+            let prov = BedrockProvider::new();
+            prov.stream(
+                &model,
+                &ctx,
+                &StreamOptions {
+                    api_key: Some("AKIAIOSFODNN7EXAMPLE".to_string()),
+                    ..Default::default()
+                },
+                tokio_util::sync::CancellationToken::new(),
+            )
+        };
+        let _guard_res = s.collect_final_message().await.unwrap();
+        assert_eq!(_guard_res.stop_reason, StopReason::Error);
+        assert!(
+            _guard_res
+                .error_message
+                .as_deref()
+                .is_some_and(|m| m.contains("AWS_SECRET_ACCESS_KEY")),
+            "AKIA key without AWS_SECRET_ACCESS_KEY must fail closed: {:?}",
+            _guard_res.error_message
+        );
     }
 }

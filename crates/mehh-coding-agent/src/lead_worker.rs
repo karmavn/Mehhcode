@@ -70,7 +70,7 @@ impl LeadWorkerManager {
     }
 
     pub fn is_active(&self) -> bool {
-        self.worker_model.is_some()
+        self.worker_model.is_some() && self.worker_provider.is_some()
     }
 
     pub fn worker_model(&self) -> Option<&Model> {
@@ -82,7 +82,11 @@ impl LeadWorkerManager {
     }
 
     pub fn active_model_for_turn(&self, turn: usize) -> &str {
-        if !self.locked_to_lead && self.lead_rescue_remaining == 0 && turn >= self.lead_turns {
+        if !self.locked_to_lead
+            && self.lead_rescue_remaining == 0
+            && turn >= self.lead_turns
+            && self.worker_provider.is_some()
+        {
             if let Some(ref worker) = self.worker_model {
                 return &worker.id;
             }
@@ -94,6 +98,7 @@ impl LeadWorkerManager {
         !self.locked_to_lead
             && self.lead_rescue_remaining == 0
             && self.worker_model.is_some()
+            && self.worker_provider.is_some()
             && self.current_turn_in_prompt >= self.lead_turns
     }
 
@@ -176,10 +181,10 @@ impl LeadWorkerManager {
         if let Some(worker) = self
             .worker_model
             .as_ref()
-            .filter(|w| w.id == model_id && w.provider == provider)
+            .filter(|w| w.id == model_id && w.provider.eq_ignore_ascii_case(provider))
         {
             worker.context_window
-        } else if self.lead_model.id == model_id && self.lead_model.provider == provider {
+        } else if self.lead_model.id == model_id && self.lead_model.provider.eq_ignore_ascii_case(provider) {
             self.lead_model.context_window
         } else if let Some(worker) = self.worker_model.as_ref().filter(|w| w.id == model_id) {
             worker.context_window
@@ -263,5 +268,29 @@ mod tests {
         mgr.worker_model.as_mut().unwrap().id = "worker-only".to_string();
         assert_eq!(mgr.context_window_for("worker-only", "other"), 16_000);
         assert_eq!(mgr.context_window_for("unknown", "other"), 200_000);
+    }
+
+    #[test]
+    fn i9_7b_missing_worker_provider_disables_worker_routing() {
+        let mut mgr = LeadWorkerManager::new_for_test("lead-1", "worker-1", 1);
+        mgr.worker_provider = None;
+        mgr.current_turn_in_prompt = 5;
+        assert!(!mgr.is_active());
+        assert!(!mgr.should_use_worker());
+        assert_eq!(mgr.active_model_for_turn(5), "lead-1");
+        assert_eq!(mgr.active_model().id, "lead-1");
+    }
+
+    #[test]
+    fn wave4a_context_window_for_matches_provider_case_insensitively() {
+        let mut mgr = LeadWorkerManager::new_for_test("shared-id", "shared-id", 1);
+        mgr.lead_model.provider = "Anthropic".to_string();
+        mgr.lead_model.context_window = 200_000;
+        let worker = mgr.worker_model.as_mut().unwrap();
+        worker.provider = "OpenAI".to_string();
+        worker.context_window = 16_000;
+
+        assert_eq!(mgr.context_window_for("shared-id", "openai"), 16_000);
+        assert_eq!(mgr.context_window_for("shared-id", "anthropic"), 200_000);
     }
 }

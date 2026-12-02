@@ -83,18 +83,37 @@ fn normalize_lexical_path(path: &Path) -> PathBuf {
     out
 }
 
+pub(crate) fn resolve_canonical_or_ancestor(path: &Path) -> PathBuf {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(path)
+    };
+    let mut probe = normalize_lexical_path(&abs);
+    let mut tail = Vec::new();
+    loop {
+        if let Ok(canon) = std::fs::canonicalize(&probe) {
+            let mut out = canon;
+            for part in tail.into_iter().rev() {
+                out.push(part);
+            }
+            return out;
+        }
+        let Some(name) = probe.file_name().map(std::ffi::OsStr::to_os_string) else {
+            return normalize_lexical_path(&abs);
+        };
+        tail.push(name);
+        if !probe.pop() {
+            return normalize_lexical_path(&abs);
+        }
+    }
+}
+
 /// Normalizes a project directory path into a canonical lookup key.
 pub fn normalize_project_key(cwd: &Path) -> String {
-    let abs = cwd.canonicalize().unwrap_or_else(|_| {
-        let joined = if cwd.is_absolute() {
-            cwd.to_path_buf()
-        } else {
-            std::env::current_dir()
-                .unwrap_or_else(|_| PathBuf::from("."))
-                .join(cwd)
-        };
-        normalize_lexical_path(&joined)
-    });
+    let abs = resolve_canonical_or_ancestor(cwd);
 
     let raw = abs.to_string_lossy();
     let stripped = crate::settings::strip_windows_verbatim_prefix(&raw);
@@ -115,19 +134,20 @@ pub fn normalize_project_key(cwd: &Path) -> String {
     }
 }
 
-/// Returns the directory chain from `cwd` up to the git root (inclusive),
+/// Returns the canonical directory chain from `cwd` up to the git root (inclusive),
 /// stopping before `user_home_dir()` so global `~/.mehh/` is never treated as
-/// a workspace-local trust target.
-fn trust_ancestors(cwd: &Path) -> Vec<PathBuf> {
-    let mut current = if cwd.is_absolute() {
-        cwd.to_path_buf()
-    } else {
-        std::env::current_dir()
-            .unwrap_or_else(|_| cwd.to_path_buf())
-            .join(cwd)
-    };
-    current = normalize_lexical_path(&current);
+/// a workspace-local trust target for subdirectories. When `cwd` itself is
+/// `user_home_dir()`, returns `([home], true)` so explicit trust decisions for
+/// `~` apply without auto-trusting `~`.
+fn trust_ancestors(cwd: &Path) -> (Vec<PathBuf>, bool) {
+    let mut current = resolve_canonical_or_ancestor(cwd);
     let home_key = crate::user_home_dir().map(|h| normalize_project_key(&h));
+    if home_key
+        .as_deref()
+        .is_some_and(|hk| normalize_project_key(&current) == hk)
+    {
+        return (vec![current], true);
+    }
     let mut dirs = Vec::new();
     loop {
         if let Some(ref hk) = home_key {
@@ -146,7 +166,7 @@ fn trust_ancestors(cwd: &Path) -> Vec<PathBuf> {
             _ => break,
         }
     }
-    dirs
+    (dirs, false)
 }
 
 fn dir_has_local_trust_targets(dir: &Path) -> bool {
@@ -191,9 +211,11 @@ fn dir_has_local_trust_targets(dir: &Path) -> bool {
 /// Returns true if the workspace (or an ancestor up to `.git`) contains
 /// project-local config, MCP servers, skills, or prompts.
 pub fn has_local_trust_targets(cwd: &Path) -> bool {
-    trust_ancestors(cwd)
-        .into_iter()
-        .any(|dir| dir_has_local_trust_targets(&dir))
+    let (ancestors, start_is_home) = trust_ancestors(cwd);
+    start_is_home
+        || ancestors
+            .into_iter()
+            .any(|dir| dir_has_local_trust_targets(&dir))
 }
 
 /// Persistent trust decisions stored under `~/.mehh/agent/trust.json`.
@@ -270,7 +292,7 @@ fn resolve_project_trust_from_reader<R: io::BufRead>(
     if cli_trust {
         return Ok(true);
     }
-    let ancestors = trust_ancestors(cwd);
+    let (ancestors, start_is_home) = trust_ancestors(cwd);
     let path = TrustStore::default_path()?;
     let store = TrustStore::load_from(&path)?;
     for dir in &ancestors {
@@ -280,7 +302,7 @@ fn resolve_project_trust_from_reader<R: io::BufRead>(
             None => {}
         }
     }
-    if !ancestors.iter().any(|dir| dir_has_local_trust_targets(dir)) {
+    if !start_is_home && !ancestors.iter().any(|dir| dir_has_local_trust_targets(dir)) {
         return Ok(true);
     }
 
@@ -605,5 +627,44 @@ mod tests {
             !resolve_project_trust_from_reader(&plain, false, false, &mut reader).unwrap(),
             "explicit TrustLevel::Untrusted must still block even on a plain folder"
         );
+    }
+
+    #[test]
+    fn resolve_project_trust_never_auto_trusts_home_and_resolves_symlink_target() {
+        let _env_lock = crate::ENV_MUTEX.blocking_lock();
+        let dir = crate::TempTestDir::new("trust_home_fail_closed");
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(home.join(".mehh")).unwrap();
+        std::fs::write(home.join(".mehh").join("settings.json"), "{}").unwrap();
+        let _home_guard = crate::HomeGuard::enter(&home, &_env_lock);
+
+        let mut reader = io::Cursor::new(Vec::<u8>::new());
+        assert!(
+            !resolve_project_trust_from_reader(&home, false, false, &mut reader).unwrap(),
+            "starting directly in ~ with ~/.mehh must NOT auto-trust ~ without explicit Trusted entry"
+        );
+
+        let trusted_parent = dir.path().join("trusted_parent");
+        let untrusted_real = dir.path().join("untrusted_real");
+        std::fs::create_dir_all(&trusted_parent).unwrap();
+        std::fs::create_dir_all(untrusted_real.join(".mehh")).unwrap();
+        let mut store = TrustStore::default();
+        store.set(&trusted_parent, TrustLevel::Trusted);
+        store.save_to(&TrustStore::default_path().unwrap()).unwrap();
+
+        #[cfg(unix)]
+        let linked =
+            std::os::unix::fs::symlink(&untrusted_real, trusted_parent.join("link_repo")).is_ok();
+        #[cfg(windows)]
+        let linked =
+            std::os::windows::fs::symlink_dir(&untrusted_real, trusted_parent.join("link_repo"))
+                .is_ok();
+        if linked {
+            let link_cwd = trusted_parent.join("link_repo");
+            assert!(
+                !resolve_project_trust_from_reader(&link_cwd, false, false, &mut reader).unwrap(),
+                "symlink under trusted parent pointing to untrusted repo must NOT inherit parent trust"
+            );
+        }
     }
 }

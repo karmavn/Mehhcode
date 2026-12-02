@@ -31,7 +31,6 @@ impl AnthropicProvider {
     }
 }
 
-#[async_trait::async_trait]
 impl LlmProvider for AnthropicProvider {
     fn stream(
         &self,
@@ -77,7 +76,9 @@ impl LlmProvider for AnthropicProvider {
             };
             let url = anthropic_messages_url(&model.base_url);
 
-            let secrets_owned: Vec<String> = api_key.into_iter().collect();
+            let mut secrets_owned: Vec<String> = api_key.into_iter().collect();
+            crate::retry::collect_header_secrets(&mut secrets_owned, model.headers.as_ref());
+            crate::retry::collect_header_secrets(&mut secrets_owned, options.headers.as_ref());
             let secret_refs: Vec<&str> = secrets_owned.iter().map(String::as_str).collect();
 
             let headers_vec = build_anthropic_headers(&model, &options, is_oauth);
@@ -353,7 +354,25 @@ pub fn adjust_max_tokens_for_thinking(
     reasoning_level: &ThinkingLevel,
     custom_budgets: Option<&ThinkingBudgets>,
 ) -> (u64, u64) {
-    let mut thinking_budget = thinking_budget_for_level(reasoning_level, custom_budgets);
+    adjust_max_tokens_for_thinking_with_override(
+        base_max_tokens,
+        model_max_tokens,
+        reasoning_level,
+        custom_budgets,
+        None,
+    )
+}
+
+fn adjust_max_tokens_for_thinking_with_override(
+    base_max_tokens: Option<u64>,
+    model_max_tokens: u64,
+    reasoning_level: &ThinkingLevel,
+    custom_budgets: Option<&ThinkingBudgets>,
+    explicit_budget_override: Option<u64>,
+) -> (u64, u64) {
+    let mut thinking_budget = explicit_budget_override
+        .map(|b| b.max(MIN_ANSWER_TOKENS))
+        .unwrap_or_else(|| thinking_budget_for_level(reasoning_level, custom_budgets));
     let max_tokens = match base_max_tokens {
         None => model_max_tokens,
         Some(base) => base.saturating_add(thinking_budget).min(model_max_tokens),
@@ -366,61 +385,91 @@ pub fn adjust_max_tokens_for_thinking(
     (max_tokens, thinking_budget)
 }
 
+pub(crate) fn uses_adaptive_thinking(model: &Model) -> bool {
+    model
+        .compat
+        .as_ref()
+        .and_then(|c| c.force_adaptive_thinking)
+        .unwrap_or_else(|| {
+            crate::model_discovery::claude_version_for_model(model)
+                .is_some_and(|v| v.major >= 5)
+        })
+}
+
+pub(crate) fn adaptive_thinking_payload(
+    options: &StreamOptions,
+    reasoning_level: &ThinkingLevel,
+) -> (serde_json::Value, Option<serde_json::Value>) {
+    let display_str = match options.thinking_display {
+        Some(AnthropicThinkingDisplay::Omitted) => "omitted",
+        _ => "summarized",
+    };
+    let thinking = serde_json::json!({
+        "type": "adaptive",
+        "display": display_str,
+    });
+    let resolved_effort = options.effort.or(match reasoning_level {
+        ThinkingLevel::Minimal | ThinkingLevel::Low => Some(AnthropicEffort::Low),
+        ThinkingLevel::Medium => Some(AnthropicEffort::Medium),
+        ThinkingLevel::High => Some(AnthropicEffort::High),
+        ThinkingLevel::Xhigh => Some(AnthropicEffort::Xhigh),
+        ThinkingLevel::Max => Some(AnthropicEffort::Max),
+        ThinkingLevel::Off => None,
+    });
+    let output_config = resolved_effort.map(|effort| {
+        let effort_str = match effort {
+            AnthropicEffort::Low => "low",
+            AnthropicEffort::Medium => "medium",
+            AnthropicEffort::High => "high",
+            AnthropicEffort::Xhigh => "xhigh",
+            AnthropicEffort::Max => "max",
+        };
+        serde_json::json!({ "effort": effort_str })
+    });
+    (thinking, output_config)
+}
+
 /// Resolves beta headers for Anthropic API requests.
 pub fn resolve_anthropic_beta_headers(
     model: &Model,
     options: &StreamOptions,
     is_oauth: bool,
 ) -> String {
-    let mut configured: Option<String> = None;
-    if let Some(headers) = &model.headers {
-        for (k, v) in headers {
-            if k.eq_ignore_ascii_case("anthropic-beta") {
-                configured = Some(v.clone());
-            }
-        }
-    }
-    if let Some(headers) = &options.headers {
-        for (k, v) in headers {
-            if k.eq_ignore_ascii_case("anthropic-beta") {
-                configured = Some(v.clone());
-            }
-        }
-    }
     let mut features: Vec<String> = Vec::new();
+    let mut push_unique = |feature: &str| {
+        if !features.iter().any(|f| f == feature) {
+            features.push(feature.to_string());
+        }
+    };
     if is_oauth {
-        features.push("claude-code-20250219".to_string());
-        features.push("oauth-2025-04-20".to_string());
+        push_unique("claude-code-20250219");
+        push_unique("oauth-2025-04-20");
     }
     if model.reasoning
         && options.reasoning.as_ref().is_some_and(|r| *r != ThinkingLevel::Off)
         && options.interleaved_thinking.unwrap_or(true)
-        && model.compat.as_ref().and_then(|c| c.force_adaptive_thinking) != Some(true)
+        && !uses_adaptive_thinking(model)
     {
-        features.push("interleaved-thinking-2025-05-14".to_string());
+        push_unique("interleaved-thinking-2025-05-14");
     }
     if model.compat.as_ref().and_then(|c| c.supports_mid_convo_effort) == Some(true) {
-        features.push("mid-conversation-output-config-2026-07-01".to_string());
-        features.push("thinking-binding-controls-2026-08-01".to_string());
+        push_unique("mid-conversation-output-config-2026-07-01");
+        push_unique("thinking-binding-controls-2026-08-01");
     }
 
-    // User-supplied beta headers are additive: they must never drop the
-    // OAuth and thinking features required for the request to work.
-    if let Some(conf) = configured {
-        for p in conf.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()) {
-            if !features.iter().any(|f| f == p) {
-                features.push(p.to_string());
+    // User-supplied beta headers are additive across both model defaults and
+    // per-request options: they must never drop required features or each other.
+    for header_map in [&model.headers, &options.headers].into_iter().flatten() {
+        for (k, v) in header_map {
+            if k.eq_ignore_ascii_case("anthropic-beta") {
+                for p in v.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                    push_unique(p);
+                }
             }
         }
     }
 
-    let mut unique_features = Vec::new();
-    for f in features {
-        if !unique_features.contains(&f) {
-            unique_features.push(f);
-        }
-    }
-    unique_features.join(",")
+    features.join(",")
 }
 
 /// Builds the headers for an Anthropic Messages API request.
@@ -884,10 +933,17 @@ pub fn build_anthropic_request(
     }
 
     let is_reasoning_off = options.reasoning.as_ref() == Some(&ThinkingLevel::Off);
-    let enabled_reasoning = options
-        .reasoning
-        .as_ref()
-        .filter(|r| model.reasoning && **r != ThinkingLevel::Off);
+    let adaptive_only_default = model.reasoning
+        && options.reasoning.is_none()
+        && uses_adaptive_thinking(model)
+        && !crate::model_discovery::model_thinking_profile(model).can_disable;
+    let enabled_reasoning = if adaptive_only_default {
+        Some(crate::model_discovery::model_thinking_profile(model).default_level)
+    } else {
+        options
+            .reasoning
+            .filter(|r| model.reasoning && *r != ThinkingLevel::Off)
+    };
 
     if is_reasoning_off && model.reasoning {
         let is_off_mapped_to_null = model
@@ -895,7 +951,8 @@ pub fn build_anthropic_request(
             .as_ref()
             .and_then(|m| m.get("off"))
             == Some(&None);
-        if !is_off_mapped_to_null {
+        // Adaptive-thinking models (Claude 5+ or force_adaptive_thinking) reject `thinking.type = "disabled"` with HTTP 400.
+        if !is_off_mapped_to_null && !uses_adaptive_thinking(model) {
             req_map.insert(
                 "thinking".to_string(),
                 serde_json::json!({ "type": "disabled" }),
@@ -906,55 +963,32 @@ pub fn build_anthropic_request(
         if let Some(temp) = options.temperature {
             req_map.insert("temperature".to_string(), serde_json::json!(temp));
         }
-    } else if let Some(reasoning_level) = enabled_reasoning {
-        let is_force_adaptive = model
-            .compat
-            .as_ref()
-            .and_then(|c| c.force_adaptive_thinking)
-            == Some(true);
-
-        if is_force_adaptive {
-            let display_str = match options.thinking_display {
-                Some(AnthropicThinkingDisplay::Omitted) => "omitted",
-                _ => "summarized",
-            };
-            req_map.insert(
-                "thinking".to_string(),
-                serde_json::json!({
-                    "type": "adaptive",
-                    "display": display_str,
-                }),
-            );
-            if let Some(effort) = options.effort {
-                let effort_str = match effort {
-                    AnthropicEffort::Low => "low",
-                    AnthropicEffort::Medium => "medium",
-                    AnthropicEffort::High => "high",
-                    AnthropicEffort::Xhigh => "xhigh",
-                    AnthropicEffort::Max => "max",
-                };
-                req_map.insert(
-                    "output_config".to_string(),
-                    serde_json::json!({ "effort": effort_str }),
-                );
+    } else if let Some(ref reasoning_level) = enabled_reasoning {
+        if uses_adaptive_thinking(model) {
+            let (thinking_val, output_config_val) =
+                adaptive_thinking_payload(options, reasoning_level);
+            req_map.insert("thinking".to_string(), thinking_val);
+            if let Some(cfg) = output_config_val {
+                req_map.insert("output_config".to_string(), cfg);
             }
             let max_tokens = options.max_tokens.unwrap_or(model.max_tokens);
             req_map.insert("max_tokens".to_string(), serde_json::json!(max_tokens));
         } else {
-            let (adj_max_tokens, adj_budget) = adjust_max_tokens_for_thinking(
+            let (adj_max_tokens, adj_budget) = adjust_max_tokens_for_thinking_with_override(
                 options.max_tokens,
                 model.max_tokens,
                 reasoning_level,
                 options.thinking_budgets.as_ref(),
+                options.thinking_budget_tokens,
             );
-            req_map.insert("max_tokens".to_string(), serde_json::json!(adj_max_tokens));
 
             // The API requires budget_tokens >= MIN_ANSWER_TOKENS and
             // budget_tokens < max_tokens (leaving at least MIN_ANSWER_TOKENS
             // for the answer). If the ceiling cannot fit both, omit the thinking
             // block entirely instead of emitting a sub-floor budget that makes
-            // every request fail with HTTP 400.
+            // every request fail with HTTP 400, and keep unadjusted max_tokens + temperature.
             if adj_max_tokens >= MIN_ANSWER_TOKENS.saturating_mul(2) {
+                req_map.insert("max_tokens".to_string(), serde_json::json!(adj_max_tokens));
                 let final_budget = options
                     .thinking_budget_tokens
                     .unwrap_or(adj_budget)
@@ -976,6 +1010,12 @@ pub fn build_anthropic_request(
                     }
                 }
                 req_map.insert("thinking".to_string(), thinking_obj);
+            } else {
+                let max_tokens = options.max_tokens.unwrap_or(model.max_tokens);
+                req_map.insert("max_tokens".to_string(), serde_json::json!(max_tokens));
+                if let Some(temp) = options.temperature {
+                    req_map.insert("temperature".to_string(), serde_json::json!(temp));
+                }
             }
         }
     } else {
@@ -1105,6 +1145,17 @@ impl AnthropicStreamState {
             return;
         }
         let Ok(json) = serde_json::from_str::<serde_json::Value>(&sse_event.data) else {
+            if sse_event.event.as_deref() == Some("error") {
+                self.received_terminal = true;
+                let raw = sse_event.data.trim();
+                let msg = if raw.is_empty() {
+                    "Anthropic SSE error event with unparseable payload".to_string()
+                } else {
+                    raw.to_string()
+                };
+                self.mark_error(msg);
+                self.finish_into(out);
+            }
             return;
         };
 
@@ -1215,12 +1266,17 @@ impl AnthropicStreamState {
                             } else {
                                 raw_name
                             };
+                            let initial_arguments = block
+                                .get("input")
+                                .and_then(|v| v.as_object())
+                                .cloned()
+                                .unwrap_or_default();
                             self.output
                                 .content
                                 .push(AssistantContentBlock::ToolCall(ToolCall {
                                     id,
                                     name,
-                                    arguments: serde_json::Map::new(),
+                                    arguments: initial_arguments,
                                     arguments_error: None,
                                     thought_signature: None,
                                 }));
@@ -1342,63 +1398,7 @@ impl AnthropicStreamState {
             "content_block_stop" => {
                 let index = json.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
                 if let Some(open) = self.open_blocks.remove(&index) {
-                    match open {
-                        AnthropicOpenBlock::Text { content_index } => {
-                            let content = if let Some(AssistantContentBlock::Text(tc)) =
-                                self.output.content.get(content_index)
-                            {
-                                tc.text.clone()
-                            } else {
-                                String::new()
-                            };
-                            out.push(AssistantMessageEvent::TextEnd {
-                                content_index,
-                                content,
-                                partial: self.output.clone(),
-                            });
-                        }
-                        AnthropicOpenBlock::Thinking { content_index } => {
-                            let content = if let Some(AssistantContentBlock::Thinking(tc)) =
-                                self.output.content.get(content_index)
-                            {
-                                tc.thinking.clone()
-                            } else {
-                                String::new()
-                            };
-                            out.push(AssistantMessageEvent::ThinkingEnd {
-                                content_index,
-                                content,
-                                partial: self.output.clone(),
-                            });
-                        }
-                        AnthropicOpenBlock::ToolCall {
-                            content_index,
-                            stream,
-                        } => {
-                            let (args, err) = stream.finish();
-                            let tool_call = if let Some(AssistantContentBlock::ToolCall(tc)) =
-                                self.output.content.get_mut(content_index)
-                            {
-                                tc.arguments = args;
-                                tc.arguments_error = err;
-                                tc.clone()
-                            } else {
-                                ToolCall {
-                                    id: String::new(),
-                                    name: String::new(),
-                                    arguments: args,
-                                    arguments_error: err,
-                                    thought_signature: None,
-                                }
-                            };
-
-                            out.push(AssistantMessageEvent::ToolCallEnd {
-                                content_index,
-                                tool_call,
-                                partial: self.output.clone(),
-                            });
-                        }
-                    }
+                    self.close_open_block(open, out);
                 }
             }
             "message_delta" => {
@@ -1454,6 +1454,73 @@ impl AnthropicStreamState {
         }
     }
 
+    fn close_open_block(
+        &mut self,
+        open: AnthropicOpenBlock,
+        out: &mut Vec<AssistantMessageEvent>,
+    ) {
+        match open {
+            AnthropicOpenBlock::Text { content_index } => {
+                let content = if let Some(AssistantContentBlock::Text(tc)) =
+                    self.output.content.get(content_index)
+                {
+                    tc.text.clone()
+                } else {
+                    String::new()
+                };
+                out.push(AssistantMessageEvent::TextEnd {
+                    content_index,
+                    content,
+                    partial: self.output.clone(),
+                });
+            }
+            AnthropicOpenBlock::Thinking { content_index } => {
+                let content = if let Some(AssistantContentBlock::Thinking(tc)) =
+                    self.output.content.get(content_index)
+                {
+                    tc.thinking.clone()
+                } else {
+                    String::new()
+                };
+                out.push(AssistantMessageEvent::ThinkingEnd {
+                    content_index,
+                    content,
+                    partial: self.output.clone(),
+                });
+            }
+            AnthropicOpenBlock::ToolCall {
+                content_index,
+                stream,
+            } => {
+                let has_deltas = !stream.text().is_empty();
+                let (args, err) = stream.finish();
+                let tool_call = if let Some(AssistantContentBlock::ToolCall(tc)) =
+                    self.output.content.get_mut(content_index)
+                {
+                    if has_deltas {
+                        tc.arguments = args;
+                        tc.arguments_error = err;
+                    }
+                    tc.clone()
+                } else {
+                    ToolCall {
+                        id: String::new(),
+                        name: String::new(),
+                        arguments: args,
+                        arguments_error: err,
+                        thought_signature: None,
+                    }
+                };
+
+                out.push(AssistantMessageEvent::ToolCallEnd {
+                    content_index,
+                    tool_call,
+                    partial: self.output.clone(),
+                });
+            }
+        }
+    }
+
     /// Closes any unclosed content blocks and appends the terminal completion event into `out`.
     pub fn finish_into(&mut self, out: &mut Vec<AssistantMessageEvent>) -> AssistantMessage {
         // Close any trailing open blocks in deterministic index order.
@@ -1461,63 +1528,7 @@ impl AnthropicStreamState {
         open_indices.sort_unstable();
         for index in open_indices {
             if let Some(open) = self.open_blocks.remove(&index) {
-                match open {
-                    AnthropicOpenBlock::Text { content_index } => {
-                        let content = if let Some(AssistantContentBlock::Text(tc)) =
-                            self.output.content.get(content_index)
-                        {
-                            tc.text.clone()
-                        } else {
-                            String::new()
-                        };
-                        out.push(AssistantMessageEvent::TextEnd {
-                            content_index,
-                            content,
-                            partial: self.output.clone(),
-                        });
-                    }
-                    AnthropicOpenBlock::Thinking { content_index } => {
-                        let content = if let Some(AssistantContentBlock::Thinking(tc)) =
-                            self.output.content.get(content_index)
-                        {
-                            tc.thinking.clone()
-                        } else {
-                            String::new()
-                        };
-                        out.push(AssistantMessageEvent::ThinkingEnd {
-                            content_index,
-                            content,
-                            partial: self.output.clone(),
-                        });
-                    }
-                    AnthropicOpenBlock::ToolCall {
-                        content_index,
-                        stream,
-                    } => {
-                        let (args, err) = stream.finish();
-                        let tool_call = if let Some(AssistantContentBlock::ToolCall(tc)) =
-                            self.output.content.get_mut(content_index)
-                        {
-                            tc.arguments = args;
-                            tc.arguments_error = err;
-                            tc.clone()
-                        } else {
-                            ToolCall {
-                                id: String::new(),
-                                name: String::new(),
-                                arguments: args,
-                                arguments_error: err,
-                                thought_signature: None,
-                            }
-                        };
-
-                        out.push(AssistantMessageEvent::ToolCallEnd {
-                            content_index,
-                            tool_call,
-                            partial: self.output.clone(),
-                        });
-                    }
-                }
+                self.close_open_block(open, out);
             }
         }
 
@@ -2484,7 +2495,8 @@ event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,
             })
         );
 
-        // 3. Explicit off emitting {"type": "disabled"}
+        // 3. Explicit off emitting {"type": "disabled"} (non-adaptive Claude 4.x model)
+        model.compat = None;
         let off_opts = StreamOptions {
             reasoning: Some(ThinkingLevel::Off),
             ..Default::default()
@@ -2650,7 +2662,7 @@ event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,
 
     #[test]
     fn test_resolve_anthropic_beta_headers_deduplicates_non_consecutive() {
-        let model = test_model();
+        let mut model = test_model();
         let mut opts_headers = HashMap::new();
         opts_headers.insert(
             "anthropic-beta".to_string(),
@@ -2663,6 +2675,16 @@ event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,
 
         let result = resolve_anthropic_beta_headers(&model, &options, false);
         assert_eq!(result, "beta-1,beta-2,beta-3");
+
+        // Model-level and request-level anthropic-beta headers must merge additively.
+        let mut model_headers = HashMap::new();
+        model_headers.insert(
+            "Anthropic-Beta".to_string(),
+            "model-beta-1, beta-2".to_string(),
+        );
+        model.headers = Some(model_headers);
+        let merged = resolve_anthropic_beta_headers(&model, &options, false);
+        assert_eq!(merged, "model-beta-1,beta-2,beta-1,beta-3");
     }
 
     #[test]
@@ -3142,5 +3164,264 @@ event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,
             &mut refusal_events,
         );
         assert_eq!(refusal_state.output.stop_reason, StopReason::Error);
+    }
+
+    #[test]
+    fn claude_5_plus_uses_adaptive_thinking_and_maps_reasoning_level_to_effort() {
+        for id in ["claude-fable-5-2", "claude-opus-5-5", "claude-mythos-6-0"] {
+            let model = Model {
+                id: id.to_string(),
+                name: id.to_string(),
+                api: "anthropic-messages".to_string(),
+                provider: "anthropic".to_string(),
+                base_url: "https://api.anthropic.com/v1".to_string(),
+                reasoning: true,
+                input: vec!["text".to_string()],
+                cost: ModelCost::default(),
+                context_window: 1_000_000,
+                max_tokens: 128_000,
+                headers: None,
+                compat: None,
+                thinking_level_map: None,
+            };
+            let context = Context {
+                system_prompt: None,
+                messages: vec![Message::User(UserMessage {
+                    content: UserContent::Text("Solve".to_string()),
+                    timestamp: 0,
+                })],
+                tools: None,
+            };
+            let opts = StreamOptions {
+                reasoning: Some(ThinkingLevel::Xhigh),
+                ..Default::default()
+            };
+            let beta = resolve_anthropic_beta_headers(&model, &opts, false);
+            assert!(
+                !beta.contains("interleaved-thinking"),
+                "{id} must omit legacy interleaved-thinking beta: {beta}"
+            );
+
+            let req = build_anthropic_request(&model, &context, &opts, false);
+            assert_eq!(
+                req["thinking"],
+                serde_json::json!({ "type": "adaptive", "display": "summarized" }),
+                "{id} adaptive thinking payload"
+            );
+            assert_eq!(
+                req["output_config"],
+                serde_json::json!({ "effort": "xhigh" }),
+                "{id} must map ThinkingLevel::Xhigh to output_config.effort"
+            );
+
+            let req_off = build_anthropic_request(
+                &model,
+                &context,
+                &StreamOptions {
+                    reasoning: Some(ThinkingLevel::Off),
+                    ..Default::default()
+                },
+                false,
+            );
+            assert!(
+                req_off.get("thinking").is_none(),
+                "{id} must not emit thinking.type=disabled (HTTP 400): {req_off}"
+            );
+        }
+    }
+
+    #[test]
+    fn tool_use_preserves_prepopulated_input_when_no_input_json_delta_arrives() {
+        let model = test_model();
+        let mut state = AnthropicStreamState::new(&model);
+        let mut events = Vec::new();
+
+        for ev in [
+            SseEvent {
+                event: Some("content_block_start".to_string()),
+                data: serde_json::json!({
+                    "type": "content_block_start",
+                    "index": 0,
+                    "content_block": {
+                        "type": "tool_use",
+                        "id": "toolu_prepop",
+                        "name": "read",
+                        "input": { "path": "Cargo.toml", "limit": 20 }
+                    }
+                })
+                .to_string(),
+            },
+            SseEvent {
+                event: Some("content_block_stop".to_string()),
+                data: serde_json::json!({ "type": "content_block_stop", "index": 0 }).to_string(),
+            },
+        ] {
+            state.process_event_into(&ev, &mut events);
+        }
+
+        let end_tc = events
+            .iter()
+            .find_map(|e| match e {
+                AssistantMessageEvent::ToolCallEnd { tool_call, .. } => Some(tool_call),
+                _ => None,
+            })
+            .expect("ToolCallEnd emitted");
+        assert_eq!(end_tc.arguments.get("path").and_then(|v| v.as_str()), Some("Cargo.toml"));
+        assert_eq!(end_tc.arguments.get("limit").and_then(|v| v.as_i64()), Some(20));
+        assert_eq!(end_tc.arguments_error, None);
+
+        // Also verify finish_into (message_stop without explicit content_block_stop) preserves input.
+        let mut state_no_stop = AnthropicStreamState::new(&model);
+        let mut events_no_stop = Vec::new();
+        for ev in [
+            SseEvent {
+                event: Some("content_block_start".to_string()),
+                data: serde_json::json!({
+                    "type": "content_block_start",
+                    "index": 0,
+                    "content_block": {
+                        "type": "tool_use",
+                        "id": "toolu_prepop_nostop",
+                        "name": "read",
+                        "input": { "path": "Cargo.toml", "limit": 20 }
+                    }
+                })
+                .to_string(),
+            },
+            SseEvent {
+                event: Some("message_stop".to_string()),
+                data: serde_json::json!({ "type": "message_stop" }).to_string(),
+            },
+        ] {
+            state_no_stop.process_event_into(&ev, &mut events_no_stop);
+        }
+
+        let finish_tc = events_no_stop
+            .iter()
+            .find_map(|e| match e {
+                AssistantMessageEvent::ToolCallEnd { tool_call, .. } => Some(tool_call),
+                _ => None,
+            })
+            .expect("ToolCallEnd emitted on finish_into");
+        assert_eq!(
+            finish_tc.arguments.get("path").and_then(|v| v.as_str()),
+            Some("Cargo.toml"),
+            "finish_into must preserve pre-populated tool_use.input when no input_json_delta arrived"
+        );
+        assert_eq!(finish_tc.arguments.get("limit").and_then(|v| v.as_i64()), Some(20));
+        assert_eq!(finish_tc.arguments_error, None);
+    }
+
+    #[test]
+    fn adaptive_compat_off_omits_disabled_thinking_override_and_explicit_budget_expands_max_tokens() {
+        let mut model = test_model();
+        model.id = "claude-sonnet-4-5".to_string();
+        model.max_tokens = 64_000;
+        model.compat = Some(ModelCompat {
+            force_adaptive_thinking: Some(true),
+            ..Default::default()
+        });
+        let ctx = Context {
+            system_prompt: None,
+            messages: vec![Message::User(UserMessage {
+                content: UserContent::Text("hi".to_string()),
+                timestamp: 1,
+            })],
+            tools: None,
+        };
+        let req_off = build_anthropic_request(
+            &model,
+            &ctx,
+            &StreamOptions {
+                reasoning: Some(ThinkingLevel::Off),
+                ..Default::default()
+            },
+            false,
+        );
+        assert!(
+            req_off.get("thinking").is_none(),
+            "force_adaptive_thinking + Off must not emit thinking.type=disabled: {req_off}"
+        );
+
+        model.compat = None;
+        let req_budget = build_anthropic_request(
+            &model,
+            &ctx,
+            &StreamOptions {
+                max_tokens: Some(2048),
+                reasoning: Some(ThinkingLevel::Low),
+                thinking_budget_tokens: Some(16_384),
+                ..Default::default()
+            },
+            false,
+        );
+        assert_eq!(req_budget["max_tokens"], 2048 + 16_384);
+        assert_eq!(req_budget["thinking"]["budget_tokens"], 16_384);
+    }
+
+    #[test]
+    fn sse_error_event_with_non_json_payload_terminates_with_error() {
+        let model = test_model();
+        let mut state = AnthropicStreamState::new(&model);
+        let mut events = Vec::new();
+        state.process_event_into(
+            &SseEvent {
+                event: Some("error".to_string()),
+                data: "upstream gateway 502 bad gateway".to_string(),
+            },
+            &mut events,
+        );
+        assert_eq!(state.output.stop_reason, StopReason::Error);
+        assert!(
+            state
+                .output
+                .error_message
+                .as_deref()
+                .is_some_and(|m| m.contains("502")),
+            "expected error message to preserve raw error payload"
+        );
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, AssistantMessageEvent::Error { reason: StopReason::Error, .. })));
+    }
+
+    #[test]
+    fn omitted_thinking_under_floor_preserves_temperature_and_forced_adaptive_defaults_on() {
+        let mut model = test_model();
+        model.max_tokens = 1500;
+        model.reasoning = true;
+        let ctx = Context {
+            system_prompt: None,
+            messages: vec![Message::User(UserMessage {
+                content: UserContent::Text("Hello".to_string()),
+                timestamp: 1,
+            })],
+            tools: None,
+        };
+        let req = build_anthropic_request(
+            &model,
+            &ctx,
+            &StreamOptions {
+                max_tokens: Some(1500),
+                reasoning: Some(ThinkingLevel::Minimal),
+                temperature: Some(0.3),
+                ..Default::default()
+            },
+            false,
+        );
+        assert!(req.get("thinking").is_none());
+        assert_eq!(req["max_tokens"], 1500);
+        assert_eq!(req["temperature"], 0.3);
+
+        let mut adaptive_model = test_model();
+        adaptive_model.id = "claude-opus-5-5".to_string();
+        adaptive_model.reasoning = true;
+        adaptive_model.compat = Some(ModelCompat {
+            force_adaptive_thinking: Some(true),
+            ..Default::default()
+        });
+        let req_default =
+            build_anthropic_request(&adaptive_model, &ctx, &StreamOptions::default(), false);
+        assert_eq!(req_default["thinking"]["type"], "adaptive");
     }
 }

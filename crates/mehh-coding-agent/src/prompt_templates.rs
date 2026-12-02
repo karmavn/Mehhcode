@@ -29,8 +29,8 @@ pub fn parse_command_args(args_string: &str) -> Vec<String> {
         let c = chars[i];
 
         if let Some(q) = in_quote {
-            if c == '\\' && i + 1 < chars.len() && chars[i + 1] == q {
-                current.push(q);
+            if c == '\\' && i + 1 < chars.len() && (chars[i + 1] == q || chars[i + 1] == '\\') {
+                current.push(chars[i + 1]);
                 i += 2;
                 continue;
             } else if c == q {
@@ -38,7 +38,7 @@ pub fn parse_command_args(args_string: &str) -> Vec<String> {
             } else {
                 current.push(c);
             }
-        } else if (c == '"' || c == '\'') && !has_token {
+        } else if c == '"' || (c == '\'' && (!has_token || current.ends_with('='))) {
             in_quote = Some(c);
             has_token = true;
         } else if c.is_whitespace() {
@@ -102,6 +102,8 @@ pub fn substitute_args(content: &str, args: &[String]) -> String {
                             } else {
                                 result.push_str(joined);
                             }
+                            rest = after_close;
+                            continue;
                         }
                         _ => {
                             if let Ok(n) = target.parse::<usize>() {
@@ -110,13 +112,11 @@ pub fn substitute_args(content: &str, args: &[String]) -> String {
                                 } else {
                                     result.push_str(default_val);
                                 }
-                            } else {
-                                result.push_str(default_val);
+                                rest = after_close;
+                                continue;
                             }
                         }
                     }
-                    rest = after_close;
-                    continue;
                 } else if let Some(stripped) = inner.strip_prefix("@:") {
                     let mut split_it = stripped.split(':');
                     let first_part = split_it.next().unwrap_or("");
@@ -143,7 +143,7 @@ pub fn substitute_args(content: &str, args: &[String]) -> String {
                         rest = after_close;
                         continue;
                     }
-                } else if inner == "*" || inner == "ARGUMENTS" {
+                } else if inner == "*" || inner == "@" || inner == "ARGUMENTS" {
                     let joined = all_args_cache
                         .get_or_insert_with(|| args.join(" "))
                         .as_str();
@@ -161,7 +161,10 @@ pub fn substitute_args(content: &str, args: &[String]) -> String {
         }
 
         // Simple placeholders: $@, $ARGUMENTS, $1..$N
-        if let Some(after_kw) = after_dollar.strip_prefix("ARGUMENTS") {
+        if let Some(after_kw) = after_dollar
+            .strip_prefix("ARGUMENTS")
+            .filter(|after| !after.chars().next().is_some_and(|c| c.is_ascii_alphanumeric() || c == '_'))
+        {
             let joined = all_args_cache
                 .get_or_insert_with(|| args.join(" "))
                 .as_str();
@@ -472,5 +475,24 @@ mod tests {
 
         let loaded = load_prompt_templates_with_trust(dir.path(), true);
         assert!(!loaded.iter().any(|t| t.name == "escape"));
+    }
+
+    #[test]
+    fn parse_command_args_and_substitute_args_handle_midword_quotes_escaped_backslashes_and_defaults() {
+        assert_eq!(
+            parse_command_args(r#"--flag="a b" "C:\dir\\" tail"#),
+            vec!["--flag=a b", r"C:\dir\", "tail"]
+        );
+
+        let rendered = substitute_args(
+            "env=${FOO:-bar} all=${@} star=${*} wild=${*:-fallback}",
+            &["one".to_string(), "two".to_string()],
+        );
+        assert_eq!(rendered, "env=${FOO:-bar} all=one two star=one two wild=${*:-fallback}");
+
+        assert_eq!(
+            substitute_args("$ARGUMENTS_FOO and $ARGUMENTS", &["hi".to_string()]),
+            "$ARGUMENTS_FOO and hi"
+        );
     }
 }

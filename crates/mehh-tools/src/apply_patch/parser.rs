@@ -120,20 +120,21 @@ fn is_hunk_or_end_header(trimmed: &str) -> bool {
         || trimmed.starts_with("*** Update File:")
 }
 
-fn parse_at_header(trimmed: &str) -> Option<Option<String>> {
-    let rest = trimmed.strip_prefix("@@")?;
-    if rest.is_empty() {
+fn parse_at_header(line_trim_start: &str) -> Option<Option<String>> {
+    let rest = line_trim_start.strip_prefix("@@")?;
+    if rest.trim().is_empty() {
         return Some(None);
     }
     if !rest.starts_with(char::is_whitespace) {
         return None;
     }
-    let after_ws = rest.trim();
-    if after_ws.is_empty() {
+    let after_delim = rest.strip_prefix(' ').unwrap_or(rest).trim_end();
+    if after_delim.trim().is_empty() {
         return Some(None);
     }
     // Tolerate standard unified-diff `-l[,s] +l[,s] @@ [ctx]` headers emitted by Claude/Gemini.
-    if let Some(after_minus) = after_ws.strip_prefix('-') {
+    let trimmed_for_range = after_delim.trim_start();
+    if let Some(after_minus) = trimmed_for_range.strip_prefix('-') {
         if let Some(closing_idx) = after_minus.find("@@") {
             let range_part = after_minus[..closing_idx].trim();
             let looks_like_unified_range = !range_part.is_empty()
@@ -143,8 +144,9 @@ fn parse_at_header(trimmed: &str) -> Option<Option<String>> {
                         .all(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
                 });
             if looks_like_unified_range {
-                let ctx = after_minus[closing_idx + 2..].trim();
-                return Some(if ctx.is_empty() {
+                let raw_ctx = &after_minus[closing_idx + 2..];
+                let ctx = raw_ctx.strip_prefix(' ').unwrap_or(raw_ctx).trim_end();
+                return Some(if ctx.trim().is_empty() {
                     None
                 } else {
                     Some(ctx.to_string())
@@ -152,7 +154,7 @@ fn parse_at_header(trimmed: &str) -> Option<Option<String>> {
             }
         }
     }
-    Some(Some(after_ws.to_string()))
+    Some(Some(after_delim.to_string()))
 }
 
 fn finalize_chunk(chunk: UpdateChunk, path: &str) -> Result<UpdateChunk, String> {
@@ -269,7 +271,10 @@ pub fn parse_patch(input: &str) -> Result<Vec<PatchHunk>, String> {
                 }
                 if t.is_empty() {
                     let mut peek = i + 1;
-                    while peek < end && lines[peek].trim().is_empty() {
+                    while peek < end
+                        && !lines[peek].starts_with(' ')
+                        && lines[peek].trim().is_empty()
+                    {
                         peek += 1;
                     }
                     if peek < end && is_hunk_or_end_header(lines[peek].trim()) {
@@ -393,7 +398,7 @@ pub fn parse_patch(input: &str) -> Result<Vec<PatchHunk>, String> {
                     continue;
                 }
 
-                if let Some(ctx) = parse_at_header(t) {
+                if let Some(ctx) = parse_at_header(line.trim_start()) {
                     if let Some(prev) = cur_chunk.take() {
                         chunks.push(finalize_chunk(prev, &path)?);
                     }
@@ -412,7 +417,10 @@ pub fn parse_patch(input: &str) -> Result<Vec<PatchHunk>, String> {
 
                 if t.is_empty() {
                     let mut peek = i + 1;
-                    while peek < end && lines[peek].trim().is_empty() {
+                    while peek < end
+                        && !lines[peek].starts_with(' ')
+                        && lines[peek].trim().is_empty()
+                    {
                         peek += 1;
                     }
                     if cur_chunk.is_none()
@@ -851,5 +859,53 @@ mod tests {
                 "expected error for malformed patch: {case:?}"
             );
         }
+    }
+
+    #[test]
+    fn parse_patch_preserves_explicit_space_keep_blank_line_before_hunk() {
+        let patch = concat!(
+            "*** Begin Patch\n",
+            "*** Update File: a.rs\n",
+            "@@ fn first\n",
+            "-old\n",
+            "+new\n",
+            "\n",
+            "  \n",
+            "@@ fn second\n",
+            "-x\n",
+            "+y\n",
+            "*** Update File: b.rs\n",
+            "\n",
+            "  \n",
+            "+z\n",
+            "*** End Patch\n",
+        );
+        let hunks = parse_patch(patch).unwrap();
+        let PatchHunk::UpdateFile { chunks, .. } = &hunks[0] else {
+            panic!("expected UpdateFile");
+        };
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(
+            chunks[0].ops,
+            vec![
+                ChunkLineOp::Remove("old".to_string()),
+                ChunkLineOp::Add("new".to_string()),
+                ChunkLineOp::Keep(String::new()),
+                ChunkLineOp::Keep(" ".to_string()),
+            ]
+        );
+        let PatchHunk::UpdateFile {
+            chunks: b_chunks, ..
+        } = &hunks[1]
+        else {
+            panic!("expected UpdateFile");
+        };
+        assert_eq!(
+            b_chunks[0].ops,
+            vec![
+                ChunkLineOp::Keep(" ".to_string()),
+                ChunkLineOp::Add("z".to_string()),
+            ]
+        );
     }
 }

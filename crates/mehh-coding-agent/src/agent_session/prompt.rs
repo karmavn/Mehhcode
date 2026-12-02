@@ -10,41 +10,106 @@ use super::{
 };
 
 use crate::todo::{
-    read_bounded_moim, strip_moim_text, CLEARED_CHECKLIST_BLOCK, MOIM_END, MOIM_START,
+    is_generated_checklist_block, read_bounded_moim, strip_generated_moim_text,
+    trailing_closed_moim_span, trailing_generated_moim_spans, CLEARED_CHECKLIST_BLOCK,
 };
 
-/// Replaces a previously injected MOIM block in place, or appends it once,
-/// removing any duplicate MOIM blocks from the same string.
-fn replace_moim_text(text: &mut String, block: &str) {
-    if let Some(start) = text.find(MOIM_START) {
-        if let Some(rel_end) = text[start..].find(MOIM_END) {
-            let end = start + rel_end + MOIM_END.len();
-            text.replace_range(start..end, block);
-            let tail_start = start + block.len();
-            if tail_start < text.len() {
-                let mut tail = text[tail_start..].to_string();
-                if strip_moim_text(&mut tail) {
-                    text.replace_range(tail_start.., &tail);
+struct TrackedUserTail {
+    timestamp: i64,
+    base_content: UserContent,
+    injected_block: Option<String>,
+}
+
+impl TrackedUserTail {
+    fn matches_message(&self, u: &UserMessage) -> bool {
+        if u.timestamp != self.timestamp {
+            return false;
+        }
+        match (&self.base_content, &u.content, self.injected_block.as_deref()) {
+            (UserContent::Text(base), UserContent::Text(cur), None) => cur == base,
+            (UserContent::Text(base), UserContent::Text(cur), Some(blk)) => {
+                if base.is_empty() {
+                    cur == blk
+                } else {
+                    cur.len() == base.len() + 2 + blk.len()
+                        && cur.starts_with(base.as_str())
+                        && cur[base.len()..].starts_with("\n\n")
+                        && cur.ends_with(blk)
                 }
             }
-            return;
+            (UserContent::Blocks(base), UserContent::Blocks(cur), None) => cur == base,
+            (UserContent::Blocks(base), UserContent::Blocks(cur), Some(blk)) => {
+                cur.len() == base.len() + 1
+                    && cur[..base.len()] == base[..]
+                    && matches!(
+                        cur.last(),
+                        Some(mehh_ai::UserContentBlock::Text(t))
+                            if t.text.strip_prefix("\n\n") == Some(blk)
+                                && t.text_signature.is_none()
+                    )
+            }
+            _ => false,
         }
     }
+
+    fn build_content(&self, block: Option<&str>) -> UserContent {
+        let mut content = self.base_content.clone();
+        if let Some(blk) = block {
+            match content {
+                UserContent::Text(ref mut t) => append_moim_text(t, blk),
+                UserContent::Blocks(ref mut blocks) => {
+                    blocks.push(mehh_ai::UserContentBlock::Text(mehh_ai::TextContent {
+                        text: format!("\n\n{blk}"),
+                        text_signature: None,
+                    }));
+                }
+            }
+        }
+        content
+    }
+}
+
+fn append_moim_text(text: &mut String, block: &str) {
     if !text.is_empty() {
         text.push_str("\n\n");
     }
     text.push_str(block);
 }
 
-/// Strips all MOIM blocks from a `UserMessage`. Returns whether the message changed.
-fn strip_moim_from_user_message(u: &mut UserMessage) -> bool {
+fn append_moim_in_user_message(u: &mut UserMessage, block: &str) {
     match u.content {
-        UserContent::Text(ref mut t) => strip_moim_text(t),
+        UserContent::Text(ref mut t) => append_moim_text(t, block),
+        UserContent::Blocks(ref mut blocks) => {
+            blocks.push(mehh_ai::UserContentBlock::Text(mehh_ai::TextContent {
+                text: format!("\n\n{block}"),
+                text_signature: None,
+            }));
+        }
+    }
+}
+
+/// Replaces trailing system-generated MOIM block(s) in place, or appends once,
+/// without touching literal `<working_checklist>` text or user-pasted blocks.
+fn replace_moim_text(text: &mut String, block: &str) {
+    let spans = trailing_generated_moim_spans(text);
+    if spans.is_empty() {
+        append_moim_text(text, block);
+        return;
+    }
+    let first_start = spans[0].0;
+    let last_end = spans[spans.len() - 1].1;
+    text.replace_range(first_start..last_end, block);
+}
+
+/// Strips trailing system-generated MOIM blocks from a `UserMessage`. Returns whether the message changed.
+fn strip_generated_moim_from_user_message(u: &mut UserMessage) -> bool {
+    match u.content {
+        UserContent::Text(ref mut t) => strip_generated_moim_text(t),
         UserContent::Blocks(ref mut blocks) => {
             let mut changed = false;
             blocks.retain_mut(|b| {
                 if let mehh_ai::UserContentBlock::Text(t) = b {
-                    if strip_moim_text(&mut t.text) {
+                    if strip_generated_moim_text(&mut t.text) {
                         changed = true;
                         return !t.text.trim().is_empty();
                     }
@@ -56,26 +121,60 @@ fn strip_moim_from_user_message(u: &mut UserMessage) -> bool {
     }
 }
 
+/// Inspects the trailing system-generated MOIM spans of `u`, returning
+/// `(total_trailing_span_count, single_trailing_block_text)`.
+fn trailing_moim_summary_in_user_message(u: &UserMessage) -> (usize, Option<&str>) {
+    match &u.content {
+        UserContent::Text(t) => {
+            let spans = trailing_generated_moim_spans(t);
+            let single = if spans.len() == 1 {
+                Some(&t[spans[0].0..spans[0].1])
+            } else {
+                None
+            };
+            (spans.len(), single)
+        }
+        UserContent::Blocks(blocks) => {
+            let mut total = 0usize;
+            let mut single: Option<&str> = None;
+            for b in blocks.iter().rev() {
+                if let mehh_ai::UserContentBlock::Text(t) = b {
+                    let spans = trailing_generated_moim_spans(&t.text);
+                    if !spans.is_empty() {
+                        total += spans.len();
+                        if total == 1 {
+                            single = Some(&t.text[spans[0].0..spans[0].1]);
+                        } else {
+                            single = None;
+                        }
+                    }
+                    if !t.text.trim().is_empty() {
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            }
+            (total, single)
+        }
+    }
+}
+
 fn replace_moim_in_user_message(u: &mut UserMessage, block: &str) {
     match u.content {
         UserContent::Text(ref mut t) => replace_moim_text(t, block),
         UserContent::Blocks(ref mut blocks) => {
-            let mut replaced = false;
-            blocks.retain_mut(|b| {
-                let mehh_ai::UserContentBlock::Text(t) = b else {
-                    return true;
-                };
-                if !replaced && t.text.contains(MOIM_START) {
-                    replace_moim_text(&mut t.text, block);
-                    replaced = true;
-                    return true;
+            let target_idx = blocks.iter().rposition(|b| match b {
+                mehh_ai::UserContentBlock::Text(t) => {
+                    !trailing_generated_moim_spans(&t.text).is_empty()
                 }
-                if replaced && strip_moim_text(&mut t.text) {
-                    return !t.text.trim().is_empty();
-                }
-                true
+                _ => false,
             });
-            if !replaced {
+            if let Some(idx) = target_idx {
+                if let Some(mehh_ai::UserContentBlock::Text(t)) = blocks.get_mut(idx) {
+                    replace_moim_text(&mut t.text, block);
+                }
+            } else {
                 blocks.push(mehh_ai::UserContentBlock::Text(mehh_ai::TextContent {
                     text: format!("\n\n{block}"),
                     text_signature: None,
@@ -125,14 +224,9 @@ fn is_non_empty_user_content(content: &UserContent) -> bool {
 }
 
 fn last_working_checklist_in_str(text: &str) -> Option<&str> {
-    let mut search_end = text.len();
-    while let Some(end_pos) = text[..search_end].rfind(MOIM_END) {
-        if let Some(start_pos) = text[..end_pos].rfind(MOIM_START) {
-            return Some(&text[start_pos..end_pos + MOIM_END.len()]);
-        }
-        search_end = end_pos;
-    }
-    None
+    trailing_closed_moim_span(text)
+        .map(|(s, e)| &text[s..e])
+        .filter(|b| is_generated_checklist_block(b))
 }
 
 fn last_working_checklist_in_messages(messages: &[Message]) -> Option<&str> {
@@ -199,12 +293,15 @@ impl AgentSession {
         let history = self.session.build_context_messages();
         let has_input = is_non_empty_user_content(&expanded_content);
 
+        let user_ts = now_ms();
+        let base_user_content = has_input.then(|| expanded_content.clone());
         let mut user_msg = Message::User(UserMessage {
             content: expanded_content,
-            timestamp: now_ms(),
+            timestamp: user_ts,
         });
 
         let mut initial_moim_file_hash = None;
+        let mut initial_injected_block: Option<String> = None;
         if has_input {
             let moim_raw = self.trusted.then(|| read_bounded_moim(&self.cwd)).flatten();
             if let Ok(guard) = self.todo_state.try_read() {
@@ -216,12 +313,18 @@ impl AgentSession {
                 {
                     if prev_block != Some(desired) {
                         if let Message::User(ref mut u) = user_msg {
-                            replace_moim_in_user_message(u, desired);
+                            append_moim_in_user_message(u, desired);
+                            initial_injected_block = Some(desired.to_string());
                         }
                     }
                 }
             }
         }
+        let initial_tracked_tail = base_user_content.map(|base_content| TrackedUserTail {
+            timestamp: user_ts,
+            base_content,
+            injected_block: initial_injected_block,
+        });
 
         let cancel = CancellationToken::new();
         {
@@ -251,13 +354,7 @@ impl AgentSession {
             if mgr.should_use_worker() {
                 config.model = mgr.active_model();
                 config.provider = mgr.active_provider();
-                config.stream_options.api_key = mgr.active_api_key().or_else(|| {
-                    if config.model.provider.eq_ignore_ascii_case(&self.model.provider) {
-                        self.api_key.clone()
-                    } else {
-                        None
-                    }
-                });
+                config.stream_options.api_key = mgr.active_api_key();
             }
         }
         let (effective_reasoning, send_explicit_off) = normalize_thinking_for_model(
@@ -347,12 +444,14 @@ impl AgentSession {
         let session_trusted = self.trusted;
         let last_moim_file_hash = Arc::new(std::sync::Mutex::new(initial_moim_file_hash));
         let checked_post_compaction = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let tracked_user_tail = Arc::new(std::sync::Mutex::new(initial_tracked_tail));
 
         config.prepare_request = Some(Arc::new(move |req_ctx, _cancel| {
             let todo_state = todo_state.clone();
             let session_cwd = session_cwd_moim.clone();
             let last_moim_file_hash = last_moim_file_hash.clone();
             let checked_post_compaction = checked_post_compaction.clone();
+            let tracked_user_tail = tracked_user_tail.clone();
 
             Box::pin(async move {
                 let moim_raw = session_trusted
@@ -404,31 +503,79 @@ impl AgentSession {
                             }
                         }
                     }
-                    Some(Message::User(_)) => {
+                    Some(Message::User(tail_user)) => {
                         *mehh_ai::lock_recover(&last_moim_file_hash) =
                             moim_file_opt.as_ref().map(|(_, h)| *h);
                         let len = ctx.messages.len();
                         let prev_block =
                             last_working_checklist_in_messages(&ctx.messages[..len - 1])
                                 .map(str::to_string);
-                        let tail_has_moim = last_working_checklist_in_messages(
-                            std::slice::from_ref(&ctx.messages[len - 1]),
-                        )
-                        .is_some();
-                        if let Some(desired) =
-                            desired_checklist_block(block_opt.as_deref(), prev_block.as_deref())
-                        {
-                            if tail_has_moim || prev_block.as_deref() != Some(desired) {
-                                let messages = Arc::make_mut(&mut ctx.messages);
-                                if let Some(Message::User(ref mut u)) = messages.get_mut(len - 1) {
-                                    replace_moim_in_user_message(u, desired);
-                                    changed = true;
+                        let desired =
+                            desired_checklist_block(block_opt.as_deref(), prev_block.as_deref());
+
+                        let mut tracked_guard = mehh_ai::lock_recover(&tracked_user_tail);
+                        let matches_tracked = tracked_guard
+                            .as_ref()
+                            .is_some_and(|t| t.matches_message(tail_user));
+
+                        if matches_tracked {
+                            let cur_injected = tracked_guard
+                                .as_ref()
+                                .and_then(|t| t.injected_block.as_deref());
+                            let target_injected =
+                                desired.filter(|d| prev_block.as_deref() != Some(*d));
+                            if cur_injected != target_injected {
+                                if let Some(tracked) = tracked_guard.as_mut() {
+                                    let next_content = tracked.build_content(target_injected);
+                                    tracked.injected_block = target_injected.map(str::to_string);
+                                    drop(tracked_guard);
+                                    let messages = Arc::make_mut(&mut ctx.messages);
+                                    if let Some(Message::User(ref mut u)) = messages.get_mut(len - 1)
+                                    {
+                                        u.content = next_content;
+                                        changed = true;
+                                    }
                                 }
                             }
-                        } else if tail_has_moim {
-                            let messages = Arc::make_mut(&mut ctx.messages);
-                            if let Some(Message::User(ref mut u)) = messages.get_mut(len - 1) {
-                                changed |= strip_moim_from_user_message(u);
+                        } else {
+                            drop(tracked_guard);
+                            let (tail_span_count, tail_single_block) =
+                                trailing_moim_summary_in_user_message(tail_user);
+                            let already_exact = match desired {
+                                Some(d) => tail_span_count == 1 && tail_single_block == Some(d),
+                                None => tail_span_count == 0,
+                            };
+                            if !already_exact {
+                                if let Some(d) = desired {
+                                    if tail_span_count > 0 || prev_block.as_deref() != Some(d) {
+                                        let messages = Arc::make_mut(&mut ctx.messages);
+                                        if let Some(Message::User(ref mut u)) =
+                                            messages.get_mut(len - 1)
+                                        {
+                                            if tail_span_count == 0 {
+                                                let base_content = u.content.clone();
+                                                let timestamp = u.timestamp;
+                                                append_moim_in_user_message(u, d);
+                                                *mehh_ai::lock_recover(&tracked_user_tail) =
+                                                    Some(TrackedUserTail {
+                                                        timestamp,
+                                                        base_content,
+                                                        injected_block: Some(d.to_string()),
+                                                    });
+                                            } else {
+                                                replace_moim_in_user_message(u, d);
+                                            }
+                                            changed = true;
+                                        }
+                                    }
+                                } else if tail_span_count > 0 {
+                                    let messages = Arc::make_mut(&mut ctx.messages);
+                                    if let Some(Message::User(ref mut u)) =
+                                        messages.get_mut(len - 1)
+                                    {
+                                        changed |= strip_generated_moim_from_user_message(u);
+                                    }
+                                }
                             }
                         }
                     }
@@ -526,11 +673,139 @@ impl AgentSession {
 
     /// Appends new messages from an agent turn to the session manager.
     pub fn finish_prompt(&mut self, new_messages: &[Message]) -> Result<()> {
+        *mehh_ai::lock_recover(&self.active_cancel) = None;
         self.session
             .append_entries(new_messages.iter().cloned().map(|message| {
                 crate::session::SessionEntryKind::Message { message }
             }))?;
         Ok(())
+    }
+
+    fn persist_working_checklist_after_compaction_with_block(&mut self, block: &str) -> Result<()> {
+        let active = self.session.active_path_entries();
+        let Some(compact_pos) = active
+            .iter()
+            .rposition(|e| matches!(e.kind, crate::session::SessionEntryKind::Compaction { .. }))
+        else {
+            return Ok(());
+        };
+        let crate::session::SessionEntryKind::Compaction {
+            first_kept_entry_id,
+            ..
+        } = &active[compact_pos].kind
+        else {
+            return Ok(());
+        };
+        let Some(first_kept_pos) = active[..compact_pos]
+            .iter()
+            .position(|e| e.id == *first_kept_entry_id)
+        else {
+            return Ok(());
+        };
+
+        let mut edits: std::collections::HashMap<
+            &str,
+            &Option<crate::session::ContextEditReplacement>,
+        > = std::collections::HashMap::new();
+        for entry in &active {
+            if let crate::session::SessionEntryKind::ContextEdit {
+                target_id,
+                replacement,
+            } = &entry.kind
+            {
+                edits.insert(target_id.as_str(), replacement);
+            }
+        }
+
+        let mut target_edit: Option<(String, crate::session::ContextEditableContent)> = None;
+        for entry in active[first_kept_pos..compact_pos].iter().rev() {
+            if edits.get(entry.id.as_str()).is_some_and(|rep| rep.is_none()) {
+                continue;
+            }
+            let existing_rep = edits.get(entry.id.as_str()).and_then(|rep| rep.as_ref());
+            if let crate::session::SessionEntryKind::Message { message } = &entry.kind {
+                match message {
+                    Message::ToolResult(tr) => {
+                        let mut updated = tr.clone();
+                        if let Some(rep) = existing_rep {
+                            updated.content = rep.content.to_tool_result_content();
+                        }
+                        append_text_to_tool_result(&mut updated, block);
+                        target_edit = Some((
+                            entry.id.clone(),
+                            crate::session::ContextEditableContent::ToolResult(updated.content),
+                        ));
+                        break;
+                    }
+                    Message::User(u) => {
+                        let mut updated = u.clone();
+                        if let Some(rep) = existing_rep {
+                            updated.content = rep.content.to_user_content();
+                        }
+                        replace_moim_in_user_message(&mut updated, block);
+                        let content = match updated.content {
+                            UserContent::Text(s) => {
+                                crate::session::ContextEditableContent::Text(s)
+                            }
+                            UserContent::Blocks(blocks) => {
+                                crate::session::ContextEditableContent::User(blocks)
+                            }
+                        };
+                        target_edit = Some((entry.id.clone(), content));
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        if let Some((target_id, content)) = target_edit {
+            self.session.append_context_edit(
+                target_id,
+                Some(crate::session::ContextEditReplacement { content }),
+            )?;
+        }
+        Ok(())
+    }
+
+    fn needs_post_compaction_working_checklist(&self) -> bool {
+        let history = self.session.build_context_messages();
+        last_working_checklist_in_messages(&history).is_none()
+    }
+
+    /// Persists the active `<working_checklist>` via a `ContextEdit` on the latest kept
+    /// `ToolResult` or `User` message when a post-compaction history dropped all prior checklists.
+    pub fn persist_working_checklist_after_compaction(&mut self) -> Result<()> {
+        if !self.needs_post_compaction_working_checklist() {
+            return Ok(());
+        }
+        let moim_raw = self.trusted.then(|| read_bounded_moim(&self.cwd)).flatten();
+        let Some(block) = self
+            .todo_state
+            .try_read()
+            .ok()
+            .and_then(|g| g.format_blocks_from_moim(moim_raw.as_deref()).0)
+        else {
+            return Ok(());
+        };
+        self.persist_working_checklist_after_compaction_with_block(&block)
+    }
+
+    /// Async counterpart to `persist_working_checklist_after_compaction` that awaits `todo_state`
+    /// instead of skipping under read-lock contention.
+    pub async fn persist_working_checklist_after_compaction_async(&mut self) -> Result<()> {
+        if !self.needs_post_compaction_working_checklist() {
+            return Ok(());
+        }
+        let moim_raw = self.trusted.then(|| read_bounded_moim(&self.cwd)).flatten();
+        let block = {
+            let guard = self.todo_state.read().await;
+            guard.format_blocks_from_moim(moim_raw.as_deref()).0
+        };
+        let Some(block) = block else {
+            return Ok(());
+        };
+        self.persist_working_checklist_after_compaction_with_block(&block)
     }
 
     /// Sends user content through the agent loop, expanding skills or prompt templates,
@@ -541,6 +816,7 @@ impl AgentSession {
         content: UserContent,
         on_event: Option<Arc<dyn Fn(AgentEvent) + Send + Sync>>,
     ) -> Result<Vec<Message>> {
+        self.pending_warnings.clear();
         let (pre_cancel, mut cancel_guard) =
             ActiveCancelGuard::install_fresh(self.active_cancel.clone());
 
@@ -553,24 +829,34 @@ impl AgentSession {
             anyhow::bail!("Operation aborted");
         }
 
-        self.run_proactive_compaction().await;
+        let compaction_warning = self.run_proactive_compaction().await;
         if pre_cancel.is_cancelled() {
             anyhow::bail!("Operation aborted");
         }
+        if let Some(warning) = compaction_warning {
+            self.pending_warnings.push(warning);
+        }
 
         let (user_msg, history, config) = self.prepare_prompt_content(content.clone());
-        cancel_guard.set_token(config.cancel.clone());
+        let turn_cancel = config.cancel.clone();
+        cancel_guard.set_token(turn_cancel.clone());
         let new_messages = run_agent_loop(vec![user_msg], history, config, on_event.clone()).await;
-        cancel_guard.disarm_and_clear();
 
         if self.is_overflow_turn(&new_messages) {
+            if pre_cancel.is_cancelled() || turn_cancel.is_cancelled() {
+                anyhow::bail!("Operation aborted");
+            }
             if can_retry_overflow_from_scratch(&new_messages) {
                 // Case A: Clean turn-0 overflow (only initial User + overflow Assistant) -> safe to compact & retry prompt.
                 match self.try_overflow_compaction().await {
                     Ok(true) => {
+                        if pre_cancel.is_cancelled() || turn_cancel.is_cancelled() {
+                            anyhow::bail!("Operation aborted");
+                        }
                         let (retry_user, retry_history, retry_config) =
                             self.prepare_prompt_content(content);
-                        cancel_guard.set_token(retry_config.cancel.clone());
+                        let retry_cancel = retry_config.cancel.clone();
+                        cancel_guard.set_token(retry_cancel);
                         let retry_messages =
                             run_agent_loop(vec![retry_user], retry_history, retry_config, on_event)
                                 .await;
@@ -583,6 +869,9 @@ impl AgentSession {
                         // The overflow turn must not be persisted: it is only a
                         // trigger for compaction, and retry deliberately avoids
                         // saving it. Surface the failure instead of swallowing it.
+                        if e.to_string().to_lowercase().contains("aborted") {
+                            return Err(e);
+                        }
                         return Err(e).context("Overflow auto-compaction failed");
                     }
                 }
@@ -596,9 +885,13 @@ impl AgentSession {
                 self.finish_prompt(prefix)?;
                 match self.try_overflow_compaction().await {
                     Ok(true) => {
+                        if pre_cancel.is_cancelled() || turn_cancel.is_cancelled() {
+                            anyhow::bail!("Operation aborted");
+                        }
                         let (_, retry_history, retry_config) =
                             self.prepare_prompt_content(UserContent::Text(String::new()));
-                        cancel_guard.set_token(retry_config.cancel.clone());
+                        let retry_cancel = retry_config.cancel.clone();
+                        cancel_guard.set_token(retry_cancel);
                         let continuation =
                             run_agent_loop(Vec::new(), retry_history, retry_config, on_event)
                                 .await;
@@ -609,14 +902,21 @@ impl AgentSession {
                         return Ok(combined);
                     }
                     Ok(false) => {
+                        cancel_guard.disarm_and_clear();
                         self.finish_prompt(&new_messages[new_messages.len() - 1..])?;
                         return Ok(new_messages);
                     }
-                    Err(e) => return Err(e).context("Overflow auto-compaction failed"),
+                    Err(e) => {
+                        if e.to_string().to_lowercase().contains("aborted") {
+                            return Err(e);
+                        }
+                        return Err(e).context("Overflow auto-compaction failed");
+                    }
                 }
             }
         }
 
+        cancel_guard.disarm_and_clear();
         self.finish_prompt(&new_messages)?;
         Ok(new_messages)
     }

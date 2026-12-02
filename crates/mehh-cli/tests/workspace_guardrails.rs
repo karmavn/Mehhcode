@@ -353,10 +353,10 @@ fn blank_comments_and_literals(src: &str) -> Vec<u8> {
             None
         };
         if let Some(q) = char_quote {
-            if q + 2 < n && bytes[q + 1] == b'\\' {
+            if q + 3 < n && bytes[q + 1] == b'\\' {
                 let limit = (q + 16).min(n);
                 let mut close = None;
-                let mut k = q + 2;
+                let mut k = q + 3;
                 while k < limit && bytes[k] != b'\n' {
                     if bytes[k] == b'\'' {
                         close = Some(k);
@@ -598,6 +598,40 @@ fn find_annotated_node_end(buf: &[u8], cursor: usize) -> usize {
     n
 }
 
+fn is_cfg_all_body_test(inner: &str) -> bool {
+    let matches_test = |item: &str| {
+        item == "test"
+            || item
+                .strip_prefix("all(")
+                .and_then(|s| s.strip_suffix(')'))
+                .is_some_and(is_cfg_all_body_test)
+    };
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (idx, b) in inner.bytes().enumerate() {
+        match b {
+            b'(' => depth += 1,
+            b')' => depth = depth.saturating_sub(1),
+            b',' if depth == 0 => {
+                if matches_test(&inner[start..idx]) {
+                    return true;
+                }
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    matches_test(&inner[start..])
+}
+
+fn is_cfg_test_attr(compact: &str) -> bool {
+    compact == "cfg(test)"
+        || compact
+            .strip_prefix("cfg(all(")
+            .and_then(|s| s.strip_suffix("))"))
+            .is_some_and(is_cfg_all_body_test)
+}
+
 fn strip_non_code_and_cfg_test(src: &str) -> String {
     let mut buf = blank_comments_and_literals(src);
     let n = buf.len();
@@ -606,7 +640,7 @@ fn strip_non_code_and_cfg_test(src: &str) -> String {
     while i < n {
         if buf[i] == b'#' {
             if let Some((mut cursor, compact)) = parse_outer_attr_end(&buf, i) {
-                if compact == "cfg(test)" {
+                if is_cfg_test_attr(&compact) {
                     // Consume any chained outer attributes on the same annotated target.
                     loop {
                         let ws = skip_ws(&buf, cursor);
@@ -1172,5 +1206,44 @@ pub fn on_key(k: KeyCode, m: KeyModifiers) -> bool {
             bad_handler
         ),
         Vec::<String>::new()
+    );
+}
+
+#[test]
+fn guardrails_handle_escaped_quote_char_literal_and_cfg_all_test() {
+    let char_and_client = r#"
+const CHARS: [char; 2] = ['\'', '"'];
+pub fn f() { let _ = reqwest::Client::new(); }
+"#;
+    let stripped = strip_non_code_and_cfg_test(char_and_client);
+    assert!(
+        stripped.contains("reqwest::Client::new()"),
+        "escaped char literal '\\'' must not corrupt subsequent quote scanning: {stripped}"
+    );
+
+    let cfg_all_test = r#"
+#[cfg(all(test, unix))]
+fn helper() { let _ = reqwest::Client::new(); }
+#[cfg(all(unix, test))]
+fn helper2() { let _ = reqwest::Client::new(); }
+"#;
+    assert_eq!(
+        find_unhardened_http_client_violations("crates/mehh-mcp/src/client.rs", cfg_all_test),
+        Vec::<String>::new(),
+        "#[cfg(all(test, ...))] items must be excluded as test-only code"
+    );
+
+    let cfg_not_and_any = r#"
+#[cfg(not(test))]
+fn prod1() { let _ = reqwest::Client::new(); }
+#[cfg(any(test, feature = "x"))]
+fn prod2() { let _ = reqwest::Client::new(); }
+"#;
+    let violations =
+        find_unhardened_http_client_violations("crates/mehh-mcp/src/client.rs", cfg_not_and_any);
+    assert_eq!(
+        violations.len(),
+        2,
+        "cfg(not(test)) and cfg(any(test, ...)) still run in non-test builds and must be checked: {violations:?}"
     );
 }

@@ -11,7 +11,7 @@ use crate::policy::NetworkMode;
 use crate::prepare::{PreparedSandbox, SandboxPlan};
 
 #[cfg(any(target_os = "linux", test))]
-pub(crate) const CONTAINER_PROXY_SOCKET_PATH: &str = "/tmp/.mehh-proxy.sock";
+pub(crate) const CONTAINER_PROXY_SOCKET_PATH: &str = "/run/mehh-sandbox/proxy.sock";
 
 #[cfg(target_os = "linux")]
 pub(crate) fn find_in_path(binary: &str) -> Option<PathBuf> {
@@ -42,6 +42,11 @@ pub(crate) fn linux_wrapper_args(plan: &SandboxPlan, prepared: &PreparedSandbox)
     let writable_cwd = cwd_access(plan.policy) == CwdAccess::Writable;
     let net_mode = plan.effective_network_mode();
     let cwd_is_tmp = prepared.cwd() == Path::new("/tmp");
+    let extra_has_tmp = writable_cwd
+        && prepared
+            .extra_writable_roots()
+            .iter()
+            .any(|r| r == Path::new("/tmp"));
     let mut args = vec![
         "--new-session".to_string(),
         "--die-with-parent".to_string(),
@@ -61,24 +66,38 @@ pub(crate) fn linux_wrapper_args(plan: &SandboxPlan, prepared: &PreparedSandbox)
     args.push("/dev".to_string());
     args.push("--proc".to_string());
     args.push("/proc".to_string());
-    if writable_cwd || net_mode == NetworkMode::Allowlist || cwd_is_tmp {
+    if (writable_cwd || net_mode == NetworkMode::Allowlist) && !cwd_is_tmp && !extra_has_tmp {
         args.push("--tmpfs".to_string());
         args.push("/tmp".to_string());
     }
-    if !cwd_is_tmp {
-        let cwd = prepared.cwd().to_string_lossy().into_owned();
-        let cwd_bind = if writable_cwd {
-            "--bind"
-        } else {
-            "--ro-bind"
-        };
-        args.push(cwd_bind.to_string());
-        args.push(cwd.clone());
-        args.push(cwd);
+    let cwd_is_run = prepared.cwd() == Path::new("/run");
+    let extra_has_run = writable_cwd
+        && prepared
+            .extra_writable_roots()
+            .iter()
+            .any(|r| r == Path::new("/run"));
+    if net_mode == NetworkMode::Allowlist
+        && plan.proxy_uds_path.is_some()
+        && plan.bridge_exe.is_some()
+        && !cwd_is_run
+        && !extra_has_run
+    {
+        // `/run` must be writable before creating `/run/mehh-sandbox` under `--ro-bind / /`.
+        args.push("--tmpfs".to_string());
+        args.push("/run".to_string());
     }
+    let cwd = prepared.cwd().to_string_lossy().into_owned();
+    let cwd_bind = if writable_cwd {
+        "--bind"
+    } else {
+        "--ro-bind"
+    };
+    args.push(cwd_bind.to_string());
+    args.push(cwd.clone());
+    args.push(cwd);
     if writable_cwd {
         for root in prepared.extra_writable_roots() {
-            if root == Path::new("/tmp") || root == prepared.cwd() {
+            if root == prepared.cwd() {
                 continue;
             }
             let rendered = root.to_string_lossy().into_owned();
@@ -117,6 +136,10 @@ pub(crate) fn linux_wrapper_args(plan: &SandboxPlan, prepared: &PreparedSandbox)
     if net_mode == NetworkMode::Allowlist {
         if let (Some(uds), Some(bridge)) = (&plan.proxy_uds_path, &plan.bridge_exe) {
             let uds_str = uds.to_string_lossy().into_owned();
+            // Mount the proxy socket in an isolated tmpfs directory independent of `/tmp`,
+            // so `cwd == /tmp` in ReadOnly or WorkspaceWrite never fails (`EROFS`) or touches host `/tmp`.
+            args.push("--tmpfs".to_string());
+            args.push("/run/mehh-sandbox".to_string());
             args.push("--bind".to_string());
             args.push(uds_str);
             args.push(CONTAINER_PROXY_SOCKET_PATH.to_string());

@@ -122,65 +122,89 @@ impl AgentSession {
         let live_tools = codemode.tools_handle();
         let intercept_audit = audit_log.clone();
         let intercept_sb = sandbox_config.clone();
-        let interceptor: mehh_codemode::ToolCallInterceptor = Arc::new(move |name, args| {
-            let inspection_mgr = inspection_mgr.clone();
-            let approval_slot = approval_slot.clone();
-            let session_cwd = session_cwd.clone();
-            let active_cancel_slot = active_cancel_slot.clone();
-            let live_tools = live_tools.clone();
-            let intercept_audit = intercept_audit.clone();
-            let intercept_sb = intercept_sb.clone();
-            let name_str = name.to_string();
-            let args_map = args.clone();
-            Box::pin(async move {
-                let is_read_only = live_tools
-                    .read()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .iter()
-                    .find(|t| t.name() == name_str)
-                    .and_then(|t| t.is_safe_for_auto_approve(&args_map));
-                // Approval may be installed after the tool was created (TUI
-                // calls set_approval_handler on session startup).
-                let approval_h = approval_slot
-                    .read()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clone();
-                let cancel = mehh_ai::lock_recover(&active_cancel_slot)
-                    .clone()
-                    .unwrap_or_default();
-                let inspect_ctx = crate::tool_inspection::ToolInspectionContext {
-                    tool_call_id: format!("codemode/{name_str}"),
-                    tool_name: name_str,
-                    args: args_map,
-                    is_read_only,
-                    cwd: session_cwd,
-                    origin: Some("codemode".to_string()),
-                };
-                let res = inspection_mgr
-                    .inspect_and_authorize_cancellable(&inspect_ctx, approval_h.as_deref(), &cancel)
-                    .await;
-                if res.block {
-                    crate::audit::record_blocked_tool_call(
-                        Some(&intercept_audit),
-                        Some(&intercept_sb),
-                        &inspect_ctx.tool_call_id,
-                        &inspect_ctx.tool_name,
-                        &inspect_ctx.args,
-                        "",
-                    );
-                    Err(res
-                        .reason
-                        .unwrap_or_else(|| "Tool call blocked by inspection policy".to_string()))
-                } else {
-                    // Hand the approved target(s) back so the codemode executor can
-                    // bind them into the nested call before the tool writes.
-                    Ok(mehh_codemode::ApprovedTargets {
-                        single: res.approved_path,
-                        multi: res.approved_paths,
-                    })
-                }
-            })
-        });
+        let interceptor: mehh_codemode::ToolCallInterceptor =
+            Arc::new(move |call_id, name, args, call_cancel| {
+                let inspection_mgr = inspection_mgr.clone();
+                let approval_slot = approval_slot.clone();
+                let session_cwd = session_cwd.clone();
+                let active_cancel_slot = active_cancel_slot.clone();
+                let live_tools = live_tools.clone();
+                let intercept_audit = intercept_audit.clone();
+                let intercept_sb = intercept_sb.clone();
+                let call_id_str = call_id.to_string();
+                let name_str = name.to_string();
+                let args_map = args.clone();
+                Box::pin(async move {
+                    let is_read_only = live_tools.is_safe_for_auto_approve(&name_str, &args_map);
+                    // Approval may be installed after the tool was created (TUI
+                    // calls set_approval_handler on session startup).
+                    let approval_h = approval_slot
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone();
+                    struct CancelBridgeGuard(tokio_util::sync::CancellationToken);
+                    impl Drop for CancelBridgeGuard {
+                        fn drop(&mut self) {
+                            self.0.cancel();
+                        }
+                    }
+                    // Link both `call_cancel` (codemode timeout / direct execute cancel)
+                    // and `active_cancel_slot` (session.abort()) without leaking tasks.
+                    let (effective_cancel, _bridge_guard) =
+                        match mehh_ai::lock_recover(&active_cancel_slot).clone() {
+                            Some(active) if active.is_cancelled() => (active, None),
+                            Some(_) if call_cancel.is_cancelled() => (call_cancel, None),
+                            Some(active) => {
+                                let combined = call_cancel.child_token();
+                                let bridge_tok = combined.clone();
+                                tokio::spawn(async move {
+                                    tokio::select! {
+                                        _ = active.cancelled() => bridge_tok.cancel(),
+                                        _ = bridge_tok.cancelled() => {}
+                                    }
+                                });
+                                let guard = CancelBridgeGuard(combined.clone());
+                                (combined, Some(guard))
+                            }
+                            None => (call_cancel, None),
+                        };
+                    let inspect_ctx = crate::tool_inspection::ToolInspectionContext {
+                        tool_call_id: call_id_str,
+                        tool_name: name_str,
+                        args: args_map,
+                        is_read_only,
+                        cwd: session_cwd,
+                        origin: Some("codemode".to_string()),
+                    };
+                    let res = inspection_mgr
+                        .inspect_and_authorize_cancellable(
+                            &inspect_ctx,
+                            approval_h.as_deref(),
+                            &effective_cancel,
+                        )
+                        .await;
+                    if res.block {
+                        crate::audit::record_blocked_tool_call(
+                            Some(&intercept_audit),
+                            Some(&intercept_sb),
+                            &inspect_ctx.tool_call_id,
+                            &inspect_ctx.tool_name,
+                            &inspect_ctx.args,
+                            "",
+                        );
+                        Err(res.reason.unwrap_or_else(|| {
+                            "Tool call blocked by inspection policy".to_string()
+                        }))
+                    } else {
+                        // Hand the approved target(s) back so the codemode executor can
+                        // bind them into the nested call before the tool writes.
+                        Ok(mehh_codemode::ApprovedTargets {
+                            single: res.approved_path,
+                            multi: res.approved_paths,
+                        })
+                    }
+                })
+            });
 
         let post_processor: mehh_codemode::ToolResultPostProcessor =
             Arc::new(move |call_id, tool_name, args, outcome| {
@@ -192,6 +216,7 @@ impl AgentSession {
                     Some(&sandbox_config),
                     Some(&audit_log),
                     "",
+                    None,
                 )
             });
 
@@ -229,9 +254,6 @@ impl AgentSession {
         mehh_ai::write_recover(&self.dynamic_tools).clear();
         self.deferred_catalog = None;
         self.tools.retain(|t| t.name() != "tool_search");
-        if let Some(ref mut custom) = self.subagent_child_tools {
-            custom.retain(|t| t.name() != "tool_search");
-        }
     }
 
     /// Registers deferred tools behind `tool_search` and links them into `dynamic_tools`.
@@ -252,20 +274,15 @@ impl AgentSession {
             self.tools.retain(|t| t.name() != "tool_search");
             self.tools.push(Arc::new(ToolSearchTool::new(catalog)));
         }
-        if let (Some(ref mut custom), Some(tool_search)) = (
-            self.subagent_child_tools.as_mut(),
-            self.tools.iter().find(|t| t.name() == "tool_search"),
-        ) {
-            custom.retain(|t| t.name() != "tool_search");
-            custom.push(tool_search.clone());
-        }
         self.rebuild_system_prompt();
     }
 
     fn build_subagent_tool(&self, child_tools: Vec<Arc<dyn AgentTool>>) -> Arc<dyn AgentTool> {
         let filtered: Vec<Arc<dyn AgentTool>> = child_tools
             .into_iter()
-            .filter(|t| t.name() != "subagent" && t.name() != "codemode")
+            .filter(|t| {
+                t.name() != "subagent" && t.name() != "codemode" && t.name() != "tool_search"
+            })
             .collect();
         let (subagent_model, subagent_provider, subagent_api_key) = {
             let lw = self.lead_worker.lock().unwrap_or_else(|e| e.into_inner());
@@ -297,6 +314,7 @@ impl AgentSession {
             .with_inspection_manager(self.inspection_manager.clone())
             .with_approval_handler_slot(self.approval_handler_slot.clone())
             .with_api_key_cache(self.subagent_api_key_cache.clone())
+            .with_api_key_cache_meta(self.subagent_api_key_cache_meta.clone())
             .with_control(self.subagent_control.clone())
             .with_lead_worker(self.lead_worker.clone())
             .with_cache_retention(self.settings.cache_retention)
@@ -308,9 +326,33 @@ impl AgentSession {
     /// Attaches or replaces the `subagent` tool on the parent session using an
     /// explicit `child_tools` set, without altering the parent's other tools.
     pub fn set_subagent_with_child_tools(&mut self, child_tools: Vec<Arc<dyn AgentTool>>) {
-        self.subagent_child_tool_allowlist = Some(
-            child_tools.iter().map(|t| t.name().to_string()).collect(),
+        let allowlist = child_tools.iter().map(|t| t.name().to_string()).collect();
+        self.set_subagent_with_child_tools_inner(
+            child_tools,
+            Some(super::ToolReloadFilter::Allowlist(allowlist)),
         );
+    }
+
+    /// Attaches or replaces the `subagent` tool on the parent session while recording
+    /// a [`super::CliToolFilter`] so `reload()` can toggle settings-gated web tools
+    /// without violating `--exclude-tools` or `--tools`.
+    pub fn set_subagent_with_child_tools_and_filter(
+        &mut self,
+        child_tools: Vec<Arc<dyn AgentTool>>,
+        filter: super::CliToolFilter,
+    ) {
+        self.set_subagent_with_child_tools_inner(
+            child_tools,
+            Some(super::ToolReloadFilter::Cli(filter)),
+        );
+    }
+
+    fn set_subagent_with_child_tools_inner(
+        &mut self,
+        child_tools: Vec<Arc<dyn AgentTool>>,
+        filter: Option<super::ToolReloadFilter>,
+    ) {
+        self.subagent_reload_filter = filter;
         self.subagent_child_tools = Some(child_tools.clone());
         let updated = self.build_subagent_tool(child_tools);
         if let Some(slot) = self.tools.iter_mut().find(|t| t.name() == "subagent") {

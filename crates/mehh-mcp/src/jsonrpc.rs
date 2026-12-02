@@ -164,18 +164,32 @@ impl<'de> Deserialize<'de> for JsonRpcMessage {
                 ));
             };
             let id_opt = obj.remove("id");
-            let has_id = id_opt.as_ref().is_some_and(|v| !v.is_null());
             if let Some(method_val) = obj.remove("method") {
                 let method: String =
                     serde_json::from_value(method_val).map_err(serde::de::Error::custom)?;
                 let params = match obj.remove("params") {
                     Some(serde_json::Value::Null) | None => None,
-                    Some(p) => Some(p),
+                    Some(p @ (serde_json::Value::Object(_) | serde_json::Value::Array(_))) => {
+                        Some(p)
+                    }
+                    Some(_) => {
+                        return Err(serde::de::Error::custom(
+                            "Invalid JSON-RPC params: expected object or array",
+                        ));
+                    }
                 };
-                if has_id {
+                if let Some(id) = id_opt {
+                    if !matches!(
+                        id,
+                        serde_json::Value::String(_) | serde_json::Value::Number(_)
+                    ) {
+                        return Err(serde::de::Error::custom(
+                            "Invalid JSON-RPC request id: expected string or number",
+                        ));
+                    }
                     return Ok(JsonRpcMessage::Request(JsonRpcRequest {
                         jsonrpc,
-                        id: id_opt.unwrap_or(serde_json::Value::Null),
+                        id,
                         method,
                         params,
                     }));
@@ -187,18 +201,36 @@ impl<'de> Deserialize<'de> for JsonRpcMessage {
                     }));
                 }
             } else if let Some(id) = id_opt {
+                if !matches!(
+                    id,
+                    serde_json::Value::Null
+                        | serde_json::Value::String(_)
+                        | serde_json::Value::Number(_)
+                ) {
+                    return Err(serde::de::Error::custom(
+                        "Invalid JSON-RPC response id: expected string, number, or null",
+                    ));
+                }
                 // A null id is only valid on a response (e.g. a parse-error reply), never on a request.
-                let result = match obj.remove("result") {
-                    Some(serde_json::Value::Null) | None => None,
-                    Some(r) => Some(r),
-                };
+                let result = obj.remove("result");
+                let has_result = result.is_some();
                 let error = match obj.remove("error") {
-                    Some(serde_json::Value::Null) | None => None,
+                    None => None,
+                    Some(serde_json::Value::Null) => {
+                        return Err(serde::de::Error::custom(
+                            "Invalid JSON-RPC response: 'error' must be an object",
+                        ));
+                    }
                     Some(e) => Some(
                         serde_json::from_value::<JsonRpcError>(e)
                             .map_err(serde::de::Error::custom)?,
                     ),
                 };
+                if has_result == error.is_some() {
+                    return Err(serde::de::Error::custom(
+                        "Invalid JSON-RPC response: must contain exactly one of 'result' or 'error'",
+                    ));
+                }
                 return Ok(JsonRpcMessage::Response(JsonRpcResponse {
                     jsonrpc,
                     id,
@@ -244,9 +276,15 @@ mod tests {
         let null_id_request = serde_json::json!({
             "jsonrpc": "2.0", "method": "tools/list", "id": null
         });
+        assert!(serde_json::from_value::<JsonRpcMessage>(null_id_request).is_err());
+
+        let null_result_resp = serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "result": null
+        });
+        let parsed_null_res = serde_json::from_value::<JsonRpcMessage>(null_result_resp).unwrap();
         assert!(matches!(
-            serde_json::from_value::<JsonRpcMessage>(null_id_request).unwrap(),
-            JsonRpcMessage::Notification(_)
+            parsed_null_res,
+            JsonRpcMessage::Response(ref r) if r.result == Some(serde_json::Value::Null)
         ));
 
         let null_id_response = serde_json::json!({
@@ -314,6 +352,32 @@ mod tests {
                 assert_eq!(r.error.unwrap().code, METHOD_NOT_FOUND);
             }
             _ => panic!("Expected Response variant"),
+        }
+    }
+
+    #[test]
+    fn response_validation_rejects_empty_and_ambiguous_responses_but_allows_null_result() {
+        let valid_null = serde_json::json!({ "jsonrpc": "2.0", "id": 1, "result": null });
+        assert!(matches!(
+            serde_json::from_value::<JsonRpcMessage>(valid_null).unwrap(),
+            JsonRpcMessage::Response(_)
+        ));
+
+        for invalid in [
+            serde_json::json!({ "jsonrpc": "2.0", "id": 1 }),
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "result": {},
+                "error": { "code": -32000, "message": "conflict" }
+            }),
+            serde_json::json!({ "jsonrpc": "2.0", "id": true, "method": "ping" }),
+            serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "ping", "params": "bad" }),
+        ] {
+            assert!(
+                serde_json::from_value::<JsonRpcMessage>(invalid.clone()).is_err(),
+                "must reject invalid JSON-RPC message: {invalid}"
+            );
         }
     }
 }

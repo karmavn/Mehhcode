@@ -178,9 +178,7 @@ impl SessionManager {
             msgs
         };
 
-        if !edits.is_empty() {
-            clean_orphaned_tool_pairs(&mut messages, &edited_removed_result_ids);
-        }
+        clean_orphaned_tool_pairs(&mut messages, &edited_removed_result_ids);
 
         if let Some(comp_idx) = last_compaction_pos.map(|pos| path_indices[pos]) {
             if let Some(first_non_sys_idx) =

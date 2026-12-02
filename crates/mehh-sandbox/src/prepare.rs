@@ -2,7 +2,9 @@ use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-use crate::policy::{NetworkMode, SandboxBackendPreference, SandboxPolicy, SandboxStatus};
+use crate::policy::{
+    NetworkMode, SandboxBackendPreference, SandboxConfig, SandboxPolicy, SandboxStatus,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SandboxError {
@@ -223,8 +225,11 @@ impl SandboxPlan {
                         raw_root.display()
                     )));
                 }
-                let (hop, resolved_root) =
-                    path_through_writable_symlink_and_resolve(&canon_root, &canon_root)?;
+                let norm_root = strip_verbatim_for_cmp(&canon_root);
+                let (hop, resolved_root) = path_through_writable_symlink_and_resolve(
+                    &canon_root,
+                    std::slice::from_ref(&norm_root),
+                )?;
                 if hop || resolved_root != canon_root {
                     return Err(SandboxError::new(format!(
                         "refusing sandbox: writable root {} traverses an unsafe symlink",
@@ -241,11 +246,29 @@ impl SandboxPlan {
             }
         }
 
-        let writable_roots_for_check = std::iter::once(&cwd)
+        let writable_cwd = crate::backend::cwd_access(self.policy) == crate::backend::CwdAccess::Writable;
+        let writable_roots_for_check = if writable_cwd {
+            std::iter::once(&cwd)
+                .chain(extra_writable_roots.iter())
+                .cloned()
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        let norm_writable_roots: Vec<PathBuf> = writable_roots_for_check
+            .iter()
+            .map(|r| strip_verbatim_for_cmp(r))
+            .collect();
+        let norm_cwds: Vec<PathBuf> = std::iter::once(&cwd)
             .chain(extra_writable_roots.iter())
-            .cloned()
-            .collect::<Vec<_>>();
-        let check_protected_list = |inputs: &[PathBuf], label: &str| -> Result<Vec<PathBuf>, SandboxError> {
+            .map(|r| strip_verbatim_for_cmp(r))
+            .collect();
+        let push_unique = |out: &mut Vec<PathBuf>, p: PathBuf| {
+            if !out.contains(&p) {
+                out.push(p);
+            }
+        };
+        let check_protected_list = |inputs: &[PathBuf], label: &str, relax_workspace_symlinks: bool| -> Result<Vec<PathBuf>, SandboxError> {
             let mut resolved_out = Vec::with_capacity(inputs.len());
             for path in inputs {
                 let reanchored = if self.cwd != cwd {
@@ -256,30 +279,59 @@ impl SandboxPlan {
                     None
                 };
                 let check_path = reanchored.as_deref().unwrap_or(path);
-                let mut chosen: Option<PathBuf> = None;
-                for root in &writable_roots_for_check {
-                    let (through_symlink, resolved) =
-                        path_through_writable_symlink_and_resolve(check_path, root)?;
-                    if through_symlink {
+                let is_relaxed_monorepo_entry = relax_workspace_symlinks && {
+                    let is_auto_env = check_path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(is_env_file_name)
+                        && norm_cwds
+                            .iter()
+                            .any(|root| path_starts_with_norm(&strip_verbatim_for_cmp(check_path), root));
+                    let is_relaxed_dir = matches!(
+                        check_path.file_name().and_then(|n| n.to_str()),
+                        Some(".agents" | ".codex")
+                    ) && check_path
+                        .parent()
+                        .is_some_and(|parent| {
+                            norm_cwds
+                                .iter()
+                                .any(|root| strip_verbatim_for_cmp(parent) == *root)
+                        });
+                    is_auto_env || is_relaxed_dir
+                };
+                let (through_symlink, resolved) =
+                    path_through_writable_symlink_and_resolve(check_path, &norm_writable_roots)?;
+                if through_symlink {
+                    if !is_relaxed_monorepo_entry {
                         return Err(SandboxError::new(format!(
                             "refusing sandbox: {label} {} is reachable through a writable symlink",
                             path.display()
                         )));
                     }
-                    if chosen.is_none() {
-                        chosen = Some(resolved);
+                    // For monorepo symlinked `.env` / `.agents` / `.codex` entries in WorkspaceWrite,
+                    // mask both the symlink path and its canonical resolved target without failing setup.
+                    let resolved_target =
+                        path_through_writable_symlink_and_resolve(check_path, &[])?.1;
+                    if std::fs::symlink_metadata(check_path).is_ok() {
+                        push_unique(&mut resolved_out, check_path.to_path_buf());
                     }
+                    push_unique(&mut resolved_out, resolved_target);
+                    continue;
                 }
-                if let Some(res) = chosen {
-                    if !resolved_out.contains(&res) {
-                        resolved_out.push(res);
-                    }
+                // In ReadOnly mode, also include an existing symlink path itself alongside its
+                // resolved target so neither the link nor the target can be accessed.
+                if norm_writable_roots.is_empty()
+                    && std::fs::symlink_metadata(check_path)
+                        .is_ok_and(|m| m.file_type().is_symlink())
+                {
+                    push_unique(&mut resolved_out, check_path.to_path_buf());
                 }
+                push_unique(&mut resolved_out, resolved);
             }
             Ok(resolved_out)
         };
-        let protected_paths = check_protected_list(&protected_inputs, "protected path")?;
-        let deny_read_paths = check_protected_list(&deny_read_inputs, "protected path")?;
+        let protected_paths = check_protected_list(&protected_inputs, "protected path", writable_cwd)?;
+        let deny_read_paths = check_protected_list(&deny_read_inputs, "protected path", writable_cwd)?;
 
         for p in std::iter::once(&cwd)
             .chain(extra_writable_roots.iter())
@@ -335,6 +387,20 @@ impl PreparedSandbox {
     pub fn deny_read_paths(&self) -> &[PathBuf] {
         &self.deny_read_paths
     }
+    #[cfg(test)]
+    pub(crate) fn for_test_with_cwd(cwd: PathBuf) -> Self {
+        Self::for_test_with_roots(cwd, Vec::new())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test_with_roots(cwd: PathBuf, extra_writable_roots: Vec<PathBuf>) -> Self {
+        Self {
+            cwd,
+            extra_writable_roots,
+            protected_paths: Vec::new(),
+            deny_read_paths: Vec::new(),
+        }
+    }
 }
 
 pub(crate) fn home_dir() -> Option<PathBuf> {
@@ -368,6 +434,13 @@ fn ends_with_ignore_ascii_case(s: &str, suffix: &str) -> bool {
     sb.len() >= xb.len() && sb[sb.len() - xb.len()..].eq_ignore_ascii_case(xb)
 }
 
+#[inline]
+pub(crate) fn is_env_file_name(name_s: &str) -> bool {
+    name_s.eq_ignore_ascii_case(".env")
+        || starts_with_ignore_ascii_case(name_s, ".env.")
+        || ends_with_ignore_ascii_case(name_s, ".env")
+}
+
 /// Walk a bounded tree for `.env` files. Bounded depth and match count keep
 /// startup predictable on large repositories.
 pub(crate) fn find_env_files(root: &Path) -> Vec<PathBuf> {
@@ -385,9 +458,7 @@ pub(crate) fn find_env_files(root: &Path) -> Vec<PathBuf> {
             };
             let name = entry.file_name();
             let name_s = name.to_string_lossy();
-            let is_env = name_s.eq_ignore_ascii_case(".env")
-                || starts_with_ignore_ascii_case(&name_s, ".env.")
-                || ends_with_ignore_ascii_case(&name_s, ".env");
+            let is_env = is_env_file_name(&name_s);
             let should_recurse = ft.is_dir()
                 && !ft.is_symlink()
                 && !SKIP_SCAN_DIR_NAMES
@@ -418,12 +489,12 @@ pub(crate) fn find_env_files(root: &Path) -> Vec<PathBuf> {
     out
 }
 
-/// A protected path that crosses a symlink located inside the writable root
-/// (or an external symlink pointing into or hopping through the writable root)
+/// A protected path that crosses a symlink located inside a writable root
+/// (or an external symlink pointing into or hopping through a writable root)
 /// can be redirected by the child after policy evaluation (TOCTTOU).
 fn path_through_writable_symlink_and_resolve(
     path: &Path,
-    writable_root: &Path,
+    norm_writable_roots: &[PathBuf],
 ) -> Result<(bool, PathBuf), SandboxError> {
     const MAX_SYMLINK_HOPS: usize = 40;
 
@@ -453,6 +524,16 @@ fn path_through_writable_symlink_and_resolve(
         steps
     }
 
+    let in_writable = |p: &Path| -> bool {
+        if norm_writable_roots.is_empty() {
+            return false;
+        }
+        let norm_p = strip_verbatim_for_cmp(p);
+        norm_writable_roots
+            .iter()
+            .any(|root| path_starts_with_norm(&norm_p, root))
+    };
+
     let anchored = if path.is_absolute() {
         path.to_path_buf()
     } else {
@@ -460,8 +541,6 @@ fn path_through_writable_symlink_and_resolve(
             .map(|cwd| cwd.join(path))
             .map_err(|e| SandboxError::new(format!("cannot resolve cwd: {e}")))?
     };
-
-    let norm_root = strip_verbatim_for_cmp(writable_root);
 
     let mut pending: VecDeque<WalkStep> = collect_steps(&anchored).into();
     let mut cur = PathBuf::new();
@@ -486,19 +565,19 @@ fn path_through_writable_symlink_and_resolve(
                         missing = false;
                     }
                 }
-                if active_symlink_depth > 0 && path_starts_with_norm(&cur, &norm_root) {
+                if active_symlink_depth > 0 && in_writable(&cur) {
                     return Ok((true, cur));
                 }
             }
             WalkStep::ExitSymlink => {
-                if active_symlink_depth > 0 && path_starts_with_norm(&cur, &norm_root) {
+                if active_symlink_depth > 0 && in_writable(&cur) {
                     return Ok((true, cur));
                 }
                 active_symlink_depth = active_symlink_depth.saturating_sub(1);
             }
             WalkStep::Normal(seg) => {
                 let next = cur.join(&seg);
-                if active_symlink_depth > 0 && path_starts_with_norm(&next, &norm_root) {
+                if active_symlink_depth > 0 && in_writable(&next) {
                     return Ok((true, next));
                 }
                 if missing {
@@ -507,9 +586,7 @@ fn path_through_writable_symlink_and_resolve(
                 }
                 match std::fs::symlink_metadata(&next) {
                     Ok(meta) if meta.file_type().is_symlink() => {
-                        if path_starts_with_norm(&cur, &norm_root)
-                            || path_starts_with_norm(&next, &norm_root)
-                        {
+                        if in_writable(&cur) || in_writable(&next) {
                             return Ok((true, next));
                         }
                         symlink_hops += 1;
@@ -534,7 +611,7 @@ fn path_through_writable_symlink_and_resolve(
                         active_symlink_depth += 1;
                     }
                     Ok(_) => {
-                        if path_starts_with_norm(&cur, &norm_root) {
+                        if in_writable(&cur) {
                             cur = next;
                         } else {
                             cur = next.canonicalize().unwrap_or(next);
@@ -632,5 +709,197 @@ pub fn probe_status_for_config(policy: SandboxPolicy) -> SandboxStatus {
     #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     {
         SandboxStatus::degraded("no OS sandbox backend available")
+    }
+}
+
+/// Probes sandbox enforcement status while accounting for configured backend preference.
+pub fn probe_status_for_sandbox_config(cfg: &SandboxConfig) -> SandboxStatus {
+    if cfg.policy == SandboxPolicy::DangerFullAccess {
+        return SandboxStatus::degraded("DangerFullAccess: sandbox disabled by user");
+    }
+    if cfg.backend == SandboxBackendPreference::None {
+        return SandboxStatus::degraded("sandbox backend disabled by configuration");
+    }
+    probe_status_for_config(cfg.policy)
+}
+
+/// Host proxy endpoints and environment variables injected into a sandbox plan.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProxyPlanArgs {
+    pub port: Option<u16>,
+    pub env: Vec<(String, String)>,
+    pub uds_path: Option<PathBuf>,
+}
+
+impl ProxyPlanArgs {
+    /// Extracts proxy wiring inputs from an active host allowlist proxy.
+    pub fn from_proxy(proxy: Option<&crate::net_proxy::SandboxNetworkProxy>) -> Self {
+        let Some(proxy) = proxy else {
+            return Self::default();
+        };
+        Self {
+            port: proxy.bind_addr().map(|a| a.port()),
+            env: proxy.proxy_env_vars(),
+            uds_path: proxy.uds_path().map(Path::to_path_buf),
+        }
+    }
+}
+
+fn apply_sandbox_tmpdir_env(
+    plan: &mut SandboxPlan,
+    config: &SandboxConfig,
+    eff_net: NetworkMode,
+    cwd: &Path,
+    is_macos: bool,
+    is_linux: bool,
+) {
+    if config.policy == SandboxPolicy::DangerFullAccess
+        || config.backend == SandboxBackendPreference::None
+        || plan.extra_env.iter().any(|(k, _)| k == "TMPDIR")
+    {
+        return;
+    }
+    if is_macos {
+        plan.extra_env
+            .push(("TMPDIR".to_string(), "/private/tmp".to_string()));
+        return;
+    }
+    if is_linux {
+        let writable_cwd = config.policy == SandboxPolicy::WorkspaceWrite;
+        let extra_has_tmp = writable_cwd
+            && config
+                .extra_writable_roots
+                .iter()
+                .any(|r| r == Path::new("/tmp"));
+        if (writable_cwd || eff_net == NetworkMode::Allowlist)
+            && cwd != Path::new("/tmp")
+            && !extra_has_tmp
+        {
+            plan.extra_env
+                .push(("TMPDIR".to_string(), "/tmp".to_string()));
+        }
+    }
+}
+
+/// Builds a [`SandboxPlan`] for `config` and `cwd`, applying proxy settings and
+/// platform temporary-directory overrides without clobbering prior environment entries.
+pub fn build_sandbox_plan(
+    config: &SandboxConfig,
+    cwd: &Path,
+    proxy: ProxyPlanArgs,
+) -> SandboxPlan {
+    build_sandbox_plan_for_os(
+        config,
+        cwd,
+        proxy,
+        cfg!(target_os = "macos"),
+        cfg!(target_os = "linux"),
+    )
+}
+
+/// OS-parameterized variant of [`build_sandbox_plan`] for cross-platform plan testing.
+pub fn build_sandbox_plan_for_os(
+    config: &SandboxConfig,
+    cwd: &Path,
+    proxy: ProxyPlanArgs,
+    is_macos: bool,
+    is_linux: bool,
+) -> SandboxPlan {
+    let mut plan = SandboxPlan::new(config.policy, cwd);
+    let eff_net = if config.policy == SandboxPolicy::DangerFullAccess {
+        NetworkMode::Full
+    } else {
+        config.network
+    };
+    plan.network_mode = eff_net;
+    plan.network = eff_net == NetworkMode::Full;
+    plan.allowed_domains = config.allowed_domains.clone();
+    plan.extra_writable_roots = config.extra_writable_roots.clone();
+    plan.strict = config.strict;
+    plan.backend = config.backend;
+    if let Some(port) = proxy.port {
+        plan.proxy_port = Some(port);
+    }
+    if !proxy.env.is_empty() {
+        plan.extra_env.extend(proxy.env);
+    }
+    if let Some(uds) = proxy.uds_path {
+        plan.proxy_uds_path = Some(uds);
+        plan.bridge_exe = std::env::current_exe().ok();
+    }
+    apply_sandbox_tmpdir_env(&mut plan, config, eff_net, cwd, is_macos, is_linux);
+    plan
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_sandbox_plan_preserves_tmpdir_alongside_proxy_env() {
+        let cfg = SandboxConfig {
+            policy: SandboxPolicy::ReadOnly,
+            network: NetworkMode::Allowlist,
+            allowed_domains: vec!["example.com".to_string()],
+            extra_writable_roots: vec![PathBuf::from("/tmp")],
+            ..Default::default()
+        };
+        let cwd = Path::new("/work/repo");
+        let proxy = ProxyPlanArgs {
+            port: Some(12345),
+            env: vec![(
+                "HTTP_PROXY".to_string(),
+                "http://127.0.0.1:12345".to_string(),
+            )],
+            uds_path: None,
+        };
+        let mac_plan = build_sandbox_plan_for_os(&cfg, cwd, proxy.clone(), true, false);
+        assert_eq!(
+            mac_plan.extra_env.iter().filter(|(k, _)| k == "TMPDIR").count(),
+            1
+        );
+        assert!(mac_plan
+            .extra_env
+            .iter()
+            .any(|(k, v)| k == "HTTP_PROXY" && v == "http://127.0.0.1:12345"));
+        assert!(mac_plan
+            .extra_env
+            .iter()
+            .any(|(k, v)| k == "TMPDIR" && v == "/private/tmp"));
+
+        let linux_plan = build_sandbox_plan_for_os(&cfg, cwd, proxy, false, true);
+        assert_eq!(
+            linux_plan.extra_env.iter().filter(|(k, _)| k == "TMPDIR").count(),
+            1
+        );
+        assert!(linux_plan
+            .extra_env
+            .iter()
+            .any(|(k, v)| k == "HTTP_PROXY" && v == "http://127.0.0.1:12345"));
+        assert!(linux_plan
+            .extra_env
+            .iter()
+            .any(|(k, v)| k == "TMPDIR" && v == "/tmp"));
+
+        let mut no_backend_cfg = SandboxConfig {
+            policy: SandboxPolicy::WorkspaceWrite,
+            backend: SandboxBackendPreference::None,
+            ..Default::default()
+        };
+        let mac_no_backend =
+            build_sandbox_plan_for_os(&no_backend_cfg, cwd, ProxyPlanArgs::default(), true, false);
+        assert!(
+            !mac_no_backend.extra_env.iter().any(|(k, _)| k == "TMPDIR"),
+            "backend=None must not override TMPDIR on macOS: {:?}",
+            mac_no_backend.extra_env
+        );
+        no_backend_cfg.network = NetworkMode::Allowlist;
+        let linux_no_backend =
+            build_sandbox_plan_for_os(&no_backend_cfg, cwd, ProxyPlanArgs::default(), false, true);
+        assert!(
+            !linux_no_backend.extra_env.iter().any(|(k, _)| k == "TMPDIR"),
+            "backend=None must not override TMPDIR on Linux: {:?}",
+            linux_no_backend.extra_env
+        );
     }
 }

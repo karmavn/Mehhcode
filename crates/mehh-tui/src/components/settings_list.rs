@@ -218,17 +218,27 @@ impl SettingsList {
             return None;
         }
 
-        let curr_idx = item
+        let next_idx = match item
             .values
             .iter()
             .position(|v| v == &item.current_value)
-            .unwrap_or(0);
-        let next_idx = if forward {
-            (curr_idx + 1) % item.values.len()
-        } else if curr_idx == 0 {
-            item.values.len() - 1
-        } else {
-            curr_idx - 1
+        {
+            Some(curr_idx) => {
+                if forward {
+                    (curr_idx + 1) % item.values.len()
+                } else if curr_idx == 0 {
+                    item.values.len() - 1
+                } else {
+                    curr_idx - 1
+                }
+            }
+            None => {
+                if forward {
+                    0
+                } else {
+                    item.values.len() - 1
+                }
+            }
         };
         let new_val = item.values[next_idx].clone();
         item.current_value = new_val.clone();
@@ -470,7 +480,8 @@ impl SettingsList {
             }
 
             if let Some(val_desc) = item.current_value_description() {
-                let wrapped = wrap_text_with_ansi(val_desc, width.saturating_sub(6).max(10));
+                let clean_val_desc = sanitize_terminal_text(val_desc, false);
+                let wrapped = wrap_text_with_ansi(&clean_val_desc, width.saturating_sub(6).max(10));
                 for (idx, w) in wrapped.into_iter().enumerate() {
                     let prefix = if idx == 0 { "  ▸ " } else { "    " };
                     lines.push(truncate_to_width(
@@ -490,8 +501,9 @@ impl SettingsList {
             } else {
                 ("✓", &theme.success)
             };
+            let clean_msg = sanitize_terminal_text(msg, false);
             lines.push(truncate_to_width(
-                &format!("  {}", theme.fg(color, &format!("{icon} {msg}"))),
+                &format!("  {}", theme.fg(color, &format!("{icon} {clean_msg}"))),
                 width,
                 "...",
                 false,
@@ -649,7 +661,10 @@ impl SettingsList {
             .unwrap_or(0);
         let val_desc_count = selected_item
             .current_value_description()
-            .map(|v| wrap_text_with_ansi(v, width.saturating_sub(6).max(10)).len())
+            .map(|v| {
+                let clean = sanitize_terminal_text(v, false);
+                wrap_text_with_ansi(&clean, width.saturating_sub(6).max(10)).len()
+            })
             .unwrap_or(0);
         let status_count = usize::from(self.status_message.is_some());
         let sep_no_desc = usize::from(
@@ -1051,8 +1066,13 @@ mod tests {
         .with_values(vec![
             "\x1b]52;c;AA\x07val\u{2066}1".into(),
             "\x1b[32mval\u{202E}2".into(),
-        ])];
+        ])
+        .with_value_descriptions(vec![(
+            "\x1b]52;c;AA\x07val\u{2066}1".into(),
+            "\x1b]0;vd\x07val_desc\u{202E}".into(),
+        )])];
         let mut list = SettingsList::new(items, 5);
+        list.set_status("\x1b]0;st\x07\x1b[31mstatus_err\u{202E}\nline2", true);
         let joined = list.render(60).join("\n");
         for forbidden in ["\x1b]0;", "\x1b]52;", "\x1b[31m", "\x1b[32m", "\x1b[33m", "\u{202E}", "\u{2066}"] {
             assert!(!joined.contains(forbidden), "unsanitized {forbidden:?} in {joined:?}");
@@ -1063,6 +1083,8 @@ mod tests {
         assert!(plain.contains("val1"), "{plain}");
         assert!(plain.contains("val2"), "{plain}");
         assert!(plain.contains("description"), "{plain}");
+        assert!(plain.contains("val_desc"), "{plain}");
+        assert!(plain.contains("status_err"), "{plain}");
 
         list.set_filter("\x1b]0;pwn\x07\x1b[31mnomatch\u{202E}");
         let empty_joined = list.render(60).join("\n");
@@ -1071,5 +1093,18 @@ mod tests {
         }
         let empty_plain = crate::ansi::strip_ansi(&empty_joined);
         assert!(empty_plain.contains("No match for 'nomatch'"), "{empty_plain}");
+
+        let mut custom = SettingsList::new(
+            vec![SettingItem::new("theme", "Theme", "my-custom").with_values(vec![
+                "dark".into(),
+                "light".into(),
+            ])],
+            5,
+        );
+        assert_eq!(
+            custom.cycle_current(),
+            Some(("theme".into(), "dark".into())),
+            "cycling forward from unknown current_value must land on values[0]"
+        );
     }
 }

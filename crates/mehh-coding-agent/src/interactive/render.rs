@@ -82,6 +82,27 @@ pub(super) fn compact_count(n: u64) -> String {
     }
 }
 
+fn path_is_under_home(raw: &str) -> bool {
+    if raw == "~" || raw.starts_with("~/") {
+        return true;
+    }
+    let Some(home) = crate::user_home_dir() else {
+        return false;
+    };
+    let home_norm = home.to_string_lossy().replace('\\', "/");
+    let home_trimmed = home_norm.trim_end_matches('/');
+    if home_trimmed.is_empty() {
+        return false;
+    }
+    if cfg!(windows) {
+        let raw_lower = raw.to_ascii_lowercase();
+        let home_lower = home_trimmed.to_ascii_lowercase();
+        raw_lower == home_lower || raw_lower.starts_with(&format!("{home_lower}/"))
+    } else {
+        raw == home_trimmed || raw.starts_with(&format!("{home_trimmed}/"))
+    }
+}
+
 pub(super) fn compact_path(path: &Path, max_len: usize) -> String {
     let raw = path.to_string_lossy().replace('\\', "/");
     if raw.chars().count() <= max_len {
@@ -96,7 +117,11 @@ pub(super) fn compact_path(path: &Path, max_len: usize) -> String {
         .copied()
         .collect::<Vec<_>>()
         .join("/");
-    let compact = format!("~/.../{tail}");
+    let compact = if path_is_under_home(&raw) {
+        format!("~/.../{tail}")
+    } else {
+        format!(".../{tail}")
+    };
     if compact.chars().count() <= max_len {
         compact
     } else {
@@ -284,6 +309,7 @@ fn left_right_rendered(
 }
 
 pub(super) fn left_right(left: String, right: String, width: usize) -> String {
+    let right = truncate_to_width(&right, width, "...", false);
     let right_w = mehh_tui::visible_width(&right);
     let left_w = width.saturating_sub(right_w);
     let left = truncate_to_width(&left, left_w, "...", false);
@@ -578,6 +604,47 @@ fn update_fence_state(raw_line: &str, fence: &mut Option<(char, usize)>) -> bool
     }
 }
 
+fn update_html_comment_state(line: &str, in_comment: &mut bool) -> bool {
+    let was_in_comment = *in_comment;
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    let mut in_code_ticks = 0usize;
+    let mut saw_comment_boundary = false;
+
+    while i < bytes.len() {
+        if *in_comment {
+            if let Some(rel) = line[i..].find("-->") {
+                *in_comment = false;
+                saw_comment_boundary = true;
+                i += rel + 3;
+            } else {
+                return true;
+            }
+            continue;
+        }
+        if bytes[i] == b'`' {
+            let count = bytes[i..].iter().take_while(|&&b| b == b'`').count();
+            if in_code_ticks == 0 {
+                in_code_ticks = count;
+            } else if count == in_code_ticks {
+                in_code_ticks = 0;
+            }
+            i += count;
+            continue;
+        }
+        if in_code_ticks == 0 && line[i..].starts_with("<!--") {
+            *in_comment = true;
+            saw_comment_boundary = true;
+            i += 4;
+            continue;
+        }
+        let ch_len = line[i..].chars().next().map_or(1, char::len_utf8);
+        i += ch_len;
+    }
+
+    was_in_comment || *in_comment || saw_comment_boundary
+}
+
 /// Finds the byte index (at the start of a trailing blank-line separator) of the last
 /// top-level block boundary safe to cache independently of subsequent streamed text.
 pub(super) fn find_safe_markdown_split(src: &str) -> Option<usize> {
@@ -599,6 +666,7 @@ pub(super) fn find_safe_markdown_split(src: &str) -> Option<usize> {
     }
 
     let mut fence: Option<(char, usize)> = None;
+    let mut in_html_comment = false;
     let mut prev_non_blank_safe = false;
     let mut last_safe: Option<usize> = None;
 
@@ -610,8 +678,13 @@ pub(super) fn find_safe_markdown_split(src: &str) -> Option<usize> {
         let prev_fence = fence;
         let toggled = update_fence_state(line, &mut fence);
         let closing_fence = prev_fence.is_some() && fence.is_none() && toggled;
+        let in_comment = if fence.is_none() {
+            update_html_comment_state(line, &mut in_html_comment)
+        } else {
+            false
+        };
 
-        if trimmed.is_empty() && fence.is_none() && prev_non_blank_safe {
+        if trimmed.is_empty() && fence.is_none() && !in_comment && prev_non_blank_safe {
             let mut next_idx = idx + 1;
             while next_idx < lines.len() && lines[next_idx].2.trim().is_empty() {
                 next_idx += 1;
@@ -634,7 +707,7 @@ pub(super) fn find_safe_markdown_split(src: &str) -> Option<usize> {
             continue;
         }
 
-        if fence.is_some() || trimmed.is_empty() {
+        if fence.is_some() || in_comment || trimmed.is_empty() {
             prev_non_blank_safe = false;
         } else if closing_fence {
             prev_non_blank_safe = true;
@@ -916,7 +989,9 @@ pub fn render_interactive_frame(
             cached
         } else {
             let messages = session.session().build_context_messages();
-            let fresh = crate::compaction::effective_context_tokens(
+            let active_entries = session.session().active_path_entries();
+            let fresh = crate::compaction::effective_context_tokens_for_entries(
+                &active_entries,
                 &messages,
                 session.effective_overhead_tokens(),
             ) as u64;
@@ -1694,8 +1769,14 @@ pub fn render_interactive_frame(
     drop(cache);
     drop(thinking_elapsed_map);
 
+    let layout_sig = (width << 1) | usize::from(state.thinking_expanded);
+    let prev_layout = state.last_render_layout.swap(layout_sig, Ordering::Relaxed);
     let prev_len = state.prev_transcript_len.load(Ordering::Relaxed);
-    let growth = total_transcript_lines.saturating_sub(prev_len);
+    let growth = if prev_layout == usize::MAX || prev_layout != layout_sig {
+        0
+    } else {
+        total_transcript_lines.saturating_sub(prev_len)
+    };
     state
         .prev_transcript_len
         .store(total_transcript_lines, Ordering::Relaxed);
@@ -1772,7 +1853,7 @@ pub fn render_interactive_frame(
                         && i > 3
                 })
             } else {
-                None
+                Some(0)
             };
             match drop_idx {
                 Some(i) => {
@@ -1906,6 +1987,21 @@ pub fn render_interactive_frame(
     frame
 }
 
+
+/// Flushes queued terminal escape sequences (such as OSC 52 clipboard writes)
+/// synchronously through the active `Terminal` between frames.
+pub fn flush_pending_terminal_sequences(
+    state: &mut InteractiveState,
+    terminal: &mut dyn Terminal,
+) -> std::io::Result<()> {
+    if state.pending_terminal_sequences.is_empty() {
+        return Ok(());
+    }
+    for seq in state.pending_terminal_sequences.drain(..) {
+        terminal.write(&seq)?;
+    }
+    terminal.flush()
+}
 
 /// Renders the current frame to the terminal.
 ///

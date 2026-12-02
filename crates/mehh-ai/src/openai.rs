@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use futures::StreamExt;
 
+use crate::http_safety::insert_custom_headers;
 use crate::oauth::redact_error_body_with_limit;
 use crate::retry::{
     default_http_client, retry_failure_event, send_with_retry_with_secrets, RetryPolicy,
@@ -31,6 +32,11 @@ impl OpenAiCompletionsProvider {
     }
 }
 
+pub(crate) const COPILOT_INTEGRATION_ID: &str = "vscode-chat";
+pub(crate) const COPILOT_EDITOR_VERSION: &str = "vscode/1.99.0";
+pub(crate) const COPILOT_PLUGIN_VERSION: &str = "copilot-chat/0.26.0";
+pub(crate) const COPILOT_USER_AGENT: &str = "GitHubCopilotChat/0.26.0";
+
 pub(crate) fn insert_default_copilot_headers(
     header_map: &mut reqwest::header::HeaderMap,
     provider: &str,
@@ -38,37 +44,21 @@ pub(crate) fn insert_default_copilot_headers(
     if provider.eq_ignore_ascii_case("github-copilot") {
         header_map.insert(
             reqwest::header::HeaderName::from_static("copilot-integration-id"),
-            reqwest::header::HeaderValue::from_static("vscode-chat"),
+            reqwest::header::HeaderValue::from_static(COPILOT_INTEGRATION_ID),
         );
         header_map.insert(
             reqwest::header::HeaderName::from_static("editor-version"),
-            reqwest::header::HeaderValue::from_static("vscode/1.99.0"),
+            reqwest::header::HeaderValue::from_static(COPILOT_EDITOR_VERSION),
         );
         header_map.insert(
             reqwest::header::HeaderName::from_static("editor-plugin-version"),
-            reqwest::header::HeaderValue::from_static("copilot-chat/0.26.0"),
+            reqwest::header::HeaderValue::from_static(COPILOT_PLUGIN_VERSION),
         );
         header_map.insert(
             reqwest::header::USER_AGENT,
-            reqwest::header::HeaderValue::from_static("GitHubCopilotChat/0.26.0"),
+            reqwest::header::HeaderValue::from_static(COPILOT_USER_AGENT),
         );
     }
-}
-
-fn insert_custom_headers(
-    header_map: &mut reqwest::header::HeaderMap,
-    headers: Option<&HashMap<String, String>>,
-) -> Result<(), String> {
-    if let Some(map) = headers {
-        for (k, v) in map {
-            let name = reqwest::header::HeaderName::from_bytes(k.as_bytes())
-                .map_err(|e| format!("Invalid header name '{k}': {e}"))?;
-            let value = reqwest::header::HeaderValue::from_str(v)
-                .map_err(|e| format!("Invalid header value for '{k}': {e}"))?;
-            header_map.insert(name, value);
-        }
-    }
-    Ok(())
 }
 
 pub(crate) const DEFAULT_OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
@@ -87,7 +77,6 @@ fn openai_chat_completions_url(base_url: &str) -> String {
     )
 }
 
-#[async_trait::async_trait]
 impl LlmProvider for OpenAiCompletionsProvider {
     fn stream(
         &self,
@@ -120,14 +109,29 @@ impl LlmProvider for OpenAiCompletionsProvider {
                 }
             };
             let url = openai_chat_completions_url(&model.base_url);
+            if reqwest::Url::parse(&url)
+                .ok()
+                .is_none_or(|u| !matches!(u.scheme(), "http" | "https") || u.host_str().is_none())
+            {
+                let mut err_msg = AssistantMessage::empty_for_model(&model);
+                err_msg.stop_reason = StopReason::Error;
+                err_msg.error_message = Some(format!(
+                    "Invalid OpenAI endpoint URL '{}': must use http or https",
+                    crate::http_safety::sanitize_url_for_error(&url)
+                ));
+                let _ = sender
+                    .send(AssistantMessageEvent::Error {
+                        reason: StopReason::Error,
+                        error: err_msg,
+                    })
+                    .await;
+                return;
+            }
 
-            let api_key = options
-                .api_key
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string);
-            let secrets_owned: Vec<String> = api_key.clone().into_iter().collect();
+            let api_key = crate::http_safety::non_empty_trimmed(options.api_key.as_deref());
+            let mut secrets_owned: Vec<String> = api_key.clone().into_iter().collect();
+            crate::retry::collect_header_secrets(&mut secrets_owned, model.headers.as_ref());
+            crate::retry::collect_header_secrets(&mut secrets_owned, options.headers.as_ref());
             let secret_refs: Vec<&str> = secrets_owned.iter().map(String::as_str).collect();
 
             let mut header_map = reqwest::header::HeaderMap::new();
@@ -277,16 +281,37 @@ impl LlmProvider for OpenAiCompletionsProvider {
 }
 
 /// Builds the JSON request payload for OpenAI Chat Completions API.
+fn sanitize_openai_id_chars(raw: &str) -> String {
+    raw.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+fn cap_openai_40(raw_for_hash: &str, sanitized: &str) -> String {
+    if sanitized.len() <= 40 {
+        return sanitized.to_string();
+    }
+    let hash = crate::transform_messages::short_hash(raw_for_hash);
+    let hash_prefix = if hash.len() >= 8 { &hash[..8] } else { &hash };
+    let max_prefix_len = (40usize.saturating_sub(hash_prefix.len() + 1)).max(1);
+    let prefix = if sanitized.len() > max_prefix_len {
+        &sanitized[..max_prefix_len]
+    } else {
+        sanitized
+    };
+    format!("{prefix}_{hash_prefix}")
+}
+
 fn normalize_openai_tool_call_id(id: &str, model: &Model) -> String {
     if let Some((raw_call_id, raw_item_id)) = id.split_once('|') {
-        let call_id: String = raw_call_id
-            .chars()
-            .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
-            .collect();
-        let item_id: String = raw_item_id
-            .chars()
-            .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
-            .collect();
+        let call_id = sanitize_openai_id_chars(raw_call_id);
+        let item_id = sanitize_openai_id_chars(raw_item_id);
         let combined_id = if !item_id.is_empty() {
             format!("{call_id}_{item_id}")
         } else {
@@ -295,29 +320,19 @@ fn normalize_openai_tool_call_id(id: &str, model: &Model) -> String {
         if combined_id.len() <= 40 {
             return combined_id;
         }
-        let hash = crate::transform_messages::short_hash(id);
-        let hash_prefix = if hash.len() >= 8 { &hash[..8] } else { &hash };
-        let max_prefix_len = (40usize.saturating_sub(hash_prefix.len() + 1)).max(1);
-        let prefix = if call_id.len() > max_prefix_len {
-            &call_id[..max_prefix_len]
-        } else {
-            &call_id
-        };
-        return format!("{prefix}_{hash_prefix}");
+        return cap_openai_40(id, &call_id);
     }
 
     // Every provider routing through the OpenAI Completions schema enforces
     // the same 40-character id limit, not just `provider == "openai"`.
-    let needs_trim = matches!(
-        model.provider.as_str(),
-        "openai" | "openrouter" | "github-copilot" | "azure" | "azure-openai-responses"
-    );
-    if needs_trim && id.chars().count() > 40 {
-        let hash = crate::transform_messages::short_hash(id);
-        let hash_prefix: String = hash.chars().take(8).collect();
-        let keep = 40usize.saturating_sub(hash_prefix.chars().count() + 1).max(1);
-        let prefix: String = id.chars().take(keep).collect();
-        return format!("{prefix}_{hash_prefix}");
+    let prov = model.provider.trim();
+    let needs_trim = prov.eq_ignore_ascii_case("openai")
+        || prov.eq_ignore_ascii_case("openrouter")
+        || prov.eq_ignore_ascii_case("github-copilot")
+        || crate::is_azure_openai_provider(prov);
+    if needs_trim {
+        let sanitized = sanitize_openai_id_chars(id);
+        return cap_openai_40(id, &sanitized);
     }
     id.to_string()
 }
@@ -336,8 +351,7 @@ fn supports_reasoning_effort(model: &Model) -> bool {
     provider.eq_ignore_ascii_case("openai")
         || provider.eq_ignore_ascii_case("openai-codex")
         || provider.eq_ignore_ascii_case("opencode")
-        || provider.eq_ignore_ascii_case("azure")
-        || provider.eq_ignore_ascii_case("azure-openai-responses")
+        || crate::is_azure_openai_provider(provider)
         || provider.eq_ignore_ascii_case("github-copilot")
 }
 
@@ -354,11 +368,46 @@ fn is_openai_24h_cache_model(model_id: &str) -> bool {
     let bare = id.rsplit('/').next().unwrap_or(&id);
     bare == "gpt-4.1"
         || bare.starts_with("gpt-4.1-")
-        || bare == "gpt-5"
-        || bare.starts_with("gpt-5-")
-        || bare.starts_with("gpt-5.")
         || bare == "codex"
         || bare.starts_with("codex-")
+        || crate::model_discovery::parse_openai_gpt_version(bare)
+            .is_some_and(|(major, _)| major >= 5)
+}
+
+pub(crate) fn openai_reasoning_effort_str(
+    model: &Model,
+    level: ThinkingLevel,
+) -> Option<&'static str> {
+    let id = model.id.trim().to_ascii_lowercase();
+    let bare = id.rsplit('/').next().unwrap_or(&id);
+    let is_gpt6_plus =
+        crate::model_discovery::parse_openai_gpt_version(bare).is_some_and(|(maj, _)| maj >= 6);
+    match level {
+        ThinkingLevel::Off => {
+            if is_gpt6_plus && !bare.contains("-astra") {
+                Some("none")
+            } else {
+                None
+            }
+        }
+        ThinkingLevel::Minimal | ThinkingLevel::Low => Some("low"),
+        ThinkingLevel::Medium => Some("medium"),
+        ThinkingLevel::High => Some("high"),
+        ThinkingLevel::Xhigh => {
+            if is_gpt6_plus {
+                Some("xhigh")
+            } else {
+                Some("high")
+            }
+        }
+        ThinkingLevel::Max => {
+            if is_gpt6_plus {
+                Some("max")
+            } else {
+                Some("high")
+            }
+        }
+    }
 }
 
 /// Inserts host- and compat-gated `prompt_cache_key` / `prompt_cache_retention` parameters
@@ -646,7 +695,12 @@ pub fn build_openai_request(
                         true
                     }
                     serde_json::Value::Array(arr) => {
-                        if let Some(last) = arr.last_mut().and_then(|b| b.as_object_mut()) {
+                        if let Some(last) = arr
+                            .iter_mut()
+                            .rev()
+                            .filter_map(|b| b.as_object_mut())
+                            .find(|obj| obj.get("type").and_then(|t| t.as_str()) == Some("text"))
+                        {
                             last.insert("cache_control".to_string(), cc_val.clone());
                             true
                         } else {
@@ -711,10 +765,9 @@ pub fn build_openai_request(
         }
     }
 
-    let is_reasoning = model.reasoning
-        || model.id.starts_with("o1")
-        || model.id.starts_with("o3")
-        || model.id.starts_with("o4");
+    let bare_id_lower = model.id.trim().to_ascii_lowercase();
+    let bare_id_lower = bare_id_lower.rsplit('/').next().unwrap_or(&bare_id_lower);
+    let is_reasoning = model.reasoning || crate::model_discovery::is_openai_o_series(bare_id_lower);
 
     let supports_temperature = model
         .compat
@@ -727,8 +780,14 @@ pub fn build_openai_request(
         }
     }
 
+    let prov_lower = model.provider.trim().to_ascii_lowercase();
+    let use_max_completion_tokens = matches!(
+        prov_lower.as_str(),
+        "openai" | "openai-codex" | "openai-chatgpt" | "github-copilot"
+    ) || crate::azure_openai::is_azure_openai_provider(&prov_lower)
+        || crate::model_discovery::is_openai_o_series(bare_id_lower);
     if let Some(max_tokens) = options.max_tokens {
-        if is_reasoning {
+        if is_reasoning && use_max_completion_tokens {
             req_map.insert(
                 "max_completion_tokens".to_string(),
                 serde_json::json!(max_tokens),
@@ -747,18 +806,20 @@ pub fn build_openai_request(
                         "reasoning".to_string(),
                         serde_json::json!({ "enabled": false }),
                     );
+                } else if supports_reasoning_effort(model) {
+                    if let Some(effort) = openai_reasoning_effort_str(model, ThinkingLevel::Off) {
+                        req_map.insert("reasoning_effort".to_string(), serde_json::json!(effort));
+                    }
                 }
-            } else {
-                let effort = match level {
-                    ThinkingLevel::Minimal | ThinkingLevel::Low => "low",
-                    ThinkingLevel::Medium => "medium",
-                    ThinkingLevel::High | ThinkingLevel::Xhigh | ThinkingLevel::Max => "high",
-                    ThinkingLevel::Off => "low",
-                };
+            } else if let Some(effort) = openai_reasoning_effort_str(model, *level) {
                 if is_openrouter {
+                    let or_effort = match effort {
+                        "xhigh" | "max" => "high",
+                        other => other,
+                    };
                     req_map.insert(
                         "reasoning".to_string(),
-                        serde_json::json!({ "effort": effort }),
+                        serde_json::json!({ "effort": or_effort }),
                     );
                 } else if supports_reasoning_effort(model) {
                     req_map.insert("reasoning_effort".to_string(), serde_json::json!(effort));
@@ -790,6 +851,7 @@ pub struct OpenAiStreamState {
     active_thinking_index: Option<usize>,
     active_text_index: Option<usize>,
     tool_calls_by_index: HashMap<usize, ActiveToolCall>,
+    raw_prompt_tokens: Option<u64>,
     secrets: Vec<String>,
 }
 
@@ -805,6 +867,7 @@ impl OpenAiStreamState {
             active_thinking_index: None,
             active_text_index: None,
             tool_calls_by_index: HashMap::new(),
+            raw_prompt_tokens: None,
             secrets: Vec::new(),
         }
     }
@@ -902,12 +965,15 @@ impl OpenAiStreamState {
             // OpenAI's prompt_tokens already includes cached_tokens (and cache_write_tokens on
             // OpenRouter). Bill the non-cached portion at the input rate to avoid double counting.
             if let Some(prompt) = usage.get("prompt_tokens").and_then(|v| v.as_u64()) {
+                self.raw_prompt_tokens = Some(prompt);
+            }
+            if let Some(raw_prompt) = self.raw_prompt_tokens {
                 let deducted = self
                     .output
                     .usage
                     .cache_read
                     .saturating_add(self.output.usage.cache_write);
-                self.output.usage.input = prompt.saturating_sub(deducted);
+                self.output.usage.input = raw_prompt.saturating_sub(deducted);
             }
             if let Some(comp) = usage.get("completion_tokens").and_then(|v| v.as_u64()) {
                 self.output.usage.output = comp;
@@ -957,6 +1023,20 @@ impl OpenAiStreamState {
 
                 if let Some(reasoning) = reasoning_opt {
                     if !reasoning.is_empty() {
+                        if let Some(text_idx) = self.active_text_index.take() {
+                            let text_content = if let Some(AssistantContentBlock::Text(t)) =
+                                self.output.content.get(text_idx)
+                            {
+                                t.text.clone()
+                            } else {
+                                String::new()
+                            };
+                            out.push(AssistantMessageEvent::TextEnd {
+                                content_index: text_idx,
+                                content: text_content,
+                                partial: self.output.clone(),
+                            });
+                        }
                         let content_index = match self.active_thinking_index {
                             Some(idx) => idx,
                             None => {
@@ -1081,6 +1161,35 @@ impl OpenAiStreamState {
                             .and_then(|v| v.as_u64())
                             .unwrap_or(0) as usize;
 
+                        let has_collision = self.tool_calls_by_index.get(&idx).is_some_and(|active| {
+                            tc_chunk
+                                .get("id")
+                                .and_then(|v| v.as_str())
+                                .filter(|s| !s.is_empty())
+                                .is_some_and(|id| !active.id.is_empty() && id != active.id)
+                        });
+                        if has_collision {
+                            if let Some(prev) = self.tool_calls_by_index.remove(&idx) {
+                                let tool_call = if let Some(AssistantContentBlock::ToolCall(tc)) =
+                                    self.output.content.get(prev.content_index)
+                                {
+                                    tc.clone()
+                                } else {
+                                    ToolCall {
+                                        id: prev.id.clone(),
+                                        name: prev.name.clone(),
+                                        arguments: serde_json::Map::new(),
+                                        arguments_error: None,
+                                        thought_signature: None,
+                                    }
+                                };
+                                out.push(AssistantMessageEvent::ToolCallEnd {
+                                    content_index: prev.content_index,
+                                    tool_call,
+                                    partial: self.output.clone(),
+                                });
+                            }
+                        }
                         let (content_index, args_delta) = if let Some(active) =
                             self.tool_calls_by_index.get_mut(&idx)
                         {
@@ -1101,11 +1210,13 @@ impl OpenAiStreamState {
                                 .and_then(|f| f.get("name"))
                                 .and_then(|v| v.as_str())
                             {
-                                active.name.push_str(name);
-                                if let Some(AssistantContentBlock::ToolCall(tc)) =
-                                    self.output.content.get_mut(active.content_index)
-                                {
-                                    tc.name = active.name.clone();
+                                if active.name.is_empty() && !name.is_empty() {
+                                    active.name = name.to_string();
+                                    if let Some(AssistantContentBlock::ToolCall(tc)) =
+                                        self.output.content.get_mut(active.content_index)
+                                    {
+                                        tc.name = active.name.clone();
+                                    }
                                 }
                             }
                             let delta = tc_chunk
@@ -2631,5 +2742,215 @@ mod tests {
         assert_eq!(result.usage.cache_read, 800);
         assert_eq!(result.usage.input, 200);
         assert_eq!(result.usage.output, 25);
+    }
+
+    #[test]
+    fn gpt_6_plus_gets_24h_cache_and_extended_and_none_effort() {
+        let ctx = Context::default();
+        for id in ["gpt-6-sol", "gpt-6.2-astra", "gpt-7-future"] {
+            let model = Model {
+                id: id.to_string(),
+                name: id.to_string(),
+                api: "openai-completions".to_string(),
+                provider: "openai".to_string(),
+                base_url: "https://api.openai.com/v1".to_string(),
+                reasoning: true,
+                input: vec!["text".to_string()],
+                cost: ModelCost::default(),
+                context_window: 1_050_000,
+                max_tokens: 128_000,
+                headers: None,
+                compat: None,
+                thinking_level_map: None,
+            };
+            let req_xhigh = build_openai_request(
+                &model,
+                &ctx,
+                &StreamOptions {
+                    session_id: Some("sess-1".to_string()),
+                    cache_retention: Some(CacheRetention::Long),
+                    reasoning: Some(ThinkingLevel::Xhigh),
+                    ..Default::default()
+                },
+            );
+            assert_eq!(req_xhigh["prompt_cache_retention"], "24h", "{id} 24h cache");
+            assert_eq!(req_xhigh["reasoning_effort"], "xhigh", "{id} xhigh effort");
+
+            let req_max = build_openai_request(
+                &model,
+                &ctx,
+                &StreamOptions {
+                    reasoning: Some(ThinkingLevel::Max),
+                    ..Default::default()
+                },
+            );
+            assert_eq!(req_max["reasoning_effort"], "max", "{id} max effort");
+        }
+
+        let sol = Model {
+            id: "gpt-6.2-sol".to_string(),
+            name: "GPT-6.2 Sol".to_string(),
+            api: "openai-completions".to_string(),
+            provider: "openai".to_string(),
+            base_url: "https://api.openai.com/v1".to_string(),
+            reasoning: true,
+            ..Default::default()
+        };
+        let req_off = build_openai_request(
+            &sol,
+            &ctx,
+            &StreamOptions {
+                reasoning: Some(ThinkingLevel::Off),
+                ..Default::default()
+            },
+        );
+        assert_eq!(req_off["reasoning_effort"], "none");
+    }
+
+    #[test]
+    fn openai_case_insensitive_id_trim_model_prefix_thinking_close_and_cache_control() {
+        // 1. Case-insensitive provider normalization & sanitization without pipe
+        let mut m = test_model();
+        m.provider = "OpenAI".to_string();
+        let norm = normalize_openai_tool_call_id("call:bad/id", &m);
+        assert_eq!(norm, "call_bad_id");
+
+        // 2. Prefix/uppercase o3 suppresses temperature
+        m.id = "OpenAI/o3-mini".to_string();
+        m.reasoning = false;
+        let ctx = Context {
+            system_prompt: None,
+            messages: vec![Message::User(UserMessage {
+                content: UserContent::Blocks(vec![
+                    UserContentBlock::Text(TextContent {
+                        text: "look".to_string(),
+                        text_signature: None,
+                    }),
+                    UserContentBlock::Image(ImageContent {
+                        data: "AAAA".to_string(),
+                        mime_type: "image/png".to_string(),
+                    }),
+                ]),
+                timestamp: 1,
+            })],
+            tools: None,
+        };
+        let req_o3 = build_openai_request(
+            &m,
+            &ctx,
+            &StreamOptions {
+                temperature: Some(0.5),
+                ..Default::default()
+            },
+        );
+        assert!(req_o3.get("temperature").is_none());
+
+        // 3. OpenRouter Anthropic cache_control attaches to last text part, not trailing image_url
+        let mut or = test_model();
+        or.provider = "openrouter".to_string();
+        or.id = "anthropic/claude-sonnet-4".to_string();
+        or.input = vec!["text".to_string(), "image".to_string()];
+        let req_or = build_openai_request(
+            &or,
+            &ctx,
+            &StreamOptions {
+                cache_retention: Some(CacheRetention::Short),
+                ..Default::default()
+            },
+        );
+        let parts = req_or["messages"][0]["content"].as_array().unwrap();
+        assert!(parts[0].get("cache_control").is_some(), "text block must get cache_control");
+        assert!(parts[1].get("cache_control").is_none(), "image_url block must not get cache_control");
+
+        // 4. Thinking after text closes active text block; repeated function.name is not concatenated
+        let mut state = OpenAiStreamState::new(&m);
+        let mut out = Vec::new();
+        state.process_chunk_into(
+            &serde_json::json!({ "choices": [{ "delta": { "content": "hi" } }] }).to_string(),
+            &mut out,
+        );
+        state.process_chunk_into(
+            &serde_json::json!({ "choices": [{ "delta": { "reasoning_content": "hmm" } }] }).to_string(),
+            &mut out,
+        );
+        assert!(
+            out.iter().any(|e| matches!(e, AssistantMessageEvent::TextEnd { content_index: 0, .. })),
+            "TextEnd must fire before ThinkingStart"
+        );
+        state.process_chunk_into(
+            &serde_json::json!({
+                "choices": [{
+                    "delta": { "tool_calls": [{ "index": 0, "id": "c1", "function": { "name": "read", "arguments": "{" } }] }
+                }]
+            }).to_string(),
+            &mut out,
+        );
+        state.process_chunk_into(
+            &serde_json::json!({
+                "choices": [{
+                    "delta": { "tool_calls": [{ "index": 0, "id": "c1", "function": { "name": "read", "arguments": "}" } }] }
+                }]
+            }).to_string(),
+            &mut out,
+        );
+        let done = state.finish_into(&mut out);
+        assert_eq!(done.tool_calls()[0].name, "read");
+    }
+
+    #[test]
+    fn distinct_tool_id_same_index_opens_new_slot_max_tokens_non_openai_and_rededuct_usage() {
+        let mut state = OpenAiStreamState::new(&test_model());
+        let mut out = Vec::new();
+        state.process_chunk_into(
+            &serde_json::json!({
+                "choices": [{
+                    "delta": { "tool_calls": [{ "index": 0, "id": "call_1", "function": { "name": "read", "arguments": "{\"a\":1}" } }] }
+                }]
+            })
+            .to_string(),
+            &mut out,
+        );
+        state.process_chunk_into(
+            &serde_json::json!({
+                "choices": [{
+                    "delta": { "tool_calls": [{ "index": 0, "id": "call_2", "function": { "name": "bash", "arguments": "{\"b\":2}" } }] }
+                }]
+            })
+            .to_string(),
+            &mut out,
+        );
+        let msg = state.finish_into(&mut out);
+        assert_eq!(msg.tool_calls().len(), 2, "distinct id at same index must not clobber first tool call");
+        assert_eq!(msg.tool_calls()[0].id, "call_1");
+        assert_eq!(msg.tool_calls()[1].id, "call_2");
+
+        let mut ds = test_model();
+        ds.provider = "deepseek".to_string();
+        ds.id = "deepseek-reasoner".to_string();
+        ds.reasoning = true;
+        let ds_req = build_openai_request(
+            &ds,
+            &Context::default(),
+            &StreamOptions {
+                max_tokens: Some(1024),
+                ..Default::default()
+            },
+        );
+        assert_eq!(ds_req["max_tokens"], 1024);
+        assert!(ds_req.get("max_completion_tokens").is_none());
+
+        let mut usage_state = OpenAiStreamState::new(&test_model());
+        let mut u_out = Vec::new();
+        usage_state.process_chunk_into(
+            &serde_json::json!({ "usage": { "prompt_tokens": 100, "completion_tokens": 10 } }).to_string(),
+            &mut u_out,
+        );
+        usage_state.process_chunk_into(
+            &serde_json::json!({ "usage": { "prompt_tokens_details": { "cached_tokens": 40 } } }).to_string(),
+            &mut u_out,
+        );
+        let u_done = usage_state.finish_into(&mut u_out);
+        assert_eq!(u_done.usage.cache_read, 40);
+        assert_eq!(u_done.usage.input, 60);
     }
 }

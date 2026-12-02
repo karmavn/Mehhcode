@@ -41,12 +41,18 @@ impl AgentTool for NoteWriteTool {
         _cancel: CancellationToken,
         _on_update: Option<AgentToolUpdateCallback>,
     ) -> Result<AgentToolResult, String> {
+        const SCRATCHPAD_MAX_KEY_CHARS: usize = 128;
         let key = params
             .get("key")
             .and_then(|v| v.as_str())
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .ok_or_else(|| "Missing required 'key' parameter".to_string())?;
+        if key.chars().count() > SCRATCHPAD_MAX_KEY_CHARS {
+            return Err(format!(
+                "Scratchpad key exceeds maximum length ({SCRATCHPAD_MAX_KEY_CHARS} chars)"
+            ));
+        }
         let value = params
             .get("value")
             .and_then(|v| v.as_str())
@@ -93,12 +99,18 @@ impl AgentTool for NoteReadTool {
         _cancel: CancellationToken,
         _on_update: Option<AgentToolUpdateCallback>,
     ) -> Result<AgentToolResult, String> {
+        const SCRATCHPAD_MAX_KEY_CHARS: usize = 128;
         let key = params
             .get("key")
             .and_then(|v| v.as_str())
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .ok_or_else(|| "Missing required 'key' parameter".to_string())?;
+        if key.chars().count() > SCRATCHPAD_MAX_KEY_CHARS {
+            return Err(format!(
+                "Scratchpad key exceeds maximum length ({SCRATCHPAD_MAX_KEY_CHARS} chars)"
+            ));
+        }
         let pad = self.pad.read().await;
         match pad.get(key) {
             Some(v) => Ok(AgentToolResult::text(v.clone())),

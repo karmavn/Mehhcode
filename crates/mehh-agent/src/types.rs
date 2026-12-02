@@ -175,6 +175,7 @@ pub struct AfterToolCallContext {
     pub args: serde_json::Map<String, serde_json::Value>,
     pub result: AgentToolResult,
     pub is_error: bool,
+    pub duration_ms: Option<u64>,
     pub context: AgentContext,
 }
 

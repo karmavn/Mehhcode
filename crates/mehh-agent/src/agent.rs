@@ -350,10 +350,11 @@ impl Agent {
 
         let config = self.build_loop_config();
         let on_event = self.build_on_event();
+        let initial_len = self.messages.len();
         let mut guard = StreamingStateGuard {
             state: self.state.clone(),
             cancel: config.cancel.clone(),
-            initial_len: self.messages.len(),
+            initial_len,
             completed: false,
         };
 
@@ -369,6 +370,11 @@ impl Agent {
         drop(guard);
 
         self.messages.extend(new_messages.iter().cloned());
+        {
+            let mut st = mehh_ai::write_recover(&self.state);
+            st.messages.truncate(initial_len);
+            st.messages.extend(new_messages.iter().cloned());
+        }
         new_messages
     }
 
@@ -406,8 +412,47 @@ impl Agent {
                     AgentEvent::MessageStart { message } => {
                         st.streaming_message = Some(message.clone());
                     }
-                    AgentEvent::MessageUpdate { message, .. } => {
-                        st.streaming_message = Some(Message::Assistant(message.clone()));
+                    AgentEvent::MessageUpdate {
+                        message,
+                        assistant_message_event,
+                    } => {
+                        let next_msg = match (
+                            message.content.is_empty(),
+                            st.streaming_message.as_ref(),
+                        ) {
+                            (true, Some(Message::Assistant(prev))) => {
+                                let mut updated = message.clone();
+                                updated.content = prev.content.clone();
+                                match assistant_message_event {
+                                    mehh_ai::AssistantMessageEvent::TextDelta {
+                                        content_index,
+                                        delta,
+                                        ..
+                                    } => {
+                                        if let Some(mehh_ai::AssistantContentBlock::Text(tc)) =
+                                            updated.content.get_mut(*content_index)
+                                        {
+                                            tc.text.push_str(delta);
+                                        }
+                                    }
+                                    mehh_ai::AssistantMessageEvent::ThinkingDelta {
+                                        content_index,
+                                        delta,
+                                        ..
+                                    } => {
+                                        if let Some(mehh_ai::AssistantContentBlock::Thinking(tc)) =
+                                            updated.content.get_mut(*content_index)
+                                        {
+                                            tc.thinking.push_str(delta);
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                                updated
+                            }
+                            _ => message.clone(),
+                        };
+                        st.streaming_message = Some(Message::Assistant(next_msg));
                     }
                     AgentEvent::MessageEnd { message } => {
                         st.streaming_message = None;
@@ -1129,5 +1174,116 @@ mod tests {
             agent.messages().len(),
             "state.messages must stay synchronized with agent.messages on drop"
         );
+    }
+
+    #[tokio::test]
+    async fn prepare_request_tail_mutation_syncs_state_messages() {
+        let provider = Arc::new(FauxProvider::new());
+        provider.add_response(faux_assistant_message("done"));
+
+        let mut agent = Agent::new(faux_model(), provider).with_prepare_request(Arc::new(
+            |req_ctx, _cancel| {
+                Box::pin(async move {
+                    let mut ctx = req_ctx.context;
+                    let msgs = Arc::make_mut(&mut ctx.messages);
+                    if let Some(Message::User(u)) = msgs.last_mut() {
+                        u.content = UserContent::Text("mutated prompt".to_string());
+                    }
+                    Some(crate::types::AgentRequestUpdate {
+                        context: Some(ctx),
+                        ..Default::default()
+                    })
+                })
+            },
+        ));
+
+        let _ = agent.prompt_text("original prompt").await;
+        assert_eq!(
+            agent.state().messages,
+            agent.messages(),
+            "Agent::state().messages must stay in sync with Agent::messages() after prepare_request tail mutation"
+        );
+    }
+
+    #[tokio::test]
+    async fn streaming_message_retains_content_on_text_and_thinking_deltas() {
+        let model = mehh_ai::Model {
+            id: "claude-sonnet-4-5".to_string(),
+            name: "Claude Sonnet 4.5".to_string(),
+            api: "anthropic-messages".to_string(),
+            provider: "anthropic".to_string(),
+            ..Default::default()
+        };
+        let provider = Arc::new(FauxProvider::new());
+        let agent = Agent::new(model.clone(), provider);
+        let on_event = agent.build_on_event().expect("event callback");
+
+        let mut start_msg = mehh_ai::AssistantMessage::empty_for_model(&model);
+        start_msg.content.push(mehh_ai::AssistantContentBlock::Thinking(
+            mehh_ai::ThinkingContent {
+                thinking: String::new(),
+                thinking_signature: None,
+                redacted: None,
+            },
+        ));
+        on_event(AgentEvent::MessageStart {
+            message: Message::Assistant(start_msg.clone()),
+        });
+        on_event(AgentEvent::MessageUpdate {
+            message: start_msg.metadata_clone(),
+            assistant_message_event: mehh_ai::AssistantMessageEvent::ThinkingDelta {
+                content_index: 0,
+                delta: "plan".to_string(),
+                partial: start_msg.metadata_clone(),
+            },
+        });
+        let thinking_text = |msg: &mehh_ai::AssistantMessage| -> String {
+            msg.content
+                .iter()
+                .filter_map(|b| match b {
+                    mehh_ai::AssistantContentBlock::Thinking(t) => Some(t.thinking.as_str()),
+                    _ => None,
+                })
+                .collect()
+        };
+        {
+            let st = agent.state();
+            let Some(Message::Assistant(a)) = st.streaming_message.as_ref() else {
+                panic!("expected streaming_message after ThinkingDelta");
+            };
+            assert_eq!(thinking_text(a), "plan");
+        }
+
+        let mut with_text = start_msg;
+        if let Some(mehh_ai::AssistantContentBlock::Thinking(t)) = with_text.content.get_mut(0) {
+            t.thinking = "plan".to_string();
+        }
+        with_text.content.push(mehh_ai::AssistantContentBlock::Text(
+            mehh_ai::TextContent {
+                text: String::new(),
+                text_signature: None,
+            },
+        ));
+        on_event(AgentEvent::MessageUpdate {
+            message: with_text.clone(),
+            assistant_message_event: mehh_ai::AssistantMessageEvent::TextStart {
+                content_index: 1,
+                partial: with_text.clone(),
+            },
+        });
+        on_event(AgentEvent::MessageUpdate {
+            message: with_text.metadata_clone(),
+            assistant_message_event: mehh_ai::AssistantMessageEvent::TextDelta {
+                content_index: 1,
+                delta: "hello".to_string(),
+                partial: with_text.metadata_clone(),
+            },
+        });
+        let st = agent.state();
+        let Some(Message::Assistant(a)) = st.streaming_message.as_ref() else {
+            panic!("expected streaming_message after TextDelta");
+        };
+        assert_eq!(thinking_text(a), "plan");
+        assert_eq!(a.text_content(), "hello");
     }
 }

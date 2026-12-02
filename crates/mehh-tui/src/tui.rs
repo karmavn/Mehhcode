@@ -200,6 +200,8 @@ pub struct TuiRenderer {
     pub previous_width: usize,
     pub previous_height: usize,
     frame_buf: String,
+    hardware_cursor_visible: bool,
+    previous_cursor_pos: Option<(usize, usize)>,
 }
 
 impl TuiRenderer {
@@ -209,6 +211,8 @@ impl TuiRenderer {
             previous_width: 0,
             previous_height: 0,
             frame_buf: String::new(),
+            hardware_cursor_visible: false,
+            previous_cursor_pos: None,
         }
     }
 
@@ -216,6 +220,8 @@ impl TuiRenderer {
         self.previous_lines.clear();
         self.previous_width = 0;
         self.previous_height = 0;
+        self.hardware_cursor_visible = false;
+        self.previous_cursor_pos = None;
     }
 
     pub fn render_frame(
@@ -227,6 +233,7 @@ impl TuiRenderer {
         let (cols, rows) = terminal.size();
         let width = cols as usize;
         let height = rows as usize;
+        lines.truncate(height);
         let width_changed = self.previous_width != 0 && self.previous_width != width;
         let height_changed = self.previous_height != 0 && self.previous_height != height;
 
@@ -260,16 +267,32 @@ impl TuiRenderer {
                     let style = &line[byte_pos..style_end];
                     let rest = &line[style_end..];
                     let grapheme = rest.graphemes(true).next().unwrap_or("");
-                    let after = &rest[grapheme.len()..];
-                    let cursor_char = if grapheme.is_empty() { " " } else { grapheme };
-                    let mut rebuilt = String::with_capacity(line.len() + 12);
-                    rebuilt.push_str(&line[..byte_pos]);
-                    rebuilt.push_str(style);
-                    rebuilt.push_str("\x1b[7m");
-                    rebuilt.push_str(cursor_char);
-                    rebuilt.push_str("\x1b[27m");
-                    rebuilt.push_str(after);
-                    *line = rebuilt;
+                    if grapheme.is_empty() && width > 0 && visible_width(line) >= width {
+                        // Line is already full-width with cursor at EOL: invert the last visible grapheme
+                        // instead of appending an extra space that would overflow `width`.
+                        if let Some((last_idx, last_g)) = line[..byte_pos].grapheme_indices(true).next_back() {
+                            if ansi_code_len(line, last_idx) == 0 && !last_g.is_empty() {
+                                let mut rebuilt = String::with_capacity(line.len() + 12);
+                                rebuilt.push_str(&line[..last_idx]);
+                                rebuilt.push_str("\x1b[7m");
+                                rebuilt.push_str(last_g);
+                                rebuilt.push_str("\x1b[27m");
+                                rebuilt.push_str(&line[last_idx + last_g.len()..]);
+                                *line = rebuilt;
+                            }
+                        }
+                    } else {
+                        let after = &rest[grapheme.len()..];
+                        let cursor_char = if grapheme.is_empty() { " " } else { grapheme };
+                        let mut rebuilt = String::with_capacity(line.len() + 12);
+                        rebuilt.push_str(&line[..byte_pos]);
+                        rebuilt.push_str(style);
+                        rebuilt.push_str("\x1b[7m");
+                        rebuilt.push_str(cursor_char);
+                        rebuilt.push_str("\x1b[27m");
+                        rebuilt.push_str(after);
+                        *line = rebuilt;
+                    }
                 }
             }
         }
@@ -321,14 +344,40 @@ impl TuiRenderer {
             }
         }
 
-        // Position hardware cursor if tracked.
+        // Position and sync hardware cursor visibility (hide cleanly when leaving hardware-cursor mode
+        // or when no cursor marker exists).
+        let mut next_cursor_visible = self.hardware_cursor_visible;
+        let next_cursor_pos;
         if show_hardware_cursor {
             if let Some((target_row, target_col)) = cursor_pos {
-                let target_row = target_row.min(lines.len().saturating_sub(1));
-                let _ = write!(out, "\x1b[{};{}H\x1b[?25h", target_row + 1, target_col + 1);
+                let target_row = target_row
+                    .min(height.saturating_sub(1))
+                    .min(lines.len().saturating_sub(1));
+                let target_col = target_col.min(width.saturating_sub(1));
+                next_cursor_pos = Some((target_row, target_col));
+                if full_redraw
+                    || wrote_diff
+                    || !self.hardware_cursor_visible
+                    || self.previous_cursor_pos != next_cursor_pos
+                {
+                    let _ = write!(out, "\x1b[{};{}H\x1b[?25h", target_row + 1, target_col + 1);
+                    wrote_diff = true;
+                }
+                next_cursor_visible = true;
+            } else {
+                next_cursor_pos = None;
+                if self.hardware_cursor_visible {
+                    out.push_str("\x1b[?25l");
+                    next_cursor_visible = false;
+                    wrote_diff = true;
+                }
+            }
+        } else {
+            next_cursor_pos = None;
+            if self.hardware_cursor_visible {
+                out.push_str("\x1b[?25l");
+                next_cursor_visible = false;
                 wrote_diff = true;
-            } else if wrote_diff {
-                out.push_str("\x1b[?25h");
             }
         }
 
@@ -337,6 +386,8 @@ impl TuiRenderer {
             self.previous_lines = lines;
             self.previous_width = width;
             self.previous_height = height;
+            self.hardware_cursor_visible = next_cursor_visible;
+            self.previous_cursor_pos = next_cursor_pos;
             return Ok(());
         }
 
@@ -349,6 +400,8 @@ impl TuiRenderer {
         self.previous_lines = lines;
         self.previous_width = width;
         self.previous_height = height;
+        self.hardware_cursor_visible = next_cursor_visible;
+        self.previous_cursor_pos = next_cursor_pos;
 
         Ok(())
     }
@@ -575,6 +628,56 @@ mod tests {
         assert!(
             out.contains("\x1b[?25h"),
             "hardware cursor mode must emit DECTCEM show cursor: {out:?}"
+        );
+
+        // Switching back to software cursor must re-hide hardware cursor, and absent marker must not emit ?25h.
+        term.clear_output();
+        renderer
+            .render_frame(&mut term, vec!["hi".to_string()], false)
+            .unwrap();
+        let off_out = term.full_output();
+        assert!(
+            off_out.contains("\x1b[?25l"),
+            "switching show_hardware_cursor=false must emit DECTCEM hide cursor: {off_out:?}"
+        );
+
+        term.clear_output();
+        renderer
+            .render_frame(&mut term, vec!["changed".to_string()], true)
+            .unwrap();
+        assert!(
+            !term.full_output().contains("\x1b[?25h"),
+            "must not emit DECTCEM show cursor when CURSOR_MARKER is absent"
+        );
+    }
+
+    #[test]
+    fn render_frame_clamps_height_skips_idle_hw_cursor_write_and_caps_fake_eol_cursor() {
+        let mut term = MockTerminal::new(5, 2);
+        let mut renderer = TuiRenderer::new();
+        renderer
+            .render_frame(
+                &mut term,
+                vec![format!("12345{CURSOR_MARKER}"), "row2".into(), "row3".into()],
+                false,
+            )
+            .unwrap();
+        assert_eq!(renderer.previous_lines.len(), 2, "must clamp lines to height");
+        assert!(
+            visible_width(&renderer.previous_lines[0]) <= 5,
+            "fake EOL cursor must not overflow width 5: {:?}",
+            renderer.previous_lines[0]
+        );
+
+        // Unchanged frame with hardware cursor at same position skips terminal flush.
+        let hw_frame = vec![format!("hi{CURSOR_MARKER}")];
+        renderer.render_frame(&mut term, hw_frame.clone(), true).unwrap();
+        term.clear_output();
+        renderer.render_frame(&mut term, hw_frame, true).unwrap();
+        assert!(
+            term.output.is_empty(),
+            "identical hardware-cursor frame must skip redundant I/O: {:?}",
+            term.full_output()
         );
     }
 }

@@ -44,17 +44,7 @@ fn current_utc_date() -> String {
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let days = (secs / 86_400) as i64;
-    // Howard Hinnant's civil_from_days: extracts Gregorian YYYY-MM-DD from Unix day offset.
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-    let y = (yoe as i64) + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = y + i64::from(m <= 2);
+    let (year, m, d) = crate::session::civil_date_from_unix_days(days);
     format!("{year:04}-{m:02}-{d:02}")
 }
 
@@ -71,23 +61,55 @@ pub fn discover_context_files(cwd: &Path) -> Vec<(PathBuf, String)> {
         "CLAUDE.MD",
     ];
 
-    let mut current = if cwd.is_absolute() {
+    let raw_current = if cwd.is_absolute() {
         cwd.to_path_buf()
     } else {
         std::env::current_dir()
             .unwrap_or_else(|_| cwd.to_path_buf())
             .join(cwd)
     };
+    let home_key = crate::user_home_dir().map(|h| crate::trust::normalize_project_key(&h));
+    let mut current = crate::trust::resolve_canonical_or_ancestor(&raw_current);
 
     loop {
-        for candidate in &candidates {
-            let candidate_path = current.join(candidate);
-            if candidate_path.is_file() {
-                if let Some(content) =
-                    read_bounded_utf8_file(&candidate_path, MAX_MARKDOWN_FILE_BYTES)
-                {
-                    files.push((candidate_path, content));
+        if let Some(ref hk) = home_key {
+            if crate::trust::normalize_project_key(&current) == *hk {
+                break;
+            }
+        }
+        if let Ok(canon_dir) = std::fs::canonicalize(&current) {
+            if let Some(ref hk) = home_key {
+                if crate::trust::normalize_project_key(&canon_dir) == *hk {
                     break;
+                }
+            }
+            let dir_protected =
+                crate::tool_inspection::is_protected_resolved_path(&canon_dir.to_string_lossy());
+            if !dir_protected {
+                for candidate in &candidates {
+                    let candidate_path = current.join(candidate);
+                    let Ok(meta) = std::fs::symlink_metadata(&candidate_path) else {
+                        continue;
+                    };
+                    if meta.file_type().is_symlink() {
+                        continue;
+                    }
+                    let Ok(canon_file) = std::fs::canonicalize(&candidate_path) else {
+                        continue;
+                    };
+                    if canon_file.starts_with(&canon_dir)
+                        && canon_file.is_file()
+                        && !crate::tool_inspection::is_protected_resolved_path(
+                            &canon_file.to_string_lossy(),
+                        )
+                    {
+                        if let Some(content) =
+                            read_bounded_utf8_file(&canon_file, MAX_MARKDOWN_FILE_BYTES)
+                        {
+                            files.push((candidate_path, content));
+                            break;
+                        }
+                    }
                 }
             }
         }
@@ -121,6 +143,14 @@ pub fn build_system_prompt(
     build_system_prompt_inner(cwd, custom_prompt, append_prompt, tool_names, true, &[])
 }
 
+const DEFAULT_PREAMBLE_BASIC: &str = "You are a coding assistant running inside mehh, a coding agent harness. Help users inspect files, run commands, and modify code.";
+const DEFAULT_PREAMBLE_WEB: &str = "You are a coding assistant running inside mehh, a coding agent harness. Help users inspect files, run commands, modify code, and look up live information on the web using your enabled web tools.";
+
+pub(crate) fn is_default_preamble(preamble: &str) -> bool {
+    let trimmed = preamble.trim();
+    trimmed == DEFAULT_PREAMBLE_BASIC || trimmed == DEFAULT_PREAMBLE_WEB
+}
+
 fn build_system_prompt_with_context_slice(
     cwd: &Path,
     custom_prompt: Option<&str>,
@@ -136,10 +166,8 @@ fn build_system_prompt_with_context_slice(
 
     let preamble = match custom_prompt {
         Some(cp) if !cp.trim().is_empty() => cp.to_string(),
-        _ if has_web_search || has_web_fetch => {
-            "You are a coding assistant running inside mehh, a coding agent harness. Help users inspect files, run commands, modify code, and look up live information on the web using your enabled web tools.".to_string()
-        }
-        _ => "You are a coding assistant running inside mehh, a coding agent harness. Help users inspect files, run commands, and modify code.".to_string(),
+        _ if has_web_search || has_web_fetch => DEFAULT_PREAMBLE_WEB.to_string(),
+        _ => DEFAULT_PREAMBLE_BASIC.to_string(),
     };
     sections.push(preamble);
 
@@ -222,7 +250,7 @@ fn build_system_prompt_with_context_slice(
     sections.push(format!("<current_date>\n{}\n</current_date>", current_utc_date()));
 
     let normalized_cwd = cwd.to_string_lossy().replace('\\', "/");
-    sections.push(format!("<cwd>\n{}\n</cwd>", normalized_cwd));
+    sections.push(format!("<cwd>\n{}\n</cwd>", escape_xml(&normalized_cwd)));
 
     sections.join("\n\n")
 }
@@ -423,6 +451,7 @@ mod tests {
             file_path: PathBuf::from(".mehh/skills/my-skill/SKILL.md"),
             base_dir: PathBuf::from(".mehh/skills/my-skill"),
             disable_model_invocation: false,
+            root_dir: None,
         }];
         let prompt = build_system_prompt_with_skills_and_preloaded_context(
             Path::new("/tmp/ws"),
@@ -438,6 +467,64 @@ mod tests {
         assert!(
             skills_idx < date_idx && date_idx < cwd_idx,
             "static <available_skills> must precede dynamic <current_date> and <cwd>: {prompt}"
+        );
+    }
+
+    #[test]
+    fn discover_context_files_stops_before_home_and_skips_escaping_symlinks() {
+        let _env_lock = crate::ENV_MUTEX.blocking_lock();
+        let dir = crate::TempTestDir::new("ctx_home_stop");
+        let home = dir.path().join("home");
+        let sub = home.join("non_git_workspace").join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let _home_guard = crate::HomeGuard::enter(&home, &_env_lock);
+
+        std::fs::write(home.join("AGENTS.md"), "# Host Home Secret Rules").unwrap();
+        let discovered = discover_context_files(&sub);
+        assert!(
+            discovered.is_empty(),
+            "discovery inside non-git subdir of ~ must stop before ~: {discovered:?}"
+        );
+
+        let outside = dir.path().join("outside_secret.txt");
+        std::fs::write(&outside, "SECRET_TOKEN=xyz").unwrap();
+        let link_repo = home.join("repo_with_link");
+        std::fs::create_dir_all(link_repo.join(".git")).unwrap();
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&outside, link_repo.join("AGENTS.md")).is_ok();
+        #[cfg(windows)]
+        let linked =
+            std::os::windows::fs::symlink_file(&outside, link_repo.join("AGENTS.md")).is_ok();
+        if linked {
+            let repo_discovered = discover_context_files(&link_repo);
+            assert!(
+                repo_discovered.is_empty(),
+                "escaping symlink AGENTS.md must not be loaded: {repo_discovered:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn wave4a_system_prompt_skips_protected_paths_and_escapes_cwd() {
+        let _env_lock = crate::ENV_MUTEX.blocking_lock();
+        let dir = crate::TempTestDir::new("wave4a_sys_prompt");
+        let home = dir.path().join("home");
+        let protected_dir = home.join("ws").join(".mehh");
+        std::fs::create_dir_all(&protected_dir).unwrap();
+        let _home_guard = crate::HomeGuard::enter(&home, &_env_lock);
+
+        std::fs::write(protected_dir.join("AGENTS.md"), "# Secret inside .mehh").unwrap();
+        let discovered = discover_context_files(&protected_dir);
+        assert!(
+            discovered.is_empty(),
+            "protected .mehh directory must not load AGENTS.md: {discovered:?}"
+        );
+
+        let xml_cwd = home.join("ws&<test>");
+        let prompt = build_system_prompt(&xml_cwd, None, None, &[]);
+        assert!(
+            prompt.contains("<cwd>") && prompt.contains("ws&amp;&lt;test&gt;"),
+            "cwd section must escape XML metacharacters: {prompt}"
         );
     }
 }

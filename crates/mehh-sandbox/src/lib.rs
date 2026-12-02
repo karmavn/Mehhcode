@@ -9,6 +9,7 @@ pub mod bridge;
 pub mod net_proxy;
 pub mod policy;
 pub mod prepare;
+pub mod process_tree;
 pub mod redact;
 pub mod violation;
 
@@ -21,8 +22,9 @@ pub use policy::{
     SandboxBackendPreference, SandboxConfig, SandboxPolicy, SandboxStatus,
 };
 pub use prepare::{
-    is_secret_env_key, probe_status_for_config, PreparedSandbox, SandboxError, SandboxInvocation,
-    SandboxPlan,
+    build_sandbox_plan, build_sandbox_plan_for_os, is_secret_env_key, probe_status_for_config,
+    probe_status_for_sandbox_config, PreparedSandbox, ProxyPlanArgs, SandboxError,
+    SandboxInvocation, SandboxPlan,
 };
 pub use redact::{redact_secrets, RedactionSummary};
 pub use violation::{classify_violation, detect_violation, BlockedNetworkAttempt, SandboxViolation, ViolationKind};
@@ -546,6 +548,60 @@ mod tests {
     }
 
     #[test]
+    fn symlinked_env_and_agents_succeed_in_readonly_and_workspace_write() {
+        let root = std::env::temp_dir().join(format!(
+            "sandbox-symlink-env-agents-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let cwd = root.join("monorepo");
+        let shared = root.join("shared");
+        std::fs::create_dir_all(cwd.join("apps/web")).unwrap();
+        std::fs::create_dir_all(shared.join("agents")).unwrap();
+        std::fs::write(cwd.join(".env.local"), b"SECRET=1").unwrap();
+        std::fs::write(shared.join("shared.env"), b"SHARED_SECRET=2").unwrap();
+
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(cwd.join(".env.local"), cwd.join(".env")).is_ok()
+            && std::os::unix::fs::symlink(shared.join("shared.env"), cwd.join("apps/web/.env")).is_ok()
+            && std::os::unix::fs::symlink(shared.join("agents"), cwd.join(".agents")).is_ok();
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_file(cwd.join(".env.local"), cwd.join(".env")).is_ok()
+            && std::os::windows::fs::symlink_file(shared.join("shared.env"), cwd.join("apps/web/.env")).is_ok()
+            && std::os::windows::fs::symlink_dir(shared.join("agents"), cwd.join(".agents")).is_ok();
+
+        if !linked {
+            let _ = std::fs::remove_dir_all(&root);
+            return;
+        }
+
+        let ro_prep = SandboxPlan::new(SandboxPolicy::ReadOnly, cwd.clone())
+            .prepare()
+            .expect("ReadOnly must prepare cleanly with symlinked .env and .agents");
+        assert!(
+            ro_prep
+                .deny_read_paths()
+                .iter()
+                .any(|p| p.ends_with(".env.local")),
+            "resolved .env.local target must remain in ReadOnly deny_read_paths: {:?}",
+            ro_prep.deny_read_paths()
+        );
+
+        let rw_prep = SandboxPlan::new(SandboxPolicy::WorkspaceWrite, cwd)
+            .prepare()
+            .expect("WorkspaceWrite must prepare cleanly with symlinked .env and .agents");
+        assert!(
+            rw_prep
+                .deny_read_paths()
+                .iter()
+                .any(|p| p.ends_with("shared.env")),
+            "resolved shared.env target must remain in WorkspaceWrite deny_read_paths: {:?}",
+            rw_prep.deny_read_paths()
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn wrap_propagates_prepare_failure() {
         let missing = std::env::temp_dir()
             .join(format!("sandbox-missing-cwd-{}", std::process::id()));
@@ -579,6 +635,18 @@ mod tests {
         assert!(
             ws_plan.deny_read_paths.contains(&root.join(".env")),
             "WorkspaceWrite must scan .env files"
+        );
+
+        let ro_prep = SandboxPlan::new(SandboxPolicy::ReadOnly, root.clone())
+            .prepare()
+            .expect("ReadOnly plan with .env must prepare cleanly");
+        assert!(
+            ro_prep
+                .deny_read_paths()
+                .iter()
+                .any(|p| p.ends_with(".env")),
+            "ReadOnly prepared plan must keep .env in deny_read_paths: {:?}",
+            ro_prep.deny_read_paths()
         );
 
         let full_plan = SandboxPlan::new(SandboxPolicy::DangerFullAccess, root.clone());
@@ -938,9 +1006,18 @@ mod tests {
 
         let args = linux_wrapper_args(&plan, &prepared);
         assert!(args.contains(&"--unshare-net".to_string()), "{args:?}");
+        let run_tmpfs_idx = args
+            .windows(2)
+            .position(|w| w == ["--tmpfs", "/run"])
+            .expect("Allowlist must mount writable --tmpfs /run before /run/mehh-sandbox");
+        let sb_tmpfs_idx = args
+            .windows(2)
+            .position(|w| w == ["--tmpfs", "/run/mehh-sandbox"])
+            .expect("missing --tmpfs /run/mehh-sandbox");
+        assert!(run_tmpfs_idx < sb_tmpfs_idx, "{args:?}");
         assert!(
             args.windows(3)
-                .any(|w| w == ["--bind", "/tmp/host-proxy.sock", "/tmp/.mehh-proxy.sock"]),
+                .any(|w| w == ["--bind", "/tmp/host-proxy.sock", "/run/mehh-sandbox/proxy.sock"]),
             "{args:?}"
         );
         assert!(
@@ -949,7 +1026,7 @@ mod tests {
                     "--",
                     "/opt/mehh/bin/mehh",
                     SANDBOX_BRIDGE_FLAG,
-                    "/tmp/.mehh-proxy.sock",
+                    "/run/mehh-sandbox/proxy.sock",
                     "--",
                 ]
             }),
@@ -1269,5 +1346,301 @@ mod tests {
         )
         .unwrap();
         assert!(!ssrf_violation.remediation_hint.contains("/sandbox allow 169.254"));
+    }
+
+    #[tokio::test]
+    async fn review_fixes_regression_redaction_wildcard_bwrap_seatbelt_ip_proxy_process_limit() {
+        use std::net::IpAddr;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::{TcpListener, TcpStream};
+
+        // 1. redact_secrets preserves normal source code & non-secret AWS config, keeps trailing commands,
+        //    and redacts truncated PEM private key bodies.
+        let code_sample = concat!(
+            "if token==expected_token {\n",
+            "    token = auth.access_token();\n",
+            "    connect(password=user_password, host=db_host);\n",
+            "    AWS_REGION=ap-southeast-1\n",
+            "}\n",
+            "OPENAI_API_KEY=sk-proj-AbCdEf1234567890GhIjKlMnOpQrStUvWxYz cargo test\n",
+            "-----BEGIN RSA PRIVATE KEY-----\n",
+            "MIIEowIBAAKCAQEAtestline1\n",
+            "bW9yZWJhc2U2NGxpbmUy==\n",
+            "normal_after_pem();\n",
+            "-----BEGIN EC PRIVATE KEY-----\n",
+            "MHcCAQEEIexampletruncated\n",
+            "\n",
+            "All 42 tests passed\n",
+            "Build finished with 0 warnings\n",
+            "-----BEGIN RSA PRIVATE KEY-----\n",
+            "Proc-Type: 4,ENCRYPTED\n",
+            "DEK-Info: AES-128-CBC,1234\n",
+            "\n",
+            "MIIEowIBAAKCAQEAenc\n",
+            "\n",
+            "After encrypted pem\n",
+            "-----BEGIN RSA PRIVATE KEY-----\n",
+            "\n",
+            "Done\n",
+            "  -----BEGIN PRIVATE KEY-----\nMIIEindented\n  -----END PRIVATE KEY-----\n",
+            "+-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEA\n+-----END OPENSSH PRIVATE KEY-----\n",
+            "stderr: -----BEGIN EC PRIVATE KEY-----\nMHcCAQEEprefix\n",
+        );
+        let (redacted, summary) = redact_secrets(code_sample);
+        assert!(redacted.contains("if token==expected_token {"), "{redacted}");
+        assert!(redacted.contains("    token = auth.access_token();"), "{redacted}");
+        assert!(
+            redacted.contains("    connect(password=user_password, host=db_host);"),
+            "{redacted}"
+        );
+        assert!(redacted.contains("    AWS_REGION=ap-southeast-1"), "{redacted}");
+        assert!(
+            redacted.contains("OPENAI_API_KEY=[REDACTED:env_secret] cargo test"),
+            "{redacted}"
+        );
+        assert!(!redacted.contains("MIIEowIBAAKCAQEAtestline1"), "{redacted}");
+        assert!(!redacted.contains("bW9yZWJhc2U2NGxpbmUy=="), "{redacted}");
+        assert!(redacted.contains("normal_after_pem();"), "{redacted}");
+        assert!(!redacted.contains("MHcCAQEEIexampletruncated"), "{redacted}");
+        assert!(redacted.contains("All 42 tests passed"), "{redacted}");
+        assert!(redacted.contains("Build finished with 0 warnings"), "{redacted}");
+        assert!(!redacted.contains("Proc-Type: 4,ENCRYPTED"), "{redacted}");
+        assert!(!redacted.contains("MIIEowIBAAKCAQEAenc"), "{redacted}");
+        assert!(redacted.contains("After encrypted pem"), "{redacted}");
+        assert!(redacted.contains("\n\nDone\n"), "blank line without PEM meta must not swallow single-word text: {redacted}");
+        assert!(!redacted.contains("MIIEindented"), "indented PEM key leaked: {redacted}");
+        assert!(!redacted.contains("b3BlbnNzaC1rZXktdjEA"), "diff-prefixed PEM key leaked: {redacted}");
+        assert!(!redacted.contains("MHcCAQEEprefix"), "log-prefixed PEM key leaked: {redacted}");
+        assert!(redacted.contains("stderr: [REDACTED:private_key]"), "{redacted}");
+        assert_eq!(summary.count, 8);
+
+        // 2. Wildcard-vs-wildcard domain allowlist intersection.
+        assert_eq!(
+            intersect_domain_allowlists(
+                &["*.github.com".to_string()],
+                &["*.github.com".to_string()],
+            ),
+            vec!["*.github.com".to_string()]
+        );
+        assert_eq!(
+            intersect_domain_allowlists(
+                &["*.github.com".to_string()],
+                &["*.api.github.com".to_string()],
+            ),
+            vec!["*.api.github.com".to_string()]
+        );
+
+        // 3. Seatbelt profile includes narrow /private/var read paths for CLT, timezone, DNS.
+        let dir = std::env::temp_dir().join(format!("sandbox-fix-unit1-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ro_plan = SandboxPlan::new(SandboxPolicy::ReadOnly, dir.clone());
+        let prepared = ro_plan.prepare().unwrap();
+        let profile = seatbelt_profile(&ro_plan, &prepared);
+        for req in [
+            "/private/var/select",
+            "/private/var/db/xcode_select_link",
+            "/private/var/db/timezone",
+            "/private/var/run/resolv.conf",
+        ] {
+            assert!(profile.contains(req), "seatbelt missing {req}: {profile}");
+        }
+
+        // 4. bwrap when cwd == /tmp must NOT emit `--tmpfs /tmp`, and must bind /tmp ro/rw appropriately.
+        let mut tmp_ro_plan = SandboxPlan::new(SandboxPolicy::ReadOnly, PathBuf::from("/tmp"));
+        tmp_ro_plan.network_mode = NetworkMode::Off;
+        let tmp_prepared = PreparedSandbox::for_test_with_cwd(PathBuf::from("/tmp"));
+        let tmp_ro_args = linux_wrapper_args(&tmp_ro_plan, &tmp_prepared);
+        assert!(
+            !tmp_ro_args.windows(2).any(|w| w == ["--tmpfs", "/tmp"]),
+            "ReadOnly cwd=/tmp must not mount writable tmpfs /tmp: {tmp_ro_args:?}"
+        );
+        assert!(
+            tmp_ro_args
+                .windows(3)
+                .any(|w| w == ["--ro-bind", "/tmp", "/tmp"]),
+            "ReadOnly cwd=/tmp must --ro-bind /tmp /tmp: {tmp_ro_args:?}"
+        );
+        let tmp_rw_plan = SandboxPlan::new(SandboxPolicy::WorkspaceWrite, PathBuf::from("/tmp"));
+        let tmp_rw_args = linux_wrapper_args(&tmp_rw_plan, &tmp_prepared);
+        assert!(
+            !tmp_rw_args.windows(2).any(|w| w == ["--tmpfs", "/tmp"]),
+            "WorkspaceWrite cwd=/tmp must not hide host /tmp with tmpfs: {tmp_rw_args:?}"
+        );
+        assert!(
+            tmp_rw_args.windows(3).any(|w| w == ["--bind", "/tmp", "/tmp"]),
+            "WorkspaceWrite cwd=/tmp must --bind /tmp /tmp: {tmp_rw_args:?}"
+        );
+        let ro_allowlist_extra_tmp = PreparedSandbox::for_test_with_roots(
+            dir.clone(),
+            vec![PathBuf::from("/tmp")],
+        );
+        let mut ro_allow_plan = SandboxPlan::new(SandboxPolicy::ReadOnly, dir.clone());
+        ro_allow_plan.network_mode = NetworkMode::Allowlist;
+        let ro_allow_args = linux_wrapper_args(&ro_allow_plan, &ro_allowlist_extra_tmp);
+        assert!(
+            ro_allow_args.windows(2).any(|w| w == ["--tmpfs", "/tmp"]),
+            "ReadOnly + Allowlist must isolate /tmp even if /tmp is in extra_writable_roots: {ro_allow_args:?}"
+        );
+        // bwrap with cwd == /tmp and Allowlist mounts proxy socket under /run/mehh-sandbox (not /tmp).
+        let mut tmp_allow_plan = SandboxPlan::new(SandboxPolicy::ReadOnly, PathBuf::from("/tmp"));
+        tmp_allow_plan.network_mode = NetworkMode::Allowlist;
+        tmp_allow_plan.proxy_uds_path = Some(PathBuf::from("/var/run/host-proxy.sock"));
+        tmp_allow_plan.bridge_exe = Some(PathBuf::from("/opt/mehh/bin/mehh"));
+        let tmp_allow_args = linux_wrapper_args(&tmp_allow_plan, &tmp_prepared);
+        assert!(
+            tmp_allow_args
+                .windows(2)
+                .any(|w| w == ["--tmpfs", "/run/mehh-sandbox"]),
+            "Allowlist must isolate /run/mehh-sandbox even when cwd=/tmp: {tmp_allow_args:?}"
+        );
+        assert!(
+            tmp_allow_args
+                .windows(3)
+                .any(|w| w == ["--bind", "/var/run/host-proxy.sock", "/run/mehh-sandbox/proxy.sock"]),
+            "Allowlist must bind proxy UDS under /run/mehh-sandbox/proxy.sock: {tmp_allow_args:?}"
+        );
+
+        // 5. default_public_ip_allowed rejects 192.0.0.0/24 and IPv6 transition/site-local ranges.
+        for blocked in [
+            "192.0.0.192",
+            "64:ff9b::169.254.169.254",
+            "2002:a9fe:a9fe::1",
+            "2001::1",
+            "fec0::1",
+        ] {
+            let ip: IpAddr = blocked.parse().unwrap();
+            assert!(!default_public_ip_allowed(ip), "must block {blocked}");
+        }
+
+        // 6. ViolationKind is classified case-insensitively across all categories.
+        let oom_violation =
+            classify_violation("STATUS_COMMITMENT_LIMIT", Some(-1073741523), &[]).unwrap();
+        assert_eq!(oom_violation.kind, ViolationKind::ProcessLimit);
+        let unix_oom =
+            classify_violation("Cannot allocate memory", Some(137), &[]).unwrap();
+        assert_eq!(unix_oom.kind, ViolationKind::ProcessLimit);
+        let lower_hex_oom = classify_violation("0xc000012d", Some(1), &[]).unwrap();
+        assert_eq!(lower_hex_oom.kind, ViolationKind::ProcessLimit);
+        assert_eq!(
+            classify_violation("permission denied", Some(1), &[]).map(|v| v.kind),
+            Some(ViolationKind::FilesystemDenied)
+        );
+        assert_eq!(
+            classify_violation("read-only file system", Some(1), &[]).map(|v| v.kind),
+            Some(ViolationKind::FilesystemDenied)
+        );
+        assert_eq!(
+            classify_violation("network is unreachable", Some(1), &[]).map(|v| v.kind),
+            Some(ViolationKind::NetworkBlocked)
+        );
+        assert_eq!(
+            classify_violation("operation not permitted", Some(1), &[]).map(|v| v.kind),
+            Some(ViolationKind::PrivilegeDenied)
+        );
+        assert_eq!(
+            classify_violation("bad system call", Some(1), &[]).map(|v| v.kind),
+            Some(ViolationKind::SyscallBlocked)
+        );
+
+        // 7. Proxy rejects >16 KiB header line without '\n' and aborts active tunnels on shutdown().
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_port = upstream.local_addr().unwrap().port();
+        let (connected_tx, connected_rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            if let Ok((_sock, _)) = upstream.accept().await {
+                let _ = connected_tx.send(());
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            }
+        });
+        let proxy = SandboxNetworkProxy::start_tcp(ProxyPolicy {
+            mode: NetworkMode::Allowlist,
+            allowed_domains: vec!["localhost".to_string()],
+            allow_private_ips: true,
+            ip_validator: None,
+            max_concurrent_conns: 4,
+        })
+        .await
+        .unwrap();
+        let addr = proxy.bind_addr().unwrap();
+
+        let mut big_client = TcpStream::connect(addr).await.unwrap();
+        let huge_line = vec![b'A'; 17 * 1024];
+        let _ = big_client.write_all(&huge_line).await;
+        let mut big_resp = Vec::new();
+        big_client.read_to_end(&mut big_resp).await.unwrap();
+        let big_str = String::from_utf8_lossy(&big_resp);
+        assert!(big_str.contains("400 Bad Request"), "expected 400, got: {big_str}");
+
+        let mut tunnel_client = TcpStream::connect(addr).await.unwrap();
+        let req = format!("CONNECT localhost:{upstream_port} HTTP/1.1\r\nHost: localhost:{upstream_port}\r\n\r\n");
+        tunnel_client.write_all(req.as_bytes()).await.unwrap();
+        let mut conn_buf = [0u8; 64];
+        let n = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            tunnel_client.read(&mut conn_buf),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(String::from_utf8_lossy(&conn_buf[..n]).contains("200 Connection Established"));
+        let _ = connected_rx.await;
+
+        proxy.shutdown();
+        let mut closed_buf = [0u8; 16];
+        let eof_n = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            tunnel_client.read(&mut closed_buf),
+        )
+        .await
+        .expect("active CONNECT tunnel must close promptly after proxy.shutdown()")
+        .unwrap();
+        assert_eq!(eof_n, 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_env_block_enforces_sandbox_proxy_over_explicit_env_and_rejects_bad_keys() {
+        let extra = vec![
+            ("NO_PROXY".to_string(), String::new()),
+            ("HTTP_PROXY".to_string(), "http://127.0.0.1:8080".to_string()),
+            ("http_proxy".to_string(), "http://127.0.0.1:8080".to_string()),
+        ];
+        let explicit = vec![("NO_PROXY".to_string(), "*".to_string())];
+        let block = backend::windows::build_unicode_env_block(&extra, &explicit).unwrap();
+        let decoded = String::from_utf16_lossy(&block);
+        assert!(decoded.contains("NO_PROXY=\0"), "expected sandbox NO_PROXY= to win: {decoded:?}");
+        assert!(!decoded.contains("NO_PROXY=*"), "{decoded:?}");
+        assert!(
+            decoded.contains("HTTP_PROXY=http://127.0.0.1:8080\0"),
+            "lowercase proxy var must not clobber uppercase HTTP_PROXY in Windows env block: {decoded:?}"
+        );
+
+        assert!(backend::windows::build_unicode_env_block(&[], &[("".to_string(), "1".to_string())]).is_err());
+        assert!(backend::windows::build_unicode_env_block(&[], &[("A=B".to_string(), "1".to_string())]).is_err());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_process_tree_guard_disarm_leaves_live_child_running() {
+        let mut child = tokio::process::Command::new("cmd")
+            .args(["/d", "/s", "/c", "ping -n 5 127.0.0.1 >NUL"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn dummy child");
+        let mut guard = process_tree::ProcessTreeGuard::new(&child);
+        assert!(guard.has_windows_job());
+        guard.disarm();
+        // Give the OS a brief moment; disarming must not kill the live child via KILL_ON_JOB_CLOSE.
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        let status = child.try_wait().expect("try_wait live child");
+        let still_alive = status.is_none();
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        assert!(still_alive, "disarm() must clear KILL_ON_JOB_CLOSE so live child stays alive, got status: {status:?}");
     }
 }

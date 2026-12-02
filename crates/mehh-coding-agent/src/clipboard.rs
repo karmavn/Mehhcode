@@ -106,24 +106,42 @@ pub fn base64_encode(input: &[u8]) -> String {
     out
 }
 
-/// Emits an OSC 52 clipboard escape sequence to stdout.
+/// Result of an async clipboard copy operation for terminal-owning callers (such as the TUI).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClipboardCopyOutcome {
+    /// Copied via the OS clipboard utility (`clip`, `pbcopy`, `wl-copy`, `xclip`, or `xsel`).
+    Platform,
+    /// Platform clipboard tools failed; caller should write this OSC 52 escape sequence
+    /// synchronously through its own terminal writer between frames.
+    Osc52(String),
+}
+
+/// Formats an OSC 52 clipboard escape sequence if the base64 payload fits within 100 KB.
+pub fn format_osc52(text: &str) -> Option<String> {
+    // 75_000 raw bytes encode to exactly 100_000 base64 bytes; reject larger inputs before allocating.
+    if text.len() > 75_000 {
+        return None;
+    }
+    let encoded = base64_encode(text.as_bytes());
+    Some(format!("\x1b]52;c;{encoded}\x07"))
+}
+
+/// Emits an OSC 52 clipboard escape sequence to stdout (for non-TUI synchronous callers).
 pub fn emit_osc52(text: &str) -> bool {
     use std::io::IsTerminal;
     if !std::io::stdout().is_terminal() {
         return false;
     }
-    let encoded = base64_encode(text.as_bytes());
-    if encoded.len() > 100_000 {
+    let Some(seq) = format_osc52(text) else {
         return false;
-    }
+    };
     use std::io::Write;
     let mut stdout = std::io::stdout();
-    write!(stdout, "\x1b]52;c;{encoded}\x07").is_ok() && stdout.flush().is_ok()
+    stdout.write_all(seq.as_bytes()).is_ok() && stdout.flush().is_ok()
 }
 
-/// Copies `text` to the system clipboard using platform tools with OSC 52 fallback.
-pub fn copy_to_clipboard(text: &str) -> Result<()> {
-    let platform_res: Result<()> = if cfg!(target_os = "windows") {
+fn copy_to_platform_clipboard(text: &str) -> Result<()> {
+    if cfg!(target_os = "windows") {
         let mut utf16_bytes = vec![0xFF, 0xFE];
         for u in text.encode_utf16() {
             utf16_bytes.extend_from_slice(&u.to_le_bytes());
@@ -153,9 +171,27 @@ pub fn copy_to_clipboard(text: &str) -> Result<()> {
         } else {
             Err(last_err.unwrap_or_else(|| anyhow::anyhow!("No clipboard command succeeded")))
         }
-    };
+    }
+}
 
-    let err = match platform_res {
+fn copy_with_osc52_fallback<F>(text: &str, platform_copy: F) -> Result<ClipboardCopyOutcome>
+where
+    F: FnOnce(&str) -> Result<()>,
+{
+    match platform_copy(text) {
+        Ok(()) => Ok(ClipboardCopyOutcome::Platform),
+        Err(err) => match format_osc52(text) {
+            Some(seq) => Ok(ClipboardCopyOutcome::Osc52(seq)),
+            None => Err(err).context(
+                "Platform clipboard write failed and OSC 52 fallback payload exceeds 100 KB limit",
+            ),
+        },
+    }
+}
+
+/// Copies `text` to the system clipboard using platform tools with OSC 52 fallback.
+pub fn copy_to_clipboard(text: &str) -> Result<()> {
+    let err = match copy_to_platform_clipboard(text) {
         Ok(()) => return Ok(()),
         Err(err) => err,
     };
@@ -168,9 +204,12 @@ pub fn copy_to_clipboard(text: &str) -> Result<()> {
     Ok(())
 }
 
-/// Non-blocking async wrapper around [`copy_to_clipboard`] for Tokio callers.
-pub async fn copy_to_clipboard_async(text: String) -> Result<()> {
-    tokio::task::spawn_blocking(move || copy_to_clipboard(&text))
+/// Non-blocking async clipboard copy for Tokio/TUI callers.
+/// Never writes directly to `std::io::stdout()` from the blocking thread; returns
+/// [`ClipboardCopyOutcome::Osc52`] when platform tools fail so the TUI writes it safely
+/// through its `Terminal` handle between frames.
+pub async fn copy_to_clipboard_async(text: String) -> Result<ClipboardCopyOutcome> {
+    tokio::task::spawn_blocking(move || copy_with_osc52_fallback(&text, copy_to_platform_clipboard))
         .await
         .map_err(|e| anyhow::anyhow!("Clipboard task panicked: {e}"))?
 }
@@ -186,6 +225,31 @@ mod tests {
         assert_eq!(base64_encode(b"fo"), "Zm8=");
         assert_eq!(base64_encode(b"foo"), "Zm9v");
         assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
+    }
+
+    #[test]
+    fn copy_with_osc52_fallback_returns_sequence_and_rejects_oversized_payload() {
+        let ok_platform = copy_with_osc52_fallback("hello", |_| Ok(())).unwrap();
+        assert_eq!(ok_platform, ClipboardCopyOutcome::Platform);
+
+        let fallback = copy_with_osc52_fallback("foo", |_| anyhow::bail!("no display")).unwrap();
+        assert_eq!(
+            fallback,
+            ClipboardCopyOutcome::Osc52("\x1b]52;c;Zm9v\x07".to_string())
+        );
+
+        let exact_max = "a".repeat(75_000);
+        assert!(format_osc52(&exact_max).is_some());
+        let just_over = "a".repeat(75_001);
+        assert!(format_osc52(&just_over).is_none());
+
+        let huge = "a".repeat(80_000);
+        assert!(
+            format_osc52(&huge).is_none(),
+            "encoded base64 > 100_000 bytes must be rejected"
+        );
+        let err = copy_with_osc52_fallback(&huge, |_| anyhow::bail!("no display")).unwrap_err();
+        assert!(err.to_string().contains("OSC 52"));
     }
 
     #[test]

@@ -35,6 +35,10 @@ impl AssistantEventSender {
         }
         true
     }
+
+    pub(crate) fn blocking_send(&self, event: AssistantMessageEvent) -> bool {
+        self.sender.blocking_send(event).is_ok()
+    }
 }
 
 pub struct AssistantEventStream {
@@ -72,14 +76,19 @@ impl AssistantEventStream {
 }
 
 pub fn create_event_stream() -> (AssistantEventSender, AssistantEventStream) {
-    let (sender, receiver) = channel(EVENT_CHANNEL_CAPACITY);
+    create_event_stream_with_capacity(EVENT_CHANNEL_CAPACITY)
+}
+
+pub fn create_event_stream_with_capacity(
+    capacity: usize,
+) -> (AssistantEventSender, AssistantEventStream) {
+    let (sender, receiver) = channel(capacity.max(1));
     (
         AssistantEventSender { sender },
         AssistantEventStream { receiver },
     )
 }
 
-#[async_trait::async_trait]
 pub trait LlmProvider: Send + Sync {
     fn stream(
         &self,

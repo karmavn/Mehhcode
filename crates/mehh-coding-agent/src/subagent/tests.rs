@@ -884,7 +884,7 @@ async fn run_child_prompt_preserves_typed_child_error_when_manifest_writes_ok() 
     };
 
     assert!(
-        matches!(err, ChildRunError::Aborted),
+        matches!(err.error, ChildRunError::Aborted),
         "expected ChildRunError::Aborted, got {err:?}"
     );
     assert_eq!(manifest.failure_class, Some(SubagentFailureClass::Aborted));
@@ -1107,6 +1107,36 @@ async fn collect_files_touched_includes_apply_patch_and_excludes_failed_calls() 
             timestamp: 1,
         }),
         Message::ToolResult(mehh_ai::ToolResultMessage {
+            tool_call_id: "w_dup".into(),
+            tool_name: "write".into(),
+            content: Vec::new(),
+            details: None,
+            is_error: false,
+            duration_ms: None,
+            usage: None,
+            timestamp: 1,
+        }),
+        Message::ToolResult(mehh_ai::ToolResultMessage {
+            tool_call_id: "w_sep1".into(),
+            tool_name: "write".into(),
+            content: Vec::new(),
+            details: None,
+            is_error: false,
+            duration_ms: None,
+            usage: None,
+            timestamp: 1,
+        }),
+        Message::ToolResult(mehh_ai::ToolResultMessage {
+            tool_call_id: "w_sep2".into(),
+            tool_name: "write".into(),
+            content: Vec::new(),
+            details: None,
+            is_error: false,
+            duration_ms: None,
+            usage: None,
+            timestamp: 1,
+        }),
+        Message::ToolResult(mehh_ai::ToolResultMessage {
             tool_call_id: "w_err".into(),
             tool_name: "write".into(),
             content: Vec::new(),
@@ -1161,5 +1191,148 @@ async fn collect_files_touched_includes_apply_patch_and_excludes_failed_calls() 
             "del_me.rs".to_string(),
         ],
         "files_touched must preserve first-seen formatting, include apply_patch+undo_edit, and contain zero duplicates or absolute-path duplicates"
+    );
+}
+
+#[tokio::test]
+async fn i10_2_and_i10_7_preserve_usage_on_error_accuracy_on_manifest_fail_and_skip_unexecuted_writes() {
+    // [I10.7] ToolCall without matching ToolResult must NOT appear in files_touched.
+    let unexecuted_msgs = vec![Message::Assistant(mehh_ai::faux_tool_call_message(vec![
+        mehh_ai::faux_tool_call("w_unexec", "write", json!({ "path": "never_ran.rs", "content": "x" })),
+    ]))];
+    assert!(
+        collect_files_touched(&unexecuted_msgs).is_empty(),
+        "unexecuted write call with no ToolResult must not be reported in files_touched"
+    );
+
+    // [I10.2a] Usage accumulated in earlier turns is preserved on child error.
+    let dir = crate::TempTestDir::new("i10_2_usage_on_fail");
+    let faux = Arc::new(FauxProvider::new());
+    let mut turn1 = mehh_ai::faux_tool_call_message(vec![mehh_ai::faux_tool_call(
+        "c1",
+        "ls",
+        json!({}),
+    )]);
+    turn1.usage = mehh_ai::Usage {
+        input: 100,
+        output: 42,
+        total_tokens: 142,
+        ..Default::default()
+    };
+    faux.add_response(turn1);
+    faux.add_response(mehh_ai::AssistantMessage {
+        content: Vec::new(),
+        api: "faux".to_string(),
+        provider: "faux".to_string(),
+        model: "faux-1".to_string(),
+        response_id: None,
+        usage: mehh_ai::Usage::default(),
+        stop_reason: mehh_ai::StopReason::Error,
+        error_message: Some("upstream failed".to_string()),
+        timestamp: mehh_ai::now_ms(),
+    });
+    let tools = mehh_tools::create_coding_tools(dir.path().to_path_buf());
+    let sub = SubagentTool::new(dir.path().to_path_buf(), faux_model(), faux, None, tools, 0);
+    let mut params = Map::new();
+    params.insert("prompt".into(), json!("fail after 1 turn"));
+    let res = sub
+        .execute("tc_fail", params, CancellationToken::new(), None)
+        .await
+        .unwrap();
+    assert_eq!(res.is_error, Some(true));
+    let u = res.usage.expect("failed child must still report partial accumulated usage");
+    assert_eq!(u.output, 42);
+
+    // [I10.2b] Manifest write failure after run completion must not claim status == "completed" on disk.
+    let bad_cwd = dir.path().join("not_a_dir");
+    std::fs::write(&bad_cwd, "x").unwrap();
+    let faux_ok = Arc::new(FauxProvider::new());
+    faux_ok.add_response(faux_assistant_message("done"));
+    let sub_bad = SubagentTool::new(bad_cwd, faux_model(), faux_ok, None, vec![], 0);
+    let mut params2 = Map::new();
+    params2.insert("prompt".into(), json!("ok"));
+    let res_bad = sub_bad
+        .execute("tc_bad_m", params2, CancellationToken::new(), None)
+        .await
+        .unwrap();
+    assert_eq!(res_bad.is_error, Some(true));
+    assert_eq!(
+        res_bad.details.as_ref().unwrap()["subagent"]["status"],
+        "failed",
+        "details.subagent.status must not claim completed when manifest failed to write"
+    );
+    assert!(
+        res_bad.details.as_ref().unwrap()["subagent"]["manifest"].is_null(),
+        "details.subagent.manifest must be null when manifest file was never written"
+    );
+}
+
+#[tokio::test]
+async fn wave4a_scratchpad_rejects_oversized_keys() {
+    use super::scratchpad::{NoteReadTool, NoteWriteTool};
+    let pad = Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new()));
+    let write_tool = NoteWriteTool { pad: pad.clone() };
+    let read_tool = NoteReadTool { pad };
+
+    let mut params = Map::new();
+    params.insert("key".into(), json!("k".repeat(129)));
+    params.insert("value".into(), json!("val"));
+    let err = write_tool
+        .execute("w1", params, CancellationToken::new(), None)
+        .await
+        .expect_err("scratchpad key > 128 chars must be rejected");
+    assert!(err.contains("128"), "got: {err}");
+
+    let mut ok_params = Map::new();
+    ok_params.insert("key".into(), json!("k".repeat(128)));
+    ok_params.insert("value".into(), json!("val"));
+    write_tool
+        .execute("w2", ok_params, CancellationToken::new(), None)
+        .await
+        .unwrap();
+
+    let mut r_params = Map::new();
+    r_params.insert("key".into(), json!("k".repeat(128)));
+    let r = read_tool
+        .execute("r1", r_params, CancellationToken::new(), None)
+        .await
+        .unwrap();
+    assert!(matches!(&r.content[0], mehh_ai::ToolResultContentBlock::Text(t) if t.text == "val"));
+}
+
+#[tokio::test]
+async fn wave4a_subagent_accumulates_empty_force_finalize_usage() {
+    let dir = crate::TempTestDir::new("wave4a_sub_finalize_usage");
+    // Turn 1: tool call hits max_turns=1 budget -> force-finalize call returns empty text with usage.output = 77
+    let faux = Arc::new(FauxProvider::with_responses(vec![
+        mehh_ai::faux_tool_call_message(vec![mehh_ai::faux_tool_call("t1", "ls", json!({}))]),
+        mehh_ai::AssistantMessage {
+            content: vec![],
+            api: "faux".to_string(),
+            provider: "faux".to_string(),
+            model: "faux-model".to_string(),
+            response_id: None,
+            usage: Usage {
+                output: 77,
+                ..Default::default()
+            },
+            stop_reason: StopReason::Stop,
+            error_message: None,
+            timestamp: mehh_ai::now_ms(),
+        },
+    ]));
+    let tools = mehh_tools::create_coding_tools(dir.path().to_path_buf());
+    let mut params = Map::new();
+    params.insert("prompt".into(), json!("hit budget and return empty finalization"));
+    params.insert("max_turns".into(), json!(1));
+    let sub = SubagentTool::new(dir.path().to_path_buf(), faux_model(), faux, None, tools, 0);
+    let res = sub
+        .execute("tc_fin_empty", params, CancellationToken::new(), None)
+        .await
+        .unwrap();
+    let u = res.usage.expect("usage returned");
+    assert_eq!(
+        u.output, 77,
+        "force-finalization response usage must be accumulated even when text_content is empty"
     );
 }

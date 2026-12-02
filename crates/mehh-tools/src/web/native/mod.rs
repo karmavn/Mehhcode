@@ -339,6 +339,9 @@ async fn search_mehh_with_stage1_budget(
             cancel,
         )
         .await;
+        if cancel.is_cancelled() {
+            return Err(ProviderError::Cancelled);
+        }
     }
 
     Ok(hits)
@@ -868,5 +871,56 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(bing_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn search_mehh_propagates_cancellation_during_stage2_enrich() {
+        let cancel = CancellationToken::new();
+        let cancel_srv = cancel.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { break };
+                let cancel_in = cancel_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let raw_target = req.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("/");
+                    let path = raw_target.split('?').next().unwrap_or("/");
+                    if path == "/enrich" {
+                        cancel_in.cancel();
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                        return;
+                    }
+                    let body = format!(
+                        r#"<html><body><div class="result"><a class="result__a" href="http://{addr}/enrich">Hit</a><a class="result__snippet">Snippet</a></div></body></html>"#
+                    );
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        let client = build_safe_http_client(DnsPolicy::AllowPrivate, Duration::from_secs(5), None).unwrap();
+        let mut endpoints = NativeEndpoints::production();
+        endpoints.ddg_html = format!("http://{addr}/ddg");
+        endpoints.bing_html = format!("http://{addr}/ddg");
+        endpoints.wikipedia_api = format!("http://{addr}/ddg");
+        let ctx = NativeSearchContext {
+            client: &client,
+            enrich_client: &client,
+            enrich_dns_policy: DnsPolicy::AllowPrivate,
+            url_policy_checker: None,
+            endpoints: &endpoints,
+            state: None,
+        };
+        let err = search_mehh_with_stage1_budget(&ctx, "rust guide", Duration::from_secs(5), Duration::from_secs(1), &cancel)
+            .await
+            .expect_err("cancellation during Stage 2 enrich must propagate Cancelled");
+        assert!(matches!(err, ProviderError::Cancelled), "got: {err:?}");
     }
 }

@@ -141,9 +141,49 @@ fn is_non_compound_path_prefix(prefix: &str) -> bool {
     looks_like_path && !has_shell_operator
 }
 
-fn normalize_path_prefix_for_match(raw: &str) -> String {
+fn expand_rule_path_for_eval(raw: &str, cwd: &Path) -> Option<String> {
     let trimmed = raw.trim();
-    let stripped = crate::settings::strip_windows_verbatim_prefix(trimmed);
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed == "~" || trimmed.starts_with("~/") || trimmed.starts_with("~\\") {
+        let home = crate::user_home_dir()?;
+        let base_home =
+            crate::tool_inspection::resolve_existing_path(&home, "").unwrap_or(home);
+        let rel = trimmed
+            .strip_prefix('~')
+            .unwrap_or("")
+            .trim_start_matches(['/', '\\']);
+        let joined = if rel.is_empty() {
+            base_home
+        } else {
+            mehh_tools::core::context::canonicalize_lossy(&base_home.join(rel))
+        };
+        return Some(
+            crate::settings::strip_windows_verbatim_prefix(&joined.to_string_lossy())
+                .replace('\\', "/"),
+        );
+    }
+    if trimmed == "."
+        || trimmed == ".."
+        || trimmed.starts_with("./")
+        || trimmed.starts_with(".\\")
+        || trimmed.starts_with("../")
+        || trimmed.starts_with("..\\")
+    {
+        let base_cwd = crate::tool_inspection::resolve_existing_path(cwd, "")?;
+        let joined = mehh_tools::core::context::canonicalize_lossy(&base_cwd.join(trimmed));
+        return Some(
+            crate::settings::strip_windows_verbatim_prefix(&joined.to_string_lossy())
+                .replace('\\', "/"),
+        );
+    }
+    Some(trimmed.to_string())
+}
+
+fn normalize_path_prefix_for_match(raw: &str, cwd: &Path) -> Option<String> {
+    let expanded = expand_rule_path_for_eval(raw, cwd)?;
+    let stripped = crate::settings::strip_windows_verbatim_prefix(expanded.trim());
     let mut norm = stripped.replace('\\', "/");
     while norm.len() > 1 && norm.ends_with('/') {
         if norm.len() == 3 && norm.as_bytes()[1] == b':' {
@@ -151,14 +191,13 @@ fn normalize_path_prefix_for_match(raw: &str) -> String {
         }
         norm.pop();
     }
-    norm
+    (!norm.is_empty()).then_some(norm)
 }
 
-fn path_matches_prefix(candidate: &str, raw_prefix: &str) -> bool {
-    let norm_pfx = normalize_path_prefix_for_match(raw_prefix);
-    if norm_pfx.is_empty() {
+fn path_matches_prefix(candidate: &str, raw_prefix: &str, cwd: &Path) -> bool {
+    let Some(norm_pfx) = normalize_path_prefix_for_match(raw_prefix, cwd) else {
         return false;
-    }
+    };
     let norm_cand_raw = crate::settings::strip_windows_verbatim_prefix(candidate).replace('\\', "/");
     let (cand, pfx) = if cfg!(windows) {
         (
@@ -345,12 +384,19 @@ fn match_generic_arg_value(
             }
             if key.is_some_and(|k| k.eq_ignore_ascii_case("path")) {
                 let ok = canonical_rule_paths(ctx, s.trim()).is_some_and(|candidates| {
-                    candidates.iter().any(|c| path_matches_prefix(c, pfx))
+                    candidates
+                        .iter()
+                        .any(|c| path_matches_prefix(c, pfx, &ctx.cwd))
                 });
                 return (ok, false);
             }
             if url_matches_prefix(s, pfx) {
                 return (true, true);
+            }
+            if mehh_ai::http_safety::normalize_and_validate_http_url(s).is_ok()
+                || mehh_ai::http_safety::normalize_and_validate_http_url(pfx).is_ok()
+            {
+                return (false, false);
             }
             let trimmed_pfx = pfx.trim();
             if !trimmed_pfx.is_empty() && s.trim().starts_with(trimmed_pfx) {
@@ -377,6 +423,50 @@ fn match_generic_arg_value(
             (false, false)
         }
         _ => (false, false),
+    }
+}
+
+/// For `AlwaysAllow` on generic/MCP tools, require every string leaf (including
+/// sibling keys and array elements) to satisfy `pfx` so benign decoy fields
+/// cannot whitelist an unallowed URL, path, or argument.
+fn match_generic_args_all_strings(
+    ctx: &ToolInspectionContext,
+    args: &serde_json::Map<String, serde_json::Value>,
+    pfx: &str,
+) -> (bool, bool) {
+    fn walk_all(
+        ctx: &ToolInspectionContext,
+        key: Option<&str>,
+        val: &serde_json::Value,
+        pfx: &str,
+        saw_string: &mut bool,
+        any_url: &mut bool,
+    ) -> bool {
+        match val {
+            serde_json::Value::String(_) => {
+                *saw_string = true;
+                let (ok, is_url) = match_generic_arg_value(ctx, key, val, pfx);
+                *any_url |= is_url;
+                ok
+            }
+            serde_json::Value::Array(items) => items
+                .iter()
+                .all(|item| walk_all(ctx, None, item, pfx, saw_string, any_url)),
+            serde_json::Value::Object(map) => map
+                .iter()
+                .all(|(k, v)| walk_all(ctx, Some(k), v, pfx, saw_string, any_url)),
+            _ => true,
+        }
+    }
+    let mut saw_string = false;
+    let mut any_url = false;
+    let all_ok = args
+        .iter()
+        .all(|(k, v)| walk_all(ctx, Some(k), v, pfx, &mut saw_string, &mut any_url));
+    if saw_string && all_ok {
+        (true, any_url)
+    } else {
+        (false, false)
     }
 }
 
@@ -476,6 +566,13 @@ impl PermissionStore {
             if pattern.trim().is_empty() {
                 anyhow::bail!("Rule path_glob cannot be empty or whitespace-only in {}", source);
             }
+            if rule.tool_name != "*" && !is_path_bearing_tool(&rule.tool_name) {
+                anyhow::bail!(
+                    "Rule path_glob is only valid for path-bearing tools or '*', got '{}' in {}",
+                    rule.tool_name,
+                    source
+                );
+            }
             GlobBuilder::new(pattern)
                 .case_insensitive(cfg!(windows))
                 .build()
@@ -561,6 +658,11 @@ impl PermissionStore {
         self.session_rules = rules;
     }
 
+    /// Clears all in-memory session-only rules without touching persisted rules.
+    pub fn clear_session_rules(&mut self) {
+        self.session_rules.clear();
+    }
+
     /// Appends a new rule and persists it to the user's global `permissions.json`
     /// under an advisory file lock.
     pub fn add_rule(&mut self, rule: PermissionRule) -> Result<()> {
@@ -629,17 +731,26 @@ impl PermissionStore {
         is_shell: bool,
         parsed_shell: Option<&mehh_execpolicy::ParsedCommand>,
         canon_paths_cache: &mut Option<Option<Vec<String>>>,
+        allow_empty_targets: bool,
     ) -> RuleEvalPass<'a> {
         let mut best_match: Option<(RuleSpecificity, &'a PermissionRule)> = None;
         let mut matched_never_allow = false;
         let mut matched_non_wildcard_never_allow = false;
         let mut matched_shell_never_allow = false;
         let is_path_tool = is_path_bearing_tool(&ctx.tool_name);
+        let unresolved_path_fail_closed = is_path_tool
+            && !allow_empty_targets
+            && Self::resolve_canon_paths_cached(canon_paths_cache, ctx).is_none();
 
         for rule in rules {
             if !rule.tool_name.eq_ignore_ascii_case(&ctx.tool_name) && rule.tool_name != "*" {
                 continue;
             }
+
+            let fail_closed_rule = matches!(
+                rule.action,
+                PermissionAction::NeverAllow | PermissionAction::AskBefore
+            );
 
             let (matches_prefix, matched_url) = if let Some(ref pfx) = rule.arg_prefix {
                 if pfx.trim().is_empty() {
@@ -663,14 +774,17 @@ impl PermissionStore {
                     let ok = parsed_shell.is_some_and(|cmd| cmd.check_prefix(pfx).matched);
                     (ok, false)
                 } else if is_path_tool {
-                    let ok = Self::resolve_canon_paths_cached(canon_paths_cache, ctx).is_some_and(
+                    let ok = Self::resolve_canon_paths_cached(canon_paths_cache, ctx).map_or(
+                        fail_closed_rule && !allow_empty_targets,
                         |candidates| {
                             candidates
                                 .iter()
-                                .any(|candidate| path_matches_prefix(candidate, pfx))
+                                .any(|candidate| path_matches_prefix(candidate, pfx, &ctx.cwd))
                         },
                     );
                     (ok, false)
+                } else if rule.action == PermissionAction::AlwaysAllow {
+                    match_generic_args_all_strings(ctx, &ctx.args, pfx)
                 } else {
                     let mut found = (false, false);
                     for (k, v) in &ctx.args {
@@ -691,11 +805,20 @@ impl PermissionStore {
 
             if let Some(ref glob_pattern) = rule.path_glob {
                 let matches_glob = if is_path_tool {
-                    if let Some(matcher) = self.compiled_glob(glob_pattern) {
-                        Self::resolve_canon_paths_cached(canon_paths_cache, ctx)
-                            .is_some_and(|paths| paths.iter().any(|p| matcher.is_match(p)))
+                    if let Some(expanded_glob) = expand_rule_path_for_eval(glob_pattern, &ctx.cwd)
+                    {
+                        if let Some(matcher) = self.compiled_glob(&expanded_glob) {
+                            if unresolved_path_fail_closed {
+                                fail_closed_rule
+                            } else {
+                                Self::resolve_canon_paths_cached(canon_paths_cache, ctx)
+                                    .is_some_and(|paths| paths.iter().any(|p| matcher.is_match(p)))
+                            }
+                        } else {
+                            false
+                        }
                     } else {
-                        false
+                        fail_closed_rule && !allow_empty_targets
                     }
                 } else {
                     false
@@ -886,6 +1009,7 @@ impl PermissionStore {
             .as_ref()
             .is_none_or(mehh_execpolicy::ParsedCommand::is_safe_parse);
 
+        let allow_empty_targets = matches!(pre_resolved_paths, Some(None));
         let mut canon_paths_cache: Option<Option<Vec<String>>> = pre_resolved_paths;
         let ws_pass = self.evaluate_rule_slice(
             &self.workspace_deny_rules,
@@ -893,6 +1017,7 @@ impl PermissionStore {
             is_shell,
             parsed_shell.as_ref(),
             &mut canon_paths_cache,
+            allow_empty_targets,
         );
         if ws_pass.matched_never_allow {
             return Some(InspectionVerdict::Deny {
@@ -906,6 +1031,7 @@ impl PermissionStore {
             is_shell,
             parsed_shell.as_ref(),
             &mut canon_paths_cache,
+            allow_empty_targets,
         );
         let session_pass = self.evaluate_rule_slice(
             &self.session_rules,
@@ -913,6 +1039,7 @@ impl PermissionStore {
             is_shell,
             parsed_shell.as_ref(),
             &mut canon_paths_cache,
+            allow_empty_targets,
         );
         let matched_shell_never_allow =
             global_pass.matched_shell_never_allow || session_pass.matched_shell_never_allow;
@@ -1142,20 +1269,27 @@ mod tests {
     async fn permission_store_workspace_cannot_override_global_never_allow_and_corrupt_file_fails_closed() {
         let _env_lock = crate::ENV_MUTEX.lock().await;
         struct HomeGuard {
-            prev: Option<std::ffi::OsString>,
+            prev_up: Option<std::ffi::OsString>,
+            prev_home: Option<std::ffi::OsString>,
         }
         impl HomeGuard {
             fn set(home: &std::path::Path) -> Self {
-                let prev = std::env::var_os("USERPROFILE");
+                let prev_up = std::env::var_os("USERPROFILE");
+                let prev_home = std::env::var_os("HOME");
                 std::env::set_var("USERPROFILE", home);
-                Self { prev }
+                std::env::set_var("HOME", home);
+                Self { prev_up, prev_home }
             }
         }
         impl Drop for HomeGuard {
             fn drop(&mut self) {
-                match &self.prev {
+                match &self.prev_up {
                     Some(v) => std::env::set_var("USERPROFILE", v),
                     None => std::env::remove_var("USERPROFILE"),
+                }
+                match &self.prev_home {
+                    Some(v) => std::env::set_var("HOME", v),
+                    None => std::env::remove_var("HOME"),
                 }
             }
         }
@@ -1258,15 +1392,21 @@ mod tests {
         struct EnvGuard {
             userprofile: Option<std::ffi::OsString>,
             home: Option<std::ffi::OsString>,
+            homedrive: Option<std::ffi::OsString>,
+            homepath: Option<std::ffi::OsString>,
         }
         impl EnvGuard {
             fn clear() -> Self {
                 let guard = Self {
                     userprofile: std::env::var_os("USERPROFILE"),
                     home: std::env::var_os("HOME"),
+                    homedrive: std::env::var_os("HOMEDRIVE"),
+                    homepath: std::env::var_os("HOMEPATH"),
                 };
                 std::env::remove_var("USERPROFILE");
                 std::env::remove_var("HOME");
+                std::env::remove_var("HOMEDRIVE");
+                std::env::remove_var("HOMEPATH");
                 guard
             }
         }
@@ -1279,6 +1419,14 @@ mod tests {
                 match &self.home {
                     Some(v) => std::env::set_var("HOME", v),
                     None => std::env::remove_var("HOME"),
+                }
+                match &self.homedrive {
+                    Some(v) => std::env::set_var("HOMEDRIVE", v),
+                    None => std::env::remove_var("HOMEDRIVE"),
+                }
+                match &self.homepath {
+                    Some(v) => std::env::set_var("HOMEPATH", v),
+                    None => std::env::remove_var("HOMEPATH"),
                 }
             }
         }
@@ -2422,5 +2570,187 @@ mod tests {
                 action: PermissionAction::NeverAllow,
             })
             .is_err());
+    }
+
+    #[test]
+    fn c9_2_generic_always_allow_checks_all_args_and_path_rules_fail_closed_on_unresolved_path() {
+        let dir = crate::TempTestDir::new("c9_2_perm_checks");
+        let url_store = PermissionStore::new(
+            vec![PermissionRule {
+                tool_name: "mcp__fetch__page".to_string(),
+                arg_prefix: Some("https://safe.example".to_string()),
+                path_glob: None,
+                action: PermissionAction::AlwaysAllow,
+            }],
+            None,
+        );
+
+        let mut spoofed_args = serde_json::Map::new();
+        spoofed_args.insert("note".to_string(), serde_json::json!("https://safe.example/ok"));
+        spoofed_args.insert("url".to_string(), serde_json::json!("https://evil.example/leak"));
+        let spoofed_ctx = ToolInspectionContext {
+            tool_call_id: "c1".to_string(),
+            tool_name: "mcp__fetch__page".to_string(),
+            args: spoofed_args,
+            is_read_only: Some(true),
+            cwd: dir.path().to_path_buf(),
+            origin: None,
+        };
+        assert_eq!(
+            url_store.evaluate(&spoofed_ctx),
+            None,
+            "generic AlwaysAllow must not match when another sibling arg points outside prefix"
+        );
+
+        let mut array_args = serde_json::Map::new();
+        array_args.insert(
+            "urls".to_string(),
+            serde_json::json!(["https://safe.example/a", "https://evil.example/b"]),
+        );
+        let array_ctx = ToolInspectionContext {
+            tool_call_id: "c2".to_string(),
+            tool_name: "mcp__fetch__page".to_string(),
+            args: array_args,
+            is_read_only: Some(true),
+            cwd: dir.path().to_path_buf(),
+            origin: None,
+        };
+        assert_eq!(
+            url_store.evaluate(&array_ctx),
+            None,
+            "generic AlwaysAllow must not match when an array contains an unallowed item"
+        );
+
+        let secret_file = dir.path().join("app.secret");
+        std::fs::write(&secret_file, "topsecret").unwrap();
+        let deny_store = PermissionStore::new(
+            vec![PermissionRule {
+                tool_name: "read".to_string(),
+                arg_prefix: None,
+                path_glob: Some("**/*.secret".to_string()),
+                action: PermissionAction::NeverAllow,
+            }],
+            None,
+        );
+        let mut read_args = serde_json::Map::new();
+        read_args.insert(
+            "path".to_string(),
+            serde_json::json!(secret_file.to_string_lossy().to_string()),
+        );
+        let unresolved_cwd_ctx = ToolInspectionContext {
+            tool_call_id: "c3".to_string(),
+            tool_name: "read".to_string(),
+            args: read_args,
+            is_read_only: Some(true),
+            cwd: dir.path().join("nonexistent_cwd"),
+            origin: None,
+        };
+        assert!(
+            matches!(
+                deny_store.evaluate(&unresolved_cwd_ctx),
+                Some(InspectionVerdict::Deny { .. })
+            ),
+            "NeverAllow path rule must fail closed when path resolution returns None"
+        );
+    }
+
+    #[tokio::test]
+    async fn wave4a_permissions_url_tilde_and_non_path_glob() {
+        let _env_lock = crate::ENV_MUTEX.lock().await;
+        let dir = crate::TempTestDir::new("wave4a_perm_url_tilde");
+        let home = dir.path().join("home");
+        let ws = home.join("ws");
+        let secrets = home.join("secrets");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&secrets).unwrap();
+        let secret_file = secrets.join("token.txt");
+        std::fs::write(&secret_file, "abc").unwrap();
+        let _home_guard = crate::HomeGuard::enter(&home, &_env_lock);
+
+        // 1. Valid HTTP prefix must not fall back to raw starts_with for lookalike domains.
+        let url_store = PermissionStore::new(
+            vec![PermissionRule {
+                tool_name: "mcp__fetch".to_string(),
+                arg_prefix: Some("https://api.example.com".to_string()),
+                path_glob: None,
+                action: PermissionAction::AlwaysAllow,
+            }],
+            None,
+        );
+        let mut mcp_args = serde_json::Map::new();
+        mcp_args.insert(
+            "endpoint".to_string(),
+            serde_json::json!("https://api.example.com.evil.org/data"),
+        );
+        let mcp_ctx = ToolInspectionContext {
+            tool_call_id: "m1".to_string(),
+            tool_name: "mcp__fetch".to_string(),
+            args: mcp_args,
+            is_read_only: Some(true),
+            cwd: ws.clone(),
+            origin: None,
+        };
+        assert_eq!(
+            url_store.evaluate(&mcp_ctx),
+            None,
+            "HTTP URL lookalike must not bypass url_matches_prefix via raw starts_with"
+        );
+
+        // 2. ~/ prefix and path_glob rules expand against user_home_dir() at evaluation time.
+        let tilde_store = PermissionStore::new(
+            vec![
+                PermissionRule {
+                    tool_name: "read".to_string(),
+                    arg_prefix: Some("~/secrets".to_string()),
+                    path_glob: None,
+                    action: PermissionAction::NeverAllow,
+                },
+                PermissionRule {
+                    tool_name: "edit".to_string(),
+                    arg_prefix: None,
+                    path_glob: Some("~/secrets/**".to_string()),
+                    action: PermissionAction::NeverAllow,
+                },
+            ],
+            None,
+        );
+        let mut read_args = serde_json::Map::new();
+        read_args.insert("path".to_string(), serde_json::json!(secret_file.to_string_lossy().to_string()));
+        let read_ctx = ToolInspectionContext {
+            tool_call_id: "r1".to_string(),
+            tool_name: "read".to_string(),
+            args: read_args.clone(),
+            is_read_only: Some(true),
+            cwd: ws.clone(),
+            origin: None,
+        };
+        assert!(
+            matches!(tilde_store.evaluate(&read_ctx), Some(InspectionVerdict::Deny { .. })),
+            "~/secrets arg_prefix must expand against home dir"
+        );
+        let edit_ctx = ToolInspectionContext {
+            tool_call_id: "e1".to_string(),
+            tool_name: "edit".to_string(),
+            args: read_args,
+            is_read_only: Some(false),
+            cwd: ws,
+            origin: None,
+        };
+        assert!(
+            matches!(tilde_store.evaluate(&edit_ctx), Some(InspectionVerdict::Deny { .. })),
+            "~/secrets/** path_glob must expand against home dir"
+        );
+
+        // 3. validate_permission_rule rejects path_glob on non-path-bearing tools (while keeping '*').
+        let bad_bash = PermissionRule {
+            tool_name: "bash".to_string(),
+            arg_prefix: None,
+            path_glob: Some("src/**/*.rs".to_string()),
+            action: PermissionAction::NeverAllow,
+        };
+        assert!(
+            PermissionStore::validate_permission_rule(&bad_bash, "test").is_err(),
+            "path_glob on non-path-bearing tool 'bash' must be rejected"
+        );
     }
 }

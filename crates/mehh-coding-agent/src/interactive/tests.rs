@@ -82,6 +82,7 @@ async fn overflow_retry_resends_expanded_file_blocks() {
             result: Ok("summary".to_string()),
             cancelled: false,
             prefix_persisted: false,
+            refreshed_api_key: None,
         })),
         &mut session,
         &mut state,
@@ -1533,8 +1534,33 @@ fn finished_turn_invalidates_context_cache_after_persisting_messages() {
 
 #[test]
 fn context_meter_shows_nonzero_for_small_usage_on_large_window() {
-    let mut session = make_test_session();
-    session.model.context_window = 1_000_000;
+    let _env_lock = crate::ENV_MUTEX.blocking_lock();
+    let dir = crate::TempTestDir::new("ctx_meter_small");
+    let home = dir.path().join("home");
+    let ws = home.join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let _home = crate::HomeGuard::enter(&home, &_env_lock);
+
+    let mut session = AgentSession::new(
+        ws.clone(),
+        Model {
+            id: "test-model".to_string(),
+            name: "Test Model".to_string(),
+            api: "faux".to_string(),
+            provider: "faux".to_string(),
+            base_url: "http://localhost".to_string(),
+            reasoning: true,
+            input: vec!["text".to_string()],
+            cost: ModelCost::default(),
+            context_window: 1_000_000,
+            max_tokens: 4096,
+            headers: None,
+            ..Default::default()
+        },
+        Arc::new(mehh_ai::FauxProvider::new()),
+        SessionManager::in_memory(&ws),
+        Settings::default(),
+    );
     session
         .session_mut()
         .append_message(Message::User(mehh_ai::UserMessage {
@@ -1623,6 +1649,7 @@ async fn test_refresh_session_api_key_ignores_another_provider() {
 
     let mut session = make_test_session();
     session.set_api_key(Some("original-key".to_string()));
+    session.seed_subagent_cache_for_test("anthropic", Some("stale-ant-key".to_string()));
 
     crate::auth::save_credential(
         "anthropic",
@@ -1642,6 +1669,11 @@ async fn test_refresh_session_api_key_ignores_another_provider() {
         session.api_key.as_deref(),
         Some("original-key"),
         "another provider's key must not replace the session key"
+    );
+    assert_eq!(
+        session.subagent_cache_counts_for_test(),
+        (0, 0),
+        "logging in to another provider must still invalidate cached subagent API keys"
     );
 
     let _ = std::fs::remove_dir_all(dir);
@@ -1843,7 +1875,7 @@ async fn test_tree_slash_accepts_summarize_flag_from_rest() {
             timestamp: mehh_ai::now_ms(),
         }))
         .unwrap();
-    handle_slash_command(
+    let outcome = handle_slash_command(
         &format!("/tree {first} --summarize"),
         &mut session,
         &mut state,
@@ -1851,6 +1883,31 @@ async fn test_tree_slash_accepts_summarize_flag_from_rest() {
         false,
     )
     .await;
+    assert_eq!(
+        outcome,
+        SlashCommandOutcome::StartTreeNavigate {
+            entry_id: first.clone(),
+            summarize: true,
+        }
+    );
+
+    let (old_leaf_id, entries) = session
+        .prepare_tree_navigation_summary(&first)
+        .expect("prepare summary")
+        .expect("abandoned branch has user message");
+    let (agent_tx, mut agent_rx) = tokio::sync::mpsc::unbounded_channel();
+    let handle = super::events::start_tree_navigation(
+        &session,
+        first.clone(),
+        old_leaf_id,
+        entries,
+        None,
+        &agent_tx,
+    );
+    let sig = agent_rx.recv().await.expect("TreeNavigated signal");
+    drop(handle);
+    let sig_outcome = handle_agent_signal_async(sig, &mut session, &mut state, &agent_tx).await;
+    assert_eq!(sig_outcome, SignalOutcome::BackgroundEnded);
     assert!(state.items.iter().any(|item| matches!(
         item,
         TranscriptItem::System(text) if text.contains("with branch summary")
@@ -2318,6 +2375,9 @@ async fn settings_command_cycles_and_sets_cache_retention_without_shifting_exist
 
 #[tokio::test]
 async fn test_slash_command_tree_fork_and_clone() {
+    let _env_lock = crate::ENV_MUTEX.lock().await;
+    let home_dir = crate::TempTestDir::new("tree_fork_clone_home");
+    let _home = crate::HomeGuard::enter(home_dir.path(), &_env_lock);
     let mut session = make_test_session();
     let mut state = make_test_state();
 
@@ -2877,6 +2937,7 @@ async fn mid_turn_overflow_failure_persists_only_trailing_error_without_duplicat
             result: Err("compaction failed".to_string()),
             cancelled: false,
             prefix_persisted: true,
+            refreshed_api_key: None,
         })),
         &mut session,
         &mut state,
@@ -6464,7 +6525,10 @@ async fn i27_ready_for_turn_ignores_stale_provider_api_key() {
             prompt_text: "hello".to_string(),
             blocks: Vec::new(),
             provider_name: "openai".to_string(),
-            new_api_key: Some("stale-openai-key".to_string()),
+            new_api_key: crate::agent_session::ApiKeyRefreshOutcome::Resolved(Some(
+                "stale-openai-key".to_string(),
+            )),
+            new_worker_api_key: None,
             compaction: None,
             warning: None,
             cancel,
@@ -7367,26 +7431,7 @@ fn sandbox_tui_footer_badge_fits_without_overflow_at_60x20_and_120x30() {
 async fn sandbox_command_and_settings_rows_preserve_indices_and_enforce_trust() {
     let _env_lock = crate::ENV_MUTEX.lock().await;
     let dir = crate::TempTestDir::new("sandbox_tui");
-    struct HomeGuard(Option<std::ffi::OsString>, Option<std::ffi::OsString>);
-    impl Drop for HomeGuard {
-        fn drop(&mut self) {
-            unsafe {
-                match self.0.take() {
-                    Some(v) => std::env::set_var("USERPROFILE", v),
-                    None => std::env::remove_var("USERPROFILE"),
-                }
-                match self.1.take() {
-                    Some(v) => std::env::set_var("HOME", v),
-                    None => std::env::remove_var("HOME"),
-                }
-            }
-        }
-    }
-    let _home = HomeGuard(std::env::var_os("USERPROFILE"), std::env::var_os("HOME"));
-    unsafe {
-        std::env::set_var("USERPROFILE", dir.path());
-        std::env::set_var("HOME", dir.path());
-    }
+    let _home = crate::HomeGuard::enter(dir.path(), &_env_lock);
 
     let mut session = AgentSession::new_with_trust(
         dir.path().to_path_buf(),
@@ -7567,4 +7612,1289 @@ async fn sandbox_command_and_settings_rows_preserve_indices_and_enforce_trust() 
             .any(|l| l.contains("/sandbox allow evil.example")),
         "expected remediationHint in output_preview: {preview:?}"
     );
+}
+
+#[tokio::test]
+async fn sandbox_status_case_insensitive_and_fork_clone_clear_ephemeral_state() {
+    let _env_lock = crate::ENV_MUTEX.lock().await;
+    let dir = crate::TempTestDir::new("interactive_fork_clone_sandbox");
+    let _home = crate::HomeGuard::enter(dir.path(), &_env_lock);
+    let mut session = AgentSession::new_with_trust(
+        dir.path().to_path_buf(),
+        mehh_ai::faux_model(),
+        Arc::new(mehh_ai::FauxProvider::new()),
+        SessionManager::in_memory(dir.path()),
+        Settings::default(),
+        true,
+    );
+    let mut state = make_test_state();
+
+    handle_slash_command("/sandbox STATUS", &mut session, &mut state, None, false).await;
+    let out = match state.items.last() {
+        Some(TranscriptItem::System(s)) => s.clone(),
+        other => panic!("expected sandbox status output, got {other:?}"),
+    };
+    assert!(
+        out.contains("Sandbox Status:"),
+        "/sandbox STATUS must match case-insensitively: {out}"
+    );
+
+    let first_id = session
+        .session
+        .append_message(mehh_ai::Message::User(mehh_ai::UserMessage {
+            content: mehh_ai::UserContent::Text("hi".to_string()),
+            timestamp: mehh_ai::now_ms(),
+        }))
+        .unwrap();
+    let target_file = dir.path().join("x.txt");
+    std::fs::write(&target_file, b"new").unwrap();
+    session.undo_store.push_single_file_tx(
+        "x".to_string(),
+        target_file.clone(),
+        target_file.clone(),
+        Some(b"old".to_vec()),
+        mehh_ai::sha256_bytes(b"new"),
+        "edit x.txt".to_string(),
+    );
+    session.todo_state.write().await.add("old todo".to_string());
+    session.steer("queued steer");
+
+    handle_slash_command(&format!("/fork {first_id}"), &mut session, &mut state, None, false).await;
+    assert!(!session.undo_store.has_transaction(), "/fork must clear undo_store");
+    assert!(session.todo_state.read().await.items.is_empty(), "/fork must clear todo_state");
+    assert_eq!(session.pending_steering_count(), 0, "/fork must clear steering queue");
+
+    session.undo_store.push_single_file_tx(
+        "x".to_string(),
+        target_file.clone(),
+        target_file,
+        Some(b"old".to_vec()),
+        mehh_ai::sha256_bytes(b"new"),
+        "edit x.txt".to_string(),
+    );
+    session.todo_state.write().await.add("clone todo".to_string());
+    session.follow_up("queued followup");
+
+    handle_slash_command("/clone", &mut session, &mut state, None, false).await;
+    assert!(!session.undo_store.has_transaction(), "/clone must clear undo_store");
+    assert!(session.todo_state.read().await.items.is_empty(), "/clone must clear todo_state");
+    assert_eq!(session.pending_follow_up_count(), 0, "/clone must clear follow_up queue");
+}
+
+#[tokio::test]
+async fn slash_model_switches_to_unlisted_future_generation_and_rejects_garbage() {
+    let _env_lock = crate::ENV_MUTEX.lock().await;
+    let _env_clear = ProviderEnvClearGuard::clear_all();
+
+    let dir = crate::TempTestDir::new("tui_future_model_switch");
+    let auth_file = dir.path().join("auth.json");
+    let models_file = dir.path().join("models.json");
+    let disc_file = dir.path().join("discovered-models.json");
+    let settings_file = dir.path().join("settings.json");
+
+    for (prov, key) in [("anthropic", "sk-ant-test"), ("openai", "sk-oai-test")] {
+        crate::auth::save_credential(
+            prov,
+            &mehh_ai::StoredCredential::ApiKey {
+                key: Some(key.to_string()),
+                env: None,
+            },
+            Some(&auth_file),
+        )
+        .unwrap();
+    }
+
+    let mut session = make_test_session();
+    let mut state = InteractiveState::new(Vec::new(), &session.settings);
+    state.auth_file = Some(auth_file);
+    state.models_file = Some(models_file);
+    state.discovered_models_file = Some(disc_file);
+    state.settings_file = Some(settings_file);
+
+    handle_slash_command(
+        "/model claude-mythos-6-1",
+        &mut session,
+        &mut state,
+        None,
+        false,
+    )
+    .await;
+    assert_eq!(session.model.provider, "anthropic");
+    assert_eq!(session.model.id, "claude-mythos-6-1");
+    assert_eq!(session.model.context_window, 1_000_000);
+    assert_eq!(session.model.max_tokens, 128_000);
+    assert!(session.model.reasoning);
+    assert_eq!(session.thinking_level(), Some(ThinkingLevel::Medium));
+
+    handle_slash_command(
+        "/model openai/gpt-7-astra",
+        &mut session,
+        &mut state,
+        None,
+        false,
+    )
+    .await;
+    assert_eq!(session.model.provider, "openai");
+    assert_eq!(session.model.id, "gpt-7-astra");
+    assert_eq!(session.model.context_window, 1_050_000);
+    assert_eq!(session.model.max_tokens, 128_000);
+    assert!(session.model.reasoning);
+
+    handle_slash_command(
+        "/model nonexistent-model-xyz",
+        &mut session,
+        &mut state,
+        None,
+        false,
+    )
+    .await;
+    assert_eq!(session.model.id, "gpt-7-astra", "garbage model must not switch");
+}
+
+#[tokio::test]
+async fn m8_5_oauth_login_client_blocks_loopback_and_copilot_ttl_and_poll_are_bounded() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let srv = tokio::spawn(async move {
+        let _ = listener.accept().await;
+    });
+
+    let client = super::commands::oauth_login_http_client().unwrap();
+    let res = client
+        .get(format!("http://127.0.0.1:{port}/token"))
+        .send()
+        .await;
+    srv.abort();
+    assert!(
+        res.is_err(),
+        "OAuth login HTTP client must use PublicOnly policy and reject loopback targets"
+    );
+
+    assert_eq!(
+        super::commands::bounded_copilot_device_ttl(u64::MAX),
+        std::time::Duration::from_secs(3600)
+    );
+    assert_eq!(
+        super::commands::bounded_copilot_device_ttl(0),
+        std::time::Duration::from_secs(1)
+    );
+    assert_eq!(
+        super::commands::next_copilot_poll_interval(std::time::Duration::from_secs(58)),
+        std::time::Duration::from_secs(60)
+    );
+}
+
+#[test]
+fn i8_2_and_m8_3_quoted_at_boundaries_and_case_insensitive_slash_autocomplete() {
+    let dir = crate::TempTestDir::new("i8_2_m8_3_complete");
+    std::fs::write(dir.path().join("notes.txt"), "paren body").unwrap();
+    std::fs::write(dir.path().join("my doc.txt"), "bracket body").unwrap();
+
+    // [I8.2] Paired delimiter boundaries around @tokens match autocomplete and expand cleanly
+    let (expanded, _blocks) =
+        expand_prompt_with_files(dir.path(), "check (@notes.txt) and [@\"my doc.txt\"]").unwrap();
+    assert!(
+        expanded.contains("(<file name=\"notes.txt\">\nparen body\n</file>)"),
+        "expected (@notes.txt) to expand inside parens: {expanded}"
+    );
+    assert!(
+        expanded.contains("[<file name=\"my doc.txt\">\nbracket body\n</file>]"),
+        "expected [@\"my doc.txt\"] to expand inside brackets: {expanded}"
+    );
+
+    // [M8.3] Case-insensitive slash command autocomplete (and exact-match closing)
+    let mut editor = Editor::new();
+    editor.set_text("/THE");
+    update_autocomplete_with_cwd(&mut editor, "/THE", dir.path());
+    let ac = editor
+        .autocomplete
+        .as_ref()
+        .expect("uppercase /THE prefix must show /theme candidate");
+    assert_eq!(ac.items[0].id, "/theme");
+
+    editor.set_text("/THEME");
+    update_autocomplete_with_cwd(&mut editor, "/THEME", dir.path());
+    assert!(
+        editor.autocomplete.is_none(),
+        "case-insensitive exact slash command /THEME must close autocomplete so Enter submits"
+    );
+}
+
+#[test]
+fn step3_close_modal_guard_and_render_invariants() {
+    let session = make_test_session();
+    let mut state = make_test_state();
+
+    // [I9.7a] close_modal must NOT dismiss an active ToolApproval modal/pending_approval
+    let (reply_tx, _reply_rx) = tokio::sync::oneshot::channel();
+    let mut approval_args = serde_json::Map::new();
+    approval_args.insert("command".to_string(), serde_json::json!("echo hi"));
+    state.pending_approval = Some(PendingApproval {
+        tool_name: "bash".to_string(),
+        args: approval_args,
+        reason: "approval required".to_string(),
+        preview: None,
+        reply_tx,
+    });
+    state.selector = Some(Selector {
+        kind: SelectorKind::ToolApproval,
+        list: SelectList::new(vec![SelectItem::new("allow_once", "Allow once")], 4),
+        settings_list: None,
+    });
+    state.close_modal();
+    assert!(
+        state.selector.is_some() && state.has_tool_approval(),
+        "I9.7a: close_modal must not clear an active ToolApproval prompt"
+    );
+    state.pending_approval.take();
+    state.selector = None;
+
+    // [M9.1a] left_right must never overflow width even when right side is wider than width
+    let overflowed = left_right("L".to_string(), "RIGHT_OVERFLOW_TEXT".to_string(), 10);
+    assert!(
+        mehh_tui::visible_width(&mehh_tui::strip_ansi(&overflowed)) <= 10,
+        "M9.1a: left_right exceeded width 10: {overflowed:?}"
+    );
+
+    // [M9.1b] scroll_anchor must NOT accumulate phantom new lines when terminal width shrinks
+    let mut wrap_state = make_test_state();
+    for i in 0..8 {
+        wrap_state.items.push(TranscriptItem::System(format!(
+            "line {i}: {}",
+            "word ".repeat(14)
+        )));
+    }
+    let editor = Editor::new();
+    let _ = render_interactive_frame(&wrap_state, &editor, &session, 100, 15);
+    wrap_state.scroll_offset = 1;
+    let _ = render_interactive_frame(&wrap_state, &editor, &session, 100, 15);
+    let _ = render_interactive_frame(&wrap_state, &editor, &session, 35, 15);
+    assert_eq!(
+        wrap_state.scroll_anchor.load(std::sync::atomic::Ordering::Relaxed),
+        0,
+        "M9.1b: shrinking width must not inflate scroll_anchor with phantom new lines"
+    );
+
+    // [M9.1c] find_safe_markdown_split must not split inside a multi-line HTML comment
+    let long_comment = format!(
+        "Intro paragraph.\n\n<!--\nFirst comment line {}\n\nSecond comment paragraph {}\n-->\n\nTrailing.",
+        "alpha ".repeat(30),
+        "beta ".repeat(30),
+    );
+    let inner_blank = long_comment.find("\n\nSecond comment").unwrap();
+    if let Some(split) = super::render::find_safe_markdown_split(&long_comment) {
+        assert!(
+            split != inner_blank,
+            "M9.1c: find_safe_markdown_split split inside multi-line HTML comment at {split}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn step3_commands_theme_and_sync_mcp_tools() {
+    let _env_lock = crate::ENV_MUTEX.lock().await;
+    let dir = crate::TempTestDir::new("step3_cmds");
+    let _home = crate::HomeGuard::enter(dir.path(), &_env_lock);
+
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let models_file = dir.path().join("models.json");
+    std::fs::write(
+        &models_file,
+        r#"{"providers":{"openrouter":{"api":"openai-completions","baseUrl":"https://openrouter.ai/api/v1","models":[{"id":"meta-llama/llama-3.3-70b-instruct"}]}}}"#,
+    )
+    .unwrap();
+    let themes_dir = dir.path().join(".mehh").join("agent").join("themes");
+    std::fs::create_dir_all(&themes_dir).unwrap();
+    std::fs::write(themes_dir.join("aaa_broken.json"), "{ invalid json").unwrap();
+
+    let mut session = AgentSession::new_with_trust(
+        ws.clone(),
+        mehh_ai::faux_model(),
+        Arc::new(mehh_ai::FauxProvider::new()),
+        SessionManager::in_memory(&ws),
+        Settings::default(),
+        false,
+    );
+    let mut state = InteractiveState::new(Vec::new(), &session.settings);
+    state.models_file = Some(models_file);
+
+    // [I8.4] sync_mcp_tools on a default session must not freeze custom_system_prompt
+    sync_mcp_tools(&mut session, Vec::new(), false);
+    assert!(
+        session.custom_system_prompt.is_none(),
+        "I8.4: sync_mcp_tools on default prompt must keep custom_system_prompt == None"
+    );
+
+    // [I8.1] /scoped-models resolves bare 2-segment ID under a custom provider
+    handle_slash_command(
+        "/scoped-models meta-llama/llama-3.3-70b-instruct",
+        &mut session,
+        &mut state,
+        None,
+        false,
+    )
+    .await;
+    assert_eq!(
+        session.scoped_models().len(),
+        1,
+        "I8.1: 2-segment openrouter model ID must resolve in /scoped-models"
+    );
+
+    // [M8.1] /clear preserves token totals from session; /new clears status and syncs
+    let mut ast_usage = mehh_ai::faux_assistant_message("counted reply");
+    ast_usage.usage = Usage {
+        input: 120,
+        output: 30,
+        total_tokens: 150,
+        cost: UsageCost {
+            total: 0.05,
+            ..UsageCost::default()
+        },
+        ..Usage::default()
+    };
+    session
+        .session_mut()
+        .append_message(Message::Assistant(ast_usage))
+        .unwrap();
+    super::state::sync_state_from_session(&mut state, &session);
+    assert_eq!(state.total_input_tokens, 120);
+    handle_slash_command("/clear", &mut session, &mut state, None, false).await;
+    assert_eq!(
+        state.total_input_tokens, 120,
+        "M8.1: /clear must keep live session token totals instead of zeroing footer"
+    );
+
+    state.status = Some("stale status".to_string());
+    handle_slash_command("/new", &mut session, &mut state, None, false).await;
+    assert_eq!(state.status, None, "M8.1: /new must clear stale status");
+
+    // [M8.4] cycling to corrupt theme file must fail closed without applying/storing it
+    session.settings.theme = Some("light".to_string());
+    let cycle_res = super::commands::apply_setting_cycle_dir("theme", true, &mut session, &mut state);
+    assert!(
+        cycle_res.is_err(),
+        "M8.4: cycling onto a corrupt theme file must return Err instead of silent fallback"
+    );
+    assert_eq!(session.settings.theme.as_deref(), Some("light"));
+
+    // [M8.6] /mcp reconnect & /mcp resources return async outcomes instead of blocking the UI loop
+    let mut mcp_mgr = McpManager::default();
+    assert_eq!(
+        handle_slash_command("/mcp reconnect", &mut session, &mut state, Some(&mut mcp_mgr), false).await,
+        SlashCommandOutcome::StartMcpReconnect(None)
+    );
+    assert_eq!(
+        handle_slash_command("/mcp resources", &mut session, &mut state, Some(&mut mcp_mgr), false).await,
+        SlashCommandOutcome::StartMcpResources
+    );
+    let (agent_tx, mut agent_rx) = tokio::sync::mpsc::unbounded_channel();
+    let rec_handle = super::events::spawn_mcp_reconnect(None, Some(&mcp_mgr), &mut state, &agent_tx)
+        .expect("reconnect task handle");
+    let res_handle = super::events::spawn_mcp_resources(Some(&mcp_mgr), &mut state, &agent_tx)
+        .expect("resources task handle");
+    let sig1 = agent_rx.recv().await.expect("reconnect signal");
+    let sig2 = agent_rx.recv().await.expect("resources signal");
+    drop((rec_handle, res_handle));
+    assert!(matches!(
+        sig1,
+        AgentSignal::McpReconnected(_) | AgentSignal::SystemMessage(_)
+    ));
+    assert!(matches!(
+        sig2,
+        AgentSignal::McpReconnected(_) | AgentSignal::SystemMessage(_)
+    ));
+}
+
+#[tokio::test]
+async fn step4_signals_busy_guards_and_error_preview_cap() {
+    let dir = crate::TempTestDir::new("step4_signals");
+    let mut session = make_test_session();
+    session.cwd = dir.path().to_path_buf();
+    let mut state = make_test_state();
+
+    // [I8.7] Mid-stream TranscriptItem::System must not split active Assistant bubble,
+    // while ToolCall + System still starts a fresh Assistant turn after the tool.
+    let dummy_ast = mehh_ai::faux_assistant_message("");
+    apply_agent_event(
+        &mut state,
+        &AgentEvent::MessageStart {
+            message: Message::Assistant(dummy_ast.clone()),
+        },
+    );
+    apply_agent_event(
+        &mut state,
+        &AgentEvent::MessageUpdate {
+            message: dummy_ast.clone(),
+            assistant_message_event: AssistantMessageEvent::TextDelta {
+                content_index: 0,
+                delta: "part1 ".to_string(),
+                partial: dummy_ast.clone(),
+            },
+        },
+    );
+    state
+        .items
+        .push(TranscriptItem::System("Queued follow-up".to_string()));
+    apply_agent_event(
+        &mut state,
+        &AgentEvent::MessageUpdate {
+            message: dummy_ast.clone(),
+            assistant_message_event: AssistantMessageEvent::TextDelta {
+                content_index: 0,
+                delta: "part2".to_string(),
+                partial: dummy_ast,
+            },
+        },
+    );
+    let assistant_count = state
+        .items
+        .iter()
+        .filter(|it| matches!(it, TranscriptItem::Assistant { .. }))
+        .count();
+    assert_eq!(
+        assistant_count, 1,
+        "I8.7: mid-stream System notice must not split one Assistant response into multiple items: {:?}",
+        state.items
+    );
+
+    // [M8.8] Multi-block ToolExecutionEnd error output_preview must be capped at 8 total lines
+    let mut tool_args = serde_json::Map::new();
+    tool_args.insert("command".to_string(), serde_json::json!("fail"));
+    apply_agent_event(
+        &mut state,
+        &AgentEvent::ToolExecutionStart {
+            tool_call_id: "tc_multi".to_string(),
+            tool_name: "bash".to_string(),
+            args: tool_args,
+        },
+    );
+    let mut err_blocks = Vec::new();
+    for b in 0..3 {
+        let mut chunk = String::new();
+        for l in 0..6 {
+            chunk.push_str(&format!("b{b}_line{l}\n"));
+        }
+        err_blocks.push(mehh_ai::ToolResultContentBlock::Text(mehh_ai::TextContent {
+            text: chunk,
+            text_signature: None,
+        }));
+    }
+    let mut err_res = mehh_agent::AgentToolResult::text("");
+    err_res.content = err_blocks;
+    err_res.is_error = Some(true);
+    apply_agent_event(
+        &mut state,
+        &AgentEvent::ToolExecutionEnd {
+            tool_call_id: "tc_multi".to_string(),
+            tool_name: "bash".to_string(),
+            result: err_res,
+            is_error: true,
+            duration_ms: None,
+        },
+    );
+    let preview_len = state
+        .items
+        .iter()
+        .rev()
+        .find_map(|it| match it {
+            TranscriptItem::ToolCall { output_preview, .. } => Some(output_preview.len()),
+            _ => None,
+        })
+        .unwrap();
+    assert!(
+        preview_len <= 8,
+        "M8.8: multi-block ToolExecutionEnd error preview exceeded 8 lines: {preview_len}"
+    );
+
+    // [M8.2] An aborted/failed empty Turn 2 must NOT overwrite Turn 1's thinking_elapsed
+    let mut m82_state = make_test_state();
+    m82_state
+        .items
+        .push(TranscriptItem::User("turn 1".to_string()));
+    m82_state.items.push(TranscriptItem::Assistant {
+        thinking: "t1".to_string(),
+        text: "a1".to_string(),
+    });
+    m82_state.thinking_elapsed.lock().unwrap().insert(1, 1234);
+    m82_state
+        .items
+        .push(TranscriptItem::User("turn 2".to_string()));
+    m82_state.turn_start_idx = Some(2);
+    *m82_state.turn_started_at.lock().unwrap() =
+        Some(std::time::Instant::now() - Duration::from_millis(50));
+    super::events::apply_signal_outcome(SignalOutcome::TurnEnded, &mut m82_state, &mut true);
+    assert_eq!(
+        m82_state.thinking_elapsed.lock().unwrap().get(&1).copied(),
+        Some(1234),
+        "M8.2: failed Turn 2 without Assistant item must not overwrite Turn 1's thinking_elapsed"
+    );
+
+    // [I8.5] While busy: ClickAction::OpenConnectProvider, SelectorKind::Model, and ModelsDiscovered must NOT switch model or open modal
+    let (agent_tx, _agent_rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut busy_state = make_test_state();
+    busy_state.is_busy = true;
+    let orig_model_id = session.model.id.clone();
+
+    busy_state.click_regions.lock().unwrap().push(
+        crate::interactive::ClickRegion {
+            row: 0,
+            col_start: 0,
+            col_end: 5,
+            action: ClickAction::OpenConnectProvider,
+        },
+    );
+    let click_evt = crossterm::event::MouseEvent {
+        kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+        column: 1,
+        row: 0,
+        modifiers: crossterm::event::KeyModifiers::NONE,
+    };
+    let _ = super::events::handle_mouse_event_inner(
+        click_evt,
+        &mut session,
+        &mut busy_state,
+        &mut Editor::new(),
+        &mut WheelScrollAccelerator::default(),
+        &Keybindings::default_bindings(),
+        &agent_tx,
+    )
+    .await;
+    assert!(
+        busy_state.selector.is_none(),
+        "I8.5: ClickAction::OpenConnectProvider must not open modal while turn is busy"
+    );
+
+    busy_state.discovery_batch_id = 7;
+    busy_state.discovery_pending = 1;
+    busy_state.discovery_open_picker = true;
+    session.model.provider = "anthropic".to_string();
+    session.set_api_key(None);
+    handle_agent_signal_async(
+        AgentSignal::ModelsDiscovered(Box::new(super::events::ModelsDiscoveredPayload {
+            batch_id: 7,
+            provider: "anthropic".to_string(),
+            result: Ok((vec![mehh_ai::faux_model()], None)),
+        })),
+        &mut session,
+        &mut busy_state,
+        &agent_tx,
+    )
+    .await;
+    assert!(
+        busy_state.selector.is_none(),
+        "I8.5: ModelsDiscovered must not open model picker while turn is busy"
+    );
+    assert_eq!(
+        session.model.id, orig_model_id,
+        "I8.5: ModelsDiscovered must not auto-switch active model mid-turn"
+    );
+
+    // [I8.5] SelectorKind::Model also rejects Enter while busy
+    busy_state.selector = Some(Selector {
+        kind: SelectorKind::Model,
+        list: SelectList::new(
+            vec![SelectItem::new("openai/gpt-4o", "gpt-4o")],
+            4,
+        ),
+        settings_list: None,
+    });
+    let _ = handle_non_approval_selector_key(
+        "enter",
+        &Keybindings::default_bindings(),
+        &mut session,
+        &mut busy_state,
+        &agent_tx,
+    )
+    .await;
+    assert_eq!(
+        session.model.id, orig_model_id,
+        "I8.5: SelectorKind::Model must not switch active model mid-turn"
+    );
+
+    // [C8.3] drain_agent_signals_report_async reports drained_any=true even for idle SystemMessage
+    let (sig_tx, mut sig_rx) = tokio::sync::mpsc::unbounded_channel();
+    sig_tx
+        .send(AgentSignal::SystemMessage("idle notice".to_string()))
+        .unwrap();
+    let (next_running, drained_any) = super::events::drain_agent_signals_report_async(
+        &mut sig_rx,
+        &mut session,
+        &mut busy_state,
+        &sig_tx,
+        None,
+        false,
+    )
+    .await;
+    assert_eq!(next_running, None);
+    assert!(
+        drained_any,
+        "C8.3: drain_agent_signals_report_async must flag drained_any=true for idle signals"
+    );
+
+    // [M8.7] start_turn tracks AbortHandle in state.turn_handles and aborts cleanly
+    let mut t_state = make_test_state();
+    let mut t_session = make_test_session();
+    t_session.cwd = dir.path().to_path_buf();
+    start_turn(&t_session, &mut t_state, "hello", Vec::new(), &sig_tx);
+    assert_eq!(
+        t_state.turn_handles.len(),
+        1,
+        "M8.7: start_turn must register AbortHandle in state.turn_handles"
+    );
+    t_state.abort_turn_tasks();
+    assert!(t_state.turn_handles.is_empty());
+}
+
+#[test]
+fn wave4b_1_panic_hook_busy_submit_and_scroll_reset() {
+    let ui_id = std::thread::current().id();
+    let other_id = std::thread::spawn(|| std::thread::current().id())
+        .join()
+        .unwrap();
+    assert!(super::events::should_restore_terminal_on_panic(ui_id, ui_id));
+    assert!(!super::events::should_restore_terminal_on_panic(ui_id, other_id));
+
+    let mut state = make_test_state();
+    let session = make_test_session();
+    state.scroll_offset = 12;
+    state.scroll_anchor.store(12, Ordering::Relaxed);
+    super::events::reset_scroll_to_bottom(&mut state);
+    assert_eq!(state.scroll_offset, 0);
+    assert_eq!(state.scroll_anchor.load(Ordering::Relaxed), 0);
+
+    // While background_busy=true and turn_running=false, submit must NOT queue steer/follow-up.
+    let queued = super::events::handle_busy_submit_or_notice(
+        "do not steer background compact",
+        false,
+        false,
+        true,
+        &session,
+        &mut state,
+    );
+    assert!(queued);
+    assert_eq!(session.pending_steering_count(), 0);
+    assert_eq!(session.pending_follow_up_count(), 0);
+    assert!(state.items.iter().any(|i| matches!(
+        i,
+        TranscriptItem::System(s) if s.contains("background operation")
+    )));
+}
+
+#[tokio::test]
+async fn wave4b_2_async_signals_and_key_clearing() {
+    use crate::agent_session::ApiKeyRefreshOutcome;
+
+    let _env_guard = crate::ENV_MUTEX.lock().await;
+    let dir = temp_dir("wave4b_2_signals");
+    std::fs::create_dir_all(dir.join(".git")).unwrap();
+    let _home = crate::HomeGuard::enter(&dir, &_env_guard);
+    let (agent_tx, mut agent_rx) = tokio::sync::mpsc::unbounded_channel();
+
+    // 1. ReadyForTurn Resolved(None) clears stale session key and worker key
+    let mut session = make_test_session();
+    session.model.provider = "openai".to_string();
+    session.set_api_key(Some("stale-lead".to_string()));
+    {
+        let mut lw = mehh_ai::lock_recover(&session.lead_worker);
+        lw.worker_model = Some(Model {
+            id: "claude-haiku".to_string(),
+            name: "Claude Haiku".to_string(),
+            api: "anthropic-messages".to_string(),
+            provider: "anthropic".to_string(),
+            ..Default::default()
+        });
+        lw.set_worker_api_key(Some("stale-worker".to_string()));
+    }
+    let mut state = make_test_state();
+    state.auth_file = Some(dir.join("auth.json"));
+    state.models_file = Some(dir.join("models.json"));
+    state.discovered_models_file = Some(dir.join("discovered-models.json"));
+
+    let _ = handle_agent_signal_async(
+        AgentSignal::ReadyForTurn(Box::new(super::events::ReadyForTurnPayload {
+            prompt_text: "hi".to_string(),
+            blocks: Vec::new(),
+            provider_name: "openai".to_string(),
+            new_api_key: ApiKeyRefreshOutcome::Resolved(None),
+            new_worker_api_key: Some(("anthropic".to_string(), None)),
+            compaction: None,
+            warning: None,
+            cancel: CancellationToken::new(),
+        })),
+        &mut session,
+        &mut state,
+        &agent_tx,
+    )
+    .await;
+    assert_eq!(session.api_key, None);
+    assert_eq!(
+        mehh_ai::lock_recover(&session.lead_worker).worker_api_key,
+        None
+    );
+
+    // 2. MessageEnd backfills thinking when text is already present, and vice versa
+    state.items.push(TranscriptItem::Assistant {
+        thinking: String::new(),
+        text: "existing text".to_string(),
+    });
+    let mut msg = mehh_ai::faux_assistant_message("ignored");
+    msg.content = vec![
+        AssistantContentBlock::Thinking(mehh_ai::ThinkingContent {
+            thinking: "backfilled thought".to_string(),
+            thinking_signature: None,
+            redacted: None,
+        }),
+        AssistantContentBlock::Text(mehh_ai::TextContent {
+            text: "replacement text".to_string(),
+            text_signature: None,
+        }),
+    ];
+    apply_agent_event(
+        &mut state,
+        &AgentEvent::MessageEnd {
+            message: Message::Assistant(msg),
+        },
+    );
+    match state.items.last() {
+        Some(TranscriptItem::Assistant { thinking, text }) => {
+            assert_eq!(thinking, "backfilled thought");
+            assert_eq!(text, "existing text");
+        }
+        other => panic!("expected Assistant item, got {other:?}"),
+    }
+
+    // 3. ModelsDiscovered auto-switches using in-memory `first` model even if cache is empty/unwritten
+    let mut sw_session = make_test_session();
+    sw_session.model.provider = "anthropic".to_string();
+    sw_session.set_api_key(None);
+    let mut sw_state = make_test_state();
+    sw_state.auth_file = Some(dir.join("auth2.json"));
+    sw_state.models_file = Some(dir.join("models2.json"));
+    sw_state.discovered_models_file = Some(dir.join("nonexistent-dir").join("disc.json"));
+    std::fs::write(
+        sw_state.auth_file.as_ref().unwrap(),
+        r#"{"openrouter":{"type":"api_key","key":"sk-or-test"}}"#,
+    )
+    .unwrap();
+    sw_state.discovery_batch_id = 7;
+    sw_state.discovery_pending = 1;
+    let first_model = mehh_ai::enrich_discovered_model(
+        "openrouter",
+        Model {
+            id: "unwritten-inmem-model".to_string(),
+            name: "InMem Model".to_string(),
+            api: "openai-completions".to_string(),
+            provider: "openrouter".to_string(),
+            base_url: "https://openrouter.ai/api/v1".to_string(),
+            reasoning: false,
+            input: vec!["text".to_string()],
+            context_window: 128000,
+            max_tokens: 4096,
+            ..Default::default()
+        },
+        &[],
+    );
+    let _ = handle_agent_signal_async(
+        AgentSignal::ModelsDiscovered(Box::new(super::events::ModelsDiscoveredPayload {
+            batch_id: 7,
+            provider: "openrouter".to_string(),
+            result: Ok((vec![first_model], Some("cache write failed".to_string()))),
+        })),
+        &mut sw_session,
+        &mut sw_state,
+        &agent_tx,
+    )
+    .await;
+    assert_eq!(sw_session.model.id, "unwritten-inmem-model");
+    assert_eq!(sw_session.model.provider, "openrouter");
+
+    // 4. finish_mcp_reconnect_signal counts only error-free servers
+    let mcp_store = Arc::new(
+        mehh_mcp::McpAuthStore::try_with_path(dir.join("mcp-auth.json")).unwrap(),
+    );
+    let mut mcp_configs = std::collections::HashMap::new();
+    mcp_configs.insert(
+        "ok_srv".to_string(),
+        mehh_mcp::McpServerConfig {
+            enabled: Some(false),
+            command: Some("echo".to_string()),
+            ..Default::default()
+        },
+    );
+    mcp_configs.insert(
+        "bad_srv".to_string(),
+        mehh_mcp::McpServerConfig {
+            enabled: Some(false),
+            command: Some("echo".to_string()),
+            ..Default::default()
+        },
+    );
+    let mut mcp_mgr = McpManager::connect_with_configs(&dir, mcp_configs, mcp_store).await;
+    let outcomes = vec![
+        (
+            "ok_srv".to_string(),
+            crate::mcp_manager::McpReconnectTargetResult::Disabled,
+        ),
+        (
+            "bad_srv".to_string(),
+            crate::mcp_manager::McpReconnectTargetResult::Failed("connect refused".to_string()),
+        ),
+    ];
+    super::events::finish_mcp_reconnect_signal(
+        outcomes,
+        Some(&mut mcp_mgr),
+        &mut session,
+        &mut state,
+        false,
+    )
+    .await;
+    assert!(matches!(
+        state.items.last(),
+        Some(TranscriptItem::System(s)) if s.starts_with("Reconnected 0 MCP server(s) — errors:")
+    ));
+
+    // 5. trigger_providers_model_refresh_with_registry opens picker when open_picker=true & launched==0
+    let mut p_state = make_test_state();
+    p_state.models_file = Some(dir.join("models3.json"));
+    p_state.auth_file = Some(dir.join("auth3.json"));
+    let empty_reg = crate::models_config::ModelRegistry::builtin_only();
+    super::events::trigger_providers_model_refresh_with_registry(
+        vec!["unknown-provider-no-url".to_string()],
+        &empty_reg,
+        &session,
+        &mut p_state,
+        true,
+        &agent_tx,
+    );
+    assert_eq!(
+        p_state.selector.as_ref().map(|s| s.kind),
+        Some(SelectorKind::Model),
+        "open_picker=true with launched==0 must still open model selector"
+    );
+
+    // 6. drain_agent_signals_report_async sets state.file_completion_warmed = true
+    state.file_completion_warmed = false;
+    agent_tx.send(AgentSignal::FileCompletionWarmed).unwrap();
+    let _ = super::events::drain_agent_signals_report_async(
+        &mut agent_rx,
+        &mut session,
+        &mut state,
+        &agent_tx,
+        None,
+        false,
+    )
+    .await;
+    assert!(state.file_completion_warmed);
+
+    // 7. finish_mcp_auth_signal spawns reconnect instead of awaiting inline
+    let auth_handle = super::events::finish_mcp_auth_signal(
+        "ok_srv".to_string(),
+        Ok(()),
+        Some(&mcp_mgr),
+        &mut state,
+        &agent_tx,
+    );
+    assert!(auth_handle.is_some());
+    if let Some(h) = auth_handle {
+        h.abort();
+    }
+    assert!(state.items.iter().any(|it| matches!(
+        it,
+        TranscriptItem::System(s) if s.contains("Authenticated MCP server 'ok_srv'; reconnecting")
+    )));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn wave4b_2_overflow_truncates_kept_tool_result() {
+    let _env_guard = crate::ENV_MUTEX.lock().await;
+    let dir = temp_dir("wave4b_2_overflow");
+    std::fs::create_dir_all(dir.join(".git")).unwrap();
+    let _home = crate::HomeGuard::enter(&dir, &_env_guard);
+
+    let mut session = make_test_session();
+    session.cwd = dir.clone();
+    let mut state = make_test_state();
+    state.last_prompt_text = Some("keep going".to_string());
+    state.last_prompt_content = Some(("keep going".to_string(), Vec::new()));
+    let (agent_tx, _agent_rx) = tokio::sync::mpsc::unbounded_channel();
+
+    // Seed an oversized kept tool call + result as the only session entries so prepare_overflow_compaction returns None.
+    let ast_call = Message::Assistant(mehh_ai::AssistantMessage {
+        content: vec![AssistantContentBlock::ToolCall(mehh_ai::ToolCall {
+            id: "tc-big".to_string(),
+            name: "read".to_string(),
+            arguments: serde_json::Map::new(),
+            arguments_error: None,
+            thought_signature: None,
+        })],
+        api: "faux".to_string(),
+        provider: "faux".to_string(),
+        model: "test-model".to_string(),
+        response_id: None,
+        usage: Usage::default(),
+        stop_reason: StopReason::ToolUse,
+        error_message: None,
+        timestamp: 1,
+    });
+    session.session_mut().append_message(ast_call).unwrap();
+    let tr = mehh_ai::ToolResultMessage {
+        tool_call_id: "tc-big".to_string(),
+        tool_name: "read".to_string(),
+        content: vec![mehh_ai::ToolResultContentBlock::Text(
+            mehh_ai::TextContent {
+                text: "x".repeat(400_000),
+                text_signature: None,
+            },
+        )],
+        details: None,
+        is_error: false,
+        timestamp: 2,
+        duration_ms: None,
+        usage: None,
+    };
+    session
+        .session_mut()
+        .append_message(Message::ToolResult(tr))
+        .unwrap();
+
+    let turn_user = Message::User(mehh_ai::UserMessage {
+        content: UserContent::Text("keep going".to_string()),
+        timestamp: 2,
+    });
+    let overflow_err = Message::Assistant(mehh_ai::AssistantMessage {
+        content: Vec::new(),
+        api: "faux".to_string(),
+        provider: "faux".to_string(),
+        model: "test-model".to_string(),
+        response_id: None,
+        usage: Usage::default(),
+        stop_reason: StopReason::Error,
+        error_message: Some("prompt is too long: exceeded context length".to_string()),
+        timestamp: 3,
+    });
+    let outcome = handle_agent_signal_async(
+        AgentSignal::Finished(vec![turn_user, overflow_err]),
+        &mut session,
+        &mut state,
+        &agent_tx,
+    )
+    .await;
+    assert_eq!(outcome, SignalOutcome::RetryStarted);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn wave4b_3_approval_prefix_auth_order_and_connect_autocomplete() {
+    let _env_guard = crate::ENV_MUTEX.lock().await;
+    let dir = temp_dir("wave4b_3_auth");
+    std::fs::create_dir_all(dir.join(".git")).unwrap();
+    let _home = crate::HomeGuard::enter(&dir, &_env_guard);
+
+    // 1. apply_tool_approval_decision uses ShellDialect::for_tool (preserves Windows backslash paths in powershell)
+    let mut session = make_test_session();
+    session.cwd = dir.clone();
+    let mut state = make_test_state();
+    let (reply_tx, mut reply_rx) = tokio::sync::oneshot::channel();
+    let mut ps_args = serde_json::Map::new();
+    ps_args.insert(
+        "command".to_string(),
+        serde_json::Value::String(r"C:\tools\git.exe status".to_string()),
+    );
+    state.pending_approval = Some(PendingApproval {
+        tool_name: "powershell".to_string(),
+        args: ps_args,
+        reason: "check".to_string(),
+        preview: None,
+        reply_tx,
+    });
+    state.selector = Some(Selector {
+        kind: SelectorKind::ToolApproval,
+        list: SelectList::new(vec![SelectItem::new("allow_session", "Allow for session")], 1),
+        settings_list: None,
+    });
+    state.approval_first_rendered_at =
+        Some(std::time::Instant::now() - std::time::Duration::from_secs(2));
+    super::events::handle_tool_approval_key("a", &Keybindings::default_bindings(), &mut session, &mut state).await;
+    assert_eq!(reply_rx.try_recv().ok(), Some(true));
+    let rules = session.inspection_manager.try_snapshot_session_rules();
+    assert!(
+        rules
+            .iter()
+            .any(|r| r.tool_name == "powershell"
+                && r.arg_prefix.as_deref() == Some(r"C:\tools\git.exe status")),
+        "powershell approval rule prefix must not mangle backslashes under Posix: {rules:?}"
+    );
+
+    // 2. Custom provider in ~/.mehh/agent/models.json appears in /connect, /login, /logout autocomplete
+    let agent_dir = dir.join(".mehh").join("agent");
+    std::fs::create_dir_all(&agent_dir).unwrap();
+    std::fs::write(
+        agent_dir.join("models.json"),
+        r#"{"providers":{"myproxy":{"baseUrl":"https://proxy.example/v1","models":[{"id":"proxy-1"}]},"myproxy-beta":{"baseUrl":"https://beta.proxy.example/v1","models":[{"id":"proxy-2"}]}}}"#,
+    )
+    .unwrap();
+    for cmd in ["/connect", "/login", "/logout"] {
+        let plan = commands::slash_argument_candidates(cmd, " myp", 12, Some(&session), None)
+            .expect("connect/login/logout plan");
+        assert!(
+            plan.candidates.iter().any(|c| c.id == "myproxy"),
+            "{cmd} must include custom provider myproxy"
+        );
+        if cmd == "/logout" {
+            let anthropic = plan.candidates.iter().find(|c| c.id == "anthropic").unwrap();
+            assert_eq!(anthropic.description.as_deref(), Some("Remove stored credential"));
+        }
+    }
+
+    // 3. Tab after slash command triggers arg autocomplete, and exact match keeps popup when matches.len() > 1
+    let mut ed_tab = Editor::new();
+    ed_tab.set_text("/mode\t");
+    update_autocomplete_with_context(&mut ed_tab, "/mode\t", &dir, Some(&session), None);
+    assert!(
+        ed_tab.autocomplete.is_some(),
+        "tab after slash command must trigger argument autocomplete"
+    );
+
+    let mut ed_exact = Editor::new();
+    ed_exact.set_text("/connect myproxy");
+    update_autocomplete_with_context(&mut ed_exact, "/connect myproxy", &dir, Some(&session), None);
+    let ac = ed_exact
+        .autocomplete
+        .as_ref()
+        .expect("/connect myproxy must keep popup open while myproxy-beta also matches");
+    assert!(ac.items.len() > 1 && ac.items.iter().any(|it| it.id == "myproxy-beta"));
+
+    // 4. CustomApiKey runs perform_login BEFORE upsert_custom_provider_async
+    let mut bad_state = make_test_state();
+    let bad_auth_dir = dir.join("auth_as_dir");
+    std::fs::create_dir_all(&bad_auth_dir).unwrap();
+    let models_path = dir.join("orphan-guard-models.json");
+    bad_state.auth_file = Some(bad_auth_dir);
+    bad_state.models_file = Some(models_path.clone());
+    bad_state.connect_input = Some(ConnectInputState {
+        kind: ConnectInputKind::CustomApiKey {
+            provider_id: "orphan-prov".to_string(),
+            base_url: "https://custom.example/v1".to_string(),
+        },
+        value: "sk-custom-123".to_string(),
+        masked: true,
+        error: None,
+    });
+    bad_state.selector = Some(Selector {
+        kind: SelectorKind::ConnectInput,
+        list: SelectList::new(Vec::new(), 1),
+        settings_list: None,
+    });
+    let (agent_tx, _agent_rx) = tokio::sync::mpsc::unbounded_channel();
+    let _ = handle_non_approval_selector_key(
+        "enter",
+        &Keybindings::default_bindings(),
+        &mut session,
+        &mut bad_state,
+        &agent_tx,
+    )
+    .await;
+    assert!(
+        !models_path.exists(),
+        "failed perform_login must prevent writing orphan custom provider into models.json"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn wave4b_3_commands_transcript_and_render_fixes() {
+    let _env_guard = crate::ENV_MUTEX.lock().await;
+    let dir = temp_dir("wave4b_3_cmds");
+    std::fs::create_dir_all(dir.join(".git")).unwrap();
+    let _home = crate::HomeGuard::enter(&dir, &_env_guard);
+
+    let mut session = make_test_session();
+    session.cwd = dir.clone();
+    let mut state = make_test_state();
+    state.auth_file = Some(dir.join("auth.json"));
+    state.models_file = Some(dir.join("models.json"));
+
+    // 5. /scoped-models warns on unknown and preserves existing models when all are unknown
+    handle_slash_command(
+        "/scoped-models openai/gpt-4o",
+        &mut session,
+        &mut state,
+        None,
+        false,
+    )
+    .await;
+    assert_eq!(session.scoped_models().len(), 1);
+    handle_slash_command(
+        "/scoped-models nonexistent/bogus-1, nonexistent/bogus-2",
+        &mut session,
+        &mut state,
+        None,
+        false,
+    )
+    .await;
+    assert_eq!(
+        session.scoped_models().len(),
+        1,
+        "all-unknown /scoped-models must preserve existing scoped models"
+    );
+    assert!(matches!(
+        state.items.last(),
+        Some(TranscriptItem::System(s)) if s.contains("unknown")
+    ));
+
+    // 6. rebuild_transcript_items populates args_summary and TranscriptItem::Subagent
+    let mut read_args = serde_json::Map::new();
+    read_args.insert(
+        "path".to_string(),
+        serde_json::Value::String("src/lib.rs".to_string()),
+    );
+    let mut sub_args = serde_json::Map::new();
+    sub_args.insert(
+        "mode".to_string(),
+        serde_json::Value::String("review".to_string()),
+    );
+    session
+        .session_mut()
+        .append_message(Message::Assistant(mehh_ai::AssistantMessage {
+            content: vec![
+                AssistantContentBlock::ToolCall(mehh_ai::ToolCall {
+                    id: "tc-r".to_string(),
+                    name: "read".to_string(),
+                    arguments: read_args,
+                    arguments_error: None,
+                    thought_signature: None,
+                }),
+                AssistantContentBlock::ToolCall(mehh_ai::ToolCall {
+                    id: "tc-s".to_string(),
+                    name: "subagent".to_string(),
+                    arguments: sub_args,
+                    arguments_error: None,
+                    thought_signature: None,
+                }),
+            ],
+            api: "faux".to_string(),
+            provider: "faux".to_string(),
+            model: "test-model".to_string(),
+            response_id: None,
+            usage: Usage::default(),
+            stop_reason: StopReason::ToolUse,
+            error_message: None,
+            timestamp: 1,
+        }))
+        .unwrap();
+    session
+        .session_mut()
+        .append_message(Message::ToolResult(mehh_ai::ToolResultMessage {
+            tool_call_id: "tc-r".to_string(),
+            tool_name: "read".to_string(),
+            content: vec![mehh_ai::ToolResultContentBlock::Text(
+                mehh_ai::TextContent {
+                    text: "ok".to_string(),
+                    text_signature: None,
+                },
+            )],
+            details: None,
+            is_error: false,
+            timestamp: 2,
+            duration_ms: None,
+            usage: None,
+        }))
+        .unwrap();
+    session
+        .session_mut()
+        .append_message(Message::ToolResult(mehh_ai::ToolResultMessage {
+            tool_call_id: "tc-s".to_string(),
+            tool_name: "subagent".to_string(),
+            content: vec![mehh_ai::ToolResultContentBlock::Text(
+                mehh_ai::TextContent {
+                    text: "done".to_string(),
+                    text_signature: None,
+                },
+            )],
+            details: None,
+            is_error: false,
+            timestamp: 3,
+            duration_ms: None,
+            usage: None,
+        }))
+        .unwrap();
+    let rebuilt = rebuild_transcript_items(&session);
+    assert!(rebuilt.iter().any(|it| matches!(
+        it,
+        TranscriptItem::ToolCall { id, args_summary, .. }
+            if id == "tc-r" && args_summary.contains("src/lib.rs")
+    )));
+    assert!(rebuilt.iter().any(|it| matches!(
+        it,
+        TranscriptItem::Subagent { id, mode, status, .. }
+            if id == "tc-s" && mode == "review" && status == "completed"
+    )));
+
+    // 7. /follow-up /undo is rejected
+    let fu_before = session.pending_follow_up_count();
+    handle_slash_command("/follow-up /undo", &mut session, &mut state, None, false).await;
+    handle_slash_command(
+        "/follow-up /follow-up /undo --force",
+        &mut session,
+        &mut state,
+        None,
+        false,
+    )
+    .await;
+    assert_eq!(session.pending_follow_up_count(), fu_before);
+    assert!(matches!(
+        state.items.last(),
+        Some(TranscriptItem::System(s)) if s.contains("/undo")
+    ));
+
+    // 8. /sandbox outputs state session scope
+    handle_slash_command(
+        "/sandbox policy workspace-write",
+        &mut session,
+        &mut state,
+        None,
+        false,
+    )
+    .await;
+    assert!(matches!(
+        state.items.last(),
+        Some(TranscriptItem::System(s)) if s.contains("(for this session)")
+    ));
+
+    // 9. /reload preserves custom keybindings and refreshes connected_provider_count
+    std::fs::write(
+        state.auth_file.as_ref().unwrap(),
+        r#"{"openai":{"type":"api_key","key":"sk-reload-test"}}"#,
+    )
+    .unwrap();
+    state
+        .keybindings
+        .set_bindings(TuiAction::Interrupt, vec!["ctrl+q".to_string()]);
+    state.connected_provider_count = 0;
+    handle_slash_command("/reload", &mut session, &mut state, None, false).await;
+    assert!(state.keybindings.matches("ctrl+q", TuiAction::Interrupt));
+    assert!(
+        state.connected_provider_count >= 1,
+        "/reload must refresh connected_provider_count"
+    );
+
+    // 10. compact_path omits ~/ for non-home paths
+    let non_home = Path::new("/var/opt/deep/Projects/mehh-code");
+    let compacted = compact_path(non_home, 24);
+    assert!(
+        !compacted.starts_with("~/"),
+        "non-home path must not get ~/ prefix: {compacted}"
+    );
+    assert!(compacted.contains("mehh-code") && compacted.contains("..."));
+
+    // 11. Short terminal height without tool approval still fits height
+    let short_frame = render_interactive_frame(&state, &Editor::new(), &session, 80, 5);
+    assert_eq!(short_frame.len(), 5);
+    for line in &short_frame {
+        assert!(mehh_tui::visible_width(&mehh_tui::strip_ansi(line)) <= 80);
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

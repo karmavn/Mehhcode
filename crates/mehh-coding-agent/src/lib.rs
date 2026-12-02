@@ -35,8 +35,9 @@ pub use auth::*;
 #[cfg(unix)]
 pub use mehh_sandbox::{run_linux_uds_bridge, SANDBOX_BRIDGE_FLAG};
 pub use mehh_sandbox::{
-    normalize_domain_pattern, probe_status_for_config, BlockedNetworkAttempt, NetworkMode,
-    SandboxConfig, SandboxPolicy, SandboxStatus, SandboxViolation, ViolationKind,
+    normalize_domain_pattern, probe_status_for_config, probe_status_for_sandbox_config,
+    BlockedNetworkAttempt, NetworkMode, SandboxConfig, SandboxPolicy, SandboxStatus,
+    SandboxViolation, ViolationKind,
 };
 pub use branch_summarization::*;
 pub use clipboard::*;
@@ -63,13 +64,41 @@ pub use tool_inspection::*;
 pub use tool_search::*;
 pub use trust::*;
 
-/// Returns the current user's home directory from `USERPROFILE` or `HOME`,
-/// ignoring unset or empty values.
+fn non_empty_env_path(key: &str) -> Option<std::path::PathBuf> {
+    let raw = std::env::var_os(key)?;
+    if raw.to_string_lossy().trim().is_empty() {
+        return None;
+    }
+    Some(std::path::PathBuf::from(raw))
+}
+
+/// Returns the current user's home directory with OS-appropriate precedence
+/// (`USERPROFILE` -> `HOME` -> `HOMEDRIVE`+`HOMEPATH` on Windows; `HOME` -> `USERPROFILE` on Unix),
+/// ignoring unset or whitespace-only values.
 pub(crate) fn user_home_dir() -> Option<std::path::PathBuf> {
-    std::env::var_os("USERPROFILE")
-        .filter(|v| !v.is_empty())
-        .or_else(|| std::env::var_os("HOME").filter(|v| !v.is_empty()))
-        .map(std::path::PathBuf::from)
+    #[cfg(windows)]
+    {
+        if let Some(path) = non_empty_env_path("USERPROFILE").or_else(|| non_empty_env_path("HOME"))
+        {
+            return Some(path);
+        }
+        if let (Some(drive), Some(homepath)) =
+            (std::env::var_os("HOMEDRIVE"), std::env::var_os("HOMEPATH"))
+        {
+            let d = drive.to_string_lossy();
+            let p = homepath.to_string_lossy();
+            let d = d.trim();
+            let p = p.trim();
+            if !d.is_empty() && !p.is_empty() {
+                return Some(std::path::PathBuf::from(format!("{d}{p}")));
+            }
+        }
+        None
+    }
+    #[cfg(not(windows))]
+    {
+        non_empty_env_path("HOME").or_else(|| non_empty_env_path("USERPROFILE"))
+    }
 }
 
 /// Serializes tests that mutate process-global environment variables.
@@ -103,6 +132,68 @@ impl TempTestDir {
 impl Drop for TempTestDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// RAII guard redirecting `USERPROFILE` and `HOME` (and clearing `HOMEDRIVE`/`HOMEPATH`)
+/// for tests holding [`ENV_MUTEX`].
+#[cfg(test)]
+pub(crate) struct HomeGuard {
+    prev_userprofile: Option<std::ffi::OsString>,
+    prev_home: Option<std::ffi::OsString>,
+    prev_homedrive: Option<std::ffi::OsString>,
+    prev_homepath: Option<std::ffi::OsString>,
+}
+
+#[cfg(test)]
+impl HomeGuard {
+    /// Redirects `USERPROFILE` and `HOME` to `path` while holding `crate::ENV_MUTEX`.
+    pub(crate) fn enter(
+        path: &std::path::Path,
+        _lock: &tokio::sync::MutexGuard<'_, ()>,
+    ) -> Self {
+        let prev_userprofile = std::env::var_os("USERPROFILE");
+        let prev_home = std::env::var_os("HOME");
+        let prev_homedrive = std::env::var_os("HOMEDRIVE");
+        let prev_homepath = std::env::var_os("HOMEPATH");
+        // SAFETY: Caller holds `crate::ENV_MUTEX` for the lifetime of this guard.
+        unsafe {
+            std::env::set_var("USERPROFILE", path);
+            std::env::set_var("HOME", path);
+            std::env::remove_var("HOMEDRIVE");
+            std::env::remove_var("HOMEPATH");
+        }
+        Self {
+            prev_userprofile,
+            prev_home,
+            prev_homedrive,
+            prev_homepath,
+        }
+    }
+}
+
+#[cfg(test)]
+impl Drop for HomeGuard {
+    fn drop(&mut self) {
+        // SAFETY: Guard stays within the `crate::ENV_MUTEX` lock scope.
+        unsafe {
+            match self.prev_userprofile.take() {
+                Some(v) => std::env::set_var("USERPROFILE", v),
+                None => std::env::remove_var("USERPROFILE"),
+            }
+            match self.prev_home.take() {
+                Some(v) => std::env::set_var("HOME", v),
+                None => std::env::remove_var("HOME"),
+            }
+            match self.prev_homedrive.take() {
+                Some(v) => std::env::set_var("HOMEDRIVE", v),
+                None => std::env::remove_var("HOMEDRIVE"),
+            }
+            match self.prev_homepath.take() {
+                Some(v) => std::env::set_var("HOMEPATH", v),
+                None => std::env::remove_var("HOMEPATH"),
+            }
+        }
     }
 }
 
@@ -599,11 +690,37 @@ mod tests {
         };
 
         let expected = std::env::temp_dir().join("mehh_home_fallback_test");
+        let prev_drive = std::env::var_os("HOMEDRIVE");
+        let prev_path = std::env::var_os("HOMEPATH");
         std::env::set_var("USERPROFILE", "");
         std::env::set_var("HOME", &expected);
+        std::env::remove_var("HOMEDRIVE");
+        std::env::remove_var("HOMEPATH");
         assert_eq!(crate::user_home_dir().as_deref(), Some(expected.as_path()));
 
-        std::env::set_var("HOME", "");
+        std::env::set_var("HOME", "   ");
         assert_eq!(crate::user_home_dir(), None);
+
+        std::env::set_var("HOMEDRIVE", "D:");
+        std::env::set_var("HOMEPATH", r"\Users\Dev");
+        #[cfg(windows)]
+        assert_eq!(
+            crate::user_home_dir().as_deref(),
+            Some(std::path::Path::new(r"D:\Users\Dev"))
+        );
+
+        std::env::set_var("USERPROFILE", expected.with_file_name("up_home"));
+        std::env::set_var("HOME", &expected);
+        #[cfg(not(windows))]
+        assert_eq!(crate::user_home_dir().as_deref(), Some(expected.as_path()));
+
+        match prev_drive {
+            Some(v) => std::env::set_var("HOMEDRIVE", v),
+            None => std::env::remove_var("HOMEDRIVE"),
+        }
+        match prev_path {
+            Some(v) => std::env::set_var("HOMEPATH", v),
+            None => std::env::remove_var("HOMEPATH"),
+        }
     }
 }

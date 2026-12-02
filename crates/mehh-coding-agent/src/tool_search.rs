@@ -333,8 +333,8 @@ impl DeferredToolCatalog {
         added
     }
 
-    /// Activates deferred tools matching explicit names. Returns `(activated, not_found)`.
-    pub fn activate_by_names(&self, names: &[String]) -> (Vec<String>, Vec<String>) {
+    /// Looks up deferred tools matching explicit names without activating them.
+    pub fn lookup_by_names(&self, names: &[String]) -> (Vec<Arc<dyn AgentTool>>, Vec<String>) {
         let mut found = Vec::new();
         let mut missing = Vec::new();
         let deferred_guard = mehh_ai::read_recover(&self.deferred);
@@ -348,6 +348,12 @@ impl DeferredToolCatalog {
                 missing.push(name.clone());
             }
         }
+        (found, missing)
+    }
+
+    /// Activates deferred tools matching explicit names. Returns `(activated, not_found)`.
+    pub fn activate_by_names(&self, names: &[String]) -> (Vec<String>, Vec<String>) {
+        let (found, missing) = self.lookup_by_names(names);
         let activated = self.activate(&found);
         (activated, missing)
     }
@@ -422,10 +428,31 @@ impl AgentTool for ToolSearchTool {
                 .iter()
                 .filter_map(|v| v.as_str().map(str::to_string))
                 .collect();
-            let (activated, missing) = self.catalog.activate_by_names(&names);
+            if activate {
+                let (activated, missing) = self.catalog.activate_by_names(&names);
+                return Ok(AgentToolResult::text(
+                    serde_json::to_string_pretty(&json!({
+                        "activated": activated,
+                        "notFound": missing,
+                    }))
+                    .unwrap_or_default(),
+                ));
+            }
+            let (found_tools, missing) = self.catalog.lookup_by_names(&names);
+            let entries: Vec<Value> = found_tools
+                .iter()
+                .map(|t| {
+                    json!({
+                        "name": t.name(),
+                        "description": t.description(),
+                        "parameters": t.parameters(),
+                    })
+                })
+                .collect();
             return Ok(AgentToolResult::text(
                 serde_json::to_string_pretty(&json!({
-                    "activated": activated,
+                    "matches": entries,
+                    "activated": [],
                     "notFound": missing,
                 }))
                 .unwrap_or_default(),
@@ -570,5 +597,33 @@ mod tests {
         assert_eq!(catalog.search("SQL", 5)[0].name(), "db_exec");
         assert_eq!(catalog.search("HTTP", 5)[0].name(), "http_srv");
         assert_eq!(catalog.search("JSON", 5)[0].name(), "json_fmt");
+    }
+
+    #[tokio::test]
+    async fn wave4a_tool_search_names_honors_activate_false() {
+        let deferred: Vec<Arc<dyn AgentTool>> = vec![
+            Arc::new(FakeDeferredTool("mcp__gh__issues", "List GitHub issues")),
+        ];
+        let catalog = Arc::new(DeferredToolCatalog::new(deferred));
+        let dynamic = catalog.dynamic_tools_handle();
+        let search_tool = ToolSearchTool::new(Arc::clone(&catalog));
+
+        let mut params = Map::new();
+        params.insert("names".to_string(), json!(["mcp__gh__issues"]));
+        params.insert("activate".to_string(), json!(false));
+        let res = search_tool
+            .execute("ts_1", params, CancellationToken::new(), None)
+            .await
+            .unwrap();
+        let txt = match &res.content[0] {
+            mehh_ai::ToolResultContentBlock::Text(t) => t.text.as_str(),
+            _ => "",
+        };
+        let parsed: Value = serde_json::from_str(txt).unwrap();
+        assert_eq!(parsed["activated"], json!([]));
+        assert!(
+            dynamic.read().unwrap().is_empty(),
+            "names + activate=false must not activate tools into dynamic handle: {txt}"
+        );
     }
 }

@@ -508,6 +508,7 @@ struct MdConverter<'a> {
     link_stack: Vec<LinkCapture>,
     link_overflow: usize,
     table: Option<TableBuffer>,
+    nested_table_depth: usize,
     pending_code_lang: Option<String>,
     pre_has_inner_code: bool,
 }
@@ -526,6 +527,7 @@ impl<'a> MdConverter<'a> {
             link_stack: Vec::new(),
             link_overflow: 0,
             table: None,
+            nested_table_depth: 0,
             pending_code_lang: None,
             pre_has_inner_code: false,
         }
@@ -551,6 +553,27 @@ impl<'a> MdConverter<'a> {
         }
     }
 
+    fn is_empty_or_quote_prefix(line: &str) -> bool {
+        let mut s = line.trim_end();
+        while let Some(rest) = s.strip_prefix("> ") {
+            s = rest;
+        }
+        s.trim_start_matches('>').trim().is_empty()
+    }
+
+    fn trim_trailing_empty_quote_lines(&mut self) {
+        while let Some(pos) = self.out.rfind('\n') {
+            if Self::is_empty_or_quote_prefix(&self.out[pos + 1..]) {
+                self.out.truncate(pos);
+            } else {
+                break;
+            }
+        }
+        if Self::is_empty_or_quote_prefix(&self.out) {
+            self.out.clear();
+        }
+    }
+
     fn ensure_newlines(&mut self, count: usize) {
         if self.link_stack.last().is_some()
             || self.table.as_ref().is_some_and(|t| t.in_cell)
@@ -560,12 +583,18 @@ impl<'a> MdConverter<'a> {
         if self.out.is_empty() {
             return;
         }
-        let bytes = self.out.as_bytes();
-        let mut idx = bytes.len();
         let mut trailing = 0usize;
-        while idx > 0 && bytes[idx - 1] == b'\n' {
-            trailing += 1;
-            idx -= 1;
+        let mut found_content = false;
+        for seg in self.out.rsplit('\n') {
+            if Self::is_empty_or_quote_prefix(seg) {
+                trailing += 1;
+            } else {
+                found_content = true;
+                break;
+            }
+        }
+        if !found_content {
+            return;
         }
         for _ in trailing..count {
             self.emit("\n");
@@ -918,10 +947,12 @@ impl HtmlSink for MdConverter<'_> {
                 if self.table.is_none() {
                     self.ensure_newlines(2);
                     self.table = Some(TableBuffer::default());
+                } else {
+                    self.nested_table_depth += 1;
                 }
             }
             "tr" => {
-                if self_closing {
+                if self_closing || self.nested_table_depth > 0 {
                     return;
                 }
                 if let Some(table) = self.table.as_mut() {
@@ -929,6 +960,17 @@ impl HtmlSink for MdConverter<'_> {
                 }
             }
             "th" | "td" => {
+                if self.nested_table_depth > 0 {
+                    if let Some(table) = self.table.as_mut() {
+                        if table.in_cell
+                            && !table.current_cell.is_empty()
+                            && !table.current_cell.ends_with(' ')
+                        {
+                            table.current_cell.push(' ');
+                        }
+                    }
+                    return;
+                }
                 if let Some(table) = self.table.as_mut() {
                     if table.in_cell {
                         Self::finalize_cell(table);
@@ -960,6 +1002,7 @@ impl HtmlSink for MdConverter<'_> {
             "del" | "s" | "strike" => self.emit("~~"),
             "blockquote" => {
                 self.blockquote_depth = self.blockquote_depth.saturating_sub(1);
+                self.trim_trailing_empty_quote_lines();
                 self.ensure_newlines(2);
             }
             "pre" => {
@@ -995,6 +1038,9 @@ impl HtmlSink for MdConverter<'_> {
             }
             "li" => self.ensure_newlines(1),
             "th" | "td" => {
+                if self.nested_table_depth > 0 {
+                    return;
+                }
                 if let Some(table) = self.table.as_mut() {
                     if table.in_cell {
                         Self::finalize_cell(table);
@@ -1002,11 +1048,18 @@ impl HtmlSink for MdConverter<'_> {
                 }
             }
             "tr" => {
+                if self.nested_table_depth > 0 {
+                    return;
+                }
                 if let Some(table) = self.table.as_mut() {
                     Self::finalize_row(table);
                 }
             }
             "table" => {
+                if self.nested_table_depth > 0 {
+                    self.nested_table_depth -= 1;
+                    return;
+                }
                 if let Some(table) = self.table.take() {
                     self.flush_table(table);
                 }
@@ -1492,5 +1545,19 @@ mod tests {
         assert!(!looks_like_binary_bytes(
             "Hello, thế giới! <html><body>ok</body></html>".as_bytes()
         ));
+    }
+
+    #[test]
+    fn blockquote_with_multiple_paragraphs_has_no_excess_blank_prefix_lines() {
+        let md = html_to_markdown("<blockquote><p>First quote.</p><p>Second quote.</p></blockquote>", None);
+        assert_eq!(md, "> First quote.\n>\n> Second quote.");
+    }
+
+    #[test]
+    fn nested_table_does_not_flush_outer_table_early() {
+        let html = "<table><tr><th>H1</th><th>H2</th></tr><tr><td>A<table><tr><td>inner</td></tr></table></td><td>B</td></tr></table>";
+        let md = html_to_markdown(html, None);
+        assert!(md.contains("| H1 | H2 |"), "outer table header corrupted: {md}");
+        assert!(md.contains("| A") && md.contains("inner") && md.contains("| B |"), "outer row split by nested table: {md}");
     }
 }

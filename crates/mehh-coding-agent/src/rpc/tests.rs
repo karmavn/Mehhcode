@@ -1583,26 +1583,7 @@ async fn rpc_bash_redacts_secrets_and_logs_executed_and_blocked_audit() {
     let work = temp_root.join("work");
     std::fs::create_dir_all(&home).unwrap();
     std::fs::create_dir_all(&work).unwrap();
-    struct HomeGuard(Option<std::ffi::OsString>, Option<std::ffi::OsString>);
-    impl Drop for HomeGuard {
-        fn drop(&mut self) {
-            unsafe {
-                match self.0.take() {
-                    Some(v) => std::env::set_var("USERPROFILE", v),
-                    None => std::env::remove_var("USERPROFILE"),
-                }
-                match self.1.take() {
-                    Some(v) => std::env::set_var("HOME", v),
-                    None => std::env::remove_var("HOME"),
-                }
-            }
-        }
-    }
-    let _home = HomeGuard(std::env::var_os("USERPROFILE"), std::env::var_os("HOME"));
-    unsafe {
-        std::env::set_var("USERPROFILE", &home);
-        std::env::set_var("HOME", &home);
-    }
+    let _home = crate::HomeGuard::enter(&home, &_env_lock);
 
     struct SecretBashTool;
     #[async_trait::async_trait]
@@ -1706,4 +1687,415 @@ async fn rpc_bash_redacts_secrets_and_logs_executed_and_blocked_audit() {
     assert_eq!(st2.redaction_count, 1);
 
     let _ = std::fs::remove_dir_all(temp_root);
+}
+
+#[tokio::test]
+async fn rpc_fork_and_clone_clear_ephemeral_state() {
+    let _env_lock = crate::ENV_MUTEX.lock().await;
+    let dir = crate::TempTestDir::new("rpc_fork_clone_clear");
+    let _home = crate::HomeGuard::enter(dir.path(), &_env_lock);
+    let work = dir.path().to_path_buf();
+    let target_file = work.join("f.txt");
+    std::fs::write(&target_file, b"new").unwrap();
+
+    for op in ["fork", "clone"] {
+        let mut session = AgentSession::new(
+            work.clone(),
+            make_test_model(),
+            Arc::new(FauxProvider::new()),
+            SessionManager::in_memory(work.clone()),
+            Settings::default(),
+        );
+        let entry_id = session
+            .session
+            .append_message(Message::User(mehh_ai::UserMessage {
+                content: mehh_ai::UserContent::Text("hi".to_string()),
+                timestamp: mehh_ai::now_ms(),
+            }))
+            .unwrap();
+        session.undo_store.push_single_file_tx(
+            "f".to_string(),
+            target_file.clone(),
+            target_file.clone(),
+            Some(b"old".to_vec()),
+            mehh_ai::sha256_bytes(b"new"),
+            "edit f.txt".to_string(),
+        );
+        session.todo_state.write().await.add("task".to_string());
+        session.steer("queued steer");
+        session.follow_up("queued follow-up");
+
+        let (cw, sr) = tokio::io::duplex(4096);
+        let (sw, cr) = tokio::io::duplex(4096);
+        let mut w = cw;
+        let mut r = BufReader::new(cr);
+        let handle = tokio::spawn(async move {
+            let res = run_rpc_mode(&mut session, BufReader::new(sr), sw).await;
+            (res, session)
+        });
+        let req = if op == "fork" {
+            serde_json::json!({ "id": "1", "type": "fork", "entryId": entry_id })
+        } else {
+            serde_json::json!({ "id": "1", "type": "clone" })
+        };
+        w.write_all(format!("{req}\n").as_bytes()).await.unwrap();
+        w.flush().await.unwrap();
+        drop(w);
+
+        let mut resp_line = String::new();
+        r.read_line(&mut resp_line).await.unwrap();
+        let resp: serde_json::Value = serde_json::from_str(&resp_line).unwrap();
+        assert_eq!(resp["success"], true, "rpc {op} failed: {resp}");
+
+        let (res, session) = handle.await.unwrap();
+        res.unwrap();
+        assert!(!session.undo_store.has_transaction(), "rpc {op} must clear undo_store");
+        assert!(session.todo_state.read().await.items.is_empty(), "rpc {op} must clear todo_state");
+        assert_eq!(session.pending_steering_count(), 0, "rpc {op} must clear steering queue");
+        assert_eq!(session.pending_follow_up_count(), 0, "rpc {op} must clear follow_up queue");
+    }
+}
+
+#[tokio::test]
+async fn rpc_loads_discovered_models_and_infers_future_family_models() {
+    let _env_lock = crate::ENV_MUTEX.lock().await;
+    let home = crate::TempTestDir::new("rpc_disc_future");
+    let _guard = crate::HomeGuard::enter(home.path(), &_env_lock);
+
+    crate::models_config::save_discovered_provider_models(
+        "openrouter",
+        &[mehh_ai::Model {
+            id: "vendor/live-model-99".to_string(),
+            name: "Live Model 99".to_string(),
+            api: "openai-completions".to_string(),
+            provider: "openrouter".to_string(),
+            base_url: "https://openrouter.ai/api/v1".to_string(),
+            ..Default::default()
+        }],
+        None,
+    )
+    .unwrap();
+
+    let mut session = AgentSession::new(
+        home.path().to_path_buf(),
+        make_test_model(),
+        Arc::new(FauxProvider::new()),
+        SessionManager::in_memory(home.path().to_path_buf()),
+        Settings::default(),
+    );
+    let (cw, sr) = tokio::io::duplex(16384);
+    let (sw, cr) = tokio::io::duplex(16384);
+    let mut w = cw;
+    let mut r = BufReader::new(cr);
+    let handle = tokio::spawn(async move {
+        let res = run_rpc_mode(&mut session, BufReader::new(sr), sw).await;
+        (res, session)
+    });
+
+    for cmd in [
+        serde_json::json!({ "id": "list", "type": "get_available_models" }),
+        serde_json::json!({ "id": "disc", "type": "set_model", "provider": "openrouter", "modelId": "vendor/live-model-99" }),
+        serde_json::json!({ "id": "fut", "type": "set_model", "provider": "openai", "modelId": "gpt-7-sol" }),
+    ] {
+        w.write_all(format!("{cmd}\n").as_bytes()).await.unwrap();
+        w.flush().await.unwrap();
+    }
+    drop(w);
+
+    let mut line = String::new();
+    r.read_line(&mut line).await.unwrap();
+    let list_resp: serde_json::Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(list_resp["success"], true);
+    assert!(
+        list_resp["data"]["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["id"] == "vendor/live-model-99"),
+        "RPC get_available_models must include cached discovered models"
+    );
+
+    line.clear();
+    r.read_line(&mut line).await.unwrap();
+    let disc_resp: serde_json::Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(disc_resp["success"], true, "RPC set_model discovered failed: {disc_resp}");
+
+    line.clear();
+    r.read_line(&mut line).await.unwrap();
+    let fut_resp: serde_json::Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(fut_resp["success"], true, "RPC set_model future family failed: {fut_resp}");
+    assert_eq!(fut_resp["data"]["contextWindow"], 1_050_000);
+
+    let (res, session) = handle.await.unwrap();
+    res.unwrap();
+    assert_eq!(session.model.id, "gpt-7-sol");
+}
+
+#[tokio::test]
+async fn rpc_prompt_surfaces_proactive_compaction_warning() {
+    let dir = crate::TempTestDir::new("rpc_proactive_warn");
+    let mut model = make_test_model();
+    model.context_window = 4_000;
+
+    let mut sm = SessionManager::in_memory(dir.path());
+    for i in 0..4 {
+        sm.append_message(Message::User(UserMessage {
+            content: UserContent::Text(format!("prompt {i}: {}", "word ".repeat(400))),
+            timestamp: now_ms(),
+        }))
+        .unwrap();
+        let mut ast = mehh_ai::faux_assistant_message(format!("reply {i}: {}", "word ".repeat(400)));
+        ast.usage.input = 3_600;
+        ast.usage.total_tokens = 3_800;
+        sm.append_message(Message::Assistant(ast)).unwrap();
+    }
+
+    let mut err_ast = mehh_ai::faux_assistant_message("");
+    err_ast.stop_reason = mehh_ai::StopReason::Error;
+    err_ast.error_message = Some("simulated compaction timeout".to_string());
+    let faux = Arc::new(FauxProvider::with_responses(vec![
+        err_ast,
+        mehh_ai::faux_assistant_message("main reply ok"),
+    ]));
+
+    let mut session = AgentSession::new_with_trust(
+        dir.path().to_path_buf(),
+        model,
+        faux,
+        sm,
+        Settings::default(),
+        false,
+    );
+    let (cw, sr) = tokio::io::duplex(16384);
+    let (sw, cr) = tokio::io::duplex(16384);
+    let mut w = cw;
+    let mut r = BufReader::new(cr);
+    let handle = tokio::spawn(async move {
+        let res = run_rpc_mode(&mut session, BufReader::new(sr), sw).await;
+        (res, session)
+    });
+
+    let cmd = serde_json::json!({ "id": "p1", "type": "prompt", "message": "hello" });
+    w.write_all(format!("{cmd}\n").as_bytes()).await.unwrap();
+    w.flush().await.unwrap();
+    drop(w);
+
+    let mut events = Vec::new();
+    let mut line = String::new();
+    while r.read_line(&mut line).await.unwrap() > 0 {
+        events.push(serde_json::from_str::<serde_json::Value>(&line).unwrap());
+        line.clear();
+    }
+
+    let (res, _session) = handle.await.unwrap();
+    res.unwrap();
+
+    assert!(
+        events.iter().any(|ev| {
+            ev["type"] == "warning"
+                && ev["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("proactive auto-compaction failed"))
+        }),
+        "RPC mode must emit a warning event when proactive auto-compaction fails: {events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|ev| ev["type"] == "response" && ev["id"] == "p1" && ev["success"] == true),
+        "RPC prompt should still succeed after non-fatal proactive compaction warning: {events:?}"
+    );
+}
+
+#[tokio::test]
+async fn i9_6_and_m9_6_concurrent_clear_queue_pipelined_abort_and_bash_error_classification() {
+    let temp_dir = crate::TempTestDir::new("rpc_i96_m96");
+    let (started_tx, mut started_rx) = tokio::sync::watch::channel(false);
+    let release = Arc::new(AtomicBool::new(false));
+    let mut session = AgentSession::new(
+        temp_dir.path().to_path_buf(),
+        make_test_model(),
+        Arc::new(GatedProvider {
+            started: started_tx,
+            release: release.clone(),
+        }),
+        SessionManager::in_memory(temp_dir.path()),
+        Settings {
+            permission_mode: Some(crate::tool_inspection::PermissionMode::Auto),
+            ..Settings::default()
+        },
+    );
+
+    let (client_write, server_read) = tokio::io::duplex(16384);
+    let (server_write, client_read) = tokio::io::duplex(16384);
+    let mut writer = client_write;
+    let mut reader = BufReader::new(client_read);
+    let rpc_handle = tokio::spawn(async move {
+        let res = run_rpc_mode(&mut session, BufReader::new(server_read), server_write).await;
+        (res, session)
+    });
+
+    // 1. Concurrent clear_queue while prompt is actively in flight
+    writer
+        .write_all(b"{\"id\":\"p1\",\"type\":\"prompt\",\"message\":\"slow\"}\n")
+        .await
+        .unwrap();
+    writer.flush().await.unwrap();
+    while !*started_rx.borrow() {
+        started_rx.changed().await.unwrap();
+    }
+
+    writer
+        .write_all(b"{\"id\":\"st1\",\"type\":\"steer\",\"message\":\"queued\"}\n{\"id\":\"cq1\",\"type\":\"clear_queue\"}\n")
+        .await
+        .unwrap();
+    writer.flush().await.unwrap();
+
+    let cq_resp = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line).await.unwrap() == 0 {
+                return None;
+            }
+            let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+            if v["id"] == "cq1" {
+                return Some(v);
+            }
+        }
+    })
+    .await
+    .expect("I9.6: clear_queue must be handled concurrently while prompt is running")
+    .expect("EOF waiting for clear_queue");
+    assert_eq!(cq_resp["success"], true);
+
+    release.store(true, Ordering::SeqCst);
+    // Drain p1 completion response
+    let _p1 = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line).await.unwrap() == 0 {
+                return None;
+            }
+            let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+            if v["id"] == "p1" {
+                return Some(v);
+            }
+        }
+    })
+    .await
+    .expect("p1 completion")
+    .expect("EOF waiting p1");
+
+    // 2. [I9.6] Pipelined prompt + abort written in one chunk while provider never releases
+    release.store(false, Ordering::SeqCst);
+    writer
+        .write_all(b"{\"id\":\"p2\",\"type\":\"prompt\",\"message\":\"blocked\"}\n{\"id\":\"ab2\",\"type\":\"abort\"}\n")
+        .await
+        .unwrap();
+    writer.flush().await.unwrap();
+    let p2_resp = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line).await.unwrap() == 0 {
+                return None;
+            }
+            let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+            if v["id"] == "p2" {
+                return Some(v);
+            }
+        }
+    })
+    .await
+    .expect("I9.6: pipelined prompt+abort must abort even if abort runs before first poll")
+    .expect("EOF waiting p2");
+    assert_eq!(p2_resp["success"], false);
+
+    // 3. [M9.6] Bash output containing "Command aborted" on non-zero exit must report success with isError: true
+    let fail_abort_text_cmd = if cfg!(windows) {
+        "Write-Output 'Command aborted'; exit 1"
+    } else {
+        "echo 'Command aborted'; exit 1"
+    };
+    let bash_req = serde_json::json!({
+        "id": "b1",
+        "type": "bash",
+        "command": fail_abort_text_cmd,
+    });
+    writer
+        .write_all(format!("{bash_req}\n").as_bytes())
+        .await
+        .unwrap();
+    writer.flush().await.unwrap();
+    let bash_resp = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line).await.unwrap() == 0 {
+                return None;
+            }
+            let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+            if v["id"] == "b1" {
+                return Some(v);
+            }
+        }
+    })
+    .await
+    .expect("b1 bash response")
+    .expect("EOF waiting b1");
+    assert_eq!(
+        bash_resp["success"], true,
+        "M9.6: bash non-zero exit containing text 'Command aborted' must not be misclassified as RPC abort: {bash_resp}"
+    );
+    assert_eq!(bash_resp["data"]["isError"], true);
+
+    drop(writer);
+    let (res, session_after) = rpc_handle.await.unwrap();
+    res.unwrap();
+    assert_eq!(
+        session_after.pending_steering_count(),
+        0,
+        "I9.6: concurrent clear_queue must empty steering queue"
+    );
+
+    // 4. [M9.6] read_bounded_rpc_line rejects lines exceeding cap cleanly without unbounded allocation
+    let oversized = format!("{}\n", "x".repeat(200));
+    let mut bounded_reader = BufReader::new(oversized.as_bytes());
+    let mut line_buf = String::new();
+    let bounded_err = super::read_bounded_rpc_line(&mut bounded_reader, &mut line_buf, 128)
+        .await
+        .unwrap_err();
+    assert!(
+        bounded_err.to_string().contains("exceeded maximum size"),
+        "unexpected error for oversized RPC line: {bounded_err}"
+    );
+}
+
+#[test]
+fn wave4a_rpc_prompt_checks_only_last_assistant_not_rescued_worker_error() {
+    let err_ast = Message::Assistant(mehh_ai::AssistantMessage {
+        content: vec![],
+        api: "faux".to_string(),
+        provider: "faux".to_string(),
+        model: "faux-worker".to_string(),
+        response_id: None,
+        usage: mehh_ai::Usage::default(),
+        stop_reason: mehh_ai::StopReason::Error,
+        error_message: Some("transient worker failure".to_string()),
+        timestamp: mehh_ai::now_ms(),
+    });
+    let ok_ast = Message::Assistant(mehh_ai::faux_assistant_message("Recovered OK"));
+    let user_msg = Message::User(mehh_ai::UserMessage {
+        content: mehh_ai::UserContent::Text("hello".to_string()),
+        timestamp: mehh_ai::now_ms(),
+    });
+
+    // Prior errored assistant followed by successful final assistant must NOT report error.
+    assert_eq!(
+        super::final_assistant_stop_error(&[user_msg.clone(), err_ast.clone(), ok_ast.clone()]),
+        None
+    );
+    // Final errored assistant MUST report its error.
+    assert_eq!(
+        super::final_assistant_stop_error(&[user_msg, ok_ast, err_ast]).as_deref(),
+        Some("transient worker failure")
+    );
 }

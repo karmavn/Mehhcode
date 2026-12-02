@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use clap::Parser;
 use mehh_ai::{
-    catalog, Model, ModelCost, ThinkingLevel,
+    catalog, Model, ThinkingLevel,
 };
 use mehh_coding_agent::models_config::ModelRegistry;
 use mehh_coding_agent::{
@@ -123,7 +123,12 @@ pub fn configure_cli_subagent(
             }
         }
     }
-    agent_session.set_subagent_with_child_tools(child_tools);
+    let subagent_filter = mehh_coding_agent::CliToolFilter {
+        no_builtin: args.no_tools || args.no_builtin_tools,
+        include: child_include.map(|list| list.iter().cloned().collect()),
+        exclude: exclude.into_iter().collect(),
+    };
+    agent_session.set_subagent_with_child_tools_and_filter(child_tools, subagent_filter);
     Ok(())
 }
 
@@ -154,13 +159,15 @@ pub fn parse_thinking_level(s: &str) -> anyhow::Result<ThinkingLevel> {
 
 /// Returns the request format used for a provider's API.
 pub fn api_for_provider(provider: &str) -> &'static str {
+    if mehh_ai::is_azure_openai_provider(provider) {
+        return "azure-openai-responses";
+    }
     match provider.to_ascii_lowercase().as_str() {
         "anthropic" => "anthropic-messages",
         "google" | "gemini" => "google-generative-ai",
         "google-vertex" => "google-vertex",
         "openai-responses" => "openai-responses",
         "mistral" => "mistral-conversations",
-        "azure" | "azure-openai-responses" => "azure-openai-responses",
         "amazon-bedrock" | "bedrock" => "bedrock-converse-stream",
         _ => "openai-completions",
     }
@@ -175,11 +182,16 @@ pub fn base_url_for_provider(provider: &str) -> String {
     if let Some(url) = catalog::default_base_url(&provider) {
         return url.to_string();
     }
+    if mehh_ai::is_azure_openai_provider(&provider) {
+        return std::env::var("AZURE_OPENAI_ENDPOINT")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| "https://api.openai.com/v1".to_string());
+    }
     match provider.as_str() {
         "gemini" => "https://generativelanguage.googleapis.com/v1beta".to_string(),
         "bedrock" => "https://bedrock-runtime.us-east-1.amazonaws.com".to_string(),
-        "azure" | "azure-openai-responses" => std::env::var("AZURE_OPENAI_ENDPOINT")
-            .unwrap_or_else(|_| "https://api.openai.com/v1".to_string()),
         _ => "https://api.openai.com/v1".to_string(),
     }
 }
@@ -280,7 +292,19 @@ pub fn resolve_or_custom_model_with_registry(
     provider_arg: Option<&str>,
     default_provider: Option<&str>,
 ) -> Option<Model> {
+    let model_arg = model_arg.map(str::trim);
+    let provider_arg = provider_arg.map(str::trim).filter(|s| !s.is_empty());
+    let default_provider = default_provider.map(str::trim).filter(|s| !s.is_empty());
+
     if let Some(m) = model_arg {
+        if m.is_empty() {
+            return None;
+        }
+        if let Some((p, rest)) = m.split_once('/') {
+            if p.trim().is_empty() || rest.trim().is_empty() {
+                return None;
+            }
+        }
         let resolved = if let Some(p) = provider_arg {
             registry.resolve(p, Some(m))
         } else {
@@ -293,35 +317,12 @@ pub fn resolve_or_custom_model_with_registry(
 
         // Custom / unlisted fallback model: infer provider from explicit flag, slash prefix, or model prefix
         // before falling back to `default_provider`.
-        let lower_m = m.to_ascii_lowercase();
         let (provider, id) = if let Some(p) = provider_arg {
             (p.to_ascii_lowercase(), m.to_string())
         } else if let Some((p, rest)) = m.split_once('/') {
-            (p.to_ascii_lowercase(), rest.to_string())
-        } else if lower_m.starts_with("claude-") {
-            ("anthropic".to_string(), m.to_string())
-        } else if lower_m.starts_with("gpt-")
-            || lower_m.starts_with("chatgpt-")
-            || lower_m == "o1"
-            || lower_m.starts_with("o1-")
-            || lower_m == "o3"
-            || lower_m.starts_with("o3-")
-            || lower_m == "o4"
-            || lower_m.starts_with("o4-")
-        {
-            ("openai".to_string(), m.to_string())
-        } else if lower_m.starts_with("gemini-") {
-            ("google".to_string(), m.to_string())
-        } else if lower_m.starts_with("mistral-")
-            || lower_m.starts_with("codestral-")
-            || lower_m.starts_with("pixtral-")
-            || lower_m.starts_with("magistral-")
-        {
-            ("mistral".to_string(), m.to_string())
-        } else if lower_m.starts_with("grok-") {
-            ("xai".to_string(), m.to_string())
-        } else if lower_m.starts_with("deepseek-") {
-            ("deepseek".to_string(), m.to_string())
+            (p.trim().to_ascii_lowercase(), rest.trim().to_string())
+        } else if let Some(inferred) = mehh_ai::infer_provider_from_model_id(m) {
+            (inferred.to_string(), m.to_string())
         } else if let Some(dp) = default_provider {
             (dp.to_ascii_lowercase(), m.to_string())
         } else {
@@ -340,33 +341,20 @@ pub fn resolve_or_custom_model_with_registry(
             return None;
         }
 
-        let lower_id = id.to_ascii_lowercase();
-        let reasoning = lower_id.starts_with("o1")
-            || lower_id.starts_with("o3")
-            || lower_id.starts_with("o4")
-            || lower_id.contains("claude")
-            || lower_id.contains("gemini-2.5")
-            || lower_id.contains("gemini-3")
-            || lower_id.starts_with("gpt-5")
-            || lower_id.starts_with("deepseek-r1")
-            || lower_id.starts_with("deepseek-reasoner")
-            || lower_id.starts_with("grok-3")
-            || lower_id.contains("magistral");
-
-        Some(Model {
-            id: id.clone(),
-            name: id,
-            api,
-            provider,
-            base_url,
-            reasoning,
-            input: vec!["text".to_string(), "image".to_string()],
-            cost: ModelCost::default(),
-            context_window: 128_000,
-            max_tokens: 16_384,
-            headers,
-            ..Default::default()
-        })
+        Some(mehh_ai::enrich_discovered_model(
+            &provider,
+            Model {
+                id: id.clone(),
+                name: id,
+                api,
+                provider: provider.clone(),
+                base_url,
+                input: Vec::new(),
+                headers,
+                ..Default::default()
+            },
+            mehh_ai::builtin_models_slice(),
+        ))
     } else if let Some(p) = provider_arg {
         registry.resolve(p, None)
     } else if let Some(dp) = default_provider {
@@ -556,9 +544,7 @@ pub fn resolve_session_manager(args: &CliArgs, cwd: &Path) -> anyhow::Result<Ses
         let path = dir.join(format!("{ts}_{safe_id}.jsonl"));
         SessionManager::create_file_with_id(path, cwd, trimmed_id)?
     } else if let Some(dir) = args.session_dir.as_deref() {
-        let ts = mehh_ai::now_ms();
-        let path = dir.join(format!("{ts}_default.jsonl"));
-        SessionManager::open_file(path, cwd)?
+        SessionManager::create_file_in_dir(dir, cwd)?
     } else {
         create_session_manager(false, None, cwd)?
     };
@@ -641,14 +627,11 @@ fn main() -> anyhow::Result<()> {
     let model_registry = if is_faux_fast {
         ModelRegistry::builtin_only()
     } else {
-        match ModelRegistry::load_with_discovered(None, None) {
-            Ok(reg) => reg,
-            Err(disc_err) => {
-                let base = ModelRegistry::load_default()?;
-                eprintln!("Warning: could not load discovered models cache: {disc_err}");
-                base
-            }
+        let (reg, disc_warn) = ModelRegistry::load_with_discovered_or_default(None, None)?;
+        if let Some(disc_err) = disc_warn {
+            eprintln!("Warning: could not load discovered models cache: {disc_err}");
         }
+        reg
     };
     if args.list_models {
         let stdout = io::stdout();
@@ -683,11 +666,14 @@ async fn run_async_cli(
     cwd: PathBuf,
     model_registry: ModelRegistry,
 ) -> anyhow::Result<()> {
+    let stdin_is_terminal = io::stdin().is_terminal();
+    let stdout_is_terminal = io::stdout().is_terminal();
+    mehh_cli::validate_interactive_tty(cli_mode, stdin_is_terminal, stdout_is_terminal)?;
     let is_interactive = should_run_interactive(
         &args,
         cli_mode,
-        io::stdin().is_terminal(),
-        io::stdout().is_terminal(),
+        stdin_is_terminal,
+        stdout_is_terminal,
     );
     let mut boot = bootstrap::bootstrap_session(
         &args,
@@ -722,11 +708,16 @@ async fn run_async_cli(
                 )
                 .await
             }
-            CliMode::Text | CliMode::Interactive => {
+            CliMode::Text => {
                 run_print_flow(&mut boot.session, &args, OutputMode::Text).await
             }
             CliMode::Json => {
                 run_print_flow(&mut boot.session, &args, OutputMode::Json).await
+            }
+            CliMode::Interactive => {
+                anyhow::bail!(
+                    "Interactive mode requires a TTY stdout (redirected stdout is not supported)."
+                );
             }
         }
     };
@@ -1031,24 +1022,24 @@ mod tests {
 
     #[test]
     fn test_should_run_interactive_explicit_interactive_mode() {
-        // Explicit interactive mode requires stdout to be a terminal so redirected stdout
-        // does not enter TUI raw mode.
+        // Explicit interactive mode requires both stdin and stdout to be terminals so redirected
+        // input or output does not enter TUI raw mode.
         let args1 = CliArgs::try_parse_from(["mehh", "--mode", "interactive"]).unwrap();
         assert!(should_run_interactive(&args1, CliMode::Interactive, true, true));
-        assert!(should_run_interactive(&args1, CliMode::Interactive, false, true));
+        assert!(!should_run_interactive(&args1, CliMode::Interactive, false, true));
         assert!(!should_run_interactive(&args1, CliMode::Interactive, true, false));
         assert!(!should_run_interactive(&args1, CliMode::Interactive, false, false));
 
         let args2 = CliArgs::try_parse_from(["mehh", "--mode", "interactive", "-p", "some prompt"]).unwrap();
         assert!(should_run_interactive(&args2, CliMode::Interactive, true, true));
-        assert!(should_run_interactive(&args2, CliMode::Interactive, false, true));
+        assert!(!should_run_interactive(&args2, CliMode::Interactive, false, true));
         assert!(!should_run_interactive(&args2, CliMode::Interactive, true, false));
 
         let args3 = CliArgs::try_parse_from(["mehh", "--mode", "tui"]).unwrap();
         let mode3 = parse_cli_mode(&args3.mode).unwrap();
         assert_eq!(mode3, CliMode::Interactive);
         assert!(should_run_interactive(&args3, mode3, true, true));
-        assert!(should_run_interactive(&args3, mode3, false, true));
+        assert!(!should_run_interactive(&args3, mode3, false, true));
         assert!(!should_run_interactive(&args3, mode3, true, false));
     }
 
@@ -1189,6 +1180,8 @@ mod tests {
         assert_eq!(api_for_provider("openai"), "openai-completions");
         assert_eq!(api_for_provider("openai-responses"), "openai-responses");
         assert_eq!(api_for_provider("mistral"), "mistral-conversations");
+        assert_eq!(api_for_provider("azure"), "azure-openai-responses");
+        assert_eq!(api_for_provider("azure-openai"), "azure-openai-responses");
         assert_eq!(
             api_for_provider("azure-openai-responses"),
             "azure-openai-responses"
@@ -1885,6 +1878,77 @@ mod tests {
             "list_sessions(cwd) must find standalone --session-id session: {found:?}"
         );
         let _ = std::fs::remove_file(created_path);
+    }
+
+    #[test]
+    fn test_resolve_or_custom_model_enriches_future_gpt6_gpt7_o5_claude6_gemini4() {
+        let gpt7 = resolve_or_custom_model(Some("gpt-7-sol"), None, Some("anthropic")).unwrap();
+        assert_eq!(gpt7.provider, "openai");
+        assert!(gpt7.reasoning);
+        assert_eq!(gpt7.context_window, 1_050_000);
+        assert_eq!(gpt7.max_tokens, 128_000);
+
+        let o5 = resolve_or_custom_model(Some("o5-pro"), None, Some("anthropic")).unwrap();
+        assert_eq!(o5.provider, "openai");
+        assert!(o5.reasoning);
+        assert_eq!(o5.context_window, 200_000);
+        assert_eq!(o5.max_tokens, 32_768);
+
+        let claude6 = resolve_or_custom_model(Some("claude-mythos-6-0"), None, None).unwrap();
+        assert_eq!(claude6.provider, "anthropic");
+        assert!(claude6.reasoning);
+        assert_eq!(claude6.context_window, 1_000_000);
+        assert_eq!(claude6.max_tokens, 128_000);
+    }
+
+    #[test]
+    fn i2_6_and_m10_3_custom_model_input_caps_and_unique_session_dir_files() {
+        let _lock = crate::bootstrap::tests::ENV_LOCK.blocking_lock();
+        let env = crate::bootstrap::tests::TempEnv::new("cli_i26_m103", None);
+
+        // [I2.6] Unlisted/dated text-only model must not receive fake "image" input capability.
+        let ds = resolve_or_custom_model(Some("deepseek-chat-2025-01-31"), None, None).unwrap();
+        assert_eq!(ds.provider, "deepseek");
+        assert!(
+            !ds.input.iter().any(|c| c == "image"),
+            "I2.6: text-only model deepseek-chat must not get synthetic image capability: {:?}",
+            ds.input
+        );
+
+        // [M10.3] Consecutive --session-dir runs create distinct session files instead of colliding on *_default.jsonl.
+        let sess_dir = env.cwd.join("custom_sessions");
+        std::fs::create_dir_all(&sess_dir).unwrap();
+        let args1 = CliArgs::try_parse_from([
+            "mehh",
+            "--session-dir",
+            sess_dir.to_str().unwrap(),
+        ])
+        .unwrap();
+        let sm1 = resolve_session_manager(&args1, &env.cwd).unwrap();
+        let sm2 = resolve_session_manager(&args1, &env.cwd).unwrap();
+        assert_ne!(
+            sm1.file_path(),
+            sm2.file_path(),
+            "M10.3: --session-dir invocations must create distinct session files"
+        );
+    }
+
+    #[test]
+    fn wave5_resolve_or_custom_model_rejects_empty_and_trims_whitespace() {
+        let reg = ModelRegistry::builtin_only();
+        assert!(resolve_or_custom_model_with_registry(&reg, Some("   "), None, None).is_none());
+        assert!(resolve_or_custom_model_with_registry(&reg, Some(" /gpt-4o"), None, None).is_none());
+        assert!(resolve_or_custom_model_with_registry(&reg, Some("openai/   "), None, None).is_none());
+
+        let m = resolve_or_custom_model_with_registry(
+            &reg,
+            Some("  my-custom-m  "),
+            Some("  openai  "),
+            None,
+        )
+        .expect("trimmed provider/id must resolve cleanly");
+        assert_eq!(m.provider, "openai");
+        assert_eq!(m.id, "my-custom-m");
     }
 }
 

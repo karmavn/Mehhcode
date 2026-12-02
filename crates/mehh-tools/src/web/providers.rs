@@ -1,4 +1,4 @@
-//! Wire-protocol adapters for the 6 keyless search providers and 4 keyless extract providers.
+//! Wire-protocol adapters for the 7 keyless search providers and 4 keyless extract providers.
 
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -151,7 +151,7 @@ async fn send_rest_json(
         .get(reqwest::header::RETRY_AFTER)
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
-    if status >= 400 {
+    if !(200..300).contains(&status) {
         let body =
             read_error_body_snippet(resp, MAX_PROVIDER_ERROR_BODY_BYTES, deadline, cancel).await?;
         return Ok((status, retry_after, body));
@@ -197,77 +197,115 @@ async fn search_exa(
     Ok(parse_exa_blocks(&res.text))
 }
 
+fn starts_exa_hit_header(trimmed: &str) -> bool {
+    trimmed.starts_with("Title:")
+        || trimmed.starts_with("Published:")
+        || trimmed.starts_with("Author:")
+        || trimmed
+            .strip_prefix("URL:")
+            .is_some_and(|rest| {
+                let v = rest.trim();
+                v.starts_with("http://") || v.starts_with("https://")
+            })
+}
+
 fn parse_exa_blocks(text: &str) -> Vec<SearchHit> {
+    let lines: Vec<&str> = text.lines().collect();
     let mut hits = Vec::new();
-    let mut blocks: Vec<Vec<&str>> = Vec::new();
-    let mut current: Vec<&str> = Vec::new();
+    let mut url: Option<String> = None;
+    let mut title: Option<String> = None;
+    let mut published: Option<String> = None;
+    let mut body_lines: Vec<&str> = Vec::new();
+    let mut in_body = false;
 
-    for line in text.lines() {
-        if line.trim() == "---" {
-            if !current.is_empty() {
-                blocks.push(std::mem::take(&mut current));
-            }
-        } else {
-            current.push(line);
-        }
-    }
-    if !current.is_empty() {
-        blocks.push(current);
-    }
-
-    for lines in blocks {
-        let mut url: Option<String> = None;
-        let mut title: Option<String> = None;
-        let mut published: Option<String> = None;
-        let mut body_lines: Vec<&str> = Vec::new();
-        let mut in_body = false;
-
-        for line in lines {
-            let trimmed = line.trim();
-            if let Some(rest) = trimmed.strip_prefix("Title:") {
-                in_body = false;
-                let val = rest.trim();
-                if !val.is_empty() && val != "N/A" {
-                    title = Some(val.to_string());
-                }
-            } else if let Some(rest) = trimmed.strip_prefix("URL:") {
-                in_body = false;
-                let val = rest.trim();
-                if !val.is_empty() {
-                    url = Some(val.to_string());
-                }
-            } else if let Some(rest) = trimmed.strip_prefix("Published:") {
-                in_body = false;
-                let val = rest.trim();
-                if !val.is_empty() && val != "N/A" {
-                    published = Some(val.to_string());
-                }
-            } else if trimmed.starts_with("Author:") {
-                in_body = false;
-            } else if let Some(rest) = trimmed
-                .strip_prefix("Highlights:")
-                .or_else(|| trimmed.strip_prefix("Text:"))
-            {
-                in_body = true;
-                let first = rest.trim();
-                if !first.is_empty() {
-                    body_lines.push(first);
-                }
-            } else if in_body {
-                body_lines.push(trimmed);
-            }
-        }
-
-        if let Some(u) = url {
+    let flush_hit = |hits: &mut Vec<SearchHit>,
+                     url: &mut Option<String>,
+                     title: &mut Option<String>,
+                     published: &mut Option<String>,
+                     body_lines: &mut Vec<&str>,
+                     in_body: &mut bool| {
+        if let Some(u) = url.take() {
             let content_text = body_lines.join("\n").trim().to_string();
             hits.push(SearchHit {
                 url: u,
-                title,
-                published,
+                title: title.take(),
+                published: published.take(),
                 content: (!content_text.is_empty()).then_some(content_text),
             });
+        } else {
+            *title = None;
+            *published = None;
+        }
+        body_lines.clear();
+        *in_body = false;
+    };
+
+    for (idx, line) in lines.iter().enumerate() {
+        let trimmed = line.trim();
+        if trimmed == "---" {
+            let next_non_empty = lines[idx + 1..]
+                .iter()
+                .map(|l| l.trim())
+                .find(|l| !l.is_empty());
+            let is_block_sep = !in_body
+                || next_non_empty.is_some_and(starts_exa_hit_header);
+            if is_block_sep {
+                flush_hit(
+                    &mut hits,
+                    &mut url,
+                    &mut title,
+                    &mut published,
+                    &mut body_lines,
+                    &mut in_body,
+                );
+                continue;
+            }
+            body_lines.push("---");
+            continue;
+        }
+
+        if in_body {
+            body_lines.push(trimmed);
+            continue;
+        }
+
+        if let Some(rest) = trimmed.strip_prefix("Title:") {
+            let val = rest.trim();
+            if !val.is_empty() && val != "N/A" {
+                title = Some(val.to_string());
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("URL:") {
+            let val = rest.trim();
+            if !val.is_empty() {
+                url = Some(val.to_string());
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("Published:") {
+            let val = rest.trim();
+            if !val.is_empty() && val != "N/A" {
+                published = Some(val.to_string());
+            }
+        } else if trimmed.starts_with("Author:") {
+            // Skip author metadata line in header section.
+        } else if let Some(rest) = trimmed
+            .strip_prefix("Highlights:")
+            .or_else(|| trimmed.strip_prefix("Text:"))
+        {
+            in_body = true;
+            let first = rest.trim();
+            if !first.is_empty() {
+                body_lines.push(first);
+            }
         }
     }
+
+    flush_hit(
+        &mut hits,
+        &mut url,
+        &mut title,
+        &mut published,
+        &mut body_lines,
+        &mut in_body,
+    );
 
     hits
 }
@@ -458,16 +496,18 @@ async fn extract_parallel(
     {
         let final_url = non_empty(first.get("url").and_then(|v| v.as_str()));
         let title = non_empty(first.get("title").and_then(|v| v.as_str()));
-        let excerpts: Vec<&str> = first
-            .get("excerpts")
-            .and_then(|v| v.as_array())
-            .into_iter()
-            .flatten()
-            .filter_map(|e| e.as_str())
-            .collect();
         let content = non_empty(first.get("full_content").and_then(|v| v.as_str()))
             .or_else(|| non_empty(first.get("content").and_then(|v| v.as_str())))
-            .unwrap_or_else(|| excerpts.join("\n\n").trim().to_string());
+            .unwrap_or_else(|| {
+                let excerpts: Vec<&str> = first
+                    .get("excerpts")
+                    .and_then(|v| v.as_array())
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|e| e.as_str())
+                    .collect();
+                excerpts.join("\n\n").trim().to_string()
+            });
         if !content.is_empty() {
             return Ok(ExtractedPage {
                 url: url.to_string(),
@@ -526,10 +566,10 @@ async fn search_firecrawl(
     )
     .await?;
 
-    let payload = if !res.text.trim().is_empty() {
-        parse_json_value(&res.text, "Firecrawl search")?
-    } else if let Some(structured) = res.structured_content {
+    let payload = if let Some(structured) = res.structured_content {
         structured
+    } else if !res.text.trim().is_empty() {
+        parse_json_value(&res.text, "Firecrawl search")?
     } else {
         return Err(ProviderError::VendorUnavailable {
             status: None,
@@ -579,7 +619,7 @@ async fn extract_firecrawl(
         }));
 
     let (status, retry_after, body) = send_rest_json(req, timeout, cancel).await?;
-    if status >= 400 {
+    if !(200..300).contains(&status) {
         return Err(classify_http_status(
             status,
             retry_after.as_deref(),
@@ -648,7 +688,7 @@ async fn search_tavily(
         }));
 
     let (status, retry_after, body) = send_rest_json(req, timeout, cancel).await?;
-    if status >= 400 {
+    if !(200..300).contains(&status) {
         return Err(classify_http_status(
             status,
             retry_after.as_deref(),
@@ -700,10 +740,10 @@ async fn search_tinyfish(
     )
     .await?;
 
-    let payload = if !res.text.trim().is_empty() {
-        parse_json_value(&res.text, "TinyFish search")?
-    } else if let Some(structured) = res.structured_content {
+    let payload = if let Some(structured) = res.structured_content {
         structured
+    } else if !res.text.trim().is_empty() {
+        parse_json_value(&res.text, "TinyFish search")?
     } else {
         return Err(ProviderError::VendorUnavailable {
             status: None,
@@ -755,7 +795,7 @@ async fn search_keenable(
         }));
 
     let (status, retry_after, body) = send_rest_json(req, timeout, cancel).await?;
-    if status >= 400 {
+    if !(200..300).contains(&status) {
         return Err(classify_http_status(
             status,
             retry_after.as_deref(),
@@ -816,12 +856,14 @@ async fn extract_keenable(
         .header("X-Keenable-Title", "mehh-code");
 
     let (status, retry_after, body) = send_rest_json(req, timeout, cancel).await?;
-    if status >= 400 {
-        if let Some(origin_msg) = keenable_relayed_origin_error(&body) {
-            return Err(ProviderError::OriginBlocked {
-                status,
-                detail: origin_msg,
-            });
+    if !(200..300).contains(&status) {
+        if !matches!(status, 401 | 402 | 429) {
+            if let Some(origin_msg) = keenable_relayed_origin_error(&body) {
+                return Err(ProviderError::OriginBlocked {
+                    status,
+                    detail: origin_msg,
+                });
+            }
         }
         return Err(classify_http_status(
             status,
@@ -1428,5 +1470,106 @@ mod tests {
         assert!(reqs[1]
             .request_line
             .starts_with("GET /v1/fetch/public?url="));
+    }
+
+    #[tokio::test]
+    async fn exa_blocks_preserve_hr_and_rest_rejects_304_and_keenable_429_fails_over() {
+        let exa_text = "Title: Doc Guide\nURL: https://docs.rs/guide\nText: Intro paragraph\n\n---\n\nDetails after rule\nURL: still body text\n\n---\n\nTitle: Second Hit\nURL: https://crates.io/crates/x\nHighlights: Clean snippet\n";
+        let hits = parse_exa_blocks(exa_text);
+        assert_eq!(hits.len(), 2, "got: {hits:?}");
+        assert!(
+            hits[0]
+                .content
+                .as_deref()
+                .unwrap_or("")
+                .contains("Details after rule"),
+            "horizontal rule inside body truncated Exa hit: {:?}",
+            hits[0]
+        );
+
+        let (base, _) = spawn_mock_sequence(vec![
+            (304, "application/json", String::new()),
+            (
+                429,
+                "application/json",
+                r#"{"message":"The target server returned 429 Too Many Requests"}"#.to_string(),
+            ),
+        ])
+        .await;
+        let client = reqwest::Client::new();
+        let mut endpoints = WebEndpoints::production();
+        endpoints.tavily_search = format!("{base}/search");
+        endpoints.keenable_base = base;
+        let cancel = CancellationToken::new();
+
+        let err_304 = execute_search(
+            &client,
+            &endpoints,
+            "s",
+            ProviderId::Tavily,
+            "q",
+            Duration::from_secs(5),
+            &cancel,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err_304, ProviderError::VendorUnavailable { status: Some(304), .. }), "got: {err_304:?}");
+
+        let err_429 = execute_extract(
+            &client,
+            &endpoints,
+            "s",
+            ProviderId::Keenable,
+            "https://example.com/x",
+            Duration::from_secs(5),
+            &cancel,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err_429, ProviderError::RateLimited { .. }),
+            "Keenable 429 must map to failover RateLimited instead of non-failover OriginBlocked: {err_429:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn firecrawl_and_tinyfish_prefer_structured_content_over_prose_text() {
+        let fc_body = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {
+                "content": [{ "type": "text", "text": "Found 1 search result." }],
+                "structuredContent": {
+                    "data": { "web": [{ "url": "https://example.org/fc", "title": "FC Hit", "description": "desc" }] }
+                }
+            }
+        })
+        .to_string();
+        let tf_body = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {
+                "content": [{ "type": "text", "text": "Completed search." }],
+                "structuredContent": {
+                    "results": [{ "url": "https://example.org/tf", "title": "TF Hit", "snippet": "snip" }]
+                }
+            }
+        })
+        .to_string();
+        let (base, _) = spawn_mock_sequence(vec![
+            (200, "application/json", fc_body),
+            (200, "application/json", tf_body),
+        ])
+        .await;
+        let client = reqwest::Client::new();
+        let cancel = CancellationToken::new();
+        let fc_hits = search_firecrawl(&client, &format!("{base}/fc"), "q", Duration::from_secs(5), &cancel)
+            .await
+            .unwrap();
+        assert_eq!(fc_hits[0].url, "https://example.org/fc");
+        let tf_hits = search_tinyfish(&client, &format!("{base}/tf"), "q", Duration::from_secs(5), &cancel)
+            .await
+            .unwrap();
+        assert_eq!(tf_hits[0].url, "https://example.org/tf");
     }
 }

@@ -18,7 +18,7 @@ fn overflow_patterns() -> &'static [Regex] {
                 r"(?i)maximum prompt length is \d+",
                 r"(?i)reduce the length of the messages",
                 r"(?i)maximum context length is \d+ tokens",
-                r"(?i)exceeds the limit of \d+",
+                r"(?i)exceeds the limit of \d+\s*(?:tokens?|input tokens?|context)",
                 r"(?i)exceeds the available context size",
                 r"(?i)greater than the context length",
                 r"(?i)context window exceeds limit",
@@ -38,6 +38,25 @@ fn overflow_patterns() -> &'static [Regex] {
         .as_slice()
 }
 
+fn is_rate_limit_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("http 429")
+        || lower.contains("status 429")
+        || lower.contains("status: 429")
+        || lower.contains("rate limit")
+        || lower.contains("rate_limit")
+        || lower.contains("rate-limit")
+        || lower.contains("too many requests")
+        || lower.contains("tokens per min")
+        || lower.contains("requests per min")
+        || lower.contains("tokens per day")
+        || lower.contains("requests per day")
+        || lower.contains("tpd")
+        || lower.contains("rpd")
+        || lower.contains("tpm")
+        || lower.contains("quota")
+}
+
 /// Detects whether an `AssistantMessage` indicates the request exceeded the model's context window.
 ///
 /// Covers explicit provider error payloads as well as silent token saturation (`StopReason::Stop` or
@@ -45,7 +64,7 @@ fn overflow_patterns() -> &'static [Regex] {
 pub fn is_context_overflow(message: &AssistantMessage, context_window: u64) -> bool {
     if message.stop_reason == StopReason::Error {
         if let Some(err) = message.error_message.as_deref() {
-            if overflow_patterns().iter().any(|re| re.is_match(err)) {
+            if !is_rate_limit_error(err) && overflow_patterns().iter().any(|re| re.is_match(err)) {
                 return true;
             }
         }
@@ -184,5 +203,25 @@ mod tests {
             is_context_overflow(&msg, 200_000),
             "Length path must count cache_write tokens"
         );
+    }
+
+    #[test]
+    fn test_rate_limit_messages_do_not_trigger_context_overflow() {
+        for err in [
+            "HTTP 429: tokens per min (TPM) limit exceeded: Limit 30000, Requested 35000",
+            "HTTP 429 Too Many Requests: Rate limit reached: too many tokens per min",
+            "status 429 rate_limit_exceeded: request exceeds the limit of 100000 tokens per min",
+        ] {
+            let msg = err_msg(err);
+            assert!(
+                !is_context_overflow(&msg, 200_000),
+                "rate-limit error falsely classified as context overflow: {err}"
+            );
+        }
+
+        let tools_err = err_msg("BadRequest: tools list exceeds the limit of 128 tools");
+        assert!(!is_context_overflow(&tools_err, 200_000));
+        let tpd_err = err_msg("HTTP 429: tokens per day limit exceeded; exceeds the limit of 500000");
+        assert!(!is_context_overflow(&tpd_err, 200_000));
     }
 }

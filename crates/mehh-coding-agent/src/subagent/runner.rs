@@ -121,6 +121,24 @@ pub(super) enum ChildRunError {
     NoResponse,
 }
 
+#[derive(Debug, Clone)]
+pub(super) struct ChildRunFailure {
+    pub(super) error: ChildRunError,
+    pub(super) usage: Usage,
+}
+
+impl ChildRunFailure {
+    pub(super) fn new(error: ChildRunError, usage: Usage) -> Self {
+        Self { error, usage }
+    }
+}
+
+impl std::fmt::Display for ChildRunFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.error)
+    }
+}
+
 impl ChildRunError {
     fn failure_class(&self) -> SubagentFailureClass {
         match self {
@@ -170,11 +188,11 @@ pub(super) fn accumulate_usage(total: &mut Usage, u: &Usage) {
 
 /// Collects file paths mutated by successful file-mutation tool calls, in first-touch order.
 pub(super) fn collect_files_touched(messages: &[Message]) -> Vec<String> {
-    let mut failed_ids: HashSet<&str> = HashSet::new();
+    let mut succeeded_ids: HashSet<&str> = HashSet::new();
     for m in messages {
         if let Message::ToolResult(tr) = m {
-            if tr.is_error {
-                failed_ids.insert(tr.tool_call_id.as_str());
+            if !tr.is_error {
+                succeeded_ids.insert(tr.tool_call_id.as_str());
             }
         }
     }
@@ -196,7 +214,7 @@ pub(super) fn collect_files_touched(messages: &[Message]) -> Vec<String> {
             Message::Assistant(a) => {
                 for b in &a.content {
                     if let mehh_ai::AssistantContentBlock::ToolCall(tc) = b {
-                        if failed_ids.contains(tc.id.as_str()) {
+                        if !succeeded_ids.contains(tc.id.as_str()) {
                             continue;
                         }
                         if matches!(tc.name.as_str(), "write" | "edit" | "undo_edit") {
@@ -333,11 +351,20 @@ impl SubagentTool {
         // it so the caller sees both the real result and the persistence gap.
         write_manifest(&agent_store_dir(cwd), manifest)
             .map(|_| ())
-            .map_err(|write_err| match outcome {
-                Ok(out) => format!(
-                    "{out}\n\nWarning: subagent run completed, but manifest write failed: {write_err}"
-                ),
-                Err(original) => format!("{original}; manifest write failed: {write_err}"),
+            .map_err(|write_err| {
+                if outcome.is_ok() {
+                    manifest.status = SubagentStatus::Failed;
+                    manifest.failure_class = Some(SubagentFailureClass::Infra);
+                    manifest.derived_state =
+                        derive_state(&manifest.status, manifest.failure_class.as_ref()).to_string();
+                    manifest.error = Some(format!("manifest write failed: {write_err}"));
+                }
+                match outcome {
+                    Ok(out) => format!(
+                        "{out}\n\nWarning: subagent run completed, but manifest write failed: {write_err}"
+                    ),
+                    Err(original) => format!("{original}; manifest write failed: {write_err}"),
+                }
             })
     }
 
@@ -356,6 +383,76 @@ impl SubagentTool {
         outcome.map_err(|e| e.to_string())
     }
 
+    pub(super) async fn finalize_subagent_run_async(
+        cwd: &Path,
+        manifest: &mut SubagentManifest,
+        events: Arc<Mutex<Vec<SubagentEvent>>>,
+        outcome: Result<String, ChildRunError>,
+        cancel: &CancellationToken,
+        on_update: Option<AgentToolUpdateCallback>,
+        prefix: &str,
+    ) -> Result<String, String> {
+        let cwd_owned = cwd.to_path_buf();
+        let mut manifest_copy = manifest.clone();
+        let cancel_copy = cancel.clone();
+        let prefix_owned = prefix.to_string();
+        let res = tokio::task::spawn_blocking(move || {
+            let out = Self::finalize_subagent_run(
+                &cwd_owned,
+                &mut manifest_copy,
+                &events,
+                outcome,
+                &cancel_copy,
+                on_update,
+                &prefix_owned,
+            );
+            (manifest_copy, out)
+        })
+        .await;
+        match res {
+            Ok((updated_manifest, out)) => {
+                *manifest = updated_manifest;
+                out
+            }
+            Err(join_err) => Err(format!("manifest finalize task failed: {join_err}")),
+        }
+    }
+
+    pub(super) async fn finalize_subagent_manifest_async(
+        cwd: &Path,
+        manifest: &mut SubagentManifest,
+        events: Arc<Mutex<Vec<SubagentEvent>>>,
+        outcome: Result<String, ChildRunError>,
+        cancel: &CancellationToken,
+        on_update: Option<AgentToolUpdateCallback>,
+        prefix: &str,
+    ) -> Result<(), String> {
+        let cwd_owned = cwd.to_path_buf();
+        let mut manifest_copy = manifest.clone();
+        let cancel_copy = cancel.clone();
+        let prefix_owned = prefix.to_string();
+        let res = tokio::task::spawn_blocking(move || {
+            let out = Self::finalize_subagent_manifest(
+                &cwd_owned,
+                &mut manifest_copy,
+                &events,
+                &outcome,
+                &cancel_copy,
+                on_update,
+                &prefix_owned,
+            );
+            (manifest_copy, out)
+        })
+        .await;
+        match res {
+            Ok((updated_manifest, out)) => {
+                *manifest = updated_manifest;
+                out
+            }
+            Err(join_err) => Err(format!("manifest finalize task failed: {join_err}")),
+        }
+    }
+
     pub(super) async fn run_child_prompt(
         &self,
         params: ChildRunParams<'_>,
@@ -363,7 +460,7 @@ impl SubagentTool {
         on_update: Option<AgentToolUpdateCallback>,
         manifest: &mut SubagentManifest,
         events: Arc<Mutex<Vec<SubagentEvent>>>,
-    ) -> Result<ChildOutcome, ChildRunError> {
+    ) -> Result<ChildOutcome, ChildRunFailure> {
         let ChildRunParams {
             prompt: task_prompt,
             mode,
@@ -599,6 +696,7 @@ impl SubagentTool {
             timestamp: now_ms(),
         });
 
+        let mut usage = Usage::default();
         let outcome: Result<ChildOutcome, ChildRunError> = async {
             if lead_worker.is_none() {
                 if let Some(ref key) = self.api_key {
@@ -634,7 +732,6 @@ impl SubagentTool {
             let mut prompts = vec![user_msg];
             let mut history: Vec<Message> = Vec::new();
             let mut turns_used = 0usize;
-            let mut usage = Usage::default();
             let switch_auth_err: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
 
             loop {
@@ -652,11 +749,13 @@ impl SubagentTool {
                     let budget = attempt_budget;
                     let lw_hook = lead_worker.clone();
                     let api_key_cache_hook = self.api_key_cache.clone();
+                    let api_key_meta_hook = self.api_key_cache_meta.clone();
                     let switch_auth_err_hook = switch_auth_err.clone();
                     let hook_cancel = child_cancel.clone();
                     config.prepare_next_turn = Some(Arc::new(move |turn_ctx, _cancel| {
                         let lw_hook = lw_hook.clone();
                         let api_key_cache_hook = api_key_cache_hook.clone();
+                        let api_key_meta_hook = api_key_meta_hook.clone();
                         let switch_auth_err_hook = switch_auth_err_hook.clone();
                         let hook_cancel = hook_cancel.clone();
                         Box::pin(async move {
@@ -711,6 +810,7 @@ impl SubagentTool {
                                         None if next_model.provider == "faux" => None,
                                         None => match Self::resolve_cached_api_key(
                                             &api_key_cache_hook,
+                                            &api_key_meta_hook,
                                             &next_model.provider,
                                         )
                                         .await
@@ -746,7 +846,13 @@ impl SubagentTool {
                     biased;
                     _ = cancel.cancelled() => {
                         child_cancel.cancel();
-                        let _ = tokio::time::timeout(SUBAGENT_KILL_GRACE, &mut loop_fut).await;
+                        if let Ok(msgs) = tokio::time::timeout(SUBAGENT_KILL_GRACE, &mut loop_fut).await {
+                            for m in &msgs {
+                                if let Message::Assistant(a) = m {
+                                    accumulate_usage(&mut usage, &a.usage);
+                                }
+                            }
+                        }
                         return Err(ChildRunError::Aborted);
                     }
                     msgs = &mut loop_fut => msgs,
@@ -755,26 +861,31 @@ impl SubagentTool {
                         // tools (bash process trees, MCP requests) can clean up; only
                         // drop after the grace period if the loop fails to unwind.
                         child_cancel.cancel();
-                        let _ = tokio::time::timeout(SUBAGENT_CANCEL_GRACE, &mut loop_fut).await;
+                        if let Ok(msgs) = tokio::time::timeout(SUBAGENT_CANCEL_GRACE, &mut loop_fut).await {
+                            for m in &msgs {
+                                if let Message::Assistant(a) = m {
+                                    accumulate_usage(&mut usage, &a.usage);
+                                }
+                            }
+                        }
                         return Err(ChildRunError::TimedOut(timeout));
                     }
                 };
                 // Cancellation can also arrive after the loop future became
                 // ready. Do not finalize that result as Completed, and never
                 // re-poll `loop_fut` after it already completed in `select!`.
+                for m in &messages {
+                    if let Message::Assistant(a) = m {
+                        turns_used += 1;
+                        accumulate_usage(&mut usage, &a.usage);
+                    }
+                }
                 if cancel.is_cancelled() {
                     child_cancel.cancel();
                     return Err(ChildRunError::Aborted);
                 }
                 if let Some(auth_err) = mehh_ai::lock_recover(&switch_auth_err).take() {
                     return Err(ChildRunError::ModelError(auth_err));
-                }
-
-                for m in &messages {
-                    if let Message::Assistant(a) = m {
-                        turns_used += 1;
-                        accumulate_usage(&mut usage, &a.usage);
-                    }
                 }
                 all_messages.extend(messages);
 
@@ -871,7 +982,7 @@ impl SubagentTool {
                             summary: text,
                             status: if budget_reached { "budget_exhausted" } else { "completed" },
                             turns_used,
-                            usage,
+                            usage: usage.clone(),
                             files_touched,
                         });
                     }
@@ -934,6 +1045,7 @@ impl SubagentTool {
                             return Err(ChildRunError::TimedOut(timeout));
                         }
                         Ok(Ok(fin)) => {
+                            accumulate_usage(&mut usage, &fin.usage);
                             if fin.stop_reason == StopReason::Aborted || cancel.is_cancelled() {
                                 return Err(ChildRunError::Aborted);
                             }
@@ -945,7 +1057,6 @@ impl SubagentTool {
                                 ));
                             }
                             if !fin.text_content().trim().is_empty() {
-                                accumulate_usage(&mut usage, &fin.usage);
                                 turns_used += 1;
                                 fin.text_content()
                             } else {
@@ -972,7 +1083,7 @@ impl SubagentTool {
                         summary,
                         status: if budget_reached { "budget_exhausted" } else { "partial" },
                         turns_used,
-                        usage,
+                        usage: usage.clone(),
                         files_touched,
                     })
                 }
@@ -985,17 +1096,18 @@ impl SubagentTool {
             .as_ref()
             .map(|o| o.result_text())
             .map_err(|e| e.clone());
-        Self::finalize_subagent_manifest(
+        Self::finalize_subagent_manifest_async(
             &self.cwd,
             manifest,
-            &events,
-            &text_outcome,
+            events,
+            text_outcome,
             &cancel,
             on_update,
             &task_prefix,
         )
-        .map_err(ChildRunError::ManifestWrite)?;
-        outcome
+        .await
+        .map_err(|msg| ChildRunFailure::new(ChildRunError::ManifestWrite(msg), usage.clone()))?;
+        outcome.map_err(|e| ChildRunFailure::new(e, usage))
     }
 }
 

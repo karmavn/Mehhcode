@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use futures::StreamExt;
 
+use crate::http_safety::insert_custom_headers;
 use crate::oauth::redact_error_body_with_limit;
 use crate::retry::{
     default_http_client, retry_failure_event, send_with_retry_with_secrets, RetryPolicy,
@@ -38,22 +39,6 @@ impl Default for OpenAiResponsesProvider {
     }
 }
 
-fn insert_custom_headers(
-    header_map: &mut reqwest::header::HeaderMap,
-    headers: Option<&HashMap<String, String>>,
-) -> Result<(), String> {
-    if let Some(map) = headers {
-        for (k, v) in map {
-            let name = reqwest::header::HeaderName::from_bytes(k.as_bytes())
-                .map_err(|e| format!("Invalid header name '{k}': {e}"))?;
-            let value = reqwest::header::HeaderValue::from_str(v)
-                .map_err(|e| format!("Invalid header value for '{k}': {e}"))?;
-            header_map.insert(name, value);
-        }
-    }
-    Ok(())
-}
-
 fn openai_responses_url(base_url: &str) -> String {
     let path = crate::http_safety::normalized_endpoint_path(
         base_url,
@@ -71,7 +56,6 @@ fn openai_responses_url(base_url: &str) -> String {
     )
 }
 
-#[async_trait::async_trait]
 impl LlmProvider for OpenAiResponsesProvider {
     fn stream(
         &self,
@@ -104,14 +88,29 @@ impl LlmProvider for OpenAiResponsesProvider {
                 }
             };
             let url = openai_responses_url(&model.base_url);
+            if reqwest::Url::parse(&url)
+                .ok()
+                .is_none_or(|u| !matches!(u.scheme(), "http" | "https") || u.host_str().is_none())
+            {
+                let mut err_msg = AssistantMessage::empty_for_model(&model);
+                err_msg.stop_reason = StopReason::Error;
+                err_msg.error_message = Some(format!(
+                    "Invalid OpenAI Responses endpoint URL '{}': must use http or https",
+                    crate::http_safety::sanitize_url_for_error(&url)
+                ));
+                let _ = sender
+                    .send(AssistantMessageEvent::Error {
+                        reason: StopReason::Error,
+                        error: err_msg,
+                    })
+                    .await;
+                return;
+            }
 
-            let api_key = options
-                .api_key
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string);
-            let secrets_owned: Vec<String> = api_key.clone().into_iter().collect();
+            let api_key = crate::http_safety::non_empty_trimmed(options.api_key.as_deref());
+            let mut secrets_owned: Vec<String> = api_key.clone().into_iter().collect();
+            crate::retry::collect_header_secrets(&mut secrets_owned, model.headers.as_ref());
+            crate::retry::collect_header_secrets(&mut secrets_owned, options.headers.as_ref());
             let secret_refs: Vec<&str> = secrets_owned.iter().map(String::as_str).collect();
 
             let mut header_map = reqwest::header::HeaderMap::new();
@@ -261,9 +260,14 @@ impl LlmProvider for OpenAiResponsesProvider {
 }
 
 fn normalize_id_part(part: &str) -> String {
-    crate::transform_messages::sanitize_and_cap_tool_call_id(part, 64)
+    let clean = crate::transform_messages::sanitize_and_cap_tool_call_id(part, 64)
         .trim_end_matches('_')
-        .to_string()
+        .to_string();
+    if clean.is_empty() {
+        format!("call_{}", &crate::sha256_hex(part.as_bytes())[..16])
+    } else {
+        clean
+    }
 }
 
 fn build_foreign_responses_item_id(item_id: &str) -> String {
@@ -284,26 +288,45 @@ pub fn normalize_responses_tool_call_id(
         "openai",
         "openai-responses",
         "openai-codex",
+        "openai-chatgpt",
         "opencode",
-        "azure",
-        "azure-openai-responses",
+        "github-copilot",
     ];
-    if !ALLOWED_PROVIDERS.contains(&target_model.provider.as_str()) {
+    let target_prov = target_model.provider.trim();
+    if !ALLOWED_PROVIDERS
+        .iter()
+        .any(|p| target_prov.eq_ignore_ascii_case(p))
+        && !crate::is_azure_openai_provider(target_prov)
+    {
         return normalize_id_part(id);
     }
     let Some((call_id, item_id)) = id.split_once('|') else {
         return normalize_id_part(id);
     };
     let normalized_call_id = normalize_id_part(call_id);
-    let is_foreign = source.provider != target_model.provider || source.api != target_model.api;
-    let mut normalized_item_id = if is_foreign {
+    let is_foreign = !source.provider.eq_ignore_ascii_case(target_prov)
+        || !source.api.eq_ignore_ascii_case(&target_model.api);
+    let normalized_item_id = if is_foreign {
         build_foreign_responses_item_id(item_id)
     } else {
-        normalize_id_part(item_id)
+        let raw_clean = crate::transform_messages::sanitize_and_cap_tool_call_id(item_id, 64)
+            .trim_end_matches('_')
+            .to_string();
+        if raw_clean.is_empty() {
+            build_foreign_responses_item_id(item_id)
+        } else if raw_clean.starts_with("fc_") {
+            raw_clean
+        } else {
+            let suffix = crate::transform_messages::sanitize_and_cap_tool_call_id(item_id, 61)
+                .trim_end_matches('_')
+                .to_string();
+            if suffix.is_empty() {
+                build_foreign_responses_item_id(item_id)
+            } else {
+                format!("fc_{suffix}")
+            }
+        }
     };
-    if !normalized_item_id.starts_with("fc_") {
-        normalized_item_id = normalize_id_part(&format!("fc_{normalized_item_id}"));
-    }
     format!("{normalized_call_id}|{normalized_item_id}")
 }
 
@@ -393,7 +416,8 @@ pub fn build_openai_responses_request(
             }
             Message::Assistant(a) => {
                 has_seen_non_system = true;
-                let is_same_provider_and_api = a.provider == model.provider && a.api == model.api;
+                let is_same_provider_and_api = a.provider.eq_ignore_ascii_case(&model.provider)
+                    && a.api.eq_ignore_ascii_case(&model.api);
                 let is_different_model = is_same_provider_and_api && a.model != model.id;
 
                 for block in &a.content {
@@ -453,6 +477,7 @@ pub fn build_openai_responses_request(
                 }
             }
             Message::ToolResult(tr) => {
+                has_seen_non_system = true;
                 let call_id = if let Some((c, _)) = tr.tool_call_id.split_once('|') {
                     c
                 } else {
@@ -539,27 +564,44 @@ pub fn build_openai_responses_request(
         );
     }
 
-    if !model.reasoning {
+    let bare_id_lower = model.id.trim().to_ascii_lowercase();
+    let bare_id_lower = bare_id_lower.rsplit('/').next().unwrap_or(&bare_id_lower);
+    let is_reasoning = model.reasoning || crate::model_discovery::is_openai_o_series(bare_id_lower);
+
+    let supports_temperature = model
+        .compat
+        .as_ref()
+        .and_then(|c| c.supports_temperature)
+        .unwrap_or(!is_reasoning);
+    if supports_temperature {
         if let Some(temp) = options.temperature {
             req_map.insert("temperature".to_string(), serde_json::json!(temp));
         }
-    } else if options.reasoning != Some(ThinkingLevel::Off) {
-        if let Some(level) = options.reasoning {
-            let effort = match level {
-                ThinkingLevel::Minimal | ThinkingLevel::Low => "low",
-                ThinkingLevel::Medium => "medium",
-                ThinkingLevel::High | ThinkingLevel::Xhigh | ThinkingLevel::Max => "high",
-                ThinkingLevel::Off => "low",
-            };
+    }
+    if is_reasoning {
+        if options.reasoning == Some(ThinkingLevel::Off) {
+            if let Some(effort) =
+                crate::openai::openai_reasoning_effort_str(model, ThinkingLevel::Off)
+            {
+                req_map.insert(
+                    "reasoning".to_string(),
+                    serde_json::json!({ "effort": effort }),
+                );
+            }
+        } else {
+            if let Some(level) = options.reasoning {
+                if let Some(effort) = crate::openai::openai_reasoning_effort_str(model, level) {
+                    req_map.insert(
+                        "reasoning".to_string(),
+                        serde_json::json!({ "effort": effort }),
+                    );
+                }
+            }
             req_map.insert(
-                "reasoning".to_string(),
-                serde_json::json!({ "effort": effort }),
+                "include".to_string(),
+                serde_json::json!(["reasoning.encrypted_content"]),
             );
         }
-        req_map.insert(
-            "include".to_string(),
-            serde_json::json!(["reasoning.encrypted_content"]),
-        );
     }
 
     crate::openai::apply_openai_cache_params(
@@ -687,6 +729,7 @@ impl OpenAiResponsesStreamState {
         }
         if trimmed == "[DONE]" {
             self.received_terminal = true;
+            self.finish_into(events);
             return;
         }
 
@@ -2390,5 +2433,167 @@ mod tests {
         assert_eq!(input.len(), 2);
         assert_eq!(input[1]["role"], "user");
         assert_eq!(input[1]["content"][0]["text"], "Mid-turn compaction or reminder");
+    }
+
+    #[test]
+    fn responses_keeps_system_after_tool_result_out_of_instructions() {
+        let model = test_responses_model();
+        let context = Context {
+            system_prompt: Some("Top instructions".to_string()),
+            messages: vec![
+                Message::Assistant(AssistantMessage {
+                    content: vec![AssistantContentBlock::ToolCall(ToolCall {
+                        id: "tc1".to_string(),
+                        name: "read".to_string(),
+                        arguments: serde_json::Map::new(),
+                        arguments_error: None,
+                        thought_signature: None,
+                    })],
+                    api: model.api.clone(),
+                    provider: model.provider.clone(),
+                    model: model.id.clone(),
+                    response_id: None,
+                    usage: Usage::default(),
+                    stop_reason: StopReason::ToolUse,
+                    error_message: None,
+                    timestamp: 0,
+                }),
+                Message::ToolResult(ToolResultMessage {
+                    tool_call_id: "tc1".to_string(),
+                    tool_name: "read".to_string(),
+                    content: vec![ToolResultContentBlock::Text(TextContent {
+                        text: "ok".to_string(),
+                        text_signature: None,
+                    })],
+                    details: None,
+                    is_error: false,
+                    timestamp: 1,
+                    duration_ms: None,
+                    usage: None,
+                }),
+                Message::System(SystemMessage {
+                    content: "Mid-turn notice".to_string(),
+                    timestamp: 2,
+                }),
+            ],
+            tools: None,
+        };
+        let req = build_openai_responses_request(&model, &context, &StreamOptions::default());
+        assert_eq!(req["instructions"], "Top instructions");
+        let input = req["input"].as_array().expect("input array");
+        assert_eq!(input.len(), 3);
+        assert_eq!(input[2]["role"], "user");
+        assert_eq!(input[2]["content"][0]["text"], "Mid-turn notice");
+    }
+
+    #[test]
+    fn responses_gpt_6_plus_gets_24h_cache_and_extended_and_none_effort() {
+        let ctx = Context::default();
+        let sol = Model {
+            id: "gpt-6.2-sol".to_string(),
+            name: "GPT-6.2 Sol".to_string(),
+            api: "openai-responses".to_string(),
+            provider: "openai-responses".to_string(),
+            base_url: "https://api.openai.com/v1".to_string(),
+            reasoning: true,
+            ..Default::default()
+        };
+        let req_max = build_openai_responses_request(
+            &sol,
+            &ctx,
+            &StreamOptions {
+                session_id: Some("sess-r1".to_string()),
+                cache_retention: Some(CacheRetention::Long),
+                reasoning: Some(ThinkingLevel::Max),
+                ..Default::default()
+            },
+        );
+        assert_eq!(req_max["prompt_cache_retention"], "24h");
+        assert_eq!(req_max["reasoning"]["effort"], "max");
+
+        let req_off = build_openai_responses_request(
+            &sol,
+            &ctx,
+            &StreamOptions {
+                reasoning: Some(ThinkingLevel::Off),
+                ..Default::default()
+            },
+        );
+        assert_eq!(req_off["reasoning"]["effort"], "none");
+        assert!(req_off.get("include").is_none());
+    }
+
+    #[test]
+    fn responses_provider_id_normalization_compat_temp_and_done_terminal() {
+        let target = Model {
+            id: "gpt-5".to_string(),
+            api: "openai-responses".to_string(),
+            provider: "OpenAI-ChatGPT".to_string(),
+            reasoning: false,
+            compat: Some(ModelCompat {
+                supports_temperature: Some(false),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let same_src = AssistantMessage::empty_for_model(&target);
+        let empty_item = normalize_responses_tool_call_id("call_1|___", &target, &same_src);
+        assert!(
+            empty_item.starts_with("call_1|fc_") && empty_item.len() > "call_1|fc_".len(),
+            "empty sanitized item_id must fall back to fc_<hash>: {empty_item}"
+        );
+        let empty_call = normalize_responses_tool_call_id("___|fc_123", &target, &same_src);
+        assert!(
+            empty_call.starts_with("call_") && empty_call.ends_with("|fc_123"),
+            "empty sanitized call_id must fall back to call_<hash>: {empty_call}"
+        );
+
+        let ctx = Context {
+            system_prompt: None,
+            messages: vec![Message::User(UserMessage {
+                content: UserContent::Text("hi".to_string()),
+                timestamp: 1,
+            })],
+            tools: None,
+        };
+        let req = build_openai_responses_request(
+            &target,
+            &ctx,
+            &StreamOptions {
+                temperature: Some(0.5),
+                ..Default::default()
+            },
+        );
+        assert!(
+            req.get("temperature").is_none(),
+            "compat.supports_temperature=false must suppress temperature"
+        );
+
+        let mut state = OpenAiResponsesStreamState::new(&target);
+        let mut events = Vec::new();
+        state.process_chunk_into("[DONE]", &mut events);
+        assert!(state.done, "[DONE] must finalize responses stream immediately");
+        assert!(events.iter().any(|e| matches!(e, AssistantMessageEvent::Done { .. })));
+    }
+
+    #[test]
+    fn non_reasoning_responses_omits_encrypted_content_and_caps_fc_id_to_64() {
+        let mut non_reasoning = test_responses_model();
+        non_reasoning.id = "gpt-4.1".to_string();
+        non_reasoning.reasoning = false;
+        let ctx = Context::default();
+        let req = build_openai_responses_request(&non_reasoning, &ctx, &StreamOptions::default());
+        assert!(
+            req.get("include").is_none(),
+            "non-reasoning model must not emit reasoning.encrypted_content include: {req}"
+        );
+
+        let mut same_src = AssistantMessage::empty_for_model(&non_reasoning);
+        same_src.provider = "OpenAI-Responses".to_string();
+        same_src.api = "OpenAI-Responses".to_string();
+        let long_item = "a".repeat(70);
+        let norm = normalize_responses_tool_call_id(&format!("call_1|{long_item}"), &non_reasoning, &same_src);
+        let (_, item_part) = norm.split_once('|').unwrap();
+        assert!(item_part.starts_with("fc_") && item_part.len() <= 64, "{norm}");
     }
 }

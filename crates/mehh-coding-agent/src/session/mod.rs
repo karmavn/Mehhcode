@@ -15,6 +15,7 @@ pub use types::{
     RpcSessionTreeNode, SessionEntry, SessionEntryKind, SessionHeader, SessionSummary,
     SessionTreeNode,
 };
+pub(crate) use types::civil_date_from_unix_days;
 #[cfg(test)]
 use types::PersistedBranchSelection;
 

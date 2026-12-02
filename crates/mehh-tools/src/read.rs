@@ -118,6 +118,9 @@ impl AgentTool for ReadTool {
         if meta.is_dir() {
             return Err(format!("Path is a directory: {}", path_str));
         }
+        if !meta.file_type().is_file() {
+            return Err(format!("Path is not a regular file: {}", path_str));
+        }
 
         let ext = full_path
             .extension()

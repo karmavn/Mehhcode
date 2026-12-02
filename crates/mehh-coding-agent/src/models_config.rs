@@ -166,13 +166,8 @@ fn read_models_file(resolved: &Path) -> Result<ModelsFile> {
     match std::fs::read_to_string(resolved) {
         Ok(content) => {
             let clean = content.strip_prefix('\u{feff}').unwrap_or(&content);
-            if clean.trim().is_empty() {
-                Ok(ModelsFile::default())
-            } else {
-                serde_json::from_str(clean).with_context(|| {
-                    format!("Failed to parse models JSON: {}", resolved.display())
-                })
-            }
+            serde_json::from_str(clean)
+                .with_context(|| format!("Failed to parse models JSON: {}", resolved.display()))
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(ModelsFile::default()),
         Err(e) => {
@@ -536,6 +531,9 @@ pub struct CustomModelEntry {
     pub thinking_level_map: Option<ThinkingLevelMap>,
 }
 
+/// Default staleness TTL (1 hour) after which cached `discovered-models.json` entries are refreshed in the background.
+pub const DISCOVERED_MODELS_TTL_MS: i64 = 60 * 60 * 1000;
+
 /// Registry combining built-in catalog models with validated entries from `~/.mehh/agent/models.json`.
 #[derive(Debug, Clone)]
 pub struct ModelRegistry {
@@ -543,6 +541,7 @@ pub struct ModelRegistry {
     provider_api_keys: HashMap<String, String>,
     provider_configs: HashMap<String, ProviderConfig>,
     discovered_by_provider: HashMap<String, Vec<Model>>,
+    discovered_fetched_at_ms: HashMap<String, i64>,
     explicit_base_url_providers: HashSet<String>,
 }
 
@@ -591,6 +590,7 @@ impl ModelRegistry {
             provider_api_keys: HashMap::new(),
             provider_configs: HashMap::new(),
             discovered_by_provider: HashMap::new(),
+            discovered_fetched_at_ms: HashMap::new(),
             explicit_base_url_providers: HashSet::new(),
         }
     }
@@ -697,6 +697,7 @@ impl ModelRegistry {
             }
 
             let resolved_provider_base = validated_explicit_base
+                .clone()
                 .or_else(|| default_base.map(str::to_string));
 
             let normalized_models: Vec<CustomModelEntry> = cfg
@@ -710,7 +711,7 @@ impl ModelRegistry {
                 .collect();
 
             provider_configs.insert(
-                provider_key,
+                provider_key.clone(),
                 ProviderConfig {
                     base_url: resolved_provider_base.clone(),
                     api_key: cfg.api_key.clone(),
@@ -720,12 +721,20 @@ impl ModelRegistry {
                 },
             );
 
-            // Override existing built-in models for this provider if baseUrl or headers are given.
-            if cfg.base_url.is_some() || cfg.headers.is_some() {
+            // Override existing built-in models for this provider if baseUrl, headers, or api are given.
+            let provider_api = cfg
+                .api
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if cfg.base_url.is_some() || cfg.headers.is_some() || provider_api.is_some() {
                 for existing in &mut models {
                     if existing.provider.eq_ignore_ascii_case(&provider_trimmed) {
-                        if let Some(ref url) = resolved_provider_base {
+                        if let Some(ref url) = validated_explicit_base {
                             existing.base_url = url.clone();
+                        }
+                        if let Some(api_override) = provider_api {
+                            existing.api = api_override.to_string();
                         }
                         if let Some(ref hdrs) = cfg.headers {
                             let mut merged = existing.headers.take().unwrap_or_default();
@@ -795,7 +804,7 @@ impl ModelRegistry {
                         .or_else(|| base_existing.map(|m| m.name.clone()))
                         .unwrap_or(id),
                     api,
-                    provider: provider_trimmed.clone(),
+                    provider: provider_key.clone(),
                     base_url,
                     reasoning: entry
                         .reasoning
@@ -843,6 +852,7 @@ impl ModelRegistry {
             provider_api_keys,
             provider_configs,
             discovered_by_provider: HashMap::new(),
+            discovered_fetched_at_ms: HashMap::new(),
             explicit_base_url_providers,
         })
     }
@@ -878,6 +888,31 @@ impl ModelRegistry {
             .map(Vec::as_slice)
     }
 
+    /// Returns true when `provider` supports live `/models` HTTP discovery.
+    pub fn provider_supports_live_discovery(&self, provider: &str) -> bool {
+        let key = provider.trim().to_ascii_lowercase();
+        if key.is_empty() || key == "faux" {
+            return false;
+        }
+        mehh_ai::find_provider_spec(&key).is_some_and(|s| s.supports_live_models)
+            || self.provider_has_explicit_endpoint(&key)
+    }
+
+    /// Returns true when `provider` supports live discovery and has no cache or an expired cache older than [`DISCOVERED_MODELS_TTL_MS`].
+    pub fn provider_needs_discovery_refresh(&self, provider: &str, now_ms: i64) -> bool {
+        if !self.provider_supports_live_discovery(provider) {
+            return false;
+        }
+        let key = provider.trim().to_ascii_lowercase();
+        if self.discovered_models_for(&key).is_none() {
+            return true;
+        }
+        let Some(&fetched_at) = self.discovered_fetched_at_ms.get(&key) else {
+            return true;
+        };
+        fetched_at <= 0 || now_ms.saturating_sub(fetched_at) >= DISCOVERED_MODELS_TTL_MS
+    }
+
     /// Loads `models.json` merged with cached live-discovered models from `discovered-models.json`.
     pub fn load_with_discovered(
         models_path: Option<&Path>,
@@ -888,9 +923,37 @@ impl ModelRegistry {
             None => Self::load_default()?,
         };
         let discovered = load_discovered_models(discovered_path)?;
-        let mut model_index: HashMap<(String, String), usize> =
-            HashMap::with_capacity(reg.models.len() + discovered.values().map(|e| e.models.len()).sum::<usize>());
-        for (idx, existing) in reg.models.iter().enumerate() {
+        reg.merge_discovered_models(discovered);
+        Ok(reg)
+    }
+
+    /// Loads `models.json` fail-closed, then merges `discovered-models.json` if readable.
+    ///
+    /// Errors reading or parsing `models.json` still fail closed (`Err`). Errors reading or
+    /// parsing only the derived `discovered-models.json` cache fall back to the base registry
+    /// and return the cache error message as `Some(warning)`.
+    pub fn load_with_discovered_or_default(
+        models_path: Option<&Path>,
+        discovered_path: Option<&Path>,
+    ) -> Result<(Self, Option<String>)> {
+        let mut reg = match models_path {
+            Some(path) => Self::load_with_path(path)?,
+            None => Self::load_default()?,
+        };
+        match load_discovered_models(discovered_path) {
+            Ok(discovered) => {
+                reg.merge_discovered_models(discovered);
+                Ok((reg, None))
+            }
+            Err(err) => Ok((reg, Some(err.to_string()))),
+        }
+    }
+
+    fn merge_discovered_models(&mut self, discovered: HashMap<String, DiscoveredProviderModels>) {
+        let mut model_index: HashMap<(String, String), usize> = HashMap::with_capacity(
+            self.models.len() + discovered.values().map(|e| e.models.len()).sum::<usize>(),
+        );
+        for (idx, existing) in self.models.iter().enumerate() {
             model_index
                 .entry((
                     existing.provider.trim().to_ascii_lowercase(),
@@ -900,9 +963,10 @@ impl ModelRegistry {
         }
 
         for (provider_key, entry) in discovered {
+            let fetched_at_ms = entry.fetched_at_ms;
             let mut merged_for_provider = Vec::with_capacity(entry.models.len());
             let mut seen_ids = std::collections::HashSet::with_capacity(entry.models.len());
-            let cfg_opt = reg.provider_configs.get(&provider_key).cloned();
+            let cfg_opt = self.provider_configs.get(&provider_key).cloned();
             let explicit_overrides: HashSet<String> = cfg_opt
                 .as_ref()
                 .map(|cfg| {
@@ -924,7 +988,7 @@ impl ModelRegistry {
                 let has_explicit_override = explicit_overrides.contains(&id_lower);
                 if has_explicit_override {
                     if let Some(&idx) = model_index.get(&(provider_key.clone(), id_lower.clone())) {
-                        merged_for_provider.push(reg.models[idx].clone());
+                        merged_for_provider.push(self.models[idx].clone());
                         continue;
                     }
                 }
@@ -979,21 +1043,22 @@ impl ModelRegistry {
                 let key_pair = (provider_key.clone(), id_lower);
                 if let Some(&idx) = model_index.get(&key_pair) {
                     if !has_explicit_override {
-                        reg.models[idx] = model;
+                        self.models[idx] = model;
                     }
                 } else {
-                    let idx = reg.models.len();
-                    reg.models.push(model);
+                    let idx = self.models.len();
+                    self.models.push(model);
                     model_index.insert(key_pair, idx);
                 }
             }
 
             if !merged_for_provider.is_empty() {
-                reg.discovered_by_provider
+                self.discovered_fetched_at_ms
+                    .insert(provider_key.clone(), fetched_at_ms);
+                self.discovered_by_provider
                     .insert(provider_key, merged_for_provider);
             }
         }
-        Ok(reg)
     }
 
     /// Returns models belonging exclusively to the given connected providers.
@@ -1080,16 +1145,91 @@ impl ModelRegistry {
             .find(|m| m.provider.eq_ignore_ascii_case(needle))
             .cloned()
     }
+
+    /// Resolves from catalog / `models.json` / `discovered-models.json`, or synthesizes an enriched
+    /// [`Model`] when the specifier names a recognized model family (`claude-*`, `gpt-*`, `o*`, `gemini-*`, `grok-*`, `deepseek-*`, `mistral-*`)
+    /// on a configured or built-in provider—allowing immediate selection of newly released provider models
+    /// while still failing closed on unknown/typo IDs.
+    pub fn resolve_or_infer_known_family(
+        &self,
+        provider_or_id: &str,
+        model_id: Option<&str>,
+    ) -> Option<Model> {
+        if let Some(found) = self.resolve(provider_or_id, model_id) {
+            return Some(found);
+        }
+
+        let (prov_raw, id_raw) = if let Some(id) = model_id {
+            (provider_or_id.trim(), id.trim())
+        } else {
+            let needle = provider_or_id.trim();
+            if needle.is_empty() {
+                return None;
+            }
+            if let Some((prov, rest)) = needle.split_once('/') {
+                (prov.trim(), rest.trim())
+            } else {
+                let inferred = mehh_ai::infer_provider_from_model_id(needle)?;
+                (inferred, needle)
+            }
+        };
+
+        if prov_raw.is_empty() || id_raw.is_empty() || !mehh_ai::is_known_model_family_id(id_raw) {
+            return None;
+        }
+
+        let prov_key = prov_raw.to_ascii_lowercase();
+        let cfg_opt = self.provider_configs.get(&prov_key);
+        let explicit_base = cfg_opt
+            .and_then(|c| c.base_url.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        let base_url = if matches!(prov_key.as_str(), "amazon-bedrock" | "google-vertex")
+            || mehh_ai::is_azure_openai_provider(&prov_key)
+        {
+            if self.provider_has_explicit_endpoint(&prov_key) {
+                explicit_base.unwrap_or_default()
+            } else {
+                String::new()
+            }
+        } else {
+            explicit_base.or_else(|| default_base_url(&prov_key).map(str::to_string))?
+        };
+        let api = cfg_opt
+            .and_then(|c| c.api.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| default_api_for_provider(&prov_key).to_string());
+        let headers = cfg_opt.and_then(|c| c.headers.clone());
+
+        Some(mehh_ai::enrich_discovered_model(
+            &prov_key,
+            Model {
+                id: id_raw.to_string(),
+                name: id_raw.to_string(),
+                api,
+                provider: prov_key.clone(),
+                base_url,
+                headers,
+                ..Default::default()
+            },
+            mehh_ai::builtin_models_slice(),
+        ))
+    }
 }
 
 fn default_api_for_provider(provider: &str) -> &'static str {
     match provider.trim().to_ascii_lowercase().as_str() {
         "anthropic" => "anthropic-messages",
         "openai-responses" => "openai-responses",
-        "google" | "google-vertex" => "google-generative-ai",
+        "google" => "google-generative-ai",
+        "google-vertex" => "google-vertex",
         "mistral" => "mistral-conversations",
         "amazon-bedrock" => "bedrock-converse-stream",
-        "azure-openai-responses" => "azure-openai-responses",
+        "azure" | "azure-openai" | "azure-openai-responses" => "azure-openai-responses",
         _ => "openai-completions",
     }
 }
@@ -1602,6 +1742,185 @@ mod tests {
         assert_eq!(
             ok.headers.as_ref().and_then(|h| h.get("X-Custom")).map(String::as_str),
             Some("1")
+        );
+    }
+
+    #[test]
+    fn discovered_models_ttl_staleness_and_known_family_inference() {
+        let dir = crate::TempTestDir::new("models_ttl_infer");
+        let models_path = dir.path().join("models.json");
+        let disc_path = dir.path().join("discovered-models.json");
+
+        upsert_custom_provider(
+            "ollama",
+            "http://127.0.0.1:11434/v1",
+            None,
+            Some(&models_path),
+        )
+        .unwrap();
+
+        let reg_missing =
+            ModelRegistry::load_with_discovered(Some(&models_path), Some(&disc_path)).unwrap();
+        let now = mehh_ai::now_ms();
+        assert!(reg_missing.provider_needs_discovery_refresh("anthropic", now));
+        assert!(reg_missing.provider_needs_discovery_refresh("ollama", now));
+        assert!(
+            !reg_missing.provider_needs_discovery_refresh("amazon-bedrock", now),
+            "bedrock without custom endpoint has no live /models endpoint"
+        );
+        assert!(!reg_missing.provider_needs_discovery_refresh("faux", now));
+
+        save_discovered_provider_models(
+            "anthropic",
+            &[Model {
+                id: "claude-opus-5-5".to_string(),
+                name: "Claude Opus 5.5".to_string(),
+                api: "anthropic-messages".to_string(),
+                provider: "anthropic".to_string(),
+                base_url: "https://api.anthropic.com/v1".to_string(),
+                reasoning: true,
+                ..Default::default()
+            }],
+            Some(&disc_path),
+        )
+        .unwrap();
+
+        let reg_fresh =
+            ModelRegistry::load_with_discovered(Some(&models_path), Some(&disc_path)).unwrap();
+        let after_save = mehh_ai::now_ms();
+        assert!(
+            !reg_fresh.provider_needs_discovery_refresh("anthropic", after_save),
+            "freshly fetched cache must not immediately re-fetch"
+        );
+        assert!(
+            reg_fresh.provider_needs_discovery_refresh(
+                "anthropic",
+                after_save + DISCOVERED_MODELS_TTL_MS + 1
+            ),
+            "cache older than DISCOVERED_MODELS_TTL_MS must refresh automatically"
+        );
+
+        let bedrock_fut = reg_fresh
+            .resolve_or_infer_known_family("amazon-bedrock", Some("global.anthropic.claude-mythos-6-0"))
+            .expect("bedrock future claude model");
+        assert!(bedrock_fut.base_url.is_empty());
+        assert_eq!(bedrock_fut.context_window, 1_000_000);
+        assert!(reg_fresh
+            .resolve_or_infer_known_family("openai", Some("nonexistent-model-xyz"))
+            .is_none());
+
+        // Vertex and Azure without explicit custom baseUrl must keep base_url="" and preserve native API.
+        let env_models_path = dir.path().join("env_providers_models.json");
+        std::fs::write(
+            &env_models_path,
+            r#"{
+                "providers": {
+                    "google-vertex": {
+                        "headers": { "X-Vertex-Test": "1" }
+                    },
+                    "azure-openai-responses": {
+                        "headers": { "X-Azure-Test": "1" }
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        let reg_env = ModelRegistry::load_with_discovered(Some(&env_models_path), Some(&disc_path)).unwrap();
+        let vertex_fut = reg_env
+            .resolve_or_infer_known_family("google-vertex/gemini-4.0-pro", None)
+            .expect("google-vertex future Gemini model must resolve");
+        assert_eq!(vertex_fut.api, "google-vertex");
+        assert!(
+            vertex_fut.base_url.is_empty(),
+            "google-vertex without explicit baseUrl must stay empty so project/location env resolves: {}",
+            vertex_fut.base_url
+        );
+        assert_eq!(vertex_fut.context_window, 1_000_000);
+        assert!(vertex_fut.reasoning);
+
+        let azure_fut = reg_env
+            .resolve_or_infer_known_family("azure-openai-responses", Some("gpt-6-astra"))
+            .expect("azure-openai-responses future GPT-6 model must resolve");
+        assert_eq!(azure_fut.api, "azure-openai-responses");
+        assert!(azure_fut.base_url.is_empty());
+        assert_eq!(azure_fut.context_window, 1_050_000);
+        assert_eq!(azure_fut.max_tokens, 128_000);
+        assert!(azure_fut.reasoning);
+
+        let azure_alias = reg_env
+            .resolve_or_infer_known_family("azure-openai", Some("gpt-6-astra"))
+            .expect("azure-openai alias future GPT-6 model must resolve");
+        assert_eq!(azure_alias.api, "azure-openai-responses");
+        assert!(azure_alias.base_url.is_empty());
+
+        // Built-in Vertex models must also keep empty base_url when only headers are configured in models.json.
+        if let Some(builtin_vertex) = reg_env.models().iter().find(|m| m.provider == "google-vertex") {
+            assert!(
+                builtin_vertex.base_url.is_empty(),
+                "headers-only config must not overwrite built-in google-vertex empty base_url: {}",
+                builtin_vertex.base_url
+            );
+        }
+
+        // Explicit proxy baseUrl on google-vertex must still be honored.
+        upsert_custom_provider(
+            "google-vertex",
+            "https://vertex-proxy.example.com/v1",
+            None,
+            Some(&env_models_path),
+        )
+        .unwrap();
+        let reg_proxy = ModelRegistry::load_with_discovered(Some(&env_models_path), Some(&disc_path)).unwrap();
+        let vertex_proxy = reg_proxy
+            .resolve_or_infer_known_family("google-vertex", Some("gemini-4.0-pro"))
+            .expect("proxied google-vertex model");
+        assert_eq!(vertex_proxy.api, "google-vertex");
+        assert_eq!(vertex_proxy.base_url, "https://vertex-proxy.example.com/v1");
+
+        // Whitespace-only models.json must fail closed just like load_with_path / lookup_provider_api_key.
+        let ws_path = dir.path().join("whitespace_models.json");
+        std::fs::write(&ws_path, "   \n\t  ").unwrap();
+        assert!(
+            read_models_file(&ws_path).is_err(),
+            "whitespace-only models.json must fail closed"
+        );
+    }
+
+    #[test]
+    fn wave4a_models_config_propagates_provider_api_and_lowercases_custom_provider() {
+        let dir = crate::TempTestDir::new("wave4a_models_api_case");
+        let models_path = dir.path().join("models.json");
+        std::fs::write(
+            &models_path,
+            r#"{
+                "providers": {
+                    "anthropic": {
+                        "api": "openai-completions",
+                        "baseUrl": "https://proxy.example.com/v1"
+                    },
+                    "MyCustom": {
+                        "baseUrl": "https://custom.example.com/v1",
+                        "models": [{ "id": "m1" }]
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let reg = ModelRegistry::load_with_path(&models_path).unwrap();
+        let claude = reg
+            .resolve("anthropic", Some("claude-sonnet-4-5"))
+            .expect("built-in anthropic model present");
+        assert_eq!(
+            claude.api, "openai-completions",
+            "provider-level api override must propagate to existing built-in models"
+        );
+        let custom = reg
+            .resolve("mycustom", Some("m1"))
+            .expect("custom model resolved");
+        assert_eq!(
+            custom.provider, "mycustom",
+            "custom model provider must be stored normalized lowercase"
         );
     }
 }

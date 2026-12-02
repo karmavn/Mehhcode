@@ -45,25 +45,34 @@ pub struct SandboxViolation {
     pub remediation_hint: String,
 }
 
-const SYSCALL_MARKERS: &[&str] = &["Bad system call", "SIGSYS"];
+const STATUS_COMMITMENT_LIMIT: i32 = 0xC000_012D_u32 as i32;
+const SYSCALL_MARKERS: &[&str] = &["bad system call", "sigsys"];
+const PROCESS_LIMIT_MARKERS: &[&str] = &[
+    "status_commitment_limit",
+    "0xc000012d",
+    "paging file is too small",
+    "0x80070718",
+    "cannot allocate memory",
+    "activeprocesslimit",
+];
 const NETWORK_MARKERS: &[&str] = &[
-    "Network is unreachable",
-    "Temporary failure in name resolution",
-    "Could not resolve host",
-    "X-Mehh-Sandbox-Blocked",
-    "Blocked by Mehhcode sandbox",
+    "network is unreachable",
+    "temporary failure in name resolution",
+    "could not resolve host",
+    "x-mehh-sandbox-blocked",
+    "blocked by mehhcode sandbox",
 ];
 const PRIVILEGE_MARKERS: &[&str] = &[
-    "Operation not permitted",
-    "EPERM",
-    "UnauthorizedAccessException",
+    "operation not permitted",
+    "eperm",
+    "unauthorizedaccessexception",
     "0x80070005",
     "privilege is not held",
 ];
 const FILESYSTEM_MARKERS: &[&str] = &[
-    "Permission denied",
-    "Read-only file system",
-    "Access is denied",
+    "permission denied",
+    "read-only file system",
+    "access is denied",
     "bwrap:",
     "sandbox-exec:",
 ];
@@ -120,7 +129,8 @@ pub fn classify_violation(
         return None;
     }
 
-    if exit_code == Some(159) || SYSCALL_MARKERS.iter().any(|m| output.contains(m)) {
+    let output_lower = output.to_ascii_lowercase();
+    if exit_code == Some(159) || SYSCALL_MARKERS.iter().any(|m| output_lower.contains(m)) {
         return Some(SandboxViolation {
             kind: ViolationKind::SyscallBlocked,
             summary: "Command terminated due to a disallowed system call.".to_string(),
@@ -131,7 +141,21 @@ pub fn classify_violation(
         });
     }
 
-    if NETWORK_MARKERS.iter().any(|m| output.contains(m)) {
+    if exit_code == Some(STATUS_COMMITMENT_LIMIT)
+        || PROCESS_LIMIT_MARKERS.iter().any(|m| output_lower.contains(m))
+    {
+        return Some(SandboxViolation {
+            kind: ViolationKind::ProcessLimit,
+            summary: "Command exceeded sandbox memory commit or active process limits."
+                .to_string(),
+            blocked_hosts: Vec::new(),
+            remediation_hint:
+                "Inspect `/sandbox status`; re-run or raise sandbox limits if a build requires more resources."
+                    .to_string(),
+        });
+    }
+
+    if NETWORK_MARKERS.iter().any(|m| output_lower.contains(m)) {
         return Some(SandboxViolation {
             kind: ViolationKind::NetworkBlocked,
             summary: "Command attempted network access blocked by sandbox policy.".to_string(),
@@ -142,7 +166,7 @@ pub fn classify_violation(
         });
     }
 
-    if PRIVILEGE_MARKERS.iter().any(|m| output.contains(m)) {
+    if PRIVILEGE_MARKERS.iter().any(|m| output_lower.contains(m)) {
         return Some(SandboxViolation {
             kind: ViolationKind::PrivilegeDenied,
             summary: "Command was denied elevated privileges or protected path access."
@@ -154,7 +178,7 @@ pub fn classify_violation(
         });
     }
 
-    if FILESYSTEM_MARKERS.iter().any(|m| output.contains(m)) {
+    if FILESYSTEM_MARKERS.iter().any(|m| output_lower.contains(m)) {
         return Some(SandboxViolation {
             kind: ViolationKind::FilesystemDenied,
             summary: "Command attempted a write or access blocked by filesystem sandbox rules."

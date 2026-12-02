@@ -17,7 +17,9 @@ const MAX_HEADER_BYTES: usize = 16 * 1024;
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const QUEUE_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+const OVERLOAD_WRITE_TIMEOUT: Duration = Duration::from_secs(1);
 const MAX_QUEUED_CONN_TASKS: usize = 256;
+const MAX_OVERLOAD_RESPONSE_TASKS: usize = 32;
 const MAX_BLOCKED_RECORDED: usize = 64;
 
 /// Optional IP validation callback injected by higher layers (e.g., `mehh_ai::http_safety`).
@@ -40,6 +42,7 @@ fn is_public_ipv4(ip: Ipv4Addr) -> bool {
     let o = ip.octets();
     let is_cgnat = o[0] == 100 && (o[1] & 0xC0) == 64;
     let is_this_net = o[0] == 0;
+    let is_ietf_protocol = o[0] == 192 && o[1] == 0 && o[2] == 0;
     let is_benchmark = o[0] == 198 && (o[1] == 18 || o[1] == 19);
     let is_reserved = o[0] >= 240;
     !(ip.is_private()
@@ -51,6 +54,7 @@ fn is_public_ipv4(ip: Ipv4Addr) -> bool {
         || ip.is_documentation()
         || is_cgnat
         || is_this_net
+        || is_ietf_protocol
         || is_benchmark
         || is_reserved)
 }
@@ -59,13 +63,25 @@ fn is_public_ipv6(ip: Ipv6Addr) -> bool {
     let seg = ip.segments();
     let is_ula = (seg[0] & 0xfe00) == 0xfc00;
     let is_unicast_link_local = (seg[0] & 0xffc0) == 0xfe80;
+    let is_site_local = (seg[0] & 0xffc0) == 0xfec0;
     let is_doc = seg[0] == 0x2001 && seg[1] == 0x0db8;
+    let is_v4_compat = seg[0..6] == [0, 0, 0, 0, 0, 0];
+    let is_v4_translated = seg[0..4] == [0, 0, 0, 0] && seg[4] == 0xffff && seg[5] == 0;
+    let is_nat64 = seg[0] == 0x0064 && seg[1] == 0xff9b && (seg[2..6] == [0, 0, 0, 0] || seg[2] == 0x0001);
+    let is_6to4 = seg[0] == 0x2002;
+    let is_teredo = seg[0] == 0x2001 && seg[1] == 0x0000;
     !(ip.is_loopback()
         || ip.is_unspecified()
         || ip.is_multicast()
         || is_ula
         || is_unicast_link_local
-        || is_doc)
+        || is_site_local
+        || is_doc
+        || is_v4_compat
+        || is_v4_translated
+        || is_nat64
+        || is_6to4
+        || is_teredo)
 }
 
 #[derive(Clone)]
@@ -93,30 +109,53 @@ impl Default for ProxyPolicy {
 pub struct SandboxNetworkProxy {
     bind_addr: Option<SocketAddr>,
     uds_path: Option<PathBuf>,
+    owned_uds_dir: Option<PathBuf>,
     blocked: Arc<Mutex<VecDeque<BlockedNetworkAttempt>>>,
     shutdown_tx: watch::Sender<bool>,
     accept_task: Option<JoinHandle<()>>,
+}
+
+async fn wait_for_shutdown(rx: &mut watch::Receiver<bool>) {
+    if *rx.borrow_and_update() {
+        return;
+    }
+    while rx.changed().await.is_ok() {
+        if *rx.borrow() {
+            return;
+        }
+    }
 }
 
 fn spawn_accepted_conn<S>(
     mut stream: S,
     sem: &Arc<Semaphore>,
     task_cap: &Arc<Semaphore>,
+    overload_cap: &Arc<Semaphore>,
     policy: &Arc<ProxyPolicy>,
     blocked: &Arc<Mutex<VecDeque<BlockedNetworkAttempt>>>,
+    mut shutdown_rx: watch::Receiver<bool>,
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let Ok(cap_permit) = Arc::clone(task_cap).try_acquire_owned() else {
-        tokio::spawn(async move {
-            write_http_error(
-                &mut stream,
-                "503 Service Unavailable",
-                None,
-                "Sandbox proxy overloaded",
-            )
-            .await;
-        });
+        if let Ok(ov_permit) = Arc::clone(overload_cap).try_acquire_owned() {
+            tokio::spawn(async move {
+                let _ov_permit = ov_permit;
+                tokio::select! {
+                    biased;
+                    _ = wait_for_shutdown(&mut shutdown_rx) => {}
+                    _ = tokio::time::timeout(
+                        OVERLOAD_WRITE_TIMEOUT,
+                        write_http_error(
+                            &mut stream,
+                            "503 Service Unavailable",
+                            None,
+                            "Sandbox proxy overloaded",
+                        ),
+                    ) => {}
+                }
+            });
+        }
         return;
     };
     let sem = Arc::clone(sem);
@@ -124,19 +163,37 @@ fn spawn_accepted_conn<S>(
     let b = Arc::clone(blocked);
     tokio::spawn(async move {
         let _cap_permit = cap_permit;
-        let Ok(Ok(permit)) = tokio::time::timeout(QUEUE_WAIT_TIMEOUT, sem.acquire_owned()).await
-        else {
-            write_http_error(
-                &mut stream,
-                "503 Service Unavailable",
-                None,
-                "Sandbox proxy busy waiting for connection slot",
-            )
-            .await;
+        if *shutdown_rx.borrow() {
             return;
+        }
+        let permit = tokio::select! {
+            biased;
+            _ = wait_for_shutdown(&mut shutdown_rx) => return,
+            res = tokio::time::timeout(QUEUE_WAIT_TIMEOUT, sem.acquire_owned()) => {
+                match res {
+                    Ok(Ok(permit)) => permit,
+                    _ => {
+                        let _ = tokio::time::timeout(
+                            OVERLOAD_WRITE_TIMEOUT,
+                            write_http_error(
+                                &mut stream,
+                                "503 Service Unavailable",
+                                None,
+                                "Sandbox proxy busy waiting for connection slot",
+                            ),
+                        )
+                        .await;
+                        return;
+                    }
+                }
+            }
         };
         let _permit = permit;
-        let _ = handle_proxy_conn(stream, &p, &b).await;
+        tokio::select! {
+            biased;
+            _ = wait_for_shutdown(&mut shutdown_rx) => {},
+            _ = handle_proxy_conn(stream, &p, &b) => {},
+        }
     });
 }
 
@@ -154,6 +211,7 @@ impl SandboxNetworkProxy {
         let max_conns = policy.max_concurrent_conns.max(1);
         let sem = Arc::new(Semaphore::new(max_conns));
         let task_cap = Arc::new(Semaphore::new(MAX_QUEUED_CONN_TASKS.max(max_conns)));
+        let overload_cap = Arc::new(Semaphore::new(MAX_OVERLOAD_RESPONSE_TASKS));
         let policy = Arc::new(policy);
         let blocked_clone = Arc::clone(&blocked);
 
@@ -169,7 +227,7 @@ impl SandboxNetworkProxy {
                         let Ok((stream, _peer)) = accept_res else {
                             break;
                         };
-                        spawn_accepted_conn(stream, &sem, &task_cap, &policy, &blocked_clone);
+                        spawn_accepted_conn(stream, &sem, &task_cap, &overload_cap, &policy, &blocked_clone, shutdown_rx.clone());
                     }
                 }
             }
@@ -178,15 +236,79 @@ impl SandboxNetworkProxy {
         Ok(Self {
             bind_addr: Some(addr),
             uds_path: None,
+            owned_uds_dir: None,
             blocked,
             shutdown_tx,
             accept_task: Some(task),
         })
     }
 
+    /// Starts an HTTP/HTTPS proxy listening inside an atomic private `0o700` directory.
+    #[cfg(unix)]
+    pub async fn start_unix_private(
+        policy: ProxyPolicy,
+        prefix: &str,
+    ) -> Result<Self, SandboxError> {
+        use std::collections::hash_map::RandomState;
+        use std::hash::{BuildHasher, Hasher};
+        use std::os::unix::fs::DirBuilderExt;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let safe_prefix: String = prefix
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .collect();
+        let label = if safe_prefix.is_empty() {
+            "mehh-sb"
+        } else {
+            &safe_prefix
+        };
+        let pid = std::process::id();
+        let temp_root = std::env::temp_dir();
+        let mut dir = None;
+        for _ in 0..16 {
+            let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+            let nonce = RandomState::new().build_hasher().finish();
+            let candidate = temp_root.join(format!("{label}-{pid}-{seq}-{nonce:016x}"));
+            match std::fs::DirBuilder::new().mode(0o700).create(&candidate) {
+                Ok(()) => {
+                    dir = Some(candidate);
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => {
+                    return Err(SandboxError::proxy_failed(format!(
+                        "failed to create private proxy socket dir: {e}"
+                    )));
+                }
+            }
+        }
+        let dir = dir.ok_or_else(|| {
+            SandboxError::proxy_failed("exhausted attempts creating private proxy socket dir")
+        })?;
+        let socket_path = dir.join("proxy.sock");
+        match Self::start_unix_with_owned_dir(policy, socket_path, Some(dir.clone())).await {
+            Ok(proxy) => Ok(proxy),
+            Err(err) => {
+                let _ = std::fs::remove_dir_all(&dir);
+                Err(err)
+            }
+        }
+    }
+
     /// Starts an HTTP/HTTPS proxy listening on a private Unix domain socket (`0o600`).
     #[cfg(unix)]
     pub async fn start_unix(policy: ProxyPolicy, socket_path: PathBuf) -> Result<Self, SandboxError> {
+        Self::start_unix_with_owned_dir(policy, socket_path, None).await
+    }
+
+    #[cfg(unix)]
+    async fn start_unix_with_owned_dir(
+        policy: ProxyPolicy,
+        socket_path: PathBuf,
+        owned_uds_dir: Option<PathBuf>,
+    ) -> Result<Self, SandboxError> {
         use std::os::unix::fs::PermissionsExt;
 
         if let Some(parent) = socket_path.parent() {
@@ -207,6 +329,7 @@ impl SandboxNetworkProxy {
         let max_conns = policy.max_concurrent_conns.max(1);
         let sem = Arc::new(Semaphore::new(max_conns));
         let task_cap = Arc::new(Semaphore::new(MAX_QUEUED_CONN_TASKS.max(max_conns)));
+        let overload_cap = Arc::new(Semaphore::new(MAX_OVERLOAD_RESPONSE_TASKS));
         let policy = Arc::new(policy);
         let blocked_clone = Arc::clone(&blocked);
 
@@ -222,7 +345,7 @@ impl SandboxNetworkProxy {
                         let Ok((stream, _peer)) = accept_res else {
                             break;
                         };
-                        spawn_accepted_conn(stream, &sem, &task_cap, &policy, &blocked_clone);
+                        spawn_accepted_conn(stream, &sem, &task_cap, &overload_cap, &policy, &blocked_clone, shutdown_rx.clone());
                     }
                 }
             }
@@ -231,6 +354,7 @@ impl SandboxNetworkProxy {
         Ok(Self {
             bind_addr: None,
             uds_path: Some(socket_path),
+            owned_uds_dir,
             blocked,
             shutdown_tx,
             accept_task: Some(task),
@@ -254,15 +378,17 @@ impl SandboxNetworkProxy {
         let Some(url) = self.proxy_url() else {
             return Vec::new();
         };
+        // Emit lowercase before uppercase so Windows case-insensitive env blocks retain uppercase
+        // `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY` for MSYS2/POSIX tools while POSIX keeps both.
         vec![
-            ("HTTP_PROXY".to_string(), url.clone()),
-            ("HTTPS_PROXY".to_string(), url.clone()),
-            ("ALL_PROXY".to_string(), url.clone()),
             ("http_proxy".to_string(), url.clone()),
             ("https_proxy".to_string(), url.clone()),
-            ("all_proxy".to_string(), url),
-            ("NO_PROXY".to_string(), String::new()),
+            ("all_proxy".to_string(), url.clone()),
             ("no_proxy".to_string(), String::new()),
+            ("HTTP_PROXY".to_string(), url.clone()),
+            ("HTTPS_PROXY".to_string(), url.clone()),
+            ("ALL_PROXY".to_string(), url),
+            ("NO_PROXY".to_string(), String::new()),
             ("MEHH_SANDBOX_PROXY".to_string(), "1".to_string()),
         ]
     }
@@ -295,6 +421,9 @@ impl SandboxNetworkProxy {
         }
         if let Some(ref uds) = self.uds_path {
             let _ = std::fs::remove_file(uds);
+        }
+        if let Some(dir) = self.owned_uds_dir.take() {
+            let _ = std::fs::remove_dir_all(dir);
         }
     }
 }
@@ -581,25 +710,46 @@ async fn read_header_lines<R: AsyncRead + Unpin>(
     reader: &mut BufReader<R>,
 ) -> Result<Vec<String>, &'static str> {
     let mut lines = Vec::new();
+    let mut current = Vec::new();
     let mut total_bytes = 0usize;
+    let deadline = tokio::time::Instant::now() + HEADER_READ_TIMEOUT;
+
     loop {
-        let mut line = String::new();
-        let n = tokio::time::timeout(HEADER_READ_TIMEOUT, reader.read_line(&mut line))
+        let chunk = tokio::time::timeout_at(deadline, reader.fill_buf())
             .await
             .map_err(|_| "Proxy header timeout")?
             .map_err(|_| "Proxy read error")?;
-        if n == 0 {
+        if chunk.is_empty() {
             return Err("Client closed connection before headers completed");
         }
-        total_bytes += n;
-        if total_bytes > MAX_HEADER_BYTES {
-            return Err("Proxy request headers too large");
+        if let Some(nl_idx) = chunk.iter().position(|&b| b == b'\n') {
+            let take = nl_idx + 1;
+            total_bytes = total_bytes.saturating_add(take);
+            if total_bytes > MAX_HEADER_BYTES {
+                reader.consume(take);
+                return Err("Proxy request headers too large");
+            }
+            current.extend_from_slice(&chunk[..nl_idx]);
+            reader.consume(take);
+            if current.last() == Some(&b'\r') {
+                current.pop();
+            }
+            if current.is_empty() {
+                break;
+            }
+            let line = String::from_utf8(std::mem::take(&mut current))
+                .map_err(|_| "Proxy header contains invalid UTF-8")?;
+            lines.push(line);
+        } else {
+            let len = chunk.len();
+            total_bytes = total_bytes.saturating_add(len);
+            if total_bytes > MAX_HEADER_BYTES {
+                reader.consume(len);
+                return Err("Proxy request headers too large");
+            }
+            current.extend_from_slice(chunk);
+            reader.consume(len);
         }
-        let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
-        if trimmed.is_empty() {
-            break;
-        }
-        lines.push(trimmed.to_string());
     }
     Ok(lines)
 }

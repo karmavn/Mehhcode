@@ -28,14 +28,9 @@ fn resolve_link_target(link_path: &Path, target: &Path) -> PathBuf {
 }
 
 /// Resolve the final component of `path` so writing through a symlink updates
-/// its target instead of replacing the link.
-pub async fn resolve_write_target(path: &Path) -> PathBuf {
-    // Renaming onto a symlink replaces the link itself. Resolve the final
-    // component so editing a symlinked file still updates its target. A
-    // dangling link cannot be canonicalized, so read its raw target and keep
-    // following: a chain of dangling links would otherwise rename onto the
-    // intermediate link instead of the final target. Cap the walk so a
-    // symlink cycle cannot hang the write.
+/// its target instead of replacing the link. Errors if resolution exceeds 40 hops
+/// (e.g., symlink cycle).
+pub async fn resolve_write_target_checked(path: &Path) -> Result<PathBuf, String> {
     let mut current = path.to_path_buf();
     for _ in 0..40 {
         let is_symlink = tokio::fs::symlink_metadata(&current)
@@ -43,17 +38,28 @@ pub async fn resolve_write_target(path: &Path) -> PathBuf {
             .map(|meta| meta.file_type().is_symlink())
             .unwrap_or(false);
         if !is_symlink {
-            return current;
+            return Ok(current);
         }
         match tokio::fs::canonicalize(&current).await {
-            Ok(target) => return target,
+            Ok(target) => return Ok(target),
             Err(_) => match tokio::fs::read_link(&current).await {
                 Ok(target) => current = resolve_link_target(&current, &target),
-                Err(_) => return current,
+                Err(_) => return Ok(current),
             },
         }
     }
-    current
+    Err(format!(
+        "Too many levels of symbolic links resolving {}",
+        path.display()
+    ))
+}
+
+/// Resolve the final component of `path` so writing through a symlink updates
+/// its target instead of replacing the link.
+pub async fn resolve_write_target(path: &Path) -> PathBuf {
+    resolve_write_target_checked(path)
+        .await
+        .unwrap_or_else(|_| path.to_path_buf())
 }
 
 /// Target approved by the security inspector for this tool call, or the
@@ -106,7 +112,18 @@ pub async fn atomic_write_checked(
     expected_target: &Path,
     bytes: &[u8],
 ) -> Result<(), String> {
-    atomic_write_inner(path, Some(expected_target), bytes).await
+    atomic_write_inner(path, Some(expected_target), bytes, None).await
+}
+
+/// Same as [`atomic_write_checked`], optionally applying explicit file permissions
+/// (e.g. preserving source permissions on cross-path moves or rollbacks).
+pub(crate) async fn atomic_write_checked_with_permissions(
+    path: &Path,
+    expected_target: &Path,
+    bytes: &[u8],
+    explicit_permissions: Option<std::fs::Permissions>,
+) -> Result<(), String> {
+    atomic_write_inner(path, Some(expected_target), bytes, explicit_permissions).await
 }
 
 pub(crate) fn targets_match(current: &Path, expected: &Path) -> bool {
@@ -167,8 +184,9 @@ async fn atomic_write_inner(
     requested: &Path,
     expected_target: Option<&Path>,
     bytes: &[u8],
+    explicit_permissions: Option<std::fs::Permissions>,
 ) -> Result<(), String> {
-    let resolved = resolve_write_target(requested).await;
+    let resolved = resolve_write_target_checked(requested).await?;
     if let Some(expected) = expected_target {
         if !targets_match(&resolved, expected) {
             return Err(format!(
@@ -180,10 +198,13 @@ async fn atomic_write_inner(
     let path = resolved.as_path();
     let temp_path = temp_artifact_path(path, "mehh-tmp")?;
 
-    let permissions = match tokio::fs::metadata(path).await {
-        Ok(meta) => Some(meta.permissions()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => return Err(format!("Failed to stat {}: {}", path.display(), e)),
+    let permissions = match explicit_permissions {
+        Some(perms) => Some(perms),
+        None => match tokio::fs::metadata(path).await {
+            Ok(meta) => Some(meta.permissions()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(format!("Failed to stat {}: {}", path.display(), e)),
+        },
     };
 
     let write_result = async {
@@ -194,7 +215,7 @@ async fn atomic_write_inner(
                 .map_err(|e| format!("Failed to copy permissions: {e}"))?;
         }
         if let Some(expected) = expected_target {
-            let current = resolve_write_target(requested).await;
+            let current = resolve_write_target_checked(requested).await?;
             if !targets_match(&current, expected) {
                 return Err(format!(
                     "Refusing to write {}: target changed since it was inspected",
@@ -320,6 +341,7 @@ pub(crate) enum RollbackStep {
         req: PathBuf,
         expected_target: PathBuf,
         bytes: Vec<u8>,
+        permissions: Option<std::fs::Permissions>,
     },
     RemoveCreatedFile {
         req: PathBuf,
@@ -405,21 +427,26 @@ pub(crate) async fn run_rollback(steps: Vec<RollbackStep>) -> Option<String> {
                 req,
                 expected_target,
                 bytes,
-            } => atomic_write_checked(&req, &expected_target, &bytes).await,
+                permissions,
+            } => {
+                atomic_write_checked_with_permissions(&req, &expected_target, &bytes, permissions)
+                    .await
+            }
             RollbackStep::RemoveCreatedFile {
                 req,
                 expected_target,
             } => {
-                let current = resolve_write_target(&req).await;
-                if targets_match(&current, &expected_target) {
-                    tokio::fs::remove_file(&current)
-                        .await
-                        .map_err(|e| format!("Failed to remove {}: {e}", current.display()))
-                } else {
-                    Err(format!(
+                match resolve_write_target_checked(&req).await {
+                    Ok(current) if targets_match(&current, &expected_target) => {
+                        tokio::fs::remove_file(&current)
+                            .await
+                            .map_err(|e| format!("Failed to remove {}: {e}", current.display()))
+                    }
+                    Ok(_) => Err(format!(
                         "Refusing to remove {} during rollback: target changed",
                         req.display()
-                    ))
+                    )),
+                    Err(e) => Err(e),
                 }
             }
             RollbackStep::CaseRenameBack {
@@ -771,6 +798,61 @@ mod tests {
             let mut clear = new_perms;
             clear.set_readonly(false);
             std::fs::set_permissions(&to, clear).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn resolve_write_target_checked_rejects_symlink_loops() {
+        let dir = crate::TempTestDir::new("fs_symlink_loop");
+        let a = dir.path().join("a");
+        let b = dir.path().join("b");
+        #[cfg(unix)]
+        let r = std::os::unix::fs::symlink(&b, &a).and_then(|_| std::os::unix::fs::symlink(&a, &b));
+        #[cfg(windows)]
+        let r = std::os::windows::fs::symlink_file(&b, &a)
+            .and_then(|_| std::os::windows::fs::symlink_file(&a, &b));
+        #[cfg(not(any(unix, windows)))]
+        let r: std::io::Result<()> = Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "u"));
+        if r.is_err() {
+            return;
+        }
+        let err = resolve_write_target_checked(&a).await.unwrap_err();
+        assert!(err.to_lowercase().contains("symlink") || err.to_lowercase().contains("symbolic link"), "got: {err}");
+    }
+
+    #[tokio::test]
+    async fn atomic_write_checked_with_permissions_and_rollback_preserve_readonly() {
+        let dir = crate::TempTestDir::new("fs_perms_rollback");
+        let target = dir.path().join("dst.txt");
+        let ro_seed = dir.path().join("seed.txt");
+        std::fs::write(&ro_seed, b"seed").unwrap();
+        let mut ro_perms = std::fs::metadata(&ro_seed).unwrap().permissions();
+        ro_perms.set_readonly(true);
+
+        let expected = resolve_write_target_checked(&target).await.unwrap();
+        atomic_write_checked_with_permissions(&target, &expected, b"moved", Some(ro_perms.clone()))
+            .await
+            .unwrap();
+        assert!(std::fs::metadata(&target).unwrap().permissions().readonly());
+
+        let rb_file = dir.path().join("rb.txt");
+        let rb_exp = resolve_write_target_checked(&rb_file).await.unwrap();
+        assert!(run_rollback(vec![RollbackStep::RestoreFile {
+            req: rb_file.clone(),
+            expected_target: rb_exp,
+            bytes: b"restored".to_vec(),
+            permissions: Some(ro_perms),
+        }])
+        .await
+        .is_none());
+        assert_eq!(std::fs::read(&rb_file).unwrap(), b"restored");
+        assert!(std::fs::metadata(&rb_file).unwrap().permissions().readonly());
+
+        #[allow(clippy::permissions_set_readonly_false)]
+        for p in [&target, &rb_file] {
+            let mut clear = std::fs::metadata(p).unwrap().permissions();
+            clear.set_readonly(false);
+            std::fs::set_permissions(p, clear).unwrap();
         }
     }
 }

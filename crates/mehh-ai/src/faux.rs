@@ -23,7 +23,7 @@ pub struct RecordedRequest {
 
 #[derive(Default)]
 struct FauxState {
-    responses: Vec<FauxResponse>,
+    responses: std::collections::VecDeque<FauxResponse>,
     requests: Vec<RecordedRequest>,
 }
 
@@ -47,7 +47,7 @@ impl FauxProvider {
 
     pub fn add_response(&self, message: AssistantMessage) {
         let mut state = crate::lock_recover(&self.inner);
-        state.responses.push(FauxResponse::Message(message));
+        state.responses.push_back(FauxResponse::Message(message));
     }
 
     pub fn add_handler(
@@ -55,7 +55,7 @@ impl FauxProvider {
         handler: impl Fn(&Model, &Context, &StreamOptions) -> AssistantMessage + Send + Sync + 'static,
     ) {
         let mut state = crate::lock_recover(&self.inner);
-        state.responses.push(FauxResponse::Handler(Box::new(handler)));
+        state.responses.push_back(FauxResponse::Handler(Box::new(handler)));
     }
 
     pub fn recorded_requests(&self) -> Vec<RecordedRequest> {
@@ -70,7 +70,6 @@ impl FauxProvider {
     }
 }
 
-#[async_trait::async_trait]
 impl LlmProvider for FauxProvider {
     fn stream(
         &self,
@@ -102,11 +101,7 @@ impl LlmProvider for FauxProvider {
                 context: context.clone(),
                 options: options.clone(),
             });
-            if !state.responses.is_empty() {
-                Some(state.responses.remove(0))
-            } else {
-                None
-            }
+            state.responses.pop_front()
         };
         let message = match response_opt {
             Some(FauxResponse::Message(msg)) => msg,
@@ -134,13 +129,17 @@ impl LlmProvider for FauxProvider {
         for (index, block) in message.content.iter().enumerate() {
             match block {
                 AssistantContentBlock::Text(t) => {
+                    partial.content.push(AssistantContentBlock::Text(TextContent {
+                        text: String::new(),
+                        text_signature: t.text_signature.clone(),
+                    }));
                     events.push(AssistantMessageEvent::TextStart {
                         content_index: index,
                         partial: partial.clone(),
                     });
-                    partial
-                        .content
-                        .push(AssistantContentBlock::Text(t.clone()));
+                    if let Some(AssistantContentBlock::Text(slot)) = partial.content.get_mut(index) {
+                        slot.text = t.text.clone();
+                    }
                     events.push(AssistantMessageEvent::TextDelta {
                         content_index: index,
                         delta: t.text.clone(),
@@ -153,13 +152,20 @@ impl LlmProvider for FauxProvider {
                     });
                 }
                 AssistantContentBlock::Thinking(th) => {
+                    partial.content.push(AssistantContentBlock::Thinking(
+                        crate::types::ThinkingContent {
+                            thinking: String::new(),
+                            thinking_signature: th.thinking_signature.clone(),
+                            redacted: th.redacted,
+                        },
+                    ));
                     events.push(AssistantMessageEvent::ThinkingStart {
                         content_index: index,
                         partial: partial.clone(),
                     });
-                    partial
-                        .content
-                        .push(AssistantContentBlock::Thinking(th.clone()));
+                    if let Some(AssistantContentBlock::Thinking(slot)) = partial.content.get_mut(index) {
+                        slot.thinking = th.thinking.clone();
+                    }
                     events.push(AssistantMessageEvent::ThinkingDelta {
                         content_index: index,
                         delta: th.thinking.clone(),
@@ -172,13 +178,21 @@ impl LlmProvider for FauxProvider {
                     });
                 }
                 AssistantContentBlock::ToolCall(tc) => {
+                    partial.content.push(AssistantContentBlock::ToolCall(ToolCall {
+                        id: tc.id.clone(),
+                        name: tc.name.clone(),
+                        arguments: serde_json::Map::new(),
+                        arguments_error: None,
+                        thought_signature: tc.thought_signature.clone(),
+                    }));
                     events.push(AssistantMessageEvent::ToolCallStart {
                         content_index: index,
                         partial: partial.clone(),
                     });
-                    partial
-                        .content
-                        .push(AssistantContentBlock::ToolCall(tc.clone()));
+                    if let Some(AssistantContentBlock::ToolCall(slot)) = partial.content.get_mut(index) {
+                        slot.arguments = tc.arguments.clone();
+                        slot.arguments_error = tc.arguments_error.clone();
+                    }
                     let delta = serde_json::to_string(&tc.arguments).unwrap_or_default();
                     events.push(AssistantMessageEvent::ToolCallDelta {
                         content_index: index,
@@ -216,6 +230,14 @@ impl LlmProvider for FauxProvider {
                     if let Ok(handle) = tokio::runtime::Handle::try_current() {
                         handle.spawn(async move {
                             let _ = sender.send_batch(rest).await;
+                        });
+                    } else {
+                        std::thread::spawn(move || {
+                            for pending in rest {
+                                if !sender.blocking_send(pending) {
+                                    break;
+                                }
+                            }
                         });
                     }
                 }
@@ -403,5 +425,41 @@ mod tests {
         );
         let msg = stream.collect_final_message().await.unwrap();
         assert_eq!(msg.text_content(), "requests=1");
+    }
+
+    #[tokio::test]
+    async fn faux_provider_emits_empty_block_on_start_events_and_overflows_full_channel_without_dropping() {
+        let blocks: Vec<AssistantContentBlock> = (0..400)
+            .map(|i| AssistantContentBlock::Text(TextContent {
+                text: format!("block-{i}"),
+                text_signature: None,
+            }))
+            .collect();
+        let mut msg = faux_assistant_message("");
+        msg.content = blocks;
+        let provider = FauxProvider::with_responses(vec![msg]);
+        let mut stream = provider.stream(
+            &faux_model(),
+            &Context::default(),
+            &StreamOptions::default(),
+            CancellationToken::new(),
+        );
+        let mut saw_text_start_empty = false;
+        let mut done_seen = false;
+        while let Some(ev) = stream.next().await {
+            match ev {
+                AssistantMessageEvent::TextStart { content_index: 0, partial } => {
+                    if let Some(AssistantContentBlock::Text(t)) = partial.content.first() {
+                        saw_text_start_empty = t.text.is_empty();
+                    }
+                }
+                AssistantMessageEvent::Done { .. } => {
+                    done_seen = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_text_start_empty, "TextStart partial must contain empty placeholder text before TextDelta");
+        assert!(done_seen, "400 blocks (>1024 events) must not drop trailing Done event");
     }
 }

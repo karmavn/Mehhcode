@@ -57,14 +57,12 @@ pub fn normalize_crossterm_key(event: KeyEvent) -> Option<String> {
             }
         }
         KeyCode::Enter => Some(make_mod_str("enter", true)),
-        KeyCode::Tab => {
-            if has_shift {
-                Some("backtab".to_string())
-            } else {
-                Some(make_mod_str("tab", false))
-            }
-        }
-        KeyCode::BackTab => Some("backtab".to_string()),
+        KeyCode::Tab => Some(if has_shift {
+            make_mod_str("backtab", false)
+        } else {
+            make_mod_str("tab", false)
+        }),
+        KeyCode::BackTab => Some(make_mod_str("backtab", false)),
         KeyCode::Esc => Some(make_mod_str("escape", true)),
         KeyCode::Backspace => Some(make_mod_str("backspace", true)),
         KeyCode::Delete => Some(make_mod_str("delete", true)),
@@ -93,7 +91,12 @@ fn canonicalize_key_spec(spec: &str) -> (u8, Option<BTreeSet<String>>, Cow<'_, s
     if spec == " " {
         return (0, None, Cow::Borrowed(" "));
     }
-    let trimmed = spec.trim();
+    let trimmed_start = spec.trim_start();
+    let trimmed = if trimmed_start.ends_with("+ ") && !spec.ends_with("  ") {
+        trimmed_start
+    } else {
+        trimmed_start.trim_end()
+    };
     if trimmed.is_empty() {
         return (0, None, Cow::Borrowed(""));
     }
@@ -143,7 +146,7 @@ fn canonicalize_key_spec(spec: &str) -> (u8, Option<BTreeSet<String>>, Cow<'_, s
         Cow::Borrowed("escape")
     } else if raw_base.eq_ignore_ascii_case("return") {
         Cow::Borrowed("enter")
-    } else if raw_base.eq_ignore_ascii_case("space") {
+    } else if raw_base.eq_ignore_ascii_case("space") || raw_base == " " {
         Cow::Borrowed(" ")
     } else if raw_base.eq_ignore_ascii_case("plus") {
         Cow::Borrowed("+")
@@ -154,7 +157,7 @@ fn canonicalize_key_spec(spec: &str) -> (u8, Option<BTreeSet<String>>, Cow<'_, s
         Cow::Borrowed("pageup")
     } else if raw_base.eq_ignore_ascii_case("page_down") {
         Cow::Borrowed("pagedown")
-    } else if mod_mask != 0 || extra_mods.is_some() {
+    } else if mod_mask != 0 || extra_mods.is_some() || raw_base.len() > 1 {
         if raw_base.bytes().any(|b| b.is_ascii_uppercase()) {
             Cow::Owned(raw_base.to_ascii_lowercase())
         } else {
@@ -170,7 +173,7 @@ fn canonicalize_key_spec(spec: &str) -> (u8, Option<BTreeSet<String>>, Cow<'_, s
 /// Check if a key string matches a binding pattern, accounting for aliases
 /// and modifier ordering.
 pub fn matches_key(key: &str, pattern: &str) -> bool {
-    if key.eq_ignore_ascii_case(pattern) {
+    if key == pattern {
         return true;
     }
 
@@ -209,9 +212,10 @@ pub enum TuiAction {
     ScrollUp,
     ScrollDown,
     ScrollBottom,
+    ToggleThinking,
 }
 
-const ALL_TUI_ACTIONS: [TuiAction; 27] = [
+const ALL_TUI_ACTIONS: [TuiAction; 28] = [
     TuiAction::CursorLeft,
     TuiAction::CursorRight,
     TuiAction::CursorUp,
@@ -239,9 +243,10 @@ const ALL_TUI_ACTIONS: [TuiAction; 27] = [
     TuiAction::ScrollUp,
     TuiAction::ScrollDown,
     TuiAction::ScrollBottom,
+    TuiAction::ToggleThinking,
 ];
 
-const _: () = assert!((TuiAction::ScrollBottom as u32) < 32);
+const _: () = assert!((TuiAction::ToggleThinking as u32) < 32);
 
 impl TuiAction {
     #[inline]
@@ -369,6 +374,7 @@ impl Keybindings {
             TuiAction::ScrollBottom,
             vec!["ctrl+end".into(), "shift+end".into()],
         );
+        map.insert(TuiAction::ToggleThinking, vec!["ctrl+t".into()]);
 
         let compiled = map
             .iter()
@@ -397,7 +403,7 @@ impl Keybindings {
         let Some(entries) = self.compiled.get(&action) else {
             return false;
         };
-        if entries.iter().any(|b| key.eq_ignore_ascii_case(&b.raw)) {
+        if entries.iter().any(|b| key == b.raw) {
             return true;
         }
         let (k_mask, k_extra, k_base) = canonicalize_key_spec(key);
@@ -414,8 +420,7 @@ impl Keybindings {
                 continue;
             };
             let hit = entries.iter().any(|b| {
-                key.eq_ignore_ascii_case(&b.raw)
-                    || (k_mask == b.mod_mask && k_extra == b.extra_mods && k_base == b.base)
+                key == b.raw || (k_mask == b.mod_mask && k_extra == b.extra_mods && k_base == b.base)
             });
             if hit {
                 mask |= action.bit();
@@ -672,6 +677,34 @@ mod tests {
         kb.bind(TuiAction::Submit, "ctrl+x");
         kb.set_bindings(TuiAction::Interrupt, vec!["k".into(), "ctrl+shift+q".into()]);
         assert_parity(&kb);
+
+        // Single-char case sensitivity, BackTab modifiers, and trailing space in `ctrl+ `
+        assert!(!matches_key("A", "a"));
+        assert!(!kb.matches("K", TuiAction::Interrupt));
+        assert!(matches_key("ctrl+ ", "ctrl+space"));
+        let ctrl_shift_tab = KeyEvent::new(
+            KeyCode::Tab,
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        );
+        assert_eq!(
+            normalize_crossterm_key(ctrl_shift_tab),
+            Some("ctrl+backtab".to_string())
+        );
+        let alt_backtab = KeyEvent::new(KeyCode::BackTab, KeyModifiers::ALT);
+        assert_eq!(
+            normalize_crossterm_key(alt_backtab),
+            Some("alt+backtab".to_string())
+        );
+    }
+
+    #[test]
+    fn toggle_thinking_action_has_default_and_rebind() {
+        let mut kb = Keybindings::default_bindings();
+        assert!(kb.matches("ctrl+t", TuiAction::ToggleThinking));
+        assert!(ALL_TUI_ACTIONS.contains(&TuiAction::ToggleThinking));
+        kb.set_bindings(TuiAction::ToggleThinking, vec!["alt+t".into()]);
+        assert!(!kb.matches("ctrl+t", TuiAction::ToggleThinking));
+        assert!(kb.matches("alt+t", TuiAction::ToggleThinking));
     }
 }
 

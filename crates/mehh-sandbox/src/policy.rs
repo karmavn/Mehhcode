@@ -364,7 +364,23 @@ pub fn intersect_domain_allowlists(a: &[String], b: &[String]) -> Vec<String> {
     let mut out = Vec::new();
     for da in &norm_a {
         for db in &norm_b {
-            let narrowed = if domain_matches_pattern(da, db) {
+            let narrowed = if da == db {
+                Some(da)
+            } else if let (Some(sa), Some(sb)) = (da.strip_prefix("*."), db.strip_prefix("*.")) {
+                if sa.len() > sb.len()
+                    && sa.ends_with(sb)
+                    && sa.as_bytes()[sa.len() - sb.len() - 1] == b'.'
+                {
+                    Some(da)
+                } else if sb.len() > sa.len()
+                    && sb.ends_with(sa)
+                    && sb.as_bytes()[sb.len() - sa.len() - 1] == b'.'
+                {
+                    Some(db)
+                } else {
+                    None
+                }
+            } else if domain_matches_pattern(da, db) {
                 Some(da)
             } else if domain_matches_pattern(db, da) {
                 Some(db)

@@ -72,38 +72,10 @@ const MAX_OAUTH_ERROR_BYTES: usize = 16 * 1024;
 const MAX_OAUTH_DISCOVERY_DEPTH: u8 = 1;
 const MAX_OAUTH_AUTH_SERVERS: usize = 5;
 
-fn non_empty_env_os_from<F>(name: &str, mut get_var: F) -> Option<std::ffi::OsString>
-where
-    F: FnMut(&str) -> Option<std::ffi::OsString>,
-{
-    get_var(name).filter(|s| !s.to_string_lossy().trim().is_empty())
-}
-
-fn resolve_oauth_home_dir<F>(mut get_var: F, windows_precedence: bool) -> Option<PathBuf>
-where
-    F: FnMut(&str) -> Option<std::ffi::OsString>,
-{
-    let home = if windows_precedence {
-        non_empty_env_os_from("USERPROFILE", &mut get_var)
-            .or_else(|| non_empty_env_os_from("HOME", &mut get_var))
-            .or_else(|| {
-                let drive = non_empty_env_os_from("HOMEDRIVE", &mut get_var)?;
-                let path = non_empty_env_os_from("HOMEPATH", &mut get_var)?;
-                let mut combined = drive;
-                combined.push(path);
-                Some(combined)
-            })
-    } else {
-        non_empty_env_os_from("HOME", &mut get_var)
-            .or_else(|| non_empty_env_os_from("USERPROFILE", &mut get_var))
-    };
-    home.map(PathBuf::from)
-}
-
 /// Returns the standard default path for MCP authentication state: `~/.mehh/agent/mcp-auth.json`.
 /// Fails closed if neither `HOME` nor `USERPROFILE` is set to a non-empty path.
 pub fn default_mcp_auth_path() -> anyhow::Result<PathBuf> {
-    let home = resolve_oauth_home_dir(|k| std::env::var_os(k), cfg!(windows)).ok_or_else(|| {
+    let home = crate::config::user_home_dir().ok_or_else(|| {
         anyhow::anyhow!(
             "Cannot resolve MCP auth path: neither HOME nor USERPROFILE is set"
         )
@@ -137,6 +109,8 @@ use mehh_ai::http_safety::{
 
 static SHARED_OAUTH_HTTP_CLIENT: std::sync::OnceLock<reqwest::Client> =
     std::sync::OnceLock::new();
+static SHARED_OAUTH_PUBLIC_HTTP_CLIENT: std::sync::OnceLock<reqwest::Client> =
+    std::sync::OnceLock::new();
 
 /// Builds an HTTP client for OAuth requests with timeouts, no redirects and SSRF-safe DNS.
 /// Fails closed if the client cannot be built instead of falling back to an
@@ -152,6 +126,29 @@ pub fn oauth_http_client() -> anyhow::Result<reqwest::Client> {
     )
     .context("failed to build hardened OAuth HTTP client")?;
     let _ = SHARED_OAUTH_HTTP_CLIENT.set(client.clone());
+    Ok(client)
+}
+
+/// Builds an SSRF-hardened OAuth HTTP client scoped to `server_url`: loopback
+/// resolution is only permitted when `server_url` itself targets loopback.
+pub fn oauth_http_client_for_url(server_url: &str) -> anyhow::Result<reqwest::Client> {
+    let allow_local = reqwest::Url::parse(server_url)
+        .ok()
+        .and_then(|u| u.host_str().map(is_loopback_host))
+        .unwrap_or(false);
+    if allow_local {
+        return oauth_http_client();
+    }
+    if let Some(client) = SHARED_OAUTH_PUBLIC_HTTP_CLIENT.get() {
+        return Ok(client.clone());
+    }
+    let client = build_safe_http_client(
+        DnsPolicy::PublicOnly,
+        Duration::from_secs(15),
+        Some(OAUTH_HTTP_TIMEOUT),
+    )
+    .context("failed to build hardened public OAuth HTTP client")?;
+    let _ = SHARED_OAUTH_PUBLIC_HTTP_CLIENT.set(client.clone());
     Ok(client)
 }
 
@@ -205,10 +202,24 @@ async fn validate_oauth_target_dns(
     Ok(())
 }
 
-/// Validates an outbound OAuth URL (scheme, host literals, and DNS IPs when non-loopback).
+/// Validates an outbound public OAuth URL (scheme, host literals, and resolved DNS IPs).
+/// Rejects loopback, private, link-local, CGNAT, and reserved addresses.
 pub async fn validate_oauth_request_url(raw: &str) -> anyhow::Result<reqwest::Url> {
     let url = validate_oauth_url(raw)?;
-    let allow_local = url.host_str().is_some_and(is_loopback_host);
+    validate_oauth_target_dns(false, &url).await?;
+    Ok(url)
+}
+
+/// Validates an outbound OAuth URL in the context of a known parent `server_url`.
+/// Loopback targets are permitted only when `server_url` is itself a loopback host.
+pub async fn validate_oauth_request_url_for_server(
+    server_url: &str,
+    raw: &str,
+) -> anyhow::Result<reqwest::Url> {
+    let parent = reqwest::Url::parse(server_url)
+        .with_context(|| format!("Invalid parent MCP server URL '{server_url}'"))?;
+    let url = validate_oauth_url(raw)?;
+    let allow_local = parent.host_str().is_some_and(is_loopback_host);
     validate_oauth_target_dns(allow_local, &url).await?;
     Ok(url)
 }
@@ -390,7 +401,7 @@ fn percent_encoded_secret_forms(secret: &str) -> (String, String) {
 
 /// Redacts known request secrets (plain and percent-encoded), JSON credential
 /// keys, and bearer/sk- token shapes before an error body reaches a message.
-pub(crate) fn redact_oauth_error_body(body: &str, secrets: &[&str]) -> String {
+pub fn redact_oauth_error_body(body: &str, secrets: &[&str]) -> String {
     let mut redacted = body.to_string();
     for secret in secrets {
         if secret.is_empty() {
@@ -408,17 +419,39 @@ pub(crate) fn redact_oauth_error_body(body: &str, secrets: &[&str]) -> String {
     redact_secret_shaped_values(&redacted)
 }
 
+/// Guard returned by [`McpAuthStore::lock`] or [`McpAuthStore::lock_server`].
+pub enum McpStoreLockGuard {
+    File(#[allow(dead_code)] mehh_ai::oauth::FileLockGuard),
+    Memory(#[allow(dead_code)] tokio::sync::OwnedMutexGuard<()>),
+}
+
 /// Persistent store for MCP OAuth credentials keyed by a length-prefixed name plus URL.
 pub struct McpAuthStore {
     path: PathBuf,
     lock_path: PathBuf,
     process_lock: Arc<tokio::sync::Mutex<()>>,
+    server_ephemeral_locks: tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     entries: RwLock<HashMap<String, McpAuthEntry>>,
+    ephemeral: bool,
     #[cfg(test)]
     pub(crate) load_count: std::sync::atomic::AtomicUsize,
 }
 
 impl McpAuthStore {
+    /// Creates an in-memory-only store that never reads from or writes to disk.
+    pub fn ephemeral() -> Self {
+        Self {
+            path: PathBuf::new(),
+            lock_path: PathBuf::new(),
+            process_lock: Arc::new(tokio::sync::Mutex::new(())),
+            server_ephemeral_locks: tokio::sync::Mutex::new(HashMap::new()),
+            entries: RwLock::new(HashMap::new()),
+            ephemeral: true,
+            #[cfg(test)]
+            load_count: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
     /// Creates a store at `~/.mehh/agent/mcp-auth.json`, failing closed on missing HOME or corrupt JSON.
     pub fn try_new() -> anyhow::Result<Self> {
         Self::try_with_path(default_mcp_auth_path()?)
@@ -435,7 +468,9 @@ impl McpAuthStore {
             path,
             lock_path,
             process_lock,
+            server_ephemeral_locks: tokio::sync::Mutex::new(HashMap::new()),
             entries: RwLock::new(entries),
+            ephemeral: false,
             #[cfg(test)]
             load_count: std::sync::atomic::AtomicUsize::new(0),
         })
@@ -447,9 +482,48 @@ impl McpAuthStore {
         format!("{}:{}|{}", server_name.len(), server_name, server_url)
     }
 
-    /// Acquires an advisory file lock on `<path>.lock`.
-    pub async fn lock(&self) -> anyhow::Result<mehh_ai::oauth::FileLockGuard> {
-        mehh_ai::oauth::acquire_file_lock(&self.lock_path, self.process_lock.clone()).await
+    /// Acquires an advisory file lock on `<path>.lock` (or an in-process mutex when ephemeral).
+    pub async fn lock(&self) -> anyhow::Result<McpStoreLockGuard> {
+        if self.ephemeral {
+            return Ok(McpStoreLockGuard::Memory(
+                self.process_lock.clone().lock_owned().await,
+            ));
+        }
+        mehh_ai::oauth::acquire_file_lock(&self.lock_path, self.process_lock.clone())
+            .await
+            .map(McpStoreLockGuard::File)
+    }
+
+    fn server_lock_path(&self, server_name: &str, server_url: &str) -> PathBuf {
+        let key = Self::store_key(server_name, server_url);
+        let digest = Sha256::digest(key.as_bytes());
+        let suffix: String = digest.iter().take(6).map(|b| format!("{b:02x}")).collect();
+        let mut lock_os = self.path.as_os_str().to_os_string();
+        lock_os.push(format!(".{suffix}.lock"));
+        PathBuf::from(lock_os)
+    }
+
+    /// Acquires an advisory lock scoped to `(server_name, server_url)`.
+    pub(crate) async fn lock_server(
+        &self,
+        server_name: &str,
+        server_url: &str,
+    ) -> anyhow::Result<McpStoreLockGuard> {
+        if self.ephemeral {
+            let key = Self::store_key(server_name, server_url);
+            let mutex = {
+                let mut map = self.server_ephemeral_locks.lock().await;
+                map.entry(key)
+                    .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+                    .clone()
+            };
+            return Ok(McpStoreLockGuard::Memory(mutex.lock_owned().await));
+        }
+        let lock_path = self.server_lock_path(server_name, server_url);
+        let mutex = mehh_ai::oauth::get_path_lock_mutex(&lock_path);
+        mehh_ai::oauth::acquire_file_lock(&lock_path, mutex)
+            .await
+            .map(McpStoreLockGuard::File)
     }
 
     fn load_from_path(path: &Path) -> anyhow::Result<HashMap<String, McpAuthEntry>> {
@@ -473,6 +547,9 @@ impl McpAuthStore {
         #[cfg(test)]
         self.load_count
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if self.ephemeral {
+            return Ok(self.entries.read().await.clone());
+        }
         let path = self.path.clone();
         tokio::task::spawn_blocking(move || Self::load_from_path(&path))
             .await
@@ -480,6 +557,9 @@ impl McpAuthStore {
     }
 
     async fn save_internal(&self, map: &HashMap<String, McpAuthEntry>) -> anyhow::Result<()> {
+        if self.ephemeral {
+            return Ok(());
+        }
         let path = self.path.clone();
         let map = map.clone();
         tokio::task::spawn_blocking(move || Self::save_internal_blocking(&path, &map))
@@ -592,6 +672,9 @@ impl McpAuthStore {
         server_url: &str,
     ) -> anyhow::Result<Option<McpAuthEntry>> {
         let key = Self::store_key(server_name, server_url);
+        if self.ephemeral {
+            return Ok(self.entries.read().await.get(&key).cloned());
+        }
         let disk_map = self.load_fresh().await?;
         let res = disk_map.get(&key).cloned();
         *self.entries.write().await = disk_map;
@@ -606,6 +689,9 @@ impl McpAuthStore {
     /// semantics should use [`McpAuthStore::try_get`]).
     pub async fn get(&self, server_name: &str, server_url: &str) -> Option<McpAuthEntry> {
         let key = Self::store_key(server_name, server_url);
+        if self.ephemeral {
+            return self.entries.read().await.get(&key).cloned();
+        }
         match self.load_fresh().await {
             Ok(disk_map) => {
                 let res = disk_map.get(&key).cloned();
@@ -626,8 +712,12 @@ impl McpAuthStore {
         server_url: &str,
         entry: McpAuthEntry,
     ) -> anyhow::Result<()> {
-        let _lock = self.lock().await?;
         let key = Self::store_key(server_name, server_url);
+        if self.ephemeral {
+            self.entries.write().await.insert(key, entry);
+            return Ok(());
+        }
+        let _lock = self.lock().await?;
         let mut disk_map = self.load_fresh().await?;
         disk_map.insert(key, entry);
         self.save_internal(&disk_map).await?;
@@ -641,8 +731,11 @@ impl McpAuthStore {
         server_name: &str,
         server_url: &str,
     ) -> anyhow::Result<Option<McpAuthEntry>> {
-        let _lock = self.lock().await?;
         let key = Self::store_key(server_name, server_url);
+        if self.ephemeral {
+            return Ok(self.entries.write().await.remove(&key));
+        }
+        let _lock = self.lock().await?;
         let mut disk_map = self.load_fresh().await?;
         let removed = disk_map.remove(&key);
         if removed.is_some() {
@@ -654,6 +747,9 @@ impl McpAuthStore {
 
     /// Returns all stored entries.
     pub async fn list(&self) -> HashMap<String, McpAuthEntry> {
+        if self.ephemeral {
+            return self.entries.read().await.clone();
+        }
         match self.load_fresh().await {
             Ok(disk_map) => {
                 *self.entries.write().await = disk_map.clone();
@@ -744,15 +840,20 @@ pub async fn discover_oauth_metadata(
     client: &reqwest::Client,
     server_url: &str,
 ) -> anyhow::Result<OAuthMetadata> {
-    discover_oauth_metadata_inner(client, server_url, 0).await
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(45);
+    discover_oauth_metadata_inner(client, server_url, 0, deadline).await
 }
 
 fn discover_oauth_metadata_inner<'a>(
     client: &'a reqwest::Client,
     server_url: &'a str,
     depth: u8,
+    deadline: tokio::time::Instant,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<OAuthMetadata>> + Send + 'a>> {
     Box::pin(async move {
+        if deadline.saturating_duration_since(tokio::time::Instant::now()).is_zero() {
+            anyhow::bail!("OAuth metadata discovery exceeded total 45s budget");
+        }
         let base_parsed = validate_oauth_url(server_url)?;
         let parent_is_loopback = base_parsed.host_str().is_some_and(is_loopback_host);
         let mut verified_dns = std::collections::HashSet::new();
@@ -761,6 +862,10 @@ fn discover_oauth_metadata_inner<'a>(
         let urls = build_discovery_urls(server_url);
 
         for url in &urls {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                anyhow::bail!("OAuth metadata discovery exceeded total 45s budget");
+            }
             let Ok(candidate_url) = validate_oauth_url(url) else {
                 continue;
             };
@@ -776,7 +881,7 @@ fn discover_oauth_metadata_inner<'a>(
                 continue;
             }
             let resp = match tokio::time::timeout(
-                OAUTH_HTTP_TIMEOUT,
+                OAUTH_HTTP_TIMEOUT.min(remaining),
                 client
                     .get(url)
                     .header("Accept", "application/json")
@@ -808,6 +913,9 @@ fn discover_oauth_metadata_inner<'a>(
                     .and_then(|v| v.as_array())
                 {
                     for auth_srv in auth_servers.iter().take(MAX_OAUTH_AUTH_SERVERS) {
+                        if deadline.saturating_duration_since(tokio::time::Instant::now()).is_zero() {
+                            anyhow::bail!("OAuth metadata discovery exceeded total 45s budget");
+                        }
                         if let Some(srv_str) = auth_srv.as_str() {
                             if let Ok(srv_url) = validate_oauth_url(srv_str) {
                                 if is_disallowed_discovery_redirect(&base_parsed, &srv_url)
@@ -821,8 +929,13 @@ fn discover_oauth_metadata_inner<'a>(
                                 {
                                     continue;
                                 }
-                                if let Ok(meta) =
-                                    discover_oauth_metadata_inner(client, srv_str, depth + 1).await
+                                if let Ok(meta) = discover_oauth_metadata_inner(
+                                    client,
+                                    srv_str,
+                                    depth + 1,
+                                    deadline,
+                                )
+                                .await
                                 {
                                     return Ok(meta);
                                 }
@@ -921,19 +1034,12 @@ fn discover_oauth_metadata_inner<'a>(
     })
 }
 
-/// Registers a dynamic OAuth 2.0 client via RFC 7591.
-pub async fn register_dynamic_client(
+async fn register_dynamic_client_validated(
     client: &reqwest::Client,
-    metadata: &OAuthMetadata,
+    reg_endpoint: reqwest::Url,
     redirect_uri: &str,
     client_name: &str,
 ) -> anyhow::Result<(String, Option<String>)> {
-    let reg_endpoint = metadata
-        .registration_endpoint
-        .as_deref()
-        .ok_or_else(|| anyhow::anyhow!("OAuth metadata does not provide a registration_endpoint"))?;
-    validate_oauth_request_url(reg_endpoint).await?;
-
     let payload = serde_json::json!({
         "client_name": client_name,
         "redirect_uris": [redirect_uri],
@@ -946,7 +1052,7 @@ pub async fn register_dynamic_client(
     let resp = tokio::time::timeout(
         OAUTH_HTTP_TIMEOUT,
         client
-            .post(reg_endpoint)
+            .post(reg_endpoint.clone())
             .header("Content-Type", "application/json")
             .header("Accept", "application/json")
             .json(&payload)
@@ -982,6 +1088,41 @@ pub async fn register_dynamic_client(
         .map(|s| s.to_string());
 
     Ok((client_id, client_secret))
+}
+
+/// Registers a dynamic OAuth 2.0 client via RFC 7591, scoping loopback targets
+/// against `metadata.authorization_endpoint`.
+pub async fn register_dynamic_client(
+    client: &reqwest::Client,
+    metadata: &OAuthMetadata,
+    redirect_uri: &str,
+    client_name: &str,
+) -> anyhow::Result<(String, Option<String>)> {
+    register_dynamic_client_for_server(
+        &metadata.authorization_endpoint,
+        client,
+        metadata,
+        redirect_uri,
+        client_name,
+    )
+    .await
+}
+
+/// Registers a dynamic OAuth 2.0 client via RFC 7591, permitting loopback targets
+/// only when `server_url` is itself a loopback host.
+pub async fn register_dynamic_client_for_server(
+    server_url: &str,
+    client: &reqwest::Client,
+    metadata: &OAuthMetadata,
+    redirect_uri: &str,
+    client_name: &str,
+) -> anyhow::Result<(String, Option<String>)> {
+    let reg_endpoint = metadata
+        .registration_endpoint
+        .as_deref()
+        .ok_or_else(|| anyhow::anyhow!("OAuth metadata does not provide a registration_endpoint"))?;
+    let validated = validate_oauth_request_url_for_server(server_url, reg_endpoint).await?;
+    register_dynamic_client_validated(client, validated, redirect_uri, client_name).await
 }
 
 /// Generates an RFC 7636 PKCE S256 verifier and challenge.
@@ -1069,82 +1210,119 @@ async fn write_callback_response(stream: &mut tokio::net::TcpStream, status: &st
     let _ = stream.flush().await;
 }
 
+const MAX_CONCURRENT_CALLBACK_CONNS: usize = 32;
+
+enum CallbackConnOutcome {
+    Ignore,
+    Error(anyhow::Error),
+    Code(String),
+}
+
+async fn handle_callback_connection(
+    mut stream: tokio::net::TcpStream,
+    expected_state: &str,
+) -> CallbackConnOutcome {
+    let request_str = match tokio::time::timeout(
+        Duration::from_secs(5),
+        read_callback_request(&mut stream),
+    )
+    .await
+    {
+        Ok(Ok(s)) => s,
+        _ => return CallbackConnOutcome::Ignore,
+    };
+    let request_line = request_str.lines().next().unwrap_or("");
+    let path_and_query = request_line.split_whitespace().nth(1).unwrap_or("");
+    let query_str = path_and_query.split_once('?').map(|(_, q)| q).unwrap_or("");
+
+    let mut params: HashMap<String, String> = HashMap::new();
+    for pair in query_str.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            params.insert(percent_decode_form(k), percent_decode_form(v));
+        }
+    }
+
+    if params.get("state").map(String::as_str) != Some(expected_state) {
+        write_callback_response(&mut stream, "400 Bad Request", "OAuth state mismatch").await;
+        return CallbackConnOutcome::Ignore;
+    }
+    if let Some(error) = params.get("error") {
+        let desc = params.get("error_description").map(String::as_str).unwrap_or("");
+        let body = format!("OAuth authorization failed: {error} {desc}");
+        write_callback_response(&mut stream, "400 Bad Request", &body).await;
+        return CallbackConnOutcome::Error(anyhow::anyhow!(
+            "OAuth callback error: {error} - {desc}"
+        ));
+    }
+    let Some(auth_code) = params
+        .get("code")
+        .filter(|c| !c.is_empty())
+        .cloned()
+    else {
+        write_callback_response(&mut stream, "400 Bad Request", "Missing authorization code").await;
+        return CallbackConnOutcome::Ignore;
+    };
+
+    let html = "<!DOCTYPE html><html><body style=\"font-family: sans-serif; text-align: center; padding: 40px;\">\
+                <h2>Authentication Successful</h2><p>You can close this tab and return to the application.</p>\
+                </body></html>";
+    let ok_response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",
+        html.len()
+    );
+    let _ = stream.write_all(ok_response.as_bytes()).await;
+    let _ = stream.flush().await;
+    CallbackConnOutcome::Code(auth_code)
+}
+
 /// Runs a local loopback HTTP callback server on a pre-bound listener awaiting authorization callback.
 /// The caller owns the bind so the port cannot be stolen between binding and listening.
-/// Ignores speculative connections and unrelated paths, and never accepts a callback with a
-/// mismatched `state`.
+/// Ignores speculative connections and unrelated paths concurrently, and never accepts a callback
+/// with a mismatched `state`.
 pub async fn run_loopback_callback(
     listener: TcpListener,
     expected_state: &str,
     timeout: Duration,
 ) -> anyhow::Result<String> {
+    let expected = expected_state.to_string();
     tokio::time::timeout(timeout, async move {
+        let mut join_set = tokio::task::JoinSet::new();
         loop {
-            let (mut stream, _) = listener.accept().await?;
-            let request_str = match tokio::time::timeout(
-                Duration::from_secs(5),
-                read_callback_request(&mut stream),
-            )
-            .await
-            {
-                Ok(Ok(s)) => s,
-                _ => continue, // preconnect socket with no request; keep waiting
-            };
-            let request_line = request_str.lines().next().unwrap_or("");
-            let path_and_query = request_line.split_whitespace().nth(1).unwrap_or("");
-            let query_str = path_and_query.split_once('?').map(|(_, q)| q).unwrap_or("");
-
-            let mut params: HashMap<String, String> = HashMap::new();
-            for pair in query_str.split('&') {
-                if let Some((k, v)) = pair.split_once('=') {
-                    params.insert(percent_decode_form(k), percent_decode_form(v));
+            tokio::select! {
+                accept_res = listener.accept(), if join_set.len() < MAX_CONCURRENT_CALLBACK_CONNS => {
+                    let (stream, _) = accept_res?;
+                    let state = expected.clone();
+                    join_set.spawn(async move {
+                        handle_callback_connection(stream, &state).await
+                    });
+                }
+                Some(joined) = join_set.join_next(), if !join_set.is_empty() => {
+                    match joined {
+                        Ok(CallbackConnOutcome::Code(code)) => {
+                            join_set.abort_all();
+                            return Ok(code);
+                        }
+                        Ok(CallbackConnOutcome::Error(err)) => {
+                            join_set.abort_all();
+                            return Err(err);
+                        }
+                        Ok(CallbackConnOutcome::Ignore) | Err(_) => {}
+                    }
                 }
             }
-
-            if params.get("state").map(String::as_str) != Some(expected_state) {
-                write_callback_response(&mut stream, "400 Bad Request", "OAuth state mismatch").await;
-                continue;
-            }
-            if let Some(error) = params.get("error") {
-                let desc = params.get("error_description").map(String::as_str).unwrap_or("");
-                let body = format!("OAuth authorization failed: {error} {desc}");
-                write_callback_response(&mut stream, "400 Bad Request", &body).await;
-                anyhow::bail!("OAuth callback error: {error} - {desc}");
-            }
-            let Some(auth_code) = params
-                .get("code")
-                .filter(|c| !c.is_empty())
-                .cloned()
-            else {
-                write_callback_response(&mut stream, "400 Bad Request", "Missing authorization code").await;
-                continue;
-            };
-
-            let html = "<!DOCTYPE html><html><body style=\"font-family: sans-serif; text-align: center; padding: 40px;\">\
-                        <h2>Authentication Successful</h2><p>You can close this tab and return to the application.</p>\
-                        </body></html>";
-            let ok_response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",
-                html.len()
-            );
-            let _ = stream.write_all(ok_response.as_bytes()).await;
-            let _ = stream.flush().await;
-            return Ok(auth_code);
         }
     })
     .await
     .map_err(|_| anyhow::anyhow!("Loopback OAuth callback timed out after {}s", timeout.as_secs()))?
 }
 
-/// Refreshes OAuth 2.0 tokens using a refresh token grant against the token endpoint.
-pub async fn refresh_mcp_tokens(
+async fn refresh_mcp_tokens_validated(
     client: &reqwest::Client,
-    token_endpoint: &str,
+    token_endpoint: reqwest::Url,
     client_id: &str,
     client_secret: Option<&str>,
     refresh_token: &str,
 ) -> anyhow::Result<OAuthTokens> {
-    validate_oauth_request_url(token_endpoint).await?;
     let mut params = vec![
         ("grant_type", "refresh_token"),
         ("client_id", client_id),
@@ -1157,7 +1335,7 @@ pub async fn refresh_mcp_tokens(
     let resp = tokio::time::timeout(
         OAUTH_HTTP_TIMEOUT,
         client
-            .post(token_endpoint)
+            .post(token_endpoint.clone())
             .form(&params)
             .header("Accept", "application/json")
             .send(),
@@ -1185,6 +1363,32 @@ pub async fn refresh_mcp_tokens(
     let body_bytes = read_bounded_oauth_bytes(resp, MAX_OAUTH_BODY_BYTES).await?;
     let tokens: OAuthTokens = serde_json::from_slice(&body_bytes)?;
     Ok(tokens)
+}
+
+/// Refreshes OAuth 2.0 tokens using a refresh token grant against a public token endpoint.
+pub async fn refresh_mcp_tokens(
+    client: &reqwest::Client,
+    token_endpoint: &str,
+    client_id: &str,
+    client_secret: Option<&str>,
+    refresh_token: &str,
+) -> anyhow::Result<OAuthTokens> {
+    let validated = validate_oauth_request_url(token_endpoint).await?;
+    refresh_mcp_tokens_validated(client, validated, client_id, client_secret, refresh_token).await
+}
+
+/// Refreshes OAuth 2.0 tokens scoped to `server_url` (permitting loopback only when
+/// `server_url` is itself a loopback host).
+pub async fn refresh_mcp_tokens_for_server(
+    client: &reqwest::Client,
+    server_url: &str,
+    token_endpoint: &str,
+    client_id: &str,
+    client_secret: Option<&str>,
+    refresh_token: &str,
+) -> anyhow::Result<OAuthTokens> {
+    let validated = validate_oauth_request_url_for_server(server_url, token_endpoint).await?;
+    refresh_mcp_tokens_validated(client, validated, client_id, client_secret, refresh_token).await
 }
 
 /// Trait providing Bearer token resolution and 401 challenge handling for MCP transports.
@@ -1222,11 +1426,13 @@ impl StoredMcpBearerProvider {
         server_url: impl Into<String>,
         token_endpoint: Option<String>,
     ) -> anyhow::Result<Self> {
-        let client = oauth_http_client()?;
+        let server_name = server_name.into();
+        let server_url = server_url.into();
+        let client = oauth_http_client_for_url(&server_url)?;
         Ok(Self {
             auth_store,
-            server_name: server_name.into(),
-            server_url: server_url.into(),
+            server_name,
+            server_url,
             client,
             token_endpoint: Arc::new(RwLock::new(token_endpoint)),
             refresh_lock: Mutex::new(()),
@@ -1235,42 +1441,36 @@ impl StoredMcpBearerProvider {
 
     /// Returns the refreshed access token when a refresh was performed, persisting
     /// the updated entry under an already-held cross-process file lock.
-    async fn do_refresh_locked(
+    async fn discover_token_endpoint_if_needed(&self) -> anyhow::Result<String> {
+        if let Some(ep) = self.token_endpoint.read().await.clone() {
+            return Ok(ep);
+        }
+        let meta = discover_oauth_metadata(&self.client, &self.server_url).await?;
+        let mut ep_guard = self.token_endpoint.write().await;
+        *ep_guard = Some(meta.token_endpoint.clone());
+        Ok(meta.token_endpoint)
+    }
+
+    async fn do_refresh_under_server_lock(
         &self,
-        disk_map: HashMap<String, McpAuthEntry>,
         entry: &McpAuthEntry,
     ) -> anyhow::Result<Option<String>> {
-        let refresh_token = match entry
+        let Some(refresh_token) = entry
             .tokens
             .as_ref()
             .and_then(|t| t.refresh_token.as_ref())
-        {
-            Some(rt) => rt.clone(),
-            None => return Ok(None),
+            .cloned()
+        else {
+            return Ok(None);
+        };
+        let Some(client_id) = entry.client_id.clone() else {
+            return Ok(None);
         };
 
-        let client_id = match entry.client_id.as_ref() {
-            Some(cid) => cid.clone(),
-            None => return Ok(None),
-        };
-
-        let endpoint = {
-            let ep_guard = self.token_endpoint.read().await;
-            ep_guard.clone()
-        };
-
-        let endpoint = match endpoint {
-            Some(ep) => ep,
-            None => {
-                let meta = discover_oauth_metadata(&self.client, &self.server_url).await?;
-                let mut ep_guard = self.token_endpoint.write().await;
-                *ep_guard = Some(meta.token_endpoint.clone());
-                meta.token_endpoint
-            }
-        };
-
-        let mut new_tokens = refresh_mcp_tokens(
+        let endpoint = self.discover_token_endpoint_if_needed().await?;
+        let mut new_tokens = refresh_mcp_tokens_for_server(
             &self.client,
+            &self.server_url,
             &endpoint,
             &client_id,
             entry.client_secret.as_deref(),
@@ -1280,12 +1480,17 @@ impl StoredMcpBearerProvider {
         // RFC 6749 section 6: the authorization server MAY omit refresh_token.
         // Reuse the previous one when that happens, otherwise the client is locked out.
         if new_tokens.refresh_token.is_none() {
-            new_tokens.refresh_token = Some(refresh_token.clone());
+            new_tokens.refresh_token = Some(refresh_token);
         }
         let expire_at = new_tokens.expires_in.map(mcp_token_expiry_seconds);
         let new_access_token = new_tokens.access_token.clone();
 
-        let mut updated = entry.clone();
+        // Acquire the global store lock only for the brief read-merge-write commit
+        // so unrelated servers never wait on network OAuth I/O.
+        let _file_lock = self.auth_store.lock().await?;
+        let disk_map = self.auth_store.load_fresh().await?;
+        let key = McpAuthStore::store_key(&self.server_name, &self.server_url);
+        let mut updated = disk_map.get(&key).cloned().unwrap_or_else(|| entry.clone());
         updated.tokens = Some(new_tokens);
         updated.tokens_expire_at = expire_at;
 
@@ -1318,8 +1523,7 @@ impl McpBearerProvider for StoredMcpBearerProvider {
             return Ok(entry.tokens.map(|t| t.access_token));
         }
 
-        // Pre-warm token endpoint discovery outside the cross-process file lock
-        // when this entry appears refreshable.
+        // Pre-warm token endpoint discovery outside locks when refreshable.
         if entry.tokens.as_ref().is_some_and(|t| t.refresh_token.is_some())
             && entry.client_id.is_some()
             && self.token_endpoint.read().await.is_none()
@@ -1330,14 +1534,21 @@ impl McpBearerProvider for StoredMcpBearerProvider {
             }
         }
 
-        // Near expiry: serialize refreshes both in-process and across processes
-        // via the store's advisory file lock so another process's rotated refresh
-        // token is observed before attempting a refresh.
+        // Near expiry: serialize refreshes both in-process and across processes via
+        // the per-server lock so unrelated servers in mcp-auth.json never stall on network I/O.
         let _guard = self.refresh_lock.lock().await;
-        let _file_lock = self.auth_store.lock().await?;
-        let disk_map = self.auth_store.load_fresh().await?;
-        let key = McpAuthStore::store_key(&self.server_name, &self.server_url);
-        let Some(fresh) = disk_map.get(&key).cloned() else {
+        let _server_lock = self
+            .auth_store
+            .lock_server(&self.server_name, &self.server_url)
+            .await?;
+        let (disk_map, fresh) = {
+            let _file_lock = self.auth_store.lock().await?;
+            let map = self.auth_store.load_fresh().await?;
+            let key = McpAuthStore::store_key(&self.server_name, &self.server_url);
+            let entry = map.get(&key).cloned();
+            (map, entry)
+        };
+        let Some(fresh) = fresh else {
             self.auth_store.set_cached_entries(disk_map).await;
             return Ok(None);
         };
@@ -1349,7 +1560,8 @@ impl McpBearerProvider for StoredMcpBearerProvider {
             self.auth_store.set_cached_entries(disk_map).await;
             return Ok(fresh.tokens.map(|t| t.access_token));
         }
-        match self.do_refresh_locked(disk_map, &fresh).await {
+        drop(disk_map);
+        match self.do_refresh_under_server_lock(&fresh).await {
             Ok(Some(refreshed)) => Ok(Some(refreshed)),
             Ok(None) => {
                 // No refresh_token/client_id available: only return if not expired.
@@ -1359,7 +1571,18 @@ impl McpBearerProvider for StoredMcpBearerProvider {
                     Ok(fresh.tokens.map(|t| t.access_token))
                 }
             }
-            Err(refresh_err) => Err(refresh_err),
+            Err(refresh_err) => {
+                if fresh.tokens_expire_at.is_some_and(|exp| exp > now) {
+                    if let Some(tokens) = fresh.tokens {
+                        tracing::warn!(
+                            "Proactive MCP token refresh failed for '{}' before expiry; using still-valid token: {refresh_err}",
+                            self.server_name
+                        );
+                        return Ok(Some(tokens.access_token));
+                    }
+                }
+                Err(refresh_err)
+            }
         }
     }
 
@@ -1375,10 +1598,18 @@ impl McpBearerProvider for StoredMcpBearerProvider {
             }
         }
         let _guard = self.refresh_lock.lock().await;
-        let _file_lock = self.auth_store.lock().await?;
-        let disk_map = self.auth_store.load_fresh().await?;
-        let key = McpAuthStore::store_key(&self.server_name, &self.server_url);
-        let Some(entry) = disk_map.get(&key).cloned() else {
+        let _server_lock = self
+            .auth_store
+            .lock_server(&self.server_name, &self.server_url)
+            .await?;
+        let (disk_map, entry) = {
+            let _file_lock = self.auth_store.lock().await?;
+            let map = self.auth_store.load_fresh().await?;
+            let key = McpAuthStore::store_key(&self.server_name, &self.server_url);
+            let entry = map.get(&key).cloned();
+            (map, entry)
+        };
+        let Some(entry) = entry else {
             self.auth_store.set_cached_entries(disk_map).await;
             return Ok(false);
         };
@@ -1392,7 +1623,8 @@ impl McpBearerProvider for StoredMcpBearerProvider {
                 return Ok(true);
             }
         }
-        Ok(self.do_refresh_locked(disk_map, &entry).await?.is_some())
+        drop(disk_map);
+        Ok(self.do_refresh_under_server_lock(&entry).await?.is_some())
     }
 }
 
@@ -1524,7 +1756,13 @@ mod tests {
             .is_err());
         assert!(validate_oauth_request_url("http://127.0.0.1:8080/callback")
             .await
-            .is_ok());
+            .is_err());
+        assert!(validate_oauth_request_url_for_server(
+            "http://127.0.0.1:3000/mcp",
+            "http://127.0.0.1:8080/callback",
+        )
+        .await
+        .is_ok());
     }
 
     #[test]
@@ -1707,8 +1945,9 @@ mod tests {
             scope: None,
         };
         let expires_at = tokens.expires_in.map(mcp_token_expiry_seconds);
+        let server_url = format!("http://127.0.0.1:{port}/mcp");
         let entry = McpAuthEntry {
-            server_url: "https://example.test/mcp".to_string(),
+            server_url: server_url.clone(),
             client_id: Some("client-123".to_string()),
             client_secret: None,
             tokens: Some(tokens),
@@ -1720,14 +1959,14 @@ mod tests {
             McpAuthStore::try_with_path(dir.path().join("mcp-auth.json")).unwrap(),
         );
         store
-            .set("srv", "https://example.test/mcp", entry)
+            .set("srv", &server_url, entry)
             .await
             .unwrap();
 
         let provider = StoredMcpBearerProvider::new(
             store,
             "srv",
-            "https://example.test/mcp",
+            &server_url,
             Some(format!("http://127.0.0.1:{port}/token")),
         )
         .unwrap();
@@ -1798,7 +2037,7 @@ mod tests {
             .unwrap()
             .as_secs() as i64;
         let stale_entry = McpAuthEntry {
-            server_url: "https://example.com/mcp".to_string(),
+            server_url: "http://127.0.0.1:1/mcp".to_string(),
             client_id: Some("client-id".to_string()),
             client_secret: None,
             tokens: Some(OAuthTokens {
@@ -1811,7 +2050,7 @@ mod tests {
             tokens_expire_at: Some(now - 1), // already expired: forces the refresh path
         };
         store
-            .set("srv", "https://example.com/mcp", stale_entry)
+            .set("srv", "http://127.0.0.1:1/mcp", stale_entry)
             .await
             .unwrap();
         let loads_after_setup = store.load_count.load(Ordering::SeqCst);
@@ -1820,7 +2059,7 @@ mod tests {
             StoredMcpBearerProvider::new(
                 store.clone(),
                 "srv",
-                "https://example.com/mcp",
+                "http://127.0.0.1:1/mcp",
                 // Loopback port with no listener: if the stale entry is refreshed
                 // the request fails fast, which is exactly the rotating-token case.
                 Some("http://127.0.0.1:1/token".to_string()),
@@ -1852,7 +2091,7 @@ mod tests {
         let writer_store =
             McpAuthStore::try_with_path(dir.path().join("mcp-auth.json")).unwrap();
         let fresh_entry = McpAuthEntry {
-            server_url: "https://example.com/mcp".to_string(),
+            server_url: "http://127.0.0.1:1/mcp".to_string(),
             client_id: Some("client-id".to_string()),
             client_secret: None,
             tokens: Some(OAuthTokens {
@@ -1865,7 +2104,7 @@ mod tests {
             tokens_expire_at: Some(now + 3600),
         };
         writer_store
-            .set("srv", "https://example.com/mcp", fresh_entry)
+            .set("srv", "http://127.0.0.1:1/mcp", fresh_entry)
             .await
             .unwrap();
 
@@ -1905,8 +2144,9 @@ mod tests {
             }
         });
 
-        let err = refresh_mcp_tokens(
+        let err = refresh_mcp_tokens_for_server(
             &reqwest::Client::new(),
+            &format!("http://{addr}/mcp"),
             &format!("http://{addr}/token"),
             "client-id",
             None,
@@ -1942,8 +2182,8 @@ mod tests {
 
         let metadata = OAuthMetadata {
             issuer: None,
-            authorization_endpoint: "https://example.test/authorize".to_string(),
-            token_endpoint: "https://example.test/token".to_string(),
+            authorization_endpoint: format!("http://{addr}/authorize"),
+            token_endpoint: format!("http://{addr}/token"),
             registration_endpoint: Some(format!("http://{addr}/register")),
             scopes_supported: None,
             code_challenge_methods_supported: None,
@@ -2032,8 +2272,9 @@ mod tests {
         let store = Arc::new(
             McpAuthStore::try_with_path(dir.path().join("mcp-auth.json")).unwrap(),
         );
+        let server_url = format!("http://127.0.0.1:{port}/mcp");
         let entry = McpAuthEntry {
-            server_url: "https://example.test/mcp".to_string(),
+            server_url: server_url.clone(),
             client_id: Some("client-123".to_string()),
             client_secret: None,
             tokens: Some(OAuthTokens {
@@ -2046,14 +2287,14 @@ mod tests {
             tokens_expire_at: Some(0),
         };
         store
-            .set("srv", "https://example.test/mcp", entry)
+            .set("srv", &server_url, entry)
             .await
             .unwrap();
 
         let provider = StoredMcpBearerProvider::new(
             store.clone(),
             "srv",
-            "https://example.test/mcp",
+            &server_url,
             Some(format!("http://127.0.0.1:{port}/token")),
         )
         .unwrap();
@@ -2068,7 +2309,7 @@ mod tests {
             1,
             "a far-future expiry from the token endpoint must prevent a second refresh"
         );
-        let stored = store.get("srv", "https://example.test/mcp").await.unwrap();
+        let stored = store.get("srv", &server_url).await.unwrap();
         assert_eq!(
             stored.tokens_expire_at,
             Some(i64::MAX),
@@ -2100,7 +2341,7 @@ mod tests {
             McpAuthStore::try_with_path(dir.path().join("mcp-auth.json")).unwrap(),
         );
         let entry = McpAuthEntry {
-            server_url: "https://example.com/mcp".to_string(),
+            server_url: "http://127.0.0.1:1/mcp".to_string(),
             client_id: Some("client-id".to_string()),
             client_secret: None,
             tokens: Some(OAuthTokens {
@@ -2113,14 +2354,14 @@ mod tests {
             tokens_expire_at: Some(1), // expired
         };
         store
-            .set("srv", "https://example.com/mcp", entry)
+            .set("srv", "http://127.0.0.1:1/mcp", entry)
             .await
             .unwrap();
 
         let provider = StoredMcpBearerProvider::new(
             store,
             "srv",
-            "https://example.com/mcp",
+            "http://127.0.0.1:1/mcp",
             Some("http://127.0.0.1:1/token".to_string()),
         )
         .unwrap();
@@ -2284,28 +2525,28 @@ mod tests {
         };
 
         assert_eq!(
-            resolve_oauth_home_dir(
+            crate::config::resolve_home_dir_with(
                 vars(&[("HOME", "/home/unix_user"), ("USERPROFILE", "C:\\win_user")]),
                 false
             ),
             Some(PathBuf::from("/home/unix_user"))
         );
         assert_eq!(
-            resolve_oauth_home_dir(
+            crate::config::resolve_home_dir_with(
                 vars(&[("HOME", "   "), ("USERPROFILE", "/fallback_user")]),
                 false
             ),
             Some(PathBuf::from("/fallback_user"))
         );
         assert_eq!(
-            resolve_oauth_home_dir(
+            crate::config::resolve_home_dir_with(
                 vars(&[("USERPROFILE", "C:\\win_user"), ("HOME", "/home/unix_user")]),
                 true
             ),
             Some(PathBuf::from("C:\\win_user"))
         );
         assert_eq!(
-            resolve_oauth_home_dir(
+            crate::config::resolve_home_dir_with(
                 vars(&[("USERPROFILE", ""), ("HOME", "/fallback_unix")]),
                 true
             ),
@@ -2353,5 +2594,216 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(server.await.unwrap().unwrap(), "real_code");
+    }
+
+    #[tokio::test]
+    async fn oauth_parent_scope_blocks_loopback_refresh_and_callback_handles_preconnect_and_unrelated_store_ops() {
+        // 1. Remote https:// server must reject http://127.0.0.1 token_endpoint override.
+        let dir = crate::TempTestDir::new("oauth_parent_ssrf_and_lock");
+        let store = Arc::new(
+            McpAuthStore::try_with_path(dir.path().join("mcp-auth.json")).unwrap(),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let remote_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_clone = remote_hits.clone();
+        let mock = tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                hits_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut b = [0u8; 1024];
+                let _ = s.read(&mut b).await;
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 48\r\nConnection: close\r\n\r\n{\"access_token\":\"new\",\"expires_in\":3600}").await;
+            }
+        });
+
+        store
+            .set(
+                "remote_srv",
+                "https://remote.example.com/mcp",
+                McpAuthEntry {
+                    server_url: "https://remote.example.com/mcp".to_string(),
+                    client_id: Some("cid".to_string()),
+                    client_secret: None,
+                    tokens: Some(OAuthTokens {
+                        access_token: "old".to_string(),
+                        refresh_token: Some("rt".to_string()),
+                        expires_in: Some(10),
+                        token_type: None,
+                        scope: None,
+                    }),
+                    tokens_expire_at: Some(1),
+                },
+            )
+            .await
+            .unwrap();
+        let ssrf_provider = StoredMcpBearerProvider::new(
+            store.clone(),
+            "remote_srv",
+            "https://remote.example.com/mcp",
+            Some(format!("http://127.0.0.1:{port}/token")),
+        )
+        .unwrap();
+        assert!(ssrf_provider.bearer_token().await.is_err());
+        assert_eq!(
+            remote_hits.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "remote https server must never connect to loopback token endpoint"
+        );
+        mock.abort();
+
+        // 2. Slow token refresh on loopback server A must NOT block unrelated store.set on server B.
+        let slow_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let slow_port = slow_listener.local_addr().unwrap().port();
+        let slow_srv = tokio::spawn(async move {
+            if let Ok((mut s, _)) = slow_listener.accept().await {
+                let mut b = [0u8; 1024];
+                let _ = s.read(&mut b).await;
+                tokio::time::sleep(Duration::from_millis(600)).await;
+                let body = r#"{"access_token":"ok2","expires_in":3600}"#;
+                let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+        let local_url = format!("http://127.0.0.1:{slow_port}/mcp");
+        store
+            .set(
+                "local_srv",
+                &local_url,
+                McpAuthEntry {
+                    server_url: local_url.clone(),
+                    client_id: Some("cid".to_string()),
+                    client_secret: None,
+                    tokens: Some(OAuthTokens {
+                        access_token: "old".to_string(),
+                        refresh_token: Some("rt".to_string()),
+                        expires_in: Some(10),
+                        token_type: None,
+                        scope: None,
+                    }),
+                    tokens_expire_at: Some(1),
+                },
+            )
+            .await
+            .unwrap();
+        let local_provider = Arc::new(
+            StoredMcpBearerProvider::new(
+                store.clone(),
+                "local_srv",
+                &local_url,
+                Some(format!("http://127.0.0.1:{slow_port}/token")),
+            )
+            .unwrap(),
+        );
+        let refresh_task = tokio::spawn({
+            let p = local_provider.clone();
+            async move { p.bearer_token().await }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let unrelated_write = tokio::time::timeout(
+            Duration::from_millis(250),
+            store.set(
+                "unrelated",
+                "https://other.example/mcp",
+                McpAuthEntry {
+                    server_url: "https://other.example/mcp".to_string(),
+                    client_id: None,
+                    client_secret: None,
+                    tokens: None,
+                    tokens_expire_at: None,
+                },
+            ),
+        )
+        .await;
+        assert!(
+            unrelated_write.is_ok(),
+            "slow HTTP refresh must not hold global mcp-auth.json.lock across network I/O"
+        );
+        let _ = refresh_task.await;
+        slow_srv.abort();
+
+        // 3. Idle open speculative preconnect must NOT stall run_loopback_callback for 5s.
+        let cb_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cb_port = cb_listener.local_addr().unwrap().port();
+        let cb_task = tokio::spawn(async move {
+            run_loopback_callback(cb_listener, "st-conc", Duration::from_secs(3)).await
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let _idle_socket = tokio::net::TcpStream::connect(format!("127.0.0.1:{cb_port}"))
+            .await
+            .unwrap();
+        let start = std::time::Instant::now();
+        let mut real_socket = tokio::net::TcpStream::connect(format!("127.0.0.1:{cb_port}"))
+            .await
+            .unwrap();
+        real_socket
+            .write_all(b"GET /callback?code=fast_code&state=st-conc HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            .await
+            .unwrap();
+        let code = tokio::time::timeout(Duration::from_secs(1), cb_task)
+            .await
+            .expect("concurrent callback must not be stalled behind idle preconnect")
+            .unwrap()
+            .unwrap();
+        assert_eq!(code, "fast_code");
+        assert!(start.elapsed() < Duration::from_secs(1));
+    }
+
+    #[tokio::test]
+    async fn oauth_http_client_for_url_and_ephemeral_store_work_without_disk() {
+        assert!(oauth_http_client_for_url("https://mcp.example.com/mcp").is_ok());
+        assert!(oauth_http_client_for_url("http://127.0.0.1:8080/mcp").is_ok());
+
+        let store = McpAuthStore::ephemeral();
+        let entry = McpAuthEntry {
+            server_url: "https://mcp.example.com".to_string(),
+            client_id: Some("cid".to_string()),
+            client_secret: None,
+            tokens: None,
+            tokens_expire_at: None,
+        };
+        store.set("srv", "https://mcp.example.com", entry).await.unwrap();
+        assert_eq!(
+            store
+                .try_get("srv", "https://mcp.example.com")
+                .await
+                .unwrap()
+                .and_then(|e| e.client_id)
+                .as_deref(),
+            Some("cid")
+        );
+        assert!(store.remove("srv", "https://mcp.example.com").await.unwrap().is_some());
+        assert!(store.list().await.is_empty());
+
+        // Ephemeral store must never touch .lock files even across bearer_token refresh checks.
+        let eph = Arc::new(McpAuthStore::ephemeral());
+        let exp_soon = McpAuthEntry {
+            server_url: "https://mcp.example.com".to_string(),
+            client_id: Some("cid".to_string()),
+            client_secret: None,
+            tokens: Some(OAuthTokens {
+                access_token: "still-valid-token".to_string(),
+                token_type: Some("Bearer".to_string()),
+                expires_in: Some(15),
+                refresh_token: None,
+                scope: None,
+            }),
+            tokens_expire_at: Some(
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs() as i64
+                    + 15,
+            ),
+        };
+        eph.set("srv", "https://mcp.example.com", exp_soon).await.unwrap();
+        let prov = StoredMcpBearerProvider::new(
+            eph,
+            "srv",
+            "https://mcp.example.com",
+            Some("https://127.0.0.1:1/token".to_string()),
+        )
+        .unwrap();
+        assert_eq!(prov.bearer_token().await.unwrap().as_deref(), Some("still-valid-token"));
+        assert!(!Path::new(".lock").exists(), "ephemeral store created stray .lock file");
     }
 }

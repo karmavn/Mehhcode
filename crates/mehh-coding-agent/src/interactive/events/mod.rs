@@ -9,27 +9,39 @@ pub(crate) use signals::AgentSignal;
 #[cfg(test)]
 pub(crate) use signals::{ModelsDiscoveredPayload, OverflowCompactedPayload, ReadyForTurnPayload};
 pub(super) use signals::{
-    apply_signal_outcome, drain_agent_signals_async, handle_agent_signal_async,
+    SignalOutcome, apply_signal_outcome, drain_agent_signals_report_async,
+    format_tool_args_summary, handle_agent_signal_async,
 };
 #[cfg(test)]
-pub(super) use signals::{SignalOutcome, apply_agent_signal, drain_agent_signals};
+pub(super) use signals::{apply_agent_signal, drain_agent_signals, drain_agent_signals_async};
 
-pub(super) use tasks::{expand_prompt_with_files, trigger_model_refresh};
+pub(super) use tasks::{
+    expand_prompt_with_files, trigger_model_refresh,
+};
 #[cfg(test)]
-pub(super) use tasks::{cycle_active_setting_and_refresh, start_turn};
+pub(in crate::interactive) use tasks::{
+    cycle_active_setting_and_refresh, finish_mcp_auth_signal, finish_mcp_reconnect_signal,
+    spawn_mcp_reconnect, spawn_mcp_resources, start_tree_navigation, start_turn,
+    trigger_providers_model_refresh_with_registry,
+};
+#[cfg(not(test))]
+pub(super) use tasks::trigger_providers_model_refresh_with_registry;
+#[cfg(not(test))]
 use tasks::{
-    finish_mcp_auth_signal, spawn_mcp_auth, spawn_oauth_login, start_manual_compaction,
-    start_turn_preparation,
+    finish_mcp_auth_signal, finish_mcp_reconnect_signal, spawn_mcp_reconnect,
+    spawn_mcp_resources, start_tree_navigation,
 };
+use tasks::{spawn_mcp_auth, spawn_oauth_login, start_manual_compaction, start_turn_preparation};
 
 pub(super) use input::{
-    handle_interactive_paste, handle_non_approval_selector_key, handle_tool_approval_key,
-    is_login_slash_command, queue_busy_submission, scrub_sensitive_submission,
+    handle_interactive_paste_with_tx, handle_non_approval_selector_key, handle_tool_approval_key,
+    is_login_slash_command, is_undo_slash_command, queue_busy_submission,
+    scrub_sensitive_submission,
 };
 #[cfg(test)]
 pub(super) use input::{
-    APPROVAL_MIN_DISPLAY_MS, handle_connect_input_paste, handle_mouse_event,
-    handle_mouse_event_inner,
+    APPROVAL_MIN_DISPLAY_MS, handle_connect_input_paste, handle_interactive_paste,
+    handle_mouse_event, handle_mouse_event_inner,
 };
 #[cfg(not(test))]
 use input::handle_mouse_event_inner;
@@ -41,6 +53,7 @@ fn render_and_mark_approval(
     terminal: &mut dyn Terminal,
     renderer: &mut TuiRenderer,
 ) {
+    let _ = flush_pending_terminal_sequences(state, terminal);
     render_now(state, editor, session, terminal, renderer);
     if state.has_tool_approval() && state.approval_first_rendered_at.is_none() {
         state.approval_first_rendered_at = Some(std::time::Instant::now());
@@ -66,16 +79,65 @@ fn restore_terminal_best_effort() {
     let _ = crossterm::terminal::disable_raw_mode();
 }
 
+pub(super) fn should_restore_terminal_on_panic(
+    ui_thread_id: std::thread::ThreadId,
+    panicking_thread_id: std::thread::ThreadId,
+) -> bool {
+    ui_thread_id == panicking_thread_id
+}
+
+pub(in crate::interactive) fn reset_scroll_to_bottom(state: &mut InteractiveState) {
+    state.scroll_offset = 0;
+    state.scroll_anchor.store(0, Ordering::Relaxed);
+}
+
+pub(in crate::interactive) fn handle_busy_submit_or_notice(
+    trimmed: &str,
+    force_follow_up: bool,
+    turn_running: bool,
+    background_busy: bool,
+    session: &AgentSession,
+    state: &mut InteractiveState,
+) -> bool {
+    if turn_running {
+        queue_busy_submission(trimmed, force_follow_up, session, state);
+        return true;
+    }
+    if background_busy {
+        state.items.push(TranscriptItem::System(
+            "Wait for the current background operation to finish before submitting.".to_string(),
+        ));
+        return true;
+    }
+    false
+}
+
+fn apply_running_transition(
+    running_opt: Option<bool>,
+    turn_running: &mut bool,
+    background_busy: &mut bool,
+) {
+    if let Some(running) = running_opt {
+        *turn_running = running;
+        if !running {
+            *background_busy = false;
+        }
+    }
+}
+
 pub(super) struct ScopedPanicHook {
     restore: Option<Box<dyn FnOnce() + Send>>,
 }
 
 impl ScopedPanicHook {
     fn install() -> Self {
+        let ui_thread_id = std::thread::current().id();
         let prev = Arc::new(std::panic::take_hook());
         let prev_in_hook = Arc::clone(&prev);
         std::panic::set_hook(Box::new(move |info| {
-            restore_terminal_best_effort();
+            if should_restore_terminal_on_panic(ui_thread_id, std::thread::current().id()) {
+                restore_terminal_best_effort();
+            }
             prev_in_hook(info);
         }));
         Self {
@@ -191,17 +253,28 @@ pub(super) fn should_handle_transcript_scroll(editor: &Editor, key_str: &str) ->
     !(editor.autocomplete.is_some() && matches!(key_str, "pageup" | "pagedown"))
 }
 
+#[cfg(test)]
 pub(super) fn sync_autocomplete_on_editor_none(
     editor: &mut Editor,
     key_str: &str,
     session: &AgentSession,
     state: &InteractiveState,
 ) {
+    sync_autocomplete_on_editor_none_with_tx(editor, key_str, session, state, None);
+}
+
+pub(super) fn sync_autocomplete_on_editor_none_with_tx(
+    editor: &mut Editor,
+    key_str: &str,
+    session: &AgentSession,
+    state: &InteractiveState,
+    agent_tx: Option<&tokio::sync::mpsc::UnboundedSender<AgentSignal>>,
+) {
     if editor.autocomplete.is_some()
         && !matches!(key_str, "up" | "down" | "pageup" | "pagedown")
     {
         let current_text = editor.text();
-        update_autocomplete_with_context(
+        update_autocomplete_with_context_and_tx(
             editor,
             &current_text,
             &session.cwd,
@@ -211,6 +284,7 @@ pub(super) fn sync_autocomplete_on_editor_none(
                 .theme
                 .as_deref()
                 .or(Some(state.theme.name.as_str())),
+            agent_tx,
         );
     }
 }
@@ -292,6 +366,7 @@ pub async fn run_interactive_mode(
     let mut tick_interval = tokio::time::interval(Duration::from_millis(80));
     tick_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut turn_running = false;
+    let mut background_busy = false;
     let mut wheel_accelerator = WheelScrollAccelerator::default();
     let mut deferred_event: Option<crossterm::event::Event> = None;
 
@@ -316,15 +391,37 @@ pub async fn run_interactive_mode(
         );
     } else {
         session.sync_thinking_for_model(false);
-        if !session.model.provider.eq_ignore_ascii_case("faux")
-            && startup_reg
-                .discovered_models_for(&session.model.provider)
-                .is_none()
-        {
-            let active_prov = session.model.provider.clone();
-            trigger_model_refresh(&active_prov, session, &mut state, false, &agent_tx).await;
+        let now_ms = mehh_ai::now_ms();
+        let mut stale_providers: Vec<String> = Vec::new();
+        let mut push_if_stale = |prov: &str| {
+            let clean = prov.trim().to_ascii_lowercase();
+            if !clean.is_empty()
+                && startup_reg.provider_needs_discovery_refresh(&clean, now_ms)
+                && !stale_providers
+                    .iter()
+                    .any(|p| p.eq_ignore_ascii_case(&clean))
+            {
+                stale_providers.push(clean);
+            }
+        };
+        push_if_stale(&session.model.provider);
+        for cp in &startup_connected {
+            push_if_stale(&cp.provider_id);
+        }
+        if !stale_providers.is_empty() {
+            trigger_providers_model_refresh_with_registry(
+                stale_providers,
+                &startup_reg,
+                session,
+                &mut state,
+                false,
+                &agent_tx,
+            );
         }
     }
+
+    // Warm the @file autocomplete cache off the UI thread so first '@' keystroke hits RAM.
+    crate::file_complete::spawn_warm_file_paths_cache(session.cwd.clone(), || {});
 
     // Render initial screen
     render_and_mark_approval(&mut state, &editor, session, &mut terminal, &mut renderer);
@@ -348,7 +445,7 @@ pub async fn run_interactive_mode(
                     LoopInput::Term(evt)
                 }
                 Some(sig) = agent_rx.recv() => LoopInput::Signal(sig),
-                _ = tick_interval.tick(), if turn_running => LoopInput::Tick,
+                _ = tick_interval.tick(), if turn_running || background_busy => LoopInput::Tick,
             }
         };
 
@@ -443,7 +540,13 @@ pub async fn run_interactive_mode(
                         }
                     }
                     Event::Paste(pasted) => {
-                        if handle_interactive_paste(&pasted, session, &mut state, &mut editor) {
+                        if handle_interactive_paste_with_tx(
+                            &pasted,
+                            session,
+                            &mut state,
+                            &mut editor,
+                            Some(&agent_tx),
+                        ) {
                             render_and_mark_approval(
                                 &mut state,
                                 &editor,
@@ -457,7 +560,7 @@ pub async fn run_interactive_mode(
                         let had_tool_approval = state.has_tool_approval();
                         // Apply agent signals that are already queued so a key press
                         // cannot start a new turn before the previous one was persisted.
-                        if let Some(running) = drain_agent_signals_async(
+                        let (running_opt, drained_any) = drain_agent_signals_report_async(
                             &mut agent_rx,
                             session,
                             &mut state,
@@ -465,9 +568,25 @@ pub async fn run_interactive_mode(
                             mcp_manager.as_deref_mut(),
                             codemode_enabled,
                         )
-                        .await
+                        .await;
+                        apply_running_transition(running_opt, &mut turn_running, &mut background_busy);
+                        if std::mem::take(&mut state.file_completion_warmed)
+                            && state.selector.is_none()
+                            && !state.has_tool_approval()
                         {
-                            turn_running = running;
+                            let current_text = editor.text();
+                            update_autocomplete_with_context_and_tx(
+                                &mut editor,
+                                &current_text,
+                                &session.cwd,
+                                Some(session),
+                                session
+                                    .settings
+                                    .theme
+                                    .as_deref()
+                                    .or(Some(state.theme.name.as_str())),
+                                Some(&agent_tx),
+                            );
                         }
                         // Zero-frame approval guard: if an approval request arrived during signal
                         // drain, render it first and drop this keypress rather than confirming blindly.
@@ -481,9 +600,8 @@ pub async fn run_interactive_mode(
                             );
                             continue 'outer;
                         }
-                        if let Some(key_str) = normalize_crossterm_key(key_event) {
-                            if key_str == "ctrl+t" {
-                                state.thinking_expanded = !state.thinking_expanded;
+                        let Some(key_str) = normalize_crossterm_key(key_event) else {
+                            if drained_any {
                                 render_and_mark_approval(
                                     &mut state,
                                     &editor,
@@ -491,8 +609,10 @@ pub async fn run_interactive_mode(
                                     &mut terminal,
                                     &mut renderer,
                                 );
-                                continue 'outer;
                             }
+                            continue 'outer;
+                        };
+                        {
                             // 1. Selector overlay handling
                             if state.selector.is_some() {
                                 if state.selector.as_ref().map(|s| s.kind)
@@ -536,13 +656,29 @@ pub async fn run_interactive_mode(
                                 continue 'outer;
                             }
 
-                            // 2. Interrupt handling depends on whether a turn is running
-                            if turn_running {
+                            if keybindings.matches(&key_str, TuiAction::ToggleThinking) {
+                                state.thinking_expanded = !state.thinking_expanded;
+                                render_and_mark_approval(
+                                    &mut state,
+                                    &editor,
+                                    session,
+                                    &mut terminal,
+                                    &mut renderer,
+                                );
+                                continue 'outer;
+                            }
+
+                            // 2. Interrupt handling depends on whether a turn or background operation is running
+                            if turn_running || background_busy {
                                 if keybindings.matches(&key_str, TuiAction::Interrupt) {
                                     let aborted = session.abort();
                                     state.items.push(TranscriptItem::System(
                                         if aborted {
-                                            "Cancelling current turn...".to_string()
+                                            if background_busy {
+                                                "Cancelling current operation...".to_string()
+                                            } else {
+                                                "Cancelling current turn...".to_string()
+                                            }
                                         } else {
                                             "No running turn to cancel.".to_string()
                                         },
@@ -561,8 +697,17 @@ pub async fn run_interactive_mode(
                                     let text = editor.text();
                                     let trimmed = text.trim().to_string();
                                     if !trimmed.is_empty() {
-                                        queue_busy_submission(&trimmed, true, session, &mut state);
-                                        editor.clear();
+                                        let _ = handle_busy_submit_or_notice(
+                                            &trimmed,
+                                            true,
+                                            turn_running,
+                                            background_busy,
+                                            session,
+                                            &mut state,
+                                        );
+                                        if turn_running {
+                                            editor.clear();
+                                        }
                                     }
                                     render_and_mark_approval(
                                         &mut state,
@@ -609,8 +754,7 @@ pub async fn run_interactive_mode(
                                 continue 'outer;
                             }
                             if keybindings.matches(&key_str, TuiAction::ScrollBottom) {
-                                state.scroll_offset = 0;
-                                state.scroll_anchor.store(0, Ordering::Relaxed);
+                                reset_scroll_to_bottom(&mut state);
                                 render_and_mark_approval(
                                     &mut state,
                                     &editor,
@@ -622,6 +766,15 @@ pub async fn run_interactive_mode(
                             }
 
                             // 3. Normal editor input handling
+                            let before_cursor = (
+                                editor.cursor_row,
+                                editor.cursor_col,
+                                editor
+                                    .autocomplete
+                                    .as_ref()
+                                    .map(|a| (a.selected, a.items.len())),
+                            );
+                            let had_approval = state.has_tool_approval();
                             let output = editor.handle_editor_key(&key_str, &keybindings);
                             match output {
                                 EditorOutput::Submit(submitted) => {
@@ -638,8 +791,14 @@ pub async fn run_interactive_mode(
                                         continue 'outer;
                                     }
 
-                                    if turn_running {
-                                        queue_busy_submission(trimmed, false, session, &mut state);
+                                    if handle_busy_submit_or_notice(
+                                        trimmed,
+                                        false,
+                                        turn_running,
+                                        background_busy,
+                                        session,
+                                        &mut state,
+                                    ) {
                                         render_and_mark_approval(
                                             &mut state,
                                             &editor,
@@ -720,6 +879,39 @@ pub async fn run_interactive_mode(
                                                 &mut renderer,
                                             );
                                         }
+                                        SlashCommandOutcome::StartMcpReconnect(target) => {
+                                            if let Some(handle) = spawn_mcp_reconnect(
+                                                target.as_deref(),
+                                                mcp_manager.as_deref(),
+                                                &mut state,
+                                                &agent_tx,
+                                            ) {
+                                                background_tasks.push(handle);
+                                            }
+                                            render_and_mark_approval(
+                                                &mut state,
+                                                &editor,
+                                                session,
+                                                &mut terminal,
+                                                &mut renderer,
+                                            );
+                                        }
+                                        SlashCommandOutcome::StartMcpResources => {
+                                            if let Some(handle) = spawn_mcp_resources(
+                                                mcp_manager.as_deref(),
+                                                &mut state,
+                                                &agent_tx,
+                                            ) {
+                                                background_tasks.push(handle);
+                                            }
+                                            render_and_mark_approval(
+                                                &mut state,
+                                                &editor,
+                                                session,
+                                                &mut terminal,
+                                                &mut renderer,
+                                            );
+                                        }
                                         SlashCommandOutcome::Compact(custom_instructions) => {
                                             let keep = crate::compaction::CompactionSettings::for_context_window(
                                                 session.model.context_window,
@@ -751,14 +943,71 @@ pub async fn run_interactive_mode(
                                                     session,
                                                     prep,
                                                     custom_instructions,
+                                                    state.auth_file.as_deref(),
                                                     &agent_tx,
                                                 ));
-                                                turn_running = true;
+                                                background_busy = true;
                                             } else {
                                                 state.invalidate_context_tokens();
                                                 state.items.push(TranscriptItem::System(
                                                     "History below compaction threshold; no compaction performed.".to_string(),
                                                 ));
+                                            }
+                                            render_and_mark_approval(
+                                                &mut state,
+                                                &editor,
+                                                session,
+                                                &mut terminal,
+                                                &mut renderer,
+                                            );
+                                        }
+                                        SlashCommandOutcome::StartTreeNavigate {
+                                            entry_id,
+                                            summarize,
+                                        } => {
+                                            if summarize {
+                                                match session.prepare_tree_navigation_summary(&entry_id) {
+                                                    Err(e) => state.items.push(TranscriptItem::System(format!(
+                                                        "Failed to switch branch: {e}"
+                                                    ))),
+                                                    Ok(None) => {
+                                                        match session.apply_tree_navigation(&entry_id, None, None) {
+                                                            Ok(()) => {
+                                                                super::state::sync_state_from_session(&mut state, session);
+                                                                state.items.push(TranscriptItem::System(format!(
+                                                                    "Switched to branch at {entry_id}"
+                                                                )));
+                                                            }
+                                                            Err(e) => state.items.push(TranscriptItem::System(format!(
+                                                                "Failed to switch branch: {e}"
+                                                            ))),
+                                                        }
+                                                    }
+                                                    Ok(Some((old_leaf_id, entries))) => {
+                                                        state.is_busy = true;
+                                                        state.status = Some(
+                                                            "Summarizing abandoned branch...".to_string(),
+                                                        );
+                                                        *state
+                                                            .turn_started_at
+                                                            .lock()
+                                                            .unwrap_or_else(|e| e.into_inner()) =
+                                                            Some(std::time::Instant::now());
+                                                        *state
+                                                            .turn_completed_at
+                                                            .lock()
+                                                            .unwrap_or_else(|e| e.into_inner()) = None;
+                                                        background_tasks.push(start_tree_navigation(
+                                                            session,
+                                                            entry_id,
+                                                            old_leaf_id,
+                                                            entries,
+                                                            state.auth_file.as_deref(),
+                                                            &agent_tx,
+                                                        ));
+                                                        background_busy = true;
+                                                    }
+                                                }
                                             }
                                             render_and_mark_approval(
                                                 &mut state,
@@ -816,7 +1065,7 @@ pub async fn run_interactive_mode(
                                                         continue 'outer;
                                                     }
                                                 };
-                                            state.scroll_offset = 0;
+                                            reset_scroll_to_bottom(&mut state);
                                             state.items.push(TranscriptItem::User(trimmed.to_string()));
                                             state.last_prompt_text = Some(trimmed.to_string());
                                             // Keep the fully expanded prompt so the overflow
@@ -849,12 +1098,13 @@ pub async fn run_interactive_mode(
                                     }
                                 }
                                 EditorOutput::Changed(current_text) => {
-                                    update_autocomplete_with_context(
+                                    update_autocomplete_with_context_and_tx(
                                         &mut editor,
                                         &current_text,
                                         &session.cwd,
                                         Some(session),
                                         session.settings.theme.as_deref().or(Some(state.theme.name.as_str())),
+                                        Some(&agent_tx),
                                     );
                                     render_and_mark_approval(
                                         &mut state,
@@ -865,20 +1115,12 @@ pub async fn run_interactive_mode(
                                     );
                                 }
                                 EditorOutput::None => {
-                                    let before_cursor = (
-                                        editor.cursor_row,
-                                        editor.cursor_col,
-                                        editor
-                                            .autocomplete
-                                            .as_ref()
-                                            .map(|a| (a.selected, a.items.len())),
-                                    );
-                                    let had_approval = state.has_tool_approval();
-                                    sync_autocomplete_on_editor_none(
+                                    sync_autocomplete_on_editor_none_with_tx(
                                         &mut editor,
                                         &key_str,
                                         session,
                                         &state,
+                                        Some(&agent_tx),
                                     );
                                     let after_cursor = (
                                         editor.cursor_row,
@@ -888,7 +1130,8 @@ pub async fn run_interactive_mode(
                                             .as_ref()
                                             .map(|a| (a.selected, a.items.len())),
                                     );
-                                    if after_cursor != before_cursor
+                                    if drained_any
+                                        || after_cursor != before_cursor
                                         || state.has_tool_approval() != had_approval
                                     {
                                         render_and_mark_approval(
@@ -914,9 +1157,19 @@ pub async fn run_interactive_mode(
                         break;
                     };
                     if let AgentSignal::McpAuthCompleted { server, result } = sig {
-                        finish_mcp_auth_signal(
+                        if let Some(handle) = finish_mcp_auth_signal(
                             server,
                             result,
+                            mcp_manager.as_deref(),
+                            &mut state,
+                            &agent_tx,
+                        ) {
+                            background_tasks.push(handle);
+                        }
+                        should_render = true;
+                    } else if let AgentSignal::McpReconnected(outcomes) = sig {
+                        finish_mcp_reconnect_signal(
+                            outcomes,
                             mcp_manager.as_deref_mut(),
                             session,
                             &mut state,
@@ -924,6 +1177,23 @@ pub async fn run_interactive_mode(
                         )
                         .await;
                         should_render = true;
+                    } else if matches!(sig, AgentSignal::FileCompletionWarmed) {
+                        if state.selector.is_none() && !state.has_tool_approval() {
+                            let current_text = editor.text();
+                            update_autocomplete_with_context_and_tx(
+                                &mut editor,
+                                &current_text,
+                                &session.cwd,
+                                Some(session),
+                                session
+                                    .settings
+                                    .theme
+                                    .as_deref()
+                                    .or(Some(state.theme.name.as_str())),
+                                Some(&agent_tx),
+                            );
+                            should_render = true;
+                        }
                     } else {
                         let render_immediately = matches!(
                             sig,
@@ -934,7 +1204,11 @@ pub async fn run_interactive_mode(
                         );
                         let outcome =
                             handle_agent_signal_async(sig, session, &mut state, &agent_tx).await;
+                        let is_bg_end = matches!(outcome, SignalOutcome::BackgroundEnded);
                         let changed = apply_signal_outcome(outcome, &mut state, &mut turn_running);
+                        if is_bg_end {
+                            background_busy = false;
+                        }
                         if changed || render_immediately {
                             should_render = true;
                         }
@@ -969,6 +1243,7 @@ pub async fn run_interactive_mode(
     session.abort();
     session.set_approval_handler(None);
     state.cancel_active_discovery();
+    state.abort_turn_tasks();
     background_tasks.abort_all();
     if let Some(pending) = state.pending_approval.take() {
         let _ = pending.reply_tx.send(false);

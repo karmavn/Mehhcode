@@ -294,13 +294,62 @@ pub fn build_safe_http_client(
     let mut builder = reqwest::Client::builder()
         .connect_timeout(connect_timeout)
         .redirect(reqwest::redirect::Policy::none())
-        .dns_resolver(Arc::new(SafeDnsResolver::new(policy)));
+        .dns_resolver(Arc::new(SafeDnsResolver::new(policy)))
+        .no_proxy();
     if let Some(timeout) = request_timeout {
         builder = builder.timeout(timeout);
     }
     builder
         .build()
         .context("failed to build SSRF-hardened HTTP client")
+}
+
+/// Strips credentials, query parameters, and fragments from a URL before including it in errors.
+pub fn sanitize_url_for_error(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Ok(mut parsed) = reqwest::Url::parse(trimmed) {
+        let _ = parsed.set_username("");
+        let _ = parsed.set_password(None);
+        parsed.set_query(None);
+        parsed.set_fragment(None);
+        return parsed.into();
+    }
+    let without_frag_query = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
+    if let Some((scheme, rest)) = without_frag_query.split_once("://") {
+        let host_part = rest.rsplit_once('@').map(|(_, h)| h).unwrap_or(rest);
+        format!("{scheme}://{host_part}")
+    } else {
+        without_frag_query.to_string()
+    }
+}
+
+pub(crate) fn non_empty_trimmed(val: Option<&str>) -> Option<String> {
+    val.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+pub(crate) fn non_empty_env(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+pub(crate) fn insert_custom_headers(
+    header_map: &mut reqwest::header::HeaderMap,
+    headers: Option<&std::collections::HashMap<String, String>>,
+) -> Result<(), String> {
+    if let Some(map) = headers {
+        for (k, v) in map {
+            let name = reqwest::header::HeaderName::from_bytes(k.as_bytes())
+                .map_err(|e| format!("Invalid header name '{k}': {e}"))?;
+            let value = reqwest::header::HeaderValue::from_str(v)
+                .map_err(|e| format!("Invalid header value for '{k}': {e}"))?;
+            header_map.insert(name, value);
+        }
+    }
+    Ok(())
 }
 
 /// Normalizes a caller-supplied URL (`http`/`https` only, repairs whitespace after `://`,
@@ -470,9 +519,30 @@ fn has_sensitive_token_prefix(raw: &str) -> bool {
     };
     match candidate.as_bytes().first() {
         Some(b's') => candidate.starts_with("sk-"),
-        Some(b'g') => candidate.starts_with("ghp_") || candidate.starts_with("gho_"),
-        Some(b'A') => candidate.starts_with("AKIA"),
+        Some(b'g') => {
+            candidate.starts_with("ghp_")
+                || candidate.starts_with("gho_")
+                || candidate.starts_with("ghu_")
+                || candidate.starts_with("ghs_")
+                || candidate.starts_with("ghr_")
+                || candidate.starts_with("github_pat_")
+                || candidate.starts_with("gsk_")
+        }
+        Some(b'A') => {
+            candidate.starts_with("AKIA")
+                || candidate.starts_with("ASIA")
+                || candidate.starts_with("AIza")
+                || candidate.starts_with("ABSK")
+        }
+        Some(b'b') => candidate.starts_with("bedrock-api-key-"),
         Some(b'e') => candidate.starts_with("eyJ"),
+        Some(b'x') => {
+            candidate.starts_with("xoxb-")
+                || candidate.starts_with("xoxp-")
+                || candidate.starts_with("xoxs-")
+                || candidate.starts_with("xoxa-")
+        }
+        Some(b'h') => candidate.starts_with("hf_"),
         _ => false,
     }
 }
@@ -547,8 +617,11 @@ fn query_pair_is_sensitive(key: &str, value: &str) -> bool {
     false
 }
 
-/// Returns true when the URL carries query parameters or path/query tokens that could leak secrets.
+/// Returns true when the URL carries credentials, query parameters, fragments, or path tokens that could leak secrets.
 pub fn url_contains_potential_secret(url: &reqwest::Url) -> bool {
+    if !url.username().is_empty() || url.password().is_some() {
+        return true;
+    }
     if let Some(raw_query) = url.query() {
         if !raw_query.contains('%') && !raw_query.contains('+') {
             for piece in raw_query.split('&') {
@@ -568,6 +641,19 @@ pub fn url_contains_potential_secret(url: &reqwest::Url) -> bool {
             }
         }
     }
+    if let Some(raw_frag) = url.fragment() {
+        let frag_query = raw_frag.split_once('?').map(|(_, q)| q).unwrap_or(raw_frag);
+        for piece in frag_query.split('&') {
+            if piece.is_empty() {
+                continue;
+            }
+            let (raw_key, value) = piece.split_once('=').unwrap_or((piece, ""));
+            let key = percent_decode_ascii(raw_key);
+            if query_pair_is_sensitive(&key, value) || has_sensitive_token_prefix(piece) {
+                return true;
+            }
+        }
+    }
     if let Some(segments) = url.path_segments() {
         for segment in segments {
             if has_sensitive_token_prefix(segment) {
@@ -584,8 +670,14 @@ pub fn url_contains_potential_secret(url: &reqwest::Url) -> bool {
 }
 
 /// Checks whether a URL is safe to relay to third-party remote extractors:
-/// rejects private/local/single-label destinations and secret-bearing URLs.
+/// requires http/https without embedded credentials, and rejects private/local/single-label destinations and secret-bearing URLs.
 pub fn is_eligible_for_remote_extract(url: &reqwest::Url) -> Result<(), &'static str> {
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err("Only http and https URLs are eligible for remote extraction");
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("URLs with embedded credentials cannot be sent to external extractors");
+    }
     let Some(host) = url.host_str().filter(|h| !h.is_empty()) else {
         return Err("URL is missing a host");
     };
@@ -775,5 +867,132 @@ mod tests {
             ),
             "https://api.openai.com/v1/chat/completions"
         );
+    }
+
+    #[test]
+    fn remote_extract_and_secret_checks_reject_credentials_schemes_and_tokens() {
+        for raw in [
+            "ftp://example.com/file",
+            "file://example.com/etc/passwd",
+            "https://user:pass@example.com/docs",
+            "https://token-only@example.com/docs",
+        ] {
+            let url = reqwest::Url::parse(raw).unwrap();
+            assert!(
+                is_eligible_for_remote_extract(&url).is_err(),
+                "expected remote extract rejection for {raw}"
+            );
+        }
+
+        for secret_url in [
+            "https://user:pass@example.com/docs",
+            "https://token@example.com/docs",
+            "https://example.com/cb#access_token=abc",
+            "https://example.com/q?key=AIzaSyDummyGoogleApiKey1234567890",
+            "https://example.com/q?tok=ASIAIOSFODNN7EXAMPLE",
+            "https://example.com/q?pat=github_pat_11ABCDEFG_0123456789abcdef",
+            "https://example.com/q?slack=xoxb-1234567890-abcdef",
+            "https://example.com/q?hf=hf_abcdefghijklmnopqrstuvwxyz",
+            "https://example.com/q?groq=gsk_abcdefghijklmnopqrstuvwxyz",
+        ] {
+            let url = reqwest::Url::parse(secret_url).unwrap();
+            assert!(
+                url_contains_potential_secret(&url),
+                "expected secret detection for {secret_url}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn safe_http_client_ignores_ambient_proxy_for_ssrf_policies() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        static PROXY_ENV_MUTEX: std::sync::LazyLock<tokio::sync::Mutex<()>> =
+            std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
+
+        struct EnvGuard(&'static str, Option<std::ffi::OsString>);
+        impl EnvGuard {
+            fn set(key: &'static str, val: &str) -> Self {
+                let prev = std::env::var_os(key);
+                unsafe {
+                    std::env::set_var(key, val);
+                }
+                Self(key, prev)
+            }
+        }
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    match &self.1 {
+                        Some(v) => std::env::set_var(self.0, v),
+                        None => std::env::remove_var(self.0),
+                    }
+                }
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_clone = hits.clone();
+        let server = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                hits_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                    .await;
+            }
+        });
+
+        let proxy_url = format!("http://127.0.0.1:{port}");
+        let (public_only, public_and_loopback) = {
+            let _lock = PROXY_ENV_MUTEX.lock().await;
+            let _g1 = EnvGuard::set("HTTP_PROXY", &proxy_url);
+            let _g2 = EnvGuard::set("http_proxy", &proxy_url);
+            let _g3 = EnvGuard::set("ALL_PROXY", &proxy_url);
+            (
+                build_safe_http_client(
+                    DnsPolicy::PublicOnly,
+                    Duration::from_secs(2),
+                    Some(Duration::from_secs(2)),
+                )
+                .unwrap(),
+                build_safe_http_client(
+                    DnsPolicy::PublicAndLoopback,
+                    Duration::from_secs(2),
+                    Some(Duration::from_secs(2)),
+                )
+                .unwrap(),
+            )
+        };
+
+        assert!(public_only.get("http://nonexistent.invalid/").send().await.is_err());
+        assert!(public_and_loopback.get("http://nonexistent.invalid/").send().await.is_err());
+        assert_eq!(
+            hits.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "ambient proxy must not intercept PublicOnly or PublicAndLoopback requests"
+        );
+        server.abort();
+    }
+
+    #[test]
+    fn url_contains_potential_secret_handles_fragment_queries_encoded_keys_and_vendor_prefixes() {
+        for raw in [
+            "https://example.com/#?api_key=abc",
+            "https://example.com/#access%5Ftoken=secret",
+            "https://example.com/v1/models?key=AIzaSyDummyGoogleKeyValue12345",
+            "https://example.com/bedrock/ABSKDummyBedrockTokenValue12345",
+            "https://example.com/bedrock/bedrock-api-key-dummy12345",
+        ] {
+            let url = reqwest::Url::parse(raw).unwrap();
+            assert!(
+                url_contains_potential_secret(&url),
+                "expected secret detection for {raw}"
+            );
+        }
     }
 }

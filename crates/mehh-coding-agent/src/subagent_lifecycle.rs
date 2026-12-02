@@ -218,11 +218,33 @@ pub fn prune_old_manifests(dir: &Path, max_keep: usize) -> usize {
     prune_old_manifests_preserving(dir, max_keep, None)
 }
 
+fn ensure_safe_store_dir(dir: &Path) -> Result<(), String> {
+    match std::fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(format!(
+                    "refusing symlink or non-directory agent store {}",
+                    dir.display()
+                ));
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(format!("failed to stat {}: {err}", dir.display())),
+    }
+}
+
 fn prune_old_manifests_preserving(
     dir: &Path,
     max_keep: usize,
     protected_path: Option<&Path>,
 ) -> usize {
+    let Ok(dir_meta) = std::fs::symlink_metadata(dir) else {
+        return 0;
+    };
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+        return 0;
+    }
     let Ok(entries) = std::fs::read_dir(dir) else {
         return 0;
     };
@@ -239,7 +261,7 @@ fn prune_old_manifests_preserving(
         let Some(stem) = file_name.strip_suffix(".json") else {
             continue;
         };
-        if validate_agent_id(stem).is_err() {
+        if !stem.starts_with("sub-") || validate_agent_id(stem).is_err() {
             continue;
         }
         let Ok(meta) = std::fs::symlink_metadata(&path) else {
@@ -280,9 +302,19 @@ fn prune_old_manifests_preserving(
 /// Writes a manifest atomically with restricted permissions to `<dir>/<agent_id>.json`.
 pub fn write_manifest(dir: &Path, manifest: &SubagentManifest) -> Result<PathBuf, String> {
     validate_agent_id(&manifest.agent_id)?;
+    ensure_safe_store_dir(dir)?;
     std::fs::create_dir_all(dir)
         .map_err(|err| format!("failed to create {}: {err}", dir.display()))?;
+    ensure_safe_store_dir(dir)?;
     let path = dir.join(format!("{}.json", manifest.agent_id));
+    if let Ok(meta) = std::fs::symlink_metadata(&path) {
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "refusing to write manifest through symlink {}",
+                path.display()
+            ));
+        }
+    }
     let json = serde_json::to_string_pretty(manifest)
         .map_err(|err| format!("failed to serialize manifest: {err}"))?;
     crate::settings::write_file_atomic(&path, json.as_bytes(), true)
@@ -500,6 +532,43 @@ mod tests {
         assert!(dir.join("sub-3.json").exists());
         assert!(dir.join("sub-4.json").exists());
         assert!(!dir.join("sub-0.json").exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn prune_old_manifests_preserves_non_subagent_json_and_write_rejects_symlink_dir() {
+        let dir = std::env::temp_dir().join(format!("mehh_lc_non_sub_{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("notes.json"), r#"{"keep":true}"#).unwrap();
+
+        for i in 0..4u64 {
+            let m = new_manifest(format!("sub-{i}"), "research".into(), "m".into(), 1000 + i as i64);
+            write_manifest(&dir, &m).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        let removed = prune_old_manifests(&dir, 2);
+        assert_eq!(removed, 2);
+        assert!(
+            dir.join("notes.json").exists(),
+            "non-subagent JSON file must never be deleted by manifest pruning"
+        );
+
+        let real_target = dir.join("real_target");
+        std::fs::create_dir_all(&real_target).unwrap();
+        let store_link = dir.join("store_link");
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&real_target, &store_link).is_ok();
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_dir(&real_target, &store_link).is_ok();
+        if linked {
+            let m = new_manifest("sub-symlink".into(), "research".into(), "m".into(), 1000);
+            assert!(
+                write_manifest(&store_link, &m).is_err(),
+                "write_manifest must reject symlinked store directory"
+            );
+        }
+
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

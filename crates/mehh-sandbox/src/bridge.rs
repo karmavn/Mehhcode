@@ -13,7 +13,7 @@ pub fn run_linux_uds_bridge<S: AsRef<std::ffi::OsStr>>(
     use std::os::unix::net::UnixStream;
     use std::os::unix::process::ExitStatusExt;
     use std::process::Command;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::Arc;
 
     let trimmed = if command_and_args
@@ -45,45 +45,87 @@ pub fn run_linux_uds_bridge<S: AsRef<std::ffi::OsStr>>(
     };
     let _ = listener.set_nonblocking(true);
 
+    const MAX_BRIDGE_CONNS: usize = 128;
+
     let stop = Arc::new(AtomicBool::new(false));
     let stop_accept = Arc::clone(&stop);
     let uds_owned = uds_path.to_path_buf();
-
-    let accept_thread = std::thread::spawn(move || {
-        while !stop_accept.load(Ordering::Relaxed) {
-            match listener.accept() {
-                Ok((tcp, _)) => {
-                    let uds_target = uds_owned.clone();
-                    std::thread::spawn(move || {
-                        let _ = tcp.set_nonblocking(false);
-                        let Ok(unix) = UnixStream::connect(&uds_target) else {
-                            return;
-                        };
-                        let Ok(mut tcp_read) = tcp.try_clone() else {
-                            return;
-                        };
-                        let mut tcp_write = tcp;
-                        let Ok(mut unix_read) = unix.try_clone() else {
-                            return;
-                        };
-                        let mut unix_write = unix;
-
-                        let t1 = std::thread::spawn(move || {
-                            let _ = io::copy(&mut tcp_read, &mut unix_write);
-                            let _ = unix_write.shutdown(std::net::Shutdown::Write);
-                        });
-                        let _ = io::copy(&mut unix_read, &mut tcp_write);
-                        let _ = tcp_write.shutdown(std::net::Shutdown::Write);
-                        let _ = t1.join();
-                    });
-                }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(std::time::Duration::from_millis(10));
-                }
-                Err(_) => break,
-            }
+    let active_conns = Arc::new(AtomicUsize::new(0));
+    struct ConnGuard(Arc<AtomicUsize>);
+    impl Drop for ConnGuard {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::AcqRel);
         }
-    });
+    }
+
+    let accept_thread = match std::thread::Builder::new()
+        .name("mehh-sandbox-bridge".to_string())
+        .spawn(move || {
+            while !stop_accept.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((tcp, _)) => {
+                        if active_conns
+                            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                                (n < MAX_BRIDGE_CONNS).then_some(n + 1)
+                            })
+                            .is_err()
+                        {
+                            drop(tcp);
+                            continue;
+                        }
+                        let guard = ConnGuard(Arc::clone(&active_conns));
+                        let uds_target = uds_owned.clone();
+                        if let Err(err) = std::thread::Builder::new()
+                            .name("mehh-sandbox-conn".to_string())
+                            .spawn(move || {
+                                let _conn_guard = guard;
+                                let _ = tcp.set_nonblocking(false);
+                                let Ok(unix) = UnixStream::connect(&uds_target) else {
+                                    return;
+                                };
+                                let Ok(mut tcp_read) = tcp.try_clone() else {
+                                    return;
+                                };
+                                let mut tcp_write = tcp;
+                                let Ok(mut unix_read) = unix.try_clone() else {
+                                    return;
+                                };
+                                let mut unix_write = unix;
+
+                                let t1 = std::thread::Builder::new()
+                                    .name("mehh-sandbox-pipe".to_string())
+                                    .spawn(move || {
+                                        let _ = io::copy(&mut tcp_read, &mut unix_write);
+                                        let _ = unix_write.shutdown(std::net::Shutdown::Write);
+                                    });
+                                match t1 {
+                                    Ok(handle) => {
+                                        let _ = io::copy(&mut unix_read, &mut tcp_write);
+                                        let _ = tcp_write.shutdown(std::net::Shutdown::Write);
+                                        let _ = handle.join();
+                                    }
+                                    Err(err) => {
+                                        eprintln!("sandbox bridge: pipe thread spawn failed: {err}");
+                                    }
+                                }
+                            })
+                        {
+                            eprintln!("sandbox bridge: conn thread spawn failed: {err}");
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        }) {
+        Ok(h) => Some(h),
+        Err(err) => {
+            eprintln!("sandbox bridge: accept thread spawn failed: {err}");
+            None
+        }
+    };
 
     let proxy_url = format!("http://127.0.0.1:{port}");
     let mut cmd = Command::new(program.as_ref());
@@ -112,6 +154,8 @@ pub fn run_linux_uds_bridge<S: AsRef<std::ffi::OsStr>>(
     };
 
     stop.store(true, Ordering::Relaxed);
-    let _ = accept_thread.join();
+    if let Some(handle) = accept_thread {
+        let _ = handle.join();
+    }
     exit_code
 }

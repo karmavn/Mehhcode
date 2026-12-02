@@ -25,6 +25,9 @@ pub const DEFAULT_RESERVE_TOKENS: usize = 16_384;
 /// Maximum character limit for tool results in serialized conversation transcripts.
 pub const TOOL_RESULT_MAX_CHARS: usize = 2000;
 
+/// Maximum character limit per tool-call argument value in serialized conversation transcripts.
+pub const TOOL_CALL_ARG_MAX_CHARS: usize = 1000;
+
 /// Budget settings controlling proactive and overflow-triggered compaction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CompactionSettings {
@@ -97,13 +100,68 @@ pub fn effective_context_tokens(messages: &[Message], overhead_tokens: usize) ->
                 .saturating_add(a.usage.cache_read)
                 .saturating_add(a.usage.cache_write);
             if prompt_used > 0 {
-                return (prompt_used as usize)
+                return usize::try_from(prompt_used)
+                    .unwrap_or(usize::MAX)
                     .saturating_add(estimate_message_tokens(&messages[idx]))
                     .saturating_add(estimate_context_tokens(&messages[idx + 1..]));
             }
         }
     }
     estimate_context_tokens(messages).saturating_add(overhead_tokens)
+}
+
+/// Returns `effective_context_tokens` when no `Compaction` or `ContextEdit` boundary
+/// has reshaped the active branch since the last non-error assistant reply; otherwise
+/// ignores pre-boundary provider usage (which counted pre-compaction / pre-edit tokens)
+/// unless a newer post-boundary assistant reply with usage exists in `active_entries`.
+pub fn effective_context_tokens_for_entries(
+    active_entries: &[&SessionEntry],
+    context_messages: &[Message],
+    overhead_tokens: usize,
+) -> usize {
+    let last_boundary = active_entries.iter().rposition(|e| {
+        matches!(
+            e.kind,
+            SessionEntryKind::Compaction { .. } | SessionEntryKind::ContextEdit { .. }
+        )
+    });
+    let Some(boundary_idx) = last_boundary else {
+        return effective_context_tokens(context_messages, overhead_tokens);
+    };
+
+    for entry in active_entries[boundary_idx + 1..].iter().rev() {
+        if let SessionEntryKind::Message {
+            message: Message::Assistant(a),
+        } = &entry.kind
+        {
+            if matches!(a.stop_reason, StopReason::Error | StopReason::Aborted) {
+                continue;
+            }
+            let prompt_used = a
+                .usage
+                .input
+                .saturating_add(a.usage.cache_read)
+                .saturating_add(a.usage.cache_write);
+            if prompt_used > 0 {
+                if let Some(msg_idx) = context_messages.iter().rposition(|m| {
+                    matches!(
+                        m,
+                        Message::Assistant(ca)
+                            if ca.timestamp == a.timestamp
+                                && ca.usage == a.usage
+                                && ca.model == a.model
+                    )
+                }) {
+                    return usize::try_from(prompt_used)
+                        .unwrap_or(usize::MAX)
+                        .saturating_add(estimate_message_tokens(&context_messages[msg_idx]))
+                        .saturating_add(estimate_context_tokens(&context_messages[msg_idx + 1..]));
+                }
+            }
+        }
+    }
+
+    estimate_context_tokens(context_messages).saturating_add(overhead_tokens)
 }
 
 /// Explicit context-budget inputs for proactive compaction so compaction logic
@@ -115,6 +173,22 @@ pub struct ContextBudget {
     pub auto_compact_enabled: bool,
 }
 
+fn proactive_compaction_settings_for_tokens(
+    current_tokens: usize,
+    budget: ContextBudget,
+) -> Option<CompactionSettings> {
+    if !budget.auto_compact_enabled {
+        return None;
+    }
+    let comp_settings = CompactionSettings::for_context_window(budget.context_window, true);
+    should_auto_compact(
+        current_tokens,
+        usize::try_from(budget.context_window).unwrap_or(usize::MAX),
+        &comp_settings,
+    )
+    .then_some(comp_settings)
+}
+
 /// Returns `Some(CompactionSettings)` when `context_messages` + `overhead_tokens`
 /// crosses the proactive compaction threshold for `budget`, else `None`.
 pub fn proactive_compaction_settings_for_budget(
@@ -124,14 +198,23 @@ pub fn proactive_compaction_settings_for_budget(
     if !budget.auto_compact_enabled {
         return None;
     }
-    let comp_settings = CompactionSettings::for_context_window(budget.context_window, true);
     let current_tokens = effective_context_tokens(context_messages, budget.overhead_tokens);
-    should_auto_compact(
-        current_tokens,
-        usize::try_from(budget.context_window).unwrap_or(usize::MAX),
-        &comp_settings,
-    )
-    .then_some(comp_settings)
+    proactive_compaction_settings_for_tokens(current_tokens, budget)
+}
+
+/// Entry-aware proactive compaction threshold check that ignores pre-boundary usage
+/// after `Compaction` or `ContextEdit`.
+pub fn proactive_compaction_settings_for_entries(
+    active_entries: &[&SessionEntry],
+    context_messages: &[Message],
+    budget: ContextBudget,
+) -> Option<CompactionSettings> {
+    if !budget.auto_compact_enabled {
+        return None;
+    }
+    let current_tokens =
+        effective_context_tokens_for_entries(active_entries, context_messages, budget.overhead_tokens);
+    proactive_compaction_settings_for_tokens(current_tokens, budget)
 }
 
 /// Pure proactive compaction check using an explicit `ContextBudget`.
@@ -140,7 +223,8 @@ pub fn prepare_proactive_compaction_for_budget(
     context_messages: &[Message],
     budget: ContextBudget,
 ) -> Option<CompactionPreparation> {
-    let comp_settings = proactive_compaction_settings_for_budget(context_messages, budget)?;
+    let comp_settings =
+        proactive_compaction_settings_for_entries(active_entries, context_messages, budget)?;
     prepare_compaction_refs(active_entries, comp_settings.keep_recent_tokens)
 }
 
@@ -405,7 +489,7 @@ pub fn serialize_conversation(messages: &[Message]) -> String {
     for msg in messages {
         match msg {
             Message::User(u) => {
-                let text = u.content.text();
+                let text = crate::todo::strip_working_checklist_display(&u.content.text());
                 if !text.is_empty() {
                     push_sep(&mut out);
                     out.push_str("[User]: ");
@@ -438,20 +522,46 @@ pub fn serialize_conversation(messages: &[Message]) -> String {
                             }
                             out.push_str(k);
                             out.push('=');
-                            struct StringUtf8Writer<'a>(&'a mut String);
-                            impl std::io::Write for StringUtf8Writer<'_> {
+                            struct BoundedStringUtf8Writer<'a> {
+                                out: &'a mut String,
+                                remaining_chars: usize,
+                                truncated_chars: usize,
+                            }
+                            impl std::io::Write for BoundedStringUtf8Writer<'_> {
                                 fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
                                     let s = std::str::from_utf8(buf).map_err(|e| {
                                         std::io::Error::new(std::io::ErrorKind::InvalidData, e)
                                     })?;
-                                    self.0.push_str(s);
+                                    if self.remaining_chars == 0 {
+                                        self.truncated_chars += s.chars().count();
+                                        return Ok(buf.len());
+                                    }
+                                    let mut iter = s.char_indices();
+                                    if let Some((byte_end, _)) = iter.nth(self.remaining_chars) {
+                                        self.out.push_str(&s[..byte_end]);
+                                        self.remaining_chars = 0;
+                                        self.truncated_chars += 1 + iter.count();
+                                    } else {
+                                        self.out.push_str(s);
+                                        self.remaining_chars -= s.chars().count();
+                                    }
                                     Ok(buf.len())
                                 }
                                 fn flush(&mut self) -> std::io::Result<()> {
                                     Ok(())
                                 }
                             }
-                            let _ = serde_json::to_writer(StringUtf8Writer(&mut out), v);
+                            let mut writer = BoundedStringUtf8Writer {
+                                out: &mut out,
+                                remaining_chars: TOOL_CALL_ARG_MAX_CHARS,
+                                truncated_chars: 0,
+                            };
+                            let _ = serde_json::to_writer(&mut writer, v);
+                            let truncated = writer.truncated_chars;
+                            if truncated > 0 {
+                                use std::fmt::Write;
+                                let _ = write!(out, "... [{truncated} chars truncated]");
+                            }
                         }
                         out.push(')');
                     }
@@ -467,10 +577,11 @@ pub fn serialize_conversation(messages: &[Message]) -> String {
                     let mehh_ai::ToolResultContentBlock::Text(t) = b else {
                         continue;
                     };
+                    let cleaned = crate::todo::strip_working_checklist_display(&t.text);
+                    if cleaned.is_empty() {
+                        continue;
+                    }
                     if !header_written {
-                        if t.text.is_empty() {
-                            continue;
-                        }
                         push_sep(&mut out);
                         out.push_str("[Tool result]: ");
                         header_written = true;
@@ -482,18 +593,18 @@ pub fn serialize_conversation(messages: &[Message]) -> String {
                     }
 
                     if written_chars >= TOOL_RESULT_MAX_CHARS {
-                        remaining += t.text.chars().count();
+                        remaining += cleaned.chars().count();
                         continue;
                     }
                     let budget = TOOL_RESULT_MAX_CHARS - written_chars;
-                    let mut char_iter = t.text.char_indices();
+                    let mut char_iter = cleaned.char_indices();
                     if let Some((byte_end, _)) = char_iter.nth(budget) {
-                        out.push_str(&t.text[..byte_end]);
+                        out.push_str(&cleaned[..byte_end]);
                         written_chars = TOOL_RESULT_MAX_CHARS;
                         remaining += 1 + char_iter.count();
                     } else {
-                        out.push_str(&t.text);
-                        written_chars += t.text.chars().count();
+                        out.push_str(&cleaned);
+                        written_chars += cleaned.chars().count();
                     }
                 }
                 if header_written && remaining > 0 {
@@ -633,7 +744,7 @@ fn prepare_compaction_with<E: std::borrow::Borrow<SessionEntry>>(
     let mut cut_point_candidates = Vec::new();
     let mut tokens_before: usize = previous_summary
         .as_ref()
-        .map_or(0, |prev| prev.len().div_ceil(4));
+        .map_or(0, |prev| prev.chars().count().div_ceil(4));
 
     for (rel_idx, entry) in entries[boundary_start..].iter().enumerate() {
         let st = entry_stats_with_edits(entry.borrow(), &edits);
@@ -648,9 +759,11 @@ fn prepare_compaction_with<E: std::borrow::Borrow<SessionEntry>>(
         return None;
     }
 
+    let first_cut_candidate = cut_point_candidates[0];
+
     // Walk backwards from the tail, accumulating tokens until >= keep_recent_tokens
     let mut accumulated_tokens = 0;
-    let mut cut_index = cut_point_candidates[0];
+    let mut cut_index = first_cut_candidate;
     let mut budget_exceeded = false;
 
     for i in (boundary_start..entries.len()).rev() {
@@ -691,7 +804,7 @@ fn prepare_compaction_with<E: std::borrow::Borrow<SessionEntry>>(
             }
         }
         let can_rewind_to_turn_start = turn_start.is_some_and(|ts| {
-            if ts <= boundary_start {
+            if ts <= first_cut_candidate {
                 return false;
             }
             let rewind_extra_tokens: usize = stats[(ts - boundary_start)..(cut_index - boundary_start)]
@@ -713,11 +826,11 @@ fn prepare_compaction_with<E: std::borrow::Borrow<SessionEntry>>(
         cut_index
     };
 
-    if first_kept_index <= boundary_start {
+    if first_kept_index <= first_cut_candidate {
         first_kept_index = cut_point_candidates
             .iter()
             .copied()
-            .find(|&c| c > boundary_start)?;
+            .find(|&c| c > first_cut_candidate)?;
     }
 
     let mut messages_to_summarize = Vec::new();
@@ -906,7 +1019,12 @@ pub async fn compact_with_provider(
     // A reactive overflow compaction starts from a context that is already too
     // large. Clamp the summarization payload (including previous summary and
     // custom instructions) so the summary request itself cannot overflow.
-    let total_budget_chars = (model.context_window as usize)
+    let context_window = if model.context_window > 0 {
+        model.context_window as usize
+    } else {
+        128_000
+    };
+    let total_budget_chars = context_window
         .saturating_sub(8192)
         .saturating_mul(3)
         .max(4096);
@@ -926,9 +1044,23 @@ pub async fn compact_with_provider(
         }
     });
 
-    let instructions_text = custom_instructions
+    const MAX_CUSTOM_INSTRUCTIONS_CHARS: usize = 4_000;
+    let max_instr_chars = MAX_CUSTOM_INSTRUCTIONS_CHARS.min((total_budget_chars / 5).max(256));
+    let instructions_capped: Option<String> = custom_instructions
         .map(str::trim)
-        .filter(|s| !s.is_empty());
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            if s.chars().count() > max_instr_chars {
+                let end = s
+                    .char_indices()
+                    .nth(max_instr_chars)
+                    .map_or(s.len(), |(idx, _)| idx);
+                format!("{}\n[... custom instructions truncated]", &s[..end])
+            } else {
+                s.to_string()
+            }
+        });
+    let instructions_text = instructions_capped.as_deref();
     let prompt_template = if prev_summary_capped.is_some() {
         UPDATE_SUMMARIZATION_PROMPT
     } else {
@@ -978,6 +1110,9 @@ pub async fn compact_with_provider(
 
     let options = StreamOptions {
         api_key: api_key.map(|s| s.to_string()),
+        reasoning: mehh_ai::model_thinking_profile(model)
+            .can_disable
+            .then_some(mehh_ai::ThinkingLevel::Off),
         ..Default::default()
     };
 
@@ -2102,6 +2237,312 @@ mod tests {
         assert!(
             prep.is_some(),
             "provider-reported cache_read+input (190k) exceeds 200k-16k reserve even though chars/4 is tiny"
+        );
+    }
+
+    #[test]
+    fn proactive_compaction_ignores_pre_compaction_usage_after_boundary_and_strips_moim() {
+        let u1 = Message::User(UserMessage {
+            content: UserContent::Text(
+                "initial ask\n\n<working_checklist>\n- [ ] secret task\n</working_checklist>"
+                    .to_string(),
+            ),
+            timestamp: now_ms(),
+        });
+        let a1 = Message::Assistant(mehh_ai::AssistantMessage {
+            content: vec![AssistantContentBlock::Text(mehh_ai::TextContent {
+                text: "ok".to_string(),
+                text_signature: None,
+            })],
+            api: "anthropic-messages".to_string(),
+            provider: "anthropic".to_string(),
+            model: "claude-sonnet-4-5".to_string(),
+            response_id: None,
+            usage: mehh_ai::Usage {
+                input: 5_000,
+                output: 100,
+                cache_read: 185_000,
+                cache_write: 0,
+                total_tokens: 190_100,
+                cost: mehh_ai::UsageCost::default(),
+            },
+            stop_reason: StopReason::Stop,
+            error_message: None,
+            timestamp: now_ms(),
+        });
+        let tr1 = Message::ToolResult(mehh_ai::ToolResultMessage {
+            tool_call_id: "c1".to_string(),
+            tool_name: "read".to_string(),
+            content: vec![mehh_ai::ToolResultContentBlock::Text(mehh_ai::TextContent {
+                text: "tool body\n\n<working_checklist>\n- [ ] internal checklist\n</working_checklist>"
+                    .to_string(),
+                text_signature: None,
+            })],
+            details: None,
+            is_error: false,
+            timestamp: now_ms(),
+            duration_ms: None,
+            usage: None,
+        });
+        let serialized = serialize_conversation(&[u1.clone(), tr1.clone()]);
+        assert!(serialized.contains("initial ask"));
+        assert!(serialized.contains("tool body"));
+        assert!(
+            !serialized.contains("<working_checklist>") && !serialized.contains("secret task"),
+            "serialize_conversation must strip working_checklist blocks: {serialized}"
+        );
+
+        let mut sm = crate::session::SessionManager::in_memory(std::path::Path::new("."));
+        sm.append_message(u1).unwrap();
+        let kept_id = sm.append_message(a1.clone()).unwrap();
+        sm.append_entry(SessionEntryKind::Compaction {
+            summary: "short summary".to_string(),
+            first_kept_entry_id: kept_id,
+            tokens_before: 190_100,
+        })
+        .unwrap();
+        let ctx_after_compact = sm.build_context_messages();
+        let entries_compact = sm.active_path_entries();
+        let prep_after_compact = prepare_proactive_compaction_for_budget(
+            &entries_compact,
+            &ctx_after_compact,
+            ContextBudget {
+                context_window: 200_000,
+                overhead_tokens: 1_000,
+                auto_compact_enabled: true,
+            },
+        );
+        assert!(
+            prep_after_compact.is_none(),
+            "post-Compaction proactive check must ignore pre-compaction assistant usage"
+        );
+
+        let mut sm_ce = crate::session::SessionManager::in_memory(std::path::Path::new("."));
+        let ce_u1_id = sm_ce
+            .append_message(Message::User(UserMessage {
+                content: UserContent::Text("huge pre-edit ask".to_string()),
+                timestamp: now_ms(),
+            }))
+            .unwrap();
+        sm_ce.append_message(a1).unwrap();
+        sm_ce.append_context_edit(&ce_u1_id, None).unwrap();
+        let ctx_after_ce = sm_ce.build_context_messages();
+        let entries_ce = sm_ce.active_path_entries();
+        let prep_after_ce = prepare_proactive_compaction_for_budget(
+            &entries_ce,
+            &ctx_after_ce,
+            ContextBudget {
+                context_window: 200_000,
+                overhead_tokens: 1_000,
+                auto_compact_enabled: true,
+            },
+        );
+        assert!(
+            prep_after_ce.is_none(),
+            "post-ContextEdit proactive check must ignore pre-edit assistant usage"
+        );
+    }
+
+    #[test]
+    fn serialize_conversation_caps_large_tool_call_arguments() {
+        let huge_content = "x".repeat(10_000);
+        let mut args = serde_json::Map::new();
+        args.insert("path".to_string(), serde_json::json!("src/big.rs"));
+        args.insert("content".to_string(), serde_json::json!(huge_content));
+        let msg = Message::Assistant(AssistantMessage {
+            content: vec![AssistantContentBlock::ToolCall(ToolCall {
+                id: "tc_big".to_string(),
+                name: "write".to_string(),
+                arguments: args,
+                arguments_error: None,
+                thought_signature: None,
+            })],
+            api: "faux".to_string(),
+            provider: "faux".to_string(),
+            model: "faux-1".to_string(),
+            response_id: None,
+            usage: Usage::default(),
+            stop_reason: StopReason::ToolUse,
+            error_message: None,
+            timestamp: now_ms(),
+        });
+
+        let serialized = serialize_conversation(&[msg]);
+        assert!(serialized.contains("path=\"src/big.rs\""), "{serialized}");
+        assert!(
+            serialized.len() < 4_000,
+            "large tool-call arguments must be capped in serialized transcript, got {} bytes",
+            serialized.len()
+        );
+        assert!(
+            serialized.contains("truncated"),
+            "truncated tool-call arguments should include truncation marker: {serialized}"
+        );
+    }
+
+    #[tokio::test]
+    async fn compact_with_provider_and_non_message_boundary_keep_full_budget_and_advance_cut() {
+        // Both `u1` and `u2` sum >= 200 tokens, so `cut_index` lands directly on `u1`
+        // (`cut_point_candidates[0]`) while `boundary_start` points at `info0`.
+        let prep_raw = prepare_compaction(
+            &[
+                SessionEntry {
+                    id: "c0".into(),
+                    parent_id: None,
+                    timestamp: "2026-01-01T00:00:00.000Z".into(),
+                    kind: SessionEntryKind::Compaction {
+                        summary: "prev".into(),
+                        first_kept_entry_id: "info0".into(),
+                        tokens_before: 10,
+                    },
+                },
+                SessionEntry {
+                    id: "info0".into(),
+                    parent_id: Some("c0".into()),
+                    timestamp: "2026-01-01T00:00:01.000Z".into(),
+                    kind: SessionEntryKind::SessionInfo {
+                        name: Some("tag".into()),
+                    },
+                },
+                SessionEntry {
+                    id: "u1".into(),
+                    parent_id: Some("info0".into()),
+                    timestamp: "2026-01-01T00:00:02.000Z".into(),
+                    kind: SessionEntryKind::Message {
+                        message: Message::User(UserMessage {
+                            content: UserContent::Text(" summarize me ".repeat(50)),
+                            timestamp: 1,
+                        }),
+                    },
+                },
+                SessionEntry {
+                    id: "u2".into(),
+                    parent_id: Some("u1".into()),
+                    timestamp: "2026-01-01T00:00:03.000Z".into(),
+                    kind: SessionEntryKind::Message {
+                        message: Message::User(UserMessage {
+                            content: UserContent::Text("recent ".repeat(100)),
+                            timestamp: 2,
+                        }),
+                    },
+                },
+            ],
+            250,
+        );
+        assert!(
+            prep_raw.is_some(),
+            "prepare_compaction must advance past non-message entry at boundary_start when keep_recent keeps u2"
+        );
+
+        let captured = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let cap_clone = captured.clone();
+        let faux = std::sync::Arc::new(mehh_ai::FauxProvider::new());
+        faux.add_handler(move |_model, ctx, _opts| {
+            let txt = ctx
+                .messages
+                .iter()
+                .filter_map(|m| match m {
+                    Message::User(u) => Some(u.content.text()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            *cap_clone.lock().unwrap() = txt;
+            mehh_ai::faux_assistant_message("summary ok")
+        });
+        let mut zero_cw = mehh_ai::faux_model();
+        zero_cw.context_window = 0;
+        let big_msg = "KEEP_ME ".repeat(1_500);
+        let prep_zero = CompactionPreparation {
+            first_kept_entry_id: "u2".into(),
+            messages_to_summarize: vec![Message::User(UserMessage {
+                content: UserContent::Text(big_msg),
+                timestamp: 1,
+            })],
+            turn_prefix_messages: vec![],
+            tokens_before: 4000,
+            previous_summary: None,
+            read_files: vec![],
+            modified_files: vec![],
+        };
+        let _ = compact_with_provider(
+            &prep_zero,
+            &zero_cw,
+            faux.as_ref(),
+            None,
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        let sent = captured.lock().unwrap().clone();
+        assert!(
+            sent.len() > 8_000,
+            "context_window == 0 must default to 128k instead of clamping prompt budget to 4096 bytes, sent {} bytes",
+            sent.len()
+        );
+    }
+
+    #[tokio::test]
+    async fn wave4a_compact_with_provider_caps_custom_instructions_and_disables_reasoning() {
+        let faux = std::sync::Arc::new(mehh_ai::FauxProvider::with_responses(vec![
+            mehh_ai::faux_assistant_message("## Goal\nCompacted."),
+        ]));
+        let mut model = mehh_ai::Model {
+            id: "claude-sonnet-4-5".to_string(),
+            name: "Claude Sonnet 4.5".to_string(),
+            api: "anthropic-messages".to_string(),
+            provider: "anthropic".to_string(),
+            base_url: "https://api.anthropic.com".to_string(),
+            reasoning: true,
+            input: vec!["text".to_string()],
+            cost: Default::default(),
+            context_window: 8_192,
+            max_tokens: 4_096,
+            headers: None,
+            compat: None,
+            thinking_level_map: None,
+        };
+        model.reasoning = true;
+        let prep = CompactionPreparation {
+            first_kept_entry_id: "kept1".to_string(),
+            messages_to_summarize: vec![Message::User(mehh_ai::UserMessage {
+                content: mehh_ai::UserContent::Text("short history".to_string()),
+                timestamp: 1,
+            })],
+            turn_prefix_messages: vec![],
+            tokens_before: 100,
+            previous_summary: None,
+            read_files: vec![],
+            modified_files: vec![],
+        };
+        let huge_instructions = "I".repeat(20_000);
+        let summary = compact_with_provider(
+            &prep,
+            &model,
+            faux.as_ref(),
+            None,
+            Some(&huge_instructions),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(summary, "## Goal\nCompacted.");
+
+        let reqs = faux.recorded_requests();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(
+            reqs[0].options.reasoning,
+            Some(mehh_ai::ThinkingLevel::Off),
+            "compaction request must explicitly disable thinking when model supports it"
+        );
+        let prompt_len = match &reqs[0].context.messages[0] {
+            Message::User(u) => u.content.text().chars().count(),
+            _ => panic!("expected user prompt"),
+        };
+        assert!(
+            prompt_len <= 6_000,
+            "custom_instructions must be bounded so prompt stays compact, got {prompt_len} chars"
         );
     }
 }

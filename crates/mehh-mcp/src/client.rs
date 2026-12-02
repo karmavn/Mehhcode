@@ -207,6 +207,33 @@ fn lock_std<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 const MAX_CONCURRENT_SERVER_REQUESTS: usize = 32;
 const PROGRESS_CHANNEL_CAPACITY: usize = 64;
 const DEFAULT_MAX_TOTAL_TIMEOUT: Duration = Duration::from_secs(600);
+#[cfg(not(test))]
+const CANCEL_NOTIFY_TIMEOUT: Duration = Duration::from_secs(5);
+#[cfg(test)]
+const CANCEL_NOTIFY_TIMEOUT: Duration = Duration::from_millis(100);
+
+fn spawn_cancel_notification(
+    transport: Arc<dyn McpTransport>,
+    request_id: serde_json::Value,
+    reason: String,
+) {
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        let notif = JsonRpcNotification::new(
+            "notifications/cancelled",
+            Some(serde_json::json!({
+                "requestId": request_id,
+                "reason": reason,
+            })),
+        );
+        handle.spawn(async move {
+            let _ = tokio::time::timeout(
+                CANCEL_NOTIFY_TIMEOUT,
+                transport.send(JsonRpcMessage::Notification(notif)),
+            )
+            .await;
+        });
+    }
+}
 
 fn enqueue_response(
     writer_tx: &tokio::sync::mpsc::Sender<JsonRpcMessage>,
@@ -239,19 +266,11 @@ impl Drop for PendingRequestGuard {
         lock_std(&self.pending).remove(&self.key);
         lock_std(&self.progress).remove(&self.key);
         if self.notify_cancel {
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                let notif = JsonRpcNotification::new(
-                    "notifications/cancelled",
-                    Some(serde_json::json!({
-                        "requestId": self.request_id,
-                        "reason": "cancelled"
-                    })),
-                );
-                let transport = self.transport.clone();
-                handle.spawn(async move {
-                    let _ = transport.send(JsonRpcMessage::Notification(notif)).await;
-                });
-            }
+            spawn_cancel_notification(
+                self.transport.clone(),
+                self.request_id.clone(),
+                "cancelled".to_string(),
+            );
         }
     }
 }
@@ -433,7 +452,6 @@ impl McpClient {
                                     key: task_key,
                                 };
                                 let res = h(req.params, cancel).await;
-                                drop(guard);
                                 match res {
                                     Ok(val) => {
                                         let resp = JsonRpcResponse::success(id_clone, val);
@@ -444,6 +462,7 @@ impl McpClient {
                                         let _ = writer_for_handler.send(JsonRpcMessage::Response(resp)).await;
                                     }
                                 }
+                                drop(guard);
                             });
                             tasks_guard.insert(key, handle);
                         } else if req.method == "ping" {
@@ -517,12 +536,21 @@ impl McpClient {
             }
             let was_closed = closed_reader.swap(true, Ordering::SeqCst);
             let final_reason = "MCP connection closed".to_string();
-            let mut map = lock_std(&pending_reader);
-            for (_, tx) in map.drain() {
-                let _ = tx.send(Err(final_reason.clone()));
+            {
+                let mut map = lock_std(&pending_reader);
+                for (_, tx) in map.drain() {
+                    let _ = tx.send(Err(final_reason.clone()));
+                }
             }
+            lock_std(&progress_reader).clear();
             for (_, token) in lock_std(&incoming_reader).drain() {
                 token.cancel();
+            }
+            {
+                let mut tasks = lock_std(&incoming_tasks_reader);
+                for (_, handle) in tasks.drain() {
+                    handle.abort();
+                }
             }
             if !was_closed {
                 let close_listeners = {
@@ -553,7 +581,7 @@ impl McpClient {
                 "capabilities": capabilities,
                 "clientInfo": {
                     "name": "mehh",
-                    "version": "0.1.0"
+                    "version": env!("CARGO_PKG_VERSION")
                 }
             });
 
@@ -713,6 +741,7 @@ impl McpClient {
         tokio::pin!(send_fut);
         let mut sent = false;
         let mut is_timeout = false;
+        let mut is_total_timeout = false;
         let mut is_cancelled = false;
 
         let res = loop {
@@ -731,7 +760,16 @@ impl McpClient {
                     }
                     _ = &mut deadline_sleep => {
                         is_timeout = true;
-                        break Err(anyhow::anyhow!("MCP request timed out after {}ms", timeout_dur.as_millis()));
+                        is_total_timeout = tokio::time::Instant::now() >= total_deadline;
+                        let msg = if is_total_timeout {
+                            format!(
+                                "MCP request timed out after max total duration of {}ms",
+                                max_total_dur.as_millis()
+                            )
+                        } else {
+                            format!("MCP request timed out after {}ms", timeout_dur.as_millis())
+                        };
+                        break Err(anyhow::anyhow!("{msg}"));
                     }
                     _ = cancel.cancelled() => {
                         is_cancelled = true;
@@ -754,7 +792,8 @@ impl McpClient {
                     }
                     _ = &mut deadline_sleep => {
                         is_timeout = true;
-                        let msg = if tokio::time::Instant::now() >= total_deadline {
+                        is_total_timeout = tokio::time::Instant::now() >= total_deadline;
+                        let msg = if is_total_timeout {
                             format!(
                                 "MCP request timed out after max total duration of {}ms",
                                 max_total_dur.as_millis()
@@ -777,6 +816,7 @@ impl McpClient {
                         let now = tokio::time::Instant::now();
                         if now >= total_deadline {
                             is_timeout = true;
+                            is_total_timeout = true;
                             break Err(anyhow::anyhow!(
                                 "MCP request timed out after max total duration of {}ms",
                                 max_total_dur.as_millis()
@@ -806,20 +846,12 @@ impl McpClient {
                 if sent && method != "initialize" && (is_cancelled || is_timeout) {
                     let reason = if is_cancelled {
                         "cancelled".to_string()
+                    } else if is_total_timeout {
+                        format!("max total timeout after {}ms", max_total_dur.as_millis())
                     } else {
                         format!("timeout after {}ms", timeout_dur.as_millis())
                     };
-                    let notif = JsonRpcNotification::new(
-                        "notifications/cancelled",
-                        Some(serde_json::json!({
-                            "requestId": id,
-                            "reason": reason,
-                        })),
-                    );
-                    let transport = self.transport.clone();
-                    tokio::spawn(async move {
-                        let _ = transport.send(JsonRpcMessage::Notification(notif)).await;
-                    });
+                    spawn_cancel_notification(self.transport.clone(), id, reason);
                 }
                 Err(err)
             }
@@ -853,9 +885,16 @@ impl McpClient {
         self.transport.send(JsonRpcMessage::Notification(notif)).await
     }
 
-    /// Fetches the complete list of tools from the server, traversing paginated cursors.
-    pub async fn list_tools(&self) -> anyhow::Result<Vec<McpToolInfo>> {
-        let mut all_tools = Vec::new();
+    async fn paginate_cursor<T, F>(
+        &self,
+        method: &str,
+        array_key: &str,
+        mut parse_item: F,
+    ) -> anyhow::Result<Vec<T>>
+    where
+        F: FnMut(&serde_json::Value) -> anyhow::Result<T>,
+    {
+        let mut all_items = Vec::new();
         let mut cursor: Option<String> = None;
         let mut seen_cursors = std::collections::HashSet::new();
 
@@ -864,11 +903,10 @@ impl McpClient {
                 Some(c) => serde_json::json!({ "cursor": c }),
                 None => serde_json::json!({}),
             };
-            let res = self.request("tools/list", Some(params), None).await?;
-            if let Some(tools_arr) = res.get("tools").and_then(|v| v.as_array()) {
-                for tool_val in tools_arr {
-                    let tool_info: McpToolInfo = serde_json::from_value(tool_val.clone())?;
-                    all_tools.push(tool_info);
+            let res = self.request(method, Some(params), None).await?;
+            if let Some(arr) = res.get(array_key).and_then(|v| v.as_array()) {
+                for val in arr {
+                    all_items.push(parse_item(val)?);
                 }
             }
             cursor = res
@@ -881,15 +919,23 @@ impl McpClient {
                 None => break,
                 Some(c) => {
                     if !seen_cursors.insert(c.clone()) {
-                        anyhow::bail!("MCP tools/list returned duplicate cursor: {c}");
+                        anyhow::bail!("MCP {method} returned duplicate cursor: {c}");
                     }
                 }
             }
         }
         if cursor.is_some() {
-            anyhow::bail!("MCP tools/list exceeded 1000 pages");
+            anyhow::bail!("MCP {method} exceeded 1000 pages");
         }
-        Ok(all_tools)
+        Ok(all_items)
+    }
+
+    /// Fetches the complete list of tools from the server, traversing paginated cursors.
+    pub async fn list_tools(&self) -> anyhow::Result<Vec<McpToolInfo>> {
+        self.paginate_cursor("tools/list", "tools", |v| {
+            Ok(serde_json::from_value::<McpToolInfo>(v.clone())?)
+        })
+        .await
     }
 
     /// Calls a specific tool by name with arguments and options (timeout, cancel token, progress callback).
@@ -928,41 +974,10 @@ impl McpClient {
 
     /// Fetches the complete list of resources from the server, traversing paginated cursors.
     pub async fn list_resources(&self) -> anyhow::Result<Vec<McpResourceInfo>> {
-        let mut all_resources = Vec::new();
-        let mut cursor: Option<String> = None;
-        let mut seen_cursors = std::collections::HashSet::new();
-
-        for _ in 0..1000 {
-            let params = match &cursor {
-                Some(c) => serde_json::json!({ "cursor": c }),
-                None => serde_json::json!({}),
-            };
-            let res = self.request("resources/list", Some(params), None).await?;
-            if let Some(res_arr) = res.get("resources").and_then(|v| v.as_array()) {
-                for r_val in res_arr {
-                    let r_info: McpResourceInfo = serde_json::from_value(r_val.clone())?;
-                    all_resources.push(r_info);
-                }
-            }
-            cursor = res
-                .get("nextCursor")
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
-                .map(|s| s.to_string());
-
-            match &cursor {
-                None => break,
-                Some(c) => {
-                    if !seen_cursors.insert(c.clone()) {
-                        anyhow::bail!("MCP resources/list returned duplicate cursor: {c}");
-                    }
-                }
-            }
-        }
-        if cursor.is_some() {
-            anyhow::bail!("MCP resources/list exceeded 1000 pages");
-        }
-        Ok(all_resources)
+        self.paginate_cursor("resources/list", "resources", |v| {
+            Ok(serde_json::from_value::<McpResourceInfo>(v.clone())?)
+        })
+        .await
     }
 
     /// Reads a specified resource by its URI.
@@ -974,42 +989,10 @@ impl McpClient {
 
     /// Fetches the complete list of resource templates from the server, traversing paginated cursors.
     pub async fn list_resource_templates(&self) -> anyhow::Result<Vec<serde_json::Value>> {
-        let mut all_templates = Vec::new();
-        let mut cursor: Option<String> = None;
-        let mut seen_cursors = std::collections::HashSet::new();
-
-        for _ in 0..1000 {
-            let params = match &cursor {
-                Some(c) => serde_json::json!({ "cursor": c }),
-                None => serde_json::json!({}),
-            };
-            let res = self
-                .request("resources/templates/list", Some(params), None)
-                .await?;
-            if let Some(templates_arr) = res.get("resourceTemplates").and_then(|v| v.as_array()) {
-                for t_val in templates_arr {
-                    all_templates.push(t_val.clone());
-                }
-            }
-            cursor = res
-                .get("nextCursor")
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
-                .map(|s| s.to_string());
-
-            match &cursor {
-                None => break,
-                Some(c) => {
-                    if !seen_cursors.insert(c.clone()) {
-                        anyhow::bail!("MCP resources/templates/list returned duplicate cursor: {c}");
-                    }
-                }
-            }
-        }
-        if cursor.is_some() {
-            anyhow::bail!("MCP resources/templates/list exceeded 1000 pages");
-        }
-        Ok(all_templates)
+        self.paginate_cursor("resources/templates/list", "resourceTemplates", |v| {
+            Ok(v.clone())
+        })
+        .await
     }
 
     /// Returns the roots configured for this client.
@@ -1033,6 +1016,7 @@ impl McpClient {
             for (_, tx) in map.drain() {
                 let _ = tx.send(Err("MCP connection closed".to_string()));
             }
+            lock_std(&self.progress_senders).clear();
             was
         };
         if let Some(handle) = self.reader_task.lock().await.take() {
@@ -1064,6 +1048,7 @@ impl McpClient {
         }
         if let Some(handle) = self.writer_task.lock().await.take() {
             handle.abort();
+            let _ = handle.await;
         }
         if !was_closed {
             let listeners = {
@@ -2496,5 +2481,218 @@ mod client_tests {
         assert!(start.elapsed() < Duration::from_secs(2));
         assert!(err.to_string().contains("timed out"));
         assert!(closed.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn detached_cancel_notification_times_out_and_releases_transport() {
+        struct WedgedCancelTransport {
+            inner: crate::transport::InMemoryTransport,
+        }
+
+        #[async_trait::async_trait]
+        impl McpTransport for WedgedCancelTransport {
+            async fn send(&self, msg: JsonRpcMessage) -> anyhow::Result<()> {
+                if matches!(
+                    &msg,
+                    JsonRpcMessage::Notification(n) if n.method == "notifications/cancelled"
+                ) {
+                    return std::future::pending().await;
+                }
+                self.inner.send(msg).await
+            }
+
+            async fn recv(&self) -> Option<anyhow::Result<JsonRpcMessage>> {
+                self.inner.recv().await
+            }
+
+            async fn close(&self) -> anyhow::Result<()> {
+                self.inner.close().await
+            }
+        }
+
+        let (client_inner, server_tr) = crate::transport::InMemoryTransport::pair();
+        let transport = Arc::new(WedgedCancelTransport { inner: client_inner });
+        let weak = Arc::downgrade(&transport);
+
+        let srv = tokio::spawn(async move {
+            if let Some(Ok(JsonRpcMessage::Request(req))) = server_tr.recv().await {
+                let resp = JsonRpcResponse::success(
+                    req.id,
+                    serde_json::json!({
+                        "protocolVersion": "2025-06-18",
+                        "capabilities": {},
+                        "serverInfo": { "name": "test-server", "version": "1.0.0" }
+                    }),
+                );
+                let _ = server_tr.send(JsonRpcMessage::Response(resp)).await;
+            }
+            let _ = server_tr.recv().await; // notifications/initialized
+            let _ = server_tr.recv().await; // slow_op_1
+            let _ = server_tr.recv().await; // slow_op_2
+            std::future::pending::<()>().await;
+        });
+
+        let client = McpClient::connect(transport).await.unwrap();
+
+        // 1. Explicit cancellation path in request_with_options
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let cancel_trigger = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            cancel_trigger.cancel();
+        });
+        let err = client
+            .request_with_options(
+                "slow_op_1",
+                None,
+                McpRequestOptions::new().with_cancel(cancel),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("cancelled"));
+
+        // 2. Dropped future path via PendingRequestGuard::drop
+        {
+            let fut = client.request("slow_op_2", None, Some(Duration::from_secs(30)));
+            tokio::pin!(fut);
+            let _ = tokio::time::timeout(Duration::from_millis(10), &mut fut).await;
+        }
+
+        client.close().await.unwrap();
+        drop(client);
+        srv.abort();
+
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert_eq!(
+            weak.strong_count(),
+            0,
+            "detached cancel notifications must time out and release Arc<dyn McpTransport>"
+        );
+    }
+
+    #[tokio::test]
+    async fn close_drains_progress_senders_and_awaits_writer_task() {
+        let (client_transport, server_transport) = crate::transport::InMemoryTransport::pair();
+        let srv = tokio::spawn(async move {
+            if let Some(Ok(JsonRpcMessage::Request(req))) = server_transport.recv().await {
+                let resp = JsonRpcResponse::success(
+                    req.id,
+                    serde_json::json!({
+                        "protocolVersion": "2025-06-18",
+                        "capabilities": {},
+                        "serverInfo": { "name": "test-server", "version": "1.0.0" }
+                    }),
+                );
+                let _ = server_transport.send(JsonRpcMessage::Response(resp)).await;
+            }
+            let _ = server_transport.recv().await;
+            std::future::pending::<()>().await;
+        });
+
+        let client = McpClient::connect(Arc::new(client_transport)).await.unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        client
+            .progress_senders
+            .lock()
+            .unwrap()
+            .insert("req-1".to_string(), tx);
+
+        client.close().await.unwrap();
+
+        assert!(
+            client.progress_senders.lock().unwrap().is_empty(),
+            "close() must drain progress_senders"
+        );
+        assert!(
+            rx.recv().await.is_none(),
+            "draining progress_senders must close progress receivers"
+        );
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn max_total_timeout_emits_max_total_timeout_cancel_reason() {
+        let (client_transport, server_transport) = crate::transport::InMemoryTransport::pair();
+        let srv_tr = Arc::new(server_transport);
+        let cancel_reasons: Arc<std::sync::Mutex<Vec<String>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let reasons_srv = cancel_reasons.clone();
+        let srv = tokio::spawn(async move {
+            while let Some(Ok(msg)) = srv_tr.recv().await {
+                match msg {
+                    JsonRpcMessage::Request(req) if req.method == "initialize" => {
+                        let resp = JsonRpcResponse::success(
+                            req.id,
+                            serde_json::json!({
+                                "protocolVersion": "2025-06-18",
+                                "capabilities": {},
+                                "serverInfo": { "name": "test-server", "version": "1.0.0" }
+                            }),
+                        );
+                        let _ = srv_tr.send(JsonRpcMessage::Response(resp)).await;
+                    }
+                    JsonRpcMessage::Request(req) if req.method == "slow_op" => {
+                        if let Some(tok) = req
+                            .params
+                            .as_ref()
+                            .and_then(|p| p.get("_meta"))
+                            .and_then(|m| m.get("progressToken"))
+                            .cloned()
+                        {
+                            let st = srv_tr.clone();
+                            tokio::spawn(async move {
+                                for i in 1..=5 {
+                                    tokio::time::sleep(Duration::from_millis(15)).await;
+                                    let notif = JsonRpcNotification::new(
+                                        "notifications/progress",
+                                        Some(serde_json::json!({
+                                            "progressToken": tok,
+                                            "progress": i,
+                                            "total": 5
+                                        })),
+                                    );
+                                    if st.send(JsonRpcMessage::Notification(notif)).await.is_err() {
+                                        break;
+                                    }
+                                }
+                            });
+                        }
+                    }
+                    JsonRpcMessage::Notification(n) if n.method == "notifications/cancelled" => {
+                        if let Some(r) = n
+                            .params
+                            .as_ref()
+                            .and_then(|p| p.get("reason"))
+                            .and_then(|v| v.as_str())
+                        {
+                            reasons_srv.lock().unwrap().push(r.to_string());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let client = McpClient::connect(Arc::new(client_transport)).await.unwrap();
+        let err = client
+            .request_with_options(
+                "slow_op",
+                None,
+                McpRequestOptions::new()
+                    .with_timeout(Duration::from_millis(200))
+                    .with_max_total_timeout(Duration::from_millis(45))
+                    .with_progress(Arc::new(|_| {})),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("max total duration"));
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let reasons = cancel_reasons.lock().unwrap().clone();
+        assert!(
+            reasons.iter().any(|r| r.contains("max total timeout")),
+            "expected max total timeout cancel reason, got: {reasons:?}"
+        );
+        client.close().await.unwrap();
+        srv.abort();
     }
 }

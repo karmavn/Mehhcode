@@ -19,7 +19,8 @@ use mehh_agent::{AgentTool, AgentToolResult, AgentToolUpdateCallback};
 use mehh_ai::{now_ms, LlmProvider, Model, Usage};
 
 use runner::{
-    accumulate_usage, CancelOnDrop, ChildRunError, ChildRunParams, RegistrationGuard,
+    accumulate_usage, CancelOnDrop, ChildRunError, ChildRunFailure, ChildRunParams,
+    RegistrationGuard,
 };
 #[cfg(test)]
 use runner::{append_web_tool_guidance, collect_files_touched, finalize_wait_budget};
@@ -50,6 +51,9 @@ pub const SUBAGENT_FINALIZE_TIMEOUT_SECS: u64 = 60;
 /// Shared in-memory notes for one batch fan-out.
 type Scratchpad = Arc<RwLock<HashMap<String, String>>>;
 
+/// Timestamp and OAuth expiry metadata backing cached subagent provider credentials.
+pub(crate) type ApiKeyCacheMeta = Arc<Mutex<HashMap<String, (std::time::Instant, Option<i64>)>>>;
+
 /// Runs a delegated subagent in an isolated context with bounded turns and mode-specific tools.
 pub struct SubagentTool {
     pub cwd: PathBuf,
@@ -73,6 +77,8 @@ pub struct SubagentTool {
     /// Credential cache shared by every child in one call tree, so a batch
     /// performs one credential-file read / OAuth refresh instead of one per child.
     pub api_key_cache: Arc<Mutex<HashMap<String, Option<String>>>>,
+    /// Insertion timestamp and OAuth expiry metadata for entries cached via auth lookup.
+    pub(crate) api_key_cache_meta: ApiKeyCacheMeta,
     /// Prompt cache retention preference inherited from parent session settings.
     pub cache_retention: Option<mehh_ai::CacheRetention>,
     /// Shared sandbox policy configuration inherited from parent session.
@@ -105,6 +111,7 @@ impl SubagentTool {
             scratchpad: None,
             timeout: Duration::from_secs(SUBAGENT_TIMEOUT_SECS),
             api_key_cache: Arc::new(Mutex::new(HashMap::new())),
+            api_key_cache_meta: Arc::new(Mutex::new(HashMap::new())),
             cache_retention: None,
             sandbox_config: None,
             audit_log: None,
@@ -149,6 +156,15 @@ impl SubagentTool {
         cache: Arc<Mutex<HashMap<String, Option<String>>>>,
     ) -> Self {
         self.api_key_cache = cache;
+        self.api_key_cache_meta = Arc::new(Mutex::new(HashMap::new()));
+        self
+    }
+
+    pub(crate) fn with_api_key_cache_meta(
+        mut self,
+        meta: ApiKeyCacheMeta,
+    ) -> Self {
+        self.api_key_cache_meta = meta;
         self
     }
 
@@ -194,6 +210,7 @@ impl SubagentTool {
             scratchpad,
             timeout: self.timeout,
             api_key_cache: self.api_key_cache.clone(),
+            api_key_cache_meta: self.api_key_cache_meta.clone(),
             cache_retention: self.cache_retention,
             sandbox_config: self.sandbox_config.clone(),
             audit_log: self.audit_log.clone(),
@@ -219,30 +236,49 @@ impl SubagentTool {
 
     /// Resolves one provider credential per call tree. Batch children share
     /// the cache, so a fan-out performs one credential read / OAuth refresh
-    /// instead of one per child. Failures stay uncached and are propagated so
-    /// credential/refresh errors fail closed rather than silently falling back
-    /// to unauthenticated requests.
+    /// instead of one per child while still bypassing expired OAuth or stale TTL entries.
     pub(super) async fn resolved_api_key(&self, provider: &str) -> Result<Option<String>, String> {
-        Self::resolve_cached_api_key(&self.api_key_cache, provider).await
+        Self::resolve_cached_api_key(&self.api_key_cache, &self.api_key_cache_meta, provider).await
     }
 
     pub(super) async fn resolve_cached_api_key(
         cache: &Arc<Mutex<HashMap<String, Option<String>>>>,
+        meta: &ApiKeyCacheMeta,
         provider: &str,
     ) -> Result<Option<String>, String> {
         let cache_key = Self::normalize_provider_key(provider);
-        if let Some(cached) = cache
+        let cached_entry = cache
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .get(&cache_key)
-        {
-            return Ok(cached.clone());
+            .cloned();
+        if let Some(cached) = cached_entry {
+            let meta_entry = meta
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(&cache_key)
+                .copied();
+            let is_fresh = match meta_entry {
+                None => true,
+                Some((inserted_at, expires_opt)) => {
+                    inserted_at.elapsed() < Duration::from_secs(60)
+                        && expires_opt
+                            .is_none_or(|exp| mehh_ai::now_ms().saturating_add(60_000) < exp)
+                }
+            };
+            if is_fresh {
+                return Ok(cached);
+            }
         }
-        let key = crate::auth::resolve_api_key_async(provider, None, None)
+        let (key, expires) = crate::auth::resolve_api_key_with_expiry_async(provider, None, None)
             .await
             .map_err(|e| format!("Failed to resolve credentials for provider '{provider}': {e}"))?;
         if key.is_some() {
-            mehh_ai::lock_recover(cache).insert(cache_key, key.clone());
+            mehh_ai::lock_recover(cache).insert(cache_key.clone(), key.clone());
+            mehh_ai::lock_recover(meta).insert(cache_key, (std::time::Instant::now(), expires));
+        } else {
+            mehh_ai::lock_recover(cache).remove(&cache_key);
+            mehh_ai::lock_recover(meta).remove(&cache_key);
         }
         Ok(key)
     }
@@ -492,31 +528,35 @@ impl AgentTool for SubagentTool {
                             biased;
                             _ = cancel_token.cancelled() => {
                                 let err = ChildRunError::Aborted;
-                                let _ = SubagentTool::finalize_subagent_run(
+                                SubagentTool::finalize_subagent_manifest_async(
                                     &sub.cwd,
                                     &mut task_manifest_for_task,
-                                    &task_events,
+                                    task_events,
                                     Err(err.clone()),
                                     &cancel_token,
                                     on_update_child.clone(),
                                     &task_prefix,
-                                );
-                                return Err(err);
+                                )
+                                .await
+                                .map_err(|msg| ChildRunFailure::new(ChildRunError::ManifestWrite(msg), Usage::default()))?;
+                                return Err(ChildRunFailure::new(err, Usage::default()));
                             }
                             permit = batch_sem.acquire() => match permit {
                                 Ok(p) => p,
                                 Err(e) => {
                                     let err = ChildRunError::ToolFailure(e.to_string());
-                                    let _ = SubagentTool::finalize_subagent_run(
+                                    SubagentTool::finalize_subagent_manifest_async(
                                         &sub.cwd,
                                         &mut task_manifest_for_task,
-                                        &task_events,
+                                        task_events,
                                         Err(err.clone()),
                                         &cancel_token,
                                         on_update_child.clone(),
                                         &task_prefix,
-                                    );
-                                    return Err(err);
+                                    )
+                                    .await
+                                    .map_err(|msg| ChildRunFailure::new(ChildRunError::ManifestWrite(msg), Usage::default()))?;
+                                    return Err(ChildRunFailure::new(err, Usage::default()));
                                 }
                             }
                         };
@@ -524,16 +564,18 @@ impl AgentTool for SubagentTool {
                             biased;
                             _ = cancel_token.cancelled() => {
                                 let err = ChildRunError::Aborted;
-                                let _ = SubagentTool::finalize_subagent_run(
+                                SubagentTool::finalize_subagent_manifest_async(
                                     &sub.cwd,
                                     &mut task_manifest_for_task,
-                                    &task_events,
+                                    task_events,
                                     Err(err.clone()),
                                     &cancel_token,
                                     on_update_child.clone(),
                                     &task_prefix,
-                                );
-                                return Err(err);
+                                )
+                                .await
+                                .map_err(|msg| ChildRunFailure::new(ChildRunError::ManifestWrite(msg), Usage::default()))?;
+                                return Err(ChildRunFailure::new(err, Usage::default()));
                             }
                             permit = task_control.acquire() => permit,
                         };
@@ -551,31 +593,30 @@ impl AgentTool for SubagentTool {
                                 "[subagent:{task_prefix}{mode_str}] Starting task"
                             )));
                         }
-                        let res = sub
-                            .run_child_prompt(
-                                ChildRunParams {
-                                    prompt: &task_p,
-                                    mode: &mode_str,
-                                    custom_sys: custom_sys_owned.as_deref(),
-                                    max_turns,
-                                    task_id: Some(idx),
-                                    model_tier: model_tier_owned.as_deref(),
-                                    timeout,
-                                    steering_queue: Some(handle.steering_queue.clone()),
-                                },
-                                handle.cancel.clone(),
-                                on_update_child,
-                                &mut task_manifest_for_task,
-                                task_events,
-                            )
-                            .await;
-                        res
+                        sub.run_child_prompt(
+                            ChildRunParams {
+                                prompt: &task_p,
+                                mode: &mode_str,
+                                custom_sys: custom_sys_owned.as_deref(),
+                                max_turns,
+                                task_id: Some(idx),
+                                model_tier: model_tier_owned.as_deref(),
+                                timeout,
+                                steering_queue: Some(handle.steering_queue.clone()),
+                            },
+                            handle.cancel.clone(),
+                            on_update_child,
+                            &mut task_manifest_for_task,
+                            task_events,
+                        )
+                        .await
                     }));
                 }
 
                 let mut report = String::new();
                 let mut total_usage = Usage::default();
                 let mut task_meta: Vec<Value> = Vec::new();
+                let mut child_manifest_written = vec![true; child_manifests.len()];
                 for (idx, h) in handles.into_iter().enumerate() {
                     let task_name = &task_prompts[idx];
                     report.push_str(&format!("=== Task #{}: {} ===\n", idx + 1, task_name));
@@ -588,10 +629,14 @@ impl AgentTool for SubagentTool {
                             meta["task"] = json!(idx + 1);
                             task_meta.push(meta);
                         }
-                        Ok(Err(e)) => {
+                        Ok(Err(failure)) => {
                             child_statuses[idx] = SubagentStatus::Failed;
-                            report.push_str(&format!("Error: {}", e));
-                            task_meta.push(json!({"task": idx + 1, "status": "error", "error": e.to_string()}));
+                            if matches!(failure.error, ChildRunError::ManifestWrite(_)) {
+                                child_manifest_written[idx] = false;
+                            }
+                            accumulate_usage(&mut total_usage, &failure.usage);
+                            report.push_str(&format!("Error: {}", failure));
+                            task_meta.push(json!({"task": idx + 1, "status": "error", "error": failure.to_string(), "usage": failure.usage}));
                             any_failed = true;
                             all_completed = false;
                         }
@@ -605,16 +650,19 @@ impl AgentTool for SubagentTool {
                             // initial snapshot: the panicked task's in-flight
                             // events (started/tool_started) live there.
                             let shared_events = child_events[idx].clone();
-                            if let Err(e) = SubagentTool::finalize_subagent_run(
+                            if let Err(e) = SubagentTool::finalize_subagent_run_async(
                                 &self.cwd,
                                 &mut child_manifest,
-                                &shared_events,
+                                shared_events,
                                 Err(ChildRunError::Panic(join_err.to_string())),
                                 &batch_cancel,
                                 on_update.clone(),
                                 &format!("#{}:", idx + 1),
-                            ) {
+                            )
+                            .await
+                            {
                                 if e.contains("manifest write failed") {
+                                    child_manifest_written[idx] = false;
                                     report.push_str(&format!("\nError: {}", e));
                                 }
                             }
@@ -644,17 +692,25 @@ impl AgentTool for SubagentTool {
                 result.structured_content = Some(json!({"tasks": task_meta, "usage": total_usage}));
                 result.usage = Some(total_usage);
                 if let Some(child_manifest) = child_manifests.last() {
-                    let path = agent_store_dir(&self.cwd)
-                        .join(format!("{}.json", child_manifest.agent_id));
+                    let last_written = *child_manifest_written.last().unwrap_or(&false);
+                    let last_manifest_val = if last_written {
+                        json!(agent_store_dir(&self.cwd).join(format!("{}.json", child_manifest.agent_id)))
+                    } else {
+                        Value::Null
+                    };
                     // `child_id`/`manifest` above keep pointing at the last
                     // child for compatibility; `children` carries every child
                     // with its own terminal status and manifest path.
                     let children: Vec<Value> = child_manifests
                         .iter()
                         .zip(child_statuses.iter())
-                        .map(|(m, status)| {
-                            let manifest =
-                                agent_store_dir(&self.cwd).join(format!("{}.json", m.agent_id));
+                        .zip(child_manifest_written.iter())
+                        .map(|((m, status), written)| {
+                            let manifest = if *written {
+                                json!(agent_store_dir(&self.cwd).join(format!("{}.json", m.agent_id)))
+                            } else {
+                                Value::Null
+                            };
                             json!({
                                 "child_id": m.agent_id,
                                 "status": status,
@@ -667,7 +723,7 @@ impl AgentTool for SubagentTool {
                             "child_id": child_manifest.agent_id,
                             "mode": mode,
                             "status": aggregate_status,
-                            "manifest": path,
+                            "manifest": last_manifest_val,
                             "children": children,
                         }
                     }));
@@ -725,12 +781,16 @@ impl AgentTool for SubagentTool {
             .await;
 
         let path = agent_store_dir(&self.cwd).join(format!("{}.json", manifest.agent_id));
+        let manifest_val = match &outcome {
+            Err(failure) if matches!(failure.error, ChildRunError::ManifestWrite(_)) => Value::Null,
+            _ => json!(path),
+        };
         let details = json!({
             "subagent": {
                 "child_id": manifest.agent_id,
                 "mode": mode,
                 "status": manifest.status,
-                "manifest": path,
+                "manifest": manifest_val,
             }
         });
 
@@ -747,7 +807,7 @@ impl AgentTool for SubagentTool {
                 Some(o.metadata_json()),
                 Some(o.usage.clone()),
             ),
-            Err(err) => (err.to_string(), true, None, None),
+            Err(failure) => (failure.to_string(), true, None, Some(failure.usage)),
         };
         let mut result = AgentToolResult::text(result_text);
         if is_error {

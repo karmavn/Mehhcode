@@ -309,16 +309,6 @@ impl AssistantMessage {
         }
     }
 
-    /// Clones metadata plus a single content block, avoiding deep-cloning
-    /// accumulated blocks on every streaming chunk.
-    pub fn metadata_clone_with_block(&self, index: usize) -> Self {
-        let mut clone = self.metadata_clone();
-        if let Some(block) = self.content.get(index) {
-            clone.content.push(block.clone());
-        }
-        clone
-    }
-
     pub fn text_content(&self) -> String {
         join_text_slices(self.content.iter().filter_map(|b| match b {
             AssistantContentBlock::Text(t) => Some(t.text.as_str()),

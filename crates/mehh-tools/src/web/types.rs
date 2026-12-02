@@ -142,10 +142,13 @@ impl ProviderError {
     }
 
     pub fn cooldown_duration(&self) -> Option<Duration> {
+        const MAX_COOLDOWN_SECS: u64 = 300;
         match self {
-            Self::RateLimited { retry_after, .. } => {
-                Some(retry_after.unwrap_or(Duration::from_secs(60)))
-            }
+            Self::RateLimited { retry_after, .. } => Some(
+                retry_after
+                    .unwrap_or(Duration::from_secs(60))
+                    .min(Duration::from_secs(MAX_COOLDOWN_SECS)),
+            ),
             Self::VendorUnavailable { status, .. } => {
                 let secs = if matches!(status, Some(401..=403)) {
                     300

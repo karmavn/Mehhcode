@@ -127,9 +127,9 @@ fn shared_mcp_http_client() -> Result<reqwest::Client, String> {
 
 async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
     reader: &mut R,
+    buf: &mut Vec<u8>,
     max_bytes: usize,
 ) -> anyhow::Result<Option<Vec<u8>>> {
-    let mut buf = Vec::new();
     loop {
         let available = reader
             .fill_buf()
@@ -139,24 +139,26 @@ async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
             if buf.is_empty() {
                 return Ok(None);
             }
-            return Ok(Some(buf));
+            return Ok(Some(std::mem::take(buf)));
         }
 
         if let Some(newline_pos) = available.iter().position(|&b| b == b'\n') {
             let take_len = newline_pos + 1;
             let new_len = buf.len().saturating_add(take_len);
             if new_len > max_bytes {
+                buf.clear();
                 return Err(anyhow::anyhow!(
                     "MCP stdio message length {new_len} exceeds limit of {max_bytes} bytes"
                 ));
             }
             buf.extend_from_slice(&available[..take_len]);
             reader.consume(take_len);
-            return Ok(Some(buf));
+            return Ok(Some(std::mem::take(buf)));
         } else {
             let avail_len = available.len();
             let new_len = buf.len().saturating_add(avail_len);
             if new_len > max_bytes {
+                buf.clear();
                 return Err(anyhow::anyhow!(
                     "MCP stdio message length {new_len} exceeds limit of {max_bytes} bytes"
                 ));
@@ -171,6 +173,7 @@ async fn read_limited_body_with_timeout(
     resp: reqwest::Response,
     max_bytes: usize,
     timeout: Duration,
+    closed: &tokio_util::sync::CancellationToken,
 ) -> anyhow::Result<Vec<u8>> {
     if let Some(content_length) = resp.content_length() {
         if content_length > max_bytes as u64 {
@@ -184,9 +187,13 @@ async fn read_limited_body_with_timeout(
     let mut stream = resp.bytes_stream();
     let mut buf = Vec::new();
     loop {
-        let next = tokio::time::timeout_at(deadline, stream.next())
-            .await
-            .map_err(|_| anyhow::anyhow!("Timed out while reading MCP HTTP response body"))?;
+        let next = tokio::select! {
+            biased;
+            _ = closed.cancelled() => anyhow::bail!("MCP HTTP transport is closed"),
+            res = tokio::time::timeout_at(deadline, stream.next()) => {
+                res.map_err(|_| anyhow::anyhow!("Timed out while reading MCP HTTP response body"))?
+            }
+        };
         match next {
             Some(Ok(chunk)) => {
                 let new_len = buf.len().saturating_add(chunk.len());
@@ -210,220 +217,8 @@ async fn read_limited_body_with_timeout(
 
 type StdinWriteMsg = (Vec<u8>, tokio::sync::oneshot::Sender<anyhow::Result<()>>);
 
-#[cfg(windows)]
-mod win_job {
-    use std::ffi::c_void;
-    use std::num::NonZeroUsize;
-
-    const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: u32 = 9;
-    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
-
-    #[repr(C)]
-    #[derive(Default)]
-    struct IoCounters {
-        read_operation_count: u64,
-        write_operation_count: u64,
-        other_operation_count: u64,
-        read_transfer_count: u64,
-        write_transfer_count: u64,
-        other_transfer_count: u64,
-    }
-
-    #[repr(C)]
-    #[derive(Default)]
-    struct JobObjectBasicLimitInformation {
-        per_process_user_time_limit: i64,
-        per_job_user_time_limit: i64,
-        limit_flags: u32,
-        minimum_working_set_size: usize,
-        maximum_working_set_size: usize,
-        active_process_limit: u32,
-        affinity: usize,
-        priority_class: u32,
-        scheduling_class: u32,
-    }
-
-    #[repr(C)]
-    #[derive(Default)]
-    struct JobObjectExtendedLimitInformation {
-        basic_limit_information: JobObjectBasicLimitInformation,
-        io_info: IoCounters,
-        process_memory_limit: usize,
-        job_memory_limit: usize,
-        peak_process_memory_used: usize,
-        peak_job_memory_used: usize,
-    }
-
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn CreateJobObjectW(lp_job_attributes: *const c_void, lp_name: *const u16) -> *mut c_void;
-        fn SetInformationJobObject(
-            h_job: *mut c_void,
-            job_object_information_class: u32,
-            lp_job_object_information: *const c_void,
-            cb_job_object_information_length: u32,
-        ) -> i32;
-        fn AssignProcessToJobObject(h_job: *mut c_void, h_process: *mut c_void) -> i32;
-        fn TerminateJobObject(h_job: *mut c_void, u_exit_code: u32) -> i32;
-        fn CloseHandle(h_object: *mut c_void) -> i32;
-    }
-
-    /// RAII handle for a Windows Job Object configured with `KILL_ON_JOB_CLOSE`.
-    /// Stored as `NonZeroUsize` so the guard remains `Send` across Tokio awaits.
-    pub(super) struct WindowsJobHandle {
-        handle: Option<NonZeroUsize>,
-    }
-
-    impl WindowsJobHandle {
-        pub(super) fn assign_process(raw_handle: *mut c_void) -> Option<Self> {
-            if raw_handle.is_null() {
-                return None;
-            }
-            let job_raw = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
-            let job_nz = NonZeroUsize::new(job_raw as usize)?;
-            let job = Self {
-                handle: Some(job_nz),
-            };
-            let mut info = JobObjectExtendedLimitInformation::default();
-            info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-            let set_ok = unsafe {
-                SetInformationJobObject(
-                    job_raw,
-                    JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
-                    (&info as *const JobObjectExtendedLimitInformation).cast::<c_void>(),
-                    std::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
-                )
-            };
-            if set_ok == 0 {
-                return None;
-            }
-            let assign_ok = unsafe { AssignProcessToJobObject(job_raw, raw_handle) };
-            if assign_ok == 0 {
-                return None;
-            }
-            Some(job)
-        }
-
-        pub(super) fn terminate_and_close(&mut self) {
-            if let Some(handle) = self.handle.take() {
-                let raw = handle.get() as *mut c_void;
-                unsafe {
-                    let _ = TerminateJobObject(raw, 1);
-                    let _ = CloseHandle(raw);
-                }
-            }
-        }
-    }
-
-    impl Drop for WindowsJobHandle {
-        fn drop(&mut self) {
-            if let Some(handle) = self.handle.take() {
-                let raw = handle.get() as *mut c_void;
-                unsafe {
-                    let _ = CloseHandle(raw);
-                }
-            }
-        }
-    }
-}
-
-#[cfg(windows)]
-fn run_taskkill_sync(pid: u32) {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let taskkill_bin = std::env::var("SystemRoot")
-        .map(|r| format!("{r}\\System32\\taskkill.exe"))
-        .unwrap_or_else(|_| "taskkill".to_string());
-    let _ = std::process::Command::new(taskkill_bin)
-        .args(["/PID", &pid.to_string(), "/T", "/F"])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW)
-        .status();
-}
-
-#[cfg(unix)]
-extern "C" {
-    #[link_name = "kill"]
-    fn unix_kill(pid: i32, sig: i32) -> i32;
-}
-
-#[cfg(unix)]
-fn unix_kill_pgid(pid: u32) {
-    if pid > 0 && pid <= i32::MAX as u32 {
-        unsafe {
-            unix_kill(-(pid as i32), 9);
-        }
-    }
-}
-
 #[cfg(any(unix, windows))]
-struct ProcessTreeGuard {
-    pid: Option<u32>,
-    #[cfg(windows)]
-    job: Option<win_job::WindowsJobHandle>,
-}
-
-#[cfg(any(unix, windows))]
-impl ProcessTreeGuard {
-    fn new(child: &Child) -> Self {
-        let pid = child.id();
-        #[cfg(windows)]
-        let job = child
-            .raw_handle()
-            .and_then(win_job::WindowsJobHandle::assign_process);
-        Self {
-            pid,
-            #[cfg(windows)]
-            job,
-        }
-    }
-
-    fn disarm(&mut self) {
-        self.pid = None;
-        #[cfg(windows)]
-        {
-            self.job = None;
-        }
-    }
-
-    /// Terminates the process tree in-kernel (Windows Job Object or POSIX
-    /// `kill(-pgid, SIGKILL)`). Returns `Some(pid)` only when a fallback
-    /// `taskkill.exe` invocation is still needed.
-    fn try_kill_kernel(&mut self) -> Option<u32> {
-        #[cfg(windows)]
-        if let Some(mut job) = self.job.take() {
-            job.terminate_and_close();
-            self.pid = None;
-            return None;
-        }
-        #[cfg(unix)]
-        if let Some(pid) = self.pid.take() {
-            unix_kill_pgid(pid);
-            return None;
-        }
-        self.pid.take()
-    }
-
-    fn kill_now(&mut self) {
-        if let Some(pid) = self.try_kill_kernel() {
-            #[cfg(windows)]
-            {
-                std::thread::spawn(move || run_taskkill_sync(pid));
-            }
-            #[cfg(not(windows))]
-            let _ = pid;
-        }
-    }
-}
-
-#[cfg(any(unix, windows))]
-impl Drop for ProcessTreeGuard {
-    fn drop(&mut self) {
-        self.kill_now();
-    }
-}
+use mehh_sandbox::process_tree::ProcessTreeGuard;
 
 #[cfg(windows)]
 fn lookup_env_ci(env: &HashMap<String, String>, key: &str) -> Option<std::ffi::OsString> {
@@ -536,7 +331,7 @@ fn quote_cmd_arg(arg: &str) -> anyhow::Result<String> {
             '%' => {
                 if backslashes > 0 {
                     open_quotes(&mut out, &mut in_quotes);
-                    for _ in 0..backslashes {
+                    for _ in 0..(backslashes * 2) {
                         out.push('\\');
                     }
                     backslashes = 0;
@@ -585,7 +380,7 @@ fn build_stdio_command(command: &str, args: &[String], env: &HashMap<String, Str
         }
         let inner = parts.join(" ");
         let mut cmd = Command::new(cmd_exe);
-        cmd.args(["/d", "/s", "/c"]);
+        cmd.args(["/d", "/s", "/v:off", "/c"]);
         cmd.as_std_mut().raw_arg(format!("\"{inner}\""));
         Ok(cmd)
     } else {
@@ -599,12 +394,14 @@ pub struct StdioTransport {
     stdin_tx: std::sync::Mutex<Option<mpsc::Sender<StdinWriteMsg>>>,
     writer_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     stdout: Mutex<Option<BufReader<Box<dyn AsyncRead + Unpin + Send>>>>,
+    partial_line: Mutex<Vec<u8>>,
     child: Mutex<Option<Child>>,
     #[cfg(any(unix, windows))]
     process_tree: std::sync::Mutex<Option<ProcessTreeGuard>>,
     #[cfg(windows)]
     sandboxed_child: std::sync::Mutex<Option<Arc<mehh_sandbox::backend::windows::WindowsSandboxedChild>>>,
     proxy_guard: std::sync::Mutex<Option<mehh_sandbox::SandboxNetworkProxy>>,
+    owned_temp_cwd: std::sync::Mutex<Option<std::path::PathBuf>>,
     stderr_tail: Arc<Mutex<VecDeque<u8>>>,
     stderr_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     max_message_bytes: usize,
@@ -634,7 +431,7 @@ fn build_windows_raw_stdio_cmdline(
             parts.push(quote_cmd_arg(arg)?);
         }
         let inner = parts.join(" ");
-        let raw_cmdline = format!("\"{cmd_exe}\" /d /s /c \"{inner}\"");
+        let raw_cmdline = format!("\"{cmd_exe}\" /d /s /v:off /c \"{inner}\"");
         Ok((cmd_exe, Vec::new(), Some(raw_cmdline)))
     } else {
         Ok((
@@ -645,52 +442,40 @@ fn build_windows_raw_stdio_cmdline(
     }
 }
 
-fn mcp_sandbox_cwd(cwd: Option<&Path>) -> std::path::PathBuf {
-    match cwd {
-        Some(c) => c.to_path_buf(),
-        None => {
-            let dir = std::env::temp_dir().join("mehh-mcp-cwd");
-            let _ = std::fs::create_dir_all(&dir);
-            dir
+struct TempDirCleanup(Option<std::path::PathBuf>);
+
+impl Drop for TempDirCleanup {
+    fn drop(&mut self) {
+        if let Some(dir) = self.0.take() {
+            let _ = std::fs::remove_dir_all(dir);
         }
     }
 }
 
-fn build_mcp_sandbox_plan(
-    cfg: &mehh_sandbox::SandboxConfig,
-    cwd: &Path,
-    proxy: Option<&mehh_sandbox::SandboxNetworkProxy>,
-) -> mehh_sandbox::SandboxPlan {
-    let mut plan = mehh_sandbox::SandboxPlan::new(cfg.policy, cwd);
-    let eff_net = if cfg.policy == mehh_sandbox::SandboxPolicy::DangerFullAccess {
-        mehh_sandbox::NetworkMode::Full
-    } else {
-        cfg.network
-    };
-    plan.network_mode = eff_net;
-    plan.network = eff_net == mehh_sandbox::NetworkMode::Full;
-    plan.allowed_domains = cfg.allowed_domains.clone();
-    plan.extra_writable_roots = cfg.extra_writable_roots.clone();
-    plan.strict = cfg.strict;
-    plan.backend = cfg.backend;
-    if let Some(p) = proxy {
-        if let Some(addr) = p.bind_addr() {
-            plan.proxy_port = Some(addr.port());
-            plan.extra_env = p.proxy_env_vars();
-        }
-        if let Some(uds) = p.uds_path() {
-            plan.proxy_uds_path = Some(uds.to_path_buf());
-            plan.bridge_exe = std::env::current_exe().ok();
+fn prepare_mcp_sandbox_cwd(
+    cwd: Option<&Path>,
+) -> anyhow::Result<(std::path::PathBuf, Option<std::path::PathBuf>)> {
+    match cwd {
+        Some(c) => Ok((c.to_path_buf(), None)),
+        None => {
+            let parent =
+                std::env::temp_dir().join(format!("mehh-mcp-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&parent)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700))?;
+            }
+            let dir = parent.join("mehh-mcp-cwd");
+            std::fs::create_dir_all(&dir)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+            }
+            Ok((dir, Some(parent)))
         }
     }
-    #[cfg(target_os = "macos")]
-    if cfg.policy == mehh_sandbox::SandboxPolicy::WorkspaceWrite
-        && !plan.extra_env.iter().any(|(k, _)| k == "TMPDIR")
-    {
-        plan.extra_env
-            .push(("TMPDIR".to_string(), "/private/tmp".to_string()));
-    }
-    plan
 }
 
 impl StdioTransport {
@@ -726,14 +511,12 @@ impl StdioTransport {
             };
             #[cfg(target_os = "linux")]
             {
-                use std::sync::atomic::{AtomicU64, Ordering};
-                static MCP_SOCK_COUNTER: AtomicU64 = AtomicU64::new(0);
-                let id = MCP_SOCK_COUNTER.fetch_add(1, Ordering::Relaxed);
-                let sock = std::env::temp_dir()
-                    .join(format!("mehh-mcp-sb-{}-{id}.sock", std::process::id()));
-                let p = mehh_sandbox::SandboxNetworkProxy::start_unix(policy, sock)
-                    .await
-                    .map_err(|e| anyhow::anyhow!("MCP sandbox proxy setup failed: {e}"))?;
+                let p = mehh_sandbox::SandboxNetworkProxy::start_unix_private(
+                    policy,
+                    "mehh-mcp-sb",
+                )
+                .await
+                .map_err(|e| anyhow::anyhow!("MCP sandbox proxy setup failed: {e}"))?;
                 proxy_guard = Some(p);
             }
             #[cfg(not(target_os = "linux"))]
@@ -749,29 +532,48 @@ impl StdioTransport {
             return Self::spawn_tokio_inner(command, args, env, cwd, &[], None, proxy_guard);
         }
 
-        let effective_cwd = mcp_sandbox_cwd(cwd);
-        let plan = build_mcp_sandbox_plan(
-            sandbox_config,
-            effective_cwd.as_path(),
-            proxy_guard.as_ref(),
-        );
+        let (effective_cwd, owned_temp_cwd) = prepare_mcp_sandbox_cwd(cwd)?;
+        let mut cwd_cleanup = TempDirCleanup(owned_temp_cwd);
+        let cfg_owned = sandbox_config.clone();
+        let cwd_for_plan = effective_cwd.clone();
+        let proxy_args = mehh_sandbox::ProxyPlanArgs::from_proxy(proxy_guard.as_ref());
 
         #[cfg(windows)]
         if sandbox_config.backend != mehh_sandbox::SandboxBackendPreference::None {
-            return Self::spawn_windows_sandboxed_inner(
+            let plan = tokio::task::spawn_blocking(move || {
+                mehh_sandbox::build_sandbox_plan(&cfg_owned, cwd_for_plan.as_path(), proxy_args)
+            })
+            .await
+            .context("MCP sandbox plan task panicked")?;
+            let transport = Self::spawn_windows_sandboxed_inner(
                 command,
                 args,
                 env,
                 Some(effective_cwd.as_path()),
                 plan,
                 proxy_guard,
-            );
+            )?;
+            if let Some(dir) = cwd_cleanup.0.take() {
+                if let Ok(mut guard) = transport.owned_temp_cwd.lock() {
+                    *guard = Some(dir);
+                }
+            }
+            return Ok(transport);
         }
 
-        let extra_env = plan.extra_env.clone();
-        let inv = mehh_sandbox::wrap(&plan, command, args)
-            .map_err(|e| anyhow::anyhow!("MCP sandbox wrap failed: {e}"))?;
-        Self::spawn_tokio_inner(
+        let cmd_owned = command.to_string();
+        let args_owned = args.to_vec();
+        let (inv, extra_env) = tokio::task::spawn_blocking(move || {
+            let plan =
+                mehh_sandbox::build_sandbox_plan(&cfg_owned, cwd_for_plan.as_path(), proxy_args);
+            let extra_env = plan.extra_env.clone();
+            let inv = mehh_sandbox::wrap(&plan, &cmd_owned, &args_owned)
+                .map_err(|e| anyhow::anyhow!("MCP sandbox wrap failed: {e}"))?;
+            Ok::<_, anyhow::Error>((inv, extra_env))
+        })
+        .await
+        .context("MCP sandbox wrap task panicked")??;
+        let transport = Self::spawn_tokio_inner(
             &inv.program,
             &inv.args,
             env,
@@ -779,7 +581,13 @@ impl StdioTransport {
             &extra_env,
             None,
             proxy_guard,
-        )
+        )?;
+        if let Some(dir) = cwd_cleanup.0.take() {
+            if let Ok(mut guard) = transport.owned_temp_cwd.lock() {
+                *guard = Some(dir);
+            }
+        }
+        Ok(transport)
     }
 
     #[cfg(windows)]
@@ -902,11 +710,13 @@ impl StdioTransport {
             stdin_tx: std::sync::Mutex::new(stdin_tx),
             writer_task: Mutex::new(writer_task),
             stdout: Mutex::new(stdout),
+            partial_line: Mutex::new(Vec::new()),
             child: Mutex::new(None),
             #[cfg(any(unix, windows))]
             process_tree: std::sync::Mutex::new(None),
             sandboxed_child: std::sync::Mutex::new(Some(sb_arc)),
             proxy_guard: std::sync::Mutex::new(proxy_guard),
+            owned_temp_cwd: std::sync::Mutex::new(None),
             stderr_tail,
             stderr_task: Mutex::new(stderr_task),
             max_message_bytes: DEFAULT_MAX_MESSAGE_BYTES,
@@ -935,17 +745,17 @@ impl StdioTransport {
         if let Some(c) = cwd {
             cmd.current_dir(c);
         }
-        // Scrub inherited secret-shaped variables first; sandbox proxy vars and
-        // explicitly declared cfg.env values are applied afterwards.
+        // Scrub inherited secret-shaped variables first; declared cfg.env values are applied
+        // next, and sandbox proxy vars are applied last so configs cannot bypass Allowlist proxies.
         for (key, _) in std::env::vars_os() {
             if mehh_sandbox::is_secret_env_key(&key.to_string_lossy()) {
                 cmd.env_remove(&key);
             }
         }
-        for (k, v) in sandbox_extra_env {
+        for (k, v) in env {
             cmd.env(k, v);
         }
-        for (k, v) in env {
+        for (k, v) in sandbox_extra_env {
             cmd.env(k, v);
         }
         cmd.stdin(std::process::Stdio::piped());
@@ -1023,12 +833,14 @@ impl StdioTransport {
             stdin_tx: std::sync::Mutex::new(stdin_tx),
             writer_task: Mutex::new(writer_task),
             stdout: Mutex::new(stdout),
+            partial_line: Mutex::new(Vec::new()),
             child: Mutex::new(Some(child)),
             #[cfg(any(unix, windows))]
             process_tree,
             #[cfg(windows)]
             sandboxed_child: std::sync::Mutex::new(None),
             proxy_guard: std::sync::Mutex::new(proxy_guard),
+            owned_temp_cwd: std::sync::Mutex::new(None),
             stderr_tail,
             stderr_task: Mutex::new(stderr_task),
             max_message_bytes: DEFAULT_MAX_MESSAGE_BYTES,
@@ -1075,6 +887,11 @@ impl Drop for StdioTransport {
                 proxy.shutdown();
             }
         }
+        if let Ok(mut guard) = self.owned_temp_cwd.lock() {
+            if let Some(dir) = guard.take() {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
     }
 }
 
@@ -1105,9 +922,13 @@ impl McpTransport for StdioTransport {
                 anyhow::bail!("Stdio transport is closed");
             }
         }
-        ack_rx
-            .await
-            .map_err(|_| anyhow::anyhow!("Process stdin writer task dropped"))?
+        tokio::select! {
+            biased;
+            _ = self.closed_token.cancelled() => anyhow::bail!("Stdio transport is closed"),
+            ack_res = ack_rx => {
+                ack_res.map_err(|_| anyhow::anyhow!("Process stdin writer task dropped"))?
+            }
+        }
     }
 
     async fn recv(&self) -> Option<anyhow::Result<JsonRpcMessage>> {
@@ -1119,11 +940,13 @@ impl McpTransport for StdioTransport {
             _ = self.closed_token.cancelled() => return None,
         };
         let reader = stdout_guard.as_mut()?;
+        let mut partial = self.partial_line.lock().await;
 
         loop {
             let line_res = tokio::select! {
-                res = read_bounded_line(reader, self.max_message_bytes) => res,
+                res = read_bounded_line(reader, &mut partial, self.max_message_bytes) => res,
                 _ = self.closed_token.cancelled() => {
+                    partial.clear();
                     let _ = stdout_guard.take();
                     return None;
                 }
@@ -1153,6 +976,7 @@ impl McpTransport for StdioTransport {
                     }
                 }
                 Err(e) => {
+                    partial.clear();
                     // Drop stdout reader on framing/size error so partial giant frames are not re-parsed.
                     let _ = stdout_guard.take();
                     return Some(Err(e));
@@ -1256,6 +1080,11 @@ impl McpTransport for StdioTransport {
                 proxy.shutdown();
             }
         }
+        if let Ok(mut guard) = self.owned_temp_cwd.lock() {
+            if let Some(dir) = guard.take() {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
         Ok(())
     }
 }
@@ -1264,9 +1093,22 @@ impl McpTransport for StdioTransport {
 // StreamableHttpTransport
 // ---------------------------------------------------------------------------
 
+async fn send_incoming_or_closed(
+    tx: &mpsc::Sender<anyhow::Result<JsonRpcMessage>>,
+    closed: &tokio_util::sync::CancellationToken,
+    item: anyhow::Result<JsonRpcMessage>,
+) -> bool {
+    tokio::select! {
+        biased;
+        _ = closed.cancelled() => false,
+        res = tx.send(item) => res.is_ok(),
+    }
+}
+
 async fn forward_sse_events(
     events: Vec<mehh_ai::sse::SseEvent>,
     tx: &mpsc::Sender<anyhow::Result<JsonRpcMessage>>,
+    closed: &tokio_util::sync::CancellationToken,
     tracked_request_id: Option<&serde_json::Value>,
     delivered_response: &mut bool,
 ) -> bool {
@@ -1283,7 +1125,7 @@ async fn forward_sse_events(
                 }
             }
         }
-        if tx.send(item).await.is_err() {
+        if !send_incoming_or_closed(tx, closed, item).await {
             return false;
         }
     }
@@ -1292,6 +1134,7 @@ async fn forward_sse_events(
 
 async fn emit_synthetic_sse_error_if_pending(
     tx: &mpsc::Sender<anyhow::Result<JsonRpcMessage>>,
+    closed: &tokio_util::sync::CancellationToken,
     request_id: Option<serde_json::Value>,
     delivered_response: bool,
     reason: String,
@@ -1301,7 +1144,8 @@ async fn emit_synthetic_sse_error_if_pending(
     }
     if let Some(req_id) = request_id {
         let synthetic = crate::jsonrpc::JsonRpcResponse::error(req_id, -32000, reason, None);
-        let _ = tx.send(Ok(JsonRpcMessage::Response(synthetic))).await;
+        let _ =
+            send_incoming_or_closed(tx, closed, Ok(JsonRpcMessage::Response(synthetic))).await;
     }
 }
 
@@ -1438,11 +1282,28 @@ impl StreamableHttpTransport {
         for (k, v) in &self.headers {
             let lower = k.to_ascii_lowercase();
             if lower == "authorization"
+                || lower == "proxy-authorization"
+                || lower == "cookie"
                 || lower == "x-api-key"
+                || lower.contains("api-key")
+                || lower.contains("apikey")
+                || lower.contains("auth")
                 || lower.contains("token")
                 || lower.contains("secret")
+                || lower.contains("key")
             {
                 secrets.push(v);
+                if let Some((scheme, rest)) = v.split_once(' ') {
+                    if matches!(
+                        scheme.to_ascii_lowercase().as_str(),
+                        "bearer" | "basic" | "token"
+                    ) {
+                        let bare = rest.trim();
+                        if !bare.is_empty() {
+                            secrets.push(bare);
+                        }
+                    }
+                }
             }
         }
         secrets
@@ -1508,9 +1369,15 @@ impl McpTransport for StreamableHttpTransport {
         };
 
         let token = if let Some(ref auth) = self.auth_provider {
-            auth.bearer_token()
-                .await
-                .context("Failed to obtain MCP bearer token")?
+            tokio::select! {
+                biased;
+                _ = self.closed_token.cancelled() => {
+                    anyhow::bail!("Streamable HTTP transport is closed");
+                }
+                res = auth.bearer_token() => {
+                    res.context("Failed to obtain MCP bearer token")?
+                }
+            }
         } else {
             None
         };
@@ -1558,15 +1425,21 @@ impl McpTransport for StreamableHttpTransport {
                     .headers()
                     .get("www-authenticate")
                     .and_then(|v| v.to_str().ok());
-                if auth
-                    .on_unauthorized(token.as_deref(), www_auth)
-                    .await
-                    .context("Failed to handle MCP 401 unauthorized challenge")?
-                {
-                    new_token = auth
-                        .bearer_token()
-                        .await
-                        .context("Failed to obtain refreshed MCP bearer token")?;
+                let should_retry = tokio::select! {
+                    biased;
+                    _ = self.closed_token.cancelled() => anyhow::bail!("MCP HTTP transport closed during auth refresh"),
+                    res = auth.on_unauthorized(token.as_deref(), www_auth) => {
+                        res.context("Failed to handle MCP 401 unauthorized challenge")?
+                    }
+                };
+                if should_retry {
+                    new_token = tokio::select! {
+                        biased;
+                        _ = self.closed_token.cancelled() => anyhow::bail!("MCP HTTP transport closed during token fetch"),
+                        res = auth.bearer_token() => {
+                            res.context("Failed to obtain refreshed MCP bearer token")?
+                        }
+                    };
                     let mut retry_req = build_req(new_token.as_deref());
                     if let Some(sid) = self.session_id.read().await.as_ref() {
                         retry_req = retry_req.header("Mcp-Session-Id", sid);
@@ -1574,26 +1447,30 @@ impl McpTransport for StreamableHttpTransport {
                     if let Some(pv) = self.protocol_version.read().await.as_ref() {
                         retry_req = retry_req.header("MCP-Protocol-Version", pv);
                     }
-                    resp = tokio::time::timeout(self.request_timeout, retry_req.body(body).send())
-                        .await
-                        .map_err(|_| {
-                            let safe_url = sanitize_url_for_error(&self.url);
-                            anyhow::anyhow!(
-                                "Timed out retrying authenticated POST to MCP server '{safe_url}'"
-                            )
-                        })?
-                        .map_err(|e| {
-                            let safe_url = sanitize_url_for_error(&self.url);
-                            let secrets =
-                                self.collect_secrets(token.as_deref(), new_token.as_deref());
-                            let safe_err = crate::oauth::redact_oauth_error_body(
-                                &e.without_url().to_string(),
-                                &secrets,
-                            );
-                            anyhow::anyhow!(
-                                "Failed to retry POST JSON-RPC to '{safe_url}': {safe_err}"
-                            )
-                        })?;
+                    resp = tokio::select! {
+                        biased;
+                        _ = self.closed_token.cancelled() => anyhow::bail!("MCP HTTP transport closed during retry"),
+                        res = tokio::time::timeout(self.request_timeout, retry_req.body(body).send()) => {
+                            res.map_err(|_| {
+                                let safe_url = sanitize_url_for_error(&self.url);
+                                anyhow::anyhow!(
+                                    "Timed out retrying authenticated POST to MCP server '{safe_url}'"
+                                )
+                            })?
+                            .map_err(|e| {
+                                let safe_url = sanitize_url_for_error(&self.url);
+                                let secrets =
+                                    self.collect_secrets(token.as_deref(), new_token.as_deref());
+                                let safe_err = crate::oauth::redact_oauth_error_body(
+                                    &e.without_url().to_string(),
+                                    &secrets,
+                                );
+                                anyhow::anyhow!(
+                                    "Failed to retry POST JSON-RPC to '{safe_url}': {safe_err}"
+                                )
+                            })?
+                        }
+                    };
                 }
             }
         }
@@ -1616,10 +1493,14 @@ impl McpTransport for StreamableHttpTransport {
             anyhow::bail!("MCP session expired (HTTP 404); re-initialize the session");
         }
         if !status.is_success() {
-            let err_bytes =
-                read_limited_body_with_timeout(resp, MAX_HTTP_ERROR_BYTES, self.request_timeout)
-                    .await
-                    .unwrap_or_default();
+            let err_bytes = read_limited_body_with_timeout(
+                resp,
+                MAX_HTTP_ERROR_BYTES,
+                self.request_timeout,
+                &self.closed_token,
+            )
+            .await
+            .unwrap_or_default();
             let err_body = String::from_utf8_lossy(&err_bytes);
             let secrets = self.collect_secrets(token.as_deref(), new_token.as_deref());
             let safe_body = crate::oauth::redact_oauth_error_body(&err_body, &secrets);
@@ -1640,6 +1521,7 @@ impl McpTransport for StreamableHttpTransport {
                     resp,
                     MAX_HTTP_ERROR_BYTES,
                     self.request_timeout,
+                    &self.closed_token,
                 )
                 .await;
                 anyhow::bail!("MCP HTTP {status} response is invalid for a JSON-RPC request");
@@ -1648,9 +1530,13 @@ impl McpTransport for StreamableHttpTransport {
                 let mut guard = self.session_id.write().await;
                 *guard = Some(sid_str);
             }
-            let _ =
-                read_limited_body_with_timeout(resp, MAX_HTTP_ERROR_BYTES, self.request_timeout)
-                    .await;
+            let _ = read_limited_body_with_timeout(
+                resp,
+                MAX_HTTP_ERROR_BYTES,
+                self.request_timeout,
+                &self.closed_token,
+            )
+            .await;
             return Ok(());
         }
 
@@ -1672,10 +1558,14 @@ impl McpTransport for StreamableHttpTransport {
             || media_type.ends_with("+json");
 
         if !is_valid_content_type {
-            let err_bytes =
-                read_limited_body_with_timeout(resp, MAX_HTTP_ERROR_BYTES, self.request_timeout)
-                    .await
-                    .unwrap_or_default();
+            let err_bytes = read_limited_body_with_timeout(
+                resp,
+                MAX_HTTP_ERROR_BYTES,
+                self.request_timeout,
+                &self.closed_token,
+            )
+            .await
+            .unwrap_or_default();
             let preview: String = String::from_utf8_lossy(&err_bytes).chars().take(200).collect();
             let secrets = self.collect_secrets(token.as_deref(), new_token.as_deref());
             let safe_preview = crate::oauth::redact_oauth_error_body(&preview, &secrets);
@@ -1693,11 +1583,16 @@ impl McpTransport for StreamableHttpTransport {
             let mut byte_stream = resp.bytes_stream();
             let mut sse_parser = mehh_ai::sse::SseParser::new();
             let tx = self.incoming_tx.clone();
+            let closed = self.closed_token.clone();
 
             let handle = tokio::spawn(async move {
                 let mut delivered_response = false;
                 loop {
-                    let next = tokio::time::timeout(SSE_IDLE_TIMEOUT, byte_stream.next()).await;
+                    let next = tokio::select! {
+                        biased;
+                        _ = closed.cancelled() => return,
+                        res = tokio::time::timeout(SSE_IDLE_TIMEOUT, byte_stream.next()) => res,
+                    };
                     match next {
                         Ok(Some(Ok(chunk))) => {
                             let events = sse_parser.feed_bytes(&chunk);
@@ -1705,19 +1600,28 @@ impl McpTransport for StreamableHttpTransport {
                                 let reason = format!(
                                     "MCP SSE buffer exceeded {DEFAULT_MAX_MESSAGE_BYTES} byte limit"
                                 );
-                                let _ = tx.send(Err(anyhow::anyhow!("{reason}"))).await;
-                                emit_synthetic_sse_error_if_pending(
+                                if send_incoming_or_closed(
                                     &tx,
-                                    request_id,
-                                    delivered_response,
-                                    reason,
+                                    &closed,
+                                    Err(anyhow::anyhow!("{reason}")),
                                 )
-                                .await;
+                                .await
+                                {
+                                    emit_synthetic_sse_error_if_pending(
+                                        &tx,
+                                        &closed,
+                                        request_id,
+                                        delivered_response,
+                                        reason,
+                                    )
+                                    .await;
+                                }
                                 return;
                             }
                             if !forward_sse_events(
                                 events,
                                 &tx,
+                                &closed,
                                 request_id.as_ref(),
                                 &mut delivered_response,
                             )
@@ -1728,27 +1632,43 @@ impl McpTransport for StreamableHttpTransport {
                         }
                         Ok(Some(Err(e))) => {
                             let reason = format!("MCP SSE stream error: {}", e.without_url());
-                            let _ = tx.send(Err(anyhow::anyhow!("{reason}"))).await;
-                            emit_synthetic_sse_error_if_pending(
+                            if send_incoming_or_closed(
                                 &tx,
-                                request_id,
-                                delivered_response,
-                                reason,
+                                &closed,
+                                Err(anyhow::anyhow!("{reason}")),
                             )
-                            .await;
+                            .await
+                            {
+                                emit_synthetic_sse_error_if_pending(
+                                    &tx,
+                                    &closed,
+                                    request_id,
+                                    delivered_response,
+                                    reason,
+                                )
+                                .await;
+                            }
                             return;
                         }
                         Ok(None) => break,
                         Err(_) => {
                             let reason = "MCP SSE stream idle timeout".to_string();
-                            let _ = tx.send(Err(anyhow::anyhow!("{reason}"))).await;
-                            emit_synthetic_sse_error_if_pending(
+                            if send_incoming_or_closed(
                                 &tx,
-                                request_id,
-                                delivered_response,
-                                reason,
+                                &closed,
+                                Err(anyhow::anyhow!("{reason}")),
                             )
-                            .await;
+                            .await
+                            {
+                                emit_synthetic_sse_error_if_pending(
+                                    &tx,
+                                    &closed,
+                                    request_id,
+                                    delivered_response,
+                                    reason,
+                                )
+                                .await;
+                            }
                             return;
                         }
                     }
@@ -1758,19 +1678,24 @@ impl McpTransport for StreamableHttpTransport {
                     let reason = format!(
                         "MCP SSE buffer exceeded {DEFAULT_MAX_MESSAGE_BYTES} byte limit"
                     );
-                    let _ = tx.send(Err(anyhow::anyhow!("{reason}"))).await;
-                    emit_synthetic_sse_error_if_pending(
-                        &tx,
-                        request_id,
-                        delivered_response,
-                        reason,
-                    )
-                    .await;
+                    if send_incoming_or_closed(&tx, &closed, Err(anyhow::anyhow!("{reason}")))
+                        .await
+                    {
+                        emit_synthetic_sse_error_if_pending(
+                            &tx,
+                            &closed,
+                            request_id,
+                            delivered_response,
+                            reason,
+                        )
+                        .await;
+                    }
                     return;
                 }
                 if !forward_sse_events(
                     final_events,
                     &tx,
+                    &closed,
                     request_id.as_ref(),
                     &mut delivered_response,
                 )
@@ -1780,6 +1705,7 @@ impl McpTransport for StreamableHttpTransport {
                 }
                 emit_synthetic_sse_error_if_pending(
                     &tx,
+                    &closed,
                     request_id,
                     delivered_response,
                     "MCP SSE stream ended before delivering response".to_string(),
@@ -1799,6 +1725,7 @@ impl McpTransport for StreamableHttpTransport {
                 resp,
                 DEFAULT_MAX_MESSAGE_BYTES,
                 self.request_timeout,
+                &self.closed_token,
             )
             .await?;
             let text = std::str::from_utf8(&raw)
@@ -1807,13 +1734,42 @@ impl McpTransport for StreamableHttpTransport {
             if !trimmed.is_empty() {
                 if trimmed.starts_with('[') {
                     if let Ok(msgs) = serde_json::from_str::<Vec<JsonRpcMessage>>(trimmed) {
+                        if let Some(ref expected) = request_id {
+                            let matched = msgs.iter().any(|m| {
+                                matches!(m, JsonRpcMessage::Response(r) if r.id == *expected)
+                            });
+                            if !matched {
+                                anyhow::bail!(
+                                    "MCP JSON batch response missing matching JsonRpcResponse for request id"
+                                );
+                            }
+                        }
                         for m in msgs {
-                            let _ = self.incoming_tx.send(Ok(m)).await;
+                            if !send_incoming_or_closed(
+                                &self.incoming_tx,
+                                &self.closed_token,
+                                Ok(m),
+                            )
+                            .await
+                            {
+                                anyhow::bail!("Streamable HTTP transport is closed");
+                            }
                         }
                         return Ok(());
                     }
                 } else if let Ok(m) = serde_json::from_str::<JsonRpcMessage>(trimmed) {
-                    let _ = self.incoming_tx.send(Ok(m)).await;
+                    if let Some(ref expected) = request_id {
+                        if !matches!(&m, JsonRpcMessage::Response(r) if r.id == *expected) {
+                            anyhow::bail!(
+                                "MCP JSON response did not match pending JSON-RPC request id"
+                            );
+                        }
+                    }
+                    if !send_incoming_or_closed(&self.incoming_tx, &self.closed_token, Ok(m))
+                        .await
+                    {
+                        anyhow::bail!("Streamable HTTP transport is closed");
+                    }
                     return Ok(());
                 }
                 let preview: String = trimmed.chars().take(200).collect();
@@ -1851,13 +1807,17 @@ impl McpTransport for StreamableHttpTransport {
             }
         }
         let sid = self.session_id.write().await.take();
+        let pv = self.protocol_version.read().await.clone();
         if let Some(session_id) = sid {
-            if let (Ok(client), Ok(target_url)) = (&self.client, validate_mcp_http_url(&self.url)) {
+            if let (Ok(client), Ok(target_url)) = (&self.client, &self.validated_url) {
                 // Bound the entire teardown DELETE (including any auth token lookup) to 1 second.
                 let _ = tokio::time::timeout(Duration::from_secs(1), async {
                     let mut req = client
-                        .delete(target_url)
+                        .delete(target_url.clone())
                         .header("Mcp-Session-Id", &session_id);
+                    if let Some(ref proto) = pv {
+                        req = req.header("MCP-Protocol-Version", proto);
+                    }
                     let mut has_auth = false;
                     if let Some(ref auth) = self.auth_provider {
                         match auth.bearer_token().await {
@@ -1897,7 +1857,8 @@ mod tests {
     async fn test_read_bounded_line_rejects_oversized_before_eof() {
         let oversized = vec![b'a'; 200];
         let mut reader = BufReader::with_capacity(32, Cursor::new(oversized));
-        let err = read_bounded_line(&mut reader, 64).await.unwrap_err();
+        let mut buf = Vec::new();
+        let err = read_bounded_line(&mut reader, &mut buf, 64).await.unwrap_err();
         assert!(err.to_string().contains("exceeds limit"));
     }
 
@@ -1905,13 +1866,14 @@ mod tests {
     async fn test_read_bounded_line_valid_multiline() {
         let data = b"{\"jsonrpc\":\"2.0\"}\n  \n{\"ok\":true}";
         let mut reader = BufReader::with_capacity(8, Cursor::new(data.as_slice()));
-        let first = read_bounded_line(&mut reader, 128).await.unwrap().unwrap();
+        let mut buf = Vec::new();
+        let first = read_bounded_line(&mut reader, &mut buf, 128).await.unwrap().unwrap();
         assert_eq!(first, b"{\"jsonrpc\":\"2.0\"}\n");
-        let second = read_bounded_line(&mut reader, 128).await.unwrap().unwrap();
+        let second = read_bounded_line(&mut reader, &mut buf, 128).await.unwrap().unwrap();
         assert_eq!(second, b"  \n");
-        let third = read_bounded_line(&mut reader, 128).await.unwrap().unwrap();
+        let third = read_bounded_line(&mut reader, &mut buf, 128).await.unwrap().unwrap();
         assert_eq!(third, b"{\"ok\":true}");
-        assert!(read_bounded_line(&mut reader, 128).await.unwrap().is_none());
+        assert!(read_bounded_line(&mut reader, &mut buf, 128).await.unwrap().is_none());
     }
 
     #[tokio::test]
@@ -2238,9 +2200,14 @@ mod tests {
         });
 
         let resp = reqwest::get(format!("http://{addr}/slow")).await.unwrap();
-        let err = read_limited_body_with_timeout(resp, 1024, Duration::from_millis(120))
-            .await
-            .unwrap_err();
+        let err = read_limited_body_with_timeout(
+            resp,
+            1024,
+            Duration::from_millis(120),
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
         assert!(
             err.to_string().contains("Timed out"),
             "pinned overall deadline must reject slowloris trickle, got: {err}"
@@ -2345,9 +2312,14 @@ mod tests {
         let resp = reqwest::get(format!("http://{addr}/mcp?api_key=secret-body-query"))
             .await
             .unwrap();
-        let err = read_limited_body_with_timeout(resp, 1024, Duration::from_secs(2))
-            .await
-            .unwrap_err();
+        let err = read_limited_body_with_timeout(
+            resp,
+            1024,
+            Duration::from_secs(2),
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
         let msg = err.to_string();
         assert!(
             msg.contains("Error reading MCP HTTP response body"),
@@ -2639,8 +2611,7 @@ mod tests {
     #[tokio::test]
     async fn stdio_transport_spawn_sandboxed_round_trips_jsonrpc_and_closes_cleanly() {
         let dir = crate::TempTestDir::new("mcp_sb_stdio");
-        assert!(mcp_sandbox_cwd(None).ends_with("mehh-mcp-cwd"));
-        assert_eq!(mcp_sandbox_cwd(Some(dir.path())), dir.path());
+        assert_eq!(prepare_mcp_sandbox_cwd(Some(dir.path())).unwrap(), (dir.path().to_path_buf(), None));
         let cfg = mehh_sandbox::SandboxConfig::default();
         let env = HashMap::from([("EXPLICIT_TEST_TOKEN".to_string(), "ok-token".to_string())]);
         let (prog, args): (&str, Vec<String>) = if cfg!(windows) {
@@ -2671,5 +2642,136 @@ mod tests {
             .expect("expected valid JSON-RPC message");
         assert!(matches!(received, JsonRpcMessage::Notification(_)));
         tr.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn transport_cancel_safe_recv_and_isolated_cwd_and_cmd_quoting() {
+        #[cfg(windows)]
+        {
+            let quoted = quote_cmd_arg(r"a\%b").unwrap();
+            assert_eq!(quoted, r#""a\\"^%"b""#);
+        }
+
+        // 1. Two prepare_mcp_sandbox_cwd(None) calls must create unique isolated directories ending with mehh-mcp-cwd.
+        let (cwd1, owner1) = prepare_mcp_sandbox_cwd(None).unwrap();
+        let (cwd2, owner2) = prepare_mcp_sandbox_cwd(None).unwrap();
+        assert!(cwd1.ends_with("mehh-mcp-cwd"));
+        assert!(cwd2.ends_with("mehh-mcp-cwd"));
+        assert_ne!(cwd1, cwd2);
+        let owner1_path = owner1.clone().unwrap();
+        assert!(owner1_path.exists());
+        let _ = owner2.map(std::fs::remove_dir_all);
+
+        // 2. StdioTransport::recv is cancel-safe when dropped mid-line under timeout,
+        //    and close() deletes owned_temp_cwd.
+        let (mut writer, reader) = tokio::io::duplex(4096);
+        let boxed: Box<dyn AsyncRead + Unpin + Send> = Box::new(reader);
+        let tr = StdioTransport {
+            stdin_tx: std::sync::Mutex::new(None),
+            writer_task: Mutex::new(None),
+            stdout: Mutex::new(Some(BufReader::new(boxed))),
+            partial_line: Mutex::new(Vec::new()),
+            child: Mutex::new(None),
+            #[cfg(any(unix, windows))]
+            process_tree: std::sync::Mutex::new(None),
+            #[cfg(windows)]
+            sandboxed_child: std::sync::Mutex::new(None),
+            proxy_guard: std::sync::Mutex::new(None),
+            owned_temp_cwd: std::sync::Mutex::new(owner1),
+            stderr_tail: Arc::new(Mutex::new(VecDeque::new())),
+            stderr_task: Mutex::new(None),
+            max_message_bytes: DEFAULT_MAX_MESSAGE_BYTES,
+            closed: AtomicBool::new(false),
+            closed_token: tokio_util::sync::CancellationToken::new(),
+        };
+        tokio::io::AsyncWriteExt::write_all(&mut writer, b"{\"jsonrpc\":\"2.0\",")
+            .await
+            .unwrap();
+        let timed_out = tokio::time::timeout(Duration::from_millis(50), tr.recv()).await;
+        assert!(timed_out.is_err(), "partial line should time out awaiting newline");
+
+        tokio::io::AsyncWriteExt::write_all(&mut writer, b"\"method\":\"ping\"}\n")
+            .await
+            .unwrap();
+        let msg = tr.recv().await.unwrap().unwrap();
+        assert!(matches!(msg, JsonRpcMessage::Notification(n) if n.method == "ping"));
+        tr.close().await.unwrap();
+        assert!(!owner1_path.exists(), "close() must clean up owned_temp_cwd");
+
+        // 3. StreamableHttpTransport::send stops on close() even if incoming channel is full.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = sock.read(&mut buf).await;
+            let body = r#"{"jsonrpc":"2.0","id":1,"result":{}}"#;
+            let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            let _ = sock.write_all(resp.as_bytes()).await;
+        });
+        let http_tr = Arc::new(
+            StreamableHttpTransport::try_new(format!("http://{addr}/mcp"), HashMap::new()).unwrap(),
+        );
+        for i in 0..256 {
+            http_tr
+                .incoming_tx
+                .try_send(Ok(JsonRpcMessage::Notification(
+                    crate::jsonrpc::JsonRpcNotification::new(format!("fill_{i}"), None),
+                )))
+                .unwrap();
+        }
+        let send_fut = http_tr.send(JsonRpcMessage::Request(
+            crate::jsonrpc::JsonRpcRequest::new(serde_json::json!(1), "ping", None),
+        ));
+        let closer = tokio::spawn({
+            let tr_c = http_tr.clone();
+            async move {
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                let _ = tr_c.close().await;
+            }
+        });
+        let res = tokio::time::timeout(Duration::from_secs(2), send_fut)
+            .await
+            .expect("send must abort cleanly on close when incoming queue is full");
+        assert!(res.is_err());
+        let _ = closer.await;
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn streamable_http_requires_matching_response_for_request_and_redacts_secrets() {
+        let mut hdrs = HashMap::new();
+        hdrs.insert("Authorization".to_string(), "Bearer tok_secret_123".to_string());
+        hdrs.insert("Cookie".to_string(), "sid=cookie_val".to_string());
+        hdrs.insert("X-Custom-Api-Key".to_string(), "key_val_456".to_string());
+        let tr = StreamableHttpTransport::try_new("https://mcp.example.com/mcp", hdrs).unwrap();
+        let secrets = tr.collect_secrets(None, None);
+        assert!(secrets.contains(&"tok_secret_123"), "{secrets:?}");
+        assert!(secrets.contains(&"cookie_val") || secrets.contains(&"sid=cookie_val"), "{secrets:?}");
+        assert!(secrets.contains(&"key_val_456"), "{secrets:?}");
+
+        // Server returns notification instead of Response to a JSON-RPC Request -> must error.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = sock.read(&mut buf).await;
+            let body = r#"{"jsonrpc":"2.0","method":"notifications/progress"}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        });
+        let bad_tr = StreamableHttpTransport::try_new(format!("http://{addr}/mcp"), HashMap::new()).unwrap();
+        let err = bad_tr
+            .send(JsonRpcMessage::Request(
+                crate::jsonrpc::JsonRpcRequest::new(serde_json::json!(99), "tools/list", None),
+            ))
+            .await
+            .expect_err("application/json response missing matching JsonRpcMessage::Response must error");
+        assert!(!err.to_string().is_empty());
+        srv.abort();
     }
 }

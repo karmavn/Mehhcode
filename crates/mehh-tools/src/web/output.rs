@@ -307,8 +307,9 @@ fn write_spill_file(content: &str, extension: &str) -> Result<PathBuf, String> {
             return Err("Refusing web fetch spill directory owned by another user".to_string());
         }
         if (dir_meta.mode() & 0o077) != 0 {
-            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
-                .map_err(|e| format!("Failed securing web fetch spill directory: {e}"))?;
+            drop(file);
+            let _ = std::fs::remove_file(&path);
+            return Err("Refusing web fetch spill directory with group/world permissions".to_string());
         }
         if let Err(e) = file.write_all(content.as_bytes()) {
             drop(file);

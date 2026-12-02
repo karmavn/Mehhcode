@@ -186,9 +186,13 @@ fn find_fuzzy_matches(content: &str, old_norm: &str) -> Vec<(usize, usize)> {
         if pat.is_empty() {
             return matches;
         }
+        let pat_trimmed_ws = pat.len() < pat_body.len();
         for &(l_start, l_end, l_text) in &content_lines {
             let trimmed = l_text.trim_end_matches([' ', '\t']);
             for (rel_idx, _) in trimmed.match_indices(pat) {
+                if pat_trimmed_ws && rel_idx + pat.len() != trimmed.len() {
+                    continue;
+                }
                 let abs_start = l_start + rel_idx;
                 let abs_end = if rel_idx + pat.len() == trimmed.len() {
                     // Consume trailing whitespace on that line when matching up to line end
@@ -315,7 +319,7 @@ impl AgentTool for EditTool {
             if cancel_inner.is_cancelled() {
                 return Err("Tool execution cancelled".to_string());
             }
-            let current_target = crate::core::fs::resolve_write_target(&full_path).await;
+            let current_target = crate::core::fs::resolve_write_target_checked(&full_path).await?;
             if !crate::core::fs::targets_match(&current_target, &inspected_target) {
                 return Err(format!(
                     "Refusing to edit {}: target changed since it was inspected",
@@ -331,6 +335,9 @@ impl AgentTool for EditTool {
             };
             if meta.is_dir() {
                 return Err(format!("Path is a directory: {}", path_str));
+            }
+            if !meta.file_type().is_file() {
+                return Err(format!("Path is not a regular file: {}", path_str));
             }
             if meta.len() > MAX_EDIT_FILE_BYTES {
                 return Err(format!(
@@ -859,5 +866,12 @@ mod tests {
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].old_text, "before");
         assert_eq!(parsed[0].new_text, "after");
+    }
+
+    #[test]
+    fn single_line_fuzzy_match_with_stripped_trailing_ws_requires_eol() {
+        let matches = find_fuzzy_matches("let foobar = 1;\nlet x = foo   \n", "foo ");
+        assert_eq!(matches.len(), 1, "must only match end-of-line foo: {matches:?}");
+        assert_eq!(&"let foobar = 1;\nlet x = foo   \n"[matches[0].0..matches[0].1], "foo   ");
     }
 }

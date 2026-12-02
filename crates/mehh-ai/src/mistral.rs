@@ -1,8 +1,9 @@
-//! Mistral Conversations API client, request builder, and SSE event processing.
+//! Mistral Chat Completions API client, request builder, and SSE event processing.
 
 use std::collections::HashMap;
 use futures::StreamExt;
 
+use crate::http_safety::insert_custom_headers;
 use crate::oauth::redact_error_body_with_limit;
 use crate::retry::{
     default_http_client, retry_failure_event, send_with_retry_with_secrets, RetryPolicy,
@@ -10,9 +11,10 @@ use crate::retry::{
 };
 use crate::sse::{SseEvent, SseParser};
 use crate::stream::{create_event_stream, AssistantEventSender, AssistantEventStream, LlmProvider};
+use crate::streaming_json::ToolCallArgumentsStream;
 use crate::types::*;
 
-/// Provider for Mistral Conversations API.
+/// Provider for Mistral Chat Completions API.
 pub struct MistralProvider {
     client: reqwest::Client,
 }
@@ -124,7 +126,7 @@ pub fn build_mistral_request(
 
     let mut messages: Vec<serde_json::Value> = Vec::new();
 
-    // System prompt
+    // System prompt: only hoist leading System messages; mid-conversation System becomes user context.
     let mut system_text = String::new();
     let mut push_sys = |s: &str| {
         if !s.is_empty() {
@@ -137,9 +139,13 @@ pub fn build_mistral_request(
     if let Some(sys) = &context.system_prompt {
         push_sys(sys);
     }
-    for msg in &transformed_messages {
-        if let Message::System(sys) = msg {
+    let mut body_start = 0usize;
+    while body_start < transformed_messages.len() {
+        if let Message::System(sys) = &transformed_messages[body_start] {
             push_sys(&sys.content);
+            body_start += 1;
+        } else {
+            break;
         }
     }
     if !system_text.is_empty() {
@@ -149,9 +155,17 @@ pub fn build_mistral_request(
         }));
     }
 
-    for msg in &transformed_messages {
+    for msg in &transformed_messages[body_start..] {
         match msg {
-            Message::System(_) => {}
+            Message::System(sys) => {
+                let sanitized = crate::unicode::sanitize_surrogates_cow(&sys.content);
+                if !sanitized.is_empty() {
+                    messages.push(serde_json::json!({
+                        "role": "user",
+                        "content": sanitized,
+                    }));
+                }
+            }
             Message::User(u) => {
                 let content_val = match &u.content {
                     UserContent::Text(text) => {
@@ -170,7 +184,7 @@ pub fn build_mistral_request(
                                 UserContentBlock::Image(img) => {
                                     serde_json::json!({
                                         "type": "image_url",
-                                        "image_url": format!("data:{};base64,{}", img.mime_type, img.data),
+                                        "image_url": { "url": format!("data:{};base64,{}", img.mime_type, img.data) },
                                     })
                                 }
                             })
@@ -302,22 +316,6 @@ pub fn build_mistral_request(
     serde_json::Value::Object(req_map)
 }
 
-fn insert_custom_headers(
-    header_map: &mut reqwest::header::HeaderMap,
-    headers: Option<&HashMap<String, String>>,
-) -> Result<(), String> {
-    if let Some(map) = headers {
-        for (k, v) in map {
-            let name = reqwest::header::HeaderName::from_bytes(k.as_bytes())
-                .map_err(|e| format!("Invalid header name '{k}': {e}"))?;
-            let value = reqwest::header::HeaderValue::from_str(v)
-                .map_err(|e| format!("Invalid header value for '{k}': {e}"))?;
-            header_map.insert(name, value);
-        }
-    }
-    Ok(())
-}
-
 fn mistral_chat_completions_url(base_url: &str) -> String {
     const DEFAULT_BASE: &str = "https://api.mistral.ai/v1";
     let path = crate::http_safety::normalized_endpoint_path(base_url, DEFAULT_BASE);
@@ -329,7 +327,6 @@ fn mistral_chat_completions_url(base_url: &str) -> String {
     crate::http_safety::append_endpoint_segments_preserving_query(base_url, DEFAULT_BASE, extra)
 }
 
-#[async_trait::async_trait]
 impl LlmProvider for MistralProvider {
     fn stream(
         &self,
@@ -362,14 +359,29 @@ impl LlmProvider for MistralProvider {
                 }
             };
             let url = mistral_chat_completions_url(&model.base_url);
+            if reqwest::Url::parse(&url)
+                .ok()
+                .is_none_or(|u| !matches!(u.scheme(), "http" | "https") || u.host_str().is_none())
+            {
+                let mut err_msg = AssistantMessage::empty_for_model(&model);
+                err_msg.stop_reason = StopReason::Error;
+                err_msg.error_message = Some(format!(
+                    "Invalid Mistral endpoint URL '{}': must use http or https",
+                    crate::http_safety::sanitize_url_for_error(&url)
+                ));
+                let _ = sender
+                    .send(AssistantMessageEvent::Error {
+                        reason: StopReason::Error,
+                        error: err_msg,
+                    })
+                    .await;
+                return;
+            }
 
-            let api_key = options
-                .api_key
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string);
-            let secrets_owned: Vec<String> = api_key.clone().into_iter().collect();
+            let api_key = crate::http_safety::non_empty_trimmed(options.api_key.as_deref());
+            let mut secrets_owned: Vec<String> = api_key.clone().into_iter().collect();
+            crate::retry::collect_header_secrets(&mut secrets_owned, model.headers.as_ref());
+            crate::retry::collect_header_secrets(&mut secrets_owned, options.headers.as_ref());
             let secret_refs: Vec<&str> = secrets_owned.iter().map(String::as_str).collect();
 
             let mut header_map = reqwest::header::HeaderMap::new();
@@ -523,7 +535,7 @@ impl LlmProvider for MistralProvider {
 
 struct ToolCallInProgress {
     content_index: usize,
-    raw_args: String,
+    stream: Box<ToolCallArgumentsStream>,
     id_is_generated: bool,
 }
 
@@ -605,8 +617,14 @@ impl MistralStreamState {
             return;
         }
 
-        let Ok(json) = serde_json::from_str::<serde_json::Value>(trimmed) else {
-            return;
+        let json = match serde_json::from_str::<serde_json::Value>(trimmed) {
+            Ok(v) => v,
+            Err(e) => {
+                self.received_terminal = true;
+                self.mark_error(format!("Malformed Mistral SSE JSON payload: {e}"));
+                self.finish_into(events);
+                return;
+            }
         };
 
         if let Some(err_val) = json.get("error").filter(|v| !v.is_null()) {
@@ -780,7 +798,7 @@ impl MistralStreamState {
                         idx,
                         ToolCallInProgress {
                             content_index,
-                            raw_args: String::new(),
+                            stream: Box::new(ToolCallArgumentsStream::new()),
                             id_is_generated,
                         },
                     );
@@ -820,7 +838,13 @@ impl MistralStreamState {
                     }
                     if let Some(args_delta) = args_opt {
                         if !args_delta.is_empty() {
-                            in_progress.raw_args.push_str(args_delta);
+                            if let Some(parsed) = in_progress.stream.append_if_changed(args_delta) {
+                                if let Some(AssistantContentBlock::ToolCall(tc)) =
+                                    self.output.content.get_mut(in_progress.content_index)
+                                {
+                                    tc.arguments = parsed.clone();
+                                }
+                            }
                             events.push(AssistantMessageEvent::ToolCallDelta {
                                 content_index: in_progress.content_index,
                                 delta: args_delta.to_string(),
@@ -952,16 +976,15 @@ impl MistralStreamState {
         self.flush_text_block(events);
 
         // Finalize tool calls
-        let mut tool_call_indices: Vec<(usize, usize, String)> = self
+        let mut tool_call_indices: Vec<(usize, usize, Box<ToolCallArgumentsStream>)> = self
             .active_tool_calls
             .drain()
-            .map(|(key, in_prog)| (key, in_prog.content_index, in_prog.raw_args))
+            .map(|(key, in_prog)| (key, in_prog.content_index, in_prog.stream))
             .collect();
         tool_call_indices.sort_by_key(|t| t.0);
 
-        for (_, content_index, raw_args) in tool_call_indices {
-            let (parsed_args, err) =
-                crate::streaming_json::parse_tool_call_arguments(Some(&raw_args));
+        for (_, content_index, tc_stream) in tool_call_indices {
+            let (parsed_args, err) = tc_stream.finish();
 
             let tool_call = if let Some(AssistantContentBlock::ToolCall(tc)) =
                 self.output.content.get_mut(content_index)
@@ -1720,6 +1743,85 @@ mod tests {
             &mut err_events,
         );
         err_state.process_chunk_into("[DONE]", &mut err_events);
+        assert_eq!(err_state.output.stop_reason, StopReason::Error);
+    }
+
+    #[test]
+    fn mistral_mid_system_image_object_and_incremental_tool_args() {
+        let model = Model {
+            id: "mistral-large-latest".to_string(),
+            api: "mistral-conversations".to_string(),
+            provider: "mistral".to_string(),
+            input: vec!["text".to_string(), "image".to_string()],
+            ..Default::default()
+        };
+        let ctx = Context {
+            system_prompt: Some("Top sys".to_string()),
+            messages: vec![
+                Message::User(UserMessage {
+                    content: UserContent::Blocks(vec![UserContentBlock::Image(ImageContent {
+                        data: "AAAA".to_string(),
+                        mime_type: "image/png".to_string(),
+                    })]),
+                    timestamp: 1,
+                }),
+                Message::System(SystemMessage {
+                    content: "Mid note".to_string(),
+                    timestamp: 2,
+                }),
+            ],
+            tools: None,
+        };
+        let req = build_mistral_request(&model, &ctx, &StreamOptions::default());
+        let msgs = req["messages"].as_array().unwrap();
+        assert_eq!(msgs[0]["role"], "system");
+        assert_eq!(msgs[0]["content"], "Top sys");
+        assert_eq!(msgs[1]["role"], "user");
+        assert_eq!(
+            msgs[1]["content"][0]["image_url"]["url"],
+            "data:image/png;base64,AAAA"
+        );
+        assert_eq!(msgs[2]["role"], "user");
+        assert_eq!(msgs[2]["content"], "Mid note");
+
+        let mut state = MistralStreamState::new(&model);
+        let mut events = Vec::new();
+        state.process_chunk_into(
+            &serde_json::json!({
+                "choices": [{
+                    "delta": {
+                        "tool_calls": [{
+                            "index": 0,
+                            "id": "call_1",
+                            "function": { "name": "read", "arguments": "{\"path\":\"Cargo" }
+                        }]
+                    }
+                }]
+            })
+            .to_string(),
+            &mut events,
+        );
+        let delta = events
+            .iter()
+            .rfind(|e| matches!(e, AssistantMessageEvent::ToolCallDelta { .. }))
+            .expect("ToolCallDelta emitted");
+        match delta {
+            AssistantMessageEvent::ToolCallDelta { partial, .. } => match &partial.content[0] {
+                AssistantContentBlock::ToolCall(tc) => {
+                    assert_eq!(
+                        tc.arguments.get("path").and_then(|v| v.as_str()),
+                        Some("Cargo"),
+                        "Mistral ToolCallDelta must parse partial JSON incrementally"
+                    );
+                }
+                other => panic!("expected ToolCall, got {other:?}"),
+            },
+            _ => unreachable!(),
+        }
+
+        let mut err_state = MistralStreamState::new(&model);
+        let mut err_events = Vec::new();
+        err_state.process_chunk_into("{bad-json", &mut err_events);
         assert_eq!(err_state.output.stop_reason, StopReason::Error);
     }
 }

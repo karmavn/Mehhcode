@@ -16,7 +16,6 @@ pub struct SseEvent {
 #[derive(Debug)]
 pub struct SseParser {
     raw_buffer: Vec<u8>,
-    scan_offset: usize,
     current_event: Option<String>,
     current_data: String,
     has_data: bool,
@@ -37,7 +36,6 @@ impl SseParser {
     pub fn new() -> Self {
         Self {
             raw_buffer: Vec::with_capacity(4096),
-            scan_offset: 0,
             current_event: None,
             current_data: String::new(),
             has_data: false,
@@ -65,7 +63,6 @@ impl SseParser {
     fn reset_on_overflow(&mut self) {
         self.overflowed = true;
         self.raw_buffer.clear();
-        self.scan_offset = 0;
         self.current_event = None;
         self.current_data.clear();
         self.has_data = false;
@@ -89,36 +86,50 @@ impl SseParser {
         if self.overflowed {
             return Vec::new();
         }
-        if self
-            .raw_buffer
-            .len()
-            .saturating_add(chunk.len())
-            .saturating_add(self.buffered_bytes())
-            > self.max_buffer_bytes
-        {
-            self.reset_on_overflow();
-            return Vec::new();
-        }
 
-        self.raw_buffer.extend_from_slice(chunk);
         let mut events = Vec::new();
-        let mut raw_buf = std::mem::take(&mut self.raw_buffer);
         let mut cursor = 0usize;
-        let mut search_from = self.scan_offset.min(raw_buf.len());
 
-        while let Some(rel_pos) = raw_buf[search_from..].iter().position(|&b| b == b'\n') {
-            let pos = search_from + rel_pos;
-            let mut line_end = pos;
-            if line_end > cursor && raw_buf[line_end - 1] == b'\r' {
-                line_end -= 1;
+        while let Some(rel_pos) = chunk[cursor..].iter().position(|&b| b == b'\n') {
+            let nl_pos = cursor + rel_pos;
+            let raw_segment = &chunk[cursor..nl_pos];
+            let next_cursor = nl_pos + 1;
+
+            if self.raw_buffer.is_empty() {
+                if raw_segment
+                    .len()
+                    .saturating_add(self.buffered_bytes())
+                    > self.max_buffer_bytes
+                {
+                    self.reset_on_overflow();
+                    return events;
+                }
+                let line_slice = raw_segment.strip_suffix(b"\r").unwrap_or(raw_segment);
+                let line = String::from_utf8_lossy(line_slice);
+                let line = self.strip_initial_bom(line.as_ref());
+                self.process_line(line, &mut events);
+            } else {
+                if self
+                    .raw_buffer
+                    .len()
+                    .saturating_add(raw_segment.len())
+                    .saturating_add(self.buffered_bytes())
+                    > self.max_buffer_bytes
+                {
+                    self.reset_on_overflow();
+                    return events;
+                }
+                let mut combined = std::mem::take(&mut self.raw_buffer);
+                combined.extend_from_slice(raw_segment);
+                if combined.last() == Some(&b'\r') {
+                    combined.pop();
+                }
+                let line = String::from_utf8_lossy(&combined);
+                let line = self.strip_initial_bom(line.as_ref());
+                self.process_line(line, &mut events);
             }
-            let next_cursor = pos + 1;
-            let remaining_raw_bytes = raw_buf.len() - next_cursor;
-            let line = String::from_utf8_lossy(&raw_buf[cursor..line_end]);
-            let line = self.strip_initial_bom(line.as_ref());
-            self.process_line(line, remaining_raw_bytes, &mut events);
+
             cursor = next_cursor;
-            search_from = next_cursor;
             if self.overflowed {
                 // Stop parsing further lines in this chunk; callers check
                 // `has_overflowed()` and fail closed immediately.
@@ -126,11 +137,20 @@ impl SseParser {
             }
         }
 
-        if cursor > 0 {
-            raw_buf.drain(..cursor);
+        let tail = &chunk[cursor..];
+        if !tail.is_empty() {
+            if self
+                .raw_buffer
+                .len()
+                .saturating_add(tail.len())
+                .saturating_add(self.buffered_bytes())
+                > self.max_buffer_bytes
+            {
+                self.reset_on_overflow();
+                return events;
+            }
+            self.raw_buffer.extend_from_slice(tail);
         }
-        self.scan_offset = raw_buf.len();
-        self.raw_buffer = raw_buf;
 
         events
     }
@@ -146,7 +166,6 @@ impl SseParser {
             return Vec::new();
         }
         let mut events = Vec::new();
-        self.scan_offset = 0;
         if !self.raw_buffer.is_empty() {
             let mut line_bytes = std::mem::take(&mut self.raw_buffer);
             if line_bytes.last() == Some(&b'\r') {
@@ -168,12 +187,20 @@ impl SseParser {
             if !recognized {
                 self.incomplete_at_eof = true;
             }
-            self.process_line(line, 0, &mut events);
+            self.process_line(line, &mut events);
         }
         if self.has_data {
+            let data = std::mem::take(&mut self.current_data);
+            let trimmed = data.trim();
+            if (trimmed.starts_with('{') || trimmed.starts_with('['))
+                && trimmed != "[DONE]"
+                && serde_json::from_str::<serde_json::Value>(trimmed).is_err()
+            {
+                self.incomplete_at_eof = true;
+            }
             events.push(SseEvent {
                 event: self.current_event.take(),
-                data: std::mem::take(&mut self.current_data),
+                data,
             });
             self.has_data = false;
         } else if self.current_event.is_some() {
@@ -194,10 +221,10 @@ impl SseParser {
         }
     }
 
-    fn append_data_line(&mut self, val: &str, remaining_raw_bytes: usize) {
+    fn append_data_line(&mut self, val: &str) {
         let extra = val.len().saturating_add(usize::from(self.has_data));
-        let next_total = remaining_raw_bytes
-            .saturating_add(self.buffered_bytes())
+        let next_total = self
+            .buffered_bytes()
             .saturating_add(extra.max(1));
         if next_total > self.max_buffer_bytes {
             self.reset_on_overflow();
@@ -210,12 +237,7 @@ impl SseParser {
         self.has_data = true;
     }
 
-    fn process_line(
-        &mut self,
-        line: &str,
-        remaining_raw_bytes: usize,
-        events: &mut Vec<SseEvent>,
-    ) {
+    fn process_line(&mut self, line: &str, events: &mut Vec<SseEvent>) {
         if line.is_empty() {
             // An empty line signals the boundary between SSE events
             if self.has_data {
@@ -237,14 +259,12 @@ impl SseParser {
 
         if let Some(rest) = line.strip_prefix("data:") {
             let val = rest.strip_prefix(' ').unwrap_or(rest);
-            self.append_data_line(val, remaining_raw_bytes);
+            self.append_data_line(val);
         } else if line == "data" {
-            self.append_data_line("", remaining_raw_bytes);
+            self.append_data_line("");
         } else if let Some(rest) = line.strip_prefix("event:") {
             let val = rest.strip_prefix(' ').unwrap_or(rest);
-            let next_total = remaining_raw_bytes
-                .saturating_add(self.current_data.len())
-                .saturating_add(val.len());
+            let next_total = self.buffered_bytes().saturating_add(val.len());
             if next_total > self.max_buffer_bytes {
                 self.reset_on_overflow();
                 return;
@@ -422,5 +442,27 @@ mod tests {
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].data, payload);
         assert!(!parser.has_pending_bytes());
+    }
+
+    #[test]
+    fn single_chunk_with_many_complete_events_drains_without_false_overflow() {
+        let mut parser = SseParser::with_max_buffer_bytes(64);
+        let chunk = "data: hi\n\n".repeat(20); // 200 bytes > 64, each event is 2 bytes
+        let events = parser.feed_bytes(chunk.as_bytes());
+        assert!(!parser.has_overflowed(), "complete events must drain without overflowing");
+        assert_eq!(events.len(), 20);
+        assert!(events.iter().all(|e| e.data == "hi"));
+    }
+
+    #[test]
+    fn finish_marks_incomplete_when_flushed_unterminated_data_is_truncated_json() {
+        let mut parser = SseParser::new();
+        assert!(parser.feed("data: {\"partial\":").is_empty());
+        let events = parser.finish();
+        assert_eq!(events.len(), 1);
+        assert!(
+            parser.has_pending_bytes(),
+            "truncated JSON in unterminated data line must mark incomplete_at_eof"
+        );
     }
 }

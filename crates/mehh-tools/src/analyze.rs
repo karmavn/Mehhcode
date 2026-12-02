@@ -140,21 +140,36 @@ fn track_brace_end(lines: &[&str], start_idx: usize, syntax: BraceSyntax) -> usi
     let mut saw_open = false;
     let mut quote: Option<u8> = None;
     let mut escaped = false;
-    let mut block_comment = false;
+    let mut block_comment_depth: usize = 0;
     let mut raw_hashes: Option<usize> = None;
     let mut template_brace_depths: Vec<i32> = Vec::new();
 
     for (i, line) in lines.iter().enumerate().skip(start_idx) {
+        if syntax == BraceSyntax::JsTs
+            && !saw_open
+            && i > start_idx
+            && quote.is_none()
+            && raw_hashes.is_none()
+            && block_comment_depth == 0
+            && TS_SYMBOL_RE.is_match(line)
+        {
+            return i;
+        }
+
         let bytes = line.as_bytes();
         let mut k = 0usize;
+        let mut last_code_byte: Option<u8> = None;
 
         while k < bytes.len() {
             let b = bytes[k];
             let next = bytes.get(k + 1).copied();
 
-            if block_comment {
-                if b == b'*' && next == Some(b'/') {
-                    block_comment = false;
+            if block_comment_depth > 0 {
+                if syntax == BraceSyntax::Rust && b == b'/' && next == Some(b'*') {
+                    block_comment_depth += 1;
+                    k += 2;
+                } else if b == b'*' && next == Some(b'/') {
+                    block_comment_depth -= 1;
                     k += 2;
                 } else {
                     k += 1;
@@ -164,6 +179,7 @@ fn track_brace_end(lines: &[&str], start_idx: usize, syntax: BraceSyntax) -> usi
             if let Some(hashes) = raw_hashes {
                 if b == b'"' && (1..=hashes).all(|h| bytes.get(k + h) == Some(&b'#')) {
                     raw_hashes = None;
+                    last_code_byte = Some(b'"');
                     k += 1 + hashes;
                 } else {
                     k += 1;
@@ -172,6 +188,14 @@ fn track_brace_end(lines: &[&str], start_idx: usize, syntax: BraceSyntax) -> usi
             }
             if let Some(q) = quote {
                 if q == b'`' {
+                    if syntax == BraceSyntax::Go {
+                        if b == b'`' {
+                            quote = None;
+                            last_code_byte = Some(b'`');
+                        }
+                        k += 1;
+                        continue;
+                    }
                     if escaped {
                         escaped = false;
                         k += 1;
@@ -183,9 +207,11 @@ fn track_brace_end(lines: &[&str], start_idx: usize, syntax: BraceSyntax) -> usi
                         quote = None;
                         depth += 1;
                         saw_open = true;
+                        last_code_byte = Some(b'{');
                         k += 2;
                     } else if b == b'`' {
                         quote = None;
+                        last_code_byte = Some(b'`');
                         k += 1;
                     } else {
                         k += 1;
@@ -198,6 +224,7 @@ fn track_brace_end(lines: &[&str], start_idx: usize, syntax: BraceSyntax) -> usi
                     escaped = true;
                 } else if b == q {
                     quote = None;
+                    last_code_byte = Some(q);
                 }
                 k += 1;
                 continue;
@@ -208,18 +235,20 @@ fn track_brace_end(lines: &[&str], start_idx: usize, syntax: BraceSyntax) -> usi
                     break;
                 }
                 b'/' if next == Some(b'*') => {
-                    block_comment = true;
+                    block_comment_depth = 1;
                     k += 2;
                 }
                 b'r' | b'b' | b'c' if syntax == BraceSyntax::Rust => {
                     if let Some((prefix_len, hashes)) = rust_raw_string_prefix_len(bytes, k) {
                         raw_hashes = Some(hashes);
+                        last_code_byte = Some(b'"');
                         k += prefix_len;
                     } else {
+                        last_code_byte = Some(b);
                         k += 1;
                     }
                 }
-                b'`' if syntax == BraceSyntax::JsTs => {
+                b'`' if matches!(syntax, BraceSyntax::JsTs | BraceSyntax::Go) => {
                     quote = Some(b'`');
                     k += 1;
                 }
@@ -229,6 +258,7 @@ fn track_brace_end(lines: &[&str], start_idx: usize, syntax: BraceSyntax) -> usi
                 }
                 b'\'' => match syntax {
                     BraceSyntax::Rust | BraceSyntax::Go => {
+                        last_code_byte = Some(b);
                         if let Some(len) = char_literal_byte_len(line, k) {
                             k += len;
                         } else {
@@ -243,10 +273,12 @@ fn track_brace_end(lines: &[&str], start_idx: usize, syntax: BraceSyntax) -> usi
                 b'{' => {
                     depth += 1;
                     saw_open = true;
+                    last_code_byte = Some(b);
                     k += 1;
                 }
                 b'}' => {
                     depth -= 1;
+                    last_code_byte = Some(b);
                     k += 1;
                     if template_brace_depths.last() == Some(&depth) {
                         template_brace_depths.pop();
@@ -255,15 +287,20 @@ fn track_brace_end(lines: &[&str], start_idx: usize, syntax: BraceSyntax) -> usi
                         return i + 1;
                     }
                 }
-                _ => k += 1,
+                _ => {
+                    if !b.is_ascii_whitespace() {
+                        last_code_byte = Some(b);
+                    }
+                    k += 1;
+                }
             }
         }
 
         if !saw_open
             && quote.is_none()
             && raw_hashes.is_none()
-            && !block_comment
-            && line.trim().ends_with(';')
+            && block_comment_depth == 0
+            && last_code_byte == Some(b';')
         {
             return i + 1;
         }
@@ -274,6 +311,209 @@ fn track_brace_end(lines: &[&str], start_idx: usize, syntax: BraceSyntax) -> usi
     } else {
         start_idx + 1
     }
+}
+
+fn mask_non_code_lines(lines: &[&str], syntax: BraceSyntax) -> Vec<String> {
+    let mut masked = Vec::with_capacity(lines.len());
+    let mut quote: Option<u8> = None;
+    let mut escaped = false;
+    let mut block_comment_depth: usize = 0;
+    let mut raw_hashes: Option<usize> = None;
+    let mut brace_depth: i32 = 0;
+    let mut template_brace_depths: Vec<i32> = Vec::new();
+
+    for line in lines {
+        let bytes = line.as_bytes();
+        let mut out = String::with_capacity(line.len());
+        let mut k = 0usize;
+
+        while k < bytes.len() {
+            let b = bytes[k];
+            let next = bytes.get(k + 1).copied();
+            let ch = if b >= 0x80 {
+                line[k..].chars().next().unwrap_or('\u{fffd}')
+            } else {
+                b as char
+            };
+            let step = ch.len_utf8();
+
+            if block_comment_depth > 0 {
+                if syntax == BraceSyntax::Rust && b == b'/' && next == Some(b'*') {
+                    block_comment_depth += 1;
+                    out.push_str("  ");
+                    k += 2;
+                } else if b == b'*' && next == Some(b'/') {
+                    block_comment_depth -= 1;
+                    out.push_str("  ");
+                    k += 2;
+                } else {
+                    out.push(' ');
+                    k += step;
+                }
+                continue;
+            }
+            if let Some(hashes) = raw_hashes {
+                if b == b'"' && (1..=hashes).all(|h| bytes.get(k + h) == Some(&b'#')) {
+                    raw_hashes = None;
+                    for _ in 0..=hashes {
+                        out.push(' ');
+                    }
+                    k += 1 + hashes;
+                } else {
+                    out.push(' ');
+                    k += step;
+                }
+                continue;
+            }
+            if let Some(q) = quote {
+                if q == b'`' {
+                    if syntax == BraceSyntax::Go {
+                        if b == b'`' {
+                            quote = None;
+                        }
+                        out.push(' ');
+                        k += step;
+                        continue;
+                    }
+                    if escaped {
+                        escaped = false;
+                        out.push(' ');
+                        k += step;
+                    } else if b == b'\\' {
+                        escaped = true;
+                        out.push(' ');
+                        k += 1;
+                    } else if b == b'$' && next == Some(b'{') {
+                        template_brace_depths.push(brace_depth);
+                        quote = None;
+                        brace_depth += 1;
+                        out.push_str("  ");
+                        k += 2;
+                    } else if b == b'`' {
+                        quote = None;
+                        out.push(' ');
+                        k += 1;
+                    } else {
+                        out.push(' ');
+                        k += step;
+                    }
+                    continue;
+                }
+                if escaped {
+                    escaped = false;
+                } else if b == b'\\' {
+                    escaped = true;
+                } else if b == q {
+                    quote = None;
+                }
+                out.push(' ');
+                k += step;
+                continue;
+            }
+
+            match b {
+                b'/' if next == Some(b'/') => {
+                    break;
+                }
+                b'/' if next == Some(b'*') => {
+                    block_comment_depth = 1;
+                    out.push_str("  ");
+                    k += 2;
+                }
+                b'r' | b'b' | b'c' if syntax == BraceSyntax::Rust => {
+                    if let Some((prefix_len, hashes)) = rust_raw_string_prefix_len(bytes, k) {
+                        raw_hashes = Some(hashes);
+                        for _ in 0..prefix_len {
+                            out.push(' ');
+                        }
+                        k += prefix_len;
+                    } else {
+                        out.push(ch);
+                        k += step;
+                    }
+                }
+                b'`' if matches!(syntax, BraceSyntax::JsTs | BraceSyntax::Go) => {
+                    quote = Some(b'`');
+                    out.push(' ');
+                    k += 1;
+                }
+                b'"' => {
+                    quote = Some(b'"');
+                    out.push(' ');
+                    k += 1;
+                }
+                b'\'' => match syntax {
+                    BraceSyntax::Rust | BraceSyntax::Go => {
+                        if let Some(len) = char_literal_byte_len(line, k) {
+                            for _ in 0..len {
+                                out.push(' ');
+                            }
+                            k += len;
+                        } else {
+                            out.push('\'');
+                            k += 1;
+                        }
+                    }
+                    BraceSyntax::JsTs => {
+                        quote = Some(b'\'');
+                        out.push(' ');
+                        k += 1;
+                    }
+                },
+                b'{' => {
+                    brace_depth += 1;
+                    out.push('{');
+                    k += 1;
+                }
+                b'}' => {
+                    brace_depth -= 1;
+                    if template_brace_depths.last() == Some(&brace_depth) {
+                        template_brace_depths.pop();
+                        quote = Some(b'`');
+                        out.push(' ');
+                    } else {
+                        out.push('}');
+                    }
+                    k += 1;
+                }
+                _ => {
+                    out.push(ch);
+                    k += step;
+                }
+            }
+        }
+        masked.push(out);
+    }
+    masked
+}
+
+fn mask_py_docstring_lines(lines: &[&str]) -> Vec<bool> {
+    let mut in_doc = Vec::with_capacity(lines.len());
+    let mut active_marker: Option<&str> = None;
+    for line in lines {
+        let trimmed = line.trim();
+        if let Some(marker) = active_marker {
+            in_doc.push(true);
+            if trimmed.contains(marker) {
+                active_marker = None;
+            }
+            continue;
+        }
+        if trimmed.starts_with("\"\"\"") || trimmed.starts_with("'''") {
+            let marker = if trimmed.starts_with("\"\"\"") {
+                "\"\"\""
+            } else {
+                "'''"
+            };
+            in_doc.push(true);
+            if trimmed.matches(marker).count() < 2 {
+                active_marker = Some(marker);
+            }
+            continue;
+        }
+        in_doc.push(false);
+    }
+    in_doc
 }
 
 fn indent_width(line: &str) -> usize {
@@ -321,13 +561,16 @@ fn track_python_indent_end(lines: &[&str], start_idx: usize, base_indent: usize)
 }
 
 fn extract_rust_symbols(lines: &[&str]) -> Vec<SymbolSpan> {
+    let masked = mask_non_code_lines(lines, BraceSyntax::Rust);
     let mut symbols = Vec::new();
-    for (idx, line) in lines.iter().enumerate() {
-        if let Some(caps) = RUST_SYMBOL_RE.captures(line) {
+    for (idx, code_line) in masked.iter().enumerate() {
+        let orig_line = lines[idx];
+        if let Some(caps) = RUST_SYMBOL_RE.captures(code_line) {
             let kind = caps.get(1).map_or("", |m| m.as_str()).to_string();
             let name = caps.get(2).map_or_else(
                 || {
-                    line.split_whitespace()
+                    orig_line
+                        .split_whitespace()
                         .take(4)
                         .collect::<Vec<_>>()
                         .join(" ")
@@ -339,7 +582,7 @@ fn extract_rust_symbols(lines: &[&str]) -> Vec<SymbolSpan> {
                 kind,
                 start_line: idx + 1,
                 end_line: track_brace_end(lines, idx, BraceSyntax::Rust),
-                signature: line.trim().to_string(),
+                signature: orig_line.trim().to_string(),
             });
         }
     }
@@ -347,14 +590,16 @@ fn extract_rust_symbols(lines: &[&str]) -> Vec<SymbolSpan> {
 }
 
 fn extract_ts_symbols(lines: &[&str]) -> Vec<SymbolSpan> {
+    let masked = mask_non_code_lines(lines, BraceSyntax::JsTs);
     let mut symbols = Vec::new();
-    for (idx, line) in lines.iter().enumerate() {
-        if let Some(caps) = TS_SYMBOL_RE.captures(line) {
+    for (idx, code_line) in masked.iter().enumerate() {
+        let orig_line = lines[idx];
+        if let Some(caps) = TS_SYMBOL_RE.captures(code_line) {
             let kind = caps.get(1).map_or("", |m| m.as_str()).to_string();
-            let trimmed = line.trim_start();
+            let trimmed = orig_line.trim_start();
             // Local `const`/`let`/`var` are not high-level declarations.
             if matches!(kind.as_str(), "const" | "let" | "var")
-                && trimmed.len() != line.len()
+                && trimmed.len() != orig_line.len()
                 && !trimmed.starts_with("export")
             {
                 continue;
@@ -374,7 +619,7 @@ fn extract_ts_symbols(lines: &[&str]) -> Vec<SymbolSpan> {
                 kind,
                 start_line: idx + 1,
                 end_line: track_brace_end(lines, idx, BraceSyntax::JsTs),
-                signature: line.trim().to_string(),
+                signature: orig_line.trim().to_string(),
             });
         }
     }
@@ -382,8 +627,12 @@ fn extract_ts_symbols(lines: &[&str]) -> Vec<SymbolSpan> {
 }
 
 fn extract_py_symbols(lines: &[&str]) -> Vec<SymbolSpan> {
+    let in_docstring = mask_py_docstring_lines(lines);
     let mut symbols = Vec::new();
     for (idx, line) in lines.iter().enumerate() {
+        if in_docstring[idx] {
+            continue;
+        }
         if let Some(caps) = PY_SYMBOL_RE.captures(line) {
             let indent_str = caps.get(1).map_or("", |m| m.as_str());
             let kind = caps.get(2).map_or("", |m| m.as_str()).to_string();
@@ -401,18 +650,20 @@ fn extract_py_symbols(lines: &[&str]) -> Vec<SymbolSpan> {
 }
 
 fn extract_go_symbols(lines: &[&str]) -> Vec<SymbolSpan> {
+    let masked = mask_non_code_lines(lines, BraceSyntax::Go);
     let mut symbols = Vec::new();
-    for (idx, line) in lines.iter().enumerate() {
-        if let Some(caps) = GO_FUNC_RE.captures(line) {
+    for (idx, code_line) in masked.iter().enumerate() {
+        let orig_line = lines[idx];
+        if let Some(caps) = GO_FUNC_RE.captures(code_line) {
             let name = caps.get(1).map_or("", |m| m.as_str()).to_string();
             symbols.push(SymbolSpan {
                 name,
                 kind: "func".to_string(),
                 start_line: idx + 1,
                 end_line: track_brace_end(lines, idx, BraceSyntax::Go),
-                signature: line.trim().to_string(),
+                signature: orig_line.trim().to_string(),
             });
-        } else if let Some(caps) = GO_TYPE_RE.captures(line) {
+        } else if let Some(caps) = GO_TYPE_RE.captures(code_line) {
             let name = caps.get(1).map_or("", |m| m.as_str()).to_string();
             let kind = caps.get(2).map_or("", |m| m.as_str()).to_string();
             symbols.push(SymbolSpan {
@@ -420,7 +671,7 @@ fn extract_go_symbols(lines: &[&str]) -> Vec<SymbolSpan> {
                 kind,
                 start_line: idx + 1,
                 end_line: track_brace_end(lines, idx, BraceSyntax::Go),
-                signature: line.trim().to_string(),
+                signature: orig_line.trim().to_string(),
             });
         }
     }
@@ -645,6 +896,12 @@ async fn read_source_for_analysis(path: &Path, path_str: &str) -> Result<String,
     let meta = tokio::fs::metadata(path)
         .await
         .map_err(|e| format!("Failed to stat file {}: {}", path_str, e))?;
+    if meta.is_dir() {
+        return Err(format!("Path is a directory: {}", path_str));
+    }
+    if !meta.file_type().is_file() {
+        return Err(format!("Path is not a regular file: {}", path_str));
+    }
     if meta.len() > MAX_ANALYZE_FILE_BYTES {
         return Err(format!(
             "File {} is too large to analyze ({} bytes exceeds {} byte limit)",
@@ -919,5 +1176,33 @@ mod tests {
             py_out.contains("(L1-L2):"),
             "Python module docstring after function absorbed into span: {py_out}"
         );
+    }
+
+    #[test]
+    fn analyze_focus_handles_go_backticks_and_nested_rust_block_comments() {
+        let go_src = "func sample() string {\n\ts := `raw { brace`\n\treturn s\n}\nfunc nextGo() {}\n";
+        let go_out = analyze_focus(Path::new("main.go"), go_src, "sample").unwrap();
+        assert!(go_out.contains("(L1-L4):"), "Go backtick leaked brace: {go_out}");
+
+        let rs_src = "pub fn nested() {\n    /* outer /* } inner */ } */\n    let ok = 1;\n}\npub fn after() {}\n";
+        let rs_out = analyze_focus(Path::new("lib.rs"), rs_src, "nested").unwrap();
+        assert!(rs_out.contains("(L1-L4):"), "Nested Rust block comment closed early: {rs_out}");
+    }
+
+    #[test]
+    fn analyze_skips_commented_symbols_and_bounds_semicolon_free_ts() {
+        let ts_src = "/*\nexport function fakeCommented() {}\n*/\nconst t = `\nexport function fakeTemplate() {}\n`;\nexport const A = 1\nexport function realFn() {\n  return 2;\n}\nconst after = 3; // trailing\nconst nextVal = 4;\n";
+        let syms = extract_symbols_for_file(Path::new("mod.ts"), ts_src);
+        let names: Vec<&str> = syms.iter().map(|s| s.name.as_str()).collect();
+        assert!(!names.contains(&"fakeCommented"), "got: {names:?}");
+        assert!(!names.contains(&"fakeTemplate"), "got: {names:?}");
+        let a_sym = syms.iter().find(|s| s.name == "A").unwrap();
+        assert_eq!(a_sym.end_line, 7, "semicolon-free TS const swallowed realFn: {a_sym:?}");
+        let after_sym = syms.iter().find(|s| s.name == "after").unwrap();
+        assert_eq!(after_sym.end_line, 11, "trailing // prevented semicolon termination: {after_sym:?}");
+
+        let py_src = "'''\ndef fake_py():\n    pass\n'''\ndef real_py():\n    return 1\n";
+        let py_syms = extract_symbols_for_file(Path::new("m.py"), py_src);
+        assert_eq!(py_syms.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), vec!["real_py"]);
     }
 }

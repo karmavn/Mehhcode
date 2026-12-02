@@ -306,8 +306,11 @@ pub fn render_markdown(source: &str, theme: &Theme, width: usize) -> Vec<String>
     let mut blockquote_depth = 0usize;
     let mut list_stack: Vec<Option<u64>> = Vec::new();
     let mut pending_list_marker = false;
-    let mut link_osc8_stack: Vec<bool> = Vec::new();
+    let mut link_style_stack: Vec<(Option<String>, String)> = Vec::new();
     let mut active_heading_style: Option<String> = None;
+    let mut strong_depth = 0usize;
+    let mut italic_depth = 0usize;
+    let mut strike_depth = 0usize;
     let mut active_heading_is_h1 = false;
 
     let quote_color = if !theme.md_quote.is_empty() {
@@ -384,11 +387,18 @@ pub fn render_markdown(source: &str, theme: &Theme, width: usize) -> Vec<String>
                     &mut pending_list_marker,
                 );
                 if active_heading_is_h1 {
-                    let mut hline = String::with_capacity(theme.border_muted.len() + 40 * 3 + 4);
+                    let hline_w = width.saturating_sub(blockquote_depth * 2).clamp(1, 40);
+                    let mut hline = String::with_capacity(theme.border_muted.len() + hline_w * 3 + 4);
                     hline.push_str(&theme.border_muted);
-                    hline.extend(std::iter::repeat_n('─', width.min(40)));
+                    hline.extend(std::iter::repeat_n('─', hline_w));
                     hline.push_str("\x1b[0m");
-                    output_lines.push(hline);
+                    push_blockquote_line(
+                        &mut output_lines,
+                        hline,
+                        blockquote_depth,
+                        &mut quote_cache,
+                        width,
+                    );
                     active_heading_is_h1 = false;
                 }
                 output_lines.push(String::new());
@@ -633,30 +643,75 @@ pub fn render_markdown(source: &str, theme: &Theme, width: usize) -> Vec<String>
                 let _ = write!(current_line, "{color}{marker}\x1b[0m ");
             }
             Event::Start(Tag::Emphasis) => {
-                current_line.push_str("\x1b[3m");
+                if italic_depth == 0 {
+                    current_line.push_str("\x1b[3m");
+                }
+                italic_depth += 1;
             }
             Event::End(TagEnd::Emphasis) => {
-                current_line.push_str("\x1b[23m");
-                if let Some(ref h_style) = active_heading_style {
-                    current_line.push_str(h_style);
+                italic_depth = italic_depth.saturating_sub(1);
+                if italic_depth == 0 {
+                    current_line.push_str("\x1b[23m");
+                    if let Some(ref h_style) = active_heading_style {
+                        current_line.push_str(h_style);
+                    }
+                    if strong_depth > 0 {
+                        current_line.push_str("\x1b[1m");
+                    }
+                    if strike_depth > 0 {
+                        current_line.push_str("\x1b[9m");
+                    }
+                    if let Some((_, ref l_style)) = link_style_stack.last() {
+                        current_line.push_str(l_style);
+                    }
                 }
             }
             Event::Start(Tag::Strong) => {
-                current_line.push_str("\x1b[1m");
+                if strong_depth == 0 {
+                    current_line.push_str("\x1b[1m");
+                }
+                strong_depth += 1;
             }
             Event::End(TagEnd::Strong) => {
-                current_line.push_str("\x1b[22m");
-                if let Some(ref h_style) = active_heading_style {
-                    current_line.push_str(h_style);
+                strong_depth = strong_depth.saturating_sub(1);
+                if strong_depth == 0 {
+                    current_line.push_str("\x1b[22m");
+                    if let Some(ref h_style) = active_heading_style {
+                        current_line.push_str(h_style);
+                    }
+                    if italic_depth > 0 {
+                        current_line.push_str("\x1b[3m");
+                    }
+                    if strike_depth > 0 {
+                        current_line.push_str("\x1b[9m");
+                    }
+                    if let Some((_, ref l_style)) = link_style_stack.last() {
+                        current_line.push_str(l_style);
+                    }
                 }
             }
             Event::Start(Tag::Strikethrough) => {
-                current_line.push_str("\x1b[9m");
+                if strike_depth == 0 {
+                    current_line.push_str("\x1b[9m");
+                }
+                strike_depth += 1;
             }
             Event::End(TagEnd::Strikethrough) => {
-                current_line.push_str("\x1b[29m");
-                if let Some(ref h_style) = active_heading_style {
-                    current_line.push_str(h_style);
+                strike_depth = strike_depth.saturating_sub(1);
+                if strike_depth == 0 {
+                    current_line.push_str("\x1b[29m");
+                    if let Some(ref h_style) = active_heading_style {
+                        current_line.push_str(h_style);
+                    }
+                    if strong_depth > 0 {
+                        current_line.push_str("\x1b[1m");
+                    }
+                    if italic_depth > 0 {
+                        current_line.push_str("\x1b[3m");
+                    }
+                    if let Some((_, ref l_style)) = link_style_stack.last() {
+                        current_line.push_str(l_style);
+                    }
                 }
             }
             Event::Start(Tag::Link { dest_url, .. }) => {
@@ -665,21 +720,38 @@ pub fn render_markdown(source: &str, theme: &Theme, width: usize) -> Vec<String>
                 } else {
                     "\x1b[4;34m"
                 };
-                if let Some(safe_url) = sanitize_osc8_url(&dest_url) {
-                    let _ = write!(current_line, "\x1b]8;;{safe_url}\x07{link_style}");
-                    link_osc8_stack.push(true);
+                let safe_url = sanitize_osc8_url(&dest_url);
+                if let Some(ref url) = safe_url {
+                    let _ = write!(current_line, "\x1b]8;;{url}\x07{link_style}");
                 } else {
                     current_line.push_str(link_style);
-                    link_osc8_stack.push(false);
                 }
+                link_style_stack.push((safe_url, link_style.to_string()));
             }
             Event::End(TagEnd::Link) => {
-                let opened = link_osc8_stack.pop().unwrap_or(false);
-                let restore = active_heading_style.as_deref().unwrap_or("");
-                if opened {
-                    let _ = write!(current_line, "\x1b]8;;\x07\x1b[0m{restore}");
+                let popped = link_style_stack.pop();
+                if popped.as_ref().and_then(|(u, _)| u.as_ref()).is_some() {
+                    current_line.push_str("\x1b]8;;\x07\x1b[0m");
                 } else {
-                    let _ = write!(current_line, "\x1b[0m{restore}");
+                    current_line.push_str("\x1b[0m");
+                }
+                if let Some(ref h_style) = active_heading_style {
+                    current_line.push_str(h_style);
+                }
+                if strong_depth > 0 {
+                    current_line.push_str("\x1b[1m");
+                }
+                if italic_depth > 0 {
+                    current_line.push_str("\x1b[3m");
+                }
+                if strike_depth > 0 {
+                    current_line.push_str("\x1b[9m");
+                }
+                if let Some((ref outer_url, ref outer_style)) = link_style_stack.last() {
+                    if let Some(url) = outer_url {
+                        let _ = write!(current_line, "\x1b]8;;{url}\x07");
+                    }
+                    current_line.push_str(outer_style);
                 }
             }
             Event::Code(text) => {
@@ -694,6 +766,18 @@ pub fn render_markdown(source: &str, theme: &Theme, width: usize) -> Vec<String>
                     );
                     if let Some(ref h_style) = active_heading_style {
                         current_line.push_str(h_style);
+                    }
+                    if strong_depth > 0 {
+                        current_line.push_str("\x1b[1m");
+                    }
+                    if italic_depth > 0 {
+                        current_line.push_str("\x1b[3m");
+                    }
+                    if strike_depth > 0 {
+                        current_line.push_str("\x1b[9m");
+                    }
+                    if let Some((_, ref l_style)) = link_style_stack.last() {
+                        current_line.push_str(l_style);
                     }
                 }
             }
@@ -746,14 +830,33 @@ pub fn render_markdown(source: &str, theme: &Theme, width: usize) -> Vec<String>
                     &mut quote_cache,
                     &mut pending_list_marker,
                 );
-                let rule_w = width.min(40);
-                output_lines.push(format!("{border_color}{}\x1b[0m", "─".repeat(rule_w)));
+                let rule_w = width.saturating_sub(blockquote_depth * 2).clamp(1, 40);
+                let rule = format!("{border_color}{}\x1b[0m", "─".repeat(rule_w));
+                push_blockquote_line(
+                    &mut output_lines,
+                    rule,
+                    blockquote_depth,
+                    &mut quote_cache,
+                    width,
+                );
                 output_lines.push(String::new());
             }
             Event::SoftBreak if !in_code_block => {
                 current_line.push(' ');
             }
             Event::HardBreak if !in_code_block && !in_table => {
+                let has_osc8 = link_style_stack.iter().any(|(u, _)| u.is_some());
+                let has_styles = active_heading_style.is_some()
+                    || strong_depth > 0
+                    || italic_depth > 0
+                    || strike_depth > 0
+                    || !link_style_stack.is_empty();
+                if has_osc8 {
+                    current_line.push_str("\x1b]8;;\x07");
+                }
+                if has_styles {
+                    current_line.push_str("\x1b[0m");
+                }
                 flush_current_line(
                     &mut current_line,
                     &mut output_lines,
@@ -761,6 +864,24 @@ pub fn render_markdown(source: &str, theme: &Theme, width: usize) -> Vec<String>
                     &mut quote_cache,
                     &mut pending_list_marker,
                 );
+                if let Some(ref h_style) = active_heading_style {
+                    current_line.push_str(h_style);
+                }
+                if strong_depth > 0 {
+                    current_line.push_str("\x1b[1m");
+                }
+                if italic_depth > 0 {
+                    current_line.push_str("\x1b[3m");
+                }
+                if strike_depth > 0 {
+                    current_line.push_str("\x1b[9m");
+                }
+                if let Some((ref outer_url, ref outer_style)) = link_style_stack.last() {
+                    if let Some(url) = outer_url {
+                        let _ = write!(current_line, "\x1b]8;;{url}\x07");
+                    }
+                    current_line.push_str(outer_style);
+                }
             }
             _ => {}
         }
@@ -1075,5 +1196,33 @@ mod tests {
             );
             assert!(visible_width(l) <= 25, "overflow: {plain:?}");
         }
+    }
+
+    #[test]
+    fn markdown_preserves_inline_styles_blockquote_rules_and_hardbreak_links() {
+        let lines = MarkdownView::new("**bold `code` tail**").render(60);
+        let line = &lines[0];
+        let tail_idx = line.find("tail").unwrap();
+        assert!(
+            line[..tail_idx].rfind("\x1b[1m").is_some_and(|b| {
+                line[b..tail_idx]
+                    .rfind("\x1b[0m")
+                    .is_none_or(|r| b > r)
+            }),
+            "bold must be restored after inline code reset: {line:?}"
+        );
+
+        let bq = MarkdownView::new("> # Heading\n>\n> ---\n>\n> [a  \nb](https://example.com)").render(30);
+        assert!(bq.iter().all(|l| l.is_empty() || strip_ansi(l).starts_with("│ ")), "{bq:?}");
+        let link_lines: Vec<_> = bq
+            .iter()
+            .filter(|l| {
+                let plain = strip_ansi(l);
+                plain == "│ a" || plain == "│ b"
+            })
+            .collect();
+        assert_eq!(link_lines.len(), 2, "{bq:?}");
+        assert!(link_lines[0].contains("\x1b]8;;\x07"), "HardBreak must close OSC8 before prefix: {link_lines:?}");
+        assert!(link_lines[1].contains("\x1b]8;;https://example.com\x07"), "HardBreak must reopen OSC8 after prefix: {link_lines:?}");
     }
 }

@@ -18,6 +18,14 @@ pub fn sanitize_surrogates(input: &str) -> String {
 
 /// Recursively sanitizes string values (and object keys) in a JSON value.
 pub fn sanitize_json_surrogates(value: &mut serde_json::Value) {
+    sanitize_json_surrogates_depth(value, 0);
+}
+
+fn sanitize_json_surrogates_depth(value: &mut serde_json::Value, depth: usize) {
+    const MAX_SANITIZE_DEPTH: usize = 64;
+    if depth >= MAX_SANITIZE_DEPTH {
+        return;
+    }
     match value {
         serde_json::Value::String(s) => {
             if s.as_bytes().contains(&0) {
@@ -26,13 +34,13 @@ pub fn sanitize_json_surrogates(value: &mut serde_json::Value) {
         }
         serde_json::Value::Array(arr) => {
             for v in arr {
-                sanitize_json_surrogates(v);
+                sanitize_json_surrogates_depth(v, depth + 1);
             }
         }
         serde_json::Value::Object(map) => {
             let mut keys_to_update = Vec::new();
             for (k, v) in map.iter_mut() {
-                sanitize_json_surrogates(v);
+                sanitize_json_surrogates_depth(v, depth + 1);
                 if k.as_bytes().contains(&0) {
                     keys_to_update.push((k.clone(), k.replace('\0', "")));
                 }

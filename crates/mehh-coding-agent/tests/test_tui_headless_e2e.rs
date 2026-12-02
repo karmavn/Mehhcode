@@ -347,6 +347,7 @@ fn cache_opt_available_skills_precedes_current_date_and_cwd() {
         file_path: PathBuf::from(".mehh/skills/my-skill/SKILL.md"),
         base_dir: PathBuf::from(".mehh/skills/my-skill"),
         disable_model_invocation: false,
+        root_dir: None,
     }];
     let prompt = mehh_coding_agent::build_system_prompt_with_skills_and_preloaded_context(
         std::path::Path::new("/tmp/ws"),
@@ -516,6 +517,7 @@ async fn cache_opt_worker_context_window_triggers_proactive_compaction() {
     {
         let mut lw = mehh_ai::lock_recover(&session.lead_worker);
         lw.worker_model = Some(worker);
+        lw.worker_provider = Some(Arc::new(FauxProvider::new()));
         lw.lead_turns = 1;
         lw.current_turn_in_prompt = 1;
         assert!(lw.should_use_worker());
@@ -581,5 +583,26 @@ async fn cache_opt_tui_footer_counts_cached_tokens_and_renders_hit_rate() {
     assert!(
         plain.contains("1.0k in (80% cache) / 50 out"),
         "expected cached hit percentage in footer: {plain}"
+    );
+}
+
+#[test]
+fn tui_flushes_pending_osc52_sequences_through_terminal_between_frames() {
+    let mut state = InteractiveState::new(Vec::new(), &Settings::default());
+    let osc52 = mehh_coding_agent::clipboard::format_osc52("hello").expect("osc52 sequence");
+    state.pending_terminal_sequences.push(osc52.clone());
+
+    let mut term = MockTerminal::new(80, 24);
+    mehh_coding_agent::interactive::flush_pending_terminal_sequences(&mut state, &mut term)
+        .expect("flush pending terminal sequences");
+
+    assert!(
+        state.pending_terminal_sequences.is_empty(),
+        "queued sequences must be drained after flushing"
+    );
+    assert_eq!(
+        term.full_output(),
+        osc52,
+        "OSC 52 sequence must be written directly through Terminal::write"
     );
 }

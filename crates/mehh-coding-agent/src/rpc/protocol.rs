@@ -13,6 +13,9 @@ use crate::subagent_control::SubagentControl;
 /// Maximum number of non-concurrent RPC commands buffered while another command runs.
 pub(super) const MAX_PENDING_LINES: usize = 256;
 
+/// Maximum byte size accepted for a single RPC JSONL input line.
+pub(super) const MAX_RPC_LINE_BYTES: usize = 16 * 1024 * 1024;
+
 /// Maximum number of outbound `AgentEvent` messages buffered before backpressure drops overflow.
 pub(super) const MAX_QUEUED_OUTBOUND_EVENTS: usize = 1024;
 
@@ -453,6 +456,11 @@ where
                 timestamp: now_ms(),
             }));
             output.send_success(id, cmd, None).await?;
+        }
+        "clear_queue" => {
+            mehh_ai::lock_recover(steering_queue).clear();
+            mehh_ai::lock_recover(follow_queue).clear();
+            output.send_success(id, "clear_queue", None).await?;
         }
         "subagent_list" => {
             let agents: Vec<serde_json::Value> = sub_control

@@ -7,7 +7,7 @@ Mehhcode (`mehh`) is a Rust terminal coding agent CLI for software engineers, co
 - **Multiple execution modes:** Run the interactive terminal UI (`mehh`), one-shot print mode (`mehh -p "..."` or piped stdin), structured JSON output (`--mode json`), or JSON-RPC (`--mode rpc`) for editor and automation integrations.
 - **15 built-in LLM providers and OAuth:** Stream via Anthropic, OpenAI (Chat & Responses), Google Gemini / Vertex, Amazon Bedrock, Azure OpenAI, Mistral, OpenRouter, Groq, DeepSeek, xAI, Cerebras, Together, Fireworks, and GitHub Copilot, with custom providers/models in `~/.mehh/agent/models.json` and OAuth login via `mehh --login <provider>`.
 - **Built-in coding and web tools with undo:** Inspect workspaces, browse web sources, and edit files with `read`, `write`, `edit`, `undo_edit`, `bash`, `grep`, `find`, `ls`, `analyze`, `web_search`, `web_fetch`, `todo`, `subagent`, and opt-in `powershell` (selectable via `--tools` / `--exclude-tools`, with `web_search` and `web_fetch` configured via `settings.json`).
-- **Fail-closed governance and sandboxing:** Enforce `smart_approve` (default), `approve`, `auto`, and `chat` permission modes, project trust gating for workspace-local configs, shell-aware prefix rules (`mehh-execpolicy`), secret environment variable scrubbing, and OS sandboxing (`bwrap` on Linux, Seatbelt `sandbox-exec` on macOS).
+- **Fail-closed governance and sandboxing:** Enforce `smart_approve` (default), `approve`, `auto`, and `chat` permission modes, project trust gating for workspace-local configs, shell-aware prefix rules (`mehh-execpolicy`), secret environment variable scrubbing, and OS sandboxing (`bwrap` on Linux, Seatbelt `sandbox-exec` on macOS, restricted token + hardened Job Object on Windows).
 - **MCP, subagents, and QuickJS codemode:** Connect local stdio and streamable HTTP MCP servers (`mcp.json`), delegate tasks to subagents or lead/worker model splits (`--worker-model`, `--lead-turns`), and batch tool calls inside an embedded QuickJS runtime (`--codemode`).
 - **Branching sessions and project context:** Persist JSONL v3 sessions with `-c`/`--continue`, `--resume`, `--fork`, `/tree`, `/compact`, and `--export`, while automatically discovering `AGENTS.md` / `CLAUDE.md`, `SKILL.md` skills, and prompt templates.
 
@@ -17,7 +17,7 @@ Mehhcode (`mehh`) is a Rust terminal coding agent CLI for software engineers, co
 | --- | --- | --- |
 | Rust toolchain | Stable `rustc` and `cargo` (Edition 2021) | Required to build and install from source |
 | C compiler | `cc` / Clang (Linux/macOS) or MSVC Build Tools (Windows) | Required by `rquickjs` (`mehh-codemode`) |
-| Operating system | Linux, macOS, or Windows | Linux uses `bwrap` and macOS uses `sandbox-exec` for shell sandboxing; Windows scrubs secret env vars and runs with degraded OS sandboxing |
+| Operating system | Linux, macOS, or Windows | Linux uses `bwrap` and macOS uses `sandbox-exec` for shell sandboxing; Windows enforces a restricted token (`LUA` + Low Integrity for `ReadOnly` non-PowerShell) and Job Object (`Partial`) plus secret env scrubbing |
 | Provider credentials | API key env var (e.g. `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY`) or OAuth (`mehh --login <provider>`) | Not required for `--list-models` or `--provider faux` |
 | `bwrap` (optional, Linux) | Bubblewrap binary in `PATH` | Enables user/mount/network namespace isolation for shell commands |
 
@@ -94,7 +94,7 @@ Global configuration files live under `~/.mehh/agent/`. Trusted workspaces may a
 | `mehh-mcp` | MCP client over stdio and streamable HTTP, OAuth, and resource meta-tools |
 | `mehh-codemode` | Embedded QuickJS (`rquickjs`) sandbox for programmatic tool orchestration |
 | `mehh-execpolicy` | Shell command tokenizer and fail-closed prefix permission evaluator |
-| `mehh-sandbox` | OS-level sandbox planning (`bwrap` / Seatbelt) and secret env var scrubbing |
+| `mehh-sandbox` | OS-level sandbox planning (`bwrap` / Seatbelt / Windows restricted token + Job Object) and secret env var scrubbing |
 
 ### Development
 

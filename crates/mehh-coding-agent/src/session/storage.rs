@@ -66,9 +66,12 @@ pub fn list_sessions(cwd: &Path) -> Result<Vec<SessionSummary>> {
         let mut reader = BufReader::new(file);
 
         let mut header: Option<SessionHeader> = None;
-        let mut entry_count = 0;
-        let mut session_name: Option<String> = None;
+        let mut entry_count = 0usize;
         let mut first_prompt: Option<String> = None;
+        let mut parent_map: HashMap<String, Option<String>> = HashMap::new();
+        let mut session_infos: HashMap<String, Option<String>> = HashMap::new();
+        let mut last_entry_id: Option<String> = None;
+        let mut persisted_leaf_id: Option<String> = None;
         let mut line = String::new();
         let mut line_idx = 0usize;
 
@@ -97,18 +100,22 @@ pub fn list_sessions(cwd: &Path) -> Result<Vec<SessionSummary>> {
                 } else {
                     break;
                 }
-            } else if PersistedBranchSelection::parse(trimmed).is_some() {
-                continue;
+            } else if let Some(sel_leaf) = PersistedBranchSelection::parse(trimmed) {
+                persisted_leaf_id = Some(sel_leaf);
             } else if first_prompt.is_none() {
                 if let Ok(entry) = serde_json::from_str::<SessionEntry>(trimmed) {
                     entry_count += 1;
+                    persisted_leaf_id = None;
+                    last_entry_id = Some(entry.id.clone());
+                    parent_map.insert(entry.id.clone(), entry.parent_id.clone());
                     match &entry.kind {
                         SessionEntryKind::SessionInfo { name } => {
-                            session_name = name
+                            let clean_name = name
                                 .as_deref()
                                 .map(str::trim)
                                 .filter(|s| !s.is_empty())
                                 .map(String::from);
+                            session_infos.insert(entry.id, clean_name);
                         }
                         SessionEntryKind::Message {
                             message: Message::User(u),
@@ -135,6 +142,8 @@ pub fn list_sessions(cwd: &Path) -> Result<Vec<SessionSummary>> {
                 #[derive(serde::Deserialize)]
                 struct FastSessionLine<'a> {
                     id: Option<&'a str>,
+                    #[serde(rename = "parentId")]
+                    parent_id: Option<&'a str>,
                     #[serde(rename = "type")]
                     kind: Option<&'a str>,
                     // A renamed session can contain escaped quotes/backslashes;
@@ -143,18 +152,45 @@ pub fn list_sessions(cwd: &Path) -> Result<Vec<SessionSummary>> {
                 }
 
                 if let Ok(fast) = serde_json::from_str::<FastSessionLine>(trimmed) {
-                    if fast.id.is_some() && fast.kind.is_some() {
-                        entry_count += 1;
-                        if fast.kind == Some("session_info") {
-                            session_name = fast
-                                .name
-                                .as_deref()
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                                .map(String::from);
+                    if let (Some(id), Some(kind)) = (fast.id, fast.kind) {
+                        if !id.is_empty() {
+                            entry_count += 1;
+                            persisted_leaf_id = None;
+                            let id_owned = id.to_string();
+                            last_entry_id = Some(id_owned.clone());
+                            parent_map
+                                .insert(id_owned.clone(), fast.parent_id.map(str::to_string));
+                            if kind == "session_info" {
+                                let clean_name = fast
+                                    .name
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(String::from);
+                                session_infos.insert(id_owned, clean_name);
+                            }
                         }
                     }
                 }
+            }
+        }
+
+        let mut session_name: Option<String> = None;
+        if !session_infos.is_empty() {
+            let mut cur = persisted_leaf_id
+                .filter(|id| parent_map.contains_key(id))
+                .or(last_entry_id);
+            let mut steps = 0usize;
+            while let Some(id) = cur {
+                if let Some(opt_name) = session_infos.get(&id) {
+                    session_name = opt_name.clone();
+                    break;
+                }
+                steps += 1;
+                if steps > entry_count {
+                    break;
+                }
+                cur = parent_map.get(&id).and_then(|p| p.clone());
             }
         }
 
@@ -322,7 +358,10 @@ impl SessionManager {
                         line_idx,
                         file_path.display()
                     );
-                    continue;
+                    if e.kind() == std::io::ErrorKind::InvalidData {
+                        continue;
+                    }
+                    break;
                 }
             }
             let current_idx = line_idx;
@@ -439,6 +478,18 @@ impl SessionManager {
         Self::init_file_with_id(path.into(), cwd.into(), id.into())
     }
 
+    /// Creates a new unique session file under `dir` using a timestamp + UUIDv7 filename.
+    pub fn create_file_in_dir(
+        dir: impl Into<PathBuf>,
+        cwd: impl Into<PathBuf>,
+    ) -> Result<Self> {
+        let dir_buf = dir.into();
+        let ts = now_iso8601().replace(':', "-");
+        let id = Uuid::now_v7().to_string();
+        let path = dir_buf.join(format!("{ts}_{id}.jsonl"));
+        Self::init_file_with_id(path, cwd.into(), id)
+    }
+
     /// Opens or initializes a session file on disk.
     pub fn open_file(path: impl Into<PathBuf>, cwd: impl Into<PathBuf>) -> Result<Self> {
         let file_path = path.into();
@@ -479,6 +530,8 @@ impl SessionManager {
         };
 
         if let Some(path) = &self.file_path {
+            let prepend_nl = self.needs_leading_newline;
+            self.needs_leading_newline = true;
             let mut opts = OpenOptions::new();
             opts.create(true).append(true);
             #[cfg(unix)]
@@ -490,7 +543,7 @@ impl SessionManager {
                 .open(path)
                 .with_context(|| format!("Failed to append to session file: {}", path.display()))?;
             let mut writer = std::io::BufWriter::new(file);
-            if self.needs_leading_newline {
+            if prepend_nl {
                 writer.write_all(b"\n")?;
             }
             serde_json::to_writer(&mut writer, &entry)?;
@@ -539,6 +592,8 @@ impl SessionManager {
         }
 
         if let Some(path) = &self.file_path {
+            let prepend_nl = self.needs_leading_newline;
+            self.needs_leading_newline = true;
             let mut opts = OpenOptions::new();
             opts.create(true).append(true);
             #[cfg(unix)]
@@ -550,7 +605,7 @@ impl SessionManager {
                 .open(path)
                 .with_context(|| format!("Failed to append to session file: {}", path.display()))?;
             let mut writer = std::io::BufWriter::new(file);
-            if self.needs_leading_newline {
+            if prepend_nl {
                 writer.write_all(b"\n")?;
             }
             for entry in &prepared {
@@ -578,6 +633,8 @@ impl SessionManager {
     pub fn branch_from(&mut self, entry_id: &str) -> Result<()> {
         if self.by_id.contains_key(entry_id) {
             if let Some(path) = &self.file_path {
+                let prepend_nl = self.needs_leading_newline;
+                self.needs_leading_newline = true;
                 let mut opts = OpenOptions::new();
                 opts.create(true).append(true);
                 #[cfg(unix)]
@@ -594,7 +651,7 @@ impl SessionManager {
                         )
                     })?;
                 let mut writer = std::io::BufWriter::new(file);
-                if self.needs_leading_newline {
+                if prepend_nl {
                     writer.write_all(b"\n")?;
                 }
                 serde_json::to_writer(&mut writer, &PersistedBranchSelection::new(entry_id))?;
@@ -651,9 +708,13 @@ impl SessionManager {
         let mut new_header = self.header.clone();
         new_header.id = id.clone();
         new_header.timestamp = timestamp.clone();
+        new_header.parent_session = None;
 
         if let Some(existing_path) = &self.file_path {
-            let parent = existing_path.parent().unwrap_or_else(|| Path::new("."));
+            let parent = existing_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
             let ts = timestamp.replace(':', "-");
             let new_filename = format!("{ts}_{id}.jsonl");
             let new_path = parent.join(new_filename);
@@ -682,8 +743,18 @@ impl SessionManager {
         Ok(())
     }
 
+    fn derive_child_session_path(&self, session_id: &str, timestamp: &str) -> Option<PathBuf> {
+        let existing_path = self.file_path.as_ref()?;
+        let parent = existing_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let ts = timestamp.replace(':', "-");
+        Some(parent.join(format!("{ts}_{session_id}.jsonl")))
+    }
+
     /// Forks session at `target_entry_id` (or current leaf if None), copying the branch path
-    /// into a new session file with `parent_session` set to this session's file path.
+    /// into a new session in the same directory (or in memory) with `parent_session` set.
     pub fn fork_at(&self, target_entry_id: Option<&str>) -> Result<SessionManager> {
         if let Some(target_id) = target_entry_id {
             if !self.by_id.contains_key(target_id) {
@@ -694,41 +765,42 @@ impl SessionManager {
         let target = target_entry_id.or(self.leaf_id.as_deref());
         let path_indices = self.collect_path_indices(target);
 
-        let cwd_path = Path::new(&self.header.cwd);
-        let new_session_path = default_session_path(cwd_path)?;
-
         let new_id = Uuid::now_v7().to_string();
+        let timestamp = now_iso8601();
+        let new_session_path = self.derive_child_session_path(&new_id, &timestamp);
         let parent_session = self.file_path.as_ref().map(|p| p.display().to_string());
         let new_header = SessionHeader {
             kind: "session".to_string(),
             version: 3,
             id: new_id,
-            timestamp: now_iso8601(),
+            timestamp,
             cwd: self.header.cwd.clone(),
             parent_session,
         };
 
         let mut content = Vec::with_capacity(path_indices.len().saturating_mul(256).saturating_add(256));
-        serde_json::to_writer(&mut content, &new_header)?;
-        content.push(b'\n');
+        if new_session_path.is_some() {
+            serde_json::to_writer(&mut content, &new_header)?;
+            content.push(b'\n');
+        }
 
         let mut entries = Vec::with_capacity(path_indices.len());
         let mut by_id = HashMap::with_capacity(path_indices.len());
 
         for &idx in &path_indices {
             let entry = self.entries[idx].clone();
-            serde_json::to_writer(&mut content, &entry)?;
-            content.push(b'\n');
+            if new_session_path.is_some() {
+                serde_json::to_writer(&mut content, &entry)?;
+                content.push(b'\n');
+            }
             by_id.insert(entry.id.clone(), entries.len());
             entries.push(entry);
         }
-        crate::settings::write_file_atomic(&new_session_path, &content, true)
-            .with_context(|| {
-                format!(
-                    "Failed to create forked session file: {}",
-                    new_session_path.display()
-                )
+        if let Some(ref dest_path) = new_session_path {
+            crate::settings::write_file_atomic(dest_path, &content, true).with_context(|| {
+                format!("Failed to create forked session file: {}", dest_path.display())
             })?;
+        }
 
         let leaf_id = target.map(str::to_string);
         Ok(SessionManager {
@@ -736,50 +808,51 @@ impl SessionManager {
             entries,
             by_id,
             leaf_id,
-            file_path: Some(new_session_path),
+            file_path: new_session_path,
             needs_leading_newline: false,
             skipped_entries: 0,
         })
     }
 
-    /// Duplicates the active path up to current leaf into a brand new session file with `parent_session: None`.
+    /// Duplicates the active path up to current leaf into a brand new session with `parent_session: None`.
     pub fn clone_at_leaf(&self) -> Result<SessionManager> {
         let path_indices = self.collect_path_indices(self.leaf_id.as_deref());
 
-        let cwd_path = Path::new(&self.header.cwd);
-        let new_session_path = default_session_path(cwd_path)?;
-
         let new_id = Uuid::now_v7().to_string();
+        let timestamp = now_iso8601();
+        let new_session_path = self.derive_child_session_path(&new_id, &timestamp);
         let new_header = SessionHeader {
             kind: "session".to_string(),
             version: 3,
             id: new_id,
-            timestamp: now_iso8601(),
+            timestamp,
             cwd: self.header.cwd.clone(),
             parent_session: None,
         };
 
         let mut content = Vec::with_capacity(path_indices.len().saturating_mul(256).saturating_add(256));
-        serde_json::to_writer(&mut content, &new_header)?;
-        content.push(b'\n');
+        if new_session_path.is_some() {
+            serde_json::to_writer(&mut content, &new_header)?;
+            content.push(b'\n');
+        }
 
         let mut entries = Vec::with_capacity(path_indices.len());
         let mut by_id = HashMap::with_capacity(path_indices.len());
 
         for &idx in &path_indices {
             let entry = self.entries[idx].clone();
-            serde_json::to_writer(&mut content, &entry)?;
-            content.push(b'\n');
+            if new_session_path.is_some() {
+                serde_json::to_writer(&mut content, &entry)?;
+                content.push(b'\n');
+            }
             by_id.insert(entry.id.clone(), entries.len());
             entries.push(entry);
         }
-        crate::settings::write_file_atomic(&new_session_path, &content, true)
-            .with_context(|| {
-                format!(
-                    "Failed to create cloned session file: {}",
-                    new_session_path.display()
-                )
+        if let Some(ref dest_path) = new_session_path {
+            crate::settings::write_file_atomic(dest_path, &content, true).with_context(|| {
+                format!("Failed to create cloned session file: {}", dest_path.display())
             })?;
+        }
 
         let leaf_id = self.leaf_id.clone();
         Ok(SessionManager {
@@ -787,7 +860,7 @@ impl SessionManager {
             entries,
             by_id,
             leaf_id,
-            file_path: Some(new_session_path),
+            file_path: new_session_path,
             needs_leading_newline: false,
             skipped_entries: 0,
         })

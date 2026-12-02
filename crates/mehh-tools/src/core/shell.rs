@@ -6,7 +6,6 @@ use std::time::{Duration, Instant};
 
 use mehh_agent::AgentToolUpdateCallback;
 use serde_json::{Map, Value};
-use tokio::process::Child;
 use tokio::time::Sleep;
 use tokio_util::sync::CancellationToken;
 
@@ -73,6 +72,10 @@ pub(crate) fn clean_terminal_output(raw: &str) -> std::borrow::Cow<'_, str> {
                     chars.next();
                     while let Some(nc) = chars.next() {
                         if nc == '\x07' {
+                            break;
+                        }
+                        if nc == '\n' {
+                            stripped.push('\n');
                             break;
                         }
                         if nc == '\x1b' && chars.peek() == Some(&'\\') {
@@ -147,260 +150,10 @@ pub(crate) fn format_bash_output(bytes: &[u8]) -> String {
     }
 }
 
-#[cfg(windows)]
-mod win_job {
-    use std::ffi::c_void;
-    use std::num::NonZeroUsize;
-
-    const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: u32 = 9;
-    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
-
-    #[repr(C)]
-    #[derive(Default)]
-    struct IoCounters {
-        read_operation_count: u64,
-        write_operation_count: u64,
-        other_operation_count: u64,
-        read_transfer_count: u64,
-        write_transfer_count: u64,
-        other_transfer_count: u64,
-    }
-
-    #[repr(C)]
-    #[derive(Default)]
-    struct JobObjectBasicLimitInformation {
-        per_process_user_time_limit: i64,
-        per_job_user_time_limit: i64,
-        limit_flags: u32,
-        minimum_working_set_size: usize,
-        maximum_working_set_size: usize,
-        active_process_limit: u32,
-        affinity: usize,
-        priority_class: u32,
-        scheduling_class: u32,
-    }
-
-    #[repr(C)]
-    #[derive(Default)]
-    struct JobObjectExtendedLimitInformation {
-        basic_limit_information: JobObjectBasicLimitInformation,
-        io_info: IoCounters,
-        process_memory_limit: usize,
-        job_memory_limit: usize,
-        peak_process_memory_used: usize,
-        peak_job_memory_used: usize,
-    }
-
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn CreateJobObjectW(lp_job_attributes: *const c_void, lp_name: *const u16) -> *mut c_void;
-        fn SetInformationJobObject(
-            h_job: *mut c_void,
-            job_object_information_class: u32,
-            lp_job_object_information: *const c_void,
-            cb_job_object_information_length: u32,
-        ) -> i32;
-        fn AssignProcessToJobObject(h_job: *mut c_void, h_process: *mut c_void) -> i32;
-        fn TerminateJobObject(h_job: *mut c_void, u_exit_code: u32) -> i32;
-        fn CloseHandle(h_object: *mut c_void) -> i32;
-    }
-
-    /// RAII handle for a Windows Job Object configured with `KILL_ON_JOB_CLOSE`.
-    /// Stored as `NonZeroUsize` so the guard remains `Send` across Tokio awaits.
-    pub(super) struct WindowsJobHandle {
-        handle: Option<NonZeroUsize>,
-    }
-
-    impl WindowsJobHandle {
-        pub(super) fn assign_process(raw_handle: *mut c_void) -> Option<Self> {
-            if raw_handle.is_null() {
-                return None;
-            }
-            let job_raw = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
-            let job_nz = NonZeroUsize::new(job_raw as usize)?;
-            let job = Self {
-                handle: Some(job_nz),
-            };
-            let mut info = JobObjectExtendedLimitInformation::default();
-            info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-            let set_ok = unsafe {
-                SetInformationJobObject(
-                    job_raw,
-                    JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
-                    (&info as *const JobObjectExtendedLimitInformation).cast::<c_void>(),
-                    std::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
-                )
-            };
-            if set_ok == 0 {
-                return None;
-            }
-            let assign_ok = unsafe { AssignProcessToJobObject(job_raw, raw_handle) };
-            if assign_ok == 0 {
-                return None;
-            }
-            Some(job)
-        }
-
-        pub(super) fn terminate_and_close(&mut self) {
-            if let Some(handle) = self.handle.take() {
-                let raw = handle.get() as *mut c_void;
-                unsafe {
-                    let _ = TerminateJobObject(raw, 1);
-                    let _ = CloseHandle(raw);
-                }
-            }
-        }
-    }
-
-    impl Drop for WindowsJobHandle {
-        fn drop(&mut self) {
-            if let Some(handle) = self.handle.take() {
-                let raw = handle.get() as *mut c_void;
-                unsafe {
-                    let _ = CloseHandle(raw);
-                }
-            }
-        }
-    }
-}
-
-#[cfg(windows)]
-fn run_taskkill_sync(pid: u32) {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let taskkill_bin = std::env::var("SystemRoot")
-        .map(|r| format!("{r}\\System32\\taskkill.exe"))
-        .unwrap_or_else(|_| "taskkill".to_string());
-    let _ = std::process::Command::new(taskkill_bin)
-        .args(["/PID", &pid.to_string(), "/T", "/F"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW)
-        .status();
-}
-
-#[cfg(unix)]
-extern "C" {
-    #[link_name = "kill"]
-    fn unix_kill(pid: i32, sig: i32) -> i32;
-}
-
-#[cfg(unix)]
-fn unix_kill_pgid(pid: u32) {
-    if pid > 0 && pid <= i32::MAX as u32 {
-        unsafe {
-            unix_kill(-(pid as i32), 9);
-        }
-    }
-}
-
-/// `Child::id()` becomes `None` after `wait()` completes, so callers that kill
-/// after the shell has exited must pass the PID captured at spawn time.
-pub(crate) async fn kill_process_tree(child: &mut Child, pid: Option<u32>) {
-    #[cfg(windows)]
-    if let Some(pid) = pid {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let taskkill_bin = std::env::var("SystemRoot")
-            .map(|r| format!("{r}\\System32\\taskkill.exe"))
-            .unwrap_or_else(|_| "taskkill".to_string());
-        let mut cmd = tokio::process::Command::new(taskkill_bin);
-        cmd.args(["/PID", &pid.to_string(), "/T", "/F"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        cmd.as_std_mut().creation_flags(CREATE_NO_WINDOW);
-        let _ = cmd.status().await;
-    }
-
-    // The shell was spawned in its own process group, so a negative PID kills
-    // background children too instead of leaving them holding the output pipe.
-    #[cfg(unix)]
-    if let Some(pid) = pid {
-        unix_kill_pgid(pid);
-    }
-
-    let _ = child.kill().await;
-    let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
-}
-
-/// Ensures the spawned child process tree is killed if the `run_shell` future is
-/// dropped before normal completion (for example via outer `tokio::time::timeout`).
+#[cfg(not(any(unix, windows)))]
+use mehh_sandbox::process_tree::kill_process_tree;
 #[cfg(any(unix, windows))]
-struct ProcessTreeGuard {
-    pid: Option<u32>,
-    #[cfg(windows)]
-    job: Option<win_job::WindowsJobHandle>,
-}
-
-#[cfg(any(unix, windows))]
-impl ProcessTreeGuard {
-    fn new(child: &Child) -> Self {
-        let pid = child.id();
-        #[cfg(windows)]
-        let job = child
-            .raw_handle()
-            .and_then(win_job::WindowsJobHandle::assign_process);
-        Self {
-            pid,
-            #[cfg(windows)]
-            job,
-        }
-    }
-
-    fn disarm(&mut self) {
-        self.pid = None;
-        #[cfg(windows)]
-        {
-            self.job = None;
-        }
-    }
-
-    /// Terminates the process tree in-kernel (Windows Job Object or POSIX
-    /// `kill(-pgid, SIGKILL)`). Returns `Some(pid)` only when a fallback
-    /// `taskkill.exe` invocation is still needed.
-    fn try_kill_kernel(&mut self) -> Option<u32> {
-        #[cfg(windows)]
-        if let Some(mut job) = self.job.take() {
-            job.terminate_and_close();
-            self.pid = None;
-            return None;
-        }
-        #[cfg(unix)]
-        if let Some(pid) = self.pid.take() {
-            unix_kill_pgid(pid);
-            return None;
-        }
-        self.pid.take()
-    }
-
-    fn kill_now(&mut self) {
-        if let Some(pid) = self.try_kill_kernel() {
-            #[cfg(windows)]
-            {
-                // Detach fallback taskkill so Drop never blocks a Tokio worker thread.
-                std::thread::spawn(move || run_taskkill_sync(pid));
-            }
-            #[cfg(not(windows))]
-            let _ = pid;
-        }
-    }
-}
-
-#[cfg(any(unix, windows))]
-impl Drop for ProcessTreeGuard {
-    fn drop(&mut self) {
-        self.kill_now();
-    }
-}
-
-#[cfg(any(unix, windows))]
-async fn terminate_guarded_tree(child: &mut Child, guard: &mut ProcessTreeGuard) {
-    let fallback_pid = guard.try_kill_kernel();
-    kill_process_tree(child, fallback_pid).await;
-    guard.disarm();
-}
+use mehh_sandbox::process_tree::{terminate_guarded_tree, ProcessTreeGuard};
 
 struct HeadTailCapture {
     head: Vec<u8>,
@@ -582,49 +335,38 @@ pub(crate) async fn run_shell(
     run_shell_with_config(kind, cwd, command, timeout_ms, cancel, on_update, cfg.as_ref()).await
 }
 
-#[cfg(target_os = "linux")]
-fn next_proxy_socket_path() -> std::path::PathBuf {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let id = COUNTER.fetch_add(1, Ordering::Relaxed);
-    std::env::temp_dir().join(format!("mehh-sb-{}-{id}.sock", std::process::id()))
+fn preview_text_for_update(raw: &str, redact: bool) -> String {
+    if redact {
+        mehh_sandbox::redact_secrets(raw).0
+    } else {
+        raw.to_string()
+    }
 }
 
-fn build_sandbox_plan(
-    config: &mehh_sandbox::SandboxConfig,
-    cwd: &Path,
-    proxy: Option<&mehh_sandbox::SandboxNetworkProxy>,
-) -> mehh_sandbox::SandboxPlan {
-    let mut plan = mehh_sandbox::SandboxPlan::new(config.policy, cwd);
-    let eff_net = if config.policy == mehh_sandbox::SandboxPolicy::DangerFullAccess {
-        mehh_sandbox::NetworkMode::Full
-    } else {
-        config.network
-    };
-    plan.network_mode = eff_net;
-    plan.network = eff_net == mehh_sandbox::NetworkMode::Full;
-    plan.allowed_domains = config.allowed_domains.clone();
-    plan.extra_writable_roots = config.extra_writable_roots.clone();
-    plan.strict = config.strict;
-    plan.backend = config.backend;
-    if let Some(proxy) = proxy {
-        if let Some(addr) = proxy.bind_addr() {
-            plan.proxy_port = Some(addr.port());
-            plan.extra_env = proxy.proxy_env_vars();
-        }
-        if let Some(uds) = proxy.uds_path() {
-            plan.proxy_uds_path = Some(uds.to_path_buf());
-            plan.bridge_exe = std::env::current_exe().ok();
+#[cfg(windows)]
+struct WindowsSandboxedChildGuard {
+    child: std::sync::Arc<mehh_sandbox::backend::windows::WindowsSandboxedChild>,
+    armed: bool,
+}
+
+#[cfg(windows)]
+impl WindowsSandboxedChildGuard {
+    fn new(child: std::sync::Arc<mehh_sandbox::backend::windows::WindowsSandboxedChild>) -> Self {
+        Self { child, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+#[cfg(windows)]
+impl Drop for WindowsSandboxedChildGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.child.terminate();
         }
     }
-    #[cfg(target_os = "macos")]
-    if config.policy == mehh_sandbox::SandboxPolicy::WorkspaceWrite
-        && !plan.extra_env.iter().any(|(k, _)| k == "TMPDIR")
-    {
-        plan.extra_env
-            .push(("TMPDIR".to_string(), "/private/tmp".to_string()));
-    }
-    plan
 }
 
 /// Shared subprocess engine: detached stdin, platform-correct process-tree
@@ -656,12 +398,9 @@ pub(crate) async fn run_shell_with_config(
                 max_concurrent_conns: 64,
             };
             #[cfg(target_os = "linux")]
-            let proxy = {
-                let sock_path = next_proxy_socket_path();
-                mehh_sandbox::SandboxNetworkProxy::start_unix(policy, sock_path)
-                    .await
-                    .map_err(|e| format!("Sandbox setup failed: {e}"))?
-            };
+            let proxy = mehh_sandbox::SandboxNetworkProxy::start_unix_private(policy, "mehh-sb")
+                .await
+                .map_err(|e| format!("Sandbox setup failed: {e}"))?;
             #[cfg(not(target_os = "linux"))]
             let proxy = mehh_sandbox::SandboxNetworkProxy::start_tcp(policy)
                 .await
@@ -687,18 +426,23 @@ pub(crate) async fn run_shell_with_config(
         .await;
     }
 
+    let redact_updates = sandbox_config.is_some_and(|c| c.redact_secrets);
     let (program, args, extra_env, initial_status) = match sandbox_config {
         Some(cfg) => {
-            let plan = build_sandbox_plan(cfg, cwd, active_proxy.as_ref());
-            let extra_env = plan.extra_env.clone();
+            let cfg_owned = cfg.clone();
+            let cwd_owned = cwd.to_path_buf();
+            let proxy_args = mehh_sandbox::ProxyPlanArgs::from_proxy(active_proxy.as_ref());
             let prog = spec.program;
             let spec_args = spec.args;
-            let invocation = tokio::task::spawn_blocking(move || {
-                mehh_sandbox::wrap(&plan, &prog, &spec_args)
+            let (invocation, extra_env) = tokio::task::spawn_blocking(move || {
+                let plan = mehh_sandbox::build_sandbox_plan(&cfg_owned, &cwd_owned, proxy_args);
+                let extra_env = plan.extra_env.clone();
+                let inv = mehh_sandbox::wrap(&plan, &prog, &spec_args)
+                    .map_err(|e| format!("Sandbox setup failed: {e}"))?;
+                Ok::<_, String>((inv, extra_env))
             })
             .await
-            .map_err(|e| format!("Sandbox setup task failed: {e}"))?
-            .map_err(|e| format!("Sandbox setup failed: {e}"))?;
+            .map_err(|e| format!("Sandbox setup task failed: {e}"))??;
             (
                 invocation.program,
                 invocation.args,
@@ -814,7 +558,10 @@ pub(crate) async fn run_shell_with_config(
                         captured.extend(&chunk);
                         if let Some(cb) = on_update.as_ref() {
                             if last_update.elapsed() >= UPDATE_THROTTLE {
-                                cb(mehh_agent::AgentToolResult::text(captured.format()));
+                                cb(mehh_agent::AgentToolResult::text(preview_text_for_update(
+                                    &captured.format(),
+                                    redact_updates,
+                                )));
                                 last_update = Instant::now();
                             }
                         }
@@ -862,7 +609,10 @@ pub(crate) async fn run_shell_with_config(
     if aborted_reason.is_some() || grace_expired {
         if let Some(cb) = on_update.as_ref() {
             if !captured.is_empty() {
-                cb(mehh_agent::AgentToolResult::text(text.clone()));
+                cb(mehh_agent::AgentToolResult::text(preview_text_for_update(
+                    &text,
+                    redact_updates,
+                )));
             }
         }
         if let Some(handle) = out_handle {
@@ -928,8 +678,12 @@ async fn run_shell_windows_sandboxed(
     use std::os::windows::process::ExitStatusExt;
     use std::sync::Arc;
 
-    let plan = build_sandbox_plan(cfg, cwd, active_proxy.as_ref());
+    let redact_updates = cfg.redact_secrets;
+    let cfg_owned = cfg.clone();
+    let cwd_owned = cwd.to_path_buf();
+    let proxy_args = mehh_sandbox::ProxyPlanArgs::from_proxy(active_proxy.as_ref());
     let mut child = tokio::task::spawn_blocking(move || {
+        let plan = mehh_sandbox::build_sandbox_plan(&cfg_owned, &cwd_owned, proxy_args);
         let prepared = plan
             .prepare()
             .map_err(|e| format!("Sandbox setup failed: {e}"))?;
@@ -950,6 +704,7 @@ async fn run_shell_windows_sandboxed(
     let stdout_pipe = child.take_stdout();
     let stderr_pipe = child.take_stderr();
     let child_arc = Arc::new(child);
+    let mut child_guard = WindowsSandboxedChildGuard::new(Arc::clone(&child_arc));
 
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
     let spawn_reader = |pipe_opt: Option<std::fs::File>,
@@ -1010,7 +765,10 @@ async fn run_shell_windows_sandboxed(
                         captured.extend(&chunk);
                         if let Some(cb) = on_update.as_ref() {
                             if last_update.elapsed() >= UPDATE_THROTTLE {
-                                cb(mehh_agent::AgentToolResult::text(captured.format()));
+                                cb(mehh_agent::AgentToolResult::text(preview_text_for_update(
+                                    &captured.format(),
+                                    redact_updates,
+                                )));
                                 last_update = Instant::now();
                             }
                         }
@@ -1057,10 +815,14 @@ async fn run_shell_windows_sandboxed(
     if aborted_reason.is_some() || grace_expired {
         if let Some(cb) = on_update.as_ref() {
             if !captured.is_empty() {
-                cb(mehh_agent::AgentToolResult::text(text.clone()));
+                cb(mehh_agent::AgentToolResult::text(preview_text_for_update(
+                    &text,
+                    redact_updates,
+                )));
             }
         }
     }
+    child_guard.disarm();
 
     let blocked_network = active_proxy
         .as_ref()
@@ -1182,10 +944,7 @@ mod tests {
             .expect("spawn cmd child");
         let pid = child.id().expect("child pid");
         {
-            let _guard = ProcessTreeGuard {
-                pid: Some(pid),
-                job: None,
-            };
+            let _guard = ProcessTreeGuard::from_pid_only(Some(pid));
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         let status = tokio::time::timeout(Duration::from_secs(3), child.wait())
@@ -1211,7 +970,7 @@ mod tests {
         let mut child = cmd.spawn().expect("spawn parent cmd");
         let guard = ProcessTreeGuard::new(&child);
         assert!(
-            guard.job.is_some(),
+            guard.has_windows_job(),
             "WindowsJobHandle::assign_process must succeed on spawned child"
         );
 
@@ -1250,5 +1009,18 @@ mod tests {
         let raw = "\x1b[32mCompiling\x1b[0m \x1b]0;cargo\x07\r\nDownloading 10%\rDownloading 50%\rDownloading 100%\nDone\r";
         let out = format_bash_output(raw.as_bytes());
         assert_eq!(out, "Compiling \nDownloading 100%\nDone");
+    }
+
+    #[test]
+    fn unterminated_osc_stops_at_newline() {
+        let raw = "\x1b]0;unterminated-title\nkept_line\n";
+        assert_eq!(clean_terminal_output(raw).as_ref(), "\nkept_line\n");
+
+        let preview = preview_text_for_update(
+            "OPENAI_API_KEY=sk-proj-AbCdEf1234567890GhIjKlMnOpQrStUvWxYz",
+            true,
+        );
+        assert!(!preview.contains("sk-proj-"), "{preview}");
+        assert!(preview.contains("[REDACTED:env_secret]"), "{preview}");
     }
 }
