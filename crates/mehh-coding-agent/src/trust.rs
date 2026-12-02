@@ -385,8 +385,13 @@ mod tests {
 
     #[test]
     fn has_local_trust_targets_detects_agents_md_moim_and_permissions_json() {
+        let _env_lock = crate::ENV_MUTEX.blocking_lock();
         let dir = crate::TempTestDir::new("trust_targets");
-        let cwd = dir.path();
+        let home = dir.path().join("home");
+        let cwd_buf = home.join("ws");
+        std::fs::create_dir_all(&cwd_buf).unwrap();
+        let _home_guard = crate::HomeGuard::enter(&home, &_env_lock);
+        let cwd = cwd_buf.as_path();
         assert!(!has_local_trust_targets(cwd), "empty workspace has no targets");
 
         for rel in [
@@ -647,7 +652,9 @@ mod tests {
         let trusted_parent = dir.path().join("trusted_parent");
         let untrusted_real = dir.path().join("untrusted_real");
         std::fs::create_dir_all(&trusted_parent).unwrap();
+        std::fs::create_dir_all(untrusted_real.join(".git")).unwrap();
         std::fs::create_dir_all(untrusted_real.join(".mehh")).unwrap();
+        std::fs::write(untrusted_real.join(".mehh").join("settings.json"), "{}").unwrap();
         let mut store = TrustStore::default();
         store.set(&trusted_parent, TrustLevel::Trusted);
         store.save_to(&TrustStore::default_path().unwrap()).unwrap();

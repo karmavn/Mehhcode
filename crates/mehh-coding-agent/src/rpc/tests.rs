@@ -491,9 +491,12 @@ async fn test_rpc_rejects_unknown_model_and_reports_provider_error() {
 #[tokio::test]
 async fn rpc_queue_session_tree_and_bash_commands() {
     let _env_lock = crate::ENV_MUTEX.lock().await;
-    let temp_dir =
+    let temp_root =
         std::env::temp_dir().join(format!("mehh_rpc_commands_{}", uuid::Uuid::now_v7()));
+    let fake_home = temp_root.join("home");
+    let temp_dir = fake_home.join("ws");
     std::fs::create_dir_all(&temp_dir).unwrap();
+    let _home_guard = crate::HomeGuard::enter(&fake_home, &_env_lock);
     let mut session = AgentSession::new(
         temp_dir.clone(),
         mehh_ai::faux_model(),
@@ -639,10 +642,13 @@ async fn rpc_queue_session_tree_and_bash_commands() {
         "bash",
     )
     .await;
-    assert!(bash_resp["data"]["output"]
+    let bash_out = bash_resp["data"]["output"]
         .as_str()
-        .unwrap()
-        .contains("hello_rpc"));
+        .expect("rpc bash string output");
+    assert!(
+        bash_out.contains("hello_rpc"),
+        "expected 'hello_rpc' in rpc bash output, got resp={bash_resp}"
+    );
 
     // 9b. bash non-zero exit code resolves with isError: true instead of RPC error
     let fail_cmd = "exit 1";
@@ -681,7 +687,8 @@ async fn rpc_queue_session_tree_and_bash_commands() {
 
     drop(writer);
     assert!(rpc_handle.await.unwrap().is_ok());
-    let _ = std::fs::remove_dir_all(temp_dir);
+    drop(_home_guard);
+    let _ = std::fs::remove_dir_all(temp_root);
 }
 
 #[tokio::test]

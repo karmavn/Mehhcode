@@ -273,7 +273,7 @@ fn write_spill_file(content: &str, extension: &str) -> Result<PathBuf, String> {
     #[cfg(unix)]
     let path = {
         use std::io::Write;
-        use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 
         let dir = unix_spill_dir();
         if let Err(e) = std::fs::DirBuilder::new()

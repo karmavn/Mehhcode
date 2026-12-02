@@ -3944,17 +3944,13 @@ async fn test_model_switch_wires_thinking_and_persists_default_model() {
 
 #[tokio::test]
 async fn test_session_switcher_lists_new_session_and_switches_saved_sessions() {
-    struct CleanSessionDir(PathBuf);
-    impl Drop for CleanSessionDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
+    let _env_lock = crate::ENV_MUTEX.lock().await;
     let dir = crate::TempTestDir::new("tui_session_switcher");
-    let _cleanup = CleanSessionDir(crate::session::session_dir_for_cwd(dir.path()).unwrap());
+    let _home = crate::HomeGuard::enter(dir.path(), &_env_lock);
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
 
-    let mut s1 = SessionManager::create_default_file(dir.path()).unwrap();
+    let mut s1 = SessionManager::create_default_file(&ws).unwrap();
     let s1_id = s1.session_id().to_string();
     s1.append_message(mehh_ai::Message::User(mehh_ai::UserMessage {
         content: mehh_ai::UserContent::Text("First saved session".to_string()),
@@ -3962,10 +3958,10 @@ async fn test_session_switcher_lists_new_session_and_switches_saved_sessions() {
     }))
     .unwrap();
 
-    let s2_path = crate::session::session_dir_for_cwd(dir.path())
+    let s2_path = crate::session::session_dir_for_cwd(&ws)
         .unwrap()
         .join(format!("test_s2_{}.jsonl", uuid::Uuid::now_v7()));
-    let mut s2 = SessionManager::open_file(&s2_path, dir.path()).unwrap();
+    let mut s2 = SessionManager::open_file(&s2_path, &ws).unwrap();
     let s2_id = s2.session_id().to_string();
     s2.append_message(mehh_ai::Message::User(mehh_ai::UserMessage {
         content: mehh_ai::UserContent::Text("Second saved session".to_string()),
@@ -3975,7 +3971,7 @@ async fn test_session_switcher_lists_new_session_and_switches_saved_sessions() {
 
     let model = make_test_session().model;
     let mut session = AgentSession::new_with_trust(
-        dir.path().to_path_buf(),
+        ws,
         model,
         Arc::new(mehh_ai::FauxProvider::new()),
         s1,
@@ -7004,17 +7000,13 @@ async fn session_command_reports_cache_hit_percentage_and_handles_zero_tokens() 
 
 #[tokio::test]
 async fn working_checklist_stripped_from_resume_transcript_tree_and_session_summary() {
-    struct CleanSessionDir(PathBuf);
-    impl Drop for CleanSessionDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
+    let _env_lock = crate::ENV_MUTEX.lock().await;
     let dir = crate::TempTestDir::new("moim_display_strip");
-    let _cleanup = CleanSessionDir(crate::session::session_dir_for_cwd(dir.path()).unwrap());
+    let _home = crate::HomeGuard::enter(dir.path(), &_env_lock);
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
 
-    let mut sm = SessionManager::create_default_file(dir.path()).unwrap();
+    let mut sm = SessionManager::create_default_file(&ws).unwrap();
     let wire_text = "Fix bug #42\n\n<working_checklist>\nActive tasks:\n[ ] #1 Do work (pending)\n</working_checklist>";
     sm.append_message(Message::User(mehh_ai::UserMessage {
         content: mehh_ai::UserContent::Text(wire_text.to_string()),
@@ -7050,13 +7042,13 @@ async fn working_checklist_stripped_from_resume_transcript_tree_and_session_summ
     assert_eq!(tree[1].label, "User");
 
     // 3. list_sessions summary first_prompt strips XML and does not overwrite "Fix bug #42" with XML.
-    let summaries = crate::session::list_sessions(dir.path()).unwrap();
+    let summaries = crate::session::list_sessions(&ws).unwrap();
     assert_eq!(summaries.len(), 1);
     assert_eq!(summaries[0].first_prompt.as_deref(), Some("Fix bug #42"));
 
     // 4. Transcript replay (rebuild_transcript_items) strips XML via real replay pipeline.
     let session = AgentSession::new_with_trust(
-        dir.path().to_path_buf(),
+        ws,
         make_test_session().model,
         Arc::new(mehh_ai::FauxProvider::new()),
         sm,
@@ -8286,6 +8278,7 @@ async fn wave4b_2_async_signals_and_key_clearing() {
     use crate::agent_session::ApiKeyRefreshOutcome;
 
     let _env_guard = crate::ENV_MUTEX.lock().await;
+    let _env_clear = ProviderEnvClearGuard::clear_all();
     let dir = temp_dir("wave4b_2_signals");
     std::fs::create_dir_all(dir.join(".git")).unwrap();
     let _home = crate::HomeGuard::enter(&dir, &_env_guard);
@@ -8458,6 +8451,11 @@ async fn wave4b_2_async_signals_and_key_clearing() {
     let mut p_state = make_test_state();
     p_state.models_file = Some(dir.join("models3.json"));
     p_state.auth_file = Some(dir.join("auth3.json"));
+    std::fs::write(
+        p_state.auth_file.as_ref().unwrap(),
+        r#"{"openrouter":{"type":"api_key","key":"sk-or-test"}}"#,
+    )
+    .unwrap();
     let empty_reg = crate::models_config::ModelRegistry::builtin_only();
     super::events::trigger_providers_model_refresh_with_registry(
         vec!["unknown-provider-no-url".to_string()],

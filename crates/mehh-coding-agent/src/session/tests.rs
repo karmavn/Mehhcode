@@ -39,7 +39,11 @@ fn cyclic_session() -> SessionManager {
 
 #[test]
 fn test_default_session_path() {
-    let cwd = std::env::current_dir().unwrap();
+    let _env_lock = crate::ENV_MUTEX.blocking_lock();
+    let temp = crate::TempTestDir::new("default_session_path");
+    let _home = crate::HomeGuard::enter(temp.path(), &_env_lock);
+    let cwd = temp.path().join("ws");
+    create_dir_all(&cwd).unwrap();
     let path = default_session_path(&cwd).unwrap();
     let path_str = path.to_string_lossy();
     assert!(path_str.contains(".mehh"));
@@ -181,8 +185,10 @@ fn test_build_tree_and_fork_and_clone() {
 
 #[test]
 fn test_list_sessions() {
-    let temp_dir =
-        std::env::temp_dir().join(format!("mehh_list_sessions_test_{}", Uuid::now_v7()));
+    let _env_lock = crate::ENV_MUTEX.blocking_lock();
+    let temp = crate::TempTestDir::new("list_sessions_test");
+    let _home = crate::HomeGuard::enter(temp.path(), &_env_lock);
+    let temp_dir = temp.path().join("ws");
     create_dir_all(&temp_dir).unwrap();
 
     // Initially empty
@@ -229,9 +235,6 @@ fn test_list_sessions() {
         sessions[1].first_prompt.as_deref(),
         Some("Initial prompt for session 1")
     );
-
-    let _ = std::fs::remove_dir_all(temp_dir);
-    let _ = std::fs::remove_dir_all(sdir);
 }
 
 #[test]
@@ -598,8 +601,12 @@ fn label_entries_track_latest_bookmark_per_target() {
 
 #[test]
 fn test_fork_at_rejects_unknown_target_entry_id() {
+    let _env_lock = crate::ENV_MUTEX.blocking_lock();
     let temp = crate::TempTestDir::new("fork_reject");
-    let session = SessionManager::create_default_file(temp.path()).unwrap();
+    let _home = crate::HomeGuard::enter(temp.path(), &_env_lock);
+    let ws = temp.path().join("ws");
+    create_dir_all(&ws).unwrap();
+    let session = SessionManager::create_default_file(&ws).unwrap();
     let res = session.fork_at(Some("non_existent_id"));
     match res {
         Err(e) => assert!(e
@@ -611,8 +618,12 @@ fn test_fork_at_rejects_unknown_target_entry_id() {
 
 #[test]
 fn test_list_sessions_reflects_latest_renamed_session_name() {
+    let _env_lock = crate::ENV_MUTEX.blocking_lock();
     let temp = crate::TempTestDir::new("list_rename");
-    let mut session = SessionManager::create_default_file(temp.path()).unwrap();
+    let _home = crate::HomeGuard::enter(temp.path(), &_env_lock);
+    let ws = temp.path().join("ws");
+    create_dir_all(&ws).unwrap();
+    let mut session = SessionManager::create_default_file(&ws).unwrap();
     session
         .set_session_name(Some("Original Name".to_string()))
         .unwrap();
@@ -620,15 +631,19 @@ fn test_list_sessions_reflects_latest_renamed_session_name() {
         .set_session_name(Some("Renamed Name".to_string()))
         .unwrap();
 
-    let list = list_sessions(temp.path()).unwrap();
+    let list = list_sessions(&ws).unwrap();
     assert_eq!(list.len(), 1);
     assert_eq!(list[0].name.as_deref(), Some("Renamed Name"));
 }
 
 #[test]
 fn list_sessions_parses_escaped_quotes_and_backslashes_in_session_name() {
+    let _env_lock = crate::ENV_MUTEX.blocking_lock();
     let temp = crate::TempTestDir::new("list_escaped_name");
-    let mut session = SessionManager::create_default_file(temp.path()).unwrap();
+    let _home = crate::HomeGuard::enter(temp.path(), &_env_lock);
+    let ws = temp.path().join("ws");
+    create_dir_all(&ws).unwrap();
+    let mut session = SessionManager::create_default_file(&ws).unwrap();
 
     session
         .append_message(Message::User(UserMessage {
@@ -640,7 +655,7 @@ fn list_sessions_parses_escaped_quotes_and_backslashes_in_session_name() {
     let name = "Fix \"auth\" bug in D:\\Mehhcode";
     session.set_session_name(Some(name.to_string())).unwrap();
 
-    let list = list_sessions(temp.path()).unwrap();
+    let list = list_sessions(&ws).unwrap();
     assert_eq!(list.len(), 1);
     assert_eq!(list[0].name.as_deref(), Some(name));
     assert_eq!(list[0].entry_count, 2);
@@ -694,8 +709,12 @@ fn branch_from_after_truncated_tail_survives_reopen() {
 
 #[test]
 fn test_list_sessions_skips_empty_user_message_for_first_prompt_and_trims_whitespace_name() {
+    let _env_lock = crate::ENV_MUTEX.blocking_lock();
     let temp = crate::TempTestDir::new("list_empty_prompt");
-    let mut session = SessionManager::create_default_file(temp.path()).unwrap();
+    let _home = crate::HomeGuard::enter(temp.path(), &_env_lock);
+    let ws = temp.path().join("ws");
+    create_dir_all(&ws).unwrap();
+    let mut session = SessionManager::create_default_file(&ws).unwrap();
     session.set_session_name(Some("   ".to_string())).unwrap();
 
     // First user message is whitespace
@@ -718,7 +737,7 @@ fn test_list_sessions_skips_empty_user_message_for_first_prompt_and_trims_whites
         })
         .unwrap();
 
-    let list = list_sessions(temp.path()).unwrap();
+    let list = list_sessions(&ws).unwrap();
     assert_eq!(list.len(), 1);
     assert_eq!(list[0].name, None);
     assert_eq!(

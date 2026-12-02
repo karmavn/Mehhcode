@@ -2443,7 +2443,7 @@ mod tests {
         );
         assert_eq!(
             approved,
-            displayable_path(outside.join("sub").join("f.txt")),
+            displayable_path(std::fs::canonicalize(outside.join("sub")).unwrap()).join("f.txt"),
             "approved path must be the fully resolved target so retargeting any component is detected"
         );
     }
@@ -2453,6 +2453,7 @@ mod tests {
         let dir = crate::TempTestDir::new("approved_target");
         let file = dir.path().join("note.txt");
         std::fs::write(&file, b"x").unwrap();
+        let expected = displayable_path(std::fs::canonicalize(&file).unwrap());
         let mgr = ToolInspectionManager::new_with_store(
             PermissionMode::Auto,
             dir.path().to_path_buf(),
@@ -2464,7 +2465,7 @@ mod tests {
         assert!(!result.block);
         assert_eq!(
             result.approved_path,
-            Some(file),
+            Some(expected),
             "the writer must receive the target resolved at inspection time"
         );
     }

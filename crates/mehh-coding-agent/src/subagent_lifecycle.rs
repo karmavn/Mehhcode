@@ -442,10 +442,7 @@ mod tests {
 
     #[test]
     fn agent_store_dir_honors_non_utf8_env_override() {
-        // Only `test_subagent_runs_isolated_prompt_and_respects_max_depth`
-        // in this binary resolves the store dir concurrently, and it makes no
-        // assertion about where its manifest lands, so the brief override
-        // window is safe.
+        let _env_lock = crate::ENV_MUTEX.blocking_lock();
         let cwd = std::path::Path::new("/proj/work");
         let store = non_utf8_store_path();
         let _guard = StoreEnvGuard::set(store.clone());

@@ -690,14 +690,14 @@ pub fn probe_status_for_config(policy: SandboxPolicy) -> SandboxStatus {
         if crate::backend::bwrap::find_in_path("bwrap").is_some() {
             return SandboxStatus::active("bwrap");
         }
-        return SandboxStatus::degraded("bwrap binary not found on PATH");
+        SandboxStatus::degraded("bwrap binary not found on PATH")
     }
     #[cfg(target_os = "macos")]
     {
         if Path::new("/usr/bin/sandbox-exec").exists() {
             return SandboxStatus::active("seatbelt");
         }
-        return SandboxStatus::degraded("/usr/bin/sandbox-exec unavailable");
+        SandboxStatus::degraded("/usr/bin/sandbox-exec unavailable")
     }
     #[cfg(target_os = "windows")]
     {

@@ -1246,10 +1246,13 @@ mod tests {
         cd_child.take_stderr().unwrap().read_to_string(&mut cd_err).unwrap();
         assert_eq!(cd_child.wait_blocking().unwrap(), 0);
         assert!(cd_err.trim().is_empty(), "unexpected cmd.exe stderr: {cd_err}");
+        let canon_dir = std::fs::canonicalize(&dir).unwrap();
+        let canon_lossy = canon_dir.to_string_lossy();
+        let expected_cd = canon_lossy.strip_prefix(r"\\?\").unwrap_or(&canon_lossy);
         assert!(
-            cd_out.trim().eq_ignore_ascii_case(&dir.to_string_lossy()),
+            cd_out.trim().eq_ignore_ascii_case(expected_cd),
             "expected cmd.exe cd {:?}, got {:?}",
-            dir,
+            expected_cd,
             cd_out.trim()
         );
 
