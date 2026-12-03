@@ -1232,15 +1232,26 @@ mod tests {
         )
         .expect("ReadOnly powershell.exe spawn must succeed");
         let mut ps_ro_out = String::new();
+        let mut ps_ro_read_err = String::new();
         ps_ro_read
             .take_stdout()
             .unwrap()
             .read_to_string(&mut ps_ro_out)
             .unwrap();
-        assert_eq!(ps_ro_read.wait_blocking().unwrap(), 0);
+        ps_ro_read
+            .take_stderr()
+            .unwrap()
+            .read_to_string(&mut ps_ro_read_err)
+            .unwrap();
+        assert_eq!(
+            ps_ro_read.wait_blocking().unwrap(),
+            0,
+            "ReadOnly powershell.exe failed: stderr={ps_ro_read_err}"
+        );
         assert!(ps_ro_out.contains("ps-ro-ok"), "ps_ro_out={ps_ro_out}");
 
         let ps_target = dir.join("blocked_ps_write.txt");
+        let ps_target_escaped = ps_target.display().to_string().replace('\'', "''");
         let mut ps_ro_write = backend::windows::spawn_windows_sandboxed(
             OsStr::new("powershell.exe"),
             &[
@@ -1249,7 +1260,7 @@ mod tests {
                 OsString::from("-Command"),
                 OsString::from(format!(
                     "Set-Content -LiteralPath '{}' -Value 'nope'",
-                    ps_target.display()
+                    ps_target_escaped
                 )),
             ],
             &ro_plan,
@@ -1267,6 +1278,11 @@ mod tests {
         assert_ne!(
             ps_ro_write_code, 0,
             "Low integrity PowerShell write must fail; stderr={ps_ro_err}"
+        );
+        let ps_ro_err_lower = ps_ro_err.to_ascii_lowercase();
+        assert!(
+            ps_ro_err_lower.contains("denied") || ps_ro_err_lower.contains("unauthorized"),
+            "expected access-denied error from ReadOnly PowerShell write, got: {ps_ro_err}"
         );
         assert!(
             !ps_target.exists(),
