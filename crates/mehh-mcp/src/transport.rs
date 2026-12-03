@@ -2646,9 +2646,10 @@ mod tests {
             other => {
                 let stderr = tr.stderr_tail().await;
                 #[cfg(windows)]
-                let exit_status = {
+                let (diag, exit_status) = {
                     let sb = tr.sandboxed_child.lock().ok().and_then(|g| g.clone());
-                    if let Some(child) = sb {
+                    let diag = sb.as_ref().map(|c| c.diagnostic_context().to_string());
+                    let exit = if let Some(child) = sb {
                         tokio::time::timeout(
                             Duration::from_millis(500),
                             tokio::task::spawn_blocking(move || child.wait_blocking()),
@@ -2658,12 +2659,14 @@ mod tests {
                         .and_then(|r| r.ok())
                     } else {
                         None
-                    }
+                    };
+                    (diag, exit)
                 };
                 #[cfg(not(windows))]
-                let exit_status: Option<Result<u32, mehh_sandbox::SandboxError>> = None;
+                let (diag, exit_status): (Option<String>, Option<Result<u32, mehh_sandbox::SandboxError>>) =
+                    (None, None);
                 panic!(
-                    "expected valid JSON-RPC message from sandboxed stdio child, got {other:?}; stderr={stderr:?}; exit_status={exit_status:?}"
+                    "expected valid JSON-RPC message from sandboxed stdio child, got {other:?}; stderr={stderr:?}; exit_status={exit_status:?}; diag={diag:?}"
                 );
             }
         };

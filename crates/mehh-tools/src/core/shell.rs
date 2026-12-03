@@ -809,6 +809,9 @@ async fn run_shell_windows_sandboxed(
     }
 
     let mut text = captured.format();
+    if exit_status.is_some_and(|s| s.code() == Some(-1073741502)) && captured.is_empty() {
+        text = format!("[win32 diag: {}]\n{text}", child_arc.diagnostic_context());
+    }
     if let Some(reason) = status_snapshot.degraded_reason() {
         text = format!("[sandbox degraded: {reason}]\n{text}");
     }
