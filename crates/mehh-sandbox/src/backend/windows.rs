@@ -1773,44 +1773,81 @@ fn wide_slice_to_diag_string(slice: &[u16]) -> String {
 mod tests {
     use super::*;
 
+    const ACL_SIZE_INFORMATION_CLASS: i32 = 2;
+    const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
+    const INHERIT_ONLY_ACE: u8 = 0x08;
+    const GENERIC_ALL_MASK: Dword = 0x1000_0000;
+
+    #[repr(C)]
+    struct AclSizeInformation {
+        ace_count: Dword,
+        acl_bytes_in_use: Dword,
+        acl_bytes_free: Dword,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct AceHeader {
+        ace_type: u8,
+        ace_flags: u8,
+        ace_size: u16,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct AccessAllowedAceHeader {
+        header: AceHeader,
+        mask: Dword,
+        sid_start: Dword,
+    }
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn InitializeSecurityDescriptor(
+            p_security_descriptor: *mut c_void,
+            dw_revision: Dword,
+        ) -> Bool;
+        fn SetSecurityDescriptorDacl(
+            p_security_descriptor: *mut c_void,
+            b_dacl_present: Bool,
+            p_dacl: *mut c_void,
+            b_dacl_defaulted: Bool,
+        ) -> Bool;
+        fn ConvertSecurityDescriptorToStringSecurityDescriptorW(
+            security_descriptor: *mut c_void,
+            requested_string_sd_revision: Dword,
+            security_information: Dword,
+            string_security_descriptor: *mut *mut u16,
+            string_security_descriptor_len: *mut Dword,
+        ) -> Bool;
+        fn GetAclInformation(
+            p_acl: *mut c_void,
+            p_acl_information: *mut c_void,
+            n_acl_information_length: Dword,
+            dw_acl_information_class: i32,
+        ) -> Bool;
+        fn GetAce(p_acl: *mut c_void, dw_ace_index: Dword, p_ace: *mut *mut c_void) -> Bool;
+        fn EqualSid(p_sid1: *mut c_void, p_sid2: *mut c_void) -> Bool;
+    }
+
+    struct QueriedUserObjectSecurity {
+        _sd: LocalAllocGuard,
+        dacl: *mut c_void,
+        sddl: String,
+    }
+
     fn wide_slice_to_string(slice: &[u16]) -> String {
         wide_slice_to_diag_string(slice)
     }
 
-    fn query_user_object_sddl(handle: Handle) -> String {
-        #[link(name = "advapi32")]
-        extern "system" {
-            fn ConvertSecurityDescriptorToStringSecurityDescriptorW(
-                security_descriptor: *mut c_void,
-                requested_string_sd_revision: Dword,
-                security_information: Dword,
-                string_security_descriptor: *mut *mut u16,
-                string_security_descriptor_len: *mut Dword,
-            ) -> Bool;
-        }
-        let mut psd: *mut c_void = std::ptr::null_mut();
-        // SAFETY: `handle` is an open user object (`HDESK`); `psd` uses `LocalFree`.
-        let rc = unsafe {
-            GetSecurityInfo(
-                handle,
-                SE_WINDOW_OBJECT,
-                DACL_SECURITY_INFORMATION | LABEL_SECURITY_INFORMATION,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                &mut psd,
-            )
-        };
-        assert_eq!(rc, 0, "GetSecurityInfo failed with {rc}");
-        let _sd_guard = LocalAllocGuard(psd);
+    fn sd_to_sddl(sd_ptr: *mut c_void, info: Dword) -> String {
         let mut str_w: *mut u16 = std::ptr::null_mut();
-        // SAFETY: `psd` is valid self-relative security descriptor.
+        // SAFETY: `sd_ptr` is a valid security descriptor; `str_w` uses `LocalFree`.
         let ok = unsafe {
             ConvertSecurityDescriptorToStringSecurityDescriptorW(
-                psd,
+                sd_ptr,
                 SDDL_REVISION_1,
-                DACL_SECURITY_INFORMATION | LABEL_SECURITY_INFORMATION,
+                info,
                 &mut str_w,
                 std::ptr::null_mut(),
             )
@@ -1818,6 +1855,135 @@ mod tests {
         assert_ne!(ok, 0, "ConvertSecurityDescriptorToStringSecurityDescriptorW failed");
         let _str_guard = LocalAllocGuard(str_w.cast());
         wide_z_to_string(str_w)
+    }
+
+    fn query_user_object_security(handle: Handle) -> QueriedUserObjectSecurity {
+        let mut psd: *mut c_void = std::ptr::null_mut();
+        let mut dacl: *mut c_void = std::ptr::null_mut();
+        // SAFETY: `handle` is an open user object (`HWINSTA`/`HDESK`); `psd` uses `LocalFree` and owns `dacl`.
+        let rc = unsafe {
+            GetSecurityInfo(
+                handle,
+                SE_WINDOW_OBJECT,
+                DACL_SECURITY_INFORMATION | LABEL_SECURITY_INFORMATION,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut dacl,
+                std::ptr::null_mut(),
+                &mut psd,
+            )
+        };
+        assert_eq!(rc, 0, "GetSecurityInfo failed with {rc}");
+        let sd = LocalAllocGuard(psd);
+        assert!(!dacl.is_null(), "GetSecurityInfo returned null DACL");
+        let sddl = sd_to_sddl(sd.0, DACL_SECURITY_INFORMATION | LABEL_SECURITY_INFORMATION);
+        QueriedUserObjectSecurity {
+            _sd: sd,
+            dacl,
+            sddl,
+        }
+    }
+
+    fn for_each_allowed_ace(acl_ptr: *mut c_void, mut visitor: impl FnMut(Dword, *mut c_void)) {
+        assert!(!acl_ptr.is_null(), "expected non-null PACL");
+        let mut info = AclSizeInformation {
+            ace_count: 0,
+            acl_bytes_in_use: 0,
+            acl_bytes_free: 0,
+        };
+        // SAFETY: `acl_ptr` is an initialized binary ACL; `info` matches `AclSizeInformation`.
+        let ok = unsafe {
+            GetAclInformation(
+                acl_ptr,
+                (&mut info as *mut AclSizeInformation).cast(),
+                std::mem::size_of::<AclSizeInformation>() as Dword,
+                ACL_SIZE_INFORMATION_CLASS,
+            )
+        };
+        assert_ne!(ok, 0, "GetAclInformation failed");
+
+        let sid_offset = std::mem::offset_of!(AccessAllowedAceHeader, sid_start);
+        for idx in 0..info.ace_count {
+            let mut ace_ptr: *mut c_void = std::ptr::null_mut();
+            // SAFETY: `idx < info.ace_count` for valid `acl_ptr`.
+            assert_ne!(unsafe { GetAce(acl_ptr, idx, &mut ace_ptr) }, 0, "GetAce failed");
+            // SAFETY: `ace_ptr` points to a readable Win32 ACE header inside `acl_ptr`.
+            let hdr = unsafe { std::ptr::read_unaligned(ace_ptr.cast::<AceHeader>()) };
+            if hdr.ace_type != ACCESS_ALLOWED_ACE_TYPE
+                || (hdr.ace_flags & INHERIT_ONLY_ACE) != 0
+                || usize::from(hdr.ace_size) < std::mem::size_of::<AccessAllowedAceHeader>()
+            {
+                continue;
+            }
+            // SAFETY: `ace_size >= size_of::<AccessAllowedAceHeader>()` guarantees readable `mask` and `SID`.
+            let ace = unsafe { std::ptr::read_unaligned(ace_ptr.cast::<AccessAllowedAceHeader>()) };
+            // SAFETY: `sid_offset` points to the embedded binary `SID` inside the Win32 ACE.
+            let ace_sid_ptr = unsafe { ace_ptr.cast::<u8>().add(sid_offset).cast::<c_void>() };
+            visitor(ace.mask, ace_sid_ptr);
+        }
+    }
+
+    fn acl_allowed_aces(acl_ptr: *mut c_void) -> Vec<(Dword, String)> {
+        let mut out = Vec::new();
+        for_each_allowed_ace(acl_ptr, |mask, ace_sid_ptr| {
+            if let Some(sid_str) = sid_to_string(ace_sid_ptr) {
+                out.push((mask, sid_str));
+            }
+        });
+        out
+    }
+
+    fn dacl_allowed_masks_for_sid(acl_ptr: *mut c_void, sid_str: &str) -> Vec<Dword> {
+        let target_sid = sid_string_to_alloc(sid_str).expect("valid SID string");
+        let mut masks = Vec::new();
+        for_each_allowed_ace(acl_ptr, |mask, ace_sid_ptr| {
+            // SAFETY: Both `ace_sid_ptr` and `target_sid.0` are valid binary `SID`s.
+            if unsafe { EqualSid(ace_sid_ptr, target_sid.0) } != 0 {
+                masks.push(mask);
+            }
+        });
+        masks
+    }
+
+    fn dacl_grants_sid(acl_ptr: *mut c_void, sid_str: &str, required_mask: Dword) -> bool {
+        dacl_allowed_masks_for_sid(acl_ptr, sid_str)
+            .into_iter()
+            .any(|mask| (mask & required_mask) == required_mask || (mask & GENERIC_ALL_MASK) != 0)
+    }
+
+    fn dacl_has_allowed_sid(acl_ptr: *mut c_void, sid_str: &str) -> bool {
+        !dacl_allowed_masks_for_sid(acl_ptr, sid_str).is_empty()
+    }
+
+    #[test]
+    fn sddl_local_admin_alias_matches_numeric_rid_500_sid_via_acl() {
+        let sd = sddl_to_security_descriptor("D:(A;;GA;;;LA)")
+            .expect("D:(A;;GA;;;LA) security descriptor");
+        let mut dacl_present: Bool = 0;
+        let mut dacl: *mut c_void = std::ptr::null_mut();
+        let mut dacl_defaulted: Bool = 0;
+        // SAFETY: `sd.0` is a valid security descriptor owned by `sd`.
+        assert_ne!(
+            unsafe {
+                GetSecurityDescriptorDacl(sd.0, &mut dacl_present, &mut dacl, &mut dacl_defaulted)
+            },
+            0
+        );
+        assert_ne!(dacl_present, 0);
+        let aces = acl_allowed_aces(dacl);
+        assert_eq!(aces.len(), 1);
+        let (_, ref numeric_la_sid) = aces[0];
+        assert!(
+            numeric_la_sid.ends_with("-500"),
+            "expected -500 SID for LA, got {numeric_la_sid}"
+        );
+        let sddl = sd_to_sddl(sd.0, DACL_SECURITY_INFORMATION);
+        assert!(sddl.contains(";LA)"), "expected SDDL LA alias: {sddl}");
+        assert!(
+            !sddl.contains(numeric_la_sid),
+            "SDDL string replaces -500 with LA alias so raw substring match fails: {sddl}"
+        );
+        assert!(dacl_grants_sid(dacl, numeric_la_sid, GENERIC_ALL_MASK));
     }
 
     #[test]
@@ -1856,30 +2022,40 @@ mod tests {
             "RW desktop must live on caller WindowStation without process-wide switch"
         );
 
-        let ro_sddl = query_user_object_sddl(ro_entry._desktop.0);
-        let rw_sddl = query_user_object_sddl(rw_entry._desktop.0);
+        let ro_sec = query_user_object_security(ro_entry._desktop.0);
+        let rw_sec = query_user_object_security(rw_entry._desktop.0);
         assert!(
-            ro_sddl.contains(&format!("0x201ff;;;{user_sid})"))
-                || ro_sddl.contains(&format!("CCDCLCSWRPWPDTLOCRRC;;;{user_sid})")),
-            "RO desktop must grant full 0x201ff participant rights to user SID: {ro_sddl}"
+            dacl_grants_sid(ro_sec.dacl, &user_sid, DESKTOP_CHILD_ACCESS_MASK),
+            "RO desktop must grant 0x{DESKTOP_CHILD_ACCESS_MASK:x} participant rights to user SID ({user_sid}): {}",
+            ro_sec.sddl
         );
         assert!(
-            rw_sddl.contains(&format!("0x201ff;;;{user_sid})"))
-                || rw_sddl.contains(&format!("CCDCLCSWRPWPDTLOCRRC;;;{user_sid})")),
-            "RW desktop must grant full 0x201ff participant rights to user SID: {rw_sddl}"
+            dacl_grants_sid(rw_sec.dacl, &user_sid, DESKTOP_CHILD_ACCESS_MASK),
+            "RW desktop must grant 0x{DESKTOP_CHILD_ACCESS_MASK:x} participant rights to user SID ({user_sid}): {}",
+            rw_sec.sddl
         );
         if let Some(ref logon) = logon_sid {
             assert!(
-                ro_sddl.contains(logon),
-                "RO desktop DACL must include LogonSID ({logon}): {ro_sddl}"
+                dacl_grants_sid(ro_sec.dacl, logon, DESKTOP_CHILD_ACCESS_MASK),
+                "RO desktop DACL must grant 0x{DESKTOP_CHILD_ACCESS_MASK:x} to LogonSID ({logon}): {}",
+                ro_sec.sddl
             );
             assert!(
-                rw_sddl.contains(logon),
-                "RW desktop DACL must include LogonSID ({logon}): {rw_sddl}"
+                dacl_grants_sid(rw_sec.dacl, logon, DESKTOP_CHILD_ACCESS_MASK),
+                "RW desktop DACL must grant 0x{DESKTOP_CHILD_ACCESS_MASK:x} to LogonSID ({logon}): {}",
+                rw_sec.sddl
             );
         }
-        assert!(ro_sddl.contains("LW)"), "RO desktop must carry Low integrity label: {ro_sddl}");
-        assert!(rw_sddl.contains("ME)"), "RW desktop must carry Medium integrity label: {rw_sddl}");
+        assert!(
+            ro_sec.sddl.contains("LW)"),
+            "RO desktop must carry Low integrity label: {}",
+            ro_sec.sddl
+        );
+        assert!(
+            rw_sec.sddl.contains("ME)"),
+            "RW desktop must carry Medium integrity label: {}",
+            rw_sec.sddl
+        );
 
         let cached_ro = wide_slice_to_string(
             sandbox_desktop_wide(true).expect("cached RO desktop should initialize"),
@@ -2046,46 +2222,28 @@ mod tests {
         }
         let (user_sid, logon_sid) = current_token_sids().expect("current token SIDs");
         ensure_service_winsta_access(&ws_name, &user_sid, logon_sid.as_deref());
-        let sddl = query_user_object_sddl(ws_raw);
+        let ws_sec = query_user_object_security(ws_raw);
         assert!(
-            sddl.contains(&user_sid),
-            "service WindowStation DACL must grant access to user SID ({user_sid}): {sddl}"
+            dacl_grants_sid(ws_sec.dacl, &user_sid, WINSTA_CHILD_ACCESS_MASK),
+            "service WindowStation DACL must grant access to user SID ({user_sid}): {}",
+            ws_sec.sddl
         );
         if let Some(ref logon) = logon_sid {
             assert!(
-                sddl.contains(logon),
-                "service WindowStation DACL must grant access to LogonSID ({logon}): {sddl}"
+                dacl_grants_sid(ws_sec.dacl, logon, WINSTA_CHILD_ACCESS_MASK),
+                "service WindowStation DACL must grant access to LogonSID ({logon}): {}",
+                ws_sec.sddl
             );
         }
         assert!(
-            sddl.contains("LW)"),
-            "service WindowStation must carry Low integrity mandatory label: {sddl}"
+            ws_sec.sddl.contains("LW)"),
+            "service WindowStation must carry Low integrity mandatory label: {}",
+            ws_sec.sddl
         );
     }
 
     #[test]
     fn restricted_token_sets_user_owner_non_admin_default_dacl_and_caps_integrity() {
-        #[link(name = "advapi32")]
-        extern "system" {
-            fn InitializeSecurityDescriptor(
-                p_security_descriptor: *mut c_void,
-                dw_revision: Dword,
-            ) -> Bool;
-            fn SetSecurityDescriptorDacl(
-                p_security_descriptor: *mut c_void,
-                b_dacl_present: Bool,
-                p_dacl: *mut c_void,
-                b_dacl_defaulted: Bool,
-            ) -> Bool;
-            fn ConvertSecurityDescriptorToStringSecurityDescriptorW(
-                security_descriptor: *mut c_void,
-                requested_string_sd_revision: Dword,
-                security_information: Dword,
-                string_security_descriptor: *mut *mut u16,
-                string_security_descriptor_len: *mut Dword,
-            ) -> Bool;
-        }
-
         let (expected_user_sid, expected_logon_sid) =
             current_token_sids().expect("current token SIDs");
 
@@ -2150,7 +2308,6 @@ mod tests {
             assert!(!acl_ptr.is_null());
 
             let mut abs_sd = [0u64; 16];
-            let mut sd_str_w: *mut u16 = std::ptr::null_mut();
             // SAFETY: Stack security descriptor initialized and formatted to SDDL while `dacl_buf` lives.
             let sddl = unsafe {
                 assert_ne!(
@@ -2161,31 +2318,20 @@ mod tests {
                     SetSecurityDescriptorDacl(abs_sd.as_mut_ptr().cast(), 1, acl_ptr, 0),
                     0
                 );
-                assert_ne!(
-                    ConvertSecurityDescriptorToStringSecurityDescriptorW(
-                        abs_sd.as_mut_ptr().cast(),
-                        SDDL_REVISION_1,
-                        DACL_SECURITY_INFORMATION,
-                        &mut sd_str_w,
-                        std::ptr::null_mut(),
-                    ),
-                    0
-                );
-                let _sddl_guard = LocalAllocGuard(sd_str_w.cast());
-                wide_z_to_string(sd_str_w)
+                sd_to_sddl(abs_sd.as_mut_ptr().cast(), DACL_SECURITY_INFORMATION)
             };
             assert!(
-                sddl.contains(&expected_user_sid),
+                dacl_grants_sid(acl_ptr, &expected_user_sid, GENERIC_ALL_MASK),
                 "TokenDefaultDacl must include user SID ({expected_user_sid}): {sddl}"
             );
             if let Some(ref logon_sid) = expected_logon_sid {
                 assert!(
-                    sddl.contains(logon_sid),
+                    dacl_grants_sid(acl_ptr, logon_sid, GENERIC_ALL_MASK),
                     "TokenDefaultDacl must include LogonSID ({logon_sid}): {sddl}"
                 );
             }
             assert!(
-                !sddl.contains(";BA)") && !sddl.contains(";S-1-5-32-544)"),
+                !dacl_has_allowed_sid(acl_ptr, "S-1-5-32-544"),
                 "TokenDefaultDacl must omit deny-only BUILTIN\\Administrators: {sddl}"
             );
 
