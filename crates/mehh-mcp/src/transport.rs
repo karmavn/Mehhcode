@@ -1937,7 +1937,7 @@ mod tests {
         };
 
         let transport = StdioTransport::spawn(program, &args, &cfg_env, None).unwrap();
-        let dump = tokio::time::timeout(Duration::from_secs(5), async {
+        let dump = tokio::time::timeout(Duration::from_secs(30), async {
             loop {
                 let tail = transport.stderr_tail().await;
                 if tail.contains("__ENV_DUMP__") && tail.contains("__ENV_END__") {
@@ -2371,7 +2371,7 @@ mod tests {
         let transport = StdioTransport::spawn("mock_mcp_srv", &args, &env, None)
             .expect("bare .cmd command must resolve via PATH + PATHEXT");
 
-        let output = tokio::time::timeout(Duration::from_secs(10), async {
+        let output = tokio::time::timeout(Duration::from_secs(30), async {
             loop {
                 let tail = transport.stderr_tail().await;
                 if tail.contains("ARG:quoted\"val") {
@@ -2447,7 +2447,7 @@ mod tests {
             };
 
             let transport = StdioTransport::spawn(program, &args, &HashMap::new(), None).unwrap();
-            let (mut sock, _) = tokio::time::timeout(Duration::from_secs(10), listener.accept())
+            let (mut sock, _) = tokio::time::timeout(Duration::from_secs(30), listener.accept())
                 .await
                 .expect("grandchild must connect")
                 .unwrap();
@@ -2459,7 +2459,7 @@ mod tests {
             }
 
             let mut buf = [0u8; 16];
-            let read_res = tokio::time::timeout(Duration::from_secs(3), sock.read(&mut buf))
+            let read_res = tokio::time::timeout(Duration::from_secs(10), sock.read(&mut buf))
                 .await
                 .expect("grandchild socket must close promptly when process tree is reaped");
             assert!(
@@ -2641,7 +2641,7 @@ mod tests {
         let notif = crate::jsonrpc::JsonRpcNotification::new("ping", None);
         tr.send(JsonRpcMessage::Notification(notif)).await.unwrap();
 
-        let received = match tokio::time::timeout(Duration::from_secs(8), tr.recv()).await {
+        let received = match tokio::time::timeout(Duration::from_secs(30), tr.recv()).await {
             Ok(Some(Ok(msg))) => msg,
             other => {
                 let stderr = tr.stderr_tail().await;

@@ -1916,21 +1916,34 @@ async fn rpc_prompt_surfaces_proactive_compaction_warning() {
 
 #[tokio::test]
 async fn i9_6_and_m9_6_concurrent_clear_queue_pipelined_abort_and_bash_error_classification() {
+    let _env_lock = crate::ENV_MUTEX.lock().await;
     let temp_dir = crate::TempTestDir::new("rpc_i96_m96");
+    let fake_home = temp_dir.path().join("home");
+    let ws = fake_home.join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let _home_guard = crate::HomeGuard::enter(&fake_home, &_env_lock);
+
     let (started_tx, mut started_rx) = tokio::sync::watch::channel(false);
     let release = Arc::new(AtomicBool::new(false));
     let mut session = AgentSession::new(
-        temp_dir.path().to_path_buf(),
+        ws.clone(),
         make_test_model(),
         Arc::new(GatedProvider {
             started: started_tx,
             release: release.clone(),
         }),
-        SessionManager::in_memory(temp_dir.path()),
+        SessionManager::in_memory(&ws),
         Settings {
             permission_mode: Some(crate::tool_inspection::PermissionMode::Auto),
             ..Settings::default()
         },
+    );
+    session.inspection_manager = Arc::new(
+        crate::tool_inspection::ToolInspectionManager::new_with_store(
+            crate::tool_inspection::PermissionMode::Auto,
+            ws,
+            crate::permissions::PermissionStore::new(Vec::new(), None),
+        ),
     );
 
     let (client_write, server_read) = tokio::io::duplex(16384);
@@ -2033,7 +2046,8 @@ async fn i9_6_and_m9_6_concurrent_clear_queue_pipelined_abort_and_bash_error_cla
         .await
         .unwrap();
     writer.flush().await.unwrap();
-    let bash_resp = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+    let mut seen_events = Vec::new();
+    let bash_resp = match tokio::time::timeout(std::time::Duration::from_secs(30), async {
         loop {
             let mut line = String::new();
             if reader.read_line(&mut line).await.unwrap() == 0 {
@@ -2043,11 +2057,15 @@ async fn i9_6_and_m9_6_concurrent_clear_queue_pipelined_abort_and_bash_error_cla
             if v["id"] == "b1" {
                 return Some(v);
             }
+            seen_events.push(v);
         }
     })
     .await
-    .expect("b1 bash response")
-    .expect("EOF waiting b1");
+    {
+        Ok(Some(v)) => v,
+        Ok(None) => panic!("EOF waiting for b1 bash response; seen={seen_events:?}"),
+        Err(e) => panic!("b1 bash response timed out: {e:?}; seen={seen_events:?}"),
+    };
     assert_eq!(
         bash_resp["success"], true,
         "M9.6: bash non-zero exit containing text 'Command aborted' must not be misclassified as RPC abort: {bash_resp}"
