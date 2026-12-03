@@ -40,15 +40,15 @@ unicode-width = "0.2"
 unicode-segmentation = "1"
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 
-mehh-ai = { path = "crates/mehh-ai" }
-mehh-agent = { path = "crates/mehh-agent" }
-mehh-tools = { path = "crates/mehh-tools" }
-mehh-coding-agent = { path = "crates/mehh-coding-agent" }
-mehh-tui = { path = "crates/mehh-tui" }
-mehh-mcp = { path = "crates/mehh-mcp" }
-mehh-codemode = { path = "crates/mehh-codemode" }
-mehh-execpolicy = { path = "crates/mehh-execpolicy" }
-mehh-sandbox = { path = "crates/mehh-sandbox" }
+mehh-ai = { path = "crates/mehh-ai", version = "0.1.0" }
+mehh-agent = { path = "crates/mehh-agent", version = "0.1.0" }
+mehh-tools = { path = "crates/mehh-tools", version = "0.1.0" }
+mehh-coding-agent = { path = "crates/mehh-coding-agent", version = "0.1.0" }
+mehh-tui = { path = "crates/mehh-tui", version = "0.1.0" }
+mehh-mcp = { path = "crates/mehh-mcp", version = "0.1.0" }
+mehh-codemode = { path = "crates/mehh-codemode", version = "0.1.0" }
+mehh-execpolicy = { path = "crates/mehh-execpolicy", version = "0.1.0" }
+mehh-sandbox = { path = "crates/mehh-sandbox", version = "0.1.0" }
 
 [workspace.lints.clippy]
 dbg_macro = "deny"

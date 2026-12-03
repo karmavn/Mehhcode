@@ -5,6 +5,7 @@ use std::ffi::{c_void, OsStr, OsString};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{FromRawHandle, OwnedHandle as StdOwnedHandle};
 use std::path::Path;
+use std::sync::OnceLock;
 
 use crate::policy::{SandboxPolicy, SandboxStatus};
 use crate::prepare::{is_secret_env_key, PreparedSandbox, SandboxError, SandboxPlan};
@@ -30,8 +31,22 @@ const TOKEN_LOW_INTEGRITY_RIGHTS: Dword =
 
 const DISABLE_MAX_PRIVILEGES: Dword = 0x0001;
 const LUA_TOKEN: Dword = 0x0004;
+const TOKEN_USER: i32 = 1;
 const TOKEN_INTEGRITY_LEVEL: Dword = 25;
 const SE_GROUP_INTEGRITY: Dword = 0x0000_0020;
+
+const ERROR_ALREADY_EXISTS: Dword = 183;
+const UOI_NAME: i32 = 2;
+const SDDL_REVISION_1: Dword = 1;
+const SE_WINDOW_OBJECT: u32 = 7;
+const DACL_SECURITY_INFORMATION: Dword = 4;
+const GRANT_ACCESS: i32 = 1;
+const TRUSTEE_IS_SID: i32 = 0;
+const TRUSTEE_IS_USER: i32 = 1;
+const SUB_CONTAINERS_AND_OBJECTS_INHERIT: Dword = 0x0000_0003;
+const WINSTA_ALL_ACCESS_MASK: Dword = 0x000F_037F;
+const WINSTA_NO_WRITE_DAC_ACCESS_MASK: Dword = 0x0002_037F;
+const DESKTOP_ALL_ACCESS_MASK: Dword = 0x000F_01FF;
 
 const HANDLE_FLAG_INHERIT: Dword = 0x0000_0001;
 const STARTF_USESTDHANDLES: Dword = 0x0000_0100;
@@ -76,8 +91,30 @@ struct SidAndAttributes {
 }
 
 #[repr(C)]
+struct TokenUser {
+    user: SidAndAttributes,
+}
+
+#[repr(C)]
 struct TokenMandatoryLabel {
     label: SidAndAttributes,
+}
+
+#[repr(C)]
+struct TrusteeW {
+    p_multiple_trustee: *mut TrusteeW,
+    multiple_trustee_operation: i32,
+    trustee_form: i32,
+    trustee_type: i32,
+    ptstr_name: *mut u16,
+}
+
+#[repr(C)]
+struct ExplicitAccessW {
+    grf_access_permissions: Dword,
+    grf_access_mode: i32,
+    grf_inheritance: Dword,
+    trustee: TrusteeW,
 }
 
 #[repr(C)]
@@ -207,6 +244,37 @@ extern "system" {
     fn TerminateProcess(h_process: Handle, u_exit_code: u32) -> Bool;
     fn WaitForSingleObject(h_handle: Handle, dw_milliseconds: Dword) -> Dword;
     fn GetExitCodeProcess(h_process: Handle, lp_exit_code: *mut Dword) -> Bool;
+    fn GetLastError() -> Dword;
+    fn SetLastError(dw_err_code: Dword);
+}
+
+#[link(name = "user32")]
+extern "system" {
+    fn GetProcessWindowStation() -> Handle;
+    fn SetProcessWindowStation(h_win_sta: Handle) -> Bool;
+    fn CreateWindowStationW(
+        lpwinsta: *const u16,
+        dw_flags: Dword,
+        dw_desired_access: Dword,
+        lpsa: *mut SecurityAttributes,
+    ) -> Handle;
+    fn CloseWindowStation(h_win_sta: Handle) -> Bool;
+    fn CreateDesktopW(
+        lpsz_desktop: *const u16,
+        lpsz_device: *const u16,
+        p_devmode: *mut c_void,
+        dw_flags: Dword,
+        dw_desired_access: Dword,
+        lpsa: *mut SecurityAttributes,
+    ) -> Handle;
+    fn CloseDesktop(h_desktop: Handle) -> Bool;
+    fn GetUserObjectInformationW(
+        h_obj: Handle,
+        n_index: i32,
+        pv_info: *mut c_void,
+        n_length: Dword,
+        lpn_length_needed: *mut Dword,
+    ) -> Bool;
 }
 
 #[link(name = "advapi32")]
@@ -227,7 +295,46 @@ extern "system" {
         sids_to_restrict: *const c_void,
         new_token_handle: *mut Handle,
     ) -> Bool;
+    fn GetTokenInformation(
+        token_handle: Handle,
+        token_information_class: i32,
+        token_information: *mut c_void,
+        token_information_length: Dword,
+        return_length: *mut Dword,
+    ) -> Bool;
+    fn ConvertSidToStringSidW(sid: *mut c_void, string_sid: *mut *mut u16) -> Bool;
     fn ConvertStringSidToSidW(string_sid: *const u16, sid: *mut *mut c_void) -> Bool;
+    fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        string_security_descriptor: *const u16,
+        string_sd_revision: Dword,
+        security_descriptor: *mut *mut c_void,
+        security_descriptor_size: *mut Dword,
+    ) -> Bool;
+    fn GetSecurityInfo(
+        handle: Handle,
+        object_type: u32,
+        security_info: Dword,
+        ppsid_owner: *mut *mut c_void,
+        ppsid_group: *mut *mut c_void,
+        pp_dacl: *mut *mut c_void,
+        pp_sacl: *mut *mut c_void,
+        pp_security_descriptor: *mut *mut c_void,
+    ) -> Dword;
+    fn SetEntriesInAclW(
+        c_count_of_explicit_entries: Dword,
+        p_list_of_explicit_entries: *const ExplicitAccessW,
+        old_acl: *mut c_void,
+        new_acl: *mut *mut c_void,
+    ) -> Dword;
+    fn SetSecurityInfo(
+        handle: Handle,
+        object_type: u32,
+        security_info: Dword,
+        psid_owner: *mut c_void,
+        psid_group: *mut c_void,
+        p_dacl: *mut c_void,
+        p_sacl: *mut c_void,
+    ) -> Dword;
     fn GetLengthSid(p_sid: *mut c_void) -> Dword;
     fn SetTokenInformation(
         token_handle: Handle,
@@ -283,17 +390,377 @@ unsafe impl Send for RawHandleGuard {}
 // SAFETY: Methods called through `&RawHandleGuard` only invoke thread-safe kernel wait/terminate APIs.
 unsafe impl Sync for RawHandleGuard {}
 
-struct SidLocalAllocGuard(*mut c_void);
+struct LocalAllocGuard(*mut c_void);
 
-impl Drop for SidLocalAllocGuard {
+impl Drop for LocalAllocGuard {
     fn drop(&mut self) {
         if !self.0.is_null() {
-            // SAFETY: `self.0` was returned by `ConvertStringSidToSidW`, which allocates via `LocalAlloc`.
+            // SAFETY: `self.0` was allocated by a Win32 API that documents cleanup with `LocalFree`.
             unsafe {
                 LocalFree(self.0);
             }
         }
     }
+}
+
+struct WinStaGuard(Handle);
+
+impl Drop for WinStaGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `self.0` is an owned `HWINSTA` opened via `CreateWindowStationW`.
+            unsafe {
+                CloseWindowStation(self.0);
+            }
+        }
+    }
+}
+
+// SAFETY: `HWINSTA` is a process-wide kernel user-object handle safe to hold/close once at rest.
+unsafe impl Send for WinStaGuard {}
+// SAFETY: Immutable `&WinStaGuard` only retains handle liveness for the process lifetime.
+unsafe impl Sync for WinStaGuard {}
+
+struct DesktopGuard(Handle);
+
+impl Drop for DesktopGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `self.0` is an owned `HDESK` created via `CreateDesktopW`.
+            unsafe {
+                CloseDesktop(self.0);
+            }
+        }
+    }
+}
+
+// SAFETY: `HDESK` is a kernel desktop handle kept alive across worker threads until process exit.
+unsafe impl Send for DesktopGuard {}
+// SAFETY: Immutable `&DesktopGuard` only retains handle liveness for the process lifetime.
+unsafe impl Sync for DesktopGuard {}
+
+struct RestoreWindowStationGuard(Handle);
+
+impl Drop for RestoreWindowStationGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `self.0` came from `GetProcessWindowStation()` and remains open by OS reference.
+            unsafe {
+                SetProcessWindowStation(self.0);
+            }
+        }
+    }
+}
+
+struct SandboxDesktop {
+    _winsta: Option<WinStaGuard>,
+    _desktop: DesktopGuard,
+    desktop_name_wide: Vec<u16>,
+}
+
+static SANDBOX_DESKTOP: OnceLock<Option<SandboxDesktop>> = OnceLock::new();
+
+fn wide_z_to_string(ptr: *const u16) -> String {
+    if ptr.is_null() {
+        return String::new();
+    }
+    let mut len = 0usize;
+    // SAFETY: Win32 NUL-terminated UTF-16 output strings remain valid until freed via `LocalFree`.
+    unsafe {
+        while *ptr.add(len) != 0 {
+            len += 1;
+        }
+        String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len))
+    }
+}
+
+fn current_user_sid() -> Option<(Vec<u64>, String)> {
+    let mut cur_token_raw: Handle = std::ptr::null_mut();
+    // SAFETY: `GetCurrentProcess()` returns a pseudo-handle; `cur_token_raw` receives an owned token handle.
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut cur_token_raw) } == 0 {
+        return None;
+    }
+    let cur_token = RawHandleGuard::new(cur_token_raw)?;
+
+    let mut needed: Dword = 0;
+    // SAFETY: First query with null buffer asks for required `TOKEN_USER` byte length.
+    unsafe {
+        GetTokenInformation(cur_token.as_raw(), TOKEN_USER, std::ptr::null_mut(), 0, &mut needed);
+    }
+    let min_bytes = std::mem::size_of::<TokenUser>();
+    if (needed as usize) < min_bytes {
+        return None;
+    }
+    let words = (needed as usize).div_ceil(std::mem::size_of::<u64>());
+    let mut buf = vec![0u64; words];
+    let mut returned: Dword = 0;
+    // SAFETY: `buf` is 8-byte aligned and sized at least `needed` bytes.
+    let ok = unsafe {
+        GetTokenInformation(
+            cur_token.as_raw(),
+            TOKEN_USER,
+            buf.as_mut_ptr().cast(),
+            needed,
+            &mut returned,
+        )
+    };
+    if ok == 0 || (returned as usize) < min_bytes {
+        return None;
+    }
+    // SAFETY: Buffer starts with initialized `TokenUser` pointing into the same backing buffer.
+    let user_sid_ptr = unsafe { (*(buf.as_ptr().cast::<TokenUser>())).user.sid };
+    if user_sid_ptr.is_null() {
+        return None;
+    }
+    let mut sid_w: *mut u16 = std::ptr::null_mut();
+    // SAFETY: `user_sid_ptr` points inside `buf`; `sid_w` receives a `LocalAlloc` UTF-16 string.
+    if unsafe { ConvertSidToStringSidW(user_sid_ptr, &mut sid_w) } == 0 || sid_w.is_null() {
+        return None;
+    }
+    let _guard = LocalAllocGuard(sid_w.cast());
+    let sid_str = wide_z_to_string(sid_w);
+    if !sid_str.starts_with("S-") {
+        return None;
+    }
+    Some((buf, sid_str))
+}
+
+fn sddl_to_security_descriptor(sddl: &str) -> Option<LocalAllocGuard> {
+    let sddl_w = to_wide_null(OsStr::new(sddl));
+    let mut sd: *mut c_void = std::ptr::null_mut();
+    // SAFETY: `sddl_w` is NUL-terminated UTF-16 and `sd` receives a `LocalAlloc` security descriptor.
+    let ok = unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl_w.as_ptr(),
+            SDDL_REVISION_1,
+            &mut sd,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 || sd.is_null() {
+        None
+    } else {
+        Some(LocalAllocGuard(sd))
+    }
+}
+
+fn query_user_object_name(handle: Handle) -> Option<String> {
+    if handle.is_null() {
+        return None;
+    }
+    let mut buf = vec![0u16; 128];
+    let mut needed: Dword = 0;
+    // SAFETY: `buf` provides `(buf.len() * 2)` writable bytes for `GetUserObjectInformationW(UOI_NAME)`.
+    let mut ok = unsafe {
+        GetUserObjectInformationW(
+            handle,
+            UOI_NAME,
+            buf.as_mut_ptr().cast(),
+            (buf.len() * std::mem::size_of::<u16>()) as Dword,
+            &mut needed,
+        )
+    };
+    if ok == 0 && (needed as usize) > buf.len() * std::mem::size_of::<u16>() {
+        buf.resize((needed as usize).div_ceil(std::mem::size_of::<u16>()), 0);
+        // SAFETY: Resized `buf` holds at least `needed` bytes.
+        ok = unsafe {
+            GetUserObjectInformationW(
+                handle,
+                UOI_NAME,
+                buf.as_mut_ptr().cast(),
+                (buf.len() * std::mem::size_of::<u16>()) as Dword,
+                &mut needed,
+            )
+        };
+    }
+    if ok == 0 {
+        return None;
+    }
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    let name = String::from_utf16_lossy(&buf[..len]);
+    if name.is_empty() {
+        None
+    } else {
+        Some(name)
+    }
+}
+
+fn grant_winsta_access_for_sid(winsta: Handle, user_sid_ptr: *mut c_void) {
+    let mut old_dacl: *mut c_void = std::ptr::null_mut();
+    let mut psd: *mut c_void = std::ptr::null_mut();
+    // SAFETY: `winsta` is a valid `HWINSTA`; `psd` receives `LocalAlloc` storage owning `old_dacl`.
+    let rc = unsafe {
+        GetSecurityInfo(
+            winsta,
+            SE_WINDOW_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut old_dacl,
+            std::ptr::null_mut(),
+            &mut psd,
+        )
+    };
+    if rc != 0 {
+        return;
+    }
+    let _psd_guard = LocalAllocGuard(psd);
+
+    let ea = ExplicitAccessW {
+        grf_access_permissions: WINSTA_ALL_ACCESS_MASK,
+        grf_access_mode: GRANT_ACCESS,
+        grf_inheritance: SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+        trustee: TrusteeW {
+            p_multiple_trustee: std::ptr::null_mut(),
+            multiple_trustee_operation: 0,
+            trustee_form: TRUSTEE_IS_SID,
+            trustee_type: TRUSTEE_IS_USER,
+            ptstr_name: user_sid_ptr.cast(),
+        },
+    };
+    let mut new_dacl: *mut c_void = std::ptr::null_mut();
+    // SAFETY: `ea` and `user_sid_ptr` remain valid during `SetEntriesInAclW`; `new_dacl` uses `LocalAlloc`.
+    if unsafe { SetEntriesInAclW(1, &ea, old_dacl, &mut new_dacl) } != 0 || new_dacl.is_null() {
+        return;
+    }
+    let _acl_guard = LocalAllocGuard(new_dacl);
+    // SAFETY: `winsta` and `new_dacl` remain valid for the synchronous `SetSecurityInfo` call.
+    unsafe {
+        SetSecurityInfo(
+            winsta,
+            SE_WINDOW_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            new_dacl,
+            std::ptr::null_mut(),
+        );
+    }
+}
+
+/// Allocates a private low-integrity desktop inside an isolated service WindowStation (falling back
+/// to a private low-integrity desktop on the current WindowStation if switching fails) so
+/// `CreateRestrictedToken(..., LUA_TOKEN)` and `Low` integrity children initializing `user32.dll`
+/// (e.g. `powershell.exe`) never hit `0xC0000142` (`STATUS_DLL_INIT_FAILED`) on `BA`-only CI desktops
+/// or Medium-labeled sandbox desktops.
+fn sandbox_desktop_wide() -> Option<&'static [u16]> {
+    SANDBOX_DESKTOP
+        .get_or_init(|| {
+            let (token_user_buf, user_sid_str) = current_user_sid()?;
+            // SAFETY: `token_user_buf` was populated and validated in `current_user_sid()`.
+            let user_sid_ptr = unsafe { (*(token_user_buf.as_ptr().cast::<TokenUser>())).user.sid };
+
+            // SAFETY: Process-wide current WindowStation handle is valid and must NOT be closed.
+            let orig_ws = unsafe { GetProcessWindowStation() };
+            if orig_ws.is_null() {
+                return None;
+            }
+
+            let ws_sddl = format!(
+                "D:(A;OICIIO;GAGXGWGR;;;{user_sid_str})(A;NP;0xf037f;;;{user_sid_str})(A;OICIIO;GAGXGWGR;;;SY)(A;NP;0xf037f;;;SY)"
+            );
+            let dk_sddl = format!(
+                "D:(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;{user_sid_str})(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;SY)S:(ML;;NW;;;LW)"
+            );
+            let ws_sd = sddl_to_security_descriptor(&ws_sddl)?;
+            let dk_sd = sddl_to_security_descriptor(&dk_sddl)?;
+
+            let dk_name = format!("mehh_sandbox_{}", std::process::id());
+            let dk_name_w = to_wide_null(OsStr::new(&dk_name));
+
+            let mut ws_sa = SecurityAttributes {
+                n_length: std::mem::size_of::<SecurityAttributes>() as Dword,
+                lp_security_descriptor: ws_sd.0,
+                b_inherit_handle: 0,
+            };
+            let mut dk_sa = SecurityAttributes {
+                n_length: std::mem::size_of::<SecurityAttributes>() as Dword,
+                lp_security_descriptor: dk_sd.0,
+                b_inherit_handle: 0,
+            };
+
+            // SAFETY: Clear stale `LastError` before probing `CreateWindowStationW(NULL, ...)` so we
+            // can detect `ERROR_ALREADY_EXISTS` on pre-existing `Service-0x0-<LUID>$`.
+            unsafe { SetLastError(0) };
+            let mut ws_raw = unsafe {
+                CreateWindowStationW(std::ptr::null(), 0, WINSTA_ALL_ACCESS_MASK, &mut ws_sa)
+            };
+            let mut create_ws_err = unsafe { GetLastError() };
+            if ws_raw.is_null() {
+                // SAFETY: Retry without `WRITE_DAC` when non-elevated callers open a pre-existing service WinSta.
+                unsafe { SetLastError(0) };
+                ws_raw = unsafe {
+                    CreateWindowStationW(
+                        std::ptr::null(),
+                        0,
+                        WINSTA_NO_WRITE_DAC_ACCESS_MASK,
+                        &mut ws_sa,
+                    )
+                };
+                create_ws_err = unsafe { GetLastError() };
+            }
+
+            if !ws_raw.is_null() {
+                let ws_guard = WinStaGuard(ws_raw);
+                if let Some(ws_name) = query_user_object_name(ws_guard.0) {
+                    if create_ws_err == ERROR_ALREADY_EXISTS
+                        && !ws_name.eq_ignore_ascii_case("WinSta0")
+                    {
+                        grant_winsta_access_for_sid(ws_guard.0, user_sid_ptr);
+                    }
+                    // SAFETY: Briefly switch process WindowStation only to create our private desktop,
+                    // immediately restoring `orig_ws` via `RestoreWindowStationGuard`.
+                    if unsafe { SetProcessWindowStation(ws_guard.0) } != 0 {
+                        let restore = RestoreWindowStationGuard(orig_ws);
+                        // SAFETY: `dk_name_w` and `dk_sa` remain valid for synchronous `CreateDesktopW`.
+                        let dk_raw = unsafe {
+                            CreateDesktopW(
+                                dk_name_w.as_ptr(),
+                                std::ptr::null(),
+                                std::ptr::null_mut(),
+                                0,
+                                DESKTOP_ALL_ACCESS_MASK,
+                                &mut dk_sa,
+                            )
+                        };
+                        drop(restore);
+                        if !dk_raw.is_null() {
+                            let full_name = format!("{ws_name}\\{dk_name}");
+                            return Some(SandboxDesktop {
+                                _winsta: Some(ws_guard),
+                                _desktop: DesktopGuard(dk_raw),
+                                desktop_name_wide: to_wide_null(OsStr::new(&full_name)),
+                            });
+                        }
+                    }
+                }
+            }
+
+            // Tier 2 fallback: create a private Low-integrity desktop on `orig_ws` without switching WinSta.
+            let orig_name = query_user_object_name(orig_ws)?;
+            // SAFETY: `dk_name_w` and `dk_sa` remain valid on caller's existing WindowStation.
+            let dk_raw = unsafe {
+                CreateDesktopW(
+                    dk_name_w.as_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    0,
+                    DESKTOP_ALL_ACCESS_MASK,
+                    &mut dk_sa,
+                )
+            };
+            if dk_raw.is_null() {
+                return None;
+            }
+            let full_name = format!("{orig_name}\\{dk_name}");
+            Some(SandboxDesktop {
+                _winsta: None,
+                _desktop: DesktopGuard(dk_raw),
+                desktop_name_wide: to_wide_null(OsStr::new(&full_name)),
+            })
+        })
+        .as_ref()
+        .map(|sb| sb.desktop_name_wide.as_slice())
 }
 
 /// Resource and UI restrictions applied to Windows sandboxed children via Job Objects.
@@ -715,7 +1182,7 @@ fn make_restricted_token(low_integrity: bool) -> Result<(RawHandleGuard, bool), 
                 std::io::Error::last_os_error()
             )));
         }
-        let _sid_guard = SidLocalAllocGuard(sid_ptr);
+        let _sid_guard = LocalAllocGuard(sid_ptr);
         // SAFETY: `sid_ptr` was validated by `ConvertStringSidToSidW`.
         let sid_len = unsafe { GetLengthSid(sid_ptr) };
         let header_len = std::mem::size_of::<TokenMandatoryLabel>();
@@ -908,20 +1375,9 @@ fn open_nul_stdin() -> Result<RawHandleGuard, SandboxError> {
     })
 }
 
-fn is_powershell_program(program: &OsStr) -> bool {
-    Path::new(program)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|name| {
-            name.eq_ignore_ascii_case("powershell.exe")
-                || name.eq_ignore_ascii_case("powershell")
-                || name.eq_ignore_ascii_case("pwsh.exe")
-                || name.eq_ignore_ascii_case("pwsh")
-        })
-}
-
 /// Spawns a child process on Windows inside a restricted token (`DISABLE_MAX_PRIVILEGES | LUA_TOKEN`),
-/// optional Low Integrity level for `ReadOnly`, and a hardened Job Object (`KILL_ON_JOB_CLOSE`).
+/// Low Integrity level (`S-1-16-4096`) for `ReadOnly`, an isolated low-integrity sandbox desktop,
+/// and a hardened Job Object (`KILL_ON_JOB_CLOSE`).
 pub fn spawn_windows_sandboxed(
     program: &OsStr,
     args: &[OsString],
@@ -945,8 +1401,7 @@ pub fn spawn_windows_sandboxed(
     validate_no_nul("working directory", prepared.cwd().as_os_str())?;
     let effective_cwd = strip_verbatim_cwd(prepared.cwd());
 
-    let want_low_integrity =
-        plan.policy == SandboxPolicy::ReadOnly && !is_powershell_program(program);
+    let want_low_integrity = plan.policy == SandboxPolicy::ReadOnly;
     let (token, applied_low) = make_restricted_token(want_low_integrity)?;
     let job = create_hardened_job(options.limits)?;
 
@@ -965,6 +1420,7 @@ pub fn spawn_windows_sandboxed(
     };
     let env_block = build_unicode_env_block(&plan.extra_env, &options.explicit_env)?;
     let cwd_w = to_wide_null(effective_cwd.as_os_str());
+    let mut desktop_w: Option<Vec<u16>> = sandbox_desktop_wide().map(|slice| slice.to_vec());
 
     let mut inherit_handles = Vec::with_capacity(3);
     for h in [
@@ -981,6 +1437,9 @@ pub fn spawn_windows_sandboxed(
     // SAFETY: `StartupInfoW` and `ProcessInformation` are C-layout structs zeroed before populating.
     let mut si: StartupInfoW = unsafe { std::mem::zeroed() };
     si.cb = std::mem::size_of::<StartupInfoExW>() as Dword;
+    si.lp_desktop = desktop_w
+        .as_mut()
+        .map_or(std::ptr::null_mut(), |buf| buf.as_mut_ptr());
     si.dw_flags = STARTF_USESTDHANDLES;
     si.h_std_input = stdin_child_guard.as_raw();
     si.h_std_output = stdout_write.as_raw();
@@ -996,7 +1455,7 @@ pub fn spawn_windows_sandboxed(
 
     let flags =
         CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT;
-    // SAFETY: All pointers (`token`, `cmd_line`, `env_block`, `cwd_w`, `si_ex`, `attr_list`,
+    // SAFETY: All pointers (`token`, `cmd_line`, `desktop_w`, `env_block`, `cwd_w`, `si_ex`, `attr_list`,
     // `inherit_handles`, `pi`) remain valid and properly terminated for the synchronous Win32 call.
     let ok = unsafe {
         CreateProcessAsUserW(
@@ -1013,6 +1472,7 @@ pub fn spawn_windows_sandboxed(
             &mut pi,
         )
     };
+    drop(desktop_w);
     drop(attr_list);
     drop(inherit_handles);
     if ok == 0 {
@@ -1053,8 +1513,6 @@ pub fn spawn_windows_sandboxed(
 
     let limitation = if applied_low {
         "Windows restricted token (LUA + Low Integrity) + Job Object; write/network boundaries beyond MIC depend on host proxy/ACLs"
-    } else if plan.policy == SandboxPolicy::ReadOnly {
-        "Windows restricted token (LUA) + Job Object active; Low Integrity skipped for PowerShell CLR compatibility"
     } else {
         "Windows restricted token (LUA) + Job Object active; full FS/net namespaces require Linux/macOS"
     };
@@ -1068,4 +1526,27 @@ pub fn spawn_windows_sandboxed(
         pid: pi.dw_process_id,
         status: SandboxStatus::partial("windows-restricted-token", limitation),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sandbox_desktop_isolates_child_without_mutating_caller_window_station() {
+        let before_ws = unsafe { GetProcessWindowStation() };
+        let desktop_w = sandbox_desktop_wide().expect("sandbox desktop should initialize");
+        let after_ws = unsafe { GetProcessWindowStation() };
+        assert_eq!(
+            before_ws, after_ws,
+            "caller process WindowStation must be restored after initializing sandbox desktop"
+        );
+        let len = desktop_w.iter().position(|&c| c == 0).unwrap_or(desktop_w.len());
+        let name = String::from_utf16_lossy(&desktop_w[..len]);
+        let expected_suffix = format!("\\mehh_sandbox_{}", std::process::id());
+        assert!(
+            name.ends_with(&expected_suffix),
+            "expected isolated desktop ending with {expected_suffix}, got {name}"
+        );
+    }
 }

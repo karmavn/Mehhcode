@@ -1217,6 +1217,62 @@ mod tests {
         assert_ne!(ro_code, 0, "Low integrity write must fail; stderr={ro_err}");
         assert!(!target_file.exists(), "file must not be created under ReadOnly MIC");
 
+        // ReadOnly PowerShell also enforces Low Integrity cleanly via the isolated low-integrity desktop.
+        let mut ps_ro_read = backend::windows::spawn_windows_sandboxed(
+            OsStr::new("powershell.exe"),
+            &[
+                OsString::from("-NoProfile"),
+                OsString::from("-NonInteractive"),
+                OsString::from("-Command"),
+                OsString::from("Write-Output 'ps-ro-ok'"),
+            ],
+            &ro_plan,
+            &ro_prep,
+            backend::windows::WindowsSpawnOptions::default(),
+        )
+        .expect("ReadOnly powershell.exe spawn must succeed");
+        let mut ps_ro_out = String::new();
+        ps_ro_read
+            .take_stdout()
+            .unwrap()
+            .read_to_string(&mut ps_ro_out)
+            .unwrap();
+        assert_eq!(ps_ro_read.wait_blocking().unwrap(), 0);
+        assert!(ps_ro_out.contains("ps-ro-ok"), "ps_ro_out={ps_ro_out}");
+
+        let ps_target = dir.join("blocked_ps_write.txt");
+        let mut ps_ro_write = backend::windows::spawn_windows_sandboxed(
+            OsStr::new("powershell.exe"),
+            &[
+                OsString::from("-NoProfile"),
+                OsString::from("-NonInteractive"),
+                OsString::from("-Command"),
+                OsString::from(format!(
+                    "Set-Content -LiteralPath '{}' -Value 'nope'",
+                    ps_target.display()
+                )),
+            ],
+            &ro_plan,
+            &ro_prep,
+            backend::windows::WindowsSpawnOptions::default(),
+        )
+        .expect("ReadOnly powershell.exe write-test spawn must succeed");
+        let mut ps_ro_err = String::new();
+        ps_ro_write
+            .take_stderr()
+            .unwrap()
+            .read_to_string(&mut ps_ro_err)
+            .unwrap();
+        let ps_ro_write_code = ps_ro_write.wait_blocking().unwrap();
+        assert_ne!(
+            ps_ro_write_code, 0,
+            "Low integrity PowerShell write must fail; stderr={ps_ro_err}"
+        );
+        assert!(
+            !ps_target.exists(),
+            "PowerShell file must not be created under ReadOnly MIC"
+        );
+
         // Strict mode must fail closed on Windows.
         let mut strict_plan = SandboxPlan::new(SandboxPolicy::WorkspaceWrite, dir.clone());
         strict_plan.strict = true;

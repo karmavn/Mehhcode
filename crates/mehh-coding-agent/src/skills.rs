@@ -94,24 +94,19 @@ pub(crate) fn read_bounded_utf8_file(path: &Path, max_bytes: usize) -> Option<St
 /// Returns true for symlinks and other reparse points (e.g. Windows junctions).
 /// Following them would let a link cycle recurse forever, so they are skipped.
 fn is_link_entry(path: &Path) -> bool {
-    match std::fs::symlink_metadata(path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                return true;
-            }
-            #[cfg(windows)]
-            {
-                use std::os::windows::fs::MetadataExt;
-                const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-                meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
-            }
-            #[cfg(not(windows))]
-            {
-                false
-            }
-        }
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
         // Fail closed: never follow an entry we cannot inspect.
-        Err(_) => true,
+        return true;
+    };
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        meta.file_type().is_symlink() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0)
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
     }
 }
 
