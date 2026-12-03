@@ -1921,12 +1921,18 @@ mod tests {
         let (program, args) = if cfg!(windows) {
             (
                 "cmd.exe",
-                vec!["/C".to_string(), "echo __ENV_DUMP__ 1>&2 & set 1>&2".to_string()],
+                vec![
+                    "/C".to_string(),
+                    "echo __ENV_DUMP__ 1>&2 & set 1>&2 & echo __ENV_END__ 1>&2".to_string(),
+                ],
             )
         } else {
             (
                 "/bin/sh",
-                vec!["-c".to_string(), "echo __ENV_DUMP__ >&2; env >&2".to_string()],
+                vec![
+                    "-c".to_string(),
+                    "echo __ENV_DUMP__ >&2; env >&2; echo __ENV_END__ >&2".to_string(),
+                ],
             )
         };
 
@@ -1934,7 +1940,7 @@ mod tests {
         let dump = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 let tail = transport.stderr_tail().await;
-                if tail.contains("__ENV_DUMP__") {
+                if tail.contains("__ENV_DUMP__") && tail.contains("__ENV_END__") {
                     return tail;
                 }
                 tokio::time::sleep(Duration::from_millis(20)).await;
@@ -2635,11 +2641,32 @@ mod tests {
         let notif = crate::jsonrpc::JsonRpcNotification::new("ping", None);
         tr.send(JsonRpcMessage::Notification(notif)).await.unwrap();
 
-        let received = tokio::time::timeout(Duration::from_secs(8), tr.recv())
-            .await
-            .expect("timed out waiting for sandboxed stdio echo")
-            .expect("expected Some message")
-            .expect("expected valid JSON-RPC message");
+        let received = match tokio::time::timeout(Duration::from_secs(8), tr.recv()).await {
+            Ok(Some(Ok(msg))) => msg,
+            other => {
+                let stderr = tr.stderr_tail().await;
+                #[cfg(windows)]
+                let exit_status = {
+                    let sb = tr.sandboxed_child.lock().ok().and_then(|g| g.clone());
+                    if let Some(child) = sb {
+                        tokio::time::timeout(
+                            Duration::from_millis(500),
+                            tokio::task::spawn_blocking(move || child.wait_blocking()),
+                        )
+                        .await
+                        .ok()
+                        .and_then(|r| r.ok())
+                    } else {
+                        None
+                    }
+                };
+                #[cfg(not(windows))]
+                let exit_status: Option<Result<u32, mehh_sandbox::SandboxError>> = None;
+                panic!(
+                    "expected valid JSON-RPC message from sandboxed stdio child, got {other:?}; stderr={stderr:?}; exit_status={exit_status:?}"
+                );
+            }
+        };
         assert!(matches!(received, JsonRpcMessage::Notification(_)));
         tr.close().await.unwrap();
     }

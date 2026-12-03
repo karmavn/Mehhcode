@@ -2654,11 +2654,15 @@ mod tests {
         // 2. Slow token refresh on loopback server A must NOT block unrelated store.set on server B.
         let slow_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let slow_port = slow_listener.local_addr().unwrap().port();
+        let (req_seen_tx, req_seen_rx) = tokio::sync::oneshot::channel::<()>();
+        let allow_reply = Arc::new(tokio::sync::Notify::new());
+        let allow_reply_srv = allow_reply.clone();
         let slow_srv = tokio::spawn(async move {
             if let Ok((mut s, _)) = slow_listener.accept().await {
                 let mut b = [0u8; 1024];
                 let _ = s.read(&mut b).await;
-                tokio::time::sleep(Duration::from_millis(600)).await;
+                let _ = req_seen_tx.send(());
+                allow_reply_srv.notified().await;
                 let body = r#"{"access_token":"ok2","expires_in":3600}"#;
                 let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
                 let _ = s.write_all(resp.as_bytes()).await;
@@ -2698,9 +2702,12 @@ mod tests {
             let p = local_provider.clone();
             async move { p.bearer_token().await }
         });
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        tokio::time::timeout(Duration::from_secs(5), req_seen_rx)
+            .await
+            .expect("refresh request must reach mock server")
+            .unwrap();
         let unrelated_write = tokio::time::timeout(
-            Duration::from_millis(250),
+            Duration::from_secs(2),
             store.set(
                 "unrelated",
                 "https://other.example/mcp",
@@ -2718,7 +2725,10 @@ mod tests {
             unrelated_write.is_ok(),
             "slow HTTP refresh must not hold global mcp-auth.json.lock across network I/O"
         );
-        let _ = refresh_task.await;
+        unrelated_write.unwrap().unwrap();
+        allow_reply.notify_one();
+        let refreshed = refresh_task.await.unwrap().unwrap();
+        assert_eq!(refreshed.as_deref(), Some("ok2"));
         slow_srv.abort();
 
         // 3. Idle open speculative preconnect must NOT stall run_loopback_callback for 5s.

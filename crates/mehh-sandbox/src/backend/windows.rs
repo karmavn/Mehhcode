@@ -1496,10 +1496,13 @@ fn create_hardened_job(limits: WindowsSandboxLimits) -> Result<RawHandleGuard, S
     Ok(job)
 }
 
-fn create_inheritable_pipe() -> Result<(StdOwnedHandle, RawHandleGuard), SandboxError> {
+fn create_inheritable_pipe(
+    child_is_read_end: bool,
+    sd_ptr: *mut c_void,
+) -> Result<(RawHandleGuard, StdOwnedHandle), SandboxError> {
     let mut sa = SecurityAttributes {
         n_length: std::mem::size_of::<SecurityAttributes>() as Dword,
-        lp_security_descriptor: std::ptr::null_mut(),
+        lp_security_descriptor: sd_ptr,
         b_inherit_handle: 1,
     };
     let mut read_h: Handle = std::ptr::null_mut();
@@ -1511,60 +1514,33 @@ fn create_inheritable_pipe() -> Result<(StdOwnedHandle, RawHandleGuard), Sandbox
             std::io::Error::last_os_error()
         )));
     }
-    let write_guard =
-        RawHandleGuard::new(write_h).ok_or_else(|| SandboxError::new("CreatePipe write null"))?;
-    // Parent read end must NOT be inherited by child so EOF triggers immediately when child exits.
-    // SAFETY: `read_h` is a valid pipe handle owned until wrapped below.
-    if unsafe { SetHandleInformation(read_h, HANDLE_FLAG_INHERIT, 0) } == 0 {
-        // SAFETY: Close leaked `read_h` before returning error; `write_guard` drops automatically.
-        unsafe { CloseHandle(read_h) };
+    let (child_h, parent_h) = if child_is_read_end {
+        (read_h, write_h)
+    } else {
+        (write_h, read_h)
+    };
+    let child_guard =
+        RawHandleGuard::new(child_h).ok_or_else(|| SandboxError::new("CreatePipe child handle null"))?;
+    // Parent pipe end must NOT be inherited by child so EOF triggers immediately when either side closes.
+    // SAFETY: `parent_h` is a valid pipe handle owned until wrapped below.
+    if unsafe { SetHandleInformation(parent_h, HANDLE_FLAG_INHERIT, 0) } == 0 {
+        // SAFETY: Close leaked `parent_h` before returning error; `child_guard` drops automatically.
+        unsafe { CloseHandle(parent_h) };
         return Err(SandboxError::new(format!(
             "SetHandleInformation failed: {}",
             std::io::Error::last_os_error()
         )));
     }
-    // SAFETY: `read_h` is a newly created OS handle with unique ownership.
-    let read_owned = unsafe { StdOwnedHandle::from_raw_handle(read_h.cast()) };
-    Ok((read_owned, write_guard))
+    // SAFETY: `parent_h` is a newly created OS handle with unique ownership.
+    let parent_owned = unsafe { StdOwnedHandle::from_raw_handle(parent_h.cast()) };
+    Ok((child_guard, parent_owned))
 }
 
-fn create_inheritable_stdin_pipe() -> Result<(RawHandleGuard, StdOwnedHandle), SandboxError> {
-    let mut sa = SecurityAttributes {
-        n_length: std::mem::size_of::<SecurityAttributes>() as Dword,
-        lp_security_descriptor: std::ptr::null_mut(),
-        b_inherit_handle: 1,
-    };
-    let mut read_h: Handle = std::ptr::null_mut();
-    let mut write_h: Handle = std::ptr::null_mut();
-    // SAFETY: `sa`, `read_h`, and `write_h` are valid aligned pointers.
-    if unsafe { CreatePipe(&mut read_h, &mut write_h, &mut sa, 0) } == 0 {
-        return Err(SandboxError::new(format!(
-            "CreatePipe(stdin) failed: {}",
-            std::io::Error::last_os_error()
-        )));
-    }
-    let read_guard =
-        RawHandleGuard::new(read_h).ok_or_else(|| SandboxError::new("CreatePipe read null"))?;
-    // Parent write end must NOT be inherited by child.
-    // SAFETY: `write_h` is a valid pipe handle owned until wrapped below.
-    if unsafe { SetHandleInformation(write_h, HANDLE_FLAG_INHERIT, 0) } == 0 {
-        // SAFETY: Close leaked `write_h` before returning error; `read_guard` drops automatically.
-        unsafe { CloseHandle(write_h) };
-        return Err(SandboxError::new(format!(
-            "SetHandleInformation(stdin) failed: {}",
-            std::io::Error::last_os_error()
-        )));
-    }
-    // SAFETY: `write_h` is a newly created OS handle with unique ownership.
-    let write_owned = unsafe { StdOwnedHandle::from_raw_handle(write_h.cast()) };
-    Ok((read_guard, write_owned))
-}
-
-fn open_nul_stdin() -> Result<RawHandleGuard, SandboxError> {
+fn open_nul_stdin(sd_ptr: *mut c_void) -> Result<RawHandleGuard, SandboxError> {
     let nul_w = to_wide_null(OsStr::new("NUL"));
     let mut sa = SecurityAttributes {
         n_length: std::mem::size_of::<SecurityAttributes>() as Dword,
-        lp_security_descriptor: std::ptr::null_mut(),
+        lp_security_descriptor: sd_ptr,
         b_inherit_handle: 1,
     };
     // SAFETY: `nul_w` is NUL-terminated UTF-16 and `sa` points to a valid stack struct.
@@ -1617,14 +1593,20 @@ pub fn spawn_windows_sandboxed(
     let (token, applied_low) = make_restricted_token(want_low_integrity)?;
     let job = create_hardened_job(options.limits)?;
 
-    let (stdout_read, stdout_write) = create_inheritable_pipe()?;
-    let (stderr_read, stderr_write) = create_inheritable_pipe()?;
+    let pipe_sd = current_user_sid().and_then(|(_, user_sid_str)| {
+        sddl_to_security_descriptor(&format!("D:(A;;GA;;;{user_sid_str})(A;;GA;;;SY)"))
+    });
+    let pipe_sd_ptr = pipe_sd.as_ref().map_or(std::ptr::null_mut(), |g| g.0);
+    let (stdout_write, stdout_read) = create_inheritable_pipe(false, pipe_sd_ptr)?;
+    let (stderr_read_write, stderr_read) = create_inheritable_pipe(false, pipe_sd_ptr)?;
     let (stdin_child_guard, stdin_parent_opt) = if options.stdin_pipe {
-        let (r, w) = create_inheritable_stdin_pipe()?;
+        let (r, w) = create_inheritable_pipe(true, pipe_sd_ptr)?;
         (r, Some(std::fs::File::from(w)))
     } else {
-        (open_nul_stdin()?, None)
+        (open_nul_stdin(pipe_sd_ptr)?, None)
     };
+    let stderr_write = stderr_read_write;
+    drop(pipe_sd);
 
     let mut cmd_line = match options.raw_command_line {
         Some(ref raw) => to_wide_null(OsStr::new(raw)),
