@@ -141,6 +141,49 @@ fn is_non_compound_path_prefix(prefix: &str) -> bool {
     looks_like_path && !has_shell_operator
 }
 
+fn expand_absolute_rule_path(trimmed: &str) -> String {
+    let glob_idx = trimmed.char_indices().find_map(|(idx, ch)| {
+        (matches!(ch, '*' | '?' | '[' | '{') || (cfg!(not(windows)) && ch == '\\')).then_some(idx)
+    });
+    let (prefix, suffix) = match glob_idx {
+        Some(idx) => {
+            let static_part = &trimmed[..idx];
+            match static_part.rfind(|ch| ch == '/' || (cfg!(windows) && ch == '\\')) {
+                Some(sep_idx) => (&trimmed[..sep_idx], &trimmed[sep_idx..]),
+                None => ("", trimmed),
+            }
+        }
+        None => (trimmed, ""),
+    };
+
+    if !prefix.is_empty() && Path::new(prefix).is_absolute() {
+        let canon = mehh_tools::core::context::canonicalize_lossy(Path::new(prefix));
+        let canon_str = crate::settings::strip_windows_verbatim_prefix(&canon.to_string_lossy())
+            .into_owned();
+        let canon_norm = if cfg!(windows) {
+            canon_str.replace('\\', "/")
+        } else {
+            canon_str
+        };
+        let suffix_norm = if cfg!(windows) {
+            suffix.replace('\\', "/")
+        } else {
+            suffix.to_string()
+        };
+        if canon_norm.ends_with('/') && suffix_norm.starts_with('/') {
+            return format!("{}{}", canon_norm.trim_end_matches('/'), suffix_norm);
+        }
+        return format!("{canon_norm}{suffix_norm}");
+    }
+
+    let stripped = crate::settings::strip_windows_verbatim_prefix(trimmed);
+    if cfg!(windows) {
+        stripped.replace('\\', "/")
+    } else {
+        stripped.into_owned()
+    }
+}
+
 fn expand_rule_path_for_eval(raw: &str, cwd: &Path) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -177,6 +220,9 @@ fn expand_rule_path_for_eval(raw: &str, cwd: &Path) -> Option<String> {
             crate::settings::strip_windows_verbatim_prefix(&joined.to_string_lossy())
                 .replace('\\', "/"),
         );
+    }
+    if Path::new(trimmed).is_absolute() {
+        return Some(expand_absolute_rule_path(trimmed));
     }
     Some(trimmed.to_string())
 }
@@ -1709,6 +1755,79 @@ mod tests {
         // Windows-style backslashes
         let ctx = make_ctx("edit", None, Some(r"src\sub\test.rs"));
         assert_eq!(store.evaluate(&ctx), Some(InspectionVerdict::Allow));
+    }
+
+    #[test]
+    fn absolute_path_glob_resolves_symlinked_prefix_without_relaxing_relative_globs() {
+        let dir = crate::TempTestDir::new("perm_abs_symlink_glob");
+        let real_etc = dir.path().join("real_etc");
+        let link_etc = dir.path().join("link_etc");
+        let ws = dir.path().join("ws");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&real_etc).unwrap();
+        std::fs::create_dir_all(ws.join("src")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(real_etc.join("passwd"), "root:x:0:0").unwrap();
+        std::fs::write(outside.join("secret.rs"), "fn secret() {}").unwrap();
+
+        let make_dir_link = |link: &Path, target: &Path| -> bool {
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(target, link).is_ok()
+            }
+            #[cfg(windows)]
+            {
+                std::process::Command::new("cmd")
+                    .args(["/C", "mklink", "/J"])
+                    .arg(link)
+                    .arg(target)
+                    .output()
+                    .is_ok_and(|o| o.status.success())
+            }
+        };
+        assert!(make_dir_link(&link_etc, &real_etc));
+        assert!(make_dir_link(&ws.join("src").join("escape"), &outside));
+
+        let link_glob = format!(
+            "{}/**",
+            crate::settings::strip_windows_verbatim_prefix(&link_etc.to_string_lossy())
+                .replace('\\', "/")
+        );
+        let store = PermissionStore::new(
+            vec![
+                PermissionRule {
+                    tool_name: "edit".to_string(),
+                    arg_prefix: None,
+                    path_glob: Some(link_glob),
+                    action: PermissionAction::NeverAllow,
+                },
+                PermissionRule {
+                    tool_name: "edit".to_string(),
+                    arg_prefix: None,
+                    path_glob: Some("src/**".to_string()),
+                    action: PermissionAction::AlwaysAllow,
+                },
+            ],
+            None,
+        );
+
+        for target in [link_etc.join("passwd"), real_etc.join("passwd")] {
+            let mut ctx = make_ctx("edit", None, Some(&target.to_string_lossy()));
+            ctx.cwd = ws.clone();
+            assert!(
+                matches!(store.evaluate(&ctx), Some(InspectionVerdict::Deny { .. })),
+                "symlinked absolute NeverAllow prefix must match target '{}'",
+                target.display()
+            );
+        }
+
+        let mut escaped = make_ctx("edit", None, Some("src/escape/secret.rs"));
+        escaped.cwd = ws;
+        assert_ne!(
+            store.evaluate(&escaped),
+            Some(InspectionVerdict::Allow),
+            "symlink inside relative AlwaysAllow glob must still be rejected"
+        );
     }
 
     #[test]

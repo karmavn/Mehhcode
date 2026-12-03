@@ -850,6 +850,49 @@ mod tests {
             "{profile}"
         );
         assert!(profile.contains("(allow signal (target self))"), "{profile}");
+        assert!(
+            profile.contains("(allow process-info* (target same-sandbox))"),
+            "{profile}"
+        );
+        assert!(
+            profile.contains("(allow file-read* (literal \"/\"))"),
+            "{profile}"
+        );
+        assert!(
+            profile.contains("(allow file-map-executable (subpath \"/System\")"),
+            "{profile}"
+        );
+        assert!(
+            !profile.contains("(allow file-write* (subpath"),
+            "ReadOnly Seatbelt must keep base writes disallowed: {profile}"
+        );
+        #[cfg(target_os = "macos")]
+        if std::path::Path::new("/usr/bin/sandbox-exec").exists() {
+            let inv = wrap(
+                &ro_plan,
+                "sh",
+                &["-c".to_string(), "echo seatbelt_exec_ok".to_string()],
+            )
+            .expect("wrap seatbelt smoke command");
+            let out = std::process::Command::new(&inv.program)
+                .args(&inv.args)
+                .current_dir(&dir)
+                .output()
+                .expect("spawn sandbox-exec smoke command");
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            if !out.status.success()
+                && stderr.contains("sandbox-exec: sandbox_apply: Operation not permitted")
+            {
+                let _ = std::fs::remove_dir_all(&dir);
+                return;
+            }
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success() && stdout.contains("seatbelt_exec_ok"),
+                "seatbelt sh execution failed: status={:?} stdout={stdout:?} stderr={stderr:?}",
+                out.status.code()
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

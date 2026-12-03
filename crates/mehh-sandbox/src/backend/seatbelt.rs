@@ -108,23 +108,37 @@ pub(crate) fn seatbelt_profile(plan: &SandboxPlan, prepared: &PreparedSandbox) -
          (allow sysctl-read)\n\
          (allow signal (target self))\n\
          (allow signal (target same-sandbox))\n\
+         (allow process-info* (target same-sandbox))\n\
          (allow mach-lookup \
            (global-name \"com.apple.system.opendirectoryd.libinfo\") \
+           (global-name \"com.apple.system.DirectoryService.libinfo_v1\") \
+           (global-name \"com.apple.system.opendirectoryd.membership\") \
+           (global-name \"com.apple.system.logger\") \
            (global-name \"com.apple.trustd\") \
            (global-name \"com.apple.trustd.agent\") \
            (global-name \"com.apple.mDNSResponder\") \
            (global-name \"com.apple.SystemConfiguration.DNSConfiguration\"))\n\
          (allow file-read-metadata)\n\
+         (allow file-read* (literal \"/\"))\n\
          (allow file-read* (literal \"/tmp\") (literal \"/etc\") (literal \"/var\"))\n\
          (allow file-read* (subpath \"/private/var/select\") \
            (literal \"/private/var/db/xcode_select_link\") \
            (subpath \"/private/var/db/timezone\") \
+           (subpath \"/private/var/db\") \
+           (subpath \"/var/db\") \
            (literal \"/private/var/run/resolv.conf\"))\n\
          (allow file-read* (subpath \"/usr\") (subpath \"/System\") \
          (subpath \"/bin\") (subpath \"/sbin\") (subpath \"/dev\") \
          (subpath \"/Library\") (subpath \"/Applications\") (subpath \"/nix\") \
          (subpath \"/private/etc\") (subpath \"/private/tmp\") (subpath \"/opt/homebrew\"))\n\
-         (allow file-write* (literal \"/dev/null\") (literal \"/dev/zero\"))\n",
+         (allow file-map-executable (subpath \"/System\") (subpath \"/usr\") \
+           (subpath \"/bin\") (subpath \"/sbin\") (subpath \"/Library\") \
+           (subpath \"/Applications\") (subpath \"/nix\") (subpath \"/opt/homebrew\") \
+           (subpath \"/private/var/db\"))\n\
+         (allow file-write* (literal \"/dev/null\") (literal \"/dev/zero\"))\n\
+         (allow file-write* (literal \"/dev/tty\") (literal \"/dev/dtracehelper\"))\n\
+         (allow file-write-data (regex #\"^/dev/fd/(1|2)$\"))\n\
+         (allow file-ioctl (literal \"/dev/dtracehelper\") (literal \"/dev/null\") (literal \"/dev/zero\") (regex #\"^/dev/ttys[0-9]+$\"))\n",
     );
     if let Some(home) = crate::prepare::home_dir() {
         for rel in [".cargo", ".rustup", ".nvm", ".local", ".pyenv", ".volta", "Library"] {
@@ -132,10 +146,14 @@ pub(crate) fn seatbelt_profile(plan: &SandboxPlan, prepared: &PreparedSandbox) -
             let escaped = escape_sbpl_string(&p.to_string_lossy());
             profile.push_str("(allow file-read* (subpath \"");
             profile.push_str(&escaped);
+            profile.push_str("\"))\n(allow file-map-executable (subpath \"");
+            profile.push_str(&escaped);
             profile.push_str("\"))\n");
         }
     }
     profile.push_str("(allow file-read* (subpath \"");
+    profile.push_str(&cwd_s);
+    profile.push_str("\"))\n(allow file-map-executable (subpath \"");
     profile.push_str(&cwd_s);
     profile.push_str("\"))\n");
     if cwd_access(plan.policy) == CwdAccess::Writable {
@@ -145,6 +163,8 @@ pub(crate) fn seatbelt_profile(plan: &SandboxPlan, prepared: &PreparedSandbox) -
         for root in prepared.extra_writable_roots() {
             let root_s = escape_sbpl_string(&root.to_string_lossy());
             profile.push_str("(allow file-read* (subpath \"");
+            profile.push_str(&root_s);
+            profile.push_str("\"))\n(allow file-map-executable (subpath \"");
             profile.push_str(&root_s);
             profile.push_str("\"))\n(allow file-write* (subpath \"");
             profile.push_str(&root_s);
@@ -171,6 +191,8 @@ pub(crate) fn seatbelt_profile(plan: &SandboxPlan, prepared: &PreparedSandbox) -
     for path in prepared.deny_read_paths() {
         let escaped = escape_sbpl_string(&path.to_string_lossy());
         profile.push_str("(deny file-read* (subpath \"");
+        profile.push_str(&escaped);
+        profile.push_str("\"))\n(deny file-map-executable (subpath \"");
         profile.push_str(&escaped);
         profile.push_str("\"))\n(deny file-write* (subpath \"");
         profile.push_str(&escaped);

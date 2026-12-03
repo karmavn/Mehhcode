@@ -32,8 +32,12 @@ const TOKEN_LOW_INTEGRITY_RIGHTS: Dword =
 const DISABLE_MAX_PRIVILEGES: Dword = 0x0001;
 const LUA_TOKEN: Dword = 0x0004;
 const TOKEN_USER: i32 = 1;
+const TOKEN_OWNER: i32 = 4;
+const TOKEN_DEFAULT_DACL: i32 = 6;
 const TOKEN_INTEGRITY_LEVEL: Dword = 25;
 const SE_GROUP_INTEGRITY: Dword = 0x0000_0020;
+const LOW_INTEGRITY_RID: u32 = 0x1000;
+const MEDIUM_INTEGRITY_RID: u32 = 0x2000;
 
 const ERROR_ALREADY_EXISTS: Dword = 183;
 const UOI_NAME: i32 = 2;
@@ -93,6 +97,16 @@ struct SidAndAttributes {
 #[repr(C)]
 struct TokenUser {
     user: SidAndAttributes,
+}
+
+#[repr(C)]
+struct TokenOwner {
+    owner: *mut c_void,
+}
+
+#[repr(C)]
+struct TokenDefaultDacl {
+    default_dacl: *mut c_void,
 }
 
 #[repr(C)]
@@ -310,6 +324,12 @@ extern "system" {
         security_descriptor: *mut *mut c_void,
         security_descriptor_size: *mut Dword,
     ) -> Bool;
+    fn GetSecurityDescriptorDacl(
+        p_security_descriptor: *mut c_void,
+        lpb_dacl_present: *mut Bool,
+        p_dacl: *mut *mut c_void,
+        lpb_dacl_defaulted: *mut Bool,
+    ) -> Bool;
     fn GetSecurityInfo(
         handle: Handle,
         object_type: u32,
@@ -491,18 +511,25 @@ fn wide_z_to_string(ptr: *const u16) -> String {
     }
 }
 
-fn current_user_sid() -> Option<(Vec<u64>, String)> {
-    let mut cur_token_raw: Handle = std::ptr::null_mut();
-    // SAFETY: `GetCurrentProcess()` returns a pseudo-handle; `cur_token_raw` receives an owned token handle.
-    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut cur_token_raw) } == 0 {
+fn sid_to_string(sid_ptr: *mut c_void) -> Option<String> {
+    if sid_ptr.is_null() {
         return None;
     }
-    let cur_token = RawHandleGuard::new(cur_token_raw)?;
+    let mut sid_w: *mut u16 = std::ptr::null_mut();
+    // SAFETY: Caller supplies a valid Windows `SID` pointer; `sid_w` receives a `LocalAlloc` UTF-16 string.
+    if unsafe { ConvertSidToStringSidW(sid_ptr, &mut sid_w) } == 0 || sid_w.is_null() {
+        return None;
+    }
+    let _guard = LocalAllocGuard(sid_w.cast());
+    let sid_str = wide_z_to_string(sid_w);
+    sid_str.starts_with("S-").then_some(sid_str)
+}
 
+fn token_user_sid(token: Handle) -> Option<(Vec<u64>, String)> {
     let mut needed: Dword = 0;
     // SAFETY: First query with null buffer asks for required `TOKEN_USER` byte length.
     unsafe {
-        GetTokenInformation(cur_token.as_raw(), TOKEN_USER, std::ptr::null_mut(), 0, &mut needed);
+        GetTokenInformation(token, TOKEN_USER, std::ptr::null_mut(), 0, &mut needed);
     }
     let min_bytes = std::mem::size_of::<TokenUser>();
     if (needed as usize) < min_bytes {
@@ -514,7 +541,7 @@ fn current_user_sid() -> Option<(Vec<u64>, String)> {
     // SAFETY: `buf` is 8-byte aligned and sized at least `needed` bytes.
     let ok = unsafe {
         GetTokenInformation(
-            cur_token.as_raw(),
+            token,
             TOKEN_USER,
             buf.as_mut_ptr().cast(),
             needed,
@@ -526,20 +553,18 @@ fn current_user_sid() -> Option<(Vec<u64>, String)> {
     }
     // SAFETY: Buffer starts with initialized `TokenUser` pointing into the same backing buffer.
     let user_sid_ptr = unsafe { (*(buf.as_ptr().cast::<TokenUser>())).user.sid };
-    if user_sid_ptr.is_null() {
-        return None;
-    }
-    let mut sid_w: *mut u16 = std::ptr::null_mut();
-    // SAFETY: `user_sid_ptr` points inside `buf`; `sid_w` receives a `LocalAlloc` UTF-16 string.
-    if unsafe { ConvertSidToStringSidW(user_sid_ptr, &mut sid_w) } == 0 || sid_w.is_null() {
-        return None;
-    }
-    let _guard = LocalAllocGuard(sid_w.cast());
-    let sid_str = wide_z_to_string(sid_w);
-    if !sid_str.starts_with("S-") {
-        return None;
-    }
+    let sid_str = sid_to_string(user_sid_ptr)?;
     Some((buf, sid_str))
+}
+
+fn current_user_sid() -> Option<(Vec<u64>, String)> {
+    let mut cur_token_raw: Handle = std::ptr::null_mut();
+    // SAFETY: `GetCurrentProcess()` returns a pseudo-handle; `cur_token_raw` receives an owned token handle.
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut cur_token_raw) } == 0 {
+        return None;
+    }
+    let cur_token = RawHandleGuard::new(cur_token_raw)?;
+    token_user_sid(cur_token.as_raw())
 }
 
 fn sddl_to_security_descriptor(sddl: &str) -> Option<LocalAllocGuard> {
@@ -1187,6 +1212,158 @@ pub(crate) fn build_unicode_env_block(
     Ok(block)
 }
 
+fn token_integrity_rid(token: Handle) -> Option<u32> {
+    let mut needed: Dword = 0;
+    // SAFETY: First query with null buffer asks for required `TOKEN_MANDATORY_LABEL` byte length.
+    unsafe {
+        GetTokenInformation(
+            token,
+            TOKEN_INTEGRITY_LEVEL as i32,
+            std::ptr::null_mut(),
+            0,
+            &mut needed,
+        );
+    }
+    let min_bytes = std::mem::size_of::<TokenMandatoryLabel>();
+    if (needed as usize) < min_bytes {
+        return None;
+    }
+    let words = (needed as usize).div_ceil(std::mem::size_of::<u64>());
+    let mut buf = vec![0u64; words];
+    let mut returned: Dword = 0;
+    // SAFETY: `buf` is 8-byte aligned and sized at least `needed` bytes.
+    let ok = unsafe {
+        GetTokenInformation(
+            token,
+            TOKEN_INTEGRITY_LEVEL as i32,
+            buf.as_mut_ptr().cast(),
+            needed,
+            &mut returned,
+        )
+    };
+    if ok == 0 || (returned as usize) < min_bytes {
+        return None;
+    }
+    // SAFETY: Buffer starts with initialized `TokenMandatoryLabel` pointing into `buf`.
+    let sid_ptr = unsafe { (*(buf.as_ptr().cast::<TokenMandatoryLabel>())).label.sid };
+    let sid_str = sid_to_string(sid_ptr)?;
+    let (_, rid_str) = sid_str
+        .strip_prefix("S-1-16-")
+        .map(|rid| ("S-1-16", rid))?;
+    rid_str.parse::<u32>().ok()
+}
+
+fn set_token_integrity_level(token: Handle, sid_str: &str) -> Result<(), SandboxError> {
+    let il_sid_w = to_wide_null(OsStr::new(sid_str));
+    let mut sid_ptr: *mut c_void = std::ptr::null_mut();
+    // SAFETY: `il_sid_w` is NUL-terminated UTF-16 and `sid_ptr` receives a `LocalAlloc` SID.
+    if unsafe { ConvertStringSidToSidW(il_sid_w.as_ptr(), &mut sid_ptr) } == 0 || sid_ptr.is_null() {
+        return Err(SandboxError::new(format!(
+            "ConvertStringSidToSidW failed: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    let _sid_guard = LocalAllocGuard(sid_ptr);
+    // SAFETY: `sid_ptr` was validated by `ConvertStringSidToSidW`.
+    let sid_len = unsafe { GetLengthSid(sid_ptr) };
+    let header_len = std::mem::size_of::<TokenMandatoryLabel>();
+    let info_len = header_len + sid_len as usize;
+    let info_len_dword = Dword::try_from(info_len)
+        .map_err(|_| SandboxError::new("TOKEN_MANDATORY_LABEL buffer overflow"))?;
+    let words = info_len.div_ceil(std::mem::size_of::<u64>());
+    let mut buf = vec![0u64; words];
+    // SAFETY: `buf` is at least `header_len + sid_len` bytes, 8-byte aligned, and non-overlapping with `sid_ptr`.
+    unsafe {
+        let base = buf.as_mut_ptr().cast::<u8>();
+        let sid_dst = base.add(header_len);
+        std::ptr::copy_nonoverlapping(sid_ptr.cast::<u8>(), sid_dst, sid_len as usize);
+        let label = TokenMandatoryLabel {
+            label: SidAndAttributes {
+                sid: sid_dst.cast(),
+                attributes: SE_GROUP_INTEGRITY,
+            },
+        };
+        std::ptr::write(base.cast::<TokenMandatoryLabel>(), label);
+        if SetTokenInformation(
+            token,
+            TOKEN_INTEGRITY_LEVEL as i32,
+            base.cast(),
+            info_len_dword,
+        ) == 0
+        {
+            return Err(SandboxError::new(format!(
+                "SetTokenInformation(TokenIntegrityLevel) failed: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// On elevated tokens, `CreateRestrictedToken(..., LUA_TOKEN)` leaves `TokenOwner` as
+/// `BUILTIN\Administrators` and `TokenDefaultDacl` granting `BA + SY` (without the user's SID)
+/// even though `BA` just became `SE_GROUP_USE_FOR_DENY_ONLY`. Resetting both prevents newly
+/// created child objects from locking out the child itself (`0xC0000142`).
+fn set_token_owner_and_default_dacl(token: Handle, source_token: Handle) -> Result<(), SandboxError> {
+    let (user_buf, user_sid_str) = token_user_sid(source_token)
+        .ok_or_else(|| SandboxError::new("Failed to query current token user SID"))?;
+    // SAFETY: `token_user_sid` guarantees `user_buf` holds an initialized `TokenUser` with non-null SID.
+    let user_sid_ptr = unsafe { (*(user_buf.as_ptr().cast::<TokenUser>())).user.sid };
+
+    let owner = TokenOwner { owner: user_sid_ptr };
+    // SAFETY: `owner` points to valid `TokenOwner` and `user_buf` stays alive through the call.
+    if unsafe {
+        SetTokenInformation(
+            token,
+            TOKEN_OWNER,
+            (&owner as *const TokenOwner).cast(),
+            std::mem::size_of::<TokenOwner>() as Dword,
+        )
+    } == 0
+    {
+        return Err(SandboxError::new(format!(
+            "SetTokenInformation(TokenOwner) failed: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    drop(user_buf);
+
+    let sddl = format!("D:(A;;GA;;;{user_sid_str})(A;;GA;;;SY)");
+    let sd = sddl_to_security_descriptor(&sddl)
+        .ok_or_else(|| SandboxError::new("Failed to build restricted TokenDefaultDacl"))?;
+    let mut dacl_present: Bool = 0;
+    let mut dacl_ptr: *mut c_void = std::ptr::null_mut();
+    let mut dacl_defaulted: Bool = 0;
+    // SAFETY: `sd.0` is a valid security descriptor owned by `sd`.
+    let ok_dacl = unsafe {
+        GetSecurityDescriptorDacl(sd.0, &mut dacl_present, &mut dacl_ptr, &mut dacl_defaulted)
+    };
+    if ok_dacl == 0 || dacl_present == 0 || dacl_ptr.is_null() {
+        return Err(SandboxError::new("Security descriptor has no DACL for TokenDefaultDacl"));
+    }
+
+    let def_dacl = TokenDefaultDacl {
+        default_dacl: dacl_ptr,
+    };
+    // SAFETY: `dacl_ptr` lives inside `sd`, which stays alive past `SetTokenInformation`.
+    if unsafe {
+        SetTokenInformation(
+            token,
+            TOKEN_DEFAULT_DACL,
+            (&def_dacl as *const TokenDefaultDacl).cast(),
+            std::mem::size_of::<TokenDefaultDacl>() as Dword,
+        )
+    } == 0
+    {
+        return Err(SandboxError::new(format!(
+            "SetTokenInformation(TokenDefaultDacl) failed: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    drop(sd);
+    Ok(())
+}
+
 fn make_restricted_token(low_integrity: bool) -> Result<(RawHandleGuard, bool), SandboxError> {
     let mut cur_token_raw: Handle = std::ptr::null_mut();
     // SAFETY: `GetCurrentProcess()` returns a pseudo-handle; `cur_token_raw` receives an owned token handle.
@@ -1241,52 +1418,17 @@ fn make_restricted_token(low_integrity: bool) -> Result<(RawHandleGuard, bool), 
     let restricted = RawHandleGuard::new(restricted_raw)
         .ok_or_else(|| SandboxError::new("CreateRestrictedToken returned null handle"))?;
 
+    set_token_owner_and_default_dacl(restricted.as_raw(), cur_token.as_raw())?;
+
+    let cur_il = token_integrity_rid(cur_token.as_raw());
     let mut applied_low = false;
     if low_integrity {
-        let low_sid_w = to_wide_null(OsStr::new("S-1-16-4096"));
-        let mut sid_ptr: *mut c_void = std::ptr::null_mut();
-        // SAFETY: `low_sid_w` is NUL-terminated UTF-16 and `sid_ptr` receives a `LocalAlloc` SID.
-        if unsafe { ConvertStringSidToSidW(low_sid_w.as_ptr(), &mut sid_ptr) } == 0 {
-            return Err(SandboxError::new(format!(
-                "ConvertStringSidToSidW failed: {}",
-                std::io::Error::last_os_error()
-            )));
-        }
-        let _sid_guard = LocalAllocGuard(sid_ptr);
-        // SAFETY: `sid_ptr` was validated by `ConvertStringSidToSidW`.
-        let sid_len = unsafe { GetLengthSid(sid_ptr) };
-        let header_len = std::mem::size_of::<TokenMandatoryLabel>();
-        let info_len = header_len + sid_len as usize;
-        let info_len_dword = Dword::try_from(info_len)
-            .map_err(|_| SandboxError::new("TOKEN_MANDATORY_LABEL buffer overflow"))?;
-        let words = info_len.div_ceil(std::mem::size_of::<u64>());
-        let mut buf = vec![0u64; words];
-        // SAFETY: `buf` is at least `header_len + sid_len` bytes, 8-byte aligned, and non-overlapping with `sid_ptr`.
-        unsafe {
-            let base = buf.as_mut_ptr().cast::<u8>();
-            let sid_dst = base.add(header_len);
-            std::ptr::copy_nonoverlapping(sid_ptr.cast::<u8>(), sid_dst, sid_len as usize);
-            let label = TokenMandatoryLabel {
-                label: SidAndAttributes {
-                    sid: sid_dst.cast(),
-                    attributes: SE_GROUP_INTEGRITY,
-                },
-            };
-            std::ptr::write(base.cast::<TokenMandatoryLabel>(), label);
-            if SetTokenInformation(
-                restricted.as_raw(),
-                TOKEN_INTEGRITY_LEVEL as i32,
-                base.cast(),
-                info_len_dword,
-            ) == 0
-            {
-                return Err(SandboxError::new(format!(
-                    "SetTokenInformation(TokenIntegrityLevel) failed: {}",
-                    std::io::Error::last_os_error()
-                )));
-            }
+        if cur_il.is_none_or(|rid| rid > LOW_INTEGRITY_RID) {
+            set_token_integrity_level(restricted.as_raw(), "S-1-16-4096")?;
         }
         applied_low = true;
+    } else if cur_il.is_some_and(|rid| rid > MEDIUM_INTEGRITY_RID) {
+        set_token_integrity_level(restricted.as_raw(), "S-1-16-8192")?;
     }
 
     Ok((restricted, applied_low))
@@ -1649,5 +1791,134 @@ mod tests {
             sandbox_desktop_wide(false).expect("cached RW desktop should initialize"),
         );
         assert_ne!(cached_ro, cached_rw);
+    }
+
+    #[test]
+    fn restricted_token_sets_user_owner_non_admin_default_dacl_and_caps_integrity() {
+        #[link(name = "advapi32")]
+        extern "system" {
+            fn InitializeSecurityDescriptor(
+                p_security_descriptor: *mut c_void,
+                dw_revision: Dword,
+            ) -> Bool;
+            fn SetSecurityDescriptorDacl(
+                p_security_descriptor: *mut c_void,
+                b_dacl_present: Bool,
+                p_dacl: *mut c_void,
+                b_dacl_defaulted: Bool,
+            ) -> Bool;
+            fn ConvertSecurityDescriptorToStringSecurityDescriptorW(
+                security_descriptor: *mut c_void,
+                requested_string_sd_revision: Dword,
+                security_information: Dword,
+                string_security_descriptor: *mut *mut u16,
+                string_security_descriptor_len: *mut Dword,
+            ) -> Bool;
+        }
+
+        let (_, expected_user_sid) = current_user_sid().expect("current user SID");
+
+        for low_integrity in [true, false] {
+            let (tok, applied_low) = make_restricted_token(low_integrity)
+                .expect("make_restricted_token should succeed");
+            assert_eq!(applied_low, low_integrity);
+
+            // 1. Verify TokenOwner equals the user SID rather than BUILTIN\Administrators.
+            let mut needed: Dword = 0;
+            // SAFETY: Querying size of `TOKEN_OWNER`.
+            unsafe {
+                GetTokenInformation(tok.as_raw(), TOKEN_OWNER, std::ptr::null_mut(), 0, &mut needed);
+            }
+            assert!(needed as usize >= std::mem::size_of::<TokenOwner>());
+            let mut owner_buf = vec![0u64; (needed as usize).div_ceil(std::mem::size_of::<u64>())];
+            let mut ret: Dword = 0;
+            // SAFETY: `owner_buf` holds `needed` bytes and `TokenOwner` layout.
+            let ok_owner = unsafe {
+                GetTokenInformation(
+                    tok.as_raw(),
+                    TOKEN_OWNER,
+                    owner_buf.as_mut_ptr().cast(),
+                    needed,
+                    &mut ret,
+                )
+            };
+            assert_ne!(ok_owner, 0);
+            // SAFETY: Valid `TokenOwner` populated by `GetTokenInformation`.
+            let owner_ptr = unsafe { (*(owner_buf.as_ptr().cast::<TokenOwner>())).owner };
+            let owner_sid = sid_to_string(owner_ptr).expect("TokenOwner SID string");
+            assert_eq!(owner_sid, expected_user_sid);
+
+            // 2. Verify TokenDefaultDacl grants user SID and omits BUILTIN\Administrators (`BA`).
+            let mut dacl_needed: Dword = 0;
+            // SAFETY: Querying size of `TOKEN_DEFAULT_DACL`.
+            unsafe {
+                GetTokenInformation(
+                    tok.as_raw(),
+                    TOKEN_DEFAULT_DACL,
+                    std::ptr::null_mut(),
+                    0,
+                    &mut dacl_needed,
+                );
+            }
+            assert!(dacl_needed as usize >= std::mem::size_of::<TokenDefaultDacl>());
+            let mut dacl_buf =
+                vec![0u64; (dacl_needed as usize).div_ceil(std::mem::size_of::<u64>())];
+            // SAFETY: `dacl_buf` holds `dacl_needed` bytes.
+            let ok_dacl = unsafe {
+                GetTokenInformation(
+                    tok.as_raw(),
+                    TOKEN_DEFAULT_DACL,
+                    dacl_buf.as_mut_ptr().cast(),
+                    dacl_needed,
+                    &mut ret,
+                )
+            };
+            assert_ne!(ok_dacl, 0);
+            // SAFETY: Valid `TokenDefaultDacl` populated by `GetTokenInformation`.
+            let acl_ptr = unsafe { (*(dacl_buf.as_ptr().cast::<TokenDefaultDacl>())).default_dacl };
+            assert!(!acl_ptr.is_null());
+
+            let mut abs_sd = [0u64; 16];
+            let mut sd_str_w: *mut u16 = std::ptr::null_mut();
+            // SAFETY: Stack security descriptor initialized and formatted to SDDL while `dacl_buf` lives.
+            let sddl = unsafe {
+                assert_ne!(
+                    InitializeSecurityDescriptor(abs_sd.as_mut_ptr().cast(), SDDL_REVISION_1),
+                    0
+                );
+                assert_ne!(
+                    SetSecurityDescriptorDacl(abs_sd.as_mut_ptr().cast(), 1, acl_ptr, 0),
+                    0
+                );
+                assert_ne!(
+                    ConvertSecurityDescriptorToStringSecurityDescriptorW(
+                        abs_sd.as_mut_ptr().cast(),
+                        SDDL_REVISION_1,
+                        DACL_SECURITY_INFORMATION,
+                        &mut sd_str_w,
+                        std::ptr::null_mut(),
+                    ),
+                    0
+                );
+                let _sddl_guard = LocalAllocGuard(sd_str_w.cast());
+                wide_z_to_string(sd_str_w)
+            };
+            assert!(
+                sddl.contains(&expected_user_sid),
+                "TokenDefaultDacl must include user SID ({expected_user_sid}): {sddl}"
+            );
+            assert!(
+                !sddl.contains(";BA)") && !sddl.contains(";S-1-5-32-544)"),
+                "TokenDefaultDacl must omit deny-only BUILTIN\\Administrators: {sddl}"
+            );
+
+            // 3. Verify integrity level is capped to Low (ReadOnly) or <= Medium (WorkspaceWrite).
+            let rid = token_integrity_rid(tok.as_raw()).expect("integrity RID");
+            if low_integrity {
+                assert!(rid <= LOW_INTEGRITY_RID, "expected <= Low IL, got {rid:#x}");
+            } else {
+                assert!(rid <= MEDIUM_INTEGRITY_RID, "expected <= Medium IL, got {rid:#x}");
+            }
+        }
     }
 }
