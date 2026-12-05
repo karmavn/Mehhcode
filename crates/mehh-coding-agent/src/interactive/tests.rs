@@ -24,9 +24,9 @@ fn interrupt_key_denies_pending_tool_approval() {
     assert!(allow.allow);
 }
 
-fn make_test_session() -> AgentSession {
-    let temp_dir = std::env::temp_dir().join(format!("mehh_test_int_{}", uuid::Uuid::now_v7()));
-    let session_mgr = SessionManager::in_memory(&temp_dir);
+fn make_test_session_in(cwd: std::path::PathBuf) -> AgentSession {
+    std::fs::create_dir_all(&cwd).unwrap();
+    let session_mgr = SessionManager::in_memory(&cwd);
     let faux = mehh_ai::FauxProvider::new();
     let model = Model {
         id: "test-model".to_string(),
@@ -42,13 +42,12 @@ fn make_test_session() -> AgentSession {
         headers: None,
         ..Default::default()
     };
-    AgentSession::new(
-        temp_dir,
-        model,
-        Arc::new(faux),
-        session_mgr,
-        Settings::default(),
-    )
+    AgentSession::new(cwd, model, Arc::new(faux), session_mgr, Settings::default())
+}
+
+fn make_test_session() -> AgentSession {
+    let temp_dir = std::env::temp_dir().join(format!("mehh_test_int_{}", uuid::Uuid::now_v7()));
+    make_test_session_in(temp_dir)
 }
 
 fn make_test_state() -> InteractiveState {
@@ -2378,7 +2377,7 @@ async fn test_slash_command_tree_fork_and_clone() {
     let _env_lock = crate::ENV_MUTEX.lock().await;
     let home_dir = crate::TempTestDir::new("tree_fork_clone_home");
     let _home = crate::HomeGuard::enter(home_dir.path(), &_env_lock);
-    let mut session = make_test_session();
+    let mut session = make_test_session_in(home_dir.path().join("ws"));
     let mut state = make_test_state();
 
     let first = session
@@ -2748,15 +2747,13 @@ async fn test_interactive_surfaces_errors_and_retries_context_overflow() {
 
 #[tokio::test]
 async fn slash_name_session_hotkeys_scoped_models_export_import() {
-    let temp_dir =
-        std::env::temp_dir().join(format!("interactive_slash_{}", uuid::Uuid::now_v7()));
-    let mut session = AgentSession::new(
-        temp_dir.clone(),
-        mehh_ai::faux_model(),
-        Arc::new(mehh_ai::FauxProvider::default()),
-        SessionManager::in_memory(&temp_dir),
-        Settings::default(),
-    );
+    let _env_lock = crate::ENV_MUTEX.lock().await;
+    let dir = crate::TempTestDir::new("interactive_slash");
+    let home = dir.path().join("home");
+    let ws = home.join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let _home = crate::HomeGuard::enter(&home, &_env_lock);
+    let mut session = make_test_session_in(ws.clone());
     let mut state = InteractiveState::new(vec![], &session.settings);
 
     // Test /name Demo
@@ -2813,7 +2810,7 @@ async fn slash_name_session_hotkeys_scoped_models_export_import() {
         .any(|it| matches!(it, TranscriptItem::System(s) if s.contains("Reloaded settings"))));
 
     // Test /export and /import
-    let export_file = temp_dir.join("exported_session.jsonl");
+    let export_file = ws.join("exported_session.jsonl");
     let export_arg = export_file.to_string_lossy().to_string();
     handle_slash_command(
         &format!("/export {export_arg}"),
@@ -2838,8 +2835,6 @@ async fn slash_name_session_hotkeys_scoped_models_export_import() {
     )
     .await;
     assert!(!session.session().entries().is_empty());
-
-    let _ = std::fs::remove_dir_all(temp_dir);
 }
 
 #[tokio::test]
@@ -3716,6 +3711,10 @@ async fn test_model_hides_unconnected_providers_and_opens_connect_when_empty() {
     let _env_clear = ProviderEnvClearGuard::clear_all();
 
     let dir = crate::TempTestDir::new("tui_connected_models");
+    let home = dir.path().join("home");
+    let ws = home.join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let _home = crate::HomeGuard::enter(&home, &_env_lock);
     let auth_file = dir.path().join("auth.json");
     let models_file = dir.path().join("models.json");
     let disc_file = dir.path().join("discovered-models.json");
@@ -3724,10 +3723,10 @@ async fn test_model_hides_unconnected_providers_and_opens_connect_when_empty() {
     let reg = crate::models_config::ModelRegistry::builtin_only();
     let claude = reg.resolve("anthropic", Some("claude-sonnet-4-5")).unwrap();
     let mut session = AgentSession::new_with_trust(
-        dir.path().to_path_buf(),
+        ws.clone(),
         claude,
         Arc::new(mehh_ai::FauxProvider::new()),
-        SessionManager::in_memory(dir.path()),
+        SessionManager::in_memory(&ws),
         Settings::default(),
         false,
     );
@@ -3808,12 +3807,14 @@ async fn test_connect_masked_input_paste_isolation_and_custom_provider() {
     let _env_clear = ProviderEnvClearGuard::clear_all();
 
     let dir = crate::TempTestDir::new("tui_connect_input");
+    let home = dir.path().join("home");
+    let _home = crate::HomeGuard::enter(&home, &_env_lock);
     let auth_file = dir.path().join("auth.json");
     let models_file = dir.path().join("models.json");
     let disc_file = dir.path().join("discovered-models.json");
     let settings_file = dir.path().join("settings.json");
 
-    let mut session = make_test_session();
+    let mut session = make_test_session_in(home.join("ws"));
     let mut state = InteractiveState::new(Vec::new(), &session.settings);
     state.auth_file = Some(auth_file.clone());
     state.models_file = Some(models_file.clone());
@@ -3889,7 +3890,11 @@ async fn test_connect_masked_input_paste_isolation_and_custom_provider() {
 
 #[tokio::test]
 async fn test_model_switch_wires_thinking_and_persists_default_model() {
+    let _env_lock = crate::ENV_MUTEX.lock().await;
+    let _env_clear = ProviderEnvClearGuard::clear_all();
     let dir = crate::TempTestDir::new("tui_thinking_wire");
+    let home = dir.path().join("home");
+    let _home = crate::HomeGuard::enter(&home, &_env_lock);
     let auth_file = dir.path().join("auth.json");
     let models_file = dir.path().join("models.json");
     let disc_file = dir.path().join("discovered-models.json");
@@ -3914,7 +3919,7 @@ async fn test_model_switch_wires_thinking_and_persists_default_model() {
     )
     .unwrap();
 
-    let mut session = make_test_session();
+    let mut session = make_test_session_in(home.join("ws"));
     let mut state = InteractiveState::new(Vec::new(), &session.settings);
     state.auth_file = Some(auth_file);
     state.models_file = Some(models_file);
@@ -3969,7 +3974,7 @@ async fn test_session_switcher_lists_new_session_and_switches_saved_sessions() {
     }))
     .unwrap();
 
-    let model = make_test_session().model;
+    let model = mehh_ai::faux_model();
     let mut session = AgentSession::new_with_trust(
         ws,
         model,
@@ -4020,8 +4025,9 @@ async fn test_mouse_clicks_across_header_footer_scroll_modal_settings_approval_a
     let _env_clear = ProviderEnvClearGuard::clear_all();
 
     let dir = crate::TempTestDir::new("tui_mouse_clicks");
-    let mut session = make_test_session();
-    session.cwd = dir.path().to_path_buf();
+    let home = dir.path().join("home");
+    let _home = crate::HomeGuard::enter(&home, &_env_lock);
+    let mut session = make_test_session_in(home.join("ws"));
     let mut state = InteractiveState::new(Vec::new(), &session.settings);
     state.auth_file = Some(dir.path().join("auth.json"));
     state.models_file = Some(dir.path().join("models.json"));
@@ -4343,7 +4349,10 @@ async fn test_modal_click_and_paste_isolation_blocks_bleed_through() {
     let _env_lock = crate::ENV_MUTEX.lock().await;
     let _env_clear = ProviderEnvClearGuard::clear_all();
 
-    let mut session = make_test_session();
+    let dir = crate::TempTestDir::new("tui_modal_isolation");
+    let home = dir.path().join("home");
+    let _home = crate::HomeGuard::enter(&home, &_env_lock);
+    let mut session = make_test_session_in(home.join("ws"));
     let mut state = InteractiveState::new(Vec::new(), &session.settings);
     let mut editor = Editor::new();
     let kb = Keybindings::default_bindings();
@@ -4470,6 +4479,8 @@ async fn test_discovery_preserves_keyless_ollama_and_ignores_stale_batches() {
     let _env_clear = ProviderEnvClearGuard::clear_all();
 
     let dir = crate::TempTestDir::new("tui_disc_ollama");
+    let home = dir.path().join("home");
+    let _home = crate::HomeGuard::enter(&home, &_env_lock);
     let auth_file = dir.path().join("auth.json");
     let models_file = dir.path().join("models.json");
     let disc_file = dir.path().join("discovered-models.json");
@@ -4497,7 +4508,7 @@ async fn test_discovery_preserves_keyless_ollama_and_ignores_stale_batches() {
     )
     .unwrap();
 
-    let mut session = make_test_session();
+    let mut session = make_test_session_in(home.join("ws"));
     let prov = AgentSession::default_provider_for_model(&ollama_model);
     session.set_model(ollama_model, prov);
     assert!(session.api_key.is_none());
@@ -4579,6 +4590,8 @@ async fn test_logout_and_disconnect_clear_active_key_and_remove_custom_provider(
     let _env_clear = ProviderEnvClearGuard::clear_all();
 
     let dir = crate::TempTestDir::new("tui_logout_disc");
+    let home = dir.path().join("home");
+    let _home = crate::HomeGuard::enter(&home, &_env_lock);
     let auth_file = dir.path().join("auth.json");
     let models_file = dir.path().join("models.json");
     let disc_file = dir.path().join("discovered-models.json");
@@ -4603,7 +4616,7 @@ async fn test_logout_and_disconnect_clear_active_key_and_remove_custom_provider(
 
     let reg = crate::models_config::ModelRegistry::builtin_only();
     let claude = reg.resolve("anthropic", Some("claude-sonnet-4-5")).unwrap();
-    let mut session = make_test_session();
+    let mut session = make_test_session_in(home.join("ws"));
     let prov = AgentSession::default_provider_for_model(&claude);
     session.set_model(claude, prov);
     session.set_api_key(Some("sk-ant-active".to_string()));
@@ -4634,11 +4647,13 @@ async fn test_connect_with_provider_arg_and_scoped_models_uses_discovered_regist
     let _env_clear = ProviderEnvClearGuard::clear_all();
 
     let dir = crate::TempTestDir::new("tui_connect_arg_scoped");
+    let home = dir.path().join("home");
+    let _home = crate::HomeGuard::enter(&home, &_env_lock);
     let auth_file = dir.path().join("auth.json");
     let models_file = dir.path().join("models.json");
     let disc_file = dir.path().join("discovered-models.json");
 
-    let mut session = make_test_session();
+    let mut session = make_test_session_in(home.join("ws"));
     let mut state = InteractiveState::new(Vec::new(), &session.settings);
     state.auth_file = Some(auth_file);
     state.models_file = Some(models_file);
@@ -4693,6 +4708,8 @@ async fn test_disconnect_preserves_builtin_models_json_and_clears_key_on_corrupt
     let _env_clear = ProviderEnvClearGuard::clear_all();
 
     let dir = crate::TempTestDir::new("tui_disc_preserve_corrupt");
+    let home = dir.path().join("home");
+    let _home = crate::HomeGuard::enter(&home, &_env_lock);
     let auth_file = dir.path().join("auth.json");
     let models_file = dir.path().join("models.json");
     let disc_file = dir.path().join("discovered-models.json");
@@ -4722,7 +4739,7 @@ async fn test_disconnect_preserves_builtin_models_json_and_clears_key_on_corrupt
 
     let reg = crate::models_config::ModelRegistry::builtin_only();
     let claude = reg.resolve("anthropic", Some("claude-sonnet-4-5")).unwrap();
-    let mut session = make_test_session();
+    let mut session = make_test_session_in(home.join("ws"));
     let prov = AgentSession::default_provider_for_model(&claude);
     session.set_model(claude.clone(), prov);
     session.set_api_key(Some("sk-ant-1".to_string()));
@@ -6758,7 +6775,10 @@ async fn test_windows_multiline_paste_burst_does_not_auto_submit_and_respects_mo
     let _env_lock = crate::ENV_MUTEX.lock().await;
     let _env_clear = ProviderEnvClearGuard::clear_all();
 
-    let session = make_test_session();
+    let dir = crate::TempTestDir::new("tui_multiline_paste_burst");
+    let home = dir.path().join("home");
+    let _home = crate::HomeGuard::enter(&home, &_env_lock);
+    let session = make_test_session_in(home.join("ws"));
     let mut state = InteractiveState::new(Vec::new(), &session.settings);
     let mut editor = Editor::new();
     let kb = Keybindings::default_bindings();
@@ -6826,7 +6846,7 @@ async fn test_windows_multiline_paste_burst_does_not_auto_submit_and_respects_mo
 
     // 2. When ToolApproval modal is open, a pasted "yes\n" burst must be isolated & dropped.
     let (reply_tx, mut reply_rx) = tokio::sync::oneshot::channel();
-    let mut session_mut = make_test_session();
+    let mut session_mut = make_test_session_in(home.join("ws"));
     apply_agent_signal(
         AgentSignal::ToolApprovalRequest(Box::new(PendingApproval {
             tool_name: "bash".to_string(),
@@ -7049,7 +7069,7 @@ async fn working_checklist_stripped_from_resume_transcript_tree_and_session_summ
     // 4. Transcript replay (rebuild_transcript_items) strips XML via real replay pipeline.
     let session = AgentSession::new_with_trust(
         ws,
-        make_test_session().model,
+        mehh_ai::faux_model(),
         Arc::new(mehh_ai::FauxProvider::new()),
         sm,
         Settings::default(),
@@ -7076,7 +7096,7 @@ async fn slash_undo_reverts_last_edit_handles_force_busy_chat_and_clears_on_sess
     let added_path = dir.path().join("added.txt");
     std::fs::write(&existing_path, "before line\n").unwrap();
 
-    let model = make_test_session().model;
+    let model = mehh_ai::faux_model();
     let mut session = AgentSession::new(
         dir.path().to_path_buf(),
         model,
@@ -7679,6 +7699,8 @@ async fn slash_model_switches_to_unlisted_future_generation_and_rejects_garbage(
     let _env_clear = ProviderEnvClearGuard::clear_all();
 
     let dir = crate::TempTestDir::new("tui_future_model_switch");
+    let home = dir.path().join("home");
+    let _home = crate::HomeGuard::enter(&home, &_env_lock);
     let auth_file = dir.path().join("auth.json");
     let models_file = dir.path().join("models.json");
     let disc_file = dir.path().join("discovered-models.json");
@@ -7696,7 +7718,7 @@ async fn slash_model_switches_to_unlisted_future_generation_and_rejects_garbage(
         .unwrap();
     }
 
-    let mut session = make_test_session();
+    let mut session = make_test_session_in(home.join("ws"));
     let mut state = InteractiveState::new(Vec::new(), &session.settings);
     state.auth_file = Some(auth_file);
     state.models_file = Some(models_file);

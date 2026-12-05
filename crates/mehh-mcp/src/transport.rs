@@ -405,6 +405,8 @@ pub struct StdioTransport {
     stderr_tail: Arc<Mutex<VecDeque<u8>>>,
     stderr_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     max_message_bytes: usize,
+    #[cfg(windows)]
+    seen_valid_message: AtomicBool,
     closed: AtomicBool,
     closed_token: tokio_util::sync::CancellationToken,
 }
@@ -720,6 +722,8 @@ impl StdioTransport {
             stderr_tail,
             stderr_task: Mutex::new(stderr_task),
             max_message_bytes: DEFAULT_MAX_MESSAGE_BYTES,
+            #[cfg(windows)]
+            seen_valid_message: AtomicBool::new(false),
             closed: AtomicBool::new(false),
             closed_token: tokio_util::sync::CancellationToken::new(),
         })
@@ -844,6 +848,8 @@ impl StdioTransport {
             stderr_tail,
             stderr_task: Mutex::new(stderr_task),
             max_message_bytes: DEFAULT_MAX_MESSAGE_BYTES,
+            #[cfg(windows)]
+            seen_valid_message: AtomicBool::new(false),
             closed: AtomicBool::new(false),
             closed_token: tokio_util::sync::CancellationToken::new(),
         })
@@ -854,6 +860,35 @@ impl StdioTransport {
         let tail = self.stderr_tail.lock().await;
         let bytes: Vec<u8> = tail.iter().copied().collect();
         String::from_utf8_lossy(&bytes).to_string()
+    }
+
+    #[cfg(windows)]
+    async fn windows_early_crash_error(&self) -> Option<anyhow::Error> {
+        if self.closed.load(Ordering::SeqCst)
+            || self.closed_token.is_cancelled()
+            || self.seen_valid_message.load(Ordering::Relaxed)
+        {
+            return None;
+        }
+        let sb = self
+            .sandboxed_child
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()?;
+        let (exit_res, diag) = tokio::task::spawn_blocking(move || {
+            let exit = sb.wait_timeout(200);
+            (exit, sb.diagnostic_context().to_string())
+        })
+        .await
+        .ok()?;
+        if let Ok(Some(code)) = exit_res {
+            if code == mehh_sandbox::STATUS_DLL_INIT_FAILED as u32 {
+                return Some(anyhow::anyhow!(
+                    "Sandboxed MCP child exited during initialization (0xC0000142 / STATUS_DLL_INIT_FAILED; {diag})"
+                ));
+            }
+        }
+        None
     }
 }
 
@@ -914,21 +949,32 @@ impl McpTransport for StdioTransport {
         bytes.push(b'\n');
 
         let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
-        tokio::select! {
-            res = tx.send((bytes, ack_tx)) => {
-                res.map_err(|_| anyhow::anyhow!("Process stdin writer task is closed"))?;
+        let write_res: anyhow::Result<()> = async {
+            tokio::select! {
+                res = tx.send((bytes, ack_tx)) => {
+                    res.map_err(|_| anyhow::anyhow!("Process stdin writer task is closed"))?;
+                }
+                _ = self.closed_token.cancelled() => {
+                    anyhow::bail!("Stdio transport is closed");
+                }
             }
-            _ = self.closed_token.cancelled() => {
-                anyhow::bail!("Stdio transport is closed");
+            tokio::select! {
+                biased;
+                _ = self.closed_token.cancelled() => anyhow::bail!("Stdio transport is closed"),
+                ack_res = ack_rx => {
+                    ack_res.map_err(|_| anyhow::anyhow!("Process stdin writer task dropped"))?
+                }
             }
         }
-        tokio::select! {
-            biased;
-            _ = self.closed_token.cancelled() => anyhow::bail!("Stdio transport is closed"),
-            ack_res = ack_rx => {
-                ack_res.map_err(|_| anyhow::anyhow!("Process stdin writer task dropped"))?
+        .await;
+        if let Err(err) = write_res {
+            #[cfg(windows)]
+            if let Some(crash_err) = self.windows_early_crash_error().await {
+                return Err(crash_err);
             }
+            return Err(err);
         }
+        Ok(())
     }
 
     async fn recv(&self) -> Option<anyhow::Result<JsonRpcMessage>> {
@@ -952,7 +998,17 @@ impl McpTransport for StdioTransport {
                 }
             };
             match line_res {
-                Ok(None) => return None, // EOF reached
+                Ok(None) => {
+                    partial.clear();
+                    let _ = stdout_guard.take();
+                    drop(partial);
+                    drop(stdout_guard);
+                    #[cfg(windows)]
+                    if let Some(err) = self.windows_early_crash_error().await {
+                        return Some(Err(err));
+                    }
+                    return None;
+                }
                 Ok(Some(bytes)) => {
                     let line = match std::str::from_utf8(&bytes) {
                         Ok(s) => s,
@@ -967,7 +1023,11 @@ impl McpTransport for StdioTransport {
                         continue;
                     }
                     match serde_json::from_str::<JsonRpcMessage>(trimmed) {
-                        Ok(msg) => return Some(Ok(msg)),
+                        Ok(msg) => {
+                            #[cfg(windows)]
+                            self.seen_valid_message.store(true, Ordering::Relaxed);
+                            return Some(Ok(msg));
+                        }
                         Err(e) => {
                             return Some(Err(anyhow::anyhow!(
                                 "Failed to parse JSON-RPC line from child stdout: {e}"
@@ -2674,6 +2734,95 @@ mod tests {
         tr.close().await.unwrap();
     }
 
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_stdio_sandbox_surfaces_dll_init_failure_diagnostics_on_early_eof() {
+        let dir = crate::TempTestDir::new("mcp_sb_0xc0000142");
+        let cfg = mehh_sandbox::SandboxConfig::default();
+        let env = HashMap::new();
+
+        // 1. Direct transport recv() surfaces 0xC0000142 + diagnostic_context once, then yields None.
+        let crash_args = vec![
+            "/d".to_string(),
+            "/c".to_string(),
+            "exit".to_string(),
+            "/b".to_string(),
+            "-1073741502".to_string(),
+        ];
+        let tr = StdioTransport::spawn_sandboxed("cmd.exe", &crash_args, &env, Some(dir.path()), &cfg)
+            .await
+            .expect("spawn cmd.exe crash stub must succeed");
+        let first = tokio::time::timeout(Duration::from_secs(10), tr.recv())
+            .await
+            .expect("recv must return promptly on early child crash");
+        let err = first
+            .expect("expected Some(Err) on 0xC0000142 crash")
+            .expect_err("expected error payload on 0xC0000142 crash");
+        let msg = err.to_string();
+        assert!(msg.contains("0xC0000142"), "missing status code in: {msg}");
+        assert!(msg.contains("winsta="), "missing winsta context in: {msg}");
+        assert!(msg.contains("desktop="), "missing desktop context in: {msg}");
+        assert!(tr.recv().await.is_none(), "subsequent recv() after crash must yield None");
+        tr.close().await.unwrap();
+
+        // 2. McpClient::connect propagates the diagnostic error instead of bare "MCP connection closed".
+        let tr_client = Arc::new(
+            StdioTransport::spawn_sandboxed("cmd.exe", &crash_args, &env, Some(dir.path()), &cfg)
+                .await
+                .expect("spawn cmd.exe crash stub for client must succeed"),
+        );
+        let client_err = match crate::client::McpClient::connect_with_roots_and_timeout(
+            tr_client,
+            Vec::new(),
+            Duration::from_secs(10),
+        )
+        .await
+        {
+            Ok(_) => panic!("connect must fail when sandboxed child exits with 0xC0000142"),
+            Err(e) => e,
+        };
+        let client_msg = client_err.to_string();
+        assert!(
+            client_msg.contains("0xC0000142") && client_msg.contains("winsta="),
+            "client handshake error must preserve Win32 diagnostics, got: {client_msg}"
+        );
+
+        // 2b. Fast-exiting child closes stdin before send() writes -> send() must still surface 0xC0000142 diagnostics.
+        let tr_send_race = StdioTransport::spawn_sandboxed("cmd.exe", &crash_args, &env, Some(dir.path()), &cfg)
+            .await
+            .expect("spawn cmd.exe crash stub for send race test must succeed");
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let send_err = tr_send_race
+            .send(JsonRpcMessage::Notification(
+                crate::jsonrpc::JsonRpcNotification::new("notifications/initialized", None),
+            ))
+            .await
+            .expect_err("send() after 0xC0000142 child exit must fail");
+        let send_msg = send_err.to_string();
+        assert!(
+            send_msg.contains("0xC0000142") && send_msg.contains("winsta=") && send_msg.contains("desktop="),
+            "send() broken pipe after 0xC0000142 exit must preserve Win32 diagnostics, got: {send_msg}"
+        );
+        tr_send_race.close().await.unwrap();
+
+        // 3. Clean exit 0 without output returns None without spurious error.
+        let ok_args = vec![
+            "/d".to_string(),
+            "/c".to_string(),
+            "exit".to_string(),
+            "/b".to_string(),
+            "0".to_string(),
+        ];
+        let tr_ok = StdioTransport::spawn_sandboxed("cmd.exe", &ok_args, &env, Some(dir.path()), &cfg)
+            .await
+            .expect("spawn cmd.exe exit 0 must succeed");
+        let eof = tokio::time::timeout(Duration::from_secs(10), tr_ok.recv())
+            .await
+            .expect("recv must finish cleanly on exit 0");
+        assert!(eof.is_none(), "clean exit 0 without JSON-RPC output must return None");
+        tr_ok.close().await.unwrap();
+    }
+
     #[tokio::test]
     async fn transport_cancel_safe_recv_and_isolated_cwd_and_cmd_quoting() {
         #[cfg(windows)]
@@ -2711,6 +2860,8 @@ mod tests {
             stderr_tail: Arc::new(Mutex::new(VecDeque::new())),
             stderr_task: Mutex::new(None),
             max_message_bytes: DEFAULT_MAX_MESSAGE_BYTES,
+            #[cfg(windows)]
+            seen_valid_message: AtomicBool::new(false),
             closed: AtomicBool::new(false),
             closed_token: tokio_util::sync::CancellationToken::new(),
         };

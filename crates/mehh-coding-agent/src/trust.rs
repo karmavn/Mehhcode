@@ -443,14 +443,16 @@ mod tests {
 
     #[test]
     fn test_resolve_project_trust_headless_fails_closed() {
+        let _env_lock = crate::ENV_MUTEX.blocking_lock();
         let dir = crate::TempTestDir::new("trust_gate");
-        std::fs::create_dir_all(dir.path().join(".mehh")).unwrap();
-        std::fs::write(dir.path().join(".mehh").join("mcp.json"), "{}").unwrap();
+        let home = dir.path().join("home");
+        let ws = home.join("ws");
+        std::fs::create_dir_all(ws.join(".mehh")).unwrap();
+        std::fs::write(ws.join(".mehh").join("mcp.json"), "{}").unwrap();
+        let _home_guard = crate::HomeGuard::enter(&home, &_env_lock);
 
-        assert!(resolve_project_trust(dir.path(), true, false).unwrap());
-        if TrustStore::default_path().is_ok() {
-            assert!(!resolve_project_trust(dir.path(), false, false).unwrap());
-        }
+        assert!(resolve_project_trust(&ws, true, false).unwrap());
+        assert!(!resolve_project_trust(&ws, false, false).unwrap());
     }
 
     #[test]
@@ -492,27 +494,10 @@ mod tests {
     #[tokio::test]
     async fn i14_walks_ancestors_up_to_git_root_for_targets_and_trust_resolution() {
         let _env_lock = crate::ENV_MUTEX.lock().await;
-        struct HomeGuard(Option<std::ffi::OsString>, Option<std::ffi::OsString>);
-        impl Drop for HomeGuard {
-            fn drop(&mut self) {
-                match &self.0 {
-                    Some(v) => std::env::set_var("USERPROFILE", v),
-                    None => std::env::remove_var("USERPROFILE"),
-                }
-                match &self.1 {
-                    Some(v) => std::env::set_var("HOME", v),
-                    None => std::env::remove_var("HOME"),
-                }
-            }
-        }
-        let prev_up = std::env::var_os("USERPROFILE");
-        let prev_home = std::env::var_os("HOME");
         let dir = crate::TempTestDir::new("trust_ancestors");
         let home = dir.path().join("home");
         std::fs::create_dir_all(home.join(".mehh").join("agent")).unwrap();
-        std::env::set_var("USERPROFILE", &home);
-        std::env::set_var("HOME", &home);
-        let _guard = HomeGuard(prev_up, prev_home);
+        let _guard = crate::HomeGuard::enter(&home, &_env_lock);
 
         // Outer parent above .git has a target that must NOT be walked into from inside repo.
         let outer = dir.path().join("outer");
@@ -555,29 +540,12 @@ mod tests {
     #[tokio::test]
     async fn i14_eof_on_prompt_returns_false_without_persisting_untrusted() {
         let _env_lock = crate::ENV_MUTEX.lock().await;
-        struct HomeGuard(Option<std::ffi::OsString>, Option<std::ffi::OsString>);
-        impl Drop for HomeGuard {
-            fn drop(&mut self) {
-                match &self.0 {
-                    Some(v) => std::env::set_var("USERPROFILE", v),
-                    None => std::env::remove_var("USERPROFILE"),
-                }
-                match &self.1 {
-                    Some(v) => std::env::set_var("HOME", v),
-                    None => std::env::remove_var("HOME"),
-                }
-            }
-        }
-        let prev_up = std::env::var_os("USERPROFILE");
-        let prev_home = std::env::var_os("HOME");
         let dir = crate::TempTestDir::new("trust_eof");
         let home = dir.path().join("home");
         std::fs::create_dir_all(&home).unwrap();
-        std::env::set_var("USERPROFILE", &home);
-        std::env::set_var("HOME", &home);
-        let _guard = HomeGuard(prev_up, prev_home);
+        let _guard = crate::HomeGuard::enter(&home, &_env_lock);
 
-        let proj = dir.path().join("proj");
+        let proj = home.join("proj");
         std::fs::create_dir_all(proj.join(".mehh")).unwrap();
         std::fs::write(proj.join(".mehh").join("mcp.json"), "{}").unwrap();
 
@@ -595,27 +563,10 @@ mod tests {
     #[tokio::test]
     async fn plain_directory_defaults_trusted_while_trust_store_untrusted_still_blocks() {
         let _env_lock = crate::ENV_MUTEX.lock().await;
-        struct HomeGuard(Option<std::ffi::OsString>, Option<std::ffi::OsString>);
-        impl Drop for HomeGuard {
-            fn drop(&mut self) {
-                match &self.0 {
-                    Some(v) => std::env::set_var("USERPROFILE", v),
-                    None => std::env::remove_var("USERPROFILE"),
-                }
-                match &self.1 {
-                    Some(v) => std::env::set_var("HOME", v),
-                    None => std::env::remove_var("HOME"),
-                }
-            }
-        }
-        let prev_up = std::env::var_os("USERPROFILE");
-        let prev_home = std::env::var_os("HOME");
         let dir = crate::TempTestDir::new("trust_plain_dir");
         let home = dir.path().join("home");
         std::fs::create_dir_all(&home).unwrap();
-        std::env::set_var("USERPROFILE", &home);
-        std::env::set_var("HOME", &home);
-        let _guard = HomeGuard(prev_up, prev_home);
+        let _guard = crate::HomeGuard::enter(&home, &_env_lock);
 
         let plain = dir.path().join("plain_project");
         std::fs::create_dir_all(plain.join(".git")).unwrap();

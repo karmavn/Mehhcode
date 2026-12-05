@@ -142,18 +142,20 @@ fn is_non_compound_path_prefix(prefix: &str) -> bool {
 }
 
 fn expand_absolute_rule_path(trimmed: &str) -> String {
-    let glob_idx = trimmed.char_indices().find_map(|(idx, ch)| {
+    let stripped_input = crate::settings::strip_windows_verbatim_prefix(trimmed);
+    let input = stripped_input.as_ref();
+    let glob_idx = input.char_indices().find_map(|(idx, ch)| {
         (matches!(ch, '*' | '?' | '[' | '{') || (cfg!(not(windows)) && ch == '\\')).then_some(idx)
     });
     let (prefix, suffix) = match glob_idx {
         Some(idx) => {
-            let static_part = &trimmed[..idx];
+            let static_part = &input[..idx];
             match static_part.rfind(|ch| ch == '/' || (cfg!(windows) && ch == '\\')) {
-                Some(sep_idx) => (&trimmed[..sep_idx], &trimmed[sep_idx..]),
-                None => ("", trimmed),
+                Some(sep_idx) => (&input[..sep_idx], &input[sep_idx..]),
+                None => ("", input),
             }
         }
-        None => (trimmed, ""),
+        None => (input, ""),
     };
 
     if !prefix.is_empty() && Path::new(prefix).is_absolute() {
@@ -176,11 +178,10 @@ fn expand_absolute_rule_path(trimmed: &str) -> String {
         return format!("{canon_norm}{suffix_norm}");
     }
 
-    let stripped = crate::settings::strip_windows_verbatim_prefix(trimmed);
     if cfg!(windows) {
-        stripped.replace('\\', "/")
+        input.replace('\\', "/")
     } else {
-        stripped.into_owned()
+        input.to_string()
     }
 }
 
@@ -221,7 +222,8 @@ fn expand_rule_path_for_eval(raw: &str, cwd: &Path) -> Option<String> {
                 .replace('\\', "/"),
         );
     }
-    if Path::new(trimmed).is_absolute() {
+    let stripped = crate::settings::strip_windows_verbatim_prefix(trimmed);
+    if Path::new(trimmed).is_absolute() || Path::new(stripped.as_ref()).is_absolute() {
         return Some(expand_absolute_rule_path(trimmed));
     }
     Some(trimmed.to_string())
@@ -1819,6 +1821,34 @@ mod tests {
                 "symlinked absolute NeverAllow prefix must match target '{}'",
                 target.display()
             );
+        }
+
+        #[cfg(windows)]
+        {
+            let raw_link = crate::settings::strip_windows_verbatim_prefix(&link_etc.to_string_lossy())
+                .into_owned();
+            for verbatim_glob in [
+                format!(r"\\?\{raw_link}\**"),
+                format!("//?/{}/**", raw_link.replace('\\', "/")),
+            ] {
+                let vstore = PermissionStore::new(
+                    vec![PermissionRule {
+                        tool_name: "edit".to_string(),
+                        arg_prefix: None,
+                        path_glob: Some(verbatim_glob.clone()),
+                        action: PermissionAction::NeverAllow,
+                    }],
+                    None,
+                );
+                let real_target = real_etc.join("passwd");
+                let mut ctx = make_ctx("edit", None, Some(&real_target.to_string_lossy()));
+                ctx.cwd = ws.clone();
+                assert!(
+                    matches!(vstore.evaluate(&ctx), Some(InspectionVerdict::Deny { .. })),
+                    "Windows verbatim NeverAllow glob '{verbatim_glob}' must resolve symlink/junction prefix to '{}'",
+                    real_target.display()
+                );
+            }
         }
 
         let mut escaped = make_ctx("edit", None, Some("src/escape/secret.rs"));

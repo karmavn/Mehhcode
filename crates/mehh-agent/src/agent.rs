@@ -418,11 +418,13 @@ impl Agent {
                     } => {
                         let next_msg = match (
                             message.content.is_empty(),
-                            st.streaming_message.as_ref(),
+                            st.streaming_message.take(),
                         ) {
-                            (true, Some(Message::Assistant(prev))) => {
+                            (true, Some(Message::Assistant(mut prev))) => {
                                 let mut updated = message.clone();
-                                updated.content = prev.content.clone();
+                                // Move the accumulated content out instead of deep-cloning it
+                                // every event; `prev` is replaced by `updated` below.
+                                updated.content = std::mem::take(&mut prev.content);
                                 match assistant_message_event {
                                     mehh_ai::AssistantMessageEvent::TextDelta {
                                         content_index,
@@ -1285,5 +1287,50 @@ mod tests {
         };
         assert_eq!(thinking_text(a), "plan");
         assert_eq!(a.text_content(), "hello");
+    }
+
+    #[tokio::test]
+    async fn streaming_message_accumulates_many_deltas_without_losing_content() {
+        let model = mehh_ai::Model {
+            id: "m".to_string(),
+            name: "m".to_string(),
+            api: "openai-completions".to_string(),
+            provider: "openai".to_string(),
+            ..Default::default()
+        };
+        let provider = Arc::new(FauxProvider::new());
+        let agent = Agent::new(model.clone(), provider);
+        let on_event = agent.build_on_event().expect("event callback");
+
+        let mut start_msg = mehh_ai::AssistantMessage::empty_for_model(&model);
+        start_msg
+            .content
+            .push(mehh_ai::AssistantContentBlock::Text(mehh_ai::TextContent {
+                text: String::new(),
+                text_signature: None,
+            }));
+        on_event(AgentEvent::MessageStart {
+            message: Message::Assistant(start_msg.clone()),
+        });
+
+        const N: usize = 500;
+        for _ in 0..N {
+            on_event(AgentEvent::MessageUpdate {
+                message: start_msg.metadata_clone(),
+                assistant_message_event: mehh_ai::AssistantMessageEvent::TextDelta {
+                    content_index: 0,
+                    delta: "x".to_string(),
+                    partial: start_msg.metadata_clone(),
+                },
+            });
+        }
+
+        let st = agent.state();
+        let Some(Message::Assistant(a)) = st.streaming_message.as_ref() else {
+            panic!("expected streaming_message");
+        };
+        assert_eq!(a.text_content(), "x".repeat(N));
+        assert_eq!(a.model, "m");
+        assert_eq!(a.content.len(), 1);
     }
 }

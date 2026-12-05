@@ -3,9 +3,9 @@
 use std::collections::BTreeMap;
 use std::ffi::{c_void, OsStr, OsString};
 use std::os::windows::ffi::OsStrExt;
-use std::os::windows::io::{FromRawHandle, OwnedHandle as StdOwnedHandle};
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle as StdOwnedHandle};
 use std::path::Path;
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex};
 
 use crate::policy::{SandboxPolicy, SandboxStatus};
 use crate::prepare::{is_secret_env_key, PreparedSandbox, SandboxError, SandboxPlan};
@@ -69,12 +69,26 @@ const FILE_SHARE_READ: Dword = 0x0000_0001;
 const FILE_SHARE_WRITE: Dword = 0x0000_0002;
 const OPEN_EXISTING: Dword = 3;
 
+const JOB_OBJECT_BASIC_UI_RESTRICTIONS: i32 = 4;
 const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION: i32 = 9;
 const JOB_OBJECT_LIMIT_ACTIVE_PROCESS: Dword = 0x0000_0008;
 const JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION: Dword = 0x0000_0400;
 const JOB_OBJECT_LIMIT_PROCESS_MEMORY: Dword = 0x0000_0100;
 const JOB_OBJECT_LIMIT_JOB_MEMORY: Dword = 0x0000_0200;
 const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: Dword = 0x0000_2000;
+const JOB_OBJECT_UILIMIT_READCLIPBOARD: Dword = 0x0000_0002;
+const JOB_OBJECT_UILIMIT_WRITECLIPBOARD: Dword = 0x0000_0004;
+const JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS: Dword = 0x0000_0008;
+const JOB_OBJECT_UILIMIT_DISPLAYSETTINGS: Dword = 0x0000_0010;
+const JOB_OBJECT_UILIMIT_DESKTOP: Dword = 0x0000_0040;
+const JOB_OBJECT_UILIMIT_EXITWINDOWS: Dword = 0x0000_0080;
+// Keep UILIMIT_HANDLES and UILIMIT_GLOBALATOMS unset because they block user32/conhost init (0xC0000142).
+const JOB_OBJECT_NON_HANDLE_UI_RESTRICTIONS: Dword = JOB_OBJECT_UILIMIT_READCLIPBOARD
+    | JOB_OBJECT_UILIMIT_WRITECLIPBOARD
+    | JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS
+    | JOB_OBJECT_UILIMIT_DISPLAYSETTINGS
+    | JOB_OBJECT_UILIMIT_DESKTOP
+    | JOB_OBJECT_UILIMIT_EXITWINDOWS;
 
 #[repr(C)]
 pub(crate) struct SecurityAttributes {
@@ -130,6 +144,11 @@ struct ExplicitAccessW {
     grf_access_mode: i32,
     grf_inheritance: Dword,
     trustee: TrusteeW,
+}
+
+#[repr(C)]
+struct JobObjectBasicUiRestrictions {
+    ui_restrictions_class: Dword,
 }
 
 #[repr(C)]
@@ -424,7 +443,7 @@ struct WinStaGuard(Handle);
 impl Drop for WinStaGuard {
     fn drop(&mut self) {
         if !self.0.is_null() {
-            // SAFETY: `self.0` is an owned `HWINSTA` opened via `CreateWindowStationW`.
+            // SAFETY: `self.0` is an owned `HWINSTA` opened via `OpenWindowStationW` or `CreateWindowStationW`.
             unsafe {
                 CloseWindowStation(self.0);
             }
@@ -461,11 +480,12 @@ struct SandboxDesktopEntry {
 }
 
 struct SandboxDesktops {
-    ro: Option<SandboxDesktopEntry>,
-    rw: Option<SandboxDesktopEntry>,
+    ro: SandboxDesktopEntry,
+    rw: SandboxDesktopEntry,
+    winsta_diag: Option<String>,
 }
 
-static SANDBOX_DESKTOPS: OnceLock<Option<SandboxDesktops>> = OnceLock::new();
+static SANDBOX_DESKTOPS: Mutex<Option<Arc<SandboxDesktops>>> = Mutex::new(None);
 
 fn wide_z_to_string(ptr: *const u16) -> String {
     if ptr.is_null() {
@@ -672,9 +692,9 @@ fn query_user_object_name(handle: Handle) -> Option<String> {
     }
 }
 
-fn grant_winsta_access_for_sids(winsta: Handle, sid_strs: &[&str]) {
+fn grant_winsta_access_for_sids(winsta: Handle, sid_strs: &[&str]) -> Option<String> {
     if sid_strs.is_empty() {
-        return;
+        return None;
     }
     let mut old_dacl: *mut c_void = std::ptr::null_mut();
     let mut psd: *mut c_void = std::ptr::null_mut();
@@ -692,12 +712,12 @@ fn grant_winsta_access_for_sids(winsta: Handle, sid_strs: &[&str]) {
         )
     };
     if rc != 0 {
-        return;
+        return Some(format!("GetSecurityInfo(winsta DACL)={rc}"));
     }
     let _psd_guard = LocalAllocGuard(psd);
     // Preserve an unrestricted NULL DACL rather than replacing it with a partial DACL.
     if old_dacl.is_null() {
-        return;
+        return None;
     }
 
     let mut sid_guards = Vec::with_capacity(sid_strs.len());
@@ -722,19 +742,19 @@ fn grant_winsta_access_for_sids(winsta: Handle, sid_strs: &[&str]) {
         });
     }
     if eas.is_empty() {
-        return;
+        return Some("no valid SIDs to grant on service WindowStation".to_string());
     }
 
     let mut new_dacl: *mut c_void = std::ptr::null_mut();
     // SAFETY: `eas`, `sid_guards`, and `old_dacl` remain alive during `SetEntriesInAclW`; `new_dacl` uses `LocalAlloc`.
-    if unsafe { SetEntriesInAclW(eas.len() as Dword, eas.as_ptr(), old_dacl, &mut new_dacl) } != 0
-        || new_dacl.is_null()
-    {
-        return;
+    let acl_rc =
+        unsafe { SetEntriesInAclW(eas.len() as Dword, eas.as_ptr(), old_dacl, &mut new_dacl) };
+    if acl_rc != 0 || new_dacl.is_null() {
+        return Some(format!("SetEntriesInAclW={acl_rc}"));
     }
     let _acl_guard = LocalAllocGuard(new_dacl);
     // SAFETY: `winsta` and `new_dacl` remain valid for the synchronous `SetSecurityInfo` call.
-    unsafe {
+    let set_rc = unsafe {
         SetSecurityInfo(
             winsta,
             SE_WINDOW_OBJECT,
@@ -743,13 +763,14 @@ fn grant_winsta_access_for_sids(winsta: Handle, sid_strs: &[&str]) {
             std::ptr::null_mut(),
             new_dacl,
             std::ptr::null_mut(),
-        );
-    }
+        )
+    };
+    (set_rc != 0).then(|| format!("SetSecurityInfo(winsta DACL)={set_rc}"))
 }
 
-fn ensure_low_mandatory_label(winsta: Handle) {
+fn ensure_low_mandatory_label(winsta: Handle) -> Option<String> {
     let Some(sd) = sddl_to_security_descriptor("S:(ML;;NW;;;LW)") else {
-        return;
+        return Some("failed to parse Low mandatory label SDDL".to_string());
     };
     let mut sacl_present: Bool = 0;
     let mut sacl_ptr: *mut c_void = std::ptr::null_mut();
@@ -759,10 +780,10 @@ fn ensure_low_mandatory_label(winsta: Handle) {
         GetSecurityDescriptorSacl(sd.0, &mut sacl_present, &mut sacl_ptr, &mut sacl_defaulted)
     };
     if ok == 0 || sacl_present == 0 || sacl_ptr.is_null() {
-        return;
+        return Some("GetSecurityDescriptorSacl(LW) failed".to_string());
     }
     // SAFETY: `winsta` and `sacl_ptr` (inside `sd`) remain valid for the synchronous `SetSecurityInfo` call.
-    unsafe {
+    let rc = unsafe {
         SetSecurityInfo(
             winsta,
             SE_WINDOW_OBJECT,
@@ -771,14 +792,19 @@ fn ensure_low_mandatory_label(winsta: Handle) {
             std::ptr::null_mut(),
             std::ptr::null_mut(),
             sacl_ptr,
-        );
-    }
+        )
+    };
+    (rc != 0).then(|| format!("SetSecurityInfo(winsta label)={rc}"))
 }
 
-fn ensure_service_winsta_access(ws_name: &str, user_sid: &str, logon_sid: Option<&str>) {
+fn ensure_service_winsta_access(
+    ws_name: &str,
+    user_sid: &str,
+    logon_sid: Option<&str>,
+) -> Option<String> {
     // Never mutate interactive `WinSta0` DACL/SACL (`WinSta0` already grants LogonSID + Low label).
     if ws_name.eq_ignore_ascii_case("WinSta0") {
-        return;
+        return None;
     }
     let ws_name_w = to_wide_null(OsStr::new(ws_name));
     let mut can_relabel = true;
@@ -792,24 +818,33 @@ fn ensure_service_winsta_access(ws_name: &str, user_sid: &str, logon_sid: Option
         ws_raw = unsafe { OpenWindowStationW(ws_name_w.as_ptr(), 0, READ_CONTROL | WRITE_DAC) };
     }
     if ws_raw.is_null() {
-        return;
+        return Some(format!(
+            "OpenWindowStationW({ws_name}) failed: {}",
+            std::io::Error::last_os_error()
+        ));
     }
     let ws_guard = WinStaGuard(ws_raw);
     let mut sids = vec![user_sid];
     if let Some(logon) = logon_sid {
         sids.push(logon);
     }
-    grant_winsta_access_for_sids(ws_guard.0, &sids);
-    if can_relabel {
-        ensure_low_mandatory_label(ws_guard.0);
+    let mut errs = Vec::new();
+    if let Some(err) = grant_winsta_access_for_sids(ws_guard.0, &sids) {
+        errs.push(err);
     }
+    if can_relabel {
+        if let Some(err) = ensure_low_mandatory_label(ws_guard.0) {
+            errs.push(err);
+        }
+    }
+    (!errs.is_empty()).then(|| errs.join("; "))
 }
 
 fn create_desktop_entry(
     ws_name: &str,
     dk_name: &str,
     sd: &LocalAllocGuard,
-) -> Option<SandboxDesktopEntry> {
+) -> Result<SandboxDesktopEntry, SandboxError> {
     let dk_name_w = to_wide_null(OsStr::new(dk_name));
     let mut dk_sa = SecurityAttributes {
         n_length: std::mem::size_of::<SecurityAttributes>() as Dword,
@@ -828,10 +863,13 @@ fn create_desktop_entry(
         )
     };
     if dk_raw.is_null() {
-        return None;
+        return Err(SandboxError::new(format!(
+            "CreateDesktopW({ws_name}\\{dk_name}) failed: {}",
+            std::io::Error::last_os_error()
+        )));
     }
     let full_name = format!("{ws_name}\\{dk_name}");
-    Some(SandboxDesktopEntry {
+    Ok(SandboxDesktopEntry {
         _desktop: DesktopGuard(dk_raw),
         desktop_name_wide: to_wide_null(OsStr::new(&full_name)),
     })
@@ -839,54 +877,71 @@ fn create_desktop_entry(
 
 fn create_sandbox_desktops_with_handles(
     suffix: &str,
-) -> Option<(Handle, Handle, SandboxDesktops)> {
-    let (user_sid_str, logon_sid_str) = current_token_sids()?;
+) -> Result<(Handle, Handle, SandboxDesktops), SandboxError> {
+    let (user_sid_str, logon_sid_str) = current_token_sids()
+        .ok_or_else(|| SandboxError::new("Failed to resolve current token SIDs for sandbox desktop"))?;
     // SAFETY: Process-wide current WindowStation handle is valid and must NOT be closed.
     let orig_ws = unsafe { GetProcessWindowStation() };
     if orig_ws.is_null() {
-        return None;
+        return Err(SandboxError::new(format!(
+            "GetProcessWindowStation returned null: {}",
+            std::io::Error::last_os_error()
+        )));
     }
-    let orig_name = query_user_object_name(orig_ws)?;
+    let orig_name = query_user_object_name(orig_ws)
+        .ok_or_else(|| SandboxError::new("Failed to query caller WindowStation name"))?;
 
     // Ensure non-interactive service WindowStations (`Service-0x0-...$`) allow restricted children
     // without touching process-global `SetProcessWindowStation` across parallel threads.
-    ensure_service_winsta_access(&orig_name, &user_sid_str, logon_sid_str.as_deref());
+    let winsta_diag = ensure_service_winsta_access(&orig_name, &user_sid_str, logon_sid_str.as_deref());
 
     let ro_sddl = build_desktop_sddl(&user_sid_str, logon_sid_str.as_deref(), "LW");
     let rw_sddl = build_desktop_sddl(&user_sid_str, logon_sid_str.as_deref(), "ME");
-    let ro_sd = sddl_to_security_descriptor(&ro_sddl)?;
-    let rw_sd = sddl_to_security_descriptor(&rw_sddl)?;
+    let ro_sd = sddl_to_security_descriptor(&ro_sddl)
+        .ok_or_else(|| SandboxError::new("Failed to build RO sandbox desktop security descriptor"))?;
+    let rw_sd = sddl_to_security_descriptor(&rw_sddl)
+        .ok_or_else(|| SandboxError::new("Failed to build RW sandbox desktop security descriptor"))?;
 
     let ro_name = format!("mehh_sb_ro_{suffix}");
     let rw_name = format!("mehh_sb_rw_{suffix}");
-    let ro = create_desktop_entry(&orig_name, &ro_name, &ro_sd);
-    let rw = create_desktop_entry(&orig_name, &rw_name, &rw_sd);
-    if ro.is_some() || rw.is_some() {
-        // SAFETY: WindowStation handle remains unchanged across `CreateDesktopW`.
-        let after_ws = unsafe { GetProcessWindowStation() };
-        Some((orig_ws, after_ws, SandboxDesktops { ro, rw }))
-    } else {
-        None
-    }
+    let append_diag = |err: SandboxError| -> SandboxError {
+        if let Some(ref diag) = winsta_diag {
+            SandboxError::new(format!("{err} (winsta setup: {diag})"))
+        } else {
+            err
+        }
+    };
+    let ro = create_desktop_entry(&orig_name, &ro_name, &ro_sd).map_err(append_diag)?;
+    let rw = create_desktop_entry(&orig_name, &rw_name, &rw_sd).map_err(append_diag)?;
+    // SAFETY: WindowStation handle remains unchanged across `CreateDesktopW`.
+    let after_ws = unsafe { GetProcessWindowStation() };
+    Ok((orig_ws, after_ws, SandboxDesktops { ro, rw, winsta_diag }))
 }
 
 /// Allocates per-policy private desktops (Low-integrity for `ReadOnly`, Medium-integrity for
 /// `WorkspaceWrite`) on the caller's WindowStation granting participant rights to both UserSID
 /// and LogonSID, so `CreateRestrictedToken(..., LUA_TOKEN)` and `Low` integrity children
 /// initializing `user32.dll` / `conhost.exe` do not hit `0xC0000142` (`STATUS_DLL_INIT_FAILED`).
-fn sandbox_desktop_wide(low_integrity: bool) -> Option<&'static [u16]> {
-    let desktops = SANDBOX_DESKTOPS
-        .get_or_init(|| {
-            create_sandbox_desktops_with_handles(&std::process::id().to_string())
-                .map(|(_, _, desktops)| desktops)
-        })
-        .as_ref()?;
-    let entry = if low_integrity {
-        desktops.ro.as_ref()
+/// Fails closed if either private desktop cannot be created (never falls back to parent desktop).
+fn sandbox_desktop_wide(low_integrity: bool) -> Result<(Vec<u16>, Option<String>), SandboxError> {
+    let mut guard = SANDBOX_DESKTOPS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let desktops = if let Some(existing) = guard.as_ref() {
+        Arc::clone(existing)
     } else {
-        desktops.rw.as_ref()
+        let (_, _, created) =
+            create_sandbox_desktops_with_handles(&std::process::id().to_string())?;
+        let arc = Arc::new(created);
+        *guard = Some(Arc::clone(&arc));
+        arc
     };
-    entry.map(|d| d.desktop_name_wide.as_slice())
+    let entry = if low_integrity {
+        &desktops.ro
+    } else {
+        &desktops.rw
+    };
+    Ok((entry.desktop_name_wide.clone(), desktops.winsta_diag.clone()))
 }
 
 /// Resource and UI restrictions applied to Windows sandboxed children via Job Objects.
@@ -962,32 +1017,9 @@ impl WindowsSandboxedChild {
         self.stderr.take()
     }
 
-    /// Blocks until the child process exits and returns its exit code.
-    pub fn wait_blocking(&self) -> Result<u32, SandboxError> {
+    fn wait_with_timeout_ms(&self, timeout_ms: Dword) -> Result<Option<u32>, SandboxError> {
         // SAFETY: `self.process` is a valid owned process handle.
-        let wait_res = unsafe { WaitForSingleObject(self.process.as_raw(), INFINITE) };
-        if wait_res != WAIT_OBJECT_0 {
-            return Err(SandboxError::new(format!(
-                "WaitForSingleObject failed: {}",
-                std::io::Error::last_os_error()
-            )));
-        }
-        let mut code: Dword = 1;
-        // SAFETY: `self.process` is valid and `code` is writable aligned storage.
-        let ok = unsafe { GetExitCodeProcess(self.process.as_raw(), &mut code) };
-        if ok == 0 {
-            return Err(SandboxError::new(format!(
-                "GetExitCodeProcess failed: {}",
-                std::io::Error::last_os_error()
-            )));
-        }
-        Ok(code)
-    }
-
-    /// Non-blocking exit poll (`Ok(Some(code))` if exited, `Ok(None)` if still running).
-    pub fn try_wait(&self) -> Result<Option<u32>, SandboxError> {
-        // SAFETY: `self.process` is a valid owned process handle; timeout 0 polls without blocking.
-        let wait_res = unsafe { WaitForSingleObject(self.process.as_raw(), 0) };
+        let wait_res = unsafe { WaitForSingleObject(self.process.as_raw(), timeout_ms) };
         if wait_res == WAIT_OBJECT_0 {
             let mut code: Dword = 1;
             // SAFETY: `self.process` is valid and `code` is writable aligned storage.
@@ -1000,13 +1032,29 @@ impl WindowsSandboxedChild {
             }
             return Ok(Some(code));
         }
-        if wait_res == WAIT_TIMEOUT {
+        if timeout_ms != INFINITE && wait_res == WAIT_TIMEOUT {
             return Ok(None);
         }
         Err(SandboxError::new(format!(
             "WaitForSingleObject failed (status {wait_res}): {}",
             std::io::Error::last_os_error()
         )))
+    }
+
+    /// Blocks until the child process exits and returns its exit code.
+    pub fn wait_blocking(&self) -> Result<u32, SandboxError> {
+        self.wait_with_timeout_ms(INFINITE)?
+            .ok_or_else(|| SandboxError::new("WaitForSingleObject(INFINITE) returned timeout"))
+    }
+
+    /// Waits up to `timeout_ms` for the child process to exit (`Ok(None)` if still running).
+    pub fn wait_timeout(&self, timeout_ms: u32) -> Result<Option<u32>, SandboxError> {
+        self.wait_with_timeout_ms(timeout_ms)
+    }
+
+    /// Non-blocking exit poll (`Ok(Some(code))` if exited, `Ok(None)` if still running).
+    pub fn try_wait(&self) -> Result<Option<u32>, SandboxError> {
+        self.wait_with_timeout_ms(0)
     }
 
     /// Terminates the entire child process tree via its Job Object.
@@ -1272,7 +1320,7 @@ pub(crate) fn build_unicode_env_block(
     Ok(block)
 }
 
-fn token_integrity_rid(token: Handle) -> Option<u32> {
+fn token_integrity_rid(token: Handle) -> Result<u32, SandboxError> {
     let mut needed: Dword = 0;
     // SAFETY: First query with null buffer asks for required `TOKEN_MANDATORY_LABEL` byte length.
     unsafe {
@@ -1286,7 +1334,10 @@ fn token_integrity_rid(token: Handle) -> Option<u32> {
     }
     let min_bytes = std::mem::size_of::<TokenMandatoryLabel>();
     if (needed as usize) < min_bytes {
-        return None;
+        return Err(SandboxError::new(format!(
+            "GetTokenInformation(TOKEN_INTEGRITY_LEVEL) size query failed: {}",
+            std::io::Error::last_os_error()
+        )));
     }
     let words = (needed as usize).div_ceil(std::mem::size_of::<u64>());
     let mut buf = vec![0u64; words];
@@ -1302,15 +1353,21 @@ fn token_integrity_rid(token: Handle) -> Option<u32> {
         )
     };
     if ok == 0 || (returned as usize) < min_bytes {
-        return None;
+        return Err(SandboxError::new(format!(
+            "GetTokenInformation(TOKEN_INTEGRITY_LEVEL) failed: {}",
+            std::io::Error::last_os_error()
+        )));
     }
     // SAFETY: Buffer starts with initialized `TokenMandatoryLabel` pointing into `buf`.
     let sid_ptr = unsafe { (*(buf.as_ptr().cast::<TokenMandatoryLabel>())).label.sid };
-    let sid_str = sid_to_string(sid_ptr)?;
-    let (_, rid_str) = sid_str
+    let sid_str = sid_to_string(sid_ptr)
+        .ok_or_else(|| SandboxError::new("Failed to convert token integrity SID to string"))?;
+    let rid_str = sid_str
         .strip_prefix("S-1-16-")
-        .map(|rid| ("S-1-16", rid))?;
-    rid_str.parse::<u32>().ok()
+        .ok_or_else(|| SandboxError::new(format!("Unexpected token integrity SID: {sid_str}")))?;
+    rid_str
+        .parse::<u32>()
+        .map_err(|_| SandboxError::new(format!("Invalid token integrity RID in SID: {sid_str}")))
 }
 
 fn set_token_integrity_level(token: Handle, sid_str: &str) -> Result<(), SandboxError> {
@@ -1483,14 +1540,14 @@ fn make_restricted_token(low_integrity: bool) -> Result<(RawHandleGuard, bool), 
 
     set_token_owner_and_default_dacl(restricted.as_raw(), cur_token.as_raw())?;
 
-    let cur_il = token_integrity_rid(cur_token.as_raw());
+    let cur_il = token_integrity_rid(cur_token.as_raw())?;
     let mut applied_low = false;
     if low_integrity {
-        if cur_il.is_none_or(|rid| rid > LOW_INTEGRITY_RID) {
+        if cur_il > LOW_INTEGRITY_RID {
             set_token_integrity_level(restricted.as_raw(), "S-1-16-4096")?;
         }
         applied_low = true;
-    } else if cur_il.is_some_and(|rid| rid > MEDIUM_INTEGRITY_RID) {
+    } else if cur_il > MEDIUM_INTEGRITY_RID {
         set_token_integrity_level(restricted.as_raw(), "S-1-16-8192")?;
     }
 
@@ -1536,6 +1593,25 @@ fn create_hardened_job(limits: WindowsSandboxLimits) -> Result<RawHandleGuard, S
         )));
     }
 
+    let ui = JobObjectBasicUiRestrictions {
+        ui_restrictions_class: JOB_OBJECT_NON_HANDLE_UI_RESTRICTIONS,
+    };
+    // SAFETY: `job.as_raw()` is valid and `ui` size matches `JobObjectBasicUiRestrictions`.
+    let ok_ui = unsafe {
+        SetInformationJobObject(
+            job.as_raw(),
+            JOB_OBJECT_BASIC_UI_RESTRICTIONS,
+            (&ui as *const JobObjectBasicUiRestrictions).cast(),
+            std::mem::size_of::<JobObjectBasicUiRestrictions>() as Dword,
+        )
+    };
+    if ok_ui == 0 {
+        return Err(SandboxError::new(format!(
+            "SetInformationJobObject(BasicUiRestrictions) failed: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+
     Ok(job)
 }
 
@@ -1562,20 +1638,29 @@ fn create_inheritable_pipe(
     } else {
         (write_h, read_h)
     };
-    let child_guard =
-        RawHandleGuard::new(child_h).ok_or_else(|| SandboxError::new("CreatePipe child handle null"))?;
+    let Some(child_guard) = RawHandleGuard::new(child_h) else {
+        if !parent_h.is_null() && parent_h != INVALID_HANDLE_VALUE {
+            // SAFETY: Clean up `parent_h` before returning on null `child_h`.
+            unsafe { CloseHandle(parent_h) };
+        }
+        return Err(SandboxError::new("CreatePipe child handle null"));
+    };
+    if parent_h.is_null() || parent_h == INVALID_HANDLE_VALUE {
+        return Err(SandboxError::new("CreatePipe parent handle null"));
+    }
+    // SAFETY: `parent_h` is a newly created valid OS handle with unique ownership.
+    let parent_owned = unsafe { StdOwnedHandle::from_raw_handle(parent_h.cast()) };
     // Parent pipe end must NOT be inherited by child so EOF triggers immediately when either side closes.
-    // SAFETY: `parent_h` is a valid pipe handle owned until wrapped below.
-    if unsafe { SetHandleInformation(parent_h, HANDLE_FLAG_INHERIT, 0) } == 0 {
-        // SAFETY: Close leaked `parent_h` before returning error; `child_guard` drops automatically.
-        unsafe { CloseHandle(parent_h) };
+    // SAFETY: `parent_owned` holds a valid pipe handle and drops automatically on error.
+    if unsafe {
+        SetHandleInformation(parent_owned.as_raw_handle().cast(), HANDLE_FLAG_INHERIT, 0)
+    } == 0
+    {
         return Err(SandboxError::new(format!(
             "SetHandleInformation failed: {}",
             std::io::Error::last_os_error()
         )));
     }
-    // SAFETY: `parent_h` is a newly created OS handle with unique ownership.
-    let parent_owned = unsafe { StdOwnedHandle::from_raw_handle(parent_h.cast()) };
     Ok((child_guard, parent_owned))
 }
 
@@ -1658,8 +1743,7 @@ pub fn spawn_windows_sandboxed(
     };
     let env_block = build_unicode_env_block(&plan.extra_env, &options.explicit_env)?;
     let cwd_w = to_wide_null(effective_cwd.as_os_str());
-    let mut desktop_w: Option<Vec<u16>> =
-        sandbox_desktop_wide(applied_low).map(|slice| slice.to_vec());
+    let (mut desktop_w, winsta_diag) = sandbox_desktop_wide(applied_low)?;
 
     let mut inherit_handles = Vec::with_capacity(3);
     for h in [
@@ -1676,9 +1760,7 @@ pub fn spawn_windows_sandboxed(
     // SAFETY: `StartupInfoW` and `ProcessInformation` are C-layout structs zeroed before populating.
     let mut si: StartupInfoW = unsafe { std::mem::zeroed() };
     si.cb = std::mem::size_of::<StartupInfoExW>() as Dword;
-    si.lp_desktop = desktop_w
-        .as_mut()
-        .map_or(std::ptr::null_mut(), |buf| buf.as_mut_ptr());
+    si.lp_desktop = desktop_w.as_mut_ptr();
     si.dw_flags = STARTF_USESTDHANDLES;
     si.h_std_input = stdin_child_guard.as_raw();
     si.h_std_output = stdout_write.as_raw();
@@ -1713,20 +1795,20 @@ pub fn spawn_windows_sandboxed(
     };
     let create_err = (ok == 0).then(std::io::Error::last_os_error);
     let diagnostic_context = format!(
-        "winsta={} desktop={} child_il={} applied_low={} logon_sid={}",
+        "winsta={} desktop={} child_il={} applied_low={} logon_sid={}{}",
         // SAFETY: Process-wide current WindowStation handle is valid for query and must NOT be closed.
         query_user_object_name(unsafe { GetProcessWindowStation() })
             .as_deref()
             .unwrap_or("<none>"),
-        desktop_w
-            .as_deref()
-            .map(wide_slice_to_diag_string)
-            .as_deref()
-            .unwrap_or("<null>"),
+        wide_slice_to_diag_string(&desktop_w),
         token_integrity_rid(token.as_raw())
+            .ok()
             .map_or_else(|| "<unknown>".to_string(), |rid| format!("{rid:#x}")),
         applied_low,
         token_sids.as_ref().is_some_and(|(_, l)| l.is_some()),
+        winsta_diag
+            .as_deref()
+            .map_or_else(String::new, |d| format!(" winsta_diag={d}")),
     );
     drop(desktop_w);
     drop(attr_list);
@@ -1911,11 +1993,11 @@ mod tests {
             let hdr = unsafe { std::ptr::read_unaligned(ace_ptr.cast::<AceHeader>()) };
             if hdr.ace_type != ACCESS_ALLOWED_ACE_TYPE
                 || (hdr.ace_flags & INHERIT_ONLY_ACE) != 0
-                || usize::from(hdr.ace_size) < std::mem::size_of::<AccessAllowedAceHeader>()
+                || usize::from(hdr.ace_size) < sid_offset + 8
             {
                 continue;
             }
-            // SAFETY: `ace_size >= size_of::<AccessAllowedAceHeader>()` guarantees readable `mask` and `SID`.
+            // SAFETY: `ace_size >= sid_offset + 8` guarantees readable `mask` and minimum binary `SID`.
             let ace = unsafe { std::ptr::read_unaligned(ace_ptr.cast::<AccessAllowedAceHeader>()) };
             // SAFETY: `sid_offset` points to the embedded binary `SID` inside the Win32 ACE.
             let ace_sid_ptr = unsafe { ace_ptr.cast::<u8>().add(sid_offset).cast::<c_void>() };
@@ -2001,14 +2083,8 @@ mod tests {
             "caller process WindowStation must be preserved after initializing sandbox desktops"
         );
 
-        let ro_entry = desktops
-            .ro
-            .as_ref()
-            .expect("ReadOnly low-integrity desktop should initialize");
-        let rw_entry = desktops
-            .rw
-            .as_ref()
-            .expect("WorkspaceWrite medium-integrity desktop should initialize");
+        let ro_entry = &desktops.ro;
+        let rw_entry = &desktops.rw;
         let ro_name = wide_slice_to_string(&ro_entry.desktop_name_wide);
         let rw_name = wide_slice_to_string(&rw_entry.desktop_name_wide);
         assert_eq!(
@@ -2057,20 +2133,22 @@ mod tests {
             rw_sec.sddl
         );
 
-        let cached_ro = wide_slice_to_string(
-            sandbox_desktop_wide(true).expect("cached RO desktop should initialize"),
-        );
-        let cached_rw = wide_slice_to_string(
-            sandbox_desktop_wide(false).expect("cached RW desktop should initialize"),
-        );
+        let (cached_ro_wide, _) =
+            sandbox_desktop_wide(true).expect("cached RO desktop should initialize");
+        let (cached_rw_wide, _) =
+            sandbox_desktop_wide(false).expect("cached RW desktop should initialize");
+        let cached_ro = wide_slice_to_string(&cached_ro_wide);
+        let cached_rw = wide_slice_to_string(&cached_rw_wide);
         assert_ne!(cached_ro, cached_rw);
     }
 
     #[test]
-    fn spawn_windows_sandboxed_assigns_job_atomically_without_ui_restrictions_and_runs_concurrently() {
+    fn spawn_windows_sandboxed_assigns_job_with_non_handle_ui_restrictions_and_runs_concurrently() {
         use std::io::Read;
 
         const JOB_OBJECT_BASIC_UI_RESTRICTIONS: i32 = 4;
+        const JOB_OBJECT_UILIMIT_HANDLES: Dword = 0x0000_0001;
+        const JOB_OBJECT_UILIMIT_GLOBALATOMS: Dword = 0x0000_0020;
 
         #[repr(C)]
         struct JobObjectBasicUiRestrictions {
@@ -2135,9 +2213,20 @@ mod tests {
             },
             0
         );
+        const EXPECTED_UI_RESTRICTIONS: Dword = 0x0000_0002 // READCLIPBOARD
+            | 0x0000_0004 // WRITECLIPBOARD
+            | 0x0000_0008 // SYSTEMPARAMETERS
+            | 0x0000_0010 // DISPLAYSETTINGS
+            | 0x0000_0040 // DESKTOP
+            | 0x0000_0080; // EXITWINDOWS
         assert_eq!(
-            ui.ui_restrictions_class, 0,
-            "JOB_OBJECT_BASIC_UI_RESTRICTIONS must be disabled so user32/conhost init does not hit 0xC0000142"
+            ui.ui_restrictions_class, EXPECTED_UI_RESTRICTIONS,
+            "Job Object must enforce clipboard/desktop/display/system-param/exit UI restrictions without HANDLES/GLOBALATOMS"
+        );
+        assert_eq!(
+            ui.ui_restrictions_class & (JOB_OBJECT_UILIMIT_HANDLES | JOB_OBJECT_UILIMIT_GLOBALATOMS),
+            0,
+            "UILIMIT_HANDLES and UILIMIT_GLOBALATOMS must stay clear so user32/conhost init does not hit 0xC0000142"
         );
         let mut out = String::new();
         child.take_stdout().unwrap().read_to_string(&mut out).unwrap();
@@ -2203,8 +2292,9 @@ mod tests {
                 lpsa: *mut SecurityAttributes,
             ) -> Handle;
         }
+        let mut has_write_owner = true;
         // SAFETY: Create/open the caller's service WindowStation without switching process WindowStation.
-        let ws_raw = unsafe {
+        let mut ws_raw = unsafe {
             CreateWindowStationW(
                 std::ptr::null(),
                 0,
@@ -2212,6 +2302,18 @@ mod tests {
                 std::ptr::null_mut(),
             )
         };
+        if ws_raw.is_null() {
+            has_write_owner = false;
+            // SAFETY: Non-elevated service accounts may hold `WRITE_DAC` without `WRITE_OWNER`.
+            ws_raw = unsafe {
+                CreateWindowStationW(
+                    std::ptr::null(),
+                    0,
+                    WINSTA_CHILD_ACCESS_MASK | WRITE_DAC,
+                    std::ptr::null_mut(),
+                )
+            };
+        }
         if ws_raw.is_null() {
             return;
         }
@@ -2221,7 +2323,8 @@ mod tests {
             return;
         }
         let (user_sid, logon_sid) = current_token_sids().expect("current token SIDs");
-        ensure_service_winsta_access(&ws_name, &user_sid, logon_sid.as_deref());
+        let diag = ensure_service_winsta_access(&ws_name, &user_sid, logon_sid.as_deref());
+        assert_eq!(diag, None, "service WindowStation DACL/label setup must succeed cleanly");
         let ws_sec = query_user_object_security(ws_raw);
         assert!(
             dacl_grants_sid(ws_sec.dacl, &user_sid, WINSTA_CHILD_ACCESS_MASK),
@@ -2235,11 +2338,13 @@ mod tests {
                 ws_sec.sddl
             );
         }
-        assert!(
-            ws_sec.sddl.contains("LW)"),
-            "service WindowStation must carry Low integrity mandatory label: {}",
-            ws_sec.sddl
-        );
+        if has_write_owner {
+            assert!(
+                ws_sec.sddl.contains("LW)"),
+                "service WindowStation must carry Low integrity mandatory label: {}",
+                ws_sec.sddl
+            );
+        }
     }
 
     #[test]

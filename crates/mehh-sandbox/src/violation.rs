@@ -46,6 +46,7 @@ pub struct SandboxViolation {
 }
 
 const STATUS_COMMITMENT_LIMIT: i32 = 0xC000_012D_u32 as i32;
+pub const STATUS_DLL_INIT_FAILED: i32 = 0xC000_0142_u32 as i32;
 const SYSCALL_MARKERS: &[&str] = &["bad system call", "sigsys"];
 const PROCESS_LIMIT_MARKERS: &[&str] = &[
     "status_commitment_limit",

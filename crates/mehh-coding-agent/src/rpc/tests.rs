@@ -89,10 +89,34 @@ fn make_test_model() -> Model {
     }
 }
 
+struct IsolatedRpcWs {
+    ws: std::path::PathBuf,
+    _home: crate::HomeGuard,
+    _dir: crate::TempTestDir,
+    _env_lock: tokio::sync::MutexGuard<'static, ()>,
+}
+
+impl IsolatedRpcWs {
+    async fn new(prefix: &str) -> Self {
+        let env_lock = crate::ENV_MUTEX.lock().await;
+        let dir = crate::TempTestDir::new(prefix);
+        let home = dir.path().join("home");
+        let ws = home.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let home_guard = crate::HomeGuard::enter(&home, &env_lock);
+        Self {
+            ws,
+            _home: home_guard,
+            _dir: dir,
+            _env_lock: env_lock,
+        }
+    }
+}
+
 #[tokio::test]
 async fn test_run_rpc_mode_lifecycle() {
-    let temp_dir = std::env::temp_dir().join(format!("mehh_rpc_test_{}", Uuid::now_v7()));
-    std::fs::create_dir_all(&temp_dir).unwrap();
+    let env = IsolatedRpcWs::new("rpc_lifecycle").await;
+    let temp_dir = env.ws.clone();
 
     let faux = FauxProvider::new();
     // Response for prompt
@@ -245,14 +269,12 @@ async fn test_run_rpc_mode_lifecycle() {
     drop(client_writer);
     let res = rpc_handle.await.unwrap();
     assert!(res.is_ok());
-
-    let _ = std::fs::remove_dir_all(temp_dir);
 }
 
 #[tokio::test]
 async fn subagent_kill_without_agent_id_reports_false() {
-    let temp_dir = std::env::temp_dir().join(format!("mehh_rpc_kill_{}", Uuid::now_v7()));
-    std::fs::create_dir_all(&temp_dir).unwrap();
+    let env = IsolatedRpcWs::new("rpc_kill").await;
+    let temp_dir = env.ws.clone();
     let (started_tx, mut started_rx) = tokio::sync::watch::channel(false);
     let release = Arc::new(AtomicBool::new(false));
     let mut session = AgentSession::new(
@@ -312,13 +334,12 @@ async fn subagent_kill_without_agent_id_reports_false() {
     release.store(true, Ordering::SeqCst);
     drop(client_writer);
     let _ = rpc_handle.await;
-    let _ = std::fs::remove_dir_all(temp_dir);
 }
 
 #[tokio::test]
 async fn subagent_list_responds_while_prompt_is_still_running() {
-    let temp_dir = std::env::temp_dir().join(format!("mehh_rpc_busy_{}", Uuid::now_v7()));
-    std::fs::create_dir_all(&temp_dir).unwrap();
+    let env = IsolatedRpcWs::new("rpc_busy").await;
+    let temp_dir = env.ws.clone();
 
     let (started_tx, mut started_rx) = tokio::sync::watch::channel(false);
     let release = Arc::new(AtomicBool::new(false));
@@ -379,13 +400,12 @@ async fn subagent_list_responds_while_prompt_is_still_running() {
     release.store(true, Ordering::SeqCst);
     drop(client_writer);
     let _ = rpc_handle.await;
-    let _ = std::fs::remove_dir_all(temp_dir);
 }
 
 #[tokio::test]
 async fn test_rpc_rejects_unknown_model_and_reports_provider_error() {
-    let temp_dir = std::env::temp_dir().join(format!("mehh_rpc_err_{}", uuid::Uuid::now_v7()));
-    std::fs::create_dir_all(&temp_dir).unwrap();
+    let env = IsolatedRpcWs::new("rpc_err").await;
+    let temp_dir = env.ws.clone();
 
     let faux = Arc::new(FauxProvider::with_responses(vec![
         mehh_ai::AssistantMessage {
@@ -485,7 +505,6 @@ async fn test_rpc_rejects_unknown_model_and_reports_provider_error() {
 
     drop(client_write);
     assert!(rpc_handle.await.unwrap().is_ok());
-    let _ = std::fs::remove_dir_all(temp_dir);
 }
 
 #[tokio::test]
@@ -693,9 +712,8 @@ async fn rpc_queue_session_tree_and_bash_commands() {
 
 #[tokio::test]
 async fn rpc_bash_obeys_tool_inspection_deny() {
-    let temp_dir =
-        std::env::temp_dir().join(format!("mehh_rpc_bash_deny_{}", uuid::Uuid::now_v7()));
-    std::fs::create_dir_all(&temp_dir).unwrap();
+    let env = IsolatedRpcWs::new("rpc_bash_deny").await;
+    let temp_dir = env.ws.clone();
     let mut session = AgentSession::new(
         temp_dir.clone(),
         mehh_ai::faux_model(),
@@ -748,14 +766,12 @@ async fn rpc_bash_obeys_tool_inspection_deny() {
 
     drop(writer);
     assert!(rpc_handle.await.unwrap().is_ok());
-    let _ = std::fs::remove_dir_all(temp_dir);
 }
 
 #[tokio::test]
 async fn rpc_switch_session_refuses_missing_path_and_clears_state_on_reset() {
-    let temp_dir =
-        std::env::temp_dir().join(format!("mehh_rpc_switch_err_{}", uuid::Uuid::now_v7()));
-    std::fs::create_dir_all(&temp_dir).unwrap();
+    let env = IsolatedRpcWs::new("rpc_switch_err").await;
+    let temp_dir = env.ws.clone();
     let existing_file = temp_dir.join("existing.jsonl");
     let existing_mgr = SessionManager::open_file(&existing_file, &temp_dir).unwrap();
     let existing_sid = existing_mgr.session_id().to_string();
@@ -894,14 +910,12 @@ async fn rpc_switch_session_refuses_missing_path_and_clears_state_on_reset() {
     assert_eq!(follow_cnt, 0);
     assert_eq!(todo_cnt, 0);
     assert!(!has_undo_tx, "new_session must clear undo_store");
-    let _ = std::fs::remove_dir_all(temp_dir);
 }
 
 #[tokio::test]
 async fn rpc_abort_preserves_cancel_token_in_slot() {
-    let temp_dir =
-        std::env::temp_dir().join(format!("mehh_rpc_abort_slot_{}", uuid::Uuid::now_v7()));
-    std::fs::create_dir_all(&temp_dir).unwrap();
+    let env = IsolatedRpcWs::new("rpc_abort_slot").await;
+    let temp_dir = env.ws.clone();
     let (started_tx, mut started_rx) = tokio::sync::watch::channel(false);
     let release = Arc::new(AtomicBool::new(false));
     let mut session = AgentSession::new(
@@ -967,7 +981,6 @@ async fn rpc_abort_preserves_cancel_token_in_slot() {
     release.store(true, Ordering::SeqCst);
     drop(writer);
     let _ = rpc_handle.await;
-    let _ = std::fs::remove_dir_all(temp_dir);
 }
 
 #[tokio::test]
@@ -1018,13 +1031,13 @@ async fn handle_concurrent_abort_cancels_in_place_without_taking_token() {
 
 #[tokio::test]
 async fn rpc_bash_is_rejected_when_bash_tool_is_disabled() {
-    let dir = crate::TempTestDir::new("rpc_bash_disabled");
+    let env = IsolatedRpcWs::new("rpc_bash_disabled").await;
     let faux = Arc::new(FauxProvider::new());
     let mut session = AgentSession::new(
-        dir.path().to_path_buf(),
+        env.ws.clone(),
         mehh_ai::faux_model(),
         faux,
-        SessionManager::in_memory(dir.path()),
+        SessionManager::in_memory(&env.ws),
         Settings::default(),
     );
     // Disable bash tool on this session.
@@ -1070,37 +1083,21 @@ async fn rpc_bash_is_rejected_when_bash_tool_is_disabled() {
 #[tokio::test]
 async fn rpc_cycle_model_rolls_back_state_on_credential_failure() {
     let _env_lock = crate::ENV_MUTEX.lock().await;
-    struct EnvGuard {
-        userprofile: Option<std::ffi::OsString>,
-        home: Option<std::ffi::OsString>,
-        provider_env: Option<std::ffi::OsString>,
-    }
-    impl Drop for EnvGuard {
+    struct RollbackEnvGuard(Option<std::ffi::OsString>);
+    impl Drop for RollbackEnvGuard {
         fn drop(&mut self) {
-            match &self.userprofile {
-                Some(v) => std::env::set_var("USERPROFILE", v),
-                None => std::env::remove_var("USERPROFILE"),
-            }
-            match &self.home {
-                Some(v) => std::env::set_var("HOME", v),
-                None => std::env::remove_var("HOME"),
-            }
-            match &self.provider_env {
+            match &self.0 {
                 Some(v) => std::env::set_var("TEST_ROLLBACK_PROVIDER_API_KEY", v),
                 None => std::env::remove_var("TEST_ROLLBACK_PROVIDER_API_KEY"),
             }
         }
     }
-    let _guard = EnvGuard {
-        userprofile: std::env::var_os("USERPROFILE"),
-        home: std::env::var_os("HOME"),
-        provider_env: std::env::var_os("TEST_ROLLBACK_PROVIDER_API_KEY"),
-    };
+    let _provider_guard =
+        RollbackEnvGuard(std::env::var_os("TEST_ROLLBACK_PROVIDER_API_KEY"));
+    std::env::remove_var("TEST_ROLLBACK_PROVIDER_API_KEY");
 
     let dir = crate::TempTestDir::new("rpc_cycle_rollback");
-    std::env::set_var("USERPROFILE", dir.path());
-    std::env::set_var("HOME", dir.path());
-    std::env::remove_var("TEST_ROLLBACK_PROVIDER_API_KEY");
+    let _home_guard = crate::HomeGuard::enter(dir.path(), &_env_lock);
 
     let agent_dir = dir.path().join(".mehh").join("agent");
     std::fs::create_dir_all(&agent_dir).unwrap();
@@ -1169,9 +1166,8 @@ async fn rpc_cycle_model_rolls_back_state_on_credential_failure() {
 
 #[tokio::test]
 async fn c18_aborted_prompt_returns_operation_aborted_error() {
-    let temp_dir =
-        std::env::temp_dir().join(format!("mehh_rpc_c18_abort_{}", uuid::Uuid::now_v7()));
-    std::fs::create_dir_all(&temp_dir).unwrap();
+    let env = IsolatedRpcWs::new("rpc_c18_abort").await;
+    let temp_dir = env.ws.clone();
     let (started_tx, mut started_rx) = tokio::sync::watch::channel(false);
 
     struct CancelThenStopProvider {
@@ -1277,15 +1273,13 @@ async fn c18_aborted_prompt_returns_operation_aborted_error() {
 
     drop(writer);
     let _ = rpc_handle.await;
-    let _ = std::fs::remove_dir_all(temp_dir);
 }
 
 #[tokio::test]
 async fn i17_set_thinking_null_bash_validation_and_session_tool_forwarding() {
     use std::sync::Mutex as StdMutex;
-    let temp_dir =
-        std::env::temp_dir().join(format!("mehh_rpc_i17_{}", uuid::Uuid::now_v7()));
-    std::fs::create_dir_all(&temp_dir).unwrap();
+    let env = IsolatedRpcWs::new("rpc_i17").await;
+    let temp_dir = env.ws.clone();
 
     struct SpyBashTool {
         seen: Arc<StdMutex<Vec<serde_json::Map<String, serde_json::Value>>>>,
@@ -1396,14 +1390,12 @@ async fn i17_set_thinking_null_bash_validation_and_session_tool_forwarding() {
     }
 
     let _ = rpc_handle.await;
-    let _ = std::fs::remove_dir_all(temp_dir);
 }
 
 #[tokio::test]
 async fn i17_compact_processes_concurrent_commands_while_running() {
-    let temp_dir =
-        std::env::temp_dir().join(format!("mehh_rpc_compact_conc_{}", uuid::Uuid::now_v7()));
-    std::fs::create_dir_all(&temp_dir).unwrap();
+    let env = IsolatedRpcWs::new("rpc_compact_conc").await;
+    let temp_dir = env.ws.clone();
 
     let (started_tx, mut started_rx) = tokio::sync::watch::channel(false);
     let release = Arc::new(AtomicBool::new(false));
@@ -1472,7 +1464,6 @@ async fn i17_compact_processes_concurrent_commands_while_running() {
     release.store(true, Ordering::SeqCst);
     drop(writer);
     let _ = rpc_handle.await;
-    let _ = std::fs::remove_dir_all(temp_dir);
 }
 
 #[test]
@@ -1587,7 +1578,7 @@ async fn rpc_bash_redacts_secrets_and_logs_executed_and_blocked_audit() {
     let _env_lock = crate::ENV_MUTEX.lock().await;
     let temp_root = std::env::temp_dir().join(format!("mehh_rpc_audit_{}", Uuid::new_v4()));
     let home = temp_root.join("home");
-    let work = temp_root.join("work");
+    let work = home.join("work");
     std::fs::create_dir_all(&home).unwrap();
     std::fs::create_dir_all(&work).unwrap();
     let _home = crate::HomeGuard::enter(&home, &_env_lock);
@@ -1840,11 +1831,11 @@ async fn rpc_loads_discovered_models_and_infers_future_family_models() {
 
 #[tokio::test]
 async fn rpc_prompt_surfaces_proactive_compaction_warning() {
-    let dir = crate::TempTestDir::new("rpc_proactive_warn");
+    let env = IsolatedRpcWs::new("rpc_proactive_warn").await;
     let mut model = make_test_model();
     model.context_window = 4_000;
 
-    let mut sm = SessionManager::in_memory(dir.path());
+    let mut sm = SessionManager::in_memory(&env.ws);
     for i in 0..4 {
         sm.append_message(Message::User(UserMessage {
             content: UserContent::Text(format!("prompt {i}: {}", "word ".repeat(400))),
@@ -1866,7 +1857,7 @@ async fn rpc_prompt_surfaces_proactive_compaction_warning() {
     ]));
 
     let mut session = AgentSession::new_with_trust(
-        dir.path().to_path_buf(),
+        env.ws.clone(),
         model,
         faux,
         sm,

@@ -380,7 +380,11 @@ impl McpClient {
 
         let incoming_permits = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_SERVER_REQUESTS));
         let reader_handle = tokio::spawn(async move {
+            let mut last_transport_err: Option<String> = None;
             while let Some(msg_res) = transport_reader.recv().await {
+                if msg_res.is_ok() {
+                    last_transport_err = None;
+                }
                 match msg_res {
                     Ok(JsonRpcMessage::Response(resp)) => {
                         let key = id_to_key(&resp.id);
@@ -523,6 +527,7 @@ impl McpClient {
                     }
                     Err(e) => {
                         let err_msg = format!("MCP transport error: {e}");
+                        last_transport_err = Some(err_msg.clone());
                         tracing::warn!("{err_msg}");
                         let err_listeners = {
                             let list = lock_std(&err_reader);
@@ -535,7 +540,7 @@ impl McpClient {
                 }
             }
             let was_closed = closed_reader.swap(true, Ordering::SeqCst);
-            let final_reason = "MCP connection closed".to_string();
+            let final_reason = last_transport_err.unwrap_or_else(|| "MCP connection closed".to_string());
             {
                 let mut map = lock_std(&pending_reader);
                 for (_, tx) in map.drain() {
@@ -2693,6 +2698,80 @@ mod client_tests {
             "expected max total timeout cancel reason, got: {reasons:?}"
         );
         client.close().await.unwrap();
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn test_clean_eof_after_stray_transport_error_reports_connection_closed() {
+        use tokio::sync::mpsc;
+
+        struct ScriptedRecvTransport {
+            tx: crate::transport::InMemoryTransport,
+            rx: tokio::sync::Mutex<mpsc::UnboundedReceiver<Option<anyhow::Result<JsonRpcMessage>>>>,
+        }
+
+        #[async_trait]
+        impl McpTransport for ScriptedRecvTransport {
+            async fn send(&self, msg: JsonRpcMessage) -> anyhow::Result<()> {
+                self.tx.send(msg).await
+            }
+
+            async fn recv(&self) -> Option<anyhow::Result<JsonRpcMessage>> {
+                self.rx.lock().await.recv().await.flatten()
+            }
+
+            async fn close(&self) -> anyhow::Result<()> {
+                self.tx.close().await
+            }
+        }
+
+        let (client_out, server_in) = crate::transport::InMemoryTransport::pair();
+        let (recv_tx, recv_rx) = mpsc::unbounded_channel();
+        let transport = Arc::new(ScriptedRecvTransport {
+            tx: client_out,
+            rx: tokio::sync::Mutex::new(recv_rx),
+        });
+
+        let srv = tokio::spawn(async move {
+            if let Some(Ok(JsonRpcMessage::Request(req))) = server_in.recv().await {
+                let resp = JsonRpcResponse::success(
+                    req.id,
+                    serde_json::json!({
+                        "protocolVersion": "2025-06-18",
+                        "capabilities": {},
+                        "serverInfo": { "name": "test-server", "version": "1.0" }
+                    }),
+                );
+                let _ = recv_tx.send(Some(Ok(JsonRpcMessage::Response(resp))));
+            }
+            if let Some(Ok(_)) = server_in.recv().await {}
+            // 1. Mid-stream stray transport error (non-fatal).
+            let _ = recv_tx.send(Some(Err(anyhow::anyhow!("stray mid-stream glitch"))));
+            // 2. Subsequent valid message arrives -> must reset last_transport_err.
+            let _ = recv_tx.send(Some(Ok(JsonRpcMessage::Notification(
+                JsonRpcNotification::new("notifications/tools/list_changed", None),
+            ))));
+            // 3. Call arrives -> close cleanly with EOF instead of replying.
+            if let Some(Ok(_call_req)) = server_in.recv().await {
+                let _ = recv_tx.send(None);
+            }
+        });
+
+        let client = McpClient::connect(transport).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let err = client
+            .call_tool("after_recovery", serde_json::json!({}), None)
+            .await
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("MCP connection closed"),
+            "clean EOF after later valid message must not report stale error: {msg}"
+        );
+        assert!(
+            !msg.contains("stray mid-stream glitch"),
+            "stale transport error must be cleared by subsequent Ok message: {msg}"
+        );
         srv.abort();
     }
 }

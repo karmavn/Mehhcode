@@ -27,7 +27,10 @@ pub use prepare::{
     SandboxInvocation, SandboxPlan,
 };
 pub use redact::{redact_secrets, RedactionSummary};
-pub use violation::{classify_violation, detect_violation, BlockedNetworkAttempt, SandboxViolation, ViolationKind};
+pub use violation::{
+    classify_violation, detect_violation, BlockedNetworkAttempt, SandboxViolation, ViolationKind,
+    STATUS_DLL_INIT_FAILED,
+};
 
 /// Apply the plan to a command. Never silently drops restrictions: if no
 /// kernel backend is available the returned status is `Degraded` (or fails

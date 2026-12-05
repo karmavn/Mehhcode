@@ -908,37 +908,58 @@ fn agents_md_has_no_stale_typescript_workspace_references() {
     );
 }
 
-#[test]
-fn ci_enforces_production_unwrap_and_panic_guard() {
-    let root = workspace_root();
-    let ci_yml = fs::read_to_string(root.join(".github").join("workflows").join("ci.yml"))
-        .expect(".github/workflows/ci.yml must exist");
-    for required in [
+fn assert_workflow_enforces_guard(workflow_rel_path: &str, workflow_yml: &str, require_deny: bool) {
+    let required = [
         "--workspace",
         "--no-deps",
         "--lib",
         "--bins",
         "clippy::unwrap_used",
         "clippy::panic",
-        "cargo-deny-action",
-    ] {
+    ];
+    for req in required {
         assert!(
-            ci_yml.contains(required),
-            "ci.yml must enforce '{required}'"
+            workflow_yml.contains(req),
+            "{workflow_rel_path} must enforce '{req}'"
         );
     }
-    let guard_line = ci_yml
+    if require_deny {
+        assert!(
+            workflow_yml
+                .lines()
+                .any(|l| !l.trim_start().starts_with('#') && l.contains("cargo-deny-action")),
+            "{workflow_rel_path} must enforce active 'cargo-deny-action' step"
+        );
+    }
+    let guard_line = workflow_yml
         .lines()
-        .find(|l| l.contains("clippy::unwrap_used") && l.contains("clippy::panic"))
-        .expect("workspace unwrap/panic guard line must exist");
+        .find(|l| {
+            !l.trim_start().starts_with('#')
+                && l.contains("clippy::unwrap_used")
+                && l.contains("clippy::panic")
+        })
+        .unwrap_or_else(|| panic!("{workflow_rel_path}: workspace unwrap/panic guard line must exist"));
     assert!(
         guard_line.contains("run:")
             && guard_line.contains("--workspace")
             && guard_line.contains("--no-deps")
             && guard_line.contains("--lib")
-            && guard_line.contains("--bins"),
-        "workspace unwrap/panic guard must be a single-line step with --workspace --no-deps --lib --bins: {guard_line}"
+            && guard_line.contains("--bins")
+            && guard_line.contains("-D clippy::unwrap_used")
+            && guard_line.contains("-D clippy::panic"),
+        "{workflow_rel_path} workspace unwrap/panic guard must be a single-line step denying unwrap_used/panic with --workspace --no-deps --lib --bins: {guard_line}"
     );
+}
+
+#[test]
+fn ci_enforces_production_unwrap_and_panic_guard() {
+    let root = workspace_root();
+    let ci_yml = fs::read_to_string(root.join(".github").join("workflows").join("ci.yml"))
+        .expect(".github/workflows/ci.yml must exist");
+    assert_workflow_enforces_guard(".github/workflows/ci.yml", &ci_yml, true);
+    let macos_yml = fs::read_to_string(root.join(".github").join("workflows").join("macos.yml"))
+        .expect(".github/workflows/macos.yml must exist");
+    assert_workflow_enforces_guard(".github/workflows/macos.yml", &macos_yml, false);
 }
 
 #[test]
