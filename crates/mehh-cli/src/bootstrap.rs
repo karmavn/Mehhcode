@@ -360,6 +360,8 @@ pub(crate) async fn bootstrap_session(
         skip_skills: args.no_skills,
         skip_prompt_templates: args.no_prompt_templates,
         no_context_files: args.no_context_files,
+        custom_system_prompt: args.system_prompt.clone(),
+        append_system_prompt: args.append_system_prompt.clone(),
     };
     let mut agent_session = AgentSession::new_with_options(
         cwd.clone(),
@@ -451,13 +453,6 @@ pub(crate) async fn bootstrap_session(
             close_mcp(mcp_manager.as_ref()).await;
             return Err(err);
         }
-    }
-
-    if args.system_prompt.is_some() || args.append_system_prompt.is_some() {
-        agent_session.set_custom_system_prompt(
-            args.system_prompt.clone(),
-            args.append_system_prompt.clone(),
-        );
     }
 
     Ok(BootstrappedSession {

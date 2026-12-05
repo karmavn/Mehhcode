@@ -1,42 +1,35 @@
 //! Context window overflow detection across LLM providers.
 
-use std::sync::OnceLock;
+use std::sync::LazyLock;
 
-use regex::Regex;
+use regex::RegexSet;
 
 use crate::types::{AssistantMessage, StopReason};
 
-fn overflow_patterns() -> &'static [Regex] {
-    static PATTERNS: OnceLock<Vec<Regex>> = OnceLock::new();
-    PATTERNS
-        .get_or_init(|| {
-            [
-                r"(?i)prompt is too long",
-                r"(?i)input is too long for requested model",
-                r"(?i)exceeds the context window",
-                r"(?i)input token count.*exceeds the maximum",
-                r"(?i)maximum prompt length is \d+",
-                r"(?i)reduce the length of the messages",
-                r"(?i)maximum context length is \d+ tokens",
-                r"(?i)exceeds the limit of \d+\s*(?:tokens?|input tokens?|context)",
-                r"(?i)exceeds the available context size",
-                r"(?i)greater than the context length",
-                r"(?i)context window exceeds limit",
-                r"(?i)exceeded model token limit",
-                r"(?i)too large for model with \d+ maximum context length",
-                r"(?i)model_context_window_exceeded",
-                r"(?i)context[_ ]length[_ ]exceeded",
-                r"(?i)too many tokens",
-                r"(?i)token limit exceeded",
-                r"(?i)request_too_large",
-                r"(?i)\b4(00|13)\b\s*(status code)?\s*\(no body\)",
-            ]
-            .into_iter()
-            .map(|p| Regex::new(p).expect("overflow regex must compile"))
-            .collect()
-        })
-        .as_slice()
-}
+static OVERFLOW_PATTERNS: LazyLock<RegexSet> = LazyLock::new(|| {
+    RegexSet::new([
+        r"(?i)prompt is too long",
+        r"(?i)input is too long for requested model",
+        r"(?i)exceeds the context window",
+        r"(?i)input token count.*exceeds the maximum",
+        r"(?i)maximum prompt length is \d+",
+        r"(?i)reduce the length of the messages",
+        r"(?i)maximum context length is \d+ tokens",
+        r"(?i)exceeds the limit of \d+\s*(?:tokens?|input tokens?|context)",
+        r"(?i)exceeds the available context size",
+        r"(?i)greater than the context length",
+        r"(?i)context window exceeds limit",
+        r"(?i)exceeded model token limit",
+        r"(?i)too large for model with \d+ maximum context length",
+        r"(?i)model_context_window_exceeded",
+        r"(?i)context[_ ]length[_ ]exceeded",
+        r"(?i)too many tokens",
+        r"(?i)token limit exceeded",
+        r"(?i)request_too_large",
+        r"(?i)\b4(00|13)\b\s*(status code)?\s*\(no body\)",
+    ])
+    .expect("overflow regex set must compile")
+});
 
 fn is_rate_limit_error(err: &str) -> bool {
     let lower = err.to_ascii_lowercase();
@@ -64,7 +57,7 @@ fn is_rate_limit_error(err: &str) -> bool {
 pub fn is_context_overflow(message: &AssistantMessage, context_window: u64) -> bool {
     if message.stop_reason == StopReason::Error {
         if let Some(err) = message.error_message.as_deref() {
-            if !is_rate_limit_error(err) && overflow_patterns().iter().any(|re| re.is_match(err)) {
+            if !is_rate_limit_error(err) && OVERFLOW_PATTERNS.is_match(err) {
                 return true;
             }
         }

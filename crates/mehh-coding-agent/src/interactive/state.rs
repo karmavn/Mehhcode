@@ -121,7 +121,7 @@ pub struct Selector {
 pub(super) struct StreamingMarkdownPrefix {
     pub(super) prefix_byte_len: usize,
     pub(super) prefix_hash: [u8; 16],
-    pub(super) prefix_lines: Vec<String>,
+    pub(super) prefix_lines: Arc<[String]>,
     pub(super) width: usize,
     pub(super) theme_name: String,
     pub(super) theme_generation: u64,
@@ -349,6 +349,8 @@ pub struct InteractiveState {
     pub pending_terminal_sequences: Vec<String>,
     /// Set by `drain_agent_signals_report_async` when `FileCompletionWarmed` arrives during key drain.
     pub(in crate::interactive) file_completion_warmed: bool,
+    pub(in crate::interactive) cached_custom_provider_ids: Option<Vec<String>>,
+    pub(in crate::interactive) cached_available_themes: Option<Vec<String>>,
 }
 
 impl InteractiveState {
@@ -408,7 +410,27 @@ impl InteractiveState {
             approval_first_rendered_at: None,
             pending_terminal_sequences: Vec::new(),
             file_completion_warmed: false,
+            cached_custom_provider_ids: None,
+            cached_available_themes: None,
         }
+    }
+
+    pub(in crate::interactive) fn set_cached_custom_providers_from_registry(
+        &mut self,
+        reg: &crate::models_config::ModelRegistry,
+    ) {
+        let mut custom_ids: Vec<String> = reg
+            .provider_configs()
+            .keys()
+            .filter(|id| {
+                !mehh_ai::KNOWN_PROVIDERS
+                    .iter()
+                    .any(|spec| spec.id.eq_ignore_ascii_case(id))
+            })
+            .cloned()
+            .collect();
+        custom_ids.sort();
+        self.cached_custom_provider_ids = Some(custom_ids);
     }
 
     pub fn has_tool_approval(&self) -> bool {

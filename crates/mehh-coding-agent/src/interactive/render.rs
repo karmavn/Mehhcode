@@ -469,39 +469,104 @@ pub(super) fn scroll_pill_text(offset: usize, max_scroll: usize, new_lines: usiz
     format!("↑ Paused at {pct}% · +{new_lines} new lines · Ctrl+End to jump")
 }
 
-pub(super) fn hash_with_sha256(f: impl FnOnce(&mut sha2::Sha256)) -> [u8; 16] {
-    use sha2::Digest;
-    let mut h = sha2::Sha256::new();
-    f(&mut h);
-    let digest = h.finalize();
-    let mut out = [0u8; 16];
-    out.copy_from_slice(&digest[..16]);
-    out
+struct FastHasher128 {
+    h1: u64,
+    h2: u64,
+}
+
+impl FastHasher128 {
+    fn new() -> Self {
+        Self {
+            h1: 0x243f_6a88_85a3_08d3,
+            h2: 0x1319_8a2e_0370_7344,
+        }
+    }
+
+    #[inline]
+    fn mix64(mut x: u64) -> u64 {
+        x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        x ^ (x >> 31)
+    }
+
+    #[inline]
+    fn absorb(&mut self, data: &[u8]) {
+        let (chunks, rem) = data.as_chunks::<8>();
+        for chunk in chunks {
+            let v = u64::from_le_bytes(*chunk);
+            self.h1 = Self::mix64(self.h1 ^ v);
+            self.h2 = Self::mix64(self.h2.rotate_left(17) ^ v.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        }
+        if !rem.is_empty() {
+            let mut tail = [0u8; 8];
+            tail[..rem.len()].copy_from_slice(rem);
+            let v = u64::from_le_bytes(tail);
+            self.h1 = Self::mix64(self.h1 ^ v ^ (rem.len() as u64));
+            self.h2 = Self::mix64(self.h2.rotate_left(13) ^ v);
+        }
+    }
+
+    #[inline]
+    fn write_u8(&mut self, b: u8) {
+        self.h1 = Self::mix64(self.h1 ^ u64::from(b));
+        self.h2 = Self::mix64(self.h2.rotate_left(7) ^ u64::from(b));
+    }
+
+    #[inline]
+    fn write_u64(&mut self, v: u64) {
+        self.h1 = Self::mix64(self.h1 ^ v);
+        self.h2 = Self::mix64(self.h2.rotate_left(19) ^ v.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+    }
+
+    #[inline]
+    fn write_str(&mut self, s: &str) {
+        self.write_u64(s.len() as u64);
+        self.absorb(s.as_bytes());
+    }
+
+    fn finish(self) -> [u8; 16] {
+        let a = Self::mix64(self.h1 ^ self.h2.rotate_left(29));
+        let b = Self::mix64(self.h2 ^ a.rotate_left(31));
+        let mut out = [0u8; 16];
+        out[..8].copy_from_slice(&a.to_le_bytes());
+        out[8..].copy_from_slice(&b.to_le_bytes());
+        out
+    }
 }
 
 pub(super) fn hash_str_128(s: &str) -> [u8; 16] {
-    hash_with_sha256(|h| {
-        use sha2::Digest;
-        h.update((s.len() as u64).to_le_bytes());
-        h.update(s.as_bytes());
-    })
+    let mut h = FastHasher128::new();
+    h.write_str(s);
+    h.finish()
+}
+
+fn hash_assistant_item_from_parts(thinking_hash: &[u8; 16], text_hash: &[u8; 16]) -> [u8; 16] {
+    let mut h = FastHasher128::new();
+    h.write_u8(1);
+    h.absorb(thinking_hash);
+    h.absorb(text_hash);
+    h.finish()
 }
 
 pub(super) fn hash_transcript_item(item: &TranscriptItem) -> [u8; 16] {
-    use sha2::Digest;
-    let feed_str = |h: &mut sha2::Sha256, s: &str| {
-        h.update((s.len() as u64).to_le_bytes());
-        h.update(s.as_bytes());
-    };
-    hash_with_sha256(|h| match item {
+    let mut h = FastHasher128::new();
+    match item {
         TranscriptItem::User(text) => {
-            h.update([0]);
-            feed_str(h, text);
+            h.write_u8(0);
+            h.write_str(text);
         }
         TranscriptItem::Assistant { thinking, text } => {
-            h.update([1]);
-            feed_str(h, thinking);
-            feed_str(h, text);
+            let th = if thinking.is_empty() {
+                [0u8; 16]
+            } else {
+                hash_str_128(thinking)
+            };
+            let tx = if text.is_empty() {
+                [0u8; 16]
+            } else {
+                hash_str_128(text)
+            };
+            return hash_assistant_item_from_parts(&th, &tx);
         }
         TranscriptItem::ToolCall {
             id,
@@ -513,29 +578,29 @@ pub(super) fn hash_transcript_item(item: &TranscriptItem) -> [u8; 16] {
             diff,
             duration_ms,
         } => {
-            h.update([2]);
-            feed_str(h, id);
-            feed_str(h, name);
-            feed_str(h, status);
-            h.update([u8::from(*is_error)]);
-            feed_str(h, args_summary);
-            h.update((output_preview.len() as u64).to_le_bytes());
+            h.write_u8(2);
+            h.write_str(id);
+            h.write_str(name);
+            h.write_str(status);
+            h.write_u8(u8::from(*is_error));
+            h.write_str(args_summary);
+            h.write_u64(output_preview.len() as u64);
             for line in output_preview {
-                feed_str(h, line);
+                h.write_str(line);
             }
             match diff {
                 Some(d) => {
-                    h.update([1]);
-                    feed_str(h, d);
+                    h.write_u8(1);
+                    h.write_str(d);
                 }
-                None => h.update([0]),
+                None => h.write_u8(0),
             }
             match duration_ms {
                 Some(ms) => {
-                    h.update([1]);
-                    h.update(ms.to_le_bytes());
+                    h.write_u8(1);
+                    h.write_u64(*ms);
                 }
-                None => h.update([0]),
+                None => h.write_u8(0),
             }
         }
         TranscriptItem::Subagent {
@@ -545,24 +610,25 @@ pub(super) fn hash_transcript_item(item: &TranscriptItem) -> [u8; 16] {
             is_error,
             children,
         } => {
-            h.update([3]);
-            feed_str(h, id);
-            feed_str(h, mode);
-            feed_str(h, status);
-            h.update([u8::from(*is_error)]);
-            h.update((children.len() as u64).to_le_bytes());
+            h.write_u8(3);
+            h.write_str(id);
+            h.write_str(mode);
+            h.write_str(status);
+            h.write_u8(u8::from(*is_error));
+            h.write_u64(children.len() as u64);
             for child in children {
-                feed_str(h, &child.child_id);
-                feed_str(h, &child.label);
-                feed_str(h, &child.status);
-                feed_str(h, &child.detail);
+                h.write_str(&child.child_id);
+                h.write_str(&child.label);
+                h.write_str(&child.status);
+                h.write_str(&child.detail);
             }
         }
         TranscriptItem::System(text) => {
-            h.update([4]);
-            feed_str(h, text);
+            h.write_u8(4);
+            h.write_str(text);
         }
-    })
+    }
+    h.finish()
 }
 
 fn is_unsafe_markdown_boundary_line(trimmed: &str, leading_spaces: usize) -> bool {
@@ -740,30 +806,35 @@ pub(super) fn render_markdown_incremental(
     let prefix_src = &clean_text[..split_byte];
     let prefix_hash = hash_str_128(prefix_src);
 
-    let prefix_lines = if let Some(cached) = prev.filter(|p| {
+    let prefix_lines: Arc<[String]> = if let Some(cached) = prev.filter(|p| {
         p.width == width && p.theme_name == theme.name && p.theme_generation == theme_generation
     }) {
         if cached.prefix_byte_len == split_byte && cached.prefix_hash == prefix_hash {
-            cached.prefix_lines.clone()
+            Arc::clone(&cached.prefix_lines)
         } else if cached.prefix_byte_len < split_byte
             && clean_text.is_char_boundary(cached.prefix_byte_len)
             && hash_str_128(&clean_text[..cached.prefix_byte_len]) == cached.prefix_hash
         {
             let mid = clean_text[cached.prefix_byte_len..split_byte].trim_start_matches(['\r', '\n']);
-            let mut combined = cached.prefix_lines.clone();
-            if !mid.trim().is_empty() {
+            if mid.trim().is_empty() {
+                Arc::clone(&cached.prefix_lines)
+            } else {
                 let mid_lines = mehh_tui::render_markdown(mid, theme, width);
+                let mut combined = Vec::with_capacity(
+                    cached.prefix_lines.len() + mid_lines.len() + usize::from(!cached.prefix_lines.is_empty() && !mid_lines.is_empty()),
+                );
+                combined.extend(cached.prefix_lines.iter().cloned());
                 if !combined.is_empty() && !mid_lines.is_empty() {
                     combined.push(String::new());
                 }
                 combined.extend(mid_lines);
+                Arc::from(combined)
             }
-            combined
         } else {
-            mehh_tui::render_markdown(prefix_src, theme, width)
+            Arc::from(mehh_tui::render_markdown(prefix_src, theme, width))
         }
     } else {
-        mehh_tui::render_markdown(prefix_src, theme, width)
+        Arc::from(mehh_tui::render_markdown(prefix_src, theme, width))
     };
 
     let tail_lines = mehh_tui::render_markdown(tail, theme, width);
@@ -1552,7 +1623,22 @@ pub fn render_interactive_frame(
             | ((state.thinking_expanded as u8) << 1)
             | ((is_current_item as u8) << 2);
         let frame_key = if needs_frame { state.loader.frame } else { 0 };
-        let item_hash = hash_transcript_item(item);
+        let (pre_thinking_hash, pre_text_hash, item_hash) = match item {
+            TranscriptItem::Assistant { thinking, text } => {
+                let th = if thinking.is_empty() {
+                    [0u8; 16]
+                } else {
+                    hash_str_128(thinking)
+                };
+                let tx = if text.is_empty() {
+                    [0u8; 16]
+                } else {
+                    hash_str_128(text)
+                };
+                (th, tx, hash_assistant_item_from_parts(&th, &tx))
+            }
+            _ => ([0u8; 16], [0u8; 16], hash_transcript_item(item)),
+        };
         if let Some(ref entry) = cache[item_idx] {
             if entry.width == transcript_width
                 && entry.flags == flags
@@ -1580,7 +1666,7 @@ pub fn render_interactive_frame(
             TranscriptItem::Assistant { thinking, text } => {
                 let prev_entry = cache[item_idx].as_ref();
                 if !thinking.is_empty() && !hide_thinking {
-                    thinking_hash = hash_str_128(thinking);
+                    thinking_hash = pre_thinking_hash;
                     let reuse_thinking = prev_entry.is_some_and(|prev| {
                         prev.width == transcript_width
                             && prev.flags == flags
@@ -1605,10 +1691,9 @@ pub fn render_interactive_frame(
                         let rendered_thinking = wrap_text_with_ansi(&formatted, transcript_width);
                         thinking_lines = Arc::from(rendered_thinking);
                     }
-                    item_lines.extend(thinking_lines.iter().cloned());
                 }
                 if !text.is_empty() {
-                    text_hash = hash_str_128(text);
+                    text_hash = pre_text_hash;
                     let reuse_text = prev_entry.is_some_and(|prev| {
                         prev.width == transcript_width
                             && prev.theme_name == theme.name
@@ -1632,6 +1717,10 @@ pub fn render_interactive_frame(
                         text_lines = Arc::from(rendered_md);
                         streaming_md = md_cache;
                     }
+                }
+                if !thinking_lines.is_empty() && !text_lines.is_empty() {
+                    item_lines.reserve(thinking_lines.len() + text_lines.len());
+                    item_lines.extend(thinking_lines.iter().cloned());
                     item_lines.extend(text_lines.iter().cloned());
                 }
             }
@@ -1747,7 +1836,13 @@ pub fn render_interactive_frame(
                 }
             }
         }
-        let rendered: Arc<[String]> = Arc::from(item_lines);
+        let rendered: Arc<[String]> = if item_lines.is_empty() && !text_lines.is_empty() && thinking_lines.is_empty() {
+            Arc::clone(&text_lines)
+        } else if item_lines.is_empty() && !thinking_lines.is_empty() && text_lines.is_empty() {
+            Arc::clone(&thinking_lines)
+        } else {
+            Arc::from(item_lines)
+        };
         total_transcript_lines += rendered.len();
         cache[item_idx] = Some(super::state::CachedTranscriptEntry {
             width: transcript_width,

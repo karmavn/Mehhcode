@@ -454,9 +454,14 @@ impl AgentSession {
             let tracked_user_tail = tracked_user_tail.clone();
 
             Box::pin(async move {
-                let moim_raw = session_trusted
-                    .then(|| read_bounded_moim(&session_cwd))
-                    .flatten();
+                let moim_raw = if session_trusted {
+                    tokio::task::spawn_blocking(move || read_bounded_moim(&session_cwd))
+                        .await
+                        .ok()
+                        .flatten()
+                } else {
+                    None
+                };
                 let (block_opt, moim_file_opt) = {
                     let read = todo_state.read().await;
                     read.format_blocks_from_moim(moim_raw.as_deref())

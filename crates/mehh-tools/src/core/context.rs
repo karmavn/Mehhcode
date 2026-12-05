@@ -89,12 +89,50 @@ fn canonicalize_lossy_checked(path: &Path) -> Result<(PathBuf, bool), String> {
             })?
     };
 
-    if !anchored
-        .components()
-        .any(|c| matches!(c, Component::ParentDir))
-    {
+    if !anchored.components().any(|c| {
+        matches!(c, Component::ParentDir | Component::CurDir)
+            || matches!(c, Component::Normal(s) if s == "." || s == "..")
+    }) {
         if let Ok(canon) = anchored.canonicalize() {
             return Ok((canon, false));
+        }
+
+        // Fast path for non-existent paths without `.` / `..`: rebuild normalized components
+        // (stripping trailing `/` and non-leading `.`) before calling `symlink_metadata` so OS
+        // `lstat`/`GetFileAttributesExW` never dereferences a dangling symlink at a missing boundary.
+        let clean: PathBuf = anchored.components().collect();
+        let mut cur = clean.as_path();
+        let mut missing_tail: Vec<&std::ffi::OsStr> = Vec::new();
+        let mut hit_existing = false;
+        loop {
+            match std::fs::symlink_metadata(cur) {
+                Ok(_) => {
+                    hit_existing = true;
+                    break;
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    let Some(name) = cur.file_name() else {
+                        break;
+                    };
+                    let Some(parent) = cur.parent() else {
+                        break;
+                    };
+                    if parent == cur {
+                        break;
+                    }
+                    missing_tail.push(name);
+                    cur = parent;
+                }
+                Err(_) => break,
+            }
+        }
+        if hit_existing && !missing_tail.is_empty() {
+            if let Ok(mut canon_base) = cur.canonicalize() {
+                for seg in missing_tail.into_iter().rev() {
+                    canon_base.push(seg);
+                }
+                return Ok((canon_base, false));
+            }
         }
     }
 
@@ -541,11 +579,21 @@ mod tests {
         }
 
         let policy = PathPolicy::WorkspaceOnly(vec![ws.path().to_path_buf()]);
-        let err1 = resolve_path(ws.path(), &policy, "escape.txt").unwrap_err();
-        assert!(err1.contains("outside the allowed workspace"), "got: {err1}");
-
-        let err2 = resolve_path(ws.path(), &policy, "escape_dir/sub/new.txt").unwrap_err();
-        assert!(err2.contains("outside the allowed workspace"), "got: {err2}");
+        for candidate in [
+            "escape.txt",
+            "escape.txt/",
+            "escape_dir/",
+            "escape_dir/.",
+            "escape_dir/./new.txt",
+            "./escape_dir/",
+            "escape_dir/sub/new.txt",
+        ] {
+            let err = resolve_path(ws.path(), &policy, candidate).unwrap_err();
+            assert!(
+                err.contains("outside the allowed workspace"),
+                "{candidate}: got {err}"
+            );
+        }
     }
 
     #[test]

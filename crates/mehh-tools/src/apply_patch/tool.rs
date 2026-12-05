@@ -346,9 +346,9 @@ async fn prepare_patch_hunks(
                 if record_undo && orig_bytes.len() > MAX_SNAPSHOT_BYTES {
                     undo_unavailable = true;
                 }
-                let orig_text = String::from_utf8(orig_bytes.clone())
+                let orig_text = std::str::from_utf8(&orig_bytes)
                     .map_err(|e| format!("File '{raw_path}' is not valid UTF-8: {e}"))?;
-                let new_text = apply_update_chunks(&orig_text, &raw_path, &chunks)?;
+                let new_text = apply_update_chunks(orig_text, &raw_path, &chunks)?;
                 if new_text == orig_text {
                     return Err(format!(
                         "No changes made to '{raw_path}'. Patch produced identical content."
@@ -462,9 +462,9 @@ async fn prepare_patch_hunks(
                 let new_bytes = if chunks.is_empty() {
                     orig_bytes.clone()
                 } else {
-                    let orig_text = String::from_utf8(orig_bytes.clone())
+                    let orig_text = std::str::from_utf8(&orig_bytes)
                         .map_err(|e| format!("File '{raw_from}' is not valid UTF-8: {e}"))?;
-                    apply_update_chunks(&orig_text, &raw_from, &chunks)?.into_bytes()
+                    apply_update_chunks(orig_text, &raw_from, &chunks)?.into_bytes()
                 };
                 let post_hash = sha256_bytes(&new_bytes);
                 prepared.push(PreparedHunk::Move {

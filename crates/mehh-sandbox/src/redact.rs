@@ -349,47 +349,113 @@ fn try_match_inline_env_secret(line: &str, pos: usize) -> Option<(usize, usize)>
     Some((val_start, val_end))
 }
 
-fn redact_line_inline(line: &str, summary: &mut RedactionSummary) -> String {
-    let mut out = String::with_capacity(line.len());
-    let mut pos = 0usize;
+struct RedactionWriter<'a> {
+    input: &'a str,
+    out: Option<String>,
+    copied_up_to: usize,
+    summary: RedactionSummary,
+}
 
-    while pos < line.len() {
-        if let Some(end) = try_match_prefixed_key(line, pos) {
-            out.push_str("[REDACTED:api_key]");
-            summary.record("api_key");
-            pos = end;
-            continue;
+impl<'a> RedactionWriter<'a> {
+    fn new(input: &'a str) -> Self {
+        Self {
+            input,
+            out: None,
+            copied_up_to: 0,
+            summary: RedactionSummary::default(),
         }
-        if let Some((tok_start, end)) = try_match_bearer(line, pos) {
-            out.push_str(&line[pos..tok_start]);
-            out.push_str("[REDACTED:bearer_token]");
-            summary.record("bearer_token");
-            pos = end;
-            continue;
-        }
-        if let Some((val_start, val_end)) = try_match_inline_env_secret(line, pos) {
-            out.push_str(&line[pos..val_start]);
-            out.push_str("[REDACTED:env_secret]");
-            summary.record("env_secret");
-            pos = val_end;
-            continue;
-        }
-        let ch = line[pos..].chars().next().unwrap_or('\0');
-        out.push(ch);
-        pos += ch.len_utf8();
     }
 
-    out
+    fn emit(&mut self, replace_start: usize, replace_end: usize, marker: &str, category: &'static str) {
+        let buf = self
+            .out
+            .get_or_insert_with(|| String::with_capacity(self.input.len()));
+        buf.push_str(&self.input[self.copied_up_to..replace_start]);
+        buf.push_str(marker);
+        self.copied_up_to = replace_end;
+        self.summary.record(category);
+    }
+
+    fn scan_line_inline(&mut self, line_offset: usize, line: &str) {
+        let bytes = line.as_bytes();
+        let has_eq = bytes.contains(&b'=');
+        let mut pos = 0usize;
+
+        while pos < bytes.len() {
+            let b = bytes[pos];
+            if is_word_boundary_before(bytes, pos) {
+                if matches!(b, b's' | b'g' | b'x' | b'A' | b'h') {
+                    if let Some(end) = try_match_prefixed_key(line, pos) {
+                        self.emit(
+                            line_offset + pos,
+                            line_offset + end,
+                            "[REDACTED:api_key]",
+                            "api_key",
+                        );
+                        pos = end;
+                        continue;
+                    }
+                }
+                if matches!(b, b'b' | b'B') {
+                    if let Some((tok_start, end)) = try_match_bearer(line, pos) {
+                        self.emit(
+                            line_offset + tok_start,
+                            line_offset + end,
+                            "[REDACTED:bearer_token]",
+                            "bearer_token",
+                        );
+                        pos = end;
+                        continue;
+                    }
+                }
+                if has_eq && (b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_') {
+                    if let Some((val_start, val_end)) = try_match_inline_env_secret(line, pos) {
+                        self.emit(
+                            line_offset + val_start,
+                            line_offset + val_end,
+                            "[REDACTED:env_secret]",
+                            "env_secret",
+                        );
+                        pos = val_end;
+                        continue;
+                    }
+                }
+            }
+            if b < 0x80 {
+                if b.is_ascii_alphanumeric() || b == b'_' {
+                    pos += 1;
+                    while pos < bytes.len()
+                        && (bytes[pos].is_ascii_alphanumeric() || bytes[pos] == b'_')
+                    {
+                        pos += 1;
+                    }
+                } else {
+                    pos += 1;
+                }
+            } else {
+                pos += line[pos..].chars().next().map_or(1, char::len_utf8);
+            }
+        }
+    }
+
+    fn finish(self) -> (String, RedactionSummary) {
+        match self.out {
+            Some(mut buf) => {
+                buf.push_str(&self.input[self.copied_up_to..]);
+                (buf, self.summary)
+            }
+            None => (self.input.to_string(), self.summary),
+        }
+    }
 }
 
 /// Redacts private keys, API tokens, Bearer tokens, and secret environment dumps from output text.
 pub fn redact_secrets(input: &str) -> (String, RedactionSummary) {
-    let mut summary = RedactionSummary::default();
     if input.is_empty() {
-        return (String::new(), summary);
+        return (String::new(), RedactionSummary::default());
     }
 
-    let mut out = String::with_capacity(input.len());
+    let mut writer = RedactionWriter::new(input);
     let mut pos = 0usize;
 
     while pos < input.len() {
@@ -403,36 +469,65 @@ pub fn redact_secrets(input: &str) -> (String, RedactionSummary) {
         if let Some(pem_rel) = line.find("-----BEGIN ") {
             if let Some(end) = try_match_pem_block(input, pos + pem_rel, &line[..pem_rel]) {
                 if pem_rel > 0 {
-                    let prefix_redacted = redact_line_inline(&line[..pem_rel], &mut summary);
-                    out.push_str(&prefix_redacted);
+                    writer.scan_line_inline(pos, &line[..pem_rel]);
                 }
-                out.push_str("[REDACTED:private_key]");
-                summary.record("private_key");
+                writer.emit(pos + pem_rel, end, "[REDACTED:private_key]", "private_key");
                 pos = end;
                 continue;
             }
         }
 
-        if let Some((val_start, val_end)) = try_match_secret_env_line(line) {
-            out.push_str(&line[..val_start]);
-            out.push_str("[REDACTED:env_secret]");
-            summary.record("env_secret");
-            if val_end < line.len() {
-                let tail = redact_line_inline(&line[val_end..], &mut summary);
-                out.push_str(&tail);
+        if line.as_bytes().contains(&b'=') {
+            if let Some((val_start, val_end)) = try_match_secret_env_line(line) {
+                writer.emit(
+                    pos + val_start,
+                    pos + val_end,
+                    "[REDACTED:env_secret]",
+                    "env_secret",
+                );
+                if val_end < line.len() {
+                    writer.scan_line_inline(pos + val_end, &line[val_end..]);
+                }
+                pos = if has_nl { line_end + 1 } else { line_end };
+                continue;
             }
-        } else {
-            let redacted_line = redact_line_inline(line, &mut summary);
-            out.push_str(&redacted_line);
         }
 
-        if has_nl {
-            out.push('\n');
-            pos = line_end + 1;
-        } else {
-            pos = line_end;
-        }
+        writer.scan_line_inline(pos, line);
+        pos = if has_nl { line_end + 1 } else { line_end };
     }
 
-    (out, summary)
+    writer.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::redact_secrets;
+
+    #[test]
+    fn redact_secrets_handles_multi_redaction_chaining_utf8_and_crlf() {
+        let clean = "plain text\r\ncafé\r\n";
+        let (clean_out, clean_sum) = redact_secrets(clean);
+        assert_eq!(clean_out, clean);
+        assert_eq!(clean_sum.count, 0);
+
+        let input = concat!(
+            "\u{00e9}AKIAIOSFODNN7EXAMPLE and bearer AbCdEfGh12345678901234 and _API_KEY=supersecret99 2FA_SECRET=tokensecret88\r\n",
+            "sk-1234567890AbCdEfGhIjKlMnOpQr -----BEGIN RSA PRIVATE KEY-----\r\n",
+            "MIIEowIBAAKCAQEAn9\r\n",
+            "-----END RSA PRIVATE KEY-----\r\n",
+            "MY_TOKEN=envval12345678 trailing café ghp_abcdefghijklmnopqrstuvwxyz\r\n",
+        );
+        let (out, summary) = redact_secrets(input);
+        assert_eq!(
+            out,
+            concat!(
+                "\u{00e9}[REDACTED:api_key] and bearer [REDACTED:bearer_token] and _API_KEY=[REDACTED:env_secret] 2FA_SECRET=[REDACTED:env_secret]\r\n",
+                "[REDACTED:api_key] [REDACTED:private_key]\r\n",
+                "MY_TOKEN=[REDACTED:env_secret] trailing café [REDACTED:api_key]\r\n",
+            )
+        );
+        assert_eq!(summary.count, 8);
+        assert_eq!(summary.categories, vec!["api_key", "bearer_token", "env_secret", "private_key"]);
+    }
 }

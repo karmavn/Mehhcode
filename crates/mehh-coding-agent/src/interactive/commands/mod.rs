@@ -39,7 +39,7 @@ use settings_ui::{
 pub(super) use autocomplete::{
     slash_argument_candidates, update_autocomplete_with_context, update_autocomplete_with_cwd,
 };
-pub(super) use autocomplete::update_autocomplete_with_context_and_tx;
+pub(super) use autocomplete::update_autocomplete_for_state;
 
 const BUILTIN_SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/connect", "Connect a provider (OAuth, API key, or custom endpoint)"),
@@ -1415,6 +1415,7 @@ Keybindings:
             match session.reload() {
                 Ok(()) => {
                     state.theme_preview_cache.clear();
+                    state.cached_available_themes = None;
                     state.set_theme(Theme::load(session.settings.theme.as_deref()));
                     refresh_connected_state(session, state);
                     state.items.push(TranscriptItem::System(

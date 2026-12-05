@@ -127,21 +127,32 @@ impl SettingsList {
             return (0..self.items.len()).collect();
         }
         fuzzy_filter_indexed(&self.items, &self.filter, |item| {
-            let values_joined = item.values.join(" ");
-            let mut parts = vec![item.label.as_str(), item.id.as_str()];
+            let extra_cap = item.category.as_ref().map_or(0, |s| s.len() + 1)
+                + item.description.as_ref().map_or(0, |s| s.len() + 1)
+                + item.values.iter().map(|v| v.len() + 1).sum::<usize>()
+                + item.current_value.len()
+                + 2;
+            let mut buf = String::with_capacity(item.label.len() + item.id.len() + extra_cap);
+            buf.push_str(&item.label);
+            buf.push(' ');
+            buf.push_str(&item.id);
             if let Some(cat) = &item.category {
-                parts.push(cat.as_str());
+                buf.push(' ');
+                buf.push_str(cat);
             }
             if let Some(desc) = &item.description {
-                parts.push(desc.as_str());
+                buf.push(' ');
+                buf.push_str(desc);
             }
-            if !values_joined.is_empty() {
-                parts.push(values_joined.as_str());
+            for v in &item.values {
+                buf.push(' ');
+                buf.push_str(v);
             }
             if !item.values.contains(&item.current_value) {
-                parts.push(item.current_value.as_str());
+                buf.push(' ');
+                buf.push_str(&item.current_value);
             }
-            parts.join(" ")
+            buf
         })
         .into_iter()
         .map(|(idx, _)| idx)
@@ -363,6 +374,7 @@ impl SettingsList {
         let mut last_category: Option<&str> = None;
         let mut lines = Vec::new();
         let mut row_map: Vec<Option<(usize, String)>> = Vec::new();
+        let mut row = String::with_capacity(width + 128);
         for (vis_idx, &item_idx) in filtered[start..end].iter().enumerate() {
             let actual_idx = start + vis_idx;
             let item = &self.items[item_idx];
@@ -383,40 +395,56 @@ impl SettingsList {
             }
             let is_selected = actual_idx == selected;
 
-            let clean_label = sanitize_terminal_text(&item.label, false);
-            let clean_val = sanitize_terminal_text(&item.current_value, false);
-            let val_display = if is_selected && item.values.len() > 1 {
-                format!("‹ {clean_val} ›")
-            } else {
-                clean_val
-            };
+            let clean_label = crate::ansi::sanitize_terminal_text_cow(&item.label, false);
+            let clean_val = crate::ansi::sanitize_terminal_text_cow(&item.current_value, false);
+            let has_cycle = is_selected && item.values.len() > 1;
             let label_len = visible_width(&clean_label);
-            let pad = " ".repeat(max_label_width.saturating_sub(label_len));
-            let value_len = visible_width(&val_display);
-            let used = 2 + label_len + pad.len() + 2 + value_len;
-            let tail_pad = " ".repeat(width.saturating_sub(used));
+            let label_pad_len = max_label_width.saturating_sub(label_len);
+            let value_len = visible_width(&clean_val) + if has_cycle { 4 } else { 0 };
+            let used = 2 + label_len + label_pad_len + 2 + value_len;
+            let tail_pad_len = width.saturating_sub(used);
             let reset = "\x1b[0m";
             let bg = theme.selected_bg.as_str();
-            let rebg = bg;
 
-            let row = if is_selected {
-                format!(
-                    "{bg}{accent}▎ {reset}{rebg}\x1b[1m{label}{pad}  {reset}{rebg}{value_color}{val_display}{tail_pad}{reset}",
-                    accent = theme.accent,
-                    label = clean_label,
-                    value_color = theme.accent,
-                )
+            row.clear();
+            if is_selected {
+                row.push_str(bg);
+                row.push_str(&theme.accent);
+                row.push_str("▎ ");
+                row.push_str(reset);
+                row.push_str(bg);
+                row.push_str("\x1b[1m");
+                row.push_str(&clean_label);
+                row.extend(std::iter::repeat_n(' ', label_pad_len));
+                row.push_str("  ");
+                row.push_str(reset);
+                row.push_str(bg);
+                row.push_str(&theme.accent);
+                if has_cycle {
+                    row.push_str("‹ ");
+                    row.push_str(&clean_val);
+                    row.push_str(" ›");
+                } else {
+                    row.push_str(&clean_val);
+                }
+                row.extend(std::iter::repeat_n(' ', tail_pad_len));
+                row.push_str(reset);
             } else {
                 let val_color = match item.current_value.as_str() {
                     "auto" => &theme.warning,
                     "off" | "hide" | "false" => &theme.dim,
                     _ => &theme.text,
                 };
-                format!(
-                    "  {label}{pad}  {reset}{val_color}{val_display}{tail_pad}{reset}",
-                    label = clean_label,
-                )
-            };
+                row.push_str("  ");
+                row.push_str(&clean_label);
+                row.extend(std::iter::repeat_n(' ', label_pad_len));
+                row.push_str("  ");
+                row.push_str(reset);
+                row.push_str(val_color);
+                row.push_str(&clean_val);
+                row.extend(std::iter::repeat_n(' ', tail_pad_len));
+                row.push_str(reset);
+            }
             lines.push(truncate_to_width(&row, width, "...", false));
             row_map.push(Some((actual_idx, item.id.clone())));
         }

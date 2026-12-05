@@ -2,6 +2,7 @@ use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
 const MAX_UNDO_SNAPSHOTS: usize = 100;
+const MAX_HISTORY_ENTRIES: usize = 500;
 const TYPING_COALESCE_WINDOW: Duration = Duration::from_millis(500);
 
 use crate::ansi::wrap_text_with_ansi;
@@ -1058,6 +1059,10 @@ impl Editor {
         if bindings.matches(key, TuiAction::Submit) {
             let submitted = self.text();
             if !submitted.trim().is_empty() {
+                if self.history.len() >= MAX_HISTORY_ENTRIES {
+                    let drain_n = self.history.len() + 1 - MAX_HISTORY_ENTRIES;
+                    self.history.drain(..drain_n);
+                }
                 self.history.push(submitted.clone());
             }
             self.clear();
@@ -1872,5 +1877,45 @@ mod tests {
             colored.contains(&theme.accent),
             "valid paste marker with cursor inside must remain colored: {colored:?}"
         );
+    }
+
+    #[test]
+    fn submit_caps_history_at_max_entries() {
+        let mut editor = Editor::new();
+        let kb = Keybindings::default_bindings();
+        let total = MAX_HISTORY_ENTRIES + 25;
+        for i in 0..total {
+            editor.set_text(&format!("prompt-{i}"));
+            let out = editor.handle_editor_key("enter", &kb);
+            assert!(matches!(out, EditorOutput::Submit(_)));
+        }
+        assert_eq!(editor.history.len(), MAX_HISTORY_ENTRIES);
+        assert_eq!(editor.history.first().map(String::as_str), Some("prompt-25"));
+        assert_eq!(
+            editor.history.last().map(String::as_str),
+            Some(&*format!("prompt-{}", total - 1))
+        );
+        assert!(editor.history_idx.is_none());
+
+        assert_eq!(
+            editor.handle_editor_key("up", &kb),
+            EditorOutput::Changed(format!("prompt-{}", total - 1))
+        );
+        assert_eq!(editor.text(), format!("prompt-{}", total - 1));
+        assert_eq!(
+            editor.handle_editor_key("down", &kb),
+            EditorOutput::Changed(String::new())
+        );
+        assert_eq!(editor.text(), "");
+        assert!(editor.history_idx.is_none());
+
+        assert_eq!(
+            editor.handle_editor_key("up", &kb),
+            EditorOutput::Changed(format!("prompt-{}", total - 1))
+        );
+        let resubmitted = editor.handle_editor_key("enter", &kb);
+        assert!(matches!(resubmitted, EditorOutput::Submit(_)));
+        assert_eq!(editor.history.len(), MAX_HISTORY_ENTRIES);
+        assert!(editor.history_idx.is_none());
     }
 }

@@ -248,6 +248,7 @@ pub(in crate::interactive) fn connected_providers_with_session(
 /// Refreshes `state.connected_provider_count` from auth/env/models configuration.
 pub(in crate::interactive) fn refresh_connected_state(session: &AgentSession, state: &mut InteractiveState) {
     let (reg, _warn) = load_interactive_registry(state);
+    state.set_cached_custom_providers_from_registry(&reg);
     let (connected, _auth_warn) = connected_providers_with_session(session, state, &reg);
     state.connected_provider_count = connected
         .iter()
@@ -370,6 +371,7 @@ pub(in crate::interactive) fn open_connect_provider_selector(
     state: &mut InteractiveState,
 ) {
     let (reg, _warn) = load_interactive_registry(state);
+    state.set_cached_custom_providers_from_registry(&reg);
     let (connected, auth_err) = connected_providers_with_session(session, state, &reg);
     open_connect_provider_selector_with(session, state, &reg, &connected, auth_err);
 }
@@ -406,6 +408,7 @@ pub(in crate::interactive) fn open_connect_for_provider(
     let prov_id = trimmed.to_ascii_lowercase();
     let supports_oauth = crate::auth::oauth_kind_for_provider(&prov_id).is_some();
     let (reg, warn) = load_interactive_registry(state);
+    state.set_cached_custom_providers_from_registry(&reg);
     if let Some(w) = warn {
         state.items.push(TranscriptItem::System(w));
     }
@@ -535,6 +538,7 @@ pub(in crate::interactive) async fn disconnect_provider(
 /// Opens `/model` listing ONLY models from connected providers, or redirects to `/connect` when none are connected.
 pub(in crate::interactive) fn open_model_selector(session: &AgentSession, state: &mut InteractiveState) {
     let (reg, warn) = load_interactive_registry(state);
+    state.set_cached_custom_providers_from_registry(&reg);
     if let Some(w) = warn {
         state.items.push(TranscriptItem::System(w));
     }

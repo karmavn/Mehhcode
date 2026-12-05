@@ -48,6 +48,26 @@ fn current_utc_date() -> String {
     format!("{year:04}-{m:02}-{d:02}")
 }
 
+fn format_lexical_project_key(abs: &Path) -> String {
+    let raw = abs.to_string_lossy();
+    let stripped = crate::settings::strip_windows_verbatim_prefix(&raw);
+    let mut normalized = stripped.replace('\\', "/");
+
+    while normalized.len() > 1 && normalized.ends_with('/') {
+        // Keep drive roots like "C:/" intact.
+        if normalized.len() == 3 && normalized.as_bytes()[1] == b':' {
+            break;
+        }
+        normalized.pop();
+    }
+
+    if cfg!(windows) {
+        normalized.to_ascii_lowercase()
+    } else {
+        normalized
+    }
+}
+
 /// Discovers project context files (`AGENTS.md`, `CLAUDE.md`) walking up from `cwd`,
 /// stopping at the git repository root (`.git`) if present.
 /// Returns them ordered from root to cwd.
@@ -70,16 +90,36 @@ pub fn discover_context_files(cwd: &Path) -> Vec<(PathBuf, String)> {
     };
     let home_key = crate::user_home_dir().map(|h| crate::trust::normalize_project_key(&h));
     let mut current = crate::trust::resolve_canonical_or_ancestor(&raw_current);
+    // Once `current` matches its canonicalized path, all ancestor `.parent()` steps
+    // are symlink-free too, avoiding repeat `canonicalize` syscalls per ancestor.
+    let mut known_canonical: Option<PathBuf> = None;
 
     loop {
-        if let Some(ref hk) = home_key {
-            if crate::trust::normalize_project_key(&current) == *hk {
-                break;
+        let canon_dir_opt = match known_canonical.take() {
+            Some(canon_parent) => {
+                known_canonical = canon_parent.parent().map(Path::to_path_buf);
+                Some(canon_parent)
             }
-        }
-        if let Ok(canon_dir) = std::fs::canonicalize(&current) {
+            None => match std::fs::canonicalize(&current) {
+                Ok(canon) => {
+                    if format_lexical_project_key(&current) == format_lexical_project_key(&canon) {
+                        known_canonical = canon.parent().map(Path::to_path_buf);
+                    }
+                    Some(canon)
+                }
+                Err(_) => {
+                    if let Some(ref hk) = home_key {
+                        if format_lexical_project_key(&current) == *hk {
+                            break;
+                        }
+                    }
+                    None
+                }
+            },
+        };
+        if let Some(canon_dir) = canon_dir_opt {
             if let Some(ref hk) = home_key {
-                if crate::trust::normalize_project_key(&canon_dir) == *hk {
+                if format_lexical_project_key(&canon_dir) == *hk {
                     break;
                 }
             }

@@ -329,38 +329,34 @@ pub(crate) fn is_protected_resolved_path(resolved_str: &str) -> bool {
         .any(is_protected_path_component)
 }
 
-static COMPILED_DANGEROUS_PATTERNS: std::sync::LazyLock<Vec<(Regex, &'static str)>> =
+static DANGEROUS_PATTERN_SET: std::sync::LazyLock<regex::RegexSet> =
     std::sync::LazyLock::new(|| {
-        DANGEROUS_SHELL_PATTERNS
-            .iter()
-            .filter_map(|&(pat, desc)| Regex::new(pat).ok().map(|re| (re, desc)))
-            .collect()
+        regex::RegexSet::new(DANGEROUS_SHELL_PATTERNS.iter().map(|&(pat, _)| pat))
+            .expect("dangerous shell patterns remain valid in RegexSet")
     });
 
-static COMPILED_SAFE_COMMANDS: std::sync::LazyLock<Vec<(&'static str, Regex)>> =
-    std::sync::LazyLock::new(|| {
-        let safe_cmd_patterns: &[(&'static str, &'static str)] = &[
-            ("git status", r"^git\s+status$"),
-            ("git diff", r"^git\s+diff$"),
-            ("git log", r"^git\s+log$"),
-            ("git show", r"^git\s+show$"),
-            ("git branch", r"^git\s+branch$"),
-            ("git rev-parse", r"^git\s+rev-parse$"),
-            ("cargo tree", r"^cargo\s+tree$"),
-            ("cargo version", r"^cargo\s+version$"),
-            ("ls", r"^ls(\s+.*)?$"),
-            ("dir", r"^dir(\s+.*)?$"),
-            ("pwd", r"^pwd(\s+.*)?$"),
-            ("which", r"^which(\s+.*)?$"),
-            ("echo", r"^echo(\s+.*)?$"),
-            ("Get-ChildItem", r"^Get-ChildItem(\s+.*)?$"),
-            ("Get-Location", r"^Get-Location(\s+.*)?$"),
-        ];
-        safe_cmd_patterns
-            .iter()
-            .filter_map(|&(prefix, pat)| Regex::new(pat).ok().map(|re| (prefix, re)))
-            .collect()
-    });
+static SAFE_COMMAND_PATTERNS: &[(&str, &str)] = &[
+    ("git status", r"^git\s+status$"),
+    ("git diff", r"^git\s+diff$"),
+    ("git log", r"^git\s+log$"),
+    ("git show", r"^git\s+show$"),
+    ("git branch", r"^git\s+branch$"),
+    ("git rev-parse", r"^git\s+rev-parse$"),
+    ("cargo tree", r"^cargo\s+tree$"),
+    ("cargo version", r"^cargo\s+version$"),
+    ("ls", r"^ls(\s+.*)?$"),
+    ("dir", r"^dir(\s+.*)?$"),
+    ("pwd", r"^pwd(\s+.*)?$"),
+    ("which", r"^which(\s+.*)?$"),
+    ("echo", r"^echo(\s+.*)?$"),
+    ("Get-ChildItem", r"^Get-ChildItem(\s+.*)?$"),
+    ("Get-Location", r"^Get-Location(\s+.*)?$"),
+];
+
+static SAFE_COMMAND_SET: std::sync::LazyLock<regex::RegexSet> = std::sync::LazyLock::new(|| {
+    regex::RegexSet::new(SAFE_COMMAND_PATTERNS.iter().map(|&(_, pat)| pat))
+        .expect("safe command patterns remain valid in RegexSet")
+});
 
 /// Shared optional `EditUndoStore` handle attached to `ToolInspectionManager` and inspectors.
 pub type UndoStoreSlot =
@@ -771,14 +767,13 @@ impl SecurityInspector {
         // 2. Guard against catastrophic shell commands
         if matches!(ctx.tool_name.to_ascii_lowercase().as_str(), "bash" | "powershell") {
             if let Some(cmd) = ctx.args.get("command").and_then(|v| v.as_str()) {
-                for (re, desc) in COMPILED_DANGEROUS_PATTERNS.iter() {
-                    if re.is_match(cmd) {
-                        return InspectionVerdict::Deny {
-                            reason: format!(
-                                "Command blocked by security policy: {desc} ('{cmd}')"
-                            ),
-                        };
-                    }
+                if let Some(idx) = DANGEROUS_PATTERN_SET.matches(cmd).into_iter().next() {
+                    let (_, desc) = DANGEROUS_SHELL_PATTERNS[idx];
+                    return InspectionVerdict::Deny {
+                        reason: format!(
+                            "Command blocked by security policy: {desc} ('{cmd}')"
+                        ),
+                    };
                 }
                 if is_dangerous_remove_item(cmd) {
                     return InspectionVerdict::Deny {
@@ -815,7 +810,6 @@ impl ToolInspector for SecurityInspector {
 /// Priority 2 Inspector: Enforces user permission mode and granular rule overrides.
 pub struct PermissionInspector {
     mode: PermissionMode,
-    safe_commands: &'static [(&'static str, Regex)],
     store: crate::permissions::PermissionStore,
     undo_store: UndoStoreSlot,
 }
@@ -839,7 +833,6 @@ impl PermissionInspector {
     ) -> Self {
         Self {
             mode,
-            safe_commands: &COMPILED_SAFE_COMMANDS,
             store,
             undo_store,
         }
@@ -864,11 +857,10 @@ impl PermissionInspector {
     fn is_safe_shell_command(&self, cmd: &str) -> bool {
         let trimmed = cmd.trim();
         let mut parsed: Option<mehh_execpolicy::ParsedCommand> = None;
-        self.safe_commands.iter().any(|(prefix, re)| {
-            if !re.is_match(trimmed) {
-                return false;
-            }
-            let parsed_cmd = parsed.get_or_insert_with(|| mehh_execpolicy::ParsedCommand::parse(trimmed));
+        SAFE_COMMAND_SET.matches(trimmed).into_iter().any(|idx| {
+            let prefix = SAFE_COMMAND_PATTERNS[idx].0;
+            let parsed_cmd =
+                parsed.get_or_insert_with(|| mehh_execpolicy::ParsedCommand::parse(trimmed));
             let eval = parsed_cmd.check_prefix(prefix);
             eval.safe_parse && eval.all_covered
         })

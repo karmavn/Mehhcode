@@ -45,10 +45,24 @@ pub(super) fn thinking_autocomplete_items(session: Option<&AgentSession>) -> Vec
         .collect()
 }
 
-pub(super) fn theme_autocomplete_items(current_theme: Option<&str>) -> Vec<SelectItem> {
-    let themes = match current_theme {
-        Some(ct) => available_themes_with_current(ct),
-        None => discover_available_themes(),
+fn theme_autocomplete_items_from_list(
+    cached_base_themes: Option<&[String]>,
+    current_theme: Option<&str>,
+) -> Vec<SelectItem> {
+    let themes = match cached_base_themes {
+        Some(base) => {
+            let mut list = base.to_vec();
+            if let Some(ct) = current_theme {
+                if !ct.trim().is_empty() && !list.iter().any(|t| t.eq_ignore_ascii_case(ct)) {
+                    list.push(ct.to_string());
+                }
+            }
+            list
+        }
+        None => match current_theme {
+            Some(ct) => available_themes_with_current(ct),
+            None => discover_available_themes(),
+        },
     };
     themes
         .into_iter()
@@ -64,7 +78,10 @@ pub(super) fn theme_autocomplete_items(current_theme: Option<&str>) -> Vec<Selec
         .collect()
 }
 
-fn provider_autocomplete_items(desc_override: Option<&str>) -> Vec<SelectItem> {
+fn provider_autocomplete_items_from_custom(
+    cached_custom_ids: Option<&[String]>,
+    desc_override: Option<&str>,
+) -> Vec<SelectItem> {
     let mut items: Vec<SelectItem> = mehh_ai::KNOWN_PROVIDERS
         .iter()
         .map(|spec| {
@@ -72,7 +89,14 @@ fn provider_autocomplete_items(desc_override: Option<&str>) -> Vec<SelectItem> {
                 .with_description(desc_override.unwrap_or(spec.display_name))
         })
         .collect();
-    if let Ok(reg) = crate::models_config::ModelRegistry::load_default() {
+    if let Some(custom_ids) = cached_custom_ids {
+        for id in custom_ids {
+            items.push(
+                SelectItem::new(id.clone(), id.clone())
+                    .with_description(desc_override.unwrap_or("Custom provider")),
+            );
+        }
+    } else if let Ok(reg) = crate::models_config::ModelRegistry::load_default() {
         let mut custom_ids: Vec<String> = reg
             .provider_configs()
             .keys()
@@ -113,15 +137,21 @@ pub(super) fn settings_key_autocomplete_items() -> Vec<SelectItem> {
     .collect()
 }
 
-pub(super) fn settings_value_autocomplete_items(
+fn settings_value_autocomplete_items_cached(
     key: &str,
     session: Option<&AgentSession>,
     current_theme: Option<&str>,
+    cached_themes: Option<&mut Option<Vec<String>>>,
 ) -> Vec<SelectItem> {
     match canonical_setting_key(key) {
         Some("permission_mode") => mode_autocomplete_items(session),
         Some("default_thinking_level") => thinking_autocomplete_items(session),
-        Some("theme") => theme_autocomplete_items(current_theme),
+        Some("theme") => {
+            let cached = cached_themes.map(|slot| {
+                slot.get_or_insert_with(discover_available_themes).as_slice()
+            });
+            theme_autocomplete_items_from_list(cached, current_theme)
+        }
         Some("auto_compact") => {
             let cur = session.map(|s| s.settings.auto_compact.unwrap_or(true));
             [
@@ -316,14 +346,40 @@ pub(in crate::interactive) struct ArgAutocompletePlan {
     is_settings_key: bool,
 }
 
+#[derive(Default)]
+struct AutocompleteCaches<'a> {
+    available_themes: Option<&'a mut Option<Vec<String>>>,
+    custom_provider_ids: Option<&'a mut Option<Vec<String>>>,
+    models_file: Option<&'a Path>,
+}
+
 /// Resolves argument suggestions for slash commands whose options are known statically.
 /// Returns `None` when the command should fall through to `@file` completion.
+#[cfg(test)]
 pub(in crate::interactive) fn slash_argument_candidates(
     cmd: &str,
     after_cmd: &str,
     total_chars: usize,
     session: Option<&AgentSession>,
     current_theme: Option<&str>,
+) -> Option<ArgAutocompletePlan> {
+    slash_argument_candidates_cached(
+        cmd,
+        after_cmd,
+        total_chars,
+        session,
+        current_theme,
+        AutocompleteCaches::default(),
+    )
+}
+
+fn slash_argument_candidates_cached(
+    cmd: &str,
+    after_cmd: &str,
+    total_chars: usize,
+    session: Option<&AgentSession>,
+    current_theme: Option<&str>,
+    mut caches: AutocompleteCaches<'_>,
 ) -> Option<ArgAutocompletePlan> {
     let trimmed_after = after_cmd.trim_start();
     let lower_cmd = cmd.to_ascii_lowercase();
@@ -342,7 +398,12 @@ pub(in crate::interactive) fn slash_argument_candidates(
                     });
                 }
                 let replace_start = total_chars.saturating_sub(val_trimmed.chars().count());
-                let items = settings_value_autocomplete_items(key_tok, session, current_theme);
+                let items = settings_value_autocomplete_items_cached(
+                    key_tok,
+                    session,
+                    current_theme,
+                    caches.available_themes.take(),
+                );
                 Some(ArgAutocompletePlan {
                     candidates: items,
                     prefix: val_trimmed.to_string(),
@@ -450,7 +511,12 @@ pub(in crate::interactive) fn slash_argument_candidates(
             let items = match lower_cmd.as_str() {
                 "/mode" => mode_autocomplete_items(session),
                 "/thinking" => thinking_autocomplete_items(session),
-                "/theme" => theme_autocomplete_items(current_theme),
+                "/theme" => {
+                    let cached = caches.available_themes.take().map(|slot| {
+                        slot.get_or_insert_with(discover_available_themes).as_slice()
+                    });
+                    theme_autocomplete_items_from_list(cached, current_theme)
+                }
                 "/undo" => vec![
                     SelectItem::new("--force", "--force")
                         .with_description("Revert even if files were modified externally"),
@@ -465,8 +531,38 @@ pub(in crate::interactive) fn slash_argument_candidates(
                     SelectItem::new("resources", "resources")
                         .with_description("List resources exposed by MCP servers"),
                 ],
-                "/connect" | "/login" => provider_autocomplete_items(None),
-                "/logout" => provider_autocomplete_items(Some("Remove stored credential")),
+                "/connect" | "/login" | "/logout" => {
+                    let desc_override = if lower_cmd == "/logout" {
+                        Some("Remove stored credential")
+                    } else {
+                        None
+                    };
+                    let cached = caches.custom_provider_ids.take().and_then(|slot| {
+                        if let Some(ref existing) = *slot {
+                            return Some(existing.as_slice());
+                        }
+                        let loaded = match caches.models_file {
+                            Some(path) => crate::models_config::ModelRegistry::load_with_path(path),
+                            None => crate::models_config::ModelRegistry::load_default(),
+                        };
+                        if let Ok(reg) = loaded {
+                            let mut custom_ids: Vec<String> = reg
+                                .provider_configs()
+                                .keys()
+                                .filter(|id| {
+                                    !mehh_ai::KNOWN_PROVIDERS
+                                        .iter()
+                                        .any(|spec| spec.id.eq_ignore_ascii_case(id))
+                                })
+                                .cloned()
+                                .collect();
+                            custom_ids.sort();
+                            return Some(slot.insert(custom_ids).as_slice());
+                        }
+                        None
+                    });
+                    provider_autocomplete_items_from_custom(cached, desc_override)
+                }
                 _ => Vec::new(),
             };
             Some(ArgAutocompletePlan {
@@ -516,10 +612,7 @@ pub(super) fn filter_command_or_arg_candidates(
     matched
 }
 
-/// Refreshes the slash command and argument autocomplete popup with optional session context.
 /// Refreshes the slash command and `@file` autocomplete popup for the current editor text.
-/// When `agent_tx` is provided (live TUI loop), `@file` completion never blocks on directory
-/// walks: cache misses trigger a background warmup and re-apply upon completion.
 #[cfg(test)]
 pub(in crate::interactive) fn update_autocomplete_with_context(
     editor: &mut Editor,
@@ -528,17 +621,66 @@ pub(in crate::interactive) fn update_autocomplete_with_context(
     session: Option<&AgentSession>,
     current_theme: Option<&str>,
 ) {
-    update_autocomplete_with_context_and_tx(editor, current_text, cwd, session, current_theme, None);
+    update_autocomplete_core(
+        editor,
+        current_text,
+        cwd,
+        session,
+        current_theme,
+        None,
+        AutocompleteCaches::default(),
+    );
 }
 
-pub(in crate::interactive) fn update_autocomplete_with_context_and_tx(
+pub(in crate::interactive) fn update_autocomplete_for_state(
+    editor: &mut Editor,
+    current_text: &str,
+    session: &AgentSession,
+    state: &mut InteractiveState,
+    agent_tx: Option<&tokio::sync::mpsc::UnboundedSender<super::super::AgentSignal>>,
+) {
+    let current_theme = session
+        .settings
+        .theme
+        .as_deref()
+        .or(Some(state.theme.name.as_str()));
+    update_autocomplete_core(
+        editor,
+        current_text,
+        &session.cwd,
+        Some(session),
+        current_theme,
+        agent_tx,
+        AutocompleteCaches {
+            available_themes: Some(&mut state.cached_available_themes),
+            custom_provider_ids: Some(&mut state.cached_custom_provider_ids),
+            models_file: state.models_file.as_deref(),
+        },
+    );
+}
+
+fn update_autocomplete_core(
     editor: &mut Editor,
     current_text: &str,
     cwd: &Path,
     session: Option<&AgentSession>,
     current_theme: Option<&str>,
     agent_tx: Option<&tokio::sync::mpsc::UnboundedSender<super::super::AgentSignal>>,
+    caches: AutocompleteCaches<'_>,
 ) {
+    // Prose typing without leading `/` or `@` on the cursor line never opens
+    // autocomplete; exit before scanning the full buffer for `chars().count()`.
+    if !current_text.starts_with('/') {
+        let active_line = editor
+            .lines
+            .get(editor.cursor_row)
+            .map(String::as_str)
+            .unwrap_or("");
+        if !active_line.contains('@') {
+            editor.clear_autocomplete();
+            return;
+        }
+    }
     let total_chars = current_text.chars().count();
     if current_text.starts_with('/')
         && !current_text.chars().any(char::is_whitespace)
@@ -592,12 +734,13 @@ pub(in crate::interactive) fn update_autocomplete_with_context_and_tx(
         if let Some(ws_pos) = current_text.find(char::is_whitespace) {
             let cmd = &current_text[..ws_pos];
             let after_cmd = &current_text[ws_pos..];
-            if let Some(plan) = slash_argument_candidates(
+            if let Some(plan) = slash_argument_candidates_cached(
                 cmd,
                 after_cmd,
                 total_chars,
                 session,
                 current_theme,
+                caches,
             ) {
                 let settings_alias_match =
                     plan.is_settings_key && canonical_setting_key(&plan.prefix).is_some();

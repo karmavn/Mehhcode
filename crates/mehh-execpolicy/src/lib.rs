@@ -27,7 +27,11 @@ pub struct PrefixEval {
 }
 
 impl PrefixEval {
-    fn from_subcommands(rule: &[String], commands: &[Vec<String>], dialect: ShellDialect) -> Self {
+    fn from_parsed_subcommands<S: AsRef<str>>(
+        rule: &[S],
+        commands: &[(String, Vec<String>)],
+        dialect: ShellDialect,
+    ) -> Self {
         if rule.is_empty() {
             return Self {
                 all_covered: false,
@@ -35,11 +39,11 @@ impl PrefixEval {
                 safe_parse: true,
             };
         }
-        let rule_exec = executable_key(&rule[0]);
+        let rule_exec = executable_key_cow(rule[0].as_ref());
         let mut all_covered = true;
         let mut matched = false;
-        for cmd in commands {
-            if prefix_matches_with_exec(rule, &rule_exec, cmd, dialect) {
+        for (cmd_exec, cmd) in commands {
+            if prefix_matches_tokens(rule, rule_exec.as_ref(), cmd_exec, cmd, dialect) {
                 matched = true;
             } else {
                 all_covered = false;
@@ -358,22 +362,23 @@ fn token_eq_for_dialect(a: &str, b: &str, dialect: ShellDialect) -> bool {
     }
 }
 
-fn prefix_matches_with_exec(
-    rule: &[String],
+fn prefix_matches_tokens<S: AsRef<str>>(
+    rule: &[S],
     rule_exec: &str,
+    cmd_exec: &str,
     command: &[String],
     dialect: ShellDialect,
 ) -> bool {
     if rule.is_empty() || command.is_empty() || rule.len() > command.len() {
         return false;
     }
-    if rule_exec != executable_key_cow(&command[0]).as_ref() {
+    if rule_exec != cmd_exec {
         return false;
     }
     rule[1..]
         .iter()
         .zip(&command[1..])
-        .all(|(a, b)| token_eq_for_dialect(a, b, dialect))
+        .all(|(a, b)| token_eq_for_dialect(a.as_ref(), b, dialect))
 }
 
 fn push_best_effort_token(current: &mut Vec<String>, token: &mut String) {
@@ -540,12 +545,29 @@ fn best_effort_segments_for_dialect(input: &str, dialect: ShellDialect) -> Vec<V
     segments
 }
 
+fn is_plain_unquoted_rule_prefix(rule_prefix: &str) -> bool {
+    !rule_prefix.is_empty()
+        && rule_prefix.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b' ' | b'\t' | b'-' | b'_' | b'.' | b'/' | b':')
+        })
+}
+
+fn map_exec_keys(commands: Vec<Vec<String>>) -> Vec<(String, Vec<String>)> {
+    commands
+        .into_iter()
+        .map(|tokens| {
+            let key = tokens.first().map(|c| executable_key(c)).unwrap_or_default();
+            (key, tokens)
+        })
+        .collect()
+}
+
 /// Pre-parsed shell command reused across multiple prefix rule checks.
 #[derive(Debug, Clone)]
 pub struct ParsedCommand {
     dialect: ShellDialect,
-    subcommands: Option<Vec<Vec<String>>>,
-    fallback_segments: Vec<Vec<String>>,
+    subcommands: Option<Vec<(String, Vec<String>)>>,
+    fallback_segments: Vec<(String, Vec<String>)>,
 }
 
 impl ParsedCommand {
@@ -559,13 +581,13 @@ impl ParsedCommand {
         match split_commands_for_dialect(command, dialect) {
             Some(c) => Self {
                 dialect,
-                subcommands: Some(c),
+                subcommands: Some(map_exec_keys(c)),
                 fallback_segments: Vec::new(),
             },
             None => Self {
                 dialect,
                 subcommands: None,
-                fallback_segments: best_effort_segments_for_dialect(command, dialect),
+                fallback_segments: map_exec_keys(best_effort_segments_for_dialect(command, dialect)),
             },
         }
     }
@@ -575,8 +597,53 @@ impl ParsedCommand {
         self.subcommands.is_some()
     }
 
+    fn eval_rule_tokens<S: AsRef<str>>(&self, rule: &[S]) -> PrefixEval {
+        match &self.subcommands {
+            Some(commands) => PrefixEval::from_parsed_subcommands(rule, commands, self.dialect),
+            None => {
+                let matched = if rule.is_empty() {
+                    false
+                } else {
+                    let rule_exec = executable_key_cow(rule[0].as_ref());
+                    self.fallback_segments.iter().any(|(seg_exec, seg)| {
+                        prefix_matches_tokens(rule, rule_exec.as_ref(), seg_exec, seg, self.dialect)
+                    })
+                };
+                PrefixEval {
+                    matched,
+                    all_covered: false,
+                    safe_parse: false,
+                }
+            }
+        }
+    }
+
     /// Compare a persisted `arg_prefix` with this pre-parsed command.
     pub fn check_prefix(&self, rule_prefix: &str) -> PrefixEval {
+        if is_plain_unquoted_rule_prefix(rule_prefix) {
+            let mut fast_buf = [""; 8];
+            let mut count = 0usize;
+            let mut overflow = false;
+            for tok in rule_prefix.split([' ', '\t']).filter(|t| !t.is_empty()) {
+                if count == fast_buf.len() {
+                    overflow = true;
+                    break;
+                }
+                fast_buf[count] = tok;
+                count += 1;
+            }
+            if !overflow {
+                if count == 0 || is_reserved_shell_keyword(fast_buf[0]) {
+                    return PrefixEval {
+                        matched: false,
+                        all_covered: false,
+                        safe_parse: false,
+                    };
+                }
+                return self.eval_rule_tokens(&fast_buf[..count]);
+            }
+        }
+
         let rule = match split_commands_for_dialect(rule_prefix, self.dialect) {
             Some(mut c) if c.len() == 1 => c.remove(0),
             _ => {
@@ -587,24 +654,7 @@ impl ParsedCommand {
                 };
             }
         };
-        match &self.subcommands {
-            Some(commands) => PrefixEval::from_subcommands(&rule, commands, self.dialect),
-            None => {
-                let matched = if rule.is_empty() {
-                    false
-                } else {
-                    let rule_exec = executable_key_cow(&rule[0]);
-                    self.fallback_segments
-                        .iter()
-                        .any(|seg| prefix_matches_with_exec(&rule, &rule_exec, seg, self.dialect))
-                };
-                PrefixEval {
-                    matched,
-                    all_covered: false,
-                    safe_parse: false,
-                }
-            }
-        }
+        self.eval_rule_tokens(&rule)
     }
 }
 
@@ -797,10 +847,10 @@ pub fn safe_rule_prefix_with_dialect(command: &str, dialect: ShellDialect) -> Op
 }
 
 pub fn is_shell_tool(name: &str) -> bool {
-    let key = executable_key(name);
+    let key = executable_key_cow(name);
     is_versioned_key(&key, "pwsh")
         || matches!(
-            key.as_str(),
+            key.as_ref(),
             "bash" | "sh" | "zsh" | "dash" | "cmd" | "powershell"
         )
 }
@@ -1220,5 +1270,23 @@ mod tests {
             assert!(eval.matched, "must match deny rule in {dialect:?}: {cmd}");
             assert_eq!(verdict_for(eval, false), Verdict::Deny, "{dialect:?}: {cmd}");
         }
+    }
+
+    #[test]
+    fn check_prefix_fast_path_token_bounds_whitespace_and_fallbacks() {
+        let parsed8 = ParsedCommand::parse_with_dialect("git a b c d e f g h", ShellDialect::Posix);
+        assert!(parsed8.check_prefix("git a b c d e f g").matched);
+        assert!(parsed8.check_prefix("  git\ta\tb  ").matched);
+
+        let parsed9 = ParsedCommand::parse_with_dialect("git a b c d e f g h i", ShellDialect::Posix);
+        assert!(parsed9.check_prefix("git a b c d e f g h").matched);
+
+        for invalid in [" \t ", "if true"] {
+            let eval = parsed8.check_prefix(invalid);
+            assert!(!eval.matched && !eval.safe_parse, "{invalid:?}");
+        }
+
+        let win_parsed = ParsedCommand::parse_with_dialect(r"C:\tools\git.exe status --short", ShellDialect::Cmd);
+        assert!(win_parsed.check_prefix(r"C:\tools\git.exe status").matched);
     }
 }

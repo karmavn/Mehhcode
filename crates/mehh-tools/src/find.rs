@@ -114,20 +114,19 @@ impl AgentTool for FindTool {
 
             let has_glob_magic = pattern_str.chars().any(|c| matches!(c, '*' | '?' | '[' | '{'));
 
-            let pat = if !pattern_str.contains('/') {
-                format!("**/{}", pattern_str)
-            } else {
-                pattern_str.clone()
-            };
-            let glob_builder = globset::GlobBuilder::new(&pat)
-                .case_insensitive(true)
-                .build();
             let glob_matcher = if has_glob_magic {
-                let g = glob_builder
+                let pat = if !pattern_str.contains('/') {
+                    format!("**/{}", pattern_str)
+                } else {
+                    pattern_str.clone()
+                };
+                let g = globset::GlobBuilder::new(&pat)
+                    .case_insensitive(true)
+                    .build()
                     .map_err(|e| format!("Invalid glob pattern '{}': {}", pattern_str, e))?;
                 Some(g.compile_matcher())
             } else {
-                glob_builder.ok().map(|g| g.compile_matcher())
+                None
             };
 
             let mut walker = ignore::WalkBuilder::new(&search_path);
@@ -241,7 +240,12 @@ impl AgentTool for FindTool {
             let limit_reached = results.len() > limit;
             results.truncate(limit);
 
-            let mut output = String::new();
+            let out_cap = results
+                .iter()
+                .map(|r| r.len().saturating_add(1))
+                .sum::<usize>()
+                .min(FIND_MAX_OUTPUT_BYTES.saturating_add(64));
+            let mut output = String::with_capacity(out_cap);
             for rel_str in results {
                 let add_bytes = rel_str.len().saturating_add(1);
                 if total_bytes.saturating_add(add_bytes) > FIND_MAX_OUTPUT_BYTES {

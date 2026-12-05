@@ -260,21 +260,11 @@ pub(super) fn sync_autocomplete_on_editor_none(
     session: &AgentSession,
     state: &InteractiveState,
 ) {
-    sync_autocomplete_on_editor_none_with_tx(editor, key_str, session, state, None);
-}
-
-pub(super) fn sync_autocomplete_on_editor_none_with_tx(
-    editor: &mut Editor,
-    key_str: &str,
-    session: &AgentSession,
-    state: &InteractiveState,
-    agent_tx: Option<&tokio::sync::mpsc::UnboundedSender<AgentSignal>>,
-) {
     if editor.autocomplete.is_some()
         && !matches!(key_str, "up" | "down" | "pageup" | "pagedown")
     {
         let current_text = editor.text();
-        update_autocomplete_with_context_and_tx(
+        update_autocomplete_with_context(
             editor,
             &current_text,
             &session.cwd,
@@ -284,8 +274,22 @@ pub(super) fn sync_autocomplete_on_editor_none_with_tx(
                 .theme
                 .as_deref()
                 .or(Some(state.theme.name.as_str())),
-            agent_tx,
         );
+    }
+}
+
+pub(super) fn sync_autocomplete_on_editor_none_with_tx(
+    editor: &mut Editor,
+    key_str: &str,
+    session: &AgentSession,
+    state: &mut InteractiveState,
+    agent_tx: Option<&tokio::sync::mpsc::UnboundedSender<AgentSignal>>,
+) {
+    if editor.autocomplete.is_some()
+        && !matches!(key_str, "up" | "down" | "pageup" | "pagedown")
+    {
+        let current_text = editor.text();
+        update_autocomplete_for_state(editor, &current_text, session, state, agent_tx);
     }
 }
 
@@ -293,8 +297,26 @@ pub(super) fn sync_autocomplete_on_editor_none_with_tx(
 pub async fn run_interactive_mode(
     session: &mut AgentSession,
     mcp_summaries: &[McpConnectionSummary],
+    mcp_manager: Option<&mut McpManager>,
+    codemode_enabled: bool,
+) -> anyhow::Result<()> {
+    run_interactive_mode_with_registry(
+        session,
+        mcp_summaries,
+        mcp_manager,
+        codemode_enabled,
+        None,
+    )
+    .await
+}
+
+/// Runs interactive TUI mode, reusing a preloaded `ModelRegistry` from CLI startup when available.
+pub async fn run_interactive_mode_with_registry(
+    session: &mut AgentSession,
+    mcp_summaries: &[McpConnectionSummary],
     mut mcp_manager: Option<&mut McpManager>,
     codemode_enabled: bool,
+    startup_registry: Option<crate::models_config::ModelRegistry>,
 ) -> anyhow::Result<()> {
     let _panic_hook = ScopedPanicHook::install();
     let mut terminal = CrosstermTerminal::new()?;
@@ -371,7 +393,8 @@ pub async fn run_interactive_mode(
     let mut deferred_event: Option<crossterm::event::Event> = None;
 
     // Sync thinking and provider onboarding before the first frame
-    let (startup_reg, _) = load_interactive_registry(&state);
+    let startup_reg = startup_registry.unwrap_or_else(|| load_interactive_registry(&state).0);
+    state.set_cached_custom_providers_from_registry(&startup_reg);
     let (startup_connected, startup_auth_err) =
         connected_providers_with_session(session, &state, &startup_reg);
     state.connected_provider_count = startup_connected
@@ -575,16 +598,11 @@ pub async fn run_interactive_mode(
                             && !state.has_tool_approval()
                         {
                             let current_text = editor.text();
-                            update_autocomplete_with_context_and_tx(
+                            update_autocomplete_for_state(
                                 &mut editor,
                                 &current_text,
-                                &session.cwd,
-                                Some(session),
-                                session
-                                    .settings
-                                    .theme
-                                    .as_deref()
-                                    .or(Some(state.theme.name.as_str())),
+                                session,
+                                &mut state,
                                 Some(&agent_tx),
                             );
                         }
@@ -1098,12 +1116,11 @@ pub async fn run_interactive_mode(
                                     }
                                 }
                                 EditorOutput::Changed(current_text) => {
-                                    update_autocomplete_with_context_and_tx(
+                                    update_autocomplete_for_state(
                                         &mut editor,
                                         &current_text,
-                                        &session.cwd,
-                                        Some(session),
-                                        session.settings.theme.as_deref().or(Some(state.theme.name.as_str())),
+                                        session,
+                                        &mut state,
                                         Some(&agent_tx),
                                     );
                                     render_and_mark_approval(
@@ -1119,7 +1136,7 @@ pub async fn run_interactive_mode(
                                         &mut editor,
                                         &key_str,
                                         session,
-                                        &state,
+                                        &mut state,
                                         Some(&agent_tx),
                                     );
                                     let after_cursor = (
@@ -1180,16 +1197,11 @@ pub async fn run_interactive_mode(
                     } else if matches!(sig, AgentSignal::FileCompletionWarmed) {
                         if state.selector.is_none() && !state.has_tool_approval() {
                             let current_text = editor.text();
-                            update_autocomplete_with_context_and_tx(
+                            update_autocomplete_for_state(
                                 &mut editor,
                                 &current_text,
-                                &session.cwd,
-                                Some(session),
-                                session
-                                    .settings
-                                    .theme
-                                    .as_deref()
-                                    .or(Some(state.theme.name.as_str())),
+                                session,
+                                &mut state,
                                 Some(&agent_tx),
                             );
                             should_render = true;

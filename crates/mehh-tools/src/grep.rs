@@ -73,6 +73,20 @@ fn search_in_file(
         return (output_lines, match_count, match_cut_ends);
     }
 
+    let mut first_match: Option<usize> = None;
+    for (idx, raw_line) in content.split_inclusive('\n').enumerate() {
+        let line = raw_line.strip_suffix('\n').unwrap_or(raw_line);
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        if re.is_match(line) {
+            first_match = Some(idx);
+            break;
+        }
+    }
+
+    let Some(first_idx) = first_match else {
+        return (Vec::new(), 0, match_cut_ends);
+    };
+
     let lines: Vec<&str> = content
         .split_inclusive('\n')
         .map(|l| {
@@ -81,18 +95,16 @@ fn search_in_file(
         })
         .collect();
 
-    let mut match_indices = Vec::new();
-    for (idx, line) in lines.iter().enumerate() {
-        if re.is_match(line) {
-            match_indices.push(idx);
-            if match_indices.len() >= remaining_limit {
-                break;
+    let mut match_indices = vec![first_idx];
+    if remaining_limit > 1 {
+        for (idx, line) in lines.iter().enumerate().skip(first_idx + 1) {
+            if re.is_match(line) {
+                match_indices.push(idx);
+                if match_indices.len() >= remaining_limit {
+                    break;
+                }
             }
         }
-    }
-
-    if match_indices.is_empty() {
-        return (Vec::new(), 0, match_cut_ends);
     }
 
     let match_count = match_indices.len();
@@ -147,7 +159,15 @@ fn search_in_file(
 fn read_grep_file_bounded(path: &std::path::Path) -> std::io::Result<Option<Vec<u8>>> {
     use std::io::Read;
     let file = std::fs::File::open(path)?;
-    let mut buf = Vec::new();
+    let cap = file
+        .metadata()
+        .map(|m| {
+            m.len()
+                .saturating_add(1)
+                .min(GREP_MAX_FILE_BYTES.saturating_add(1)) as usize
+        })
+        .unwrap_or(0);
+    let mut buf = Vec::with_capacity(cap);
     file.take(GREP_MAX_FILE_BYTES.saturating_add(1))
         .read_to_end(&mut buf)?;
     if buf.len() as u64 > GREP_MAX_FILE_BYTES {

@@ -133,12 +133,14 @@ impl Drop for ActiveCancelGuard {
 pub const DEFERRED_MCP_TOOL_THRESHOLD: usize = 20;
 
 /// Startup options allowing CLI callers to skip unused default tool, skill, or prompt discovery.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct SessionInitOptions {
     pub skip_default_tools: bool,
     pub skip_skills: bool,
     pub skip_prompt_templates: bool,
     pub no_context_files: bool,
+    pub custom_system_prompt: Option<String>,
+    pub append_system_prompt: Option<String>,
 }
 
 /// High-level agent session that pairs conversation history, model configuration,
@@ -549,8 +551,8 @@ impl AgentSession {
         let tool_names: Vec<&str> = tools.iter().map(|t| t.name()).collect();
         let system_prompt = crate::system_prompt::build_system_prompt_with_skills_and_preloaded_context(
             &cwd,
-            None,
-            None,
+            options.custom_system_prompt.as_deref(),
+            options.append_system_prompt.as_deref(),
             &tool_names,
             &skills,
             cached_context_files.as_deref().unwrap_or(&[]),
@@ -566,8 +568,8 @@ impl AgentSession {
             settings,
             tools,
             system_prompt,
-            custom_system_prompt: None,
-            append_system_prompt: None,
+            custom_system_prompt: options.custom_system_prompt,
+            append_system_prompt: options.append_system_prompt,
             api_key: None,
             has_explicit_api_key: false,
             thinking_level,

@@ -29,21 +29,14 @@ impl MarkdownView {
 }
 
 fn sanitize_markdown_text(s: &str, allow_newlines: bool) -> Cow<'_, str> {
-    let mut fast_clean = true;
-    for &b in s.as_bytes() {
-        if !((0x20..=0x7e).contains(&b) || (allow_newlines && b == b'\n')) {
-            fast_clean = false;
-            break;
-        }
-    }
-    if fast_clean {
+    if crate::ansi::is_clean_terminal_text(s, allow_newlines, false) {
         return Cow::Borrowed(s);
     }
-    let clean = crate::ansi::sanitize_terminal_text(s, allow_newlines);
+    let clean = crate::ansi::sanitize_terminal_text_cow(s, allow_newlines);
     if clean.contains('\t') {
         Cow::Owned(clean.replace('\t', "   "))
     } else {
-        Cow::Owned(clean)
+        clean
     }
 }
 

@@ -124,7 +124,10 @@ impl AgentTool for LsTool {
                     Err(_) => continue,
                 };
 
-                let name = entry.file_name().to_string_lossy().to_string();
+                let mut name = match entry.file_name().into_string() {
+                    Ok(s) => s,
+                    Err(os) => os.to_string_lossy().into_owned(),
+                };
                 if !explicit_protected && context::is_protected_credential_name(&name) {
                     continue;
                 }
@@ -139,10 +142,9 @@ impl AgentTool for LsTool {
                 };
 
                 if is_dir {
-                    entries.push(format!("{}/", name));
-                } else {
-                    entries.push(name);
+                    name.push('/');
                 }
+                entries.push(name);
             }
 
             if entries.is_empty() {

@@ -80,16 +80,11 @@ pub(in crate::interactive) fn handle_interactive_paste_with_tx(
     }
     editor.insert_text(pasted);
     let text = editor.text();
-    super::super::commands::update_autocomplete_with_context_and_tx(
+    super::super::commands::update_autocomplete_for_state(
         editor,
         &text,
-        &session.cwd,
-        Some(session),
-        session
-            .settings
-            .theme
-            .as_deref()
-            .or(Some(state.theme.name.as_str())),
+        session,
+        state,
         agent_tx,
     );
     true
@@ -759,16 +754,11 @@ pub(in crate::interactive) async fn handle_mouse_event_inner(
                     if let EditorOutput::Changed(current_text) =
                         editor.handle_editor_key("tab", keybindings)
                     {
-                        super::super::commands::update_autocomplete_with_context_and_tx(
+                        super::super::commands::update_autocomplete_for_state(
                             editor,
                             &current_text,
-                            &session.cwd,
-                            Some(session),
-                            session
-                                .settings
-                                .theme
-                                .as_deref()
-                                .or(Some(state.theme.name.as_str())),
+                            session,
+                            state,
                             Some(agent_tx),
                         );
                     }

@@ -34,17 +34,30 @@ fn build_line_spans(body_norm: &str) -> Vec<LineSpan<'_>> {
     spans
 }
 
+#[inline]
+fn map_unicode_punct(c: char) -> char {
+    match c {
+        '\u{2010}'..='\u{2015}' | '\u{2212}' => '-',
+        '\u{2018}'..='\u{201B}' => '\'',
+        '\u{201C}'..='\u{201F}' => '"',
+        '\u{00A0}' | '\u{2002}'..='\u{200A}' | '\u{202F}' | '\u{205F}' | '\u{3000}' => ' ',
+        other => other,
+    }
+}
+
 fn normalize_unicode_punctuation(s: &str) -> String {
-    s.trim()
-        .chars()
-        .map(|c| match c {
-            '\u{2010}'..='\u{2015}' | '\u{2212}' => '-',
-            '\u{2018}'..='\u{201B}' => '\'',
-            '\u{201C}'..='\u{201F}' => '"',
-            '\u{00A0}' | '\u{2002}'..='\u{200A}' | '\u{202F}' | '\u{205F}' | '\u{3000}' => ' ',
-            other => other,
-        })
-        .collect()
+    s.trim().chars().map(map_unicode_punct).collect()
+}
+
+fn eq_unicode_punctuation(a: &str, b: &str) -> bool {
+    let at = a.trim();
+    let bt = b.trim();
+    if at.is_ascii() && bt.is_ascii() {
+        return at == bt;
+    }
+    at.chars()
+        .map(map_unicode_punct)
+        .eq(bt.chars().map(map_unicode_punct))
 }
 
 fn seek_sequence_with(
@@ -94,7 +107,7 @@ fn seek_sequence(
         |a, b| a == b,
         |a, b| a.trim_end_matches([' ', '\t']) == b.trim_end_matches([' ', '\t']),
         |a, b| a.trim() == b.trim(),
-        |a, b| normalize_unicode_punctuation(a) == normalize_unicode_punctuation(b),
+        eq_unicode_punctuation,
     ];
     tiers
         .iter()
@@ -135,8 +148,13 @@ fn seek_context(lines: &[LineSpan<'_>], ctx: &str, cursor: usize) -> Option<usiz
 
     let ctx_u = normalize_unicode_punctuation(ctx);
     if !ctx_u.is_empty() {
+        let ctx_ascii = ctx_u.is_ascii();
         if let Some(idx) = find_from_cursor_or_start(lines, cursor, |text| {
-            normalize_unicode_punctuation(text).contains(&ctx_u)
+            if text.is_ascii() {
+                ctx_ascii && text.trim().contains(&ctx_u)
+            } else {
+                normalize_unicode_punctuation(text).contains(&ctx_u)
+            }
         }) {
             return Some(idx);
         }

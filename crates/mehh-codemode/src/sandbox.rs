@@ -231,6 +231,10 @@ pub(crate) struct ResolvedToolMeta {
     pub(crate) name: String,
     pub(crate) js_name: String,
     pub(crate) description: String,
+    #[serde(skip_serializing)]
+    pub(crate) name_lower: String,
+    #[serde(skip_serializing)]
+    pub(crate) description_lower: String,
 }
 
 #[derive(Clone)]
@@ -266,6 +270,8 @@ pub(crate) fn resolve_tool_meta(defs: Arc<[ToolDefinition]>) -> PreparedToolMeta
                 candidate
             };
             ResolvedToolMeta {
+                name_lower: t.name.to_lowercase(),
+                description_lower: t.description.to_lowercase(),
                 name: t.name.clone(),
                 js_name,
                 description: t.description.clone(),
@@ -1170,7 +1176,6 @@ fn run_codemode_blocking(
         let shared_tool_defs = tool_defs;
 
         // 8. __host_search_tools
-        let tool_defs_search = Arc::clone(&shared_tool_defs);
         let resolved_search = Arc::clone(&resolved_tools);
         let host_search_tools = match rquickjs::Function::new(
             ctx.clone(),
@@ -1192,15 +1197,15 @@ fn run_codemode_blocking(
 
                 let mut scored: Vec<(f64, usize)> = Vec::new();
 
-                for (idx, tool) in tool_defs_search.iter().enumerate() {
+                for (idx, tool) in resolved_search.iter().enumerate() {
                     if let Some(ref filter) = ns_filter {
                         if !filter.matches(&tool.name) {
                             continue;
                         }
                     }
 
-                    let name_lower = tool.name.to_lowercase();
-                    let desc_lower = tool.description.to_lowercase();
+                    let name_lower = tool.name_lower.as_str();
+                    let desc_lower = tool.description_lower.as_str();
 
                     let mut score = 0.0;
                     if !query_lower.is_empty() {

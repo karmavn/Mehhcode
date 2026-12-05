@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
+use std::sync::{Arc, LazyLock};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 /// Map a crossterm `KeyEvent` into a canonical lowercase key identifier string.
@@ -17,21 +18,25 @@ pub fn normalize_crossterm_key(event: KeyEvent) -> Option<String> {
     let has_super = event.modifiers.contains(KeyModifiers::SUPER);
 
     let make_mod_str = |base: &str, include_shift: bool| -> String {
-        let mut parts = Vec::new();
+        let emit_shift = has_shift && include_shift;
+        if !has_ctrl && !has_alt && !emit_shift && !has_super {
+            return base.to_string();
+        }
+        let mut out = String::with_capacity(16 + base.len());
         if has_ctrl {
-            parts.push("ctrl");
+            out.push_str("ctrl+");
         }
         if has_alt {
-            parts.push("alt");
+            out.push_str("alt+");
         }
-        if has_shift && include_shift {
-            parts.push("shift");
+        if emit_shift {
+            out.push_str("shift+");
         }
         if has_super {
-            parts.push("super");
+            out.push_str("super+");
         }
-        parts.push(base);
-        parts.join("+")
+        out.push_str(base);
+        out
     };
 
     match event.code {
@@ -277,12 +282,22 @@ impl CompiledBinding {
 }
 
 #[derive(Debug, Clone)]
-pub struct Keybindings {
+struct KeybindingsInner {
     bindings: HashMap<TuiAction, Vec<String>>,
     compiled: HashMap<TuiAction, Vec<CompiledBinding>>,
     ascii_fast: [u32; 128],
     exact_fast: HashMap<String, u32>,
 }
+
+/// Shareable keybinding table using copy-on-write (`Arc`) so cloning default bindings is O(1).
+#[derive(Debug, Clone)]
+pub struct Keybindings {
+    inner: Arc<KeybindingsInner>,
+}
+
+static DEFAULT_KEYBINDINGS: LazyLock<Keybindings> = LazyLock::new(|| Keybindings {
+    inner: Arc::new(KeybindingsInner::build_default()),
+});
 
 impl Default for Keybindings {
     fn default() -> Self {
@@ -290,8 +305,8 @@ impl Default for Keybindings {
     }
 }
 
-impl Keybindings {
-    pub fn default_bindings() -> Self {
+impl KeybindingsInner {
+    fn build_default() -> Self {
         let mut map: HashMap<TuiAction, Vec<String>> = HashMap::new();
         map.insert(
             TuiAction::CursorLeft,
@@ -484,29 +499,42 @@ impl Keybindings {
             }
         }
     }
+}
+
+impl Keybindings {
+    pub fn default_bindings() -> Self {
+        DEFAULT_KEYBINDINGS.clone()
+    }
+
+    #[cfg(test)]
+    fn matches_slow(&self, key: &str, action: TuiAction) -> bool {
+        self.inner.matches_slow(key, action)
+    }
 
     #[inline]
     pub fn matches(&self, key: &str, action: TuiAction) -> bool {
         if key.len() == 1 {
             let b = key.as_bytes()[0];
             if b < 128 {
-                return (self.ascii_fast[b as usize] & action.bit()) != 0;
+                return (self.inner.ascii_fast[b as usize] & action.bit()) != 0;
             }
         }
-        if let Some(&mask) = self.exact_fast.get(key) {
+        if let Some(&mask) = self.inner.exact_fast.get(key) {
             return (mask & action.bit()) != 0;
         }
-        self.matches_slow(key, action)
+        self.inner.matches_slow(key, action)
     }
 
     pub fn bind(&mut self, action: TuiAction, pattern: impl Into<String>) {
         let p = pattern.into();
-        self.compiled
+        let inner = Arc::make_mut(&mut self.inner);
+        inner
+            .compiled
             .entry(action)
             .or_default()
             .push(CompiledBinding::from_raw(p.clone()));
-        self.bindings.entry(action).or_default().push(p);
-        self.rebuild_fast_cache();
+        inner.bindings.entry(action).or_default().push(p);
+        inner.rebuild_fast_cache();
     }
 
     pub fn set_bindings(&mut self, action: TuiAction, patterns: Vec<String>) {
@@ -514,13 +542,14 @@ impl Keybindings {
             .iter()
             .map(|p| CompiledBinding::from_raw(p.clone()))
             .collect();
-        self.compiled.insert(action, compiled);
-        self.bindings.insert(action, patterns);
-        self.rebuild_fast_cache();
+        let inner = Arc::make_mut(&mut self.inner);
+        inner.compiled.insert(action, compiled);
+        inner.bindings.insert(action, patterns);
+        inner.rebuild_fast_cache();
     }
 
     pub fn get_bindings(&self, action: TuiAction) -> Option<&[String]> {
-        self.bindings.get(&action).map(|v| v.as_slice())
+        self.inner.bindings.get(&action).map(|v| v.as_slice())
     }
 }
 
@@ -705,6 +734,12 @@ mod tests {
         kb.set_bindings(TuiAction::ToggleThinking, vec!["alt+t".into()]);
         assert!(!kb.matches("ctrl+t", TuiAction::ToggleThinking));
         assert!(kb.matches("alt+t", TuiAction::ToggleThinking));
+
+        let mut kb2 = Keybindings::default_bindings();
+        let snapshot = kb2.clone();
+        kb2.bind(TuiAction::Submit, "ctrl+x");
+        assert!(!snapshot.matches("ctrl+x", TuiAction::Submit));
+        assert!(!Keybindings::default_bindings().matches("alt+t", TuiAction::ToggleThinking));
     }
 }
 

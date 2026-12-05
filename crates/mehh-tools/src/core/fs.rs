@@ -126,14 +126,14 @@ pub(crate) async fn atomic_write_checked_with_permissions(
     atomic_write_inner(path, Some(expected_target), bytes, explicit_permissions).await
 }
 
+fn canonical_target_key(path: &Path) -> PathBuf {
+    crate::core::context::normalize_path_for_comparison(
+        &crate::core::context::canonicalize_lossy(path),
+    )
+}
+
 pub(crate) fn targets_match(current: &Path, expected: &Path) -> bool {
-    let norm_current = crate::core::context::normalize_path_for_comparison(
-        &crate::core::context::canonicalize_lossy(current),
-    );
-    let norm_expected = crate::core::context::normalize_path_for_comparison(
-        &crate::core::context::canonicalize_lossy(expected),
-    );
-    norm_current == norm_expected
+    canonical_target_key(current) == canonical_target_key(expected)
 }
 
 async fn write_temp_exclusive(temp_path: &Path, bytes: &[u8]) -> Result<(), String> {
@@ -187,8 +187,9 @@ async fn atomic_write_inner(
     explicit_permissions: Option<std::fs::Permissions>,
 ) -> Result<(), String> {
     let resolved = resolve_write_target_checked(requested).await?;
-    if let Some(expected) = expected_target {
-        if !targets_match(&resolved, expected) {
+    let expected_key = expected_target.map(canonical_target_key);
+    if let Some(ref ek) = expected_key {
+        if canonical_target_key(&resolved) != *ek {
             return Err(format!(
                 "Refusing to write {}: target changed since it was inspected",
                 requested.display()
@@ -214,9 +215,9 @@ async fn atomic_write_inner(
                 .await
                 .map_err(|e| format!("Failed to copy permissions: {e}"))?;
         }
-        if let Some(expected) = expected_target {
+        if let Some(ref ek) = expected_key {
             let current = resolve_write_target_checked(requested).await?;
-            if !targets_match(&current, expected) {
+            if canonical_target_key(&current) != *ek {
                 return Err(format!(
                     "Refusing to write {}: target changed since it was inspected",
                     requested.display()

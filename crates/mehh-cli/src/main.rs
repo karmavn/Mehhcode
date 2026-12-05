@@ -7,7 +7,7 @@ use mehh_ai::{
 };
 use mehh_coding_agent::models_config::ModelRegistry;
 use mehh_coding_agent::{
-    process_file_arguments, ProcessedPromptArgs, list_sessions, perform_login, perform_logout, rpc, run_interactive_mode, run_print_mode_content,
+    process_file_arguments, ProcessedPromptArgs, list_sessions, perform_login, perform_logout, rpc, run_interactive_mode_with_registry, run_print_mode_content,
     AgentSession, OutputMode, SessionManager, SessionSummary, Settings,
 };
 pub use mehh_cli::{parse_cli_mode, should_run_interactive, CliArgs, CliMode};
@@ -656,6 +656,7 @@ fn main() -> anyhow::Result<()> {
         cli_thinking,
         cwd,
         model_registry,
+        is_faux_fast,
     ))
 }
 
@@ -665,6 +666,7 @@ async fn run_async_cli(
     cli_thinking: Option<ThinkingLevel>,
     cwd: PathBuf,
     model_registry: ModelRegistry,
+    is_faux_fast: bool,
 ) -> anyhow::Result<()> {
     let stdin_is_terminal = io::stdin().is_terminal();
     let stdout_is_terminal = io::stdout().is_terminal();
@@ -691,11 +693,12 @@ async fn run_async_cli(
             .as_ref()
             .map(|mgr| mgr.summaries().to_vec())
             .unwrap_or_default();
-        Box::pin(run_interactive_mode(
+        Box::pin(run_interactive_mode_with_registry(
             &mut boot.session,
             &summaries,
             boot.mcp_manager.as_mut(),
             args.codemode,
+            (!is_faux_fast).then_some(model_registry),
         ))
         .await
     } else {

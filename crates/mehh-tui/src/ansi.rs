@@ -50,14 +50,44 @@ pub fn ansi_code_len(s: &str, pos: usize) -> usize {
     }
 }
 
+pub(crate) fn is_clean_terminal_text(
+    s: &str,
+    allow_newlines: bool,
+    allow_tabs: bool,
+) -> bool {
+    let b = s.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        let byte = b[i];
+        if (0x20..=0x7e).contains(&byte)
+            || (allow_tabs && byte == b'\t')
+            || (allow_newlines && byte == b'\n')
+        {
+            i += 1;
+            continue;
+        }
+        if byte < 0x80 {
+            return false;
+        }
+        let Some(ch) = s[i..].chars().next() else {
+            return false;
+        };
+        if matches!(
+            ch,
+            '\u{0080}'..='\u{009F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+        ) {
+            return false;
+        }
+        i += ch.len_utf8();
+    }
+    true
+}
+
 /// Strip terminal escape sequences and dangerous control / Bidi override characters,
-/// returning `Cow::Borrowed` when `s` already contains only safe ASCII bytes.
+/// returning `Cow::Borrowed` when `s` already contains no escapes, controls, or Bidi overrides.
 /// Preserves `\t`, and preserves `\n` when `allow_newlines` is `true`.
 pub fn sanitize_terminal_text_cow(s: &str, allow_newlines: bool) -> Cow<'_, str> {
-    let fast_clean = s.as_bytes().iter().all(|&b| {
-        (0x20..=0x7e).contains(&b) || b == b'\t' || (allow_newlines && b == b'\n')
-    });
-    if fast_clean {
+    if is_clean_terminal_text(s, allow_newlines, true) {
         return Cow::Borrowed(s);
     }
     Cow::Owned(sanitize_terminal_text_owned(s, allow_newlines))
@@ -634,7 +664,9 @@ pub fn truncate_to_width(s: &str, max_width: usize, ellipsis: &str, pad: bool) -
         } else {
             ""
         };
-        return format!("{clipped}{reset}{}", " ".repeat(pad_len));
+        clipped.push_str(reset);
+        clipped.extend(std::iter::repeat_n(' ', pad_len));
+        return clipped;
     }
 
     let target_width = max_width - ell_width;
@@ -1398,6 +1430,17 @@ mod tests {
         );
         assert_eq!(sanitize_terminal_text(payload, true), "red ok\n\tabc");
         assert_eq!(sanitize_terminal_text(payload, false), "red ok\tabc");
+
+        assert!(matches!(
+            sanitize_terminal_text_cow("日本語 café", false),
+            Cow::Borrowed("日本語 café")
+        ));
+        for dirty in ["a\u{009B}b", "a\u{202E}b", "a\rb", "a\x7fb"] {
+            assert!(
+                matches!(sanitize_terminal_text_cow(dirty, false), Cow::Owned(_)),
+                "{dirty:?} must allocate Cow::Owned"
+            );
+        }
     }
 
     #[test]

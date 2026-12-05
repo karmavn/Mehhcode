@@ -330,6 +330,7 @@ pub(in crate::interactive) fn apply_theme_choice(
         Err(e) => return format!("Failed to load theme '{name}': {e}"),
     };
     state.set_theme(theme.clone());
+    state.cached_available_themes = None;
     session.set_theme_setting(name.to_string());
     match persist_settings(&session.settings, "theme", state.settings_file.as_deref()) {
         Ok(()) => format!("Theme set to '{name}' (active: {})", theme.name),
@@ -795,6 +796,7 @@ pub(in crate::interactive) fn apply_setting_cycle_dir(
             let theme = Theme::try_load(&next)
                 .map_err(|e| anyhow::anyhow!("Failed to load theme '{next}': {e}"))?;
             state.set_theme(theme);
+            state.cached_available_themes = None;
             session.set_theme_setting(next.clone());
             Ok(format!("Color theme → {next}"))
         }
@@ -1014,6 +1016,7 @@ pub(in crate::interactive) async fn apply_setting_value(
         "theme" => {
             let theme = Theme::try_load(val).map_err(|e| anyhow::anyhow!("{e}"))?;
             state.set_theme(theme);
+            state.cached_available_themes = None;
             session.set_theme_setting(val.to_string());
             format!("Color theme → {val}")
         }
