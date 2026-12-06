@@ -45,6 +45,7 @@ pub struct ToolRuntimeOptions {
     pub undo_store: Arc<EditUndoStore>,
     pub path_policy: crate::core::context::PathPolicy,
     pub sandbox_config: SharedSandboxConfig,
+    pub sandbox_explicit_network_off: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Default for ToolRuntimeOptions {
@@ -54,6 +55,7 @@ impl Default for ToolRuntimeOptions {
             undo_store: Arc::new(EditUndoStore::new()),
             path_policy: crate::core::context::PathPolicy::Unrestricted,
             sandbox_config: Arc::new(RwLock::new(mehh_sandbox::SandboxConfig::default())),
+            sandbox_explicit_network_off: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 }
@@ -161,10 +163,11 @@ pub fn select_coding_tools_with_options(
     options: ToolRuntimeOptions,
 ) -> anyhow::Result<Vec<Arc<dyn AgentTool>>> {
     let ToolRuntimeOptions {
-        web,
+        mut web,
         undo_store,
         path_policy,
         sandbox_config,
+        sandbox_explicit_network_off,
     } = options;
     for name in include.into_iter().flatten().chain(exclude.iter()) {
         if !ALL_TOOL_NAMES.contains(&name.as_str()) {
@@ -177,7 +180,15 @@ pub fn select_coding_tools_with_options(
     }
 
     let mut requested: std::collections::HashSet<String> = match include {
-        Some(names) => names.iter().cloned().collect(),
+        Some(names) => names
+            .iter()
+            .filter(|name| match name.as_str() {
+                "web_search" => web.enabled && web.provider != WebProviderChoice::Disabled,
+                "web_fetch" => web.enabled,
+                _ => true,
+            })
+            .cloned()
+            .collect(),
         None => ALL_TOOL_NAMES
             .iter()
             .filter(|name| match **name {
@@ -205,26 +216,31 @@ pub fn select_coding_tools_with_options(
         selected.push(Arc::new(
             WriteTool::new(cwd.clone())
                 .with_undo_store(undo_store.clone())
-                .with_path_policy(path_policy.clone()),
+                .with_path_policy(path_policy.clone())
+                .with_sandbox_config(sandbox_config.clone()),
         ));
     }
     if wants("edit") {
         selected.push(Arc::new(
             EditTool::new(cwd.clone())
                 .with_undo_store(undo_store.clone())
-                .with_path_policy(path_policy.clone()),
+                .with_path_policy(path_policy.clone())
+                .with_sandbox_config(sandbox_config.clone()),
         ));
     }
     if wants("apply_patch") {
         selected.push(Arc::new(
             ApplyPatchTool::new(cwd.clone())
                 .with_undo_store(undo_store.clone())
-                .with_path_policy(path_policy.clone()),
+                .with_path_policy(path_policy.clone())
+                .with_sandbox_config(sandbox_config.clone()),
         ));
     }
     if wants("undo_edit") {
         selected.push(Arc::new(
-            UndoEditTool::new(cwd.clone(), undo_store).with_path_policy(path_policy.clone()),
+            UndoEditTool::new(cwd.clone(), undo_store)
+                .with_path_policy(path_policy.clone())
+                .with_sandbox_config(sandbox_config.clone()),
         ));
     }
     if wants("bash") {
@@ -253,7 +269,7 @@ pub fn select_coding_tools_with_options(
         selected.push(Arc::new(
             PowerShellTool::new(cwd.clone())
                 .with_path_policy(path_policy.clone())
-                .with_sandbox_config(sandbox_config),
+                .with_sandbox_config(sandbox_config.clone()),
         ));
     }
     if wants("analyze") {
@@ -263,12 +279,25 @@ pub fn select_coding_tools_with_options(
     }
 
     if wants("web_search") || wants("web_fetch") {
+        web.url_policy_checker = Some(Arc::new(crate::web::SandboxUrlPolicyChecker::new(
+            sandbox_config.clone(),
+            sandbox_explicit_network_off.clone(),
+            web.url_policy_checker.take(),
+        )));
         let runtime = Arc::new(LazyWebRuntime::new(web));
         if wants("web_search") {
-            selected.push(Arc::new(WebSearchTool::lazy(runtime.clone())));
+            selected.push(Arc::new(
+                WebSearchTool::lazy(runtime.clone())
+                    .with_sandbox_config(sandbox_config.clone())
+                    .with_sandbox_explicit_network_off(sandbox_explicit_network_off.clone()),
+            ));
         }
         if wants("web_fetch") {
-            selected.push(Arc::new(WebFetchTool::lazy(runtime)));
+            selected.push(Arc::new(
+                WebFetchTool::lazy(runtime)
+                    .with_sandbox_config(sandbox_config)
+                    .with_sandbox_explicit_network_off(sandbox_explicit_network_off),
+            ));
         }
     }
 
@@ -682,7 +711,7 @@ mod tests {
         };
         assert!(text1.contains("test_bash_12345"));
 
-        // 2. Non-zero exit code error
+        // 2. Non-zero exit code preserves sandbox details as is_error=true
         let params2 = json!({
             "command": "exit 42"
         })
@@ -690,11 +719,17 @@ mod tests {
         .unwrap()
         .clone();
 
-        let err2 = bash_tool
+        let res2 = bash_tool
             .execute("tc2", params2, cancel.clone(), None)
-            .await;
-        assert!(err2.is_err());
-        assert!(err2.unwrap_err().contains("42"));
+            .await
+            .unwrap();
+        assert_eq!(res2.is_error, Some(true));
+        let text2 = match &res2.content[0] {
+            ToolResultContentBlock::Text(t) => t.text.clone(),
+            _ => panic!("Expected text"),
+        };
+        assert!(text2.contains("42"), "got: {text2}");
+        assert!(res2.details.as_ref().and_then(|d| d.get("sandbox")).is_some());
     }
 
     #[test]
@@ -1046,5 +1081,183 @@ mod tests {
         assert_eq!(res.is_error, Some(true));
         let details = res.details.expect("sandbox details present");
         assert_eq!(details["sandbox"]["violation"]["kind"], "filesystem_denied");
+    }
+
+    #[tokio::test]
+    async fn select_coding_tools_with_options_wires_sandbox_to_file_and_web_tools() {
+        let ws = TempTestDir::new("part2_sb_wiring_ws");
+        let extra = TempTestDir::new("part2_sb_wiring_extra");
+        let undo_store = Arc::new(EditUndoStore::new());
+        let shared_sb = Arc::new(RwLock::new(mehh_sandbox::SandboxConfig {
+            policy: mehh_sandbox::SandboxPolicy::WorkspaceWrite,
+            network: mehh_sandbox::NetworkMode::Off,
+            ..Default::default()
+        }));
+        let explicit_net_off = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        // Explicit `include` must still respect `web.enabled = false`.
+        let web_disabled = select_coding_tools_with_options(
+            ws.path().to_path_buf(),
+            Some(&["web_search".to_string(), "web_fetch".to_string(), "read".to_string()]),
+            &[],
+            ToolRuntimeOptions {
+                web: WebConfig {
+                    enabled: false,
+                    ..Default::default()
+                },
+                undo_store: undo_store.clone(),
+                path_policy: crate::core::context::PathPolicy::Unrestricted,
+                sandbox_config: shared_sb.clone(),
+                sandbox_explicit_network_off: explicit_net_off.clone(),
+            },
+        )
+        .unwrap();
+        assert_eq!(web_disabled.len(), 1);
+        assert_eq!(web_disabled[0].name(), "read");
+
+        let tools = select_coding_tools_with_options(
+            ws.path().to_path_buf(),
+            None,
+            &[],
+            ToolRuntimeOptions {
+                web: WebConfig::default(),
+                undo_store,
+                path_policy: crate::core::context::PathPolicy::Unrestricted,
+                sandbox_config: shared_sb.clone(),
+                sandbox_explicit_network_off: explicit_net_off.clone(),
+            },
+        )
+        .unwrap();
+
+        let write_tool = tools.iter().find(|t| t.name() == "write").unwrap();
+        let edit_tool = tools.iter().find(|t| t.name() == "edit").unwrap();
+        let patch_tool = tools.iter().find(|t| t.name() == "apply_patch").unwrap();
+        let undo_tool = tools.iter().find(|t| t.name() == "undo_edit").unwrap();
+        let web_search = tools.iter().find(|t| t.name() == "web_search").unwrap();
+        let web_fetch = tools.iter().find(|t| t.name() == "web_fetch").unwrap();
+
+        // Extra outside directory blocked until added to extra_writable_roots.
+        let extra_file = extra.path().join("ok.txt");
+        let err_out = write_tool
+            .execute(
+                "w1",
+                json!({ "path": extra_file.to_string_lossy(), "content": "hi" })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                CancellationToken::new(),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(err_out.contains("outside the allowed workspace"), "{err_out}");
+
+        shared_sb
+            .write()
+            .unwrap()
+            .extra_writable_roots
+            .push(extra.path().to_path_buf());
+        write_tool
+            .execute(
+                "w2",
+                json!({ "path": extra_file.to_string_lossy(), "content": "hi" })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                CancellationToken::new(),
+                None,
+            )
+            .await
+            .expect("extra_writable_roots allows write");
+
+        // Switching live sandbox to ReadOnly blocks Write, Edit, ApplyPatch, and UndoEdit.
+        shared_sb.write().unwrap().policy = mehh_sandbox::SandboxPolicy::ReadOnly;
+        for (tool, params) in [
+            (
+                write_tool,
+                json!({ "path": "a.txt", "content": "x" }),
+            ),
+            (
+                edit_tool,
+                json!({ "path": "a.txt", "oldText": "x", "newText": "y" }),
+            ),
+            (
+                patch_tool,
+                json!({ "patch": "*** Begin Patch\n*** Add File: a.txt\n+x\n*** End Patch" }),
+            ),
+            (undo_tool, json!({})),
+        ] {
+            let err = tool
+                .execute(
+                    "ro",
+                    params.as_object().unwrap().clone(),
+                    CancellationToken::new(),
+                    None,
+                )
+                .await
+                .unwrap_err();
+            assert!(err.contains("read-only"), "{}: {err}", tool.name());
+        }
+
+        // Default NetworkMode::Off with explicit_net_off=false must allow host web tools
+        // (unless the domain is explicitly listed in denied_domains).
+        use crate::web::UrlPolicyChecker;
+        assert!(crate::web::check_sandbox_network_for_url(&shared_sb, false, None).is_ok());
+        let checker = crate::web::SandboxUrlPolicyChecker::new(
+            shared_sb.clone(),
+            explicit_net_off.clone(),
+            None,
+        );
+        checker
+            .check_url("https://docs.rs/")
+            .await
+            .expect("default NetworkMode::Off with explicit_net_off=false allows host web");
+
+        // Explicit network=off blocks WebSearch and WebFetch; Allowlist blocks unlisted domain.
+        explicit_net_off.store(true, std::sync::atomic::Ordering::Release);
+        let ws_err = web_search
+            .execute(
+                "ws1",
+                json!({ "query": "rust" }).as_object().unwrap().clone(),
+                CancellationToken::new(),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(ws_err.contains("network=off"), "{ws_err}");
+
+        let wf_off_err = web_fetch
+            .execute(
+                "wf0",
+                json!({ "url": "https://docs.rs/" })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                CancellationToken::new(),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(wf_off_err.contains("network=off"), "{wf_off_err}");
+
+        explicit_net_off.store(false, std::sync::atomic::Ordering::Release);
+        {
+            let mut cfg = shared_sb.write().unwrap();
+            cfg.network = mehh_sandbox::NetworkMode::Allowlist;
+            cfg.allowed_domains = vec!["docs.rs".to_string()];
+        }
+        let wf_err = web_fetch
+            .execute(
+                "wf1",
+                json!({ "url": "https://evil.example.com/" })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                CancellationToken::new(),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(wf_err.contains("not allowed"), "{wf_err}");
     }
 }

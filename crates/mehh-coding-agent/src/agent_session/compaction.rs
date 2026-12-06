@@ -257,7 +257,10 @@ impl AgentSession {
     /// Attempts emergency compaction after a context overflow turn. Propagates provider/cancel errors.
     pub async fn try_overflow_compaction(&mut self) -> Result<bool> {
         let prep_opt = self.prepare_overflow_compaction();
-        let (cancel, mut guard) = ActiveCancelGuard::acquire(self.active_cancel.clone());
+        let (cancel, mut guard) = ActiveCancelGuard::acquire(
+            self.active_cancel.clone(),
+            self.active_cancel_gen.clone(),
+        );
         let compacted = if let Some(prep) = prep_opt {
             let auth_res = tokio::select! {
                 _ = cancel.cancelled() => anyhow::bail!("Operation aborted"),
@@ -282,7 +285,10 @@ impl AgentSession {
 
     /// Manually triggers compaction on the active branch history, saving the summary entry.
     pub async fn compact(&mut self, custom_instructions: Option<&str>) -> Result<Option<String>> {
-        let (cancel, mut guard) = ActiveCancelGuard::acquire(self.active_cancel.clone());
+        let (cancel, mut guard) = ActiveCancelGuard::acquire(
+            self.active_cancel.clone(),
+            self.active_cancel_gen.clone(),
+        );
 
         let auth_res = tokio::select! {
             _ = cancel.cancelled() => anyhow::bail!("Operation aborted"),
@@ -326,7 +332,10 @@ impl AgentSession {
         prep: crate::compaction::CompactionPreparation,
         custom_instructions: Option<&str>,
     ) -> Result<String> {
-        let (cancel, mut guard) = ActiveCancelGuard::acquire(self.active_cancel.clone());
+        let (cancel, mut guard) = ActiveCancelGuard::acquire(
+            self.active_cancel.clone(),
+            self.active_cancel_gen.clone(),
+        );
         let summary = crate::compaction::compact_with_provider(
             &prep,
             &self.model,
@@ -422,7 +431,10 @@ impl AgentSession {
             .messages
             .is_empty();
             if has_messages {
-                let (cancel, mut guard) = ActiveCancelGuard::acquire(self.active_cancel.clone());
+                let (cancel, mut guard) = ActiveCancelGuard::acquire(
+            self.active_cancel.clone(),
+            self.active_cancel_gen.clone(),
+        );
 
                 let auth_res = tokio::select! {
                     _ = cancel.cancelled() => anyhow::bail!("Operation aborted"),

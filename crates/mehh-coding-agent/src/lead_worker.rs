@@ -154,7 +154,7 @@ impl LeadWorkerManager {
     pub fn record_turn_outcome(&mut self, stop_reason: StopReason, is_repetition_break: bool) {
         let was_worker_turn = self.should_use_worker();
         if was_worker_turn
-            && (stop_reason == StopReason::Error
+            && (stop_reason.is_error_like()
                 || is_repetition_break
                 || self.consecutive_tool_errors >= 2)
         {

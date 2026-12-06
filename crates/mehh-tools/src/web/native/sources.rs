@@ -18,6 +18,8 @@ use crate::web::mcp_rpc::{
 use crate::web::native::html_parse::{looks_like_captcha, parse_bing_html, parse_ddg_html};
 use crate::web::native::rank::{RawHit, SourceId};
 use crate::web::types::ProviderError;
+use crate::web::UrlPolicyChecker;
+use std::sync::Arc;
 
 const BROWSER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 const API_UA: &str = "MehhCode/0.1 (https://github.com/karmavn/mehhcode)";
@@ -80,6 +82,13 @@ pub(crate) enum SourceOutcome {
     Cancelled,
 }
 
+pub(crate) struct SourceFetchOpts<'a> {
+    pub dns_policy: DnsPolicy,
+    pub url_policy_checker: Option<&'a Arc<dyn UrlPolicyChecker>>,
+    pub deadline: Instant,
+    pub cancel: &'a CancellationToken,
+}
+
 #[cfg(test)]
 pub(crate) async fn fetch_source(
     client: &reqwest::Client,
@@ -94,9 +103,12 @@ pub(crate) async fn fetch_source(
         endpoints.endpoint_for(source),
         source,
         query,
-        DnsPolicy::AllowPrivate,
-        deadline,
-        cancel,
+        SourceFetchOpts {
+            dns_policy: DnsPolicy::AllowPrivate,
+            url_policy_checker: None,
+            deadline,
+            cancel,
+        },
     )
     .await
 }
@@ -158,10 +170,14 @@ pub(crate) async fn fetch_source_url(
     endpoint: &str,
     source: SourceId,
     query: &str,
-    dns_policy: DnsPolicy,
-    deadline: Instant,
-    cancel: &CancellationToken,
+    opts: SourceFetchOpts<'_>,
 ) -> SourceOutcome {
+    let SourceFetchOpts {
+        dns_policy,
+        url_policy_checker,
+        deadline,
+        cancel,
+    } = opts;
     let mut current_url = match normalize_and_validate_http_url(endpoint) {
         Ok(url) => url,
         Err(err) => {
@@ -176,6 +192,14 @@ pub(crate) async fn fetch_source_url(
             reason: format!("{}: {err}", source.label()),
             cooldown: Some(TRANSIENT_SOURCE_COOLDOWN),
         };
+    }
+    if let Some(checker) = url_policy_checker {
+        if let Err(reason) = checker.check_url(current_url.as_str()).await {
+            return SourceOutcome::Failed {
+                reason: format!("{}: blocked by URL policy: {reason}", source.label()),
+                cooldown: Some(TRANSIENT_SOURCE_COOLDOWN),
+            };
+        }
     }
 
     let mut final_resp = None;
@@ -246,6 +270,17 @@ pub(crate) async fn fetch_source_url(
                     reason: format!("{} redirect policy blocked: {reason}", source.label()),
                     cooldown: Some(TRANSIENT_SOURCE_COOLDOWN),
                 };
+            }
+            if let Some(checker) = url_policy_checker {
+                if let Err(reason) = checker.check_url(next.as_str()).await {
+                    return SourceOutcome::Failed {
+                        reason: format!(
+                            "{} redirect blocked by URL policy: {reason}",
+                            source.label()
+                        ),
+                        cooldown: Some(TRANSIENT_SOURCE_COOLDOWN),
+                    };
+                }
             }
             current_url = next;
             continue;
@@ -1074,9 +1109,12 @@ mod tests {
             &format!("http://{addr}/to-loopback"),
             SourceId::DuckDuckGo,
             "rust",
-            DnsPolicy::PublicOnly,
-            deadline,
-            &cancel,
+            SourceFetchOpts {
+                dns_policy: DnsPolicy::PublicOnly,
+                url_policy_checker: None,
+                deadline,
+                cancel: &cancel,
+            },
         )
         .await;
         match &blocked_out {

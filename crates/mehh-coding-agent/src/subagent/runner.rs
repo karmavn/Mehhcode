@@ -31,6 +31,56 @@ const SUBAGENT_CANCEL_GRACE: Duration = Duration::from_secs(5);
 /// now, so cleanup is best-effort before the loop future is dropped.
 const SUBAGENT_KILL_GRACE: Duration = Duration::from_millis(500);
 
+/// Chooses a mode-appropriate default thinking level for subagents on reasoning models.
+pub(super) fn default_subagent_reasoning(
+    model: &mehh_ai::Model,
+    mode: &str,
+) -> Option<mehh_ai::ThinkingLevel> {
+    if !model.reasoning {
+        return None;
+    }
+    let profile = mehh_ai::model_thinking_profile(model);
+    if !profile.supported {
+        return None;
+    }
+    match mode {
+        "research" => {
+            if profile.levels.contains(&mehh_ai::ThinkingLevel::Low) {
+                Some(mehh_ai::ThinkingLevel::Low)
+            } else if profile.levels.contains(&mehh_ai::ThinkingLevel::Minimal) {
+                Some(mehh_ai::ThinkingLevel::Minimal)
+            } else if profile.can_disable {
+                Some(mehh_ai::ThinkingLevel::Off)
+            } else {
+                None
+            }
+        }
+        "coding" => {
+            if profile.levels.contains(&mehh_ai::ThinkingLevel::Medium) {
+                Some(mehh_ai::ThinkingLevel::Medium)
+            } else if profile.levels.contains(&mehh_ai::ThinkingLevel::Low) {
+                Some(mehh_ai::ThinkingLevel::Low)
+            } else {
+                None
+            }
+        }
+        "review" => {
+            if profile.levels.contains(&mehh_ai::ThinkingLevel::High) {
+                Some(mehh_ai::ThinkingLevel::High)
+            } else if profile.levels.contains(&mehh_ai::ThinkingLevel::Medium) {
+                Some(mehh_ai::ThinkingLevel::Medium)
+            } else if profile.levels.contains(&mehh_ai::ThinkingLevel::Low) {
+                Some(mehh_ai::ThinkingLevel::Low)
+            } else if profile.default_level != mehh_ai::ThinkingLevel::Off {
+                Some(profile.default_level)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
 /// The finalize call must not extend the caller's `timeout_secs` budget.
 pub(super) fn finalize_wait_budget(remaining: Duration) -> Duration {
     remaining.min(Duration::from_secs(SUBAGENT_FINALIZE_TIMEOUT_SECS))
@@ -252,7 +302,7 @@ pub(super) struct ChildRunParams<'a> {
 
 /// Builds a lifecycle update, prefixing batch task identity into the text tag
 /// so parallel siblings stay distinguishable in logs and the TUI.
-fn prefixed_update(
+pub(super) fn prefixed_update(
     child_id: &str,
     mode: &str,
     event: &SubagentEvent,
@@ -563,7 +613,15 @@ impl SubagentTool {
         base_config.tools = child_tools;
         base_config.system_prompt = Some(sys);
         base_config.stream_options.session_id = Some(child_agent_id.clone());
-        base_config.stream_options.cache_retention = self.cache_retention;
+        base_config.stream_options.cache_retention = Some(match self.cache_retention {
+            Some(explicit) => explicit,
+            None => match mehh_ai::resolve_cache_retention(None) {
+                mehh_ai::CacheRetention::None => mehh_ai::CacheRetention::None,
+                mehh_ai::CacheRetention::Short | mehh_ai::CacheRetention::Long => {
+                    mehh_ai::CacheRetention::Short
+                }
+            },
+        });
 
         // Per-child Lead/Worker routing state, independent of parent and siblings.
         // Mode policy: research = worker-first, review = lead-only,
@@ -599,6 +657,8 @@ impl SubagentTool {
             base_config.stream_options.api_key = active_key;
             manifest.model_id = base_config.model.id.clone();
         }
+        base_config.stream_options.reasoning =
+            default_subagent_reasoning(&base_config.model, mode);
 
         if lead_worker.is_some() || self.sandbox_config.is_some() || self.audit_log.is_some() {
             let lw = lead_worker.clone();
@@ -749,16 +809,25 @@ impl SubagentTool {
                     let budget = attempt_budget;
                     let lw_hook = lead_worker.clone();
                     let api_key_cache_hook = self.api_key_cache.clone();
-                    let api_key_meta_hook = self.api_key_cache_meta.clone();
+                    let api_key_inflight_hook = self.api_key_inflight.clone();
+                    let auth_file_hook = self.auth_file.clone();
+                    let models_file_hook = self.models_file.clone();
                     let switch_auth_err_hook = switch_auth_err.clone();
                     let hook_cancel = child_cancel.clone();
+                    let mode_for_hook = mode.to_string();
                     config.prepare_next_turn = Some(Arc::new(move |turn_ctx, _cancel| {
                         let lw_hook = lw_hook.clone();
                         let api_key_cache_hook = api_key_cache_hook.clone();
-                        let api_key_meta_hook = api_key_meta_hook.clone();
+                        let api_key_inflight_hook = api_key_inflight_hook.clone();
+                        let auth_file_hook = auth_file_hook.clone();
+                        let models_file_hook = models_file_hook.clone();
                         let switch_auth_err_hook = switch_auth_err_hook.clone();
                         let hook_cancel = hook_cancel.clone();
+                        let mode_for_hook = mode_for_hook.clone();
                         Box::pin(async move {
+                            if turn_ctx.assistant_message.stop_reason == StopReason::PauseTurn {
+                                return None;
+                            }
                             let mut update = AgentLoopTurnUpdate::default();
                             if budget >= 3 && turn_ctx.turn_index == budget - 2 {
                                 update.messages = Some(vec![Message::User(UserMessage {
@@ -810,8 +879,10 @@ impl SubagentTool {
                                         None if next_model.provider == "faux" => None,
                                         None => match Self::resolve_cached_api_key(
                                             &api_key_cache_hook,
-                                            &api_key_meta_hook,
+                                            &api_key_inflight_hook,
                                             &next_model.provider,
+                                            auth_file_hook.as_deref(),
+                                            models_file_hook.as_deref(),
                                         )
                                         .await
                                         {
@@ -824,9 +895,12 @@ impl SubagentTool {
                                             }
                                         },
                                     };
+                                    let next_thinking =
+                                        default_subagent_reasoning(&next_model, &mode_for_hook);
                                     update.model = Some(next_model);
                                     update.provider = Some(next_provider);
                                     update.api_key = Some(next_key);
+                                    update.thinking_level = Some(next_thinking);
                                 }
                             }
                             if update.messages.is_some() || update.model.is_some() {
@@ -894,7 +968,7 @@ impl SubagentTool {
                     _ => None,
                 });
                 match last_ast {
-                    Some(a) if a.stop_reason == StopReason::Error => {
+                    Some(a) if a.stop_reason.is_error_like() => {
                         // Rescue: a failed Worker turn may hand the run to the Lead
                         // for a bounded window, continuing from the same evidence.
                         let mut rescued = false;
@@ -905,7 +979,7 @@ impl SubagentTool {
                                 // recording its outcome: a failing Lead turn is not a Worker
                                 // escalation and must never hand the run back to itself.
                                 let was_worker = m.should_use_worker();
-                                m.record_turn_outcome(StopReason::Error, false);
+                                m.record_turn_outcome(a.stop_reason, false);
                                 if was_worker
                                     && (m.lead_rescue_remaining > 0 || m.locked_to_lead)
                                     && turns_used < max_turns
@@ -929,13 +1003,15 @@ impl SubagentTool {
                                 base_config.model = next_model;
                                 base_config.provider = next_provider;
                                 base_config.stream_options.api_key = rescue_key;
+                                base_config.stream_options.reasoning =
+                                    default_subagent_reasoning(&base_config.model, mode);
                                 manifest.model_id = base_config.model.id.clone();
                                 rescued = true;
                             }
                         }
                         if rescued {
                             while let Some(Message::Assistant(last_a)) = all_messages.last() {
-                                if last_a.stop_reason == StopReason::Error
+                                if last_a.stop_reason.is_error_like()
                                     && last_a.text_content().trim().is_empty()
                                     && !last_a
                                         .content
@@ -956,8 +1032,19 @@ impl SubagentTool {
                         }
                         return Err(ChildRunError::ModelError(
                             a.error_message
-                                .clone()
-                                .unwrap_or_else(|| "Subagent model call failed".to_string()),
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string)
+                                .unwrap_or_else(|| match a.stop_reason {
+                                    StopReason::ContextExceeded => {
+                                        "Model context window exceeded".to_string()
+                                    }
+                                    StopReason::Refusal => {
+                                        "Request refused by model safety policy".to_string()
+                                    }
+                                    _ => format!("Subagent model call failed ({:?})", a.stop_reason),
+                                }),
                         ));
                     }
                     Some(a) if a.stop_reason == StopReason::Aborted => {
@@ -1024,6 +1111,8 @@ impl SubagentTool {
                         base_config.model = next_model;
                         base_config.provider = next_provider;
                         base_config.stream_options.api_key = fin_key;
+                        base_config.stream_options.reasoning =
+                            default_subagent_reasoning(&base_config.model, mode);
                         manifest.model_id = base_config.model.id.clone();
                     }
                     let mut stream = base_config.provider.stream(
@@ -1049,11 +1138,26 @@ impl SubagentTool {
                             if fin.stop_reason == StopReason::Aborted || cancel.is_cancelled() {
                                 return Err(ChildRunError::Aborted);
                             }
-                            if fin.stop_reason == StopReason::Error {
+                            if fin.stop_reason.is_error_like() {
                                 return Err(ChildRunError::ModelError(
-                                    fin.error_message.clone().unwrap_or_else(|| {
-                                        "Subagent finalization call failed".to_string()
-                                    }),
+                                    fin.error_message
+                                        .as_deref()
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .map(str::to_string)
+                                        .unwrap_or_else(|| match fin.stop_reason {
+                                            StopReason::ContextExceeded => {
+                                                "Model context window exceeded".to_string()
+                                            }
+                                            StopReason::Refusal => {
+                                                "Request refused by model safety policy"
+                                                    .to_string()
+                                            }
+                                            _ => format!(
+                                                "Subagent finalization call failed ({:?})",
+                                                fin.stop_reason
+                                            ),
+                                        }),
                                 ));
                             }
                             if !fin.text_content().trim().is_empty() {

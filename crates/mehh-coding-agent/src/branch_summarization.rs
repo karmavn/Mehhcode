@@ -406,16 +406,14 @@ pub async fn generate_branch_summary(
         reasoning: mehh_ai::model_thinking_profile(model)
             .can_disable
             .then_some(mehh_ai::ThinkingLevel::Off),
+        cache_retention: Some(mehh_ai::CacheRetention::None),
         ..Default::default()
     };
 
     let mut stream = provider.stream(model, &context, &stream_opts, cancel);
     let final_msg = stream.collect_final_message().await?;
 
-    if matches!(
-        final_msg.stop_reason,
-        mehh_ai::StopReason::Error | mehh_ai::StopReason::Aborted
-    ) {
+    if final_msg.stop_reason.is_terminal_failure() {
         let err = final_msg.error_message.unwrap_or_else(|| {
             format!(
                 "Branch summarization stopped with {:?}",
@@ -1120,6 +1118,11 @@ mod tests {
             reqs[0].options.reasoning,
             Some(mehh_ai::ThinkingLevel::Off),
             "branch summary must explicitly disable thinking when model supports it"
+        );
+        assert_eq!(
+            reqs[0].options.cache_retention,
+            Some(mehh_ai::CacheRetention::None),
+            "one-shot branch summary must disable prompt cache writes"
         );
         let prompt_len = match &reqs[0].context.messages[0] {
             Message::User(u) => u.content.text().chars().count(),

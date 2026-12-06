@@ -706,6 +706,23 @@ impl PermissionStore {
         self.session_rules = rules;
     }
 
+    pub(crate) fn merge_workspace_denies(&mut self, prev: &[PermissionRule]) {
+        for rule in prev {
+            if rule.action != PermissionAction::NeverAllow {
+                continue;
+            }
+            let already = self.workspace_deny_rules.iter().any(|r| {
+                r.tool_name.eq_ignore_ascii_case(&rule.tool_name)
+                    && r.arg_prefix == rule.arg_prefix
+                    && r.path_glob == rule.path_glob
+                    && r.action == rule.action
+            });
+            if !already {
+                self.workspace_deny_rules.push(rule.clone());
+            }
+        }
+    }
+
     /// Clears all in-memory session-only rules without touching persisted rules.
     pub fn clear_session_rules(&mut self) {
         self.session_rules.clear();

@@ -222,9 +222,27 @@ impl CliArgs {
             })?;
         }
         if !self.sandbox_allow_domain.is_empty()
-            && parsed_net == Some(mehh_coding_agent::NetworkMode::Off)
+            && matches!(
+                parsed_net,
+                Some(mehh_coding_agent::NetworkMode::Off | mehh_coding_agent::NetworkMode::Full)
+            )
         {
-            anyhow::bail!("Cannot specify --sandbox-allow-domain together with --sandbox-net off");
+            anyhow::bail!(
+                "Cannot specify --sandbox-allow-domain together with --sandbox-net off or --sandbox-net full"
+            );
+        }
+        if parsed_policy == Some(mehh_coding_agent::SandboxPolicy::DangerFullAccess)
+            && self.sandbox_strict
+        {
+            anyhow::bail!("Cannot combine --sandbox full-access with --sandbox-strict");
+        }
+        if parsed_policy == Some(mehh_coding_agent::SandboxPolicy::DangerFullAccess)
+            && (parsed_net.is_some_and(|n| n != mehh_coding_agent::NetworkMode::Full)
+                || !self.sandbox_allow_domain.is_empty())
+        {
+            anyhow::bail!(
+                "Cannot combine --sandbox full-access with restricted network flags (--sandbox-net off/allowlist or --sandbox-allow-domain)"
+            );
         }
         if self.no_approve
             && (parsed_policy.is_some_and(|p| p != mehh_coding_agent::SandboxPolicy::ReadOnly)
@@ -1115,6 +1133,28 @@ mod tests {
         ])
         .unwrap();
         no_approve_ro.validate().unwrap();
+    }
+
+    #[test]
+    fn unit5_review_fixes_sandbox_flag_conflicts() {
+        use clap::Parser;
+        for argv in [
+            vec!["mehh", "--sandbox-net", "full", "--sandbox-allow-domain", "api.github.com"],
+            vec!["mehh", "--sandbox", "full-access", "--sandbox-strict"],
+            vec!["mehh", "--sandbox", "full-access", "--sandbox-net", "off"],
+            vec![
+                "mehh",
+                "--sandbox",
+                "full-access",
+                "--sandbox-net",
+                "allowlist",
+                "--sandbox-allow-domain",
+                "api.github.com",
+            ],
+        ] {
+            let args = CliArgs::try_parse_from(&argv).unwrap();
+            assert!(args.validate().is_err(), "expected validation failure for {argv:?}");
+        }
     }
 
     #[tokio::test]

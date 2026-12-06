@@ -835,13 +835,25 @@ async fn validate_oauth_target_dns_cached(
     Ok(())
 }
 
+/// Callback validating OAuth endpoints and discovery hops before HTTP requests are issued.
+pub type OAuthUrlValidator = Arc<dyn Fn(&str) -> anyhow::Result<()> + Send + Sync>;
+
 /// Discovers OAuth metadata via RFC 8414 / OIDC well-known endpoints with safe SSRF checks.
 pub async fn discover_oauth_metadata(
     client: &reqwest::Client,
     server_url: &str,
 ) -> anyhow::Result<OAuthMetadata> {
+    discover_oauth_metadata_with_validator(client, server_url, None).await
+}
+
+/// Discovers OAuth metadata while enforcing an optional URL policy validator on every hop and endpoint.
+pub async fn discover_oauth_metadata_with_validator(
+    client: &reqwest::Client,
+    server_url: &str,
+    url_validator: Option<&OAuthUrlValidator>,
+) -> anyhow::Result<OAuthMetadata> {
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(45);
-    discover_oauth_metadata_inner(client, server_url, 0, deadline).await
+    discover_oauth_metadata_inner(client, server_url, 0, deadline, url_validator).await
 }
 
 fn discover_oauth_metadata_inner<'a>(
@@ -849,10 +861,14 @@ fn discover_oauth_metadata_inner<'a>(
     server_url: &'a str,
     depth: u8,
     deadline: tokio::time::Instant,
+    url_validator: Option<&'a OAuthUrlValidator>,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<OAuthMetadata>> + Send + 'a>> {
     Box::pin(async move {
         if deadline.saturating_duration_since(tokio::time::Instant::now()).is_zero() {
             anyhow::bail!("OAuth metadata discovery exceeded total 45s budget");
+        }
+        if let Some(validator) = url_validator {
+            validator(server_url)?;
         }
         let base_parsed = validate_oauth_url(server_url)?;
         let parent_is_loopback = base_parsed.host_str().is_some_and(is_loopback_host);
@@ -869,6 +885,9 @@ fn discover_oauth_metadata_inner<'a>(
             let Ok(candidate_url) = validate_oauth_url(url) else {
                 continue;
             };
+            if url_validator.is_some_and(|v| v(url).is_err()) {
+                continue;
+            }
             if is_disallowed_discovery_redirect(&base_parsed, &candidate_url)
                 || validate_oauth_target_dns_cached(
                     parent_is_loopback,
@@ -918,7 +937,8 @@ fn discover_oauth_metadata_inner<'a>(
                         }
                         if let Some(srv_str) = auth_srv.as_str() {
                             if let Ok(srv_url) = validate_oauth_url(srv_str) {
-                                if is_disallowed_discovery_redirect(&base_parsed, &srv_url)
+                                if url_validator.is_some_and(|v| v(srv_str).is_err())
+                                    || is_disallowed_discovery_redirect(&base_parsed, &srv_url)
                                     || validate_oauth_target_dns_cached(
                                         parent_is_loopback,
                                         &srv_url,
@@ -934,6 +954,7 @@ fn discover_oauth_metadata_inner<'a>(
                                     srv_str,
                                     depth + 1,
                                     deadline,
+                                    url_validator,
                                 )
                                 .await
                                 {
@@ -958,7 +979,8 @@ fn discover_oauth_metadata_inner<'a>(
                 let Ok(token_url) = validate_oauth_url(token_endpoint) else {
                     continue;
                 };
-                if is_disallowed_discovery_redirect(&base_parsed, &auth_url)
+                if url_validator.is_some_and(|v| v(auth_endpoint).is_err() || v(token_endpoint).is_err())
+                    || is_disallowed_discovery_redirect(&base_parsed, &auth_url)
                     || is_disallowed_discovery_redirect(&base_parsed, &token_url)
                     || validate_oauth_target_dns_cached(
                         parent_is_loopback,
@@ -983,7 +1005,8 @@ fn discover_oauth_metadata_inner<'a>(
                 {
                     Some(ep) => match validate_oauth_url(ep) {
                         Ok(u)
-                            if !is_disallowed_discovery_redirect(&base_parsed, &u)
+                            if url_validator.is_none_or(|v| v(ep).is_ok())
+                                && !is_disallowed_discovery_redirect(&base_parsed, &u)
                                 && validate_oauth_target_dns_cached(
                                     parent_is_loopback,
                                     &u,
@@ -1416,6 +1439,7 @@ pub struct StoredMcpBearerProvider {
     client: reqwest::Client,
     token_endpoint: Arc<RwLock<Option<String>>>,
     refresh_lock: Mutex<()>,
+    url_validator: Option<OAuthUrlValidator>,
 }
 
 impl StoredMcpBearerProvider {
@@ -1436,16 +1460,31 @@ impl StoredMcpBearerProvider {
             client,
             token_endpoint: Arc::new(RwLock::new(token_endpoint)),
             refresh_lock: Mutex::new(()),
+            url_validator: None,
         })
+    }
+
+    /// Attaches a URL validator invoked on discovery hops and token refresh endpoints.
+    pub fn with_url_validator(mut self, validator: OAuthUrlValidator) -> Self {
+        self.url_validator = Some(validator);
+        self
     }
 
     /// Returns the refreshed access token when a refresh was performed, persisting
     /// the updated entry under an already-held cross-process file lock.
     async fn discover_token_endpoint_if_needed(&self) -> anyhow::Result<String> {
         if let Some(ep) = self.token_endpoint.read().await.clone() {
+            if let Some(ref validator) = self.url_validator {
+                validator(&ep)?;
+            }
             return Ok(ep);
         }
-        let meta = discover_oauth_metadata(&self.client, &self.server_url).await?;
+        let meta = discover_oauth_metadata_with_validator(
+            &self.client,
+            &self.server_url,
+            self.url_validator.as_ref(),
+        )
+        .await?;
         let mut ep_guard = self.token_endpoint.write().await;
         *ep_guard = Some(meta.token_endpoint.clone());
         Ok(meta.token_endpoint)
@@ -1528,7 +1567,13 @@ impl McpBearerProvider for StoredMcpBearerProvider {
             && entry.client_id.is_some()
             && self.token_endpoint.read().await.is_none()
         {
-            if let Ok(meta) = discover_oauth_metadata(&self.client, &self.server_url).await {
+            if let Ok(meta) = discover_oauth_metadata_with_validator(
+                &self.client,
+                &self.server_url,
+                self.url_validator.as_ref(),
+            )
+            .await
+            {
                 let mut ep_guard = self.token_endpoint.write().await;
                 *ep_guard = Some(meta.token_endpoint);
             }
@@ -1592,7 +1637,13 @@ impl McpBearerProvider for StoredMcpBearerProvider {
         _www_authenticate: Option<&str>,
     ) -> anyhow::Result<bool> {
         if self.token_endpoint.read().await.is_none() {
-            if let Ok(meta) = discover_oauth_metadata(&self.client, &self.server_url).await {
+            if let Ok(meta) = discover_oauth_metadata_with_validator(
+                &self.client,
+                &self.server_url,
+                self.url_validator.as_ref(),
+            )
+            .await
+            {
                 let mut ep_guard = self.token_endpoint.write().await;
                 *ep_guard = Some(meta.token_endpoint);
             }

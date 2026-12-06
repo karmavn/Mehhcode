@@ -7,7 +7,9 @@ use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
 use crate::core::context::PathPolicy;
-use crate::core::shell::{parse_timeout_ms, run_shell_with_config, ShellKind};
+use crate::core::shell::{
+    finalize_shell_tool_result, parse_timeout_ms, run_shell_with_config, ShellKind,
+};
 use crate::SharedSandboxConfig;
 use mehh_sandbox::{NetworkMode, SandboxConfig, SandboxPolicy};
 
@@ -38,9 +40,11 @@ impl PowerShellTool {
     pub fn with_sandbox_policy(mut self, policy: SandboxPolicy) -> Self {
         let mut cfg = mehh_ai::read_recover(&self.sandbox_config).clone();
         cfg.policy = policy;
-        if policy == SandboxPolicy::DangerFullAccess {
-            cfg.network = NetworkMode::Full;
-        }
+        cfg.network = if policy == SandboxPolicy::DangerFullAccess {
+            NetworkMode::Full
+        } else {
+            NetworkMode::Off
+        };
         self.sandbox_config = Arc::new(RwLock::new(cfg));
         self
     }
@@ -123,63 +127,7 @@ impl AgentTool for PowerShellTool {
         )
         .await?;
 
-        if let Some(reason) = outcome.aborted_reason {
-            return Err(if outcome.text == "(no output)" {
-                reason
-            } else {
-                format!("{reason}:\nPartial output:\n{}", outcome.text)
-            });
-        }
-
-        let exit_code = outcome.exit_status.as_ref().and_then(|s| s.code());
-        let text = outcome.text;
-        let blocked_network = outcome
-            .sandbox
-            .as_ref()
-            .map(|s| s.blocked_network.clone())
-            .unwrap_or_default();
-        let violation = if sandbox_cfg.policy != SandboxPolicy::DangerFullAccess {
-            mehh_sandbox::classify_violation(&text, exit_code, &blocked_network)
-        } else {
-            None
-        };
-        let sandbox_details = outcome.sandbox.as_ref().map(|sb| {
-            json!({
-                "sandbox": {
-                    "policy": sb.policy,
-                    "network": sb.network,
-                    "status": sb.status,
-                    "blockedNetwork": sb.blocked_network,
-                    "violation": violation,
-                }
-            })
-        });
-
-        match outcome.exit_status {
-            Some(status) if !status.success() => {
-                let code_str = status
-                    .code()
-                    .map(|c| c.to_string())
-                    .unwrap_or_else(|| "terminated by signal".to_string());
-                if let Some(ref v) = violation {
-                    let mut res = AgentToolResult::text(format!(
-                        "Command exited with code {code_str}:\n{text}\n{}",
-                        v.remediation_hint
-                    ));
-                    res.details = sandbox_details;
-                    res.is_error = Some(true);
-                    Ok(res)
-                } else {
-                    Err(format!("Command exited with code {code_str}:\n{text}"))
-                }
-            }
-            Some(_) => {
-                let mut res = AgentToolResult::text(text);
-                res.details = sandbox_details;
-                Ok(res)
-            }
-            None => Err("Command finished without exit status".to_string()),
-        }
+        finalize_shell_tool_result(outcome, sandbox_cfg.policy)
     }
 }
 

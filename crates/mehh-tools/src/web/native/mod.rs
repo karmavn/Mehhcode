@@ -20,7 +20,7 @@ use crate::web::types::{ProviderError, SearchHit};
 use crate::web::UrlPolicyChecker;
 use enrich::enrich_top_hits;
 use rank::{canonicalize_url, classify_query, fuse_and_rank, RawHit, SourceId};
-use sources::{fetch_source_url, SourceOutcome};
+use sources::{fetch_source_url, SourceFetchOpts, SourceOutcome};
 
 const STAGE1_BUDGET: Duration = Duration::from_millis(3500);
 const STAGE1_STRAGGLER_GRACE: Duration = Duration::from_millis(700);
@@ -218,6 +218,7 @@ async fn search_mehh_with_stage1_budget(
     for source in selected_sources {
         let client = ctx.client.clone();
         let endpoint = ctx.endpoints.endpoint_for(source).to_string();
+        let checker = ctx.url_policy_checker.cloned();
         let query = query_arc.clone();
         let cancel = cancel.clone();
         set.spawn(async move {
@@ -226,9 +227,12 @@ async fn search_mehh_with_stage1_budget(
                 &endpoint,
                 source,
                 &query,
-                source_dns_policy,
-                stage1_deadline,
-                &cancel,
+                SourceFetchOpts {
+                    dns_policy: source_dns_policy,
+                    url_policy_checker: checker.as_ref(),
+                    deadline: stage1_deadline,
+                    cancel: &cancel,
+                },
             )
             .await;
             (source, outcome)

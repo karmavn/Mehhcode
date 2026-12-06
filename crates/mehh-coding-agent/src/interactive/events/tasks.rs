@@ -28,6 +28,7 @@ pub(in crate::interactive) fn expand_prompt_with_files(
             if at_boundary {
                 let outer_closer = crate::file_complete::paired_at_closer(prev_ch);
                 let after = &text[i + 1..];
+                let starts_quoted = after.starts_with('"') || after.starts_with('\'');
                 let parsed = if let Some(q) = after.chars().next().filter(|c| *c == '"' || *c == '\'') {
                     let rest = &after[1..];
                     rest.find(q).and_then(|end_rel| {
@@ -41,6 +42,10 @@ pub(in crate::interactive) fn expand_prompt_with_files(
                 } else {
                     None
                 };
+                if starts_quoted && parsed.is_none() {
+                    i += 1;
+                    continue;
+                }
                 let (path_slice, token_end) = match parsed {
                     Some(pair) => pair,
                     None => {
@@ -105,6 +110,17 @@ pub(in crate::interactive) fn expand_prompt_with_files(
     Ok((out, blocks))
 }
 
+pub(in crate::interactive) async fn expand_prompt_with_files_async(
+    cwd: &Path,
+    text: &str,
+) -> anyhow::Result<(String, Vec<UserContentBlock>)> {
+    let cwd_owned = cwd.to_path_buf();
+    let text_owned = text.to_string();
+    tokio::task::spawn_blocking(move || expand_prompt_with_files(&cwd_owned, &text_owned))
+        .await
+        .map_err(|e| anyhow::anyhow!("@file expansion task failed: {e}"))?
+}
+
 /// Refreshes credentials and runs optional proactive compaction off the UI thread so the TUI and Ctrl+C remain responsive.
 pub(super) fn start_turn_preparation(
     session: &AgentSession,
@@ -114,7 +130,7 @@ pub(super) fn start_turn_preparation(
     agent_tx: &tokio::sync::mpsc::UnboundedSender<AgentSignal>,
 ) -> tokio::task::AbortHandle {
     let cancel = CancellationToken::new();
-    *mehh_ai::lock_recover(&session.active_cancel_slot()) = Some(cancel.clone());
+    session.set_active_cancel_token(cancel.clone());
 
     let prompt_text = text.to_string();
     let provider_name = session.model.provider.clone();
@@ -163,6 +179,7 @@ pub(super) fn start_turn_preparation(
             };
 
             let mut new_worker_api_key = None;
+            let mut worker_warning: Option<String> = None;
             if let Some((worker_provider, worker_api)) = worker_info {
                 let w_res = tokio::select! {
                     _ = cancel.cancelled() => {
@@ -186,10 +203,9 @@ pub(super) fn start_turn_preparation(
                     }
                     Ok(crate::agent_session::ApiKeyRefreshOutcome::Skip) => {}
                     Err(e) => {
-                        let _ = tx.send(AgentSignal::PrepFailed(format!(
-                            "Failed to resolve worker provider credentials: {e}"
-                        )));
-                        return;
+                        worker_warning = Some(format!(
+                            "Warning: failed to resolve worker provider credentials: {e}"
+                        ));
                     }
                 }
             }
@@ -234,6 +250,7 @@ pub(super) fn start_turn_preparation(
                     new_api_key,
                     new_worker_api_key,
                     compaction,
+                    worker_warning,
                     warning,
                     cancel,
                 })));
@@ -260,7 +277,7 @@ pub(super) fn start_overflow_compaction(
     agent_tx: &tokio::sync::mpsc::UnboundedSender<AgentSignal>,
 ) -> tokio::task::AbortHandle {
     let cancel = CancellationToken::new();
-    *mehh_ai::lock_recover(&session.active_cancel_slot()) = Some(cancel.clone());
+    session.set_active_cancel_token(cancel.clone());
 
     let model = session.model.clone();
     let provider = session.provider.clone();
@@ -338,7 +355,7 @@ pub(super) fn start_manual_compaction(
     agent_tx: &tokio::sync::mpsc::UnboundedSender<AgentSignal>,
 ) -> tokio::task::AbortHandle {
     let cancel = CancellationToken::new();
-    *mehh_ai::lock_recover(&session.active_cancel_slot()) = Some(cancel.clone());
+    session.set_active_cancel_token(cancel.clone());
 
     let model = session.model.clone();
     let provider = session.provider.clone();
@@ -415,7 +432,7 @@ pub(in crate::interactive) fn start_tree_navigation(
     agent_tx: &tokio::sync::mpsc::UnboundedSender<AgentSignal>,
 ) -> tokio::task::AbortHandle {
     let cancel = CancellationToken::new();
-    *mehh_ai::lock_recover(&session.active_cancel_slot()) = Some(cancel.clone());
+    session.set_active_cancel_token(cancel.clone());
 
     let model = session.model.clone();
     let provider = session.provider.clone();
@@ -628,7 +645,7 @@ pub(super) fn spawn_mcp_auth(
         ));
         return None;
     };
-    let (url, auth_store) = match mgr.prepare_server_oauth(name) {
+    let (url, auth_store, sandbox) = match mgr.prepare_server_oauth_with_sandbox(name) {
         Ok(v) => v,
         Err(e) => {
             state.items.push(TranscriptItem::System(format!(
@@ -644,11 +661,17 @@ pub(super) fn spawn_mcp_auth(
     let tx_prompt = agent_tx.clone();
     let tx_done = agent_tx.clone();
     let handle = tokio::spawn(async move {
-        let res = McpManager::complete_server_oauth_flow(&server, &url, &auth_store, |auth_url| {
-            let _ = tx_prompt.send(AgentSignal::SystemMessage(format!(
-                "Open the following URL to authenticate:\n{auth_url}"
-            )));
-        })
+        let res = McpManager::complete_server_oauth_flow_with_sandbox(
+            &server,
+            &url,
+            &auth_store,
+            sandbox.as_ref(),
+            |auth_url| {
+                let _ = tx_prompt.send(AgentSignal::SystemMessage(format!(
+                    "Open the following URL to authenticate:\n{auth_url}"
+                )));
+            },
+        )
         .await
         .map_err(|e| e.to_string());
         let _ = tx_done.send(AgentSignal::McpAuthCompleted { server, result: res });
@@ -682,6 +705,12 @@ pub(in crate::interactive) fn spawn_mcp_reconnect(
     state.items.push(TranscriptItem::System(format!(
         "Reconnecting MCP ({status_target})..."
     )));
+    state.mcp_reconnect_generation = state.mcp_reconnect_generation.wrapping_add(1);
+    state.mcp_reconnect_fail_closed = false;
+    let generation = state.mcp_reconnect_generation;
+    if let Some(prev) = state.mcp_reconnect_handle.take() {
+        prev.abort();
+    }
     let tx_done = agent_tx.clone();
     let handle = tokio::spawn(async move {
         let res = AssertUnwindSafe(McpManager::execute_reconnect_plan(plan))
@@ -689,29 +718,151 @@ pub(in crate::interactive) fn spawn_mcp_reconnect(
             .await;
         match res {
             Ok(outcomes) => {
-                let _ = tx_done.send(AgentSignal::McpReconnected(outcomes));
+                let _ = tx_done.send(AgentSignal::McpReconnected {
+                    generation,
+                    outcomes,
+                });
             }
             Err(_) => {
-                let _ = tx_done.send(AgentSignal::SystemMessage(
-                    "MCP reconnect failed unexpectedly (task panicked).".to_string(),
-                ));
+                let _ = tx_done.send(AgentSignal::McpReconnectPanicked { generation });
             }
         }
     });
-    Some(handle.abort_handle())
+    let abort = handle.abort_handle();
+    state.mcp_reconnect_handle = Some(abort.clone());
+    Some(abort)
 }
 
-pub(in crate::interactive) async fn finish_mcp_reconnect_signal(
+pub(in crate::interactive) async fn spawn_pending_mcp_reconnect(
+    kind: super::super::state::PendingMcpReconnect,
+    mcp_manager: Option<&mut McpManager>,
+    session: &mut AgentSession,
+    codemode_enabled: bool,
+    state: &mut InteractiveState,
+    agent_tx: &tokio::sync::mpsc::UnboundedSender<AgentSignal>,
+) -> Option<tokio::task::AbortHandle> {
+    let mgr = mcp_manager?;
+    if let super::super::state::PendingMcpReconnect::Servers(names) = kind {
+        let plan = match mgr.prepare_reconnect_plan_for_servers(&names) {
+            Ok(p) if !p.targets.is_empty() => p,
+            Ok(_) => return None,
+            Err(e) => {
+                state.items.push(TranscriptItem::System(format!(
+                    "Reconnected 0 MCP server(s) — errors: {e}"
+                )));
+                return None;
+            }
+        };
+        let label = if plan.targets.len() == 1 {
+            plan.targets[0].server.clone()
+        } else {
+            format!("{} servers", plan.targets.len())
+        };
+        state.items.push(TranscriptItem::System(format!(
+            "Reconnecting MCP ({label})..."
+        )));
+        state.mcp_reconnect_generation = state.mcp_reconnect_generation.wrapping_add(1);
+        state.mcp_reconnect_fail_closed = false;
+        let generation = state.mcp_reconnect_generation;
+        if let Some(prev) = state.mcp_reconnect_handle.take() {
+            prev.abort();
+        }
+        let tx_done = agent_tx.clone();
+        let handle = tokio::spawn(async move {
+            let res = AssertUnwindSafe(McpManager::execute_reconnect_plan(plan))
+                .catch_unwind()
+                .await;
+            match res {
+                Ok(outcomes) => {
+                    let _ = tx_done.send(AgentSignal::McpReconnected {
+                        generation,
+                        outcomes,
+                    });
+                }
+                Err(_) => {
+                    let _ = tx_done.send(AgentSignal::McpReconnectPanicked { generation });
+                }
+            }
+        });
+        let abort = handle.abort_handle();
+        state.mcp_reconnect_handle = Some(abort.clone());
+        return Some(abort);
+    }
+    let (plan, notice) = match kind {
+        super::super::state::PendingMcpReconnect::Sandbox { announce } => (
+            mgr.prepare_sandbox_reconnect_plan(),
+            announce.then_some("Applying updated sandbox policy to MCP server(s)..."),
+        ),
+        super::super::state::PendingMcpReconnect::FullReload => match mgr.prepare_reconnect_plan(None)
+        {
+            Ok(p) => (p, Some("Reconnecting all configured MCP servers...")),
+            Err(e) => {
+                state.items.push(TranscriptItem::System(format!(
+                    "Failed to prepare MCP reconnect: {e}"
+                )));
+                return None;
+            }
+        },
+        super::super::state::PendingMcpReconnect::Servers(_) => unreachable!(),
+    };
+    if plan.targets.is_empty() {
+        state.cancel_active_mcp_reconnect();
+        return None;
+    }
+    state.mcp_reconnect_generation = state.mcp_reconnect_generation.wrapping_add(1);
+    state.mcp_reconnect_fail_closed = true;
+    let generation = state.mcp_reconnect_generation;
+    if let Some(prev) = state.mcp_reconnect_handle.take() {
+        prev.abort();
+    }
+    let target_names: Vec<String> = plan.targets.iter().map(|t| t.server.clone()).collect();
+    // Fail-closed eviction closes old transports and hides their tools before spawning reconnect.
+    mgr.evict_clients_for_reconnect(&target_names).await;
+    state.mcp_summaries = mgr.summaries().to_vec();
+    sync_mcp_tools(session, mgr.tools().to_vec(), codemode_enabled);
+
+    if let Some(text) = notice {
+        state.items.push(TranscriptItem::System(text.to_string()));
+    }
+    let tx_done = agent_tx.clone();
+    let handle = tokio::spawn(async move {
+        let res = AssertUnwindSafe(McpManager::execute_reconnect_plan(plan))
+            .catch_unwind()
+            .await;
+        match res {
+            Ok(outcomes) => {
+                let _ = tx_done.send(AgentSignal::McpSandboxReconnected {
+                    generation,
+                    outcomes,
+                });
+            }
+            Err(_) => {
+                let _ = tx_done.send(AgentSignal::McpSandboxReconnectPanicked {
+                    generation,
+                    servers: target_names,
+                });
+            }
+        }
+    });
+    let abort = handle.abort_handle();
+    state.mcp_reconnect_handle = Some(abort.clone());
+    Some(abort)
+}
+
+async fn finish_mcp_reconnect_with_policy(
     outcomes: Vec<(String, crate::mcp_manager::McpReconnectTargetResult)>,
     mcp_manager: Option<&mut McpManager>,
     session: &mut AgentSession,
     state: &mut InteractiveState,
     codemode_enabled: bool,
+    drop_on_failure: bool,
 ) {
     let Some(mgr) = mcp_manager else {
         return;
     };
-    let summaries = mgr.apply_reconnect_outcomes(outcomes).await;
+    let summaries = mgr
+        .apply_reconnect_outcomes_with_policy(outcomes, drop_on_failure)
+        .await;
     let count = summaries.iter().filter(|s| s.error.is_none()).count();
     let errors: Vec<String> = summaries
         .iter()
@@ -725,6 +876,119 @@ pub(in crate::interactive) async fn finish_mcp_reconnect_signal(
         msg.push_str(&format!(" — errors: {}", errors.join(", ")));
     }
     state.items.push(TranscriptItem::System(msg));
+}
+
+pub(in crate::interactive) async fn finish_mcp_reconnect_signal(
+    generation: u64,
+    outcomes: Vec<(String, crate::mcp_manager::McpReconnectTargetResult)>,
+    mcp_manager: Option<&mut McpManager>,
+    session: &mut AgentSession,
+    state: &mut InteractiveState,
+    codemode_enabled: bool,
+) {
+    if generation != state.mcp_reconnect_generation {
+        for (_, outcome) in outcomes {
+            if let crate::mcp_manager::McpReconnectTargetResult::Connected { client, .. } = outcome
+            {
+                tokio::spawn(async move {
+                    let _ = client.close().await;
+                });
+            }
+        }
+        return;
+    }
+    state.mcp_reconnect_handle = None;
+    state.mcp_reconnect_fail_closed = false;
+    finish_mcp_reconnect_with_policy(
+        outcomes,
+        mcp_manager,
+        session,
+        state,
+        codemode_enabled,
+        false,
+    )
+    .await;
+}
+
+pub(in crate::interactive) fn finish_mcp_reconnect_panicked_signal(
+    generation: u64,
+    state: &mut InteractiveState,
+) {
+    if generation != state.mcp_reconnect_generation {
+        return;
+    }
+    state.mcp_reconnect_handle = None;
+    state.mcp_reconnect_fail_closed = false;
+    state.items.push(TranscriptItem::System(
+        "MCP reconnect failed unexpectedly (task panicked).".to_string(),
+    ));
+}
+
+pub(in crate::interactive) async fn finish_mcp_sandbox_reconnect_signal(
+    generation: u64,
+    outcomes: Vec<(String, crate::mcp_manager::McpReconnectTargetResult)>,
+    mcp_manager: Option<&mut McpManager>,
+    session: &mut AgentSession,
+    state: &mut InteractiveState,
+    codemode_enabled: bool,
+) {
+    if generation != state.mcp_reconnect_generation {
+        for (_, outcome) in outcomes {
+            if let crate::mcp_manager::McpReconnectTargetResult::Connected { client, .. } = outcome
+            {
+                tokio::spawn(async move {
+                    let _ = client.close().await;
+                });
+            }
+        }
+        return;
+    }
+    state.mcp_reconnect_handle = None;
+    state.mcp_reconnect_fail_closed = false;
+    finish_mcp_reconnect_with_policy(
+        outcomes,
+        mcp_manager,
+        session,
+        state,
+        codemode_enabled,
+        true,
+    )
+    .await;
+}
+
+pub(in crate::interactive) async fn finish_mcp_sandbox_reconnect_panicked_signal(
+    generation: u64,
+    servers: Vec<String>,
+    mcp_manager: Option<&mut McpManager>,
+    session: &mut AgentSession,
+    state: &mut InteractiveState,
+    codemode_enabled: bool,
+) {
+    if generation != state.mcp_reconnect_generation {
+        return;
+    }
+    state.mcp_reconnect_handle = None;
+    state.mcp_reconnect_fail_closed = false;
+    let outcomes = servers
+        .into_iter()
+        .map(|srv| {
+            (
+                srv,
+                crate::mcp_manager::McpReconnectTargetResult::Failed(
+                    "MCP reconnect task panicked".to_string(),
+                ),
+            )
+        })
+        .collect();
+    finish_mcp_reconnect_with_policy(
+        outcomes,
+        mcp_manager,
+        session,
+        state,
+        codemode_enabled,
+        true,
+    )
+    .await;
 }
 
 /// Spawns MCP resource listing off the TUI event loop.
@@ -786,10 +1050,36 @@ pub(in crate::interactive) fn finish_mcp_auth_signal(
     match result {
         Ok(()) => {
             if mcp_manager.is_some() {
-                state.items.push(TranscriptItem::System(format!(
-                    "Authenticated MCP server '{server}'; reconnecting..."
-                )));
-                spawn_mcp_reconnect(Some(&server), mcp_manager, state, agent_tx)
+                if state.mcp_reconnect_fail_closed
+                    || matches!(
+                        state.pending_mcp_reconnect,
+                        Some(
+                            super::super::state::PendingMcpReconnect::Sandbox { .. }
+                                | super::super::state::PendingMcpReconnect::FullReload
+                        )
+                    )
+                {
+                    state.items.push(TranscriptItem::System(format!(
+                        "Authenticated MCP server '{server}'; queued fail-closed reconnect for all configured servers..."
+                    )));
+                    state.queue_mcp_reconnect(super::super::state::PendingMcpReconnect::FullReload);
+                    None
+                } else if state.mcp_reconnect_handle.is_some()
+                    || state.pending_mcp_reconnect.is_some()
+                {
+                    state.items.push(TranscriptItem::System(format!(
+                        "Authenticated MCP server '{server}'; queued reconnect..."
+                    )));
+                    state.queue_mcp_reconnect(super::super::state::PendingMcpReconnect::Servers(
+                        vec![server],
+                    ));
+                    None
+                } else {
+                    state.items.push(TranscriptItem::System(format!(
+                        "Authenticated MCP server '{server}'; reconnecting..."
+                    )));
+                    spawn_mcp_reconnect(Some(&server), mcp_manager, state, agent_tx)
+                }
             } else {
                 state.items.push(TranscriptItem::System(format!(
                     "Authenticated MCP server '{server}'"
@@ -824,8 +1114,14 @@ pub(in crate::interactive) async fn cycle_active_setting_and_refresh(
                 .unwrap_or(ThinkingLevel::Off),
         );
     }
+    let sb_before = session.sandbox_mcp_state_snapshot();
     let status = match apply_setting_cycle_dir(id, forward, session, state) {
         Ok(msg) => {
+            if session.sandbox_mcp_state_snapshot() != sb_before {
+                state.queue_mcp_reconnect(super::super::state::PendingMcpReconnect::Sandbox {
+                    announce: true,
+                });
+            }
             if id == "permission_mode" {
                 if let Some(mode) = session.settings.permission_mode {
                     session.set_permission_mode(mode).await;
@@ -849,6 +1145,7 @@ pub(super) fn spawn_model_discovery(
     provider: String,
     base_url: String,
     api_override: Option<String>,
+    custom_headers: Option<std::collections::HashMap<String, String>>,
     auth_file: Option<PathBuf>,
     fallback_key: Option<String>,
     discovered_file: Option<PathBuf>,
@@ -887,12 +1184,13 @@ pub(super) fn spawn_model_discovery(
                 Ok(client) => {
                     let fetch_res = tokio::select! {
                         _ = cancel.cancelled() => return,
-                        res = mehh_ai::fetch_provider_models(
+                        res = mehh_ai::fetch_provider_models_with_headers(
                             &client,
                             &provider,
                             &base_url,
                             resolved_key.as_deref(),
                             api_override.as_deref(),
+                            custom_headers.as_ref(),
                         ) => res,
                     };
                     match fetch_res {
@@ -1051,11 +1349,13 @@ pub(in crate::interactive) fn trigger_providers_model_refresh_with_registry(
                 .flatten()
         });
 
+        let custom_headers = cfg.and_then(|c| c.headers.clone());
         let handle = spawn_model_discovery(
             batch_id,
             prov.clone(),
             base_url,
             api_override,
+            custom_headers,
             state.auth_file.clone(),
             fallback_key,
             state.discovered_models_file.clone(),
@@ -1077,7 +1377,7 @@ pub(in crate::interactive) fn trigger_providers_model_refresh_with_registry(
         } else {
             format!("Fetching models for {launched} providers...")
         });
-    } else if open_picker && !state.has_tool_approval() && state.selector.is_none() {
+    } else if open_picker && !state.is_busy && !state.has_tool_approval() && state.selector.is_none() {
         open_model_selector(session, state);
     }
 }

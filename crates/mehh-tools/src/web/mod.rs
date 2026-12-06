@@ -14,7 +14,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use mehh_ai::http_safety::{build_safe_http_client, DnsPolicy};
+use mehh_ai::http_safety::{build_safe_http_client, normalized_url_host, DnsPolicy};
 
 pub use fetch_tool::WebFetchTool;
 pub use native::NativeEndpoints;
@@ -28,6 +28,123 @@ pub use types::{ProviderId, WebProviderChoice};
 #[async_trait]
 pub trait UrlPolicyChecker: Send + Sync {
     async fn check_url(&self, url: &str) -> Result<(), String>;
+}
+
+/// Checks live [`crate::SharedSandboxConfig`] network rules for web requests.
+/// When `explicit_network_off` is `false`, default `NetworkMode::Off` only isolates sandboxed
+/// subprocesses (`bash`/`powershell`) so built-in host web tools stay available unless
+/// `denied_domains` matches. When `url` is `Some`, also enforces `allowed_domains` (for
+/// `Allowlist`) and `denied_domains`.
+pub fn check_sandbox_network_for_url(
+    sandbox: &crate::SharedSandboxConfig,
+    explicit_network_off: bool,
+    url: Option<&reqwest::Url>,
+) -> Result<(), String> {
+    let cfg = mehh_ai::read_recover(sandbox);
+    if cfg.policy == mehh_sandbox::SandboxPolicy::DangerFullAccess {
+        return Ok(());
+    }
+    match cfg.network {
+        mehh_sandbox::NetworkMode::Off => {
+            if explicit_network_off {
+                return Err("Blocked by sandbox network policy (network=off)".to_string());
+            }
+            if let Some(u) = url {
+                if !cfg.denied_domains.is_empty() {
+                    let host = normalized_url_host(u).ok_or_else(|| {
+                        "Blocked by sandbox network policy: URL has no host".to_string()
+                    })?;
+                    if cfg
+                        .denied_domains
+                        .iter()
+                        .any(|pat| mehh_sandbox::domain_matches_pattern(&host, pat))
+                    {
+                        return Err(format!(
+                            "Blocked by sandbox network policy: host '{host}' is denied"
+                        ));
+                    }
+                }
+            }
+            Ok(())
+        }
+        mehh_sandbox::NetworkMode::Allowlist => {
+            let Some(u) = url else {
+                if cfg.allowed_domains.is_empty() {
+                    return Err(
+                        "Blocked by sandbox network policy: domain allowlist is empty".to_string(),
+                    );
+                }
+                return Ok(());
+            };
+            let host = normalized_url_host(u)
+                .ok_or_else(|| "Blocked by sandbox network policy: URL has no host".to_string())?;
+            if !mehh_sandbox::domain_is_allowed(&host, &cfg.allowed_domains, &cfg.denied_domains) {
+                return Err(format!(
+                    "Blocked by sandbox network policy: host '{host}' is not allowed"
+                ));
+            }
+            Ok(())
+        }
+        mehh_sandbox::NetworkMode::Full => {
+            let Some(u) = url else {
+                return Ok(());
+            };
+            if cfg.denied_domains.is_empty() {
+                return Ok(());
+            }
+            let host = normalized_url_host(u)
+                .ok_or_else(|| "Blocked by sandbox network policy: URL has no host".to_string())?;
+            if cfg
+                .denied_domains
+                .iter()
+                .any(|pat| mehh_sandbox::domain_matches_pattern(&host, pat))
+            {
+                return Err(format!(
+                    "Blocked by sandbox network policy: host '{host}' is denied"
+                ));
+            }
+            Ok(())
+        }
+    }
+}
+
+/// [`UrlPolicyChecker`] decorator enforcing live [`crate::SharedSandboxConfig`]
+/// network isolation (`NetworkMode::Off` when explicit, `Allowlist`, `denied_domains`) on every
+/// web URL, redirect hop, and remote extract target before delegating to `inner`.
+pub struct SandboxUrlPolicyChecker {
+    sandbox: crate::SharedSandboxConfig,
+    explicit_network_off: Arc<std::sync::atomic::AtomicBool>,
+    inner: Option<Arc<dyn UrlPolicyChecker>>,
+}
+
+impl SandboxUrlPolicyChecker {
+    pub fn new(
+        sandbox: crate::SharedSandboxConfig,
+        explicit_network_off: Arc<std::sync::atomic::AtomicBool>,
+        inner: Option<Arc<dyn UrlPolicyChecker>>,
+    ) -> Self {
+        Self {
+            sandbox,
+            explicit_network_off,
+            inner,
+        }
+    }
+}
+
+#[async_trait]
+impl UrlPolicyChecker for SandboxUrlPolicyChecker {
+    async fn check_url(&self, url: &str) -> Result<(), String> {
+        let parsed = reqwest::Url::parse(url)
+            .map_err(|e| format!("Invalid URL for sandbox policy check: {e}"))?;
+        let explicit_off = self
+            .explicit_network_off
+            .load(std::sync::atomic::Ordering::Acquire);
+        check_sandbox_network_for_url(&self.sandbox, explicit_off, Some(&parsed))?;
+        if let Some(ref inner) = self.inner {
+            inner.check_url(url).await?;
+        }
+        Ok(())
+    }
 }
 
 /// Configuration for the built-in `web_search` and `web_fetch` tools.

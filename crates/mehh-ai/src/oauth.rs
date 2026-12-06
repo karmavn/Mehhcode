@@ -294,12 +294,18 @@ async fn validate_token_url(url: &str) -> anyhow::Result<ValidatedTokenUrl> {
                 .set_host(Some(&clean_host))
                 .map_err(|_| anyhow::anyhow!("Invalid OAuth token URL host '{clean_host}'"))?;
         }
-        let resolved: Vec<_> = tokio::net::lookup_host((clean_host.as_str(), port))
-            .await
-            .map_err(|e| {
-                anyhow::anyhow!("Failed to resolve OAuth token URL host '{clean_host}': {e}")
-            })?
-            .collect();
+        let resolved: Vec<_> = tokio::time::timeout(
+            OAUTH_HTTP_TIMEOUT,
+            tokio::net::lookup_host((clean_host.as_str(), port)),
+        )
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!("Timed out resolving OAuth token URL host '{clean_host}'")
+        })?
+        .map_err(|e| {
+            anyhow::anyhow!("Failed to resolve OAuth token URL host '{clean_host}': {e}")
+        })?
+        .collect();
         if resolved.is_empty() {
             anyhow::bail!("OAuth token URL host '{clean_host}' did not resolve");
         }
@@ -329,6 +335,7 @@ fn build_refresh_client(
 ) -> anyhow::Result<reqwest::Client> {
     let mut builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
         .dns_resolver(std::sync::Arc::new(
             crate::http_safety::SafeDnsResolver::new(policy),
         ))
@@ -415,6 +422,50 @@ fn html_escape(s: &str) -> String {
         .replace('\'', "&#39;")
 }
 
+fn require_non_empty_json_str(
+    json: &serde_json::Value,
+    key: &str,
+    context: &str,
+) -> anyhow::Result<String> {
+    json.get(key)
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| anyhow::anyhow!("Missing or empty {key} in {context}"))
+}
+
+fn parse_expires_in_secs(val: &serde_json::Value) -> i64 {
+    if let Some(secs) = val.as_i64() {
+        return if secs > 0 { secs } else { 3600 };
+    }
+    if let Some(secs) = val.as_f64() {
+        if secs.is_finite() && secs >= 1.0 && secs <= (i64::MAX as f64) {
+            return secs.floor() as i64;
+        }
+        return 3600;
+    }
+    if let Some(raw) = val.as_str() {
+        let trimmed = raw.trim();
+        if let Ok(secs) = trimmed.parse::<i64>() {
+            return if secs > 0 { secs } else { 3600 };
+        }
+        if let Ok(secs) = trimmed.parse::<f64>() {
+            if secs.is_finite() && secs >= 1.0 && secs <= (i64::MAX as f64) {
+                return secs.floor() as i64;
+            }
+        }
+    }
+    3600
+}
+
+fn sanitize_callback_error_text(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    crate::retry::redact_error_body_with_limit(cleaned.trim(), &[], 512)
+}
+
 /// Percent-decodes an `application/x-www-form-urlencoded` string (`+` maps to ASCII space),
 /// leaving malformed `%` escapes untouched.
 pub fn percent_decode(s: &str) -> String {
@@ -455,28 +506,40 @@ pub async fn exchange_code_for_tokens(
     verifier: &str,
     redirect_uri: &str,
 ) -> anyhow::Result<StoredCredential> {
+    exchange_code_for_tokens_with_state(client, kind, code, verifier, redirect_uri, None).await
+}
+
+/// Exchanges an authorization code, PKCE verifier, and optional CSRF `state` for OAuth tokens.
+pub async fn exchange_code_for_tokens_with_state(
+    client: &reqwest::Client,
+    kind: OAuthProviderKind,
+    code: &str,
+    verifier: &str,
+    redirect_uri: &str,
+    state: Option<&str>,
+) -> anyhow::Result<StoredCredential> {
     match kind {
         OAuthProviderKind::Anthropic => {
             let token_url = "https://platform.claude.com/v1/oauth/token";
-            let mut params = HashMap::new();
-            params.insert("grant_type", "authorization_code");
-            params.insert("client_id", "9d1c250a-e61b-44d9-88ed-5944d1962f5e");
-            params.insert("code", code);
-            params.insert("code_verifier", verifier);
-            params.insert("redirect_uri", redirect_uri);
+            let mut payload = serde_json::json!({
+                "grant_type": "authorization_code",
+                "client_id": "9d1c250a-e61b-44d9-88ed-5944d1962f5e",
+                "code": code,
+                "code_verifier": verifier,
+                "redirect_uri": redirect_uri,
+            });
+            if let Some(st) = state.map(str::trim).filter(|s| !s.is_empty()) {
+                if let Some(map) = payload.as_object_mut() {
+                    map.insert("state".to_string(), serde_json::json!(st));
+                }
+            }
 
-            let res = send_oauth_request(client.post(token_url).form(&params), &[verifier, code]).await?;
+            let res = send_oauth_request(client.post(token_url).json(&payload), &[verifier, code]).await?;
 
             let json: serde_json::Value = read_bounded_oauth_json(res, &[verifier, code]).await?;
-            let access = json["access_token"]
-                .as_str()
-                .ok_or_else(|| anyhow::anyhow!("Missing access_token in token response"))?
-                .to_string();
-            let refresh = json["refresh_token"]
-                .as_str()
-                .ok_or_else(|| anyhow::anyhow!("Missing refresh_token in token response"))?
-                .to_string();
-            let expires_in = json["expires_in"].as_i64().unwrap_or(3600);
+            let access = require_non_empty_json_str(&json, "access_token", "token response")?;
+            let refresh = require_non_empty_json_str(&json, "refresh_token", "token response")?;
+            let expires_in = parse_expires_in_secs(&json["expires_in"]);
 
             Ok(StoredCredential::OAuth {
                 access,
@@ -499,18 +562,14 @@ pub async fn exchange_code_for_tokens(
             let res = send_oauth_request(client.post(token_url).form(&params), &[verifier, code]).await?;
 
             let json: serde_json::Value = read_bounded_oauth_json(res, &[verifier, code]).await?;
-            let access = json["access_token"]
-                .as_str()
-                .ok_or_else(|| anyhow::anyhow!("Missing access_token in token response"))?
-                .to_string();
-            let refresh = json["refresh_token"]
-                .as_str()
-                .ok_or_else(|| anyhow::anyhow!("Missing refresh_token in token response"))?
-                .to_string();
-            let expires_in = json["expires_in"].as_i64().unwrap_or(3600);
+            let access = require_non_empty_json_str(&json, "access_token", "token response")?;
+            let refresh = require_non_empty_json_str(&json, "refresh_token", "token response")?;
+            let expires_in = parse_expires_in_secs(&json["expires_in"]);
             let client_id = json["client_id"]
                 .as_str()
-                .map(|s| s.to_string())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
                 .or_else(|| Some("dynamic_agent_client".to_string()));
 
             Ok(StoredCredential::OAuth {
@@ -555,29 +614,28 @@ pub async fn refresh_oauth_credential(
                     .map(|(host, addrs)| (host.as_str(), addrs.as_slice())),
                 policy,
             )?;
-            let mut params = HashMap::new();
             let client_id = client_id_opt
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .unwrap_or("9d1c250a-e61b-44d9-88ed-5944d1962f5e")
                 .to_string();
-            params.insert("grant_type", "refresh_token");
-            params.insert("client_id", client_id.as_str());
-            params.insert("refresh_token", &refresh_token);
+            let payload = serde_json::json!({
+                "grant_type": "refresh_token",
+                "client_id": client_id.as_str(),
+                "refresh_token": &refresh_token,
+            });
 
-            let res = send_oauth_request(client.post(url).form(&params), &[refresh_token.as_str()]).await?;
+            let res = send_oauth_request(client.post(url).json(&payload), &[refresh_token.as_str()]).await?;
 
             let json: serde_json::Value = read_bounded_oauth_json(res, &[refresh_token.as_str()]).await?;
-            let access = json["access_token"]
-                .as_str()
-                .ok_or_else(|| anyhow::anyhow!("Missing access_token in refresh response"))?
-                .to_string();
+            let access = require_non_empty_json_str(&json, "access_token", "refresh response")?;
             let new_refresh = json["refresh_token"]
                 .as_str()
-                .map(|s| s.to_string())
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_string)
                 .unwrap_or(refresh_token);
-            let expires_in = json["expires_in"].as_i64().unwrap_or(3600);
+            let expires_in = parse_expires_in_secs(&json["expires_in"]);
 
             Ok(StoredCredential::OAuth {
                 access,
@@ -598,32 +656,33 @@ pub async fn refresh_oauth_credential(
                     .map(|(host, addrs)| (host.as_str(), addrs.as_slice())),
                 policy,
             )?;
-            let c_id = client_id_opt
+            let normalized_client_id = client_id_opt
                 .as_deref()
-                .unwrap_or("dynamic_agent_client");
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("dynamic_agent_client")
+                .to_string();
             let mut params = HashMap::new();
             params.insert("grant_type", "refresh_token");
-            params.insert("client_id", c_id);
+            params.insert("client_id", normalized_client_id.as_str());
             params.insert("refresh_token", &refresh_token);
 
             let res = send_oauth_request(client.post(url).form(&params), &[refresh_token.as_str()]).await?;
 
             let json: serde_json::Value = read_bounded_oauth_json(res, &[refresh_token.as_str()]).await?;
-            let access = json["access_token"]
-                .as_str()
-                .ok_or_else(|| anyhow::anyhow!("Missing access_token in refresh response"))?
-                .to_string();
+            let access = require_non_empty_json_str(&json, "access_token", "refresh response")?;
             let new_refresh = json["refresh_token"]
                 .as_str()
-                .map(|s| s.to_string())
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_string)
                 .unwrap_or(refresh_token);
-            let expires_in = json["expires_in"].as_i64().unwrap_or(3600);
+            let expires_in = parse_expires_in_secs(&json["expires_in"]);
 
             Ok(StoredCredential::OAuth {
                 access,
                 refresh: new_refresh,
                 expires: expiry_from_ttl_secs(expires_in),
-                client_id: client_id_opt.or_else(|| Some("dynamic_agent_client".to_string())),
+                client_id: Some(normalized_client_id),
                 scopes,
                 available_model_ids: models,
             })
@@ -652,10 +711,7 @@ pub async fn refresh_oauth_credential(
             .await?;
 
             let json: serde_json::Value = read_bounded_oauth_json(res, &[refresh_token.as_str()]).await?;
-            let token = json["token"]
-                .as_str()
-                .ok_or_else(|| anyhow::anyhow!("Missing token in Copilot token response"))?
-                .to_string();
+            let token = require_non_empty_json_str(&json, "token", "Copilot token response")?;
             let expires_at = json["expires_at"]
                 .as_i64()
                 .ok_or_else(|| anyhow::anyhow!("Missing expires_at in Copilot token response"))?;
@@ -682,20 +738,18 @@ pub async fn start_copilot_device_flow(client: &reqwest::Client) -> anyhow::Resu
         client
             .post("https://github.com/login/device/code")
             .header("Accept", "application/json")
-            .header("User-Agent", "GitHubCopilotChat/0.35.0")
+            .header("User-Agent", crate::openai::COPILOT_USER_AGENT)
             .form(&params),
         &[],
     )
     .await?;
 
     let json: serde_json::Value = read_bounded_oauth_json(res, &[]).await?;
-    let device_code = json["device_code"]
-        .as_str()
-        .ok_or_else(|| anyhow::anyhow!("Missing device_code"))?
+    let device_code = require_non_empty_json_str(&json, "device_code", "Copilot device code response")?
+        .trim()
         .to_string();
-    let user_code = json["user_code"]
-        .as_str()
-        .ok_or_else(|| anyhow::anyhow!("Missing user_code"))?
+    let user_code = require_non_empty_json_str(&json, "user_code", "Copilot device code response")?
+        .trim()
         .to_string();
     let verification_uri = json["verification_uri"]
         .as_str()
@@ -738,7 +792,7 @@ pub async fn poll_copilot_device_token(
         client
             .post("https://github.com/login/oauth/access_token")
             .header("Accept", "application/json")
-            .header("User-Agent", "GitHubCopilotChat/0.35.0")
+            .header("User-Agent", crate::openai::COPILOT_USER_AGENT)
             .form(&params),
         &[device_code],
     )
@@ -761,10 +815,7 @@ pub async fn poll_copilot_device_token(
         }
     }
 
-    let github_token = json["access_token"]
-        .as_str()
-        .ok_or_else(|| anyhow::anyhow!("No access_token found in GitHub response"))?
-        .to_string();
+    let github_token = require_non_empty_json_str(&json, "access_token", "GitHub response")?;
 
     // Exchange GitHub token for Copilot internal session token
     let copilot_res = send_oauth_request(
@@ -781,10 +832,7 @@ pub async fn poll_copilot_device_token(
     .await?;
 
     let copilot_json: serde_json::Value = read_bounded_oauth_json(copilot_res, &[github_token.as_str()]).await?;
-    let token = copilot_json["token"]
-        .as_str()
-        .ok_or_else(|| anyhow::anyhow!("Missing token in Copilot token exchange"))?
-        .to_string();
+    let token = require_non_empty_json_str(&copilot_json, "token", "Copilot token exchange")?;
     let expires_at = copilot_json["expires_at"]
         .as_i64()
         .ok_or_else(|| anyhow::anyhow!("Missing expires_at in Copilot token exchange"))?;
@@ -864,6 +912,8 @@ pub async fn wait_for_loopback_callback(
                                 let _ = socket
                                     .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                                     .await;
+                                let _ = socket.flush().await;
+                                let _ = socket.shutdown().await;
                                 break;
                             }
                             request_buf.extend_from_slice(&chunk[..n]);
@@ -885,6 +935,8 @@ pub async fn wait_for_loopback_callback(
                             let _ = socket
                                 .write_all(b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                                 .await;
+                            let _ = socket.flush().await;
+                            let _ = socket.shutdown().await;
                             return None;
                         }
                         let query = path.split_once('?').map(|(_, q)| q).unwrap_or("");
@@ -910,6 +962,8 @@ pub async fn wait_for_loopback_callback(
                             let _ = socket
                                 .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                                 .await;
+                            let _ = socket.flush().await;
+                            let _ = socket.shutdown().await;
                             return None;
                         }
 
@@ -917,13 +971,20 @@ pub async fn wait_for_loopback_callback(
                             let _ = socket
                                 .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                                 .await;
+                            let _ = socket.flush().await;
+                            let _ = socket.shutdown().await;
                             return None;
                         }
 
                         if let Some(error) = error_opt {
+                            let safe_error = sanitize_callback_error_text(&error);
+                            let safe_desc = error_desc
+                                .as_deref()
+                                .map(sanitize_callback_error_text)
+                                .filter(|s| !s.is_empty());
                             let html = format!(
                                 "<!DOCTYPE html><html><body><h1>Authentication Failed</h1><p>{}</p></body></html>",
-                                html_escape(&error)
+                                html_escape(&safe_error)
                             );
                             let response = format!(
                                 "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -932,16 +993,19 @@ pub async fn wait_for_loopback_callback(
                             );
                             let _ = socket.write_all(response.as_bytes()).await;
                             let _ = socket.flush().await;
-                            return Some(Err(match error_desc {
-                                Some(desc) => anyhow::anyhow!("OAuth provider error: {error} - {desc}"),
-                                None => anyhow::anyhow!("OAuth provider error: {error}"),
+                            let _ = socket.shutdown().await;
+                            return Some(Err(match safe_desc {
+                                Some(desc) => anyhow::anyhow!("OAuth provider error: {safe_error} - {desc}"),
+                                None => anyhow::anyhow!("OAuth provider error: {safe_error}"),
                             }));
                         }
 
-                        let Some(code) = code_opt.filter(|c| !c.is_empty()) else {
+                        let Some(code) = code_opt.filter(|c| !c.trim().is_empty()) else {
                             let _ = socket
                                 .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                                 .await;
+                            let _ = socket.flush().await;
+                            let _ = socket.shutdown().await;
                             return Some(Err(anyhow::anyhow!("Missing code in callback URL")));
                         };
 
@@ -953,6 +1017,7 @@ pub async fn wait_for_loopback_callback(
                         );
                         let _ = socket.write_all(response.as_bytes()).await;
                         let _ = socket.flush().await;
+                        let _ = socket.shutdown().await;
 
                         Some(Ok(code))
                     });
@@ -1025,7 +1090,17 @@ pub fn normalize_lock_path(path: &std::path::Path) -> std::path::PathBuf {
             .map(|cwd| cwd.join(path))
             .unwrap_or_else(|_| path.to_path_buf())
     };
-    let mut cur = anchored.as_path();
+    let mut lexical = std::path::PathBuf::new();
+    for comp in anchored.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                lexical.pop();
+            }
+            other => lexical.push(other.as_os_str()),
+        }
+    }
+    let mut cur = lexical.as_path();
     let mut tail = Vec::new();
     let base = loop {
         if let Ok(c) = std::fs::canonicalize(cur) {
@@ -1096,8 +1171,11 @@ pub async fn acquire_file_lock(
     let in_process_guard = in_process_mutex.lock_owned().await;
 
     let path_clone = lock_path.to_path_buf();
-    let file = tokio::task::spawn_blocking(move || -> anyhow::Result<std::fs::File> {
-        if let Some(parent) = path_clone.parent() {
+    let guard = tokio::task::spawn_blocking(move || -> anyhow::Result<FileLockGuard> {
+        if let Some(parent) = path_clone
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+        {
             std::fs::create_dir_all(parent).with_context(|| {
                 format!("Failed to create parent directory for lock file '{}'", parent.display())
             })?;
@@ -1114,27 +1192,41 @@ pub async fn acquire_file_lock(
             .with_context(|| format!("Failed to open lock file '{}'", path_clone.display()))?;
         file.lock()
             .with_context(|| format!("Failed to acquire OS file lock on '{}'", path_clone.display()))?;
-        Ok(file)
+        Ok(FileLockGuard {
+            file: Some(file),
+            _in_process: Some(in_process_guard),
+        })
     })
     .await
     .map_err(|e| anyhow::anyhow!("File lock blocking task failed to join: {e}"))??;
 
-    Ok(FileLockGuard {
-        file: Some(file),
-        _in_process: Some(in_process_guard),
-    })
+    Ok(guard)
 }
 
 /// In-memory credential store. Writes are serialized per provider id.
 #[derive(Debug, Default, Clone)]
 pub struct InMemoryCredentialStore {
     credentials: std::sync::Arc<tokio::sync::RwLock<HashMap<String, StoredCredential>>>,
-    provider_locks: std::sync::Arc<tokio::sync::Mutex<HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>>,
+    provider_locks: std::sync::Arc<
+        tokio::sync::Mutex<HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>,
+    >,
 }
 
 impl InMemoryCredentialStore {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    async fn lock_for_provider(&self, provider_id: &str) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+        let lock_key = provider_id.to_ascii_lowercase();
+        let mut locks = self.provider_locks.lock().await;
+        locks.retain(|_, weak| weak.strong_count() > 0);
+        if let Some(existing) = locks.get(&lock_key).and_then(|w| w.upgrade()) {
+            return existing;
+        }
+        let arc = std::sync::Arc::new(tokio::sync::Mutex::new(()));
+        locks.insert(lock_key, std::sync::Arc::downgrade(&arc));
+        arc
     }
 
     pub fn with_credentials(initial: HashMap<String, StoredCredential>) -> Self {
@@ -1183,14 +1275,7 @@ impl CredentialStore for InMemoryCredentialStore {
         provider_id: &str,
         modify_fn: CredentialModifyFn,
     ) -> anyhow::Result<Option<StoredCredential>> {
-        let lock_key = provider_id.to_ascii_lowercase();
-        let provider_lock = {
-            let mut locks = self.provider_locks.lock().await;
-            locks
-                .entry(lock_key)
-                .or_insert_with(|| std::sync::Arc::new(tokio::sync::Mutex::new(())))
-                .clone()
-        };
+        let provider_lock = self.lock_for_provider(provider_id).await;
 
         let _guard = provider_lock.lock().await;
 
@@ -1212,14 +1297,7 @@ impl CredentialStore for InMemoryCredentialStore {
     }
 
     async fn delete(&self, provider_id: &str) -> anyhow::Result<()> {
-        let lock_key = provider_id.to_ascii_lowercase();
-        let provider_lock = {
-            let mut locks = self.provider_locks.lock().await;
-            locks
-                .entry(lock_key)
-                .or_insert_with(|| std::sync::Arc::new(tokio::sync::Mutex::new(())))
-                .clone()
-        };
+        let provider_lock = self.lock_for_provider(provider_id).await;
 
         let _guard = provider_lock.lock().await;
         let mut map = self.credentials.write().await;
@@ -1498,6 +1576,78 @@ mod tests {
             StoredCredential::OAuth { access, .. } => assert_eq!(access, "mock_access"),
             other => panic!("Unexpected credential variant: {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn anthropic_refresh_sends_json_and_refresh_client_bypasses_ambient_proxy() {
+        let _env_lock = ENV_MUTEX.lock().await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (req_tx, req_rx) = tokio::sync::oneshot::channel::<String>();
+        let req_tx_cell = std::sync::Mutex::new(Some(req_tx));
+        tokio::spawn(async move {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                if let Some(tx) = req_tx_cell.lock().unwrap().take() {
+                    let _ = tx.send(String::from_utf8_lossy(&buf[..n]).into_owned());
+                }
+                let body = r#"{"access_token":"mock_json_access","refresh_token":"mock_refresh","expires_in":3600}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let _url_guard = EnvVarGuard::set("ANTHROPIC_TOKEN_URL", &format!("http://{addr}/token"));
+        let _flag_guard = EnvVarGuard::set("MEHH_OAUTH_ALLOW_INSECURE_REFRESH", "1");
+        let cred = StoredCredential::OAuth {
+            access: "a".to_string(),
+            refresh: "r-tok".to_string(),
+            expires: 0,
+            client_id: None,
+            scopes: None,
+            available_model_ids: None,
+        };
+        let refreshed = refresh_oauth_credential(OAuthProviderKind::Anthropic, &cred)
+            .await
+            .unwrap();
+        match refreshed {
+            StoredCredential::OAuth { access, .. } => assert_eq!(access, "mock_json_access"),
+            other => panic!("Unexpected: {other:?}"),
+        }
+        let raw_req = req_rx.await.unwrap();
+        assert!(
+            raw_req.to_ascii_lowercase().contains("content-type: application/json"),
+            "Anthropic OAuth must send application/json: {raw_req}"
+        );
+        assert!(
+            raw_req.contains("\"grant_type\":\"refresh_token\"") && raw_req.contains("\"refresh_token\":\"r-tok\""),
+            "expected JSON refresh body: {raw_req}"
+        );
+
+        let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        let proxy_hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_bg = proxy_hits.clone();
+        let proxy_task = tokio::spawn(async move {
+            while let Ok((_sock, _)) = proxy_listener.accept().await {
+                hits_bg.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+        let _proxy_guard = EnvVarGuard::set("HTTPS_PROXY", &format!("http://{proxy_addr}"));
+        let refresh_client =
+            build_refresh_client(None, crate::http_safety::DnsPolicy::PublicOnly).unwrap();
+        let _ = refresh_client.get("https://127.0.0.1:1/").send().await;
+        assert_eq!(
+            proxy_hits.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "build_refresh_client must ignore ambient proxy env vars"
+        );
+        proxy_task.abort();
     }
 
     #[tokio::test]
@@ -1923,5 +2073,80 @@ mod tests {
         );
         let store = InMemoryCredentialStore::with_credentials(init);
         assert_eq!(store.list().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn oauth_validation_expiry_refresh_and_lock_path_fixes() {
+        assert_eq!(parse_expires_in_secs(&serde_json::json!(0)), 3600);
+        assert_eq!(parse_expires_in_secs(&serde_json::json!(-5)), 3600);
+        assert_eq!(parse_expires_in_secs(&serde_json::json!("7200")), 7200);
+        assert_eq!(parse_expires_in_secs(&serde_json::json!(1200.9)), 1200);
+
+        let root = std::env::temp_dir().join("mehh_oauth_lock_norm_test");
+        let a = normalize_lock_path(&root.join("dir").join("..").join("auth.lock"));
+        let b = normalize_lock_path(&root.join("auth.lock"));
+        assert_eq!(a, b);
+
+        // Blank access_token rejected + blank refresh_token preserved on refresh
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            for idx in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                let body = if idx == 0 {
+                    r#"{"access_token":"   ","refresh_token":"rt"}"#
+                } else {
+                    r#"{"access_token":"new-at","refresh_token":"  ","expires_in":"1800"}"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let client = reqwest::Client::new();
+        let err = send_oauth_request(client.get(format!("http://{addr}/first")), &[])
+            .await
+            .unwrap();
+        let j1: serde_json::Value = read_bounded_oauth_json(err, &[]).await.unwrap();
+        assert!(require_non_empty_json_str(&j1, "access_token", "test").is_err());
+
+        let _env_lock = ENV_MUTEX.lock().await;
+        let _allow = EnvVarGuard::set("MEHH_OAUTH_ALLOW_INSECURE_REFRESH", "1");
+        let url_str = format!("http://127.0.0.1:{}/token", addr.port());
+        let _tok_env = EnvVarGuard::set("OPENAI_TOKEN_URL", &url_str);
+        let refreshed = refresh_oauth_credential(
+            OAuthProviderKind::OpenAiChatGpt,
+            &StoredCredential::OAuth {
+                access: "old-at".to_string(),
+                refresh: "keep-rt".to_string(),
+                expires: 0,
+                client_id: Some("   ".to_string()),
+                scopes: None,
+                available_model_ids: None,
+            },
+        )
+        .await
+        .unwrap();
+        match refreshed {
+            StoredCredential::OAuth {
+                access,
+                refresh,
+                client_id,
+                ..
+            } => {
+                assert_eq!(access, "new-at");
+                assert_eq!(refresh, "keep-rt");
+                assert_eq!(client_id.as_deref(), Some("dynamic_agent_client"));
+            }
+            other => panic!("expected OAuth cred, got {other:?}"),
+        }
     }
 }

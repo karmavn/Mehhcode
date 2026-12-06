@@ -11,48 +11,12 @@ mod win_job {
     use std::num::NonZeroUsize;
 
     use crate::backend::windows::{
-        AssignProcessToJobObject, CloseHandle, CreateJobObjectW, SetInformationJobObject,
-        TerminateJobObject,
+        AssignProcessToJobObject, CloseHandle, CreateJobObjectW,
+        JobObjectExtendedLimitInformation, SetInformationJobObject, TerminateJobObject,
     };
 
     const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: i32 = 9;
     const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
-
-    #[repr(C)]
-    #[derive(Default)]
-    struct IoCounters {
-        read_operation_count: u64,
-        write_operation_count: u64,
-        other_operation_count: u64,
-        read_transfer_count: u64,
-        write_transfer_count: u64,
-        other_transfer_count: u64,
-    }
-
-    #[repr(C)]
-    #[derive(Default)]
-    struct JobObjectBasicLimitInformation {
-        per_process_user_time_limit: i64,
-        per_job_user_time_limit: i64,
-        limit_flags: u32,
-        minimum_working_set_size: usize,
-        maximum_working_set_size: usize,
-        active_process_limit: u32,
-        affinity: usize,
-        priority_class: u32,
-        scheduling_class: u32,
-    }
-
-    #[repr(C)]
-    #[derive(Default)]
-    struct JobObjectExtendedLimitInformation {
-        basic_limit_information: JobObjectBasicLimitInformation,
-        io_info: IoCounters,
-        process_memory_limit: usize,
-        job_memory_limit: usize,
-        peak_process_memory_used: usize,
-        peak_job_memory_used: usize,
-    }
 
     /// RAII handle for a Windows Job Object configured with `KILL_ON_JOB_CLOSE`.
     /// Stored as `NonZeroUsize` so the guard remains `Send` across Tokio awaits.
@@ -137,6 +101,9 @@ mod win_job {
 }
 
 #[cfg(windows)]
+const TASKKILL_TIMEOUT: Duration = Duration::from_secs(3);
+
+#[cfg(windows)]
 fn run_taskkill_sync(pid: u32) {
     use std::os::windows::process::CommandExt;
     use std::process::Stdio;
@@ -144,13 +111,50 @@ fn run_taskkill_sync(pid: u32) {
     let taskkill_bin = std::env::var("SystemRoot")
         .map(|r| format!("{r}\\System32\\taskkill.exe"))
         .unwrap_or_else(|_| "taskkill".to_string());
-    let _ = std::process::Command::new(taskkill_bin)
+    let Ok(mut child) = std::process::Command::new(taskkill_bin)
         .args(["/PID", &pid.to_string(), "/T", "/F"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .creation_flags(CREATE_NO_WINDOW)
-        .status();
+        .spawn()
+    else {
+        return;
+    };
+    let deadline = std::time::Instant::now() + TASKKILL_TIMEOUT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break;
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn enqueue_taskkill(pid: u32) {
+    use std::sync::mpsc::{self, SyncSender};
+    use std::sync::OnceLock;
+
+    static TASKKILL_TX: OnceLock<SyncSender<u32>> = OnceLock::new();
+    let tx = TASKKILL_TX.get_or_init(|| {
+        let (tx, rx) = mpsc::sync_channel::<u32>(64);
+        let _ = std::thread::Builder::new()
+            .name("mehh-taskkill-worker".to_string())
+            .spawn(move || {
+                while let Ok(p) = rx.recv() {
+                    run_taskkill_sync(p);
+                }
+            });
+        tx
+    });
+    let _ = tx.try_send(pid);
 }
 
 #[cfg(unix)]
@@ -176,7 +180,7 @@ pub fn kill_pgid(pid: u32) {
 /// after exit must pass the PID captured at spawn time.
 pub async fn kill_process_tree(child: &mut Child, pid: Option<u32>) {
     #[cfg(windows)]
-    if let Some(pid) = pid {
+    if let Some(pid) = pid.filter(|&p| child.id() == Some(p)) {
         use std::os::windows::process::CommandExt;
         use std::process::Stdio;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -187,9 +191,10 @@ pub async fn kill_process_tree(child: &mut Child, pid: Option<u32>) {
         cmd.args(["/PID", &pid.to_string(), "/T", "/F"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
         cmd.as_std_mut().creation_flags(CREATE_NO_WINDOW);
-        let _ = cmd.status().await;
+        let _ = tokio::time::timeout(TASKKILL_TIMEOUT, cmd.status()).await;
     }
 
     // Callers spawn the child in its own process group, so negative PID kills background descendants too.
@@ -276,8 +281,8 @@ impl ProcessTreeGuard {
         if let Some(pid) = self.try_kill_kernel() {
             #[cfg(windows)]
             {
-                // Detach fallback taskkill so Drop never blocks a Tokio worker thread.
-                std::thread::spawn(move || run_taskkill_sync(pid));
+                // Dispatch to bounded background worker so Drop never blocks or spawns unbounded threads.
+                enqueue_taskkill(pid);
             }
             #[cfg(not(windows))]
             let _ = pid;

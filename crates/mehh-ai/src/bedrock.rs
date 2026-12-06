@@ -584,6 +584,16 @@ fn push_bedrock_message(
     }));
 }
 
+fn bedrock_image_format(mime_type: &str) -> &'static str {
+    match mime_type.trim().to_ascii_lowercase().as_str() {
+        "image/png" => "png",
+        "image/jpeg" | "image/jpg" => "jpeg",
+        "image/gif" => "gif",
+        "image/webp" => "webp",
+        _ => "png",
+    }
+}
+
 /// Builds the JSON request payload for Amazon Bedrock ConverseStream API.
 pub fn build_bedrock_request(
     model: &Model,
@@ -593,12 +603,13 @@ pub fn build_bedrock_request(
     use crate::transform_messages::{split_error_tool_result_images, transform_messages};
     use crate::unicode::sanitize_surrogates_cow;
 
-    let mut system_texts = Vec::new();
-    if let Some(sys) = &context.system_prompt {
-        if !sys.is_empty() {
-            system_texts.push(sanitize_surrogates_cow(sys));
-        }
-    }
+    let base_system_text = context
+        .system_prompt
+        .as_deref()
+        .map(sanitize_surrogates_cow)
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.into_owned());
+    let mut extra_system_texts = Vec::new();
 
     let transformed_messages = transform_messages(
         &context.messages,
@@ -608,6 +619,11 @@ pub fn build_bedrock_request(
 
     let mut messages: Vec<serde_json::Value> = Vec::new();
     let is_claude = crate::model_discovery::is_anthropic_claude_model(model);
+    let allow_empty_signature = model
+        .compat
+        .as_ref()
+        .and_then(|c| c.allow_empty_signature)
+        == Some(true);
     let mut has_seen_non_system = false;
 
     let mut i = 0;
@@ -621,7 +637,7 @@ pub fn build_bedrock_request(
                 let sanitized = sanitize_surrogates_cow(&sys.content);
                 if !sanitized.trim().is_empty() {
                     if !has_seen_non_system {
-                        system_texts.push(sanitized);
+                        extra_system_texts.push(sanitized.into_owned());
                     } else {
                         push_bedrock_message(
                             &mut messages,
@@ -635,33 +651,28 @@ pub fn build_bedrock_request(
             Message::User(u) => {
                 let mut content_parts: Vec<serde_json::Value> = match &u.content {
                     UserContent::Text(text) => {
-                        if text.trim().is_empty() {
+                        let sanitized = sanitize_surrogates_cow(text);
+                        if sanitized.trim().is_empty() {
                             Vec::new()
                         } else {
-                            vec![serde_json::json!({ "text": sanitize_surrogates_cow(text) })]
+                            vec![serde_json::json!({ "text": sanitized })]
                         }
                     }
                     UserContent::Blocks(blocks) => blocks
                         .iter()
                         .filter_map(|b| match b {
                             UserContentBlock::Text(tc) => {
-                                if tc.text.trim().is_empty() {
+                                let sanitized = sanitize_surrogates_cow(&tc.text);
+                                if sanitized.trim().is_empty() {
                                     None
                                 } else {
-                                    Some(serde_json::json!({ "text": sanitize_surrogates_cow(&tc.text) }))
+                                    Some(serde_json::json!({ "text": sanitized }))
                                 }
                             }
                             UserContentBlock::Image(img) => {
-                                let format = match img.mime_type.as_str() {
-                                    "image/png" => "png",
-                                    "image/jpeg" => "jpeg",
-                                    "image/gif" => "gif",
-                                    "image/webp" => "webp",
-                                    _ => "png",
-                                };
                                 Some(serde_json::json!({
                                     "image": {
-                                        "format": format,
+                                        "format": bedrock_image_format(&img.mime_type),
                                         "source": { "bytes": img.data }
                                     }
                                 }))
@@ -683,22 +694,42 @@ pub fn build_bedrock_request(
                 for block in &a.content {
                     match block {
                         AssistantContentBlock::Text(tc) => {
-                            if !tc.text.is_empty() {
-                                content_parts.push(serde_json::json!({ "text": sanitize_surrogates_cow(&tc.text) }));
+                            let sanitized = sanitize_surrogates_cow(&tc.text);
+                            if !sanitized.trim().is_empty() {
+                                content_parts.push(serde_json::json!({ "text": sanitized }));
                             }
                         }
                         AssistantContentBlock::Thinking(th) => {
                             if th.redacted == Some(true) {
-                                if let Some(sig) = &th.thinking_signature {
+                                if let Some(sig) = th
+                                    .thinking_signature
+                                    .as_deref()
+                                    .filter(|s| !s.is_empty())
+                                {
                                     content_parts.push(serde_json::json!({
                                         "reasoningContent": { "redactedContent": sig }
                                     }));
                                 }
                             } else {
+                                let has_sig = th
+                                    .thinking_signature
+                                    .as_deref()
+                                    .is_some_and(|s| !s.trim().is_empty());
+                                if !has_sig && !allow_empty_signature {
+                                    continue;
+                                }
                                 let mut reasoning_text = serde_json::Map::new();
-                                reasoning_text.insert("text".to_string(), serde_json::json!(sanitize_surrogates_cow(&th.thinking)));
-                                if let Some(sig) = &th.thinking_signature {
-                                    reasoning_text.insert("signature".to_string(), serde_json::json!(sig));
+                                reasoning_text.insert(
+                                    "text".to_string(),
+                                    serde_json::json!(sanitize_surrogates_cow(&th.thinking)),
+                                );
+                                if let Some(sig) = th
+                                    .thinking_signature
+                                    .as_deref()
+                                    .filter(|s| !s.trim().is_empty())
+                                {
+                                    reasoning_text
+                                        .insert("signature".to_string(), serde_json::json!(sig));
                                 }
                                 content_parts.push(serde_json::json!({
                                     "reasoningContent": { "reasoningText": reasoning_text }
@@ -706,13 +737,21 @@ pub fn build_bedrock_request(
                             }
                         }
                         AssistantContentBlock::ToolCall(tc) => {
-                            content_parts.push(serde_json::json!({
-                                "toolUse": {
-                                    "toolUseId": tc.id,
-                                    "name": tc.name,
-                                    "input": tc.arguments,
-                                }
-                            }));
+                            if options.tool_choice == Some(ToolChoice::None) {
+                                let args_str = serde_json::to_string(&tc.arguments)
+                                    .unwrap_or_else(|_| "{}".to_string());
+                                content_parts.push(serde_json::json!({
+                                    "text": format!("[Tool call: {}({args_str})]", tc.name)
+                                }));
+                            } else {
+                                content_parts.push(serde_json::json!({
+                                    "toolUse": {
+                                        "toolUseId": tc.id,
+                                        "name": tc.name,
+                                        "input": tc.arguments,
+                                    }
+                                }));
+                            }
                         }
                     }
                 }
@@ -739,21 +778,15 @@ pub fn build_bedrock_request(
                         for b in content_blocks {
                             match b {
                                 ToolResultContentBlock::Text(tc) => {
-                                    if !tc.text.trim().is_empty() {
-                                        contents.push(serde_json::json!({ "text": sanitize_surrogates_cow(&tc.text) }));
+                                    let sanitized = sanitize_surrogates_cow(&tc.text);
+                                    if !sanitized.trim().is_empty() {
+                                        contents.push(serde_json::json!({ "text": sanitized }));
                                     }
                                 }
                                 ToolResultContentBlock::Image(img) => {
-                                    let format = match img.mime_type.as_str() {
-                                        "image/png" => "png",
-                                        "image/jpeg" => "jpeg",
-                                        "image/gif" => "gif",
-                                        "image/webp" => "webp",
-                                        _ => "png",
-                                    };
                                     contents.push(serde_json::json!({
                                         "image": {
-                                            "format": format,
+                                            "format": bedrock_image_format(&img.mime_type),
                                             "source": { "bytes": img.data }
                                         }
                                     }));
@@ -763,26 +796,34 @@ pub fn build_bedrock_request(
                         if contents.is_empty() {
                             contents.push(serde_json::json!({ "text": "<empty>" }));
                         }
-                        tool_results.push(serde_json::json!({
-                            "toolResult": {
-                                "toolUseId": tr.tool_call_id,
-                                "content": contents,
-                                "status": if tr.is_error { "error" } else { "success" }
+                        if options.tool_choice == Some(ToolChoice::None) {
+                            let mut text_parts = Vec::new();
+                            for c in &contents {
+                                if let Some(t) = c.get("text").and_then(|v| v.as_str()) {
+                                    text_parts.push(t.to_string());
+                                } else if c.get("image").is_some() {
+                                    text_parts.push("[image]".to_string());
+                                }
                             }
-                        }));
+                            let prefix = if tr.is_error { "Tool error" } else { "Tool result" };
+                            tool_results.push(serde_json::json!({
+                                "text": format!("[{prefix} ({})]: {}", tr.tool_name, text_parts.join("\n"))
+                            }));
+                        } else {
+                            tool_results.push(serde_json::json!({
+                                "toolResult": {
+                                    "toolUseId": tr.tool_call_id,
+                                    "content": contents,
+                                    "status": if tr.is_error { "error" } else { "success" }
+                                }
+                            }));
+                        }
                         if let Some(s) = split {
                             error_images.push(serde_json::json!({ "text": sanitize_surrogates_cow(&s.caption) }));
                             for img in s.images {
-                                let format = match img.mime_type.as_str() {
-                                    "image/png" => "png",
-                                    "image/jpeg" => "jpeg",
-                                    "image/gif" => "gif",
-                                    "image/webp" => "webp",
-                                    _ => "png",
-                                };
                                 error_images.push(serde_json::json!({
                                     "image": {
-                                        "format": format,
+                                        "format": bedrock_image_format(&img.mime_type),
                                         "source": { "bytes": img.data }
                                     }
                                 }));
@@ -816,11 +857,39 @@ pub fn build_bedrock_request(
         serde_json::json!({ "type": "default" })
     };
 
+    if messages.is_empty() {
+        push_bedrock_message(
+            &mut messages,
+            "user",
+            vec![serde_json::json!({ "text": "<empty>" })],
+        );
+    } else if messages
+        .first()
+        .and_then(|m| m.get("role"))
+        .and_then(|r| r.as_str())
+        == Some("assistant")
+    {
+        messages.insert(
+            0,
+            serde_json::json!({
+                "role": "user",
+                "content": [{ "text": "<empty>" }],
+            }),
+        );
+    }
+
     if caching_enabled {
-        if let Some(last_msg) = messages.last_mut() {
-            if last_msg.get("role").and_then(|r| r.as_str()) == Some("user") {
-                if let Some(content_arr) = last_msg.get_mut("content").and_then(|c| c.as_array_mut()) {
+        let mut user_breakpoints = 0usize;
+        for msg in messages.iter_mut().rev() {
+            if msg.get("role").and_then(|r| r.as_str()) == Some("user") {
+                if let Some(content_arr) =
+                    msg.get_mut("content").and_then(|c| c.as_array_mut())
+                {
                     content_arr.push(serde_json::json!({ "cachePoint": cache_point }));
+                    user_breakpoints += 1;
+                    if user_breakpoints >= 2 {
+                        break;
+                    }
                 }
             }
         }
@@ -829,44 +898,118 @@ pub fn build_bedrock_request(
     let mut req_map = serde_json::Map::new();
     req_map.insert("messages".to_string(), serde_json::Value::Array(messages));
 
-    if !system_texts.is_empty() {
-        let mut sys_blocks = vec![serde_json::json!({ "text": system_texts.join("\n\n") })];
+    let mut sys_blocks = Vec::new();
+    if let Some(base) = base_system_text {
+        sys_blocks.push(serde_json::json!({ "text": base }));
         if caching_enabled {
             sys_blocks.push(serde_json::json!({ "cachePoint": cache_point }));
         }
+        if !extra_system_texts.is_empty() {
+            sys_blocks.push(serde_json::json!({ "text": extra_system_texts.join("\n\n") }));
+        }
+    } else if !extra_system_texts.is_empty() {
+        sys_blocks.push(serde_json::json!({ "text": extra_system_texts.join("\n\n") }));
+        if caching_enabled {
+            sys_blocks.push(serde_json::json!({ "cachePoint": cache_point }));
+        }
+    }
+    if !sys_blocks.is_empty() {
         req_map.insert(
             "system".to_string(),
             serde_json::Value::Array(sys_blocks),
         );
     }
 
+    let has_declared_tools = context.tools.as_ref().is_some_and(|t| !t.is_empty())
+        && options.tool_choice != Some(ToolChoice::None);
+    let forces_tool_use = has_declared_tools
+        && matches!(
+            options.tool_choice,
+            Some(ToolChoice::Required | ToolChoice::Tool(_))
+        );
+    let is_sonnet_55 = is_claude
+        && model.reasoning
+        && crate::model_discovery::claude_version_for_model(model)
+            .is_some_and(|cv| cv.is_sonnet && cv.major == 5 && cv.minor == Some(5));
     let profile = crate::model_discovery::model_thinking_profile(model);
-    let adaptive_only_default = is_claude
+    let adaptive_only_default = !forces_tool_use
+        && is_claude
         && model.reasoning
         && options.reasoning.is_none()
         && crate::anthropic::uses_adaptive_thinking(model)
         && !profile.can_disable;
-    let effective_reasoning = if adaptive_only_default {
+    let effective_reasoning = if forces_tool_use {
+        None
+    } else if adaptive_only_default {
         Some(profile.default_level)
     } else if is_claude && model.reasoning {
         options.reasoning.filter(|r| *r != ThinkingLevel::Off)
     } else {
         None
     };
-    let thinking_requested = effective_reasoning.is_some();
-    let max_tokens = options.max_tokens.unwrap_or(model.max_tokens);
-    let thinking_emitted = thinking_requested
-        && (crate::anthropic::uses_adaptive_thinking(model) || max_tokens > MIN_ANSWER_TOKENS);
+    let emit_sonnet_between_tools =
+        is_sonnet_55 && options.reasoning == Some(ThinkingLevel::Off) && !forces_tool_use;
+    let mut effective_max_tokens = options.max_tokens.unwrap_or(model.max_tokens);
+    let mut non_adaptive_budget: Option<u64> = None;
+    let thinking_emitted = if let Some(ref reasoning_level) = effective_reasoning {
+        if crate::anthropic::uses_adaptive_thinking(model) {
+            true
+        } else {
+            let custom_override = options.thinking_budget_tokens.or_else(|| {
+                if matches!(
+                    reasoning_level,
+                    ThinkingLevel::High | ThinkingLevel::Xhigh | ThinkingLevel::Max
+                ) {
+                    let b = options.thinking_budgets.as_ref();
+                    let specific = match reasoning_level {
+                        ThinkingLevel::Xhigh => b.and_then(|x| x.xhigh.or(x.high)),
+                        ThinkingLevel::Max => b.and_then(|x| x.max.or(x.xhigh).or(x.high)),
+                        _ => b.and_then(|x| x.high),
+                    };
+                    Some(specific.unwrap_or(32768))
+                } else {
+                    None
+                }
+            });
+            let (adj_max, adj_budget) =
+                crate::anthropic::adjust_max_tokens_for_thinking_with_override(
+                    options.max_tokens,
+                    model.max_tokens,
+                    reasoning_level,
+                    options.thinking_budgets.as_ref(),
+                    custom_override.map(|b| b.min(32768)),
+                );
+            if adj_max >= MIN_ANSWER_TOKENS.saturating_mul(2) {
+                effective_max_tokens = adj_max;
+                let budget = adj_budget
+                    .clamp(MIN_ANSWER_TOKENS, 32768)
+                    .min(adj_max.saturating_sub(MIN_ANSWER_TOKENS));
+                non_adaptive_budget = Some(budget);
+                true
+            } else {
+                false
+            }
+        }
+    } else {
+        false
+    };
 
+    let supports_temperature = model
+        .compat
+        .as_ref()
+        .and_then(|c| c.supports_temperature)
+        .unwrap_or(true);
     let mut inference_config = serde_json::Map::new();
     // Claude on Bedrock rejects temperature != 1 when extended thinking is on.
-    if let Some(temp) = options.temperature {
-        if !thinking_emitted {
-            inference_config.insert("temperature".to_string(), serde_json::json!(temp));
+    if supports_temperature {
+        if let Some(temp) = options.temperature {
+            if !thinking_emitted && !emit_sonnet_between_tools {
+                inference_config.insert("temperature".to_string(), serde_json::json!(temp));
+            }
         }
     }
     if options.max_tokens.is_some() || thinking_emitted {
-        inference_config.insert("maxTokens".to_string(), serde_json::json!(max_tokens));
+        inference_config.insert("maxTokens".to_string(), serde_json::json!(effective_max_tokens));
     }
     if !inference_config.is_empty() {
         req_map.insert(
@@ -875,73 +1018,208 @@ pub fn build_bedrock_request(
         );
     }
 
-    if let Some(tools) = &context.tools {
-        if !tools.is_empty() {
-            let mut tool_specs: Vec<serde_json::Value> = tools
-                .iter()
-                .map(|t| {
-                    serde_json::json!({
-                        "toolSpec": {
-                            "name": t.name,
-                            "description": t.description,
-                            "inputSchema": {
-                                "json": t.parameters
+    let mut tool_specs: Vec<serde_json::Value> = if has_declared_tools {
+        context
+            .tools
+            .as_ref()
+            .map(|tools| {
+                tools
+                    .iter()
+                    .map(|t| {
+                        let desc = if t.description.trim().is_empty() {
+                            t.name.as_str()
+                        } else {
+                            t.description.as_str()
+                        };
+                        serde_json::json!({
+                            "toolSpec": {
+                                "name": t.name,
+                                "description": desc,
+                                "inputSchema": {
+                                    "json": t.parameters
+                                }
+                            }
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
+    // Bedrock Converse rejects requests containing toolUse/toolResult in history without toolConfig.
+    if tool_specs.is_empty() && options.tool_choice != Some(ToolChoice::None) {
+        let mut seen_hist_tools = std::collections::HashSet::new();
+        for msg in &transformed_messages {
+            match msg {
+                Message::Assistant(a) => {
+                    for b in &a.content {
+                        if let AssistantContentBlock::ToolCall(tc) = b {
+                            if !tc.name.trim().is_empty() && seen_hist_tools.insert(tc.name.clone()) {
+                                tool_specs.push(serde_json::json!({
+                                    "toolSpec": {
+                                        "name": tc.name,
+                                        "description": tc.name,
+                                        "inputSchema": {
+                                            "json": { "type": "object", "properties": {} }
+                                        }
+                                    }
+                                }));
                             }
                         }
-                    })
-                })
-                .collect();
-            let supports_tool_cache = is_claude
-                && model
-                    .compat
-                    .as_ref()
-                    .and_then(|c| c.supports_cache_control_on_tools)
-                    .unwrap_or(true);
-            if caching_enabled && supports_tool_cache {
-                tool_specs.push(serde_json::json!({ "cachePoint": cache_point }));
+                    }
+                }
+                Message::ToolResult(tr)
+                    if !tr.tool_name.trim().is_empty()
+                        && seen_hist_tools.insert(tr.tool_name.clone()) =>
+                {
+                    tool_specs.push(serde_json::json!({
+                        "toolSpec": {
+                            "name": tr.tool_name,
+                            "description": tr.tool_name,
+                            "inputSchema": {
+                                "json": { "type": "object", "properties": {} }
+                            }
+                        }
+                    }));
+                }
+                _ => {}
             }
-            req_map.insert(
-                "toolConfig".to_string(),
-                serde_json::json!({ "tools": tool_specs }),
-            );
         }
+    }
+
+    if !tool_specs.is_empty() {
+        let supports_tool_cache = is_claude
+            && model
+                .compat
+                .as_ref()
+                .and_then(|c| c.supports_cache_control_on_tools)
+                .unwrap_or(true);
+        if caching_enabled && supports_tool_cache && has_declared_tools {
+            tool_specs.push(serde_json::json!({ "cachePoint": cache_point }));
+        }
+        let mut tool_config = serde_json::Map::new();
+        tool_config.insert("tools".to_string(), serde_json::Value::Array(tool_specs));
+        if has_declared_tools {
+            match options.tool_choice {
+                Some(ToolChoice::Required) => {
+                    tool_config.insert(
+                        "toolChoice".to_string(),
+                        serde_json::json!({ "any": {} }),
+                    );
+                }
+                Some(ToolChoice::Tool(ref name)) => {
+                    tool_config.insert(
+                        "toolChoice".to_string(),
+                        serde_json::json!({ "tool": { "name": name } }),
+                    );
+                }
+                _ => {}
+            }
+        }
+        req_map.insert(
+            "toolConfig".to_string(),
+            serde_json::Value::Object(tool_config),
+        );
     }
 
     // Legacy models require budget_tokens >= MIN_ANSWER_TOKENS and < maxTokens;
     // Claude 5+ uses adaptive thinking + output_config.effort instead.
-    if let Some(ref reasoning_level) = effective_reasoning.filter(|_| thinking_emitted) {
+    if emit_sonnet_between_tools {
+        req_map.insert(
+            "additionalModelRequestFields".to_string(),
+            serde_json::json!({
+                "thinking": { "type": "between_tools" }
+            }),
+        );
+    } else if let Some(ref reasoning_level) = effective_reasoning.filter(|_| thinking_emitted) {
+        let supports_mid_convo = model
+            .compat
+            .as_ref()
+            .and_then(|c| c.supports_mid_convo_effort)
+            == Some(true);
+        let push_mid_convo_betas = |betas: &mut Vec<&'static str>| {
+            if supports_mid_convo {
+                for beta in [
+                    "mid-conversation-output-config-2026-07-01",
+                    "thinking-binding-controls-2026-08-01",
+                ] {
+                    if !betas.contains(&beta) {
+                        betas.push(beta);
+                    }
+                }
+            }
+        };
         if crate::anthropic::uses_adaptive_thinking(model) {
-            let (thinking_val, output_config_val) =
+            let (mut thinking_val, output_config_val) =
                 crate::anthropic::adaptive_thinking_payload(options, reasoning_level);
+            if supports_mid_convo {
+                if let Some(obj) = thinking_val.as_object_mut() {
+                    obj.insert(
+                        "block_binding".to_string(),
+                        serde_json::json!({ "prefix_mismatch_behavior": "drop_block" }),
+                    );
+                }
+            }
             let mut fields = serde_json::Map::new();
             fields.insert("thinking".to_string(), thinking_val);
             if let Some(cfg) = output_config_val {
                 fields.insert("output_config".to_string(), cfg);
             }
+            let mut betas: Vec<&'static str> = Vec::new();
+            if options.thinking_display == Some(AnthropicThinkingDisplay::Updates) {
+                betas.push("thinking-display-updates-2026-08-18");
+            }
+            push_mid_convo_betas(&mut betas);
+            if !betas.is_empty() {
+                fields.insert("anthropic_beta".to_string(), serde_json::json!(betas));
+            }
             req_map.insert(
                 "additionalModelRequestFields".to_string(),
                 serde_json::Value::Object(fields),
             );
-        } else if max_tokens > MIN_ANSWER_TOKENS {
-            let budget = match reasoning_level {
-                ThinkingLevel::Minimal => MIN_ANSWER_TOKENS,
-                ThinkingLevel::Low => 2048,
-                ThinkingLevel::Medium => 8192,
-                ThinkingLevel::High | ThinkingLevel::Xhigh | ThinkingLevel::Max => 32768,
-                ThinkingLevel::Off => 2048,
-            };
-            // Bedrock caps budget_tokens at 32768 and requires it below maxTokens.
-            let budget = budget
-                .clamp(MIN_ANSWER_TOKENS, 32768)
-                .min(max_tokens - 1);
+        } else if let Some(budget) = non_adaptive_budget {
+            let mut fields = serde_json::Map::new();
+            let mut thinking_obj = serde_json::json!({
+                "type": "enabled",
+                "budget_tokens": budget
+            });
+            if let Some(disp) = options.thinking_display {
+                let disp_str = match disp {
+                    AnthropicThinkingDisplay::Omitted => "omitted",
+                    AnthropicThinkingDisplay::Updates => "updates",
+                    AnthropicThinkingDisplay::Summarized => "summarized",
+                };
+                if let Some(obj) = thinking_obj.as_object_mut() {
+                    obj.insert("display".to_string(), serde_json::json!(disp_str));
+                }
+            }
+            if supports_mid_convo {
+                if let Some(obj) = thinking_obj.as_object_mut() {
+                    obj.insert(
+                        "block_binding".to_string(),
+                        serde_json::json!({ "prefix_mismatch_behavior": "drop_block" }),
+                    );
+                }
+            }
+            fields.insert("thinking".to_string(), thinking_obj);
+            let mut betas: Vec<&'static str> = Vec::new();
+            let supports_interleaved = crate::model_discovery::claude_version_for_model(model)
+                .is_none_or(|v| v.major >= 4);
+            if options.interleaved_thinking.unwrap_or(supports_interleaved) {
+                betas.push("interleaved-thinking-2025-05-14");
+            }
+            if options.thinking_display == Some(AnthropicThinkingDisplay::Updates) {
+                betas.push("thinking-display-updates-2026-08-18");
+            }
+            push_mid_convo_betas(&mut betas);
+            if !betas.is_empty() {
+                fields.insert("anthropic_beta".to_string(), serde_json::json!(betas));
+            }
             req_map.insert(
                 "additionalModelRequestFields".to_string(),
-                serde_json::json!({
-                    "thinking": {
-                        "type": "enabled",
-                        "budget_tokens": budget
-                    }
-                }),
+                serde_json::Value::Object(fields),
             );
         }
     }
@@ -965,8 +1243,10 @@ pub struct BedrockStreamState {
     started: bool,
     done: bool,
     pub received_terminal: bool,
+    pub received_metadata: bool,
     open_blocks: HashMap<usize, BedrockOpenBlock>,
     secrets: Vec<String>,
+    used_1h_cache: bool,
 }
 
 impl BedrockStreamState {
@@ -978,14 +1258,21 @@ impl BedrockStreamState {
             started: false,
             done: false,
             received_terminal: false,
+            received_metadata: false,
             open_blocks: HashMap::new(),
             secrets: Vec::new(),
+            used_1h_cache: false,
         }
     }
 
     /// Configures active request secrets to redact from any error messages.
     pub fn set_secrets(&mut self, secrets: Vec<String>) {
         self.secrets = secrets;
+    }
+
+    /// Marks whether this request used Bedrock's 1h TTL cache retention (2x input write cost).
+    pub fn set_used_1h_cache(&mut self, used: bool) {
+        self.used_1h_cache = used;
     }
 
     fn redact_error(&self, msg: &str) -> String {
@@ -1052,6 +1339,9 @@ impl BedrockStreamState {
                     let tool_id = tool_use.get("toolUseId").and_then(|v| v.as_str()).unwrap_or("").to_string();
                     let name = tool_use.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
 
+                    if let Some(prev) = self.open_blocks.remove(&block_idx) {
+                        self.close_open_block(prev, events);
+                    }
                     let tool_call = ToolCall {
                         id: tool_id,
                         name,
@@ -1086,6 +1376,9 @@ impl BedrockStreamState {
                     let content_index = match self.open_blocks.get(&block_idx) {
                         Some(BedrockOpenBlock::Text { content_index }) => *content_index,
                         _ => {
+                            if let Some(prev) = self.open_blocks.remove(&block_idx) {
+                                self.close_open_block(prev, events);
+                            }
                             self.output.content.push(AssistantContentBlock::Text(TextContent {
                                 text: String::new(),
                                 text_signature: None,
@@ -1112,6 +1405,9 @@ impl BedrockStreamState {
                     let content_index = match self.open_blocks.get(&block_idx) {
                         Some(BedrockOpenBlock::Thinking { content_index }) => *content_index,
                         _ => {
+                            if let Some(prev) = self.open_blocks.remove(&block_idx) {
+                                self.close_open_block(prev, events);
+                            }
                             self.output.content.push(AssistantContentBlock::Thinking(ThinkingContent {
                                 thinking: String::new(),
                                 thinking_signature: None,
@@ -1139,7 +1435,9 @@ impl BedrockStreamState {
                     }
                     if let Some(sig) = rc.get("signature").and_then(|v| v.as_str()) {
                         if let Some(AssistantContentBlock::Thinking(th)) = self.output.content.get_mut(content_index) {
-                            th.thinking_signature = Some(sig.to_string());
+                            th.thinking_signature
+                                .get_or_insert_with(String::new)
+                                .push_str(sig);
                         }
                     }
                     if let Some(redacted_data) = rc.get("redactedContent").and_then(|v| v.as_str()) {
@@ -1163,7 +1461,7 @@ impl BedrockStreamState {
                             events.push(AssistantMessageEvent::ToolCallDelta {
                                 content_index: c_idx,
                                 delta: input_delta.to_string(),
-                                partial: self.output.clone(),
+                                partial: self.output.metadata_clone(),
                             });
                         }
                     }
@@ -1175,66 +1473,27 @@ impl BedrockStreamState {
         if let Some(cbs) = json.get("contentBlockStop") {
             let block_idx = cbs.get("contentBlockIndex").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
             if let Some(open) = self.open_blocks.remove(&block_idx) {
-                match open {
-                    BedrockOpenBlock::Text { content_index } => {
-                        let content = if let Some(AssistantContentBlock::Text(tc)) = self.output.content.get(content_index) {
-                            tc.text.clone()
-                        } else {
-                            String::new()
-                        };
-                        events.push(AssistantMessageEvent::TextEnd {
-                            content_index,
-                            content,
-                            partial: self.output.clone(),
-                        });
-                    }
-                    BedrockOpenBlock::Thinking { content_index } => {
-                        let content = if let Some(AssistantContentBlock::Thinking(th)) = self.output.content.get(content_index) {
-                            th.thinking.clone()
-                        } else {
-                            String::new()
-                        };
-                        events.push(AssistantMessageEvent::ThinkingEnd {
-                            content_index,
-                            content,
-                            partial: self.output.clone(),
-                        });
-                    }
-                    BedrockOpenBlock::ToolCall { content_index, stream } => {
-                        let (args, err) = stream.finish();
-                        let tool_call = if let Some(AssistantContentBlock::ToolCall(tc)) = self.output.content.get_mut(content_index) {
-                            tc.arguments = args;
-                            tc.arguments_error = err;
-                            tc.clone()
-                        } else {
-                            return;
-                        };
-                        events.push(AssistantMessageEvent::ToolCallEnd {
-                            content_index,
-                            tool_call,
-                            partial: self.output.clone(),
-                        });
-                    }
-                }
+                self.close_open_block(open, events);
             }
         }
 
         // 4. messageStop
         if let Some(ms) = json.get("messageStop") {
             self.received_terminal = true;
-            if !matches!(
-                self.output.stop_reason,
-                StopReason::Error | StopReason::Aborted
-            ) {
+            if !self.output.stop_reason.is_terminal_failure() {
                 if let Some(reason) = ms.get("stopReason").and_then(|v| v.as_str()) {
                     self.output.stop_reason = match reason {
                         "end_turn" | "stop_sequence" => StopReason::Stop,
                         "tool_use" => StopReason::ToolUse,
                         "max_tokens" => StopReason::Length,
-                        "content_filtered" => {
+                        "model_context_window_exceeded" => StopReason::ContextExceeded,
+                        "content_filtered" | "guardrail_intervened" => {
                             if self.output.error_message.is_none() {
-                                self.output.error_message =
-                                    Some("Response blocked by Bedrock content filter".to_string());
+                                self.output.error_message = Some(if reason == "guardrail_intervened" {
+                                    "Response blocked by Bedrock guardrail".to_string()
+                                } else {
+                                    "Response blocked by Bedrock content filter".to_string()
+                                });
                             }
                             StopReason::Error
                         }
@@ -1246,6 +1505,10 @@ impl BedrockStreamState {
 
         // 5. metadata
         if let Some(meta) = json.get("metadata") {
+            let has_usage = meta.get("usage").is_some_and(|u| u.is_object());
+            if has_usage {
+                self.received_metadata = true;
+            }
             if let Some(usage) = meta.get("usage").filter(|u| u.is_object()) {
                 let input = usage.get("inputTokens").and_then(|v| v.as_u64()).unwrap_or(0);
                 let output = usage.get("outputTokens").and_then(|v| v.as_u64()).unwrap_or(0);
@@ -1253,20 +1516,32 @@ impl BedrockStreamState {
                 let cache_read = usage.get("cacheReadInputTokens").and_then(|v| v.as_u64()).unwrap_or(0);
                 let cache_write = usage.get("cacheWriteInputTokens").and_then(|v| v.as_u64()).unwrap_or(0);
 
-                // Bedrock `inputTokens` already excludes cached tokens.
+                // Bedrock `inputTokens` already excludes cached tokens, and Bedrock `totalTokens`
+                // may omit cached tokens; take the max so cached tokens are never dropped.
                 self.output.usage.input = input;
                 self.output.usage.output = output;
                 self.output.usage.cache_read = cache_read;
                 self.output.usage.cache_write = cache_write;
-                self.output.usage.total_tokens = if total > 0 {
-                    total
-                } else {
-                    input
-                        .saturating_add(output)
-                        .saturating_add(cache_read)
-                        .saturating_add(cache_write)
-                };
+                let computed_total = input
+                    .saturating_add(output)
+                    .saturating_add(cache_read)
+                    .saturating_add(cache_write);
+                self.output.usage.total_tokens = total.max(computed_total);
                 self.output.usage.calculate_cost(&self.model.cost);
+                if self.used_1h_cache && self.output.usage.cache_write > 0 {
+                    // Bedrock 1h cache write bills at 2.0x base input token price (vs 1.25x for 5m TTL).
+                    let rate_1h = if self.model.cost.input > 0.0 {
+                        self.model.cost.input * 2.0
+                    } else {
+                        self.model.cost.cache_write
+                    };
+                    self.output.usage.cost.cache_write =
+                        (self.output.usage.cache_write as f64 / 1_000_000.0) * rate_1h;
+                    self.output.usage.cost.total = self.output.usage.cost.input
+                        + self.output.usage.cost.output
+                        + self.output.usage.cost.cache_read
+                        + self.output.usage.cost.cache_write;
+                }
             }
         }
     }
@@ -1281,53 +1556,66 @@ impl BedrockStreamState {
         out
     }
 
+    fn close_open_block(&mut self, open: BedrockOpenBlock, events: &mut Vec<AssistantMessageEvent>) {
+        match open {
+            BedrockOpenBlock::Text { content_index } => {
+                let content = if let Some(AssistantContentBlock::Text(tc)) =
+                    self.output.content.get(content_index)
+                {
+                    tc.text.clone()
+                } else {
+                    String::new()
+                };
+                events.push(AssistantMessageEvent::TextEnd {
+                    content_index,
+                    content,
+                    partial: self.output.clone(),
+                });
+            }
+            BedrockOpenBlock::Thinking { content_index } => {
+                let content = if let Some(AssistantContentBlock::Thinking(th)) =
+                    self.output.content.get(content_index)
+                {
+                    th.thinking.clone()
+                } else {
+                    String::new()
+                };
+                events.push(AssistantMessageEvent::ThinkingEnd {
+                    content_index,
+                    content,
+                    partial: self.output.clone(),
+                });
+            }
+            BedrockOpenBlock::ToolCall {
+                content_index,
+                stream,
+            } => {
+                let (args, err) = stream.finish();
+                let tool_call = if let Some(AssistantContentBlock::ToolCall(tc)) =
+                    self.output.content.get_mut(content_index)
+                {
+                    tc.arguments = args;
+                    tc.arguments_error = err;
+                    tc.clone()
+                } else {
+                    return;
+                };
+                events.push(AssistantMessageEvent::ToolCallEnd {
+                    content_index,
+                    tool_call,
+                    partial: self.output.clone(),
+                });
+            }
+        }
+    }
+
     /// Closes all active blocks and appends the terminal completion event to `events`.
     pub fn finish_into(&mut self, events: &mut Vec<AssistantMessageEvent>) -> AssistantMessage {
         let mut keys: Vec<usize> = self.open_blocks.keys().copied().collect();
         keys.sort();
         for k in keys {
             if let Some(open) = self.open_blocks.remove(&k) {
-                match open {
-                    BedrockOpenBlock::Text { content_index } => {
-                        let content = if let Some(AssistantContentBlock::Text(tc)) = self.output.content.get(content_index) {
-                            tc.text.clone()
-                        } else {
-                            String::new()
-                        };
-                        events.push(AssistantMessageEvent::TextEnd {
-                            content_index,
-                            content,
-                            partial: self.output.clone(),
-                        });
-                    }
-                    BedrockOpenBlock::Thinking { content_index } => {
-                        let content = if let Some(AssistantContentBlock::Thinking(th)) = self.output.content.get(content_index) {
-                            th.thinking.clone()
-                        } else {
-                            String::new()
-                        };
-                        events.push(AssistantMessageEvent::ThinkingEnd {
-                            content_index,
-                            content,
-                            partial: self.output.clone(),
-                        });
-                    }
-                    BedrockOpenBlock::ToolCall { content_index, stream } => {
-                        let (args, err) = stream.finish();
-                        let tool_call = if let Some(AssistantContentBlock::ToolCall(tc)) = self.output.content.get_mut(content_index) {
-                            tc.arguments = args;
-                            tc.arguments_error = err;
-                            tc.clone()
-                        } else {
-                            continue;
-                        };
-                        events.push(AssistantMessageEvent::ToolCallEnd {
-                            content_index,
-                            tool_call,
-                            partial: self.output.clone(),
-                        });
-                    }
-                }
+                self.close_open_block(open, events);
             }
         }
 
@@ -1339,10 +1627,7 @@ impl BedrockStreamState {
 
         if !self.done {
             self.done = true;
-            if matches!(
-                self.output.stop_reason,
-                StopReason::Error | StopReason::Aborted
-            ) {
+            if self.output.stop_reason.is_terminal_failure() {
                 events.push(AssistantMessageEvent::Error {
                     reason: self.output.stop_reason,
                     error: self.output.clone(),
@@ -1413,11 +1698,7 @@ pub fn process_eventstream_message_into(
                 _ => json,
             };
             state.process_event_into(&wrapped, batch);
-            state.done
-                && matches!(
-                    state.output.stop_reason,
-                    StopReason::Error | StopReason::Aborted
-                )
+            state.done && state.output.stop_reason.is_terminal_failure()
         }
         Err(e) => {
             if msg_type == Some("event") {
@@ -1614,20 +1895,42 @@ impl LlmProvider for BedrockProvider {
             // Bedrock model IDs can contain ':' or '/' (e.g. "...-v1:0" or inference profile ARNs),
             // which must be percent-encoded in the path. The signer double-encodes '%'.
             let encoded_model_id = crate::oauth::percent_encode(model.id.trim());
-            let url = match reqwest::Url::parse(&base_url) {
+            let raw_url = match reqwest::Url::parse(&base_url) {
                 Ok(mut parsed) => {
                     let base_path = parsed.path().trim_end_matches('/').to_string();
-                    parsed.set_path(&format!("{base_path}/model/{encoded_model_id}/converse-stream"));
+                    if base_path.ends_with("/converse-stream") {
+                        parsed.set_path(&base_path);
+                    } else {
+                        parsed.set_path(&format!("{base_path}/model/{encoded_model_id}/converse-stream"));
+                    }
                     parsed.to_string()
                 }
                 Err(_) => format!("{base_url}/model/{encoded_model_id}/converse-stream"),
             };
+            let url = match crate::http_safety::validate_provider_url(&raw_url) {
+                Ok(u) => u.to_string(),
+                Err(e) => {
+                    let mut err_msg = AssistantMessage::empty_for_model(&model);
+                    err_msg.stop_reason = StopReason::Error;
+                    err_msg.error_message = Some(e.to_string());
+                    let _ = sender
+                        .send(AssistantMessageEvent::Error {
+                            reason: StopReason::Error,
+                            error: err_msg,
+                        })
+                        .await;
+                    return;
+                }
+            };
 
             let explicit_key = crate::http_safety::non_empty_trimmed(options.api_key.as_deref());
             let env_secret_key = crate::http_safety::non_empty_env("AWS_SECRET_ACCESS_KEY");
-            let explicit_is_iam = explicit_key
-                .as_deref()
-                .is_some_and(|k| k.starts_with("AKIA") || k.starts_with("ASIA"));
+            let is_bearer_fmt = |k: &str| k.starts_with("ABSK") || k.starts_with("bedrock-api-key-");
+            let explicit_is_iam = explicit_key.as_deref().is_some_and(|k| {
+                k.starts_with("AKIA")
+                    || k.starts_with("ASIA")
+                    || (!is_bearer_fmt(k) && env_secret_key.is_some())
+            });
             let (bearer, sigv4_creds) = if let Some(ref key) = explicit_key {
                 if explicit_is_iam {
                     let Some(sk) = env_secret_key else {
@@ -1645,7 +1948,12 @@ impl LlmProvider for BedrockProvider {
                             .await;
                         return;
                     };
-                    let st = crate::http_safety::non_empty_env("AWS_SESSION_TOKEN");
+                    // Only attach AWS_SESSION_TOKEN for temporary STS credentials (ASIA...).
+                    let st = if key.starts_with("AKIA") {
+                        None
+                    } else {
+                        crate::http_safety::non_empty_env("AWS_SESSION_TOKEN")
+                    };
                     (None, Some((key.clone(), sk, st)))
                 } else {
                     (Some(key.clone()), None)
@@ -1656,7 +1964,10 @@ impl LlmProvider for BedrockProvider {
                 let ak = crate::http_safety::non_empty_env("AWS_ACCESS_KEY_ID");
                 let st = crate::http_safety::non_empty_env("AWS_SESSION_TOKEN");
                 match (ak, env_secret_key) {
-                    (Some(ak), Some(sk)) => (None, Some((ak, sk, st))),
+                    (Some(ak), Some(sk)) => {
+                        let effective_st = if ak.starts_with("AKIA") { None } else { st };
+                        (None, Some((ak, sk, effective_st)))
+                    }
                     _ => {
                         let mut err_msg = AssistantMessage::empty_for_model(&model);
                         err_msg.stop_reason = StopReason::Error;
@@ -1738,57 +2049,73 @@ impl LlmProvider for BedrockProvider {
                 }
             }
 
-            let payload_hash = crate::sha256_hex(&body_bytes);
-            if let Some((ref access_key, ref secret_key, ref session_token)) = sigv4_creds {
-                let now = SystemTime::now()
-                    .duration_since(SystemTime::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs();
-                let amz_date = format_iso8601_basic(now);
-                if let Err(e) = build_sigv4_headers_with_hash(SigV4HeaderParams {
-                    url: &url,
-                    region: &region,
-                    access_key,
-                    secret_key,
-                    session_token: session_token.as_deref(),
-                    payload_hash: &payload_hash,
-                    amz_date: &amz_date,
-                }) {
-                    let mut err_msg = AssistantMessage::empty_for_model(&model);
-                    err_msg.stop_reason = StopReason::Error;
-                    err_msg.error_message =
-                        Some(redact_error_body_with_limit(&e, &secret_refs, 4096));
-                    let _ = sender
-                        .send(AssistantMessageEvent::Error {
-                            reason: StopReason::Error,
-                            error: err_msg,
-                        })
-                        .await;
-                    return;
-                }
-            }
+            let (payload_hash, pre_signed_first_attempt) =
+                if let Some((ref access_key, ref secret_key, ref session_token)) = sigv4_creds {
+                    let hash = crate::sha256_hex(&body_bytes);
+                    let now = SystemTime::now()
+                        .duration_since(SystemTime::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs();
+                    let amz_date = format_iso8601_basic(now);
+                    match build_sigv4_headers_with_hash(SigV4HeaderParams {
+                        url: &url,
+                        region: &region,
+                        access_key,
+                        secret_key,
+                        session_token: session_token.as_deref(),
+                        payload_hash: &hash,
+                        amz_date: &amz_date,
+                    }) {
+                        Ok(sig_headers) => {
+                            (Some(hash), std::sync::Mutex::new(Some(sig_headers)))
+                        }
+                        Err(e) => {
+                            let mut err_msg = AssistantMessage::empty_for_model(&model);
+                            err_msg.stop_reason = StopReason::Error;
+                            err_msg.error_message =
+                                Some(redact_error_body_with_limit(&e, &secret_refs, 4096));
+                            let _ = sender
+                                .send(AssistantMessageEvent::Error {
+                                    reason: StopReason::Error,
+                                    error: err_msg,
+                                })
+                                .await;
+                            return;
+                        }
+                    }
+                } else {
+                    (None, std::sync::Mutex::new(None))
+                };
 
             let resp = match send_with_retry_with_secrets(
                 || {
                     let mut headers = base_headers.clone();
                     if let Some((ref access_key, ref secret_key, ref session_token)) = sigv4_creds {
-                        // Perform AWS SigV4 signing fresh on each retry attempt;
-                        // insert after user headers so signed headers cannot be overwritten.
-                        let now = SystemTime::now()
-                            .duration_since(SystemTime::UNIX_EPOCH)
-                            .unwrap_or_default()
-                            .as_secs();
-                        let amz_date = format_iso8601_basic(now);
-
-                        if let Ok(sig_headers) = build_sigv4_headers_with_hash(SigV4HeaderParams {
-                            url: &url,
-                            region: &region,
-                            access_key,
-                            secret_key,
-                            session_token: session_token.as_deref(),
-                            payload_hash: &payload_hash,
-                            amz_date: &amz_date,
-                        }) {
+                        let initial = pre_signed_first_attempt
+                            .lock()
+                            .ok()
+                            .and_then(|mut g| g.take());
+                        let sig_headers_opt = initial.or_else(|| {
+                            let hash = payload_hash.as_deref()?;
+                            // Perform AWS SigV4 signing fresh on retry attempts;
+                            // insert after user headers so signed headers cannot be overwritten.
+                            let now = SystemTime::now()
+                                .duration_since(SystemTime::UNIX_EPOCH)
+                                .unwrap_or_default()
+                                .as_secs();
+                            let amz_date = format_iso8601_basic(now);
+                            build_sigv4_headers_with_hash(SigV4HeaderParams {
+                                url: &url,
+                                region: &region,
+                                access_key,
+                                secret_key,
+                                session_token: session_token.as_deref(),
+                                payload_hash: hash,
+                                amz_date: &amz_date,
+                            })
+                            .ok()
+                        });
+                        if let Some(sig_headers) = sig_headers_opt {
                             for (h_name, h_val) in sig_headers {
                                 headers.insert(h_name, h_val);
                             }
@@ -1816,6 +2143,16 @@ impl LlmProvider for BedrockProvider {
             let mut parser = EventStreamParser::new();
             let mut state = BedrockStreamState::new(&model);
             state.set_secrets(secrets_owned.clone());
+            let supports_long = model
+                .compat
+                .as_ref()
+                .and_then(|c| c.supports_long_cache_retention)
+                .unwrap_or_else(|| is_bedrock_1h_cache_model(&model));
+            let used_1h =
+                resolve_cache_retention(options.cache_retention) == CacheRetention::Long
+                    && supports_long
+                    && supports_prompt_caching(&model);
+            state.set_used_1h_cache(used_1h);
 
             loop {
                 tokio::select! {
@@ -1835,10 +2172,28 @@ impl LlmProvider for BedrockProvider {
                                         for ev in events {
                                             if process_eventstream_message_into(&ev, &mut state, &mut batch) {
                                                 sender.send_batch(batch).await;
+                                                drop(sender);
+                                                crate::retry::drain_stream_for_keepalive(
+                                                    &mut byte_stream,
+                                                )
+                                                .await;
                                                 return;
                                             }
                                         }
                                         if !sender.send_batch(batch).await {
+                                            return;
+                                        }
+                                        if state.received_terminal && state.received_metadata {
+                                            if !state.done {
+                                                let mut finish_batch = Vec::new();
+                                                state.finish_into(&mut finish_batch);
+                                                let _ = sender.send_batch(finish_batch).await;
+                                            }
+                                            drop(sender);
+                                            crate::retry::drain_stream_for_keepalive(
+                                                &mut byte_stream,
+                                            )
+                                            .await;
                                             return;
                                         }
                                     }
@@ -2408,12 +2763,13 @@ mod tests {
             } => {
                 assert_eq!(*content_index, 0);
                 assert_eq!(delta, r#"{"query":"hel"#);
-                match &partial.content[0] {
+                assert!(partial.content.is_empty());
+                match &state.output.content[0] {
                     AssistantContentBlock::ToolCall(tc) => {
                         assert_eq!(
                             tc.arguments.get("query").and_then(|v| v.as_str()),
                             Some("hel"),
-                            "ToolCallDelta partial AssistantMessage must reflect parsed partial arguments incrementally"
+                            "state.output must reflect parsed partial arguments incrementally"
                         );
                     }
                     _ => panic!("Expected ToolCall at index 0"),
@@ -2448,12 +2804,13 @@ mod tests {
             } => {
                 assert_eq!(*content_index, 0);
                 assert_eq!(delta, r#"lo"}"#);
-                match &partial.content[0] {
+                assert!(partial.content.is_empty());
+                match &state.output.content[0] {
                     AssistantContentBlock::ToolCall(tc) => {
                         assert_eq!(
                             tc.arguments.get("query").and_then(|v| v.as_str()),
                             Some("hello"),
-                            "ToolCallDelta partial AssistantMessage must reflect parsed arguments incrementally"
+                            "state.output must reflect parsed arguments incrementally"
                         );
                     }
                     _ => panic!("Expected ToolCall at index 0"),
@@ -2603,41 +2960,63 @@ mod tests {
 
         // A ceiling below the API floor cannot fit a valid budget, so the
         // thinking block must be omitted instead of failing every request.
+        let mut tiny_model = model.clone();
+        tiny_model.max_tokens = 500;
         let opts = StreamOptions {
             max_tokens: Some(500),
             reasoning: Some(ThinkingLevel::Low),
             ..Default::default()
         };
-        let req = build_bedrock_request(&model, &context, &opts);
+        let req = build_bedrock_request(&tiny_model, &context, &opts);
         assert!(
             req.get("additionalModelRequestFields").is_none(),
             "sub-floor budget must not be emitted: {req}"
         );
 
         // Exactly at the floor is still too small: budget must be < max_tokens.
+        let mut floor_model = model.clone();
+        floor_model.max_tokens = MIN_ANSWER_TOKENS;
         let opts = StreamOptions {
             max_tokens: Some(MIN_ANSWER_TOKENS),
             reasoning: Some(ThinkingLevel::Low),
             ..Default::default()
         };
-        let req = build_bedrock_request(&model, &context, &opts);
+        let req = build_bedrock_request(&floor_model, &context, &opts);
         assert!(
             req.get("additionalModelRequestFields").is_none(),
             "budget cannot fit below max_tokens: {req}"
         );
 
-        // Just above the floor, the budget is clamped into [floor, max_tokens - 1].
+        // Budget is clamped/expanded symmetrically with anthropic.rs: a 1500-token ceiling
+        // cannot hold MIN_ANSWER_TOKENS + answer room unless expanded, so small models omit thinking,
+        // while a large model with low options.max_tokens expands maxTokens to fit thinking + answer.
+        let mut small_model = model.clone();
+        small_model.max_tokens = 1500;
         let opts = StreamOptions {
             max_tokens: Some(1500),
             reasoning: Some(ThinkingLevel::High),
             ..Default::default()
         };
-        let req = build_bedrock_request(&model, &context, &opts);
-        let budget = req["additionalModelRequestFields"]["thinking"]["budget_tokens"]
+        let req_small = build_bedrock_request(&small_model, &context, &opts);
+        assert!(
+            req_small.get("additionalModelRequestFields").is_none(),
+            "sub-2048 ceiling must omit thinking: {req_small}"
+        );
+
+        let opts_expand = StreamOptions {
+            max_tokens: Some(4096),
+            reasoning: Some(ThinkingLevel::High),
+            ..Default::default()
+        };
+        let req_expand = build_bedrock_request(&model, &context, &opts_expand);
+        let budget = req_expand["additionalModelRequestFields"]["thinking"]["budget_tokens"]
             .as_u64()
             .expect("budget_tokens");
-        assert!(budget >= MIN_ANSWER_TOKENS, "budget below floor: {req}");
-        assert!(budget < 1500, "budget must be below max_tokens: {req}");
+        let expanded_max = req_expand["inferenceConfig"]["maxTokens"]
+            .as_u64()
+            .expect("maxTokens");
+        assert_eq!(budget, 32768);
+        assert_eq!(expanded_max, 4096 + 32768);
     }
 
     #[test]
@@ -2912,7 +3291,8 @@ mod tests {
             })
             .expect("ToolCallDelta emitted");
         assert_eq!(delta.0, 1);
-        assert_eq!(delta.1.content.len(), 2);
+        assert!(delta.1.content.is_empty());
+        assert_eq!(state.output.content.len(), 2);
 
         // Non-ASCII amz_date must not panic.
         let _ = sign_aws_sigv4(
@@ -3037,8 +3417,8 @@ mod tests {
         let _g2 = EnvGuard::set("AWS_DEFAULT_REGION", Some("ap-south-1"));
 
         for id in [
-            "anthropic.claude-3-7-sonnet-20250219-v1:0",
-            "us.anthropic.claude-sonnet-4-20250514-v1:0",
+            "global.anthropic.claude-sonnet-5-5",
+            "global.anthropic.claude-opus-5-5",
         ] {
             let model = crate::catalog::resolve_model("amazon-bedrock", Some(id))
                 .expect("built-in bedrock model");
@@ -3531,5 +3911,246 @@ mod tests {
             "AKIA key without AWS_SECRET_ACCESS_KEY must fail closed: {:?}",
             _guard_res.error_message
         );
+    }
+
+    #[test]
+    fn batch2_bedrock_rolling_cache_history_tool_config_sig_append_and_usage() {
+        let model = Model {
+            id: "anthropic.claude-sonnet-4-5-v1:0".to_string(),
+            name: "Claude Sonnet 4.5".to_string(),
+            api: "bedrock-converse-stream".to_string(),
+            provider: "amazon-bedrock".to_string(),
+            reasoning: true,
+            max_tokens: 8192,
+            ..Default::default()
+        };
+        let ctx = Context {
+            system_prompt: Some("Base sys".to_string()),
+            messages: vec![
+                Message::System(SystemMessage {
+                    content: "Lead sys".to_string(),
+                    timestamp: 1,
+                }),
+                Message::User(UserMessage {
+                    content: UserContent::Text("u1".to_string()),
+                    timestamp: 2,
+                }),
+                Message::Assistant(AssistantMessage {
+                    content: vec![AssistantContentBlock::ToolCall(ToolCall {
+                        id: "tc1".to_string(),
+                        name: "legacy_tool".to_string(),
+                        arguments: serde_json::Map::new(),
+                        arguments_error: None,
+                        thought_signature: None,
+                    })],
+                    api: model.api.clone(),
+                    provider: model.provider.clone(),
+                    model: model.id.clone(),
+                    response_id: None,
+                    usage: Usage::default(),
+                    stop_reason: StopReason::ToolUse,
+                    error_message: None,
+                    timestamp: 3,
+                }),
+                Message::ToolResult(ToolResultMessage {
+                    tool_call_id: "tc1".to_string(),
+                    tool_name: "legacy_tool".to_string(),
+                    content: vec![ToolResultContentBlock::Text(TextContent {
+                        text: "ok".to_string(),
+                        text_signature: None,
+                    })],
+                    details: None,
+                    is_error: false,
+                    timestamp: 4,
+                    duration_ms: None,
+                    usage: None,
+                }),
+            ],
+            tools: None,
+        };
+        let req = build_bedrock_request(
+            &model,
+            &ctx,
+            &StreamOptions {
+                cache_retention: Some(CacheRetention::Short),
+                ..Default::default()
+            },
+        );
+        assert_eq!(req["system"][0]["text"], "Base sys");
+        assert!(req["system"][1].get("cachePoint").is_some());
+        assert_eq!(req["system"][2]["text"], "Lead sys");
+        assert!(req["messages"][0]["content"].as_array().unwrap().last().unwrap().get("cachePoint").is_some());
+        assert!(req["messages"][2]["content"].as_array().unwrap().last().unwrap().get("cachePoint").is_some());
+        assert_eq!(req["toolConfig"]["tools"][0]["toolSpec"]["name"], "legacy_tool");
+
+        let mut st = BedrockStreamState::new(&model);
+        let mut ev = Vec::new();
+        st.process_event_into(
+            &serde_json::json!({ "contentBlockStart": { "contentBlockIndex": 0, "start": {} } }),
+            &mut ev,
+        );
+        st.process_event_into(
+            &serde_json::json!({ "contentBlockDelta": { "contentBlockIndex": 0, "delta": { "reasoningContent": { "text": "t", "signature": "sigA" } } } }),
+            &mut ev,
+        );
+        st.process_event_into(
+            &serde_json::json!({ "contentBlockDelta": { "contentBlockIndex": 0, "delta": { "reasoningContent": { "signature": "sigB" } } } }),
+            &mut ev,
+        );
+        st.process_event_into(
+            &serde_json::json!({ "messageStop": { "stopReason": "model_context_window_exceeded" } }),
+            &mut ev,
+        );
+        st.process_event_into(
+            &serde_json::json!({ "metadata": { "usage": { "inputTokens": 10, "outputTokens": 20, "totalTokens": 30, "cacheReadInputTokens": 100, "cacheWriteInputTokens": 50 } } }),
+            &mut ev,
+        );
+        assert!(st.received_terminal && st.received_metadata);
+        assert_eq!(st.output.stop_reason, StopReason::ContextExceeded);
+        assert_eq!(st.output.usage.total_tokens, 180);
+        match &st.output.content[0] {
+            AssistantContentBlock::Thinking(th) => {
+                assert_eq!(th.thinking_signature.as_deref(), Some("sigAsigB"));
+            }
+            other => panic!("expected Thinking, got {other:?}"),
+        }
+
+        // Claude 3.7 omits interleaved-thinking beta; Claude 4+ includes it; User "\0" -> "<empty>"
+        let mut c37 = model.clone();
+        c37.id = "anthropic.claude-3-7-sonnet-20250219-v1:0".to_string();
+        let req_c37 = build_bedrock_request(
+            &c37,
+            &Context {
+                system_prompt: None,
+                messages: vec![Message::User(UserMessage {
+                    content: UserContent::Text("\0".to_string()),
+                    timestamp: 1,
+                })],
+                tools: None,
+            },
+            &StreamOptions {
+                reasoning: Some(ThinkingLevel::Low),
+                max_tokens: Some(4096),
+                ..Default::default()
+            },
+        );
+        assert!(req_c37["additionalModelRequestFields"].get("anthropic_beta").is_none());
+        assert_eq!(req_c37["messages"][0]["content"][0]["text"], "<empty>");
+
+        let req_c45 = build_bedrock_request(
+            &model,
+            &ctx,
+            &StreamOptions {
+                reasoning: Some(ThinkingLevel::Low),
+                max_tokens: Some(4096),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            req_c45["additionalModelRequestFields"]["anthropic_beta"],
+            serde_json::json!(["interleaved-thinking-2025-05-14"])
+        );
+    }
+
+    #[test]
+    fn review_fixes_bedrock_tool_choice_none_forced_suppression_and_non_usage_metadata() {
+        let opus = crate::catalog::resolve_model("amazon-bedrock", Some("global.anthropic.claude-opus-5-5")).unwrap();
+        let ctx_tools = Context {
+            system_prompt: None,
+            messages: vec![Message::User(UserMessage {
+                content: UserContent::Text("hi".to_string()),
+                timestamp: 1,
+            })],
+            tools: Some(vec![ToolDefinition {
+                name: "read".to_string(),
+                description: "r".to_string(),
+                parameters: serde_json::json!({"type": "object"}),
+            }]),
+        };
+
+        // ToolChoice::None omits toolConfig when no tool history exists
+        let req_none = build_bedrock_request(
+            &opus,
+            &ctx_tools,
+            &StreamOptions { tool_choice: Some(ToolChoice::None), ..Default::default() },
+        );
+        assert!(req_none.get("toolConfig").is_none());
+
+        // Forced tool_choice suppresses adaptive thinking
+        let req_req = build_bedrock_request(
+            &opus,
+            &ctx_tools,
+            &StreamOptions {
+                reasoning: Some(ThinkingLevel::High),
+                tool_choice: Some(ToolChoice::Required),
+                ..Default::default()
+            },
+        );
+        assert_eq!(req_req["toolConfig"]["toolChoice"], serde_json::json!({ "any": {} }));
+        assert!(req_req.get("additionalModelRequestFields").is_none());
+
+        // Non-usage metadata frame after messageStop must NOT mark received_metadata = true
+        let mut st = BedrockStreamState::new(&opus);
+        let mut ev = Vec::new();
+        st.process_event_into(&serde_json::json!({ "messageStop": { "stopReason": "end_turn" } }), &mut ev);
+        st.process_event_into(&serde_json::json!({ "metadata": { "trace": {} } }), &mut ev);
+        assert!(!st.received_metadata);
+        st.process_event_into(&serde_json::json!({ "metadata": { "usage": { "inputTokens": 5, "outputTokens": 5, "totalTokens": 10 } } }), &mut ev);
+        assert!(st.received_metadata);
+        assert_eq!(st.output.usage.total_tokens, 10);
+
+        // supports_mid_convo_effort attaches block_binding and both required anthropic_beta flags on adaptive & non-adaptive
+        let mut mid_opus = opus.clone();
+        mid_opus.compat = Some(ModelCompat {
+            supports_mid_convo_effort: Some(true),
+            ..Default::default()
+        });
+        let req_mid = build_bedrock_request(
+            &mid_opus,
+            &ctx_tools,
+            &StreamOptions { reasoning: Some(ThinkingLevel::High), ..Default::default() },
+        );
+        assert_eq!(
+            req_mid["additionalModelRequestFields"]["thinking"]["block_binding"]["prefix_mismatch_behavior"],
+            "drop_block"
+        );
+        let betas = req_mid["additionalModelRequestFields"]["anthropic_beta"]
+            .as_array()
+            .expect("anthropic_beta");
+        assert!(betas.contains(&serde_json::json!("mid-conversation-output-config-2026-07-01")));
+        assert!(betas.contains(&serde_json::json!("thinking-binding-controls-2026-08-01")));
+
+        let mut mid_non_adaptive = mid_opus.clone();
+        mid_non_adaptive.id = "anthropic.claude-3-7-sonnet-20250219-v1:0".to_string();
+        let req_mid_non_ad = build_bedrock_request(
+            &mid_non_adaptive,
+            &ctx_tools,
+            &StreamOptions { reasoning: Some(ThinkingLevel::Medium), ..Default::default() },
+        );
+        assert_eq!(
+            req_mid_non_ad["additionalModelRequestFields"]["thinking"]["block_binding"]["prefix_mismatch_behavior"],
+            "drop_block"
+        );
+        let betas_non_ad = req_mid_non_ad["additionalModelRequestFields"]["anthropic_beta"]
+            .as_array()
+            .expect("non-adaptive anthropic_beta");
+        assert!(betas_non_ad.contains(&serde_json::json!("mid-conversation-output-config-2026-07-01")));
+        assert!(betas_non_ad.contains(&serde_json::json!("thinking-binding-controls-2026-08-01")));
+
+        // Colliding contentBlockIndex closes prior block before starting new block (without leaking unstarted ToolCall)
+        let mut st_col = BedrockStreamState::new(&opus);
+        let mut ev_col = Vec::new();
+        st_col.process_event_into(
+            &serde_json::json!({"contentBlockDelta":{"contentBlockIndex":0,"delta":{"text":"hi"}}}).to_string().parse::<serde_json::Value>().unwrap(),
+            &mut ev_col,
+        );
+        st_col.process_event_into(
+            &serde_json::json!({"contentBlockStart":{"contentBlockIndex":0,"start":{"toolUse":{"toolUseId":"t1","name":"read"}}}}),
+            &mut ev_col,
+        );
+        assert!(ev_col.iter().any(|e| matches!(
+            e,
+            AssistantMessageEvent::TextEnd { content_index: 0, partial, .. } if partial.content.len() == 1
+        )));
     }
 }

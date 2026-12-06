@@ -53,6 +53,24 @@ impl LlmProvider for GoogleProvider {
         let body_res = serde_json::to_vec(&build_google_request(&model, context, &options))
             .map_err(|e| format!("Failed to serialize request body: {e}"));
 
+        let is_vertex_oauth = |tok: &str| -> bool {
+            let t = tok.trim();
+            t.starts_with("ya29.")
+                || (t.starts_with("eyJ") && t.split('.').count() == 3)
+        };
+        let (api_key, is_vertex_api_key) = if model.api == "google-vertex" {
+            if let Some(opt_key) = non_empty_trimmed(options.api_key.as_deref()) {
+                let is_api_key = !is_vertex_oauth(&opt_key);
+                (Some(opt_key), is_api_key)
+            } else {
+                let env_key = non_empty_env("GOOGLE_CLOUD_API_KEY");
+                let is_api_key = env_key.as_deref().is_some_and(|k| !is_vertex_oauth(k));
+                (env_key, is_api_key)
+            }
+        } else {
+            (non_empty_trimmed(options.api_key.as_deref()), false)
+        };
+
         tokio::spawn(async move {
             let body_bytes = match body_res {
                 Ok(b) => b,
@@ -69,7 +87,9 @@ impl LlmProvider for GoogleProvider {
                     return;
                 }
             };
-            let url = match try_resolve_google_endpoint(&model) {
+            let url = match try_resolve_google_endpoint_for_auth(&model, is_vertex_api_key)
+                .and_then(|u| crate::http_safety::validate_provider_url(&u).map(|parsed| parsed.to_string()))
+            {
                 Ok(u) => u,
                 Err(e) => {
                     let mut err_msg = AssistantMessage::empty_for_model(&model);
@@ -85,16 +105,6 @@ impl LlmProvider for GoogleProvider {
                 }
             };
 
-            let (api_key, is_vertex_api_key) = if model.api == "google-vertex" {
-                if let Some(opt_key) = non_empty_trimmed(options.api_key.as_deref()) {
-                    let is_api_key = opt_key.starts_with("AIza") || opt_key.starts_with("AQ.");
-                    (Some(opt_key), is_api_key)
-                } else {
-                    (non_empty_env("GOOGLE_CLOUD_API_KEY"), true)
-                }
-            } else {
-                (non_empty_trimmed(options.api_key.as_deref()), false)
-            };
             let mut secrets_owned: Vec<String> = api_key.clone().into_iter().collect();
             crate::retry::collect_header_secrets(&mut secrets_owned, model.headers.as_ref());
             crate::retry::collect_header_secrets(&mut secrets_owned, options.headers.as_ref());
@@ -105,8 +115,14 @@ impl LlmProvider for GoogleProvider {
                 reqwest::header::CONTENT_TYPE,
                 reqwest::header::HeaderValue::from_static("application/json"),
             );
+            header_map.insert(
+                reqwest::header::ACCEPT,
+                reqwest::header::HeaderValue::from_static("text/event-stream"),
+            );
             if let Some(ref key) = api_key {
-                let (h_name, h_val_res) = if model.api == "google-vertex" && !is_vertex_api_key {
+                let is_bearer =
+                    (model.api == "google-vertex" && !is_vertex_api_key) || key.starts_with("ya29.");
+                let (h_name, h_val_res) = if is_bearer {
                     (
                         reqwest::header::AUTHORIZATION,
                         reqwest::header::HeaderValue::from_str(&format!("Bearer {key}")),
@@ -208,6 +224,9 @@ impl LlmProvider for GoogleProvider {
                                     return;
                                 }
                                 if state.done {
+                                    drop(sender);
+                                    crate::retry::drain_stream_for_keepalive(&mut byte_stream)
+                                        .await;
                                     return;
                                 }
                             }
@@ -238,15 +257,26 @@ impl LlmProvider for GoogleProvider {
                 }
             }
 
-            let remaining = sse_parser.finish();
-            let mut batch = Vec::new();
-            for ev in remaining {
-                state.process_chunk_into(&ev.data, &mut batch);
-            }
             if sse_parser.has_overflowed() {
                 state.mark_error("SSE event exceeded maximum buffer size (16 MiB)");
-            } else if sse_parser.has_pending_bytes() || !state.received_terminal {
+                let mut batch = Vec::new();
+                state.finish_into(&mut batch);
+                sender.send_batch(batch).await;
+                return;
+            }
+            let remaining = sse_parser.finish();
+            let mut batch = Vec::new();
+            if sse_parser.has_overflowed() {
+                state.mark_error("SSE event exceeded maximum buffer size (16 MiB)");
+            } else if sse_parser.has_pending_bytes() {
                 state.mark_error("Stream ended prematurely before Google completion");
+            } else {
+                for ev in remaining {
+                    state.process_chunk_into(&ev.data, &mut batch);
+                }
+                if !state.received_terminal {
+                    state.mark_error("Stream ended prematurely before Google completion");
+                }
             }
             state.finish_into(&mut batch);
             sender.send_batch(batch).await;
@@ -266,12 +296,26 @@ fn ensure_alt_sse(raw_url: &str) -> anyhow::Result<String> {
     if url.scheme() != "http" && url.scheme() != "https" {
         anyhow::bail!("Unsupported scheme '{}' in Google endpoint URL", url.scheme());
     }
-    if !url.query_pairs().any(|(k, _)| k == "alt") {
-        let new_query = match url.query() {
-            Some(existing) if !existing.is_empty() => format!("{existing}&alt=sse"),
-            _ => "alt=sse".to_string(),
-        };
-        url.set_query(Some(&new_query));
+    let mut alt_count = 0usize;
+    let mut alt_is_sse = false;
+    for (k, v) in url.query_pairs() {
+        if k.eq_ignore_ascii_case("alt") {
+            alt_count += 1;
+            alt_is_sse = k == "alt" && v == "sse";
+        }
+    }
+    if alt_count != 1 || !alt_is_sse {
+        let kept: Vec<(String, String)> = url
+            .query_pairs()
+            .filter(|(k, _)| !k.eq_ignore_ascii_case("alt"))
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        let mut qp = url.query_pairs_mut();
+        qp.clear();
+        for (k, v) in kept {
+            qp.append_pair(&k, &v);
+        }
+        qp.append_pair("alt", "sse");
     }
     Ok(url.to_string())
 }
@@ -304,17 +348,45 @@ fn validate_gcp_project(project: &str) -> anyhow::Result<()> {
 
 /// Appends `suffix_path` onto `trimmed_base` while preserving query parameters, then ensures `?alt=sse`.
 fn resolve_google_base_with_path(trimmed_base: &str, suffix_path: &str) -> anyhow::Result<String> {
+    let normalize_suffix = |base_path: &str| -> String {
+        let base_segs: Vec<&str> = base_path.split('/').filter(|s| !s.is_empty()).collect();
+        let suffix_segs: Vec<&str> = suffix_path.split('/').filter(|s| !s.is_empty()).collect();
+        let max_overlap = base_segs.len().min(suffix_segs.len());
+        let mut overlap = 0usize;
+        for k in (1..=max_overlap).rev() {
+            if base_segs[base_segs.len() - k..] == suffix_segs[..k] {
+                overlap = k;
+                break;
+            }
+        }
+        let mut combined: Vec<&str> = Vec::with_capacity(base_segs.len() + suffix_segs.len() - overlap);
+        combined.extend_from_slice(&base_segs);
+        combined.extend_from_slice(&suffix_segs[overlap..]);
+        let joined = combined.join("/");
+        if base_path.starts_with('/') {
+            format!("/{joined}")
+        } else {
+            joined
+        }
+    };
     if let Ok(mut parsed) = reqwest::Url::parse(trimmed_base) {
-        let base_path = parsed.path().trim_end_matches('/').to_string();
-        parsed.set_path(&format!("{base_path}/{suffix_path}"));
+        let base_path = parsed.path().to_string();
+        parsed.set_path(&normalize_suffix(&base_path));
         return ensure_alt_sse(parsed.as_str());
     }
-    let base_url = trimmed_base.trim_end_matches('/');
-    ensure_alt_sse(&format!("{base_url}/{suffix_path}?alt=sse"))
+    let next = normalize_suffix(trimmed_base);
+    ensure_alt_sse(&format!("{next}?alt=sse"))
 }
 
 /// Resolves and validates the endpoint URL for Google Generative AI or Google Vertex AI.
 pub fn try_resolve_google_endpoint(model: &Model) -> anyhow::Result<String> {
+    try_resolve_google_endpoint_for_auth(model, false)
+}
+
+fn try_resolve_google_endpoint_for_auth(
+    model: &Model,
+    is_vertex_api_key: bool,
+) -> anyhow::Result<String> {
     let trimmed_id = model.id.trim();
     if trimmed_id.is_empty() {
         anyhow::bail!("Google model ID must not be empty");
@@ -327,17 +399,24 @@ pub fn try_resolve_google_endpoint(model: &Model) -> anyhow::Result<String> {
             return ensure_alt_sse(trimmed_base);
         }
         if trimmed_base.is_empty() {
+            if is_vertex_api_key {
+                // Vertex AI Express Mode uses aiplatform.googleapis.com with an API key and no project ID.
+                return Ok(format!(
+                    "https://aiplatform.googleapis.com/v1/publishers/google/models/{encoded_model}:streamGenerateContent?alt=sse"
+                ));
+            }
+            let project_opt = non_empty_env("GOOGLE_CLOUD_PROJECT")
+                .or_else(|| non_empty_env("GCLOUD_PROJECT"));
+
             let location = non_empty_env("GOOGLE_CLOUD_LOCATION")
                 .unwrap_or_else(|| "us-central1".to_string());
             validate_gcp_location(&location)?;
 
-            let project = non_empty_env("GOOGLE_CLOUD_PROJECT")
-                .or_else(|| non_empty_env("GCLOUD_PROJECT"))
-                .ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "Google Vertex AI project is not configured: set GOOGLE_CLOUD_PROJECT or GCLOUD_PROJECT"
-                    )
-                })?;
+            let project = project_opt.ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Google Vertex AI project is not configured: set GOOGLE_CLOUD_PROJECT or GCLOUD_PROJECT"
+                )
+            })?;
             validate_gcp_project(&project)?;
 
             let host = if location.eq_ignore_ascii_case("global") {
@@ -356,37 +435,65 @@ pub fn try_resolve_google_endpoint(model: &Model) -> anyhow::Result<String> {
                         h.eq_ignore_ascii_case("aiplatform.googleapis.com")
                             || h.to_ascii_lowercase().ends_with("-aiplatform.googleapis.com")
                     })
-                    && !parsed.path().contains("/projects/");
+                    && !parsed.path().contains("/projects/")
+                    && !parsed.path().contains("/publishers/");
                 if is_vertex_root {
                     if !matches!(parsed.scheme(), "http" | "https") {
                         anyhow::bail!("Unsupported scheme '{}' in Google endpoint URL", parsed.scheme());
                     }
                     let host_lower = parsed.host_str().unwrap_or_default().to_ascii_lowercase();
-                    let host_location = if host_lower == "aiplatform.googleapis.com" {
-                        Some("global".to_string())
-                    } else {
-                        host_lower
-                            .strip_suffix("-aiplatform.googleapis.com")
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_string)
-                    };
-                    let location = host_location
-                        .or_else(|| non_empty_env("GOOGLE_CLOUD_LOCATION"))
-                        .unwrap_or_else(|| "us-central1".to_string());
-                    validate_gcp_location(&location)?;
-                    let project = non_empty_env("GOOGLE_CLOUD_PROJECT")
-                        .or_else(|| non_empty_env("GCLOUD_PROJECT"))
-                        .ok_or_else(|| {
-                            anyhow::anyhow!(
-                                "Google Vertex AI project is not configured: set GOOGLE_CLOUD_PROJECT or GCLOUD_PROJECT"
-                            )
-                        })?;
-                    validate_gcp_project(&project)?;
                     let base_path = parsed.path().trim_end_matches('/');
-                    let ver_path = if base_path.is_empty() { "/v1" } else { base_path };
-                    parsed.set_path(&format!(
-                        "{ver_path}/projects/{project}/locations/{location}/publishers/google/models/{encoded_model}:streamGenerateContent"
-                    ));
+                    let ver_path = if base_path.is_empty() {
+                        "/v1".to_string()
+                    } else {
+                        base_path.to_string()
+                    };
+                    if is_vertex_api_key {
+                        if host_lower != "aiplatform.googleapis.com" {
+                            parsed
+                                .set_host(Some("aiplatform.googleapis.com"))
+                                .map_err(|e| anyhow::anyhow!("Invalid Vertex Express host: {e}"))?;
+                        }
+                        parsed.set_path(&format!(
+                            "{ver_path}/publishers/google/models/{encoded_model}:streamGenerateContent"
+                        ));
+                    } else {
+                        let host_location = if host_lower == "aiplatform.googleapis.com" {
+                            Some("global".to_string())
+                        } else {
+                            host_lower
+                                .strip_suffix("-aiplatform.googleapis.com")
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string)
+                        };
+                        let location = if host_lower == "aiplatform.googleapis.com" {
+                            non_empty_env("GOOGLE_CLOUD_LOCATION").unwrap_or_else(|| "global".to_string())
+                        } else {
+                            host_location
+                                .or_else(|| non_empty_env("GOOGLE_CLOUD_LOCATION"))
+                                .unwrap_or_else(|| "us-central1".to_string())
+                        };
+                        validate_gcp_location(&location)?;
+                        let project_opt = non_empty_env("GOOGLE_CLOUD_PROJECT")
+                            .or_else(|| non_empty_env("GCLOUD_PROJECT"));
+                        if let Some(project) = project_opt {
+                            validate_gcp_project(&project)?;
+                            if host_lower == "aiplatform.googleapis.com"
+                                && !location.eq_ignore_ascii_case("global")
+                            {
+                                parsed
+                                    .set_host(Some(&format!("{location}-aiplatform.googleapis.com")))
+                                    .map_err(|e| anyhow::anyhow!("Invalid Vertex regional host: {e}"))?;
+                            }
+                            parsed.set_path(&format!(
+                                "{ver_path}/projects/{project}/locations/{location}/publishers/google/models/{encoded_model}:streamGenerateContent"
+                            ));
+                        } else {
+                            anyhow::bail!(
+                                "Google Vertex AI project is not configured: set GOOGLE_CLOUD_PROJECT or GCLOUD_PROJECT"
+                            );
+                        }
+                    }
                     return ensure_alt_sse(parsed.as_str());
                 }
             }
@@ -440,100 +547,22 @@ fn normalize_google_tool_call_id(id: &str, model: &Model) -> String {
     crate::transform_messages::sanitize_and_cap_tool_call_id(id, 64)
 }
 
-/// Resolves local `#/$defs/...` and `#/definitions/...` JSON Schema references and strips keywords Gemini rejects.
-fn gemini_tool_parameters(value: &serde_json::Value, is_property_map: bool) -> serde_json::Value {
-    fn collect_defs(
-        root: &serde_json::Value,
-    ) -> std::collections::HashMap<String, &serde_json::Value> {
-        let mut defs = std::collections::HashMap::new();
-        for (bucket, prefix) in [("$defs", "#/$defs/"), ("definitions", "#/definitions/")] {
-            if let Some(obj) = root.get(bucket).and_then(|v| v.as_object()) {
-                for (k, v) in obj {
-                    defs.insert(format!("{prefix}{k}"), v);
-                }
+fn ensure_object_schema(schema: &serde_json::Value) -> serde_json::Value {
+    match schema {
+        serde_json::Value::Object(map) => {
+            let mut out = map.clone();
+            out.remove("$schema");
+            if !out.contains_key("type")
+                && !out.contains_key("anyOf")
+                && !out.contains_key("oneOf")
+                && !out.contains_key("allOf")
+            {
+                out.insert("type".to_string(), serde_json::json!("object"));
             }
+            serde_json::Value::Object(out)
         }
-        defs
+        _ => serde_json::json!({ "type": "object" }),
     }
-
-    fn clean_inner(
-        value: &serde_json::Value,
-        is_property_map: bool,
-        defs: &std::collections::HashMap<String, &serde_json::Value>,
-        depth: usize,
-        active_refs: &mut std::collections::HashSet<String>,
-    ) -> serde_json::Value {
-        match value {
-            serde_json::Value::Object(map) => {
-                if !is_property_map {
-                    if let Some(ref_target) = map.get("$ref").and_then(|v| v.as_str()) {
-                        if depth < 8
-                            && defs.contains_key(ref_target)
-                            && active_refs.insert(ref_target.to_string())
-                        {
-                            let mut merged = match defs.get(ref_target).copied() {
-                                Some(serde_json::Value::Object(def_map)) => def_map.clone(),
-                                _ => serde_json::Map::new(),
-                            };
-                            for (k, v) in map {
-                                if k != "$ref" {
-                                    merged.insert(k.clone(), v.clone());
-                                }
-                            }
-                            let cleaned = clean_inner(
-                                &serde_json::Value::Object(merged),
-                                false,
-                                defs,
-                                depth + 1,
-                                active_refs,
-                            );
-                            active_refs.remove(ref_target);
-                            return cleaned;
-                        }
-                    }
-                }
-                let mut out = serde_json::Map::new();
-                for (k, v) in map {
-                    if !is_property_map
-                        && matches!(
-                            k.as_str(),
-                            "$schema"
-                                | "additionalProperties"
-                                | "default"
-                                | "$defs"
-                                | "definitions"
-                                | "patternProperties"
-                                | "const"
-                                | "$id"
-                                | "$ref"
-                        )
-                    {
-                        continue;
-                    }
-                    let child_is_property_map = !is_property_map && k == "properties";
-                    out.insert(
-                        k.clone(),
-                        clean_inner(v, child_is_property_map, defs, depth + 1, active_refs),
-                    );
-                }
-                serde_json::Value::Object(out)
-            }
-            serde_json::Value::Array(arr) => serde_json::Value::Array(
-                arr.iter()
-                    .map(|v| clean_inner(v, false, defs, depth + 1, active_refs))
-                    .collect(),
-            ),
-            other => other.clone(),
-        }
-    }
-
-    let defs = if !is_property_map {
-        collect_defs(value)
-    } else {
-        std::collections::HashMap::new()
-    };
-    let mut active_refs = std::collections::HashSet::new();
-    clean_inner(value, is_property_map, &defs, 0, &mut active_refs)
 }
 
 fn push_google_turn(
@@ -609,7 +638,7 @@ pub fn build_google_request(
 
     let mut system_text = String::new();
     let mut push_sys = |s: &str| {
-        if !s.is_empty() {
+        if !s.trim().is_empty() {
             if !system_text.is_empty() {
                 system_text.push_str("\n\n");
             }
@@ -628,8 +657,11 @@ pub fn build_google_request(
 
     let mut contents: Vec<serde_json::Value> = Vec::new();
     let mut has_seen_non_system = false;
+    let is_gemini_3_plus = get_gemini_major_version(&model.id).is_some_and(|v| v >= 3);
 
-    for msg in &transformed_messages {
+    let mut i = 0;
+    while i < transformed_messages.len() {
+        let msg = &transformed_messages[i];
         if !matches!(msg, Message::System(_)) {
             has_seen_non_system = true;
         }
@@ -647,34 +679,48 @@ pub fn build_google_request(
                         );
                     }
                 }
+                i += 1;
             }
             Message::User(u) => {
-                let parts: Vec<serde_json::Value> = match &u.content {
+                let mut parts: Vec<serde_json::Value> = match &u.content {
                     UserContent::Text(text) => {
-                        vec![serde_json::json!({ "text": sanitize_surrogates_cow(text) })]
+                        let sanitized = sanitize_surrogates_cow(text);
+                        if sanitized.trim().is_empty() {
+                            Vec::new()
+                        } else {
+                            vec![serde_json::json!({ "text": sanitized })]
+                        }
                     }
                     UserContent::Blocks(blocks) => blocks
                         .iter()
-                        .map(|b| match b {
+                        .filter_map(|b| match b {
                             UserContentBlock::Text(tc) => {
-                                serde_json::json!({ "text": sanitize_surrogates_cow(&tc.text) })
+                                let sanitized = sanitize_surrogates_cow(&tc.text);
+                                if sanitized.trim().is_empty() {
+                                    None
+                                } else {
+                                    Some(serde_json::json!({ "text": sanitized }))
+                                }
                             }
-                            UserContentBlock::Image(img) => {
-                                serde_json::json!({
-                                    "inlineData": {
-                                        "mimeType": img.mime_type,
-                                        "data": img.data,
-                                    }
-                                })
-                            }
+                            UserContentBlock::Image(img) => Some(serde_json::json!({
+                                "inlineData": {
+                                    "mimeType": img.mime_type,
+                                    "data": img.data,
+                                }
+                            })),
                         })
                         .collect(),
                 };
+                if parts.is_empty() {
+                    parts.push(serde_json::json!({ "text": "<empty>" }));
+                }
                 // Merge consecutive user turns (e.g. steering after tool results).
                 push_google_turn(&mut contents, "user", parts);
+                i += 1;
             }
             Message::Assistant(a) => {
-                let is_same_model = a.provider == model.provider && a.model == model.id;
+                let is_same_model =
+                    a.provider.eq_ignore_ascii_case(&model.provider) && a.model == model.id;
                 let mut parts: Vec<serde_json::Value> = Vec::new();
                 for block in &a.content {
                     match block {
@@ -725,58 +771,102 @@ pub fn build_google_request(
                             }
                             let mut p = serde_json::Map::new();
                             p.insert("functionCall".to_string(), serde_json::Value::Object(fc));
-                            if is_same_model {
-                                if let Some(sig) = &tc.thought_signature {
-                                    p.insert("thoughtSignature".to_string(), serde_json::json!(sig));
-                                }
+                            let effective_sig = if is_same_model {
+                                tc.thought_signature
+                                    .as_deref()
+                                    .filter(|s| !s.is_empty())
+                            } else {
+                                None
+                            };
+                            if let Some(sig) = effective_sig {
+                                p.insert("thoughtSignature".to_string(), serde_json::json!(sig));
+                            } else if is_gemini_3_plus {
+                                // Gemini 3+ rejects history functionCall parts without a thoughtSignature.
+                                p.insert(
+                                    "thoughtSignature".to_string(),
+                                    serde_json::json!("skip_thought_signature_validator"),
+                                );
                             }
                             parts.push(serde_json::Value::Object(p));
                         }
                     }
                 }
                 push_google_turn(&mut contents, "model", parts);
+                i += 1;
             }
-            Message::ToolResult(tr) => {
-                let mut text = String::new();
-                let mut has_text = false;
-                for b in &tr.content {
-                    if let ToolResultContentBlock::Text(tc) = b {
-                        if has_text {
-                            text.push('\n');
-                        }
-                        text.push_str(&sanitize_surrogates_cow(&tc.text));
-                        has_text = true;
-                    }
-                }
-
-                let response_obj = if tr.is_error {
-                    serde_json::json!({ "error": text })
-                } else {
-                    serde_json::json!({ "result": text })
-                };
-
-                let mut fr = serde_json::Map::new();
-                fr.insert("name".to_string(), serde_json::json!(tr.tool_name));
-                fr.insert("response".to_string(), response_obj);
-                if requires_tool_call_id(&model.id) && !tr.tool_call_id.is_empty() {
-                    fr.insert("id".to_string(), serde_json::json!(tr.tool_call_id));
-                }
-
-                let mut parts = vec![serde_json::json!({ "functionResponse": fr })];
-                for block in &tr.content {
-                    if let ToolResultContentBlock::Image(img) = block {
-                        parts.push(serde_json::json!({
-                            "inlineData": {
-                                "mimeType": img.mime_type,
-                                "data": img.data,
+            Message::ToolResult(_) => {
+                // Keep all functionResponse parts contiguous before any inlineData image parts.
+                let mut response_parts: Vec<serde_json::Value> = Vec::new();
+                let mut image_parts: Vec<serde_json::Value> = Vec::new();
+                let mut j = i;
+                while j < transformed_messages.len() {
+                    let Message::ToolResult(tr) = &transformed_messages[j] else {
+                        break;
+                    };
+                    let mut text = String::new();
+                    let mut has_text = false;
+                    for b in &tr.content {
+                        if let ToolResultContentBlock::Text(tc) = b {
+                            if has_text {
+                                text.push('\n');
                             }
-                        }));
+                            text.push_str(&sanitize_surrogates_cow(&tc.text));
+                            has_text = true;
+                        }
                     }
-                }
 
-                push_google_turn(&mut contents, "user", parts);
+                    let response_obj = if tr.is_error {
+                        serde_json::json!({ "error": text })
+                    } else {
+                        serde_json::json!({ "result": text })
+                    };
+
+                    let mut fr = serde_json::Map::new();
+                    fr.insert("name".to_string(), serde_json::json!(tr.tool_name));
+                    fr.insert("response".to_string(), response_obj);
+                    if requires_tool_call_id(&model.id) && !tr.tool_call_id.is_empty() {
+                        fr.insert("id".to_string(), serde_json::json!(tr.tool_call_id));
+                    }
+                    response_parts.push(serde_json::json!({ "functionResponse": fr }));
+
+                    for block in &tr.content {
+                        if let ToolResultContentBlock::Image(img) = block {
+                            image_parts.push(serde_json::json!({
+                                "inlineData": {
+                                    "mimeType": img.mime_type,
+                                    "data": img.data,
+                                }
+                            }));
+                        }
+                    }
+                    j += 1;
+                }
+                i = j;
+                response_parts.extend(image_parts);
+                push_google_turn(&mut contents, "user", response_parts);
             }
         }
+    }
+
+    if contents.is_empty() {
+        push_google_turn(
+            &mut contents,
+            "user",
+            vec![serde_json::json!({ "text": "<empty>" })],
+        );
+    } else if contents
+        .first()
+        .and_then(|m| m.get("role"))
+        .and_then(|r| r.as_str())
+        == Some("model")
+    {
+        contents.insert(
+            0,
+            serde_json::json!({
+                "role": "user",
+                "parts": [{ "text": "<empty>" }],
+            }),
+        );
     }
 
     let mut req_map = serde_json::Map::new();
@@ -800,7 +890,7 @@ pub fn build_google_request(
                     serde_json::json!({
                         "name": t.name,
                         "description": t.description,
-                        "parameters": gemini_tool_parameters(&t.parameters, false),
+                        "parametersJsonSchema": ensure_object_schema(&t.parameters),
                     })
                 })
                 .collect();
@@ -808,13 +898,46 @@ pub fn build_google_request(
                 "tools".to_string(),
                 serde_json::json!([{ "functionDeclarations": decls }]),
             );
+            match options.tool_choice {
+                Some(ToolChoice::None) => {
+                    req_map.insert(
+                        "toolConfig".to_string(),
+                        serde_json::json!({ "functionCallingConfig": { "mode": "NONE" } }),
+                    );
+                }
+                Some(ToolChoice::Required) => {
+                    req_map.insert(
+                        "toolConfig".to_string(),
+                        serde_json::json!({ "functionCallingConfig": { "mode": "ANY" } }),
+                    );
+                }
+                Some(ToolChoice::Tool(ref name)) => {
+                    req_map.insert(
+                        "toolConfig".to_string(),
+                        serde_json::json!({
+                            "functionCallingConfig": {
+                                "mode": "ANY",
+                                "allowedFunctionNames": [name],
+                            }
+                        }),
+                    );
+                }
+                Some(ToolChoice::Auto) | None => {}
+            }
         }
     }
 
+    let supports_temperature = model
+        .compat
+        .as_ref()
+        .and_then(|c| c.supports_temperature)
+        .unwrap_or(true);
     let mut gen_config = serde_json::Map::new();
-    if let Some(temp) = options.temperature {
-        if !crate::model_discovery::gemini_ignores_sampling_params(&model.id) {
-            gen_config.insert("temperature".to_string(), serde_json::json!(temp));
+    if supports_temperature {
+        if let Some(temp) = options.temperature {
+            if !crate::model_discovery::gemini_ignores_sampling_params(&model.id) {
+                gen_config.insert("temperature".to_string(), serde_json::json!(temp));
+            }
         }
     }
     if let Some(max_tokens) = options.max_tokens {
@@ -827,20 +950,22 @@ pub fn build_google_request(
             // Gemini 2.5 Flash / Flash-Lite disable thinking via thinkingBudget: 0.
             // Gemini 3+ Flash/Lite cannot truly turn off thinking; map Off to nearest-off MINIMAL
             // when supported, and omit thinkingConfig on models where minimal is unsupported.
-            if profile.can_disable {
+            if uses_thinking_level {
+                if profile.levels.contains(&ThinkingLevel::Minimal) {
+                    gen_config.insert(
+                        "thinkingConfig".to_string(),
+                        serde_json::json!({ "thinkingLevel": "MINIMAL" }),
+                    );
+                }
+            } else if profile.can_disable {
                 gen_config.insert(
                     "thinkingConfig".to_string(),
                     serde_json::json!({ "thinkingBudget": 0 }),
                 );
-            } else if uses_thinking_level && profile.levels.contains(&ThinkingLevel::Minimal) {
-                gen_config.insert(
-                    "thinkingConfig".to_string(),
-                    serde_json::json!({ "thinkingLevel": "MINIMAL" }),
-                );
             }
         } else {
             let mut thinking_config = serde_json::Map::new();
-            thinking_config.insert("includeThoughts".to_string(), serde_json::json!(true));
+            let mut disabled_via_zero_budget = false;
             if uses_thinking_level {
                 if let Some(requested) = options.reasoning {
                     let mapped = resolve_gemini_thinking_level(requested, &profile);
@@ -851,27 +976,61 @@ pub fn build_google_request(
                 }
             } else {
                 let bare = crate::model_discovery::bare_gemini_id(&model.id);
-                let max_budget = if bare.starts_with("gemini-2.5-flash") {
+                let max_budget: u64 = if bare.starts_with("gemini-2.5-flash") {
                     24_576
                 } else {
                     32_768
                 };
-                let mut budget = match options.reasoning {
-                    Some(ThinkingLevel::Minimal) => 128,
-                    Some(ThinkingLevel::Low) => 2048,
-                    Some(ThinkingLevel::Medium) => 8192,
-                    Some(ThinkingLevel::High)
-                    | Some(ThinkingLevel::Xhigh)
-                    | Some(ThinkingLevel::Max) => max_budget,
-                    _ => -1,
+                let custom_u64 = options.thinking_budget_tokens.or_else(|| {
+                    let budgets = options.thinking_budgets.as_ref()?;
+                    match options.reasoning? {
+                        ThinkingLevel::Minimal => budgets.minimal,
+                        ThinkingLevel::Low => budgets.low,
+                        ThinkingLevel::Medium => budgets.medium,
+                        ThinkingLevel::High => budgets.high,
+                        ThinkingLevel::Xhigh => budgets.xhigh.or(budgets.high),
+                        ThinkingLevel::Max => budgets.max.or(budgets.xhigh).or(budgets.high),
+                        ThinkingLevel::Off => None,
+                    }
+                });
+                let budget_opt: Option<u64> = if let Some(raw) = custom_u64 {
+                    let mut clamped = raw.min(max_budget);
+                    if !profile.can_disable {
+                        clamped = clamped.max(128);
+                    } else if bare.starts_with("gemini-2.5-flash-lite") && clamped > 0 {
+                        clamped = clamped.max(512);
+                    }
+                    Some(clamped)
+                } else {
+                    let default_val = match options.reasoning {
+                        Some(ThinkingLevel::Minimal) => Some(128u64),
+                        Some(ThinkingLevel::Low) => Some(2048),
+                        Some(ThinkingLevel::Medium) => Some(8192),
+                        Some(ThinkingLevel::High)
+                        | Some(ThinkingLevel::Xhigh)
+                        | Some(ThinkingLevel::Max) => Some(max_budget),
+                        _ => None,
+                    };
+                    default_val.map(|b| {
+                        let mut adjusted = b.min(max_budget);
+                        if !profile.can_disable {
+                            adjusted = adjusted.max(128);
+                        } else if bare.starts_with("gemini-2.5-flash-lite") && adjusted > 0 {
+                            adjusted = adjusted.max(512);
+                        }
+                        adjusted
+                    })
                 };
-                if bare.starts_with("gemini-2.5-flash-lite") && budget > 0 {
-                    budget = budget.max(512);
-                }
-                if budget >= 0 {
+                if let Some(budget) = budget_opt {
+                    if budget == 0 {
+                        disabled_via_zero_budget = true;
+                    }
                     thinking_config
                         .insert("thinkingBudget".to_string(), serde_json::json!(budget));
                 }
+            }
+            if !disabled_via_zero_budget {
+                thinking_config.insert("includeThoughts".to_string(), serde_json::json!(true));
             }
             gen_config.insert(
                 "thinkingConfig".to_string(),
@@ -900,6 +1059,9 @@ pub struct GoogleStreamState {
     active_thinking_index: Option<usize>,
     active_text_index: Option<usize>,
     tool_call_counter: usize,
+    raw_prompt_tokens: Option<u64>,
+    last_candidates_tokens: u64,
+    last_thoughts_tokens: u64,
     secrets: Vec<String>,
 }
 
@@ -915,6 +1077,9 @@ impl GoogleStreamState {
             active_thinking_index: None,
             active_text_index: None,
             tool_call_counter: 0,
+            raw_prompt_tokens: None,
+            last_candidates_tokens: 0,
+            last_thoughts_tokens: 0,
             secrets: Vec::new(),
         }
     }
@@ -1002,40 +1167,47 @@ impl GoogleStreamState {
         }
 
         if let Some(usage) = json.get("usageMetadata").filter(|u| u.is_object()) {
-            let prompt = usage
-                .get("promptTokenCount")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0);
-            let candidates = usage
-                .get("candidatesTokenCount")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0);
-            let thoughts = usage
-                .get("thoughtsTokenCount")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0);
-            let cached = usage
-                .get("cachedContentTokenCount")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0);
-            let total = usage
-                .get("totalTokenCount")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0);
+            let prompt_opt = usage.get("promptTokenCount").and_then(|v| v.as_u64());
+            let candidates_opt = usage.get("candidatesTokenCount").and_then(|v| v.as_u64());
+            let thoughts_opt = usage.get("thoughtsTokenCount").and_then(|v| v.as_u64());
+            let cached_opt = usage.get("cachedContentTokenCount").and_then(|v| v.as_u64());
+            let total_opt = usage.get("totalTokenCount").and_then(|v| v.as_u64());
 
-            self.output.usage.input = prompt.saturating_sub(cached);
-            self.output.usage.output = candidates.saturating_add(thoughts);
-            self.output.usage.cache_read = cached;
+            if let Some(cached) = cached_opt {
+                self.output.usage.cache_read = cached;
+            }
+            if let Some(prompt) = prompt_opt {
+                self.raw_prompt_tokens = Some(prompt);
+            }
+            if let Some(raw_prompt) = self.raw_prompt_tokens {
+                self.output.usage.input = raw_prompt.saturating_sub(self.output.usage.cache_read);
+            }
+            if let Some(candidates) = candidates_opt {
+                self.last_candidates_tokens = candidates;
+            }
+            if let Some(thoughts) = thoughts_opt {
+                self.last_thoughts_tokens = thoughts;
+            }
+            if candidates_opt.is_some() || thoughts_opt.is_some() {
+                self.output.usage.output = self
+                    .last_candidates_tokens
+                    .saturating_add(self.last_thoughts_tokens);
+            }
             self.output.usage.cache_write = 0;
-            self.output.usage.total_tokens = if total > 0 {
-                total
-            } else {
-                self.output
+            if let Some(total) = total_opt.filter(|&t| t > 0) {
+                self.output.usage.total_tokens = total;
+            } else if prompt_opt.is_some()
+                || candidates_opt.is_some()
+                || thoughts_opt.is_some()
+                || cached_opt.is_some()
+            {
+                self.output.usage.total_tokens = self
+                    .output
                     .usage
                     .input
                     .saturating_add(self.output.usage.output)
-                    .saturating_add(cached)
-            };
+                    .saturating_add(self.output.usage.cache_read);
+            }
             self.output.usage.calculate_cost(&self.model.cost);
         }
 
@@ -1060,17 +1232,15 @@ impl GoogleStreamState {
 
         if let Some(candidate) = json.get("candidates").and_then(|c| c.get(0)) {
             if let Some(finish_reason) = candidate.get("finishReason").and_then(|r| r.as_str()) {
-                if !finish_reason.is_empty() {
+                if !finish_reason.is_empty() && finish_reason != "FINISH_REASON_UNSPECIFIED" {
                     self.received_terminal = true;
-                    if !matches!(
-                        self.output.stop_reason,
-                        StopReason::Error | StopReason::Aborted
-                    ) {
+                    if !self.output.stop_reason.is_terminal_failure() {
                         self.output.stop_reason = match finish_reason {
                             "STOP" => StopReason::Stop,
                             "MAX_TOKENS" => StopReason::Length,
                             "SAFETY"
                             | "RECITATION"
+                            | "LANGUAGE"
                             | "BLOCKLIST"
                             | "PROHIBITED_CONTENT"
                             | "SPII"
@@ -1081,8 +1251,15 @@ impl GoogleStreamState {
                             | "IMAGE_PROHIBITED_CONTENT"
                             | "MISSING_THOUGHT_SIGNATURE"
                             | "MALFORMED_RESPONSE" => {
-                                self.output.error_message =
-                                    Some(format!("Provider finishReason: {finish_reason}"));
+                                let detail = candidate
+                                    .get("finishMessage")
+                                    .and_then(|m| m.as_str())
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty());
+                                self.output.error_message = Some(match detail {
+                                    Some(msg) => format!("Provider finishReason: {finish_reason} ({msg})"),
+                                    None => format!("Provider finishReason: {finish_reason}"),
+                                });
                                 StopReason::Error
                             }
                             _ => StopReason::Stop,
@@ -1264,11 +1441,17 @@ impl GoogleStreamState {
                                 id_str.to_string()
                             } else {
                                 self.tool_call_counter += 1;
-                                format!("{name}_{}_{}", now_ms(), self.tool_call_counter)
+                                crate::transform_messages::sanitize_and_cap_tool_call_id(
+                                    &format!("{name}_{}_{}", now_ms(), self.tool_call_counter),
+                                    64,
+                                )
                             }
                         } else {
                             self.tool_call_counter += 1;
-                            format!("{name}_{}_{}", now_ms(), self.tool_call_counter)
+                            crate::transform_messages::sanitize_and_cap_tool_call_id(
+                                &format!("{name}_{}_{}", now_ms(), self.tool_call_counter),
+                                64,
+                            )
                         };
 
                         let tool_call = ToolCall {
@@ -1292,13 +1475,40 @@ impl GoogleStreamState {
                             content_index,
                             delta: serde_json::to_string(&tool_call.arguments)
                                 .unwrap_or_else(|_| "{}".to_string()),
-                            partial: self.output.clone(),
+                            partial: self.output.metadata_clone(),
                         });
                         events.push(AssistantMessageEvent::ToolCallEnd {
                             content_index,
                             tool_call,
                             partial: self.output.clone(),
                         });
+                    } else if let Some(sig) = thought_sig {
+                        // Gemini can emit a trailing part containing only thoughtSignature.
+                        if let Some(idx) = self.active_thinking_index {
+                            if let Some(AssistantContentBlock::Thinking(tc)) =
+                                self.output.content.get_mut(idx)
+                            {
+                                tc.thinking_signature = Some(sig);
+                            }
+                        } else if let Some(idx) = self.active_text_index {
+                            if let Some(AssistantContentBlock::Text(tc)) =
+                                self.output.content.get_mut(idx)
+                            {
+                                tc.text_signature = Some(sig);
+                            }
+                        } else if let Some(last) = self.output.content.last_mut() {
+                            match last {
+                                AssistantContentBlock::Thinking(tc) => {
+                                    tc.thinking_signature = Some(sig);
+                                }
+                                AssistantContentBlock::Text(tc) => {
+                                    tc.text_signature = Some(sig);
+                                }
+                                AssistantContentBlock::ToolCall(tc) => {
+                                    tc.thought_signature = Some(sig);
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -1359,10 +1569,7 @@ impl GoogleStreamState {
 
         if !self.done {
             self.done = true;
-            if matches!(
-                self.output.stop_reason,
-                StopReason::Error | StopReason::Aborted
-            ) {
+            if self.output.stop_reason.is_terminal_failure() {
                 events.push(AssistantMessageEvent::Error {
                     reason: self.output.stop_reason,
                     error: self.output.clone(),
@@ -1805,7 +2012,11 @@ mod tests {
         let fc = &parts[0]["functionCall"];
         assert_eq!(fc["name"], "calculator");
         assert_eq!(fc["id"], "call_abc123_item_xyz789");
-        assert!(parts[0].get("thoughtSignature").is_none(), "foreign thought_signature must be stripped");
+        assert_eq!(
+            parts[0].get("thoughtSignature").and_then(|v| v.as_str()),
+            Some("skip_thought_signature_validator"),
+            "Gemini 3+ must replace missing/foreign thought_signature with validator sentinel"
+        );
 
         let user_msg = &contents[2];
         assert_eq!(user_msg["role"], "user");
@@ -1922,7 +2133,8 @@ mod tests {
             })
             .expect("ToolCallDelta emitted");
         assert_eq!(delta.0, 1);
-        assert_eq!(delta.1.content.len(), 2);
+        assert!(delta.1.content.is_empty());
+        assert_eq!(state.output.content.len(), 2);
 
         let final_msg = state.finish_into(&mut events);
         assert_eq!(final_msg.stop_reason, StopReason::ToolUse);
@@ -2512,19 +2724,45 @@ mod tests {
         let req2 = rx.recv().await.unwrap().to_ascii_lowercase();
         assert!(req2.contains("authorization: bearer ya29.oauth-token"), "{req2}");
 
-        // Schema ref resolution + forbidden keywords
+        // Full JSON Schema preserved via parametersJsonSchema
         let schema = serde_json::json!({
             "type": "object",
             "$defs": { "Leaf": { "type": "string", "const": "x", "$id": "leaf" } },
-            "properties": { "a": { "$ref": "#/$defs/Leaf" }, "b": { "$ref": "#/$defs/Missing" } },
-            "patternProperties": { "^x_": { "type": "string" } }
+            "properties": { "a": { "$ref": "#/$defs/Leaf" }, "b": { "type": "string" } },
+            "additionalProperties": false
         });
-        let clean = gemini_tool_parameters(&schema, false);
-        assert_eq!(clean["properties"]["a"]["type"], "string");
-        assert!(clean["properties"]["a"].get("$ref").is_none());
-        assert!(clean["properties"]["a"].get("const").is_none());
-        assert!(clean["properties"]["b"].get("$ref").is_none());
-        assert!(clean.get("patternProperties").is_none());
+        let req_schema = build_google_request(
+            &vertex,
+            &Context {
+                system_prompt: None,
+                messages: vec![Message::User(UserMessage {
+                    content: UserContent::Text("hi".to_string()),
+                    timestamp: 1,
+                })],
+                tools: Some(vec![ToolDefinition {
+                    name: "t".to_string(),
+                    description: "d".to_string(),
+                    parameters: schema.clone(),
+                }]),
+            },
+            &StreamOptions {
+                tool_choice: Some(ToolChoice::Tool("t".to_string())),
+                ..Default::default()
+            },
+        );
+        let emitted_schema = &req_schema["tools"][0]["functionDeclarations"][0]["parametersJsonSchema"];
+        assert!(req_schema["tools"][0]["functionDeclarations"][0]
+            .get("parameters")
+            .is_none());
+        assert_eq!(emitted_schema, &schema);
+        assert_eq!(
+            req_schema["toolConfig"]["functionCallingConfig"]["mode"],
+            "ANY"
+        );
+        assert_eq!(
+            req_schema["toolConfig"]["functionCallingConfig"]["allowedFunctionNames"],
+            serde_json::json!(["t"])
+        );
 
         // Malformed SSE JSON surfaces error; flash-lite floors non-zero budget at 512; "." invalid project
         let mut state = GoogleStreamState::new(&vertex);
@@ -2546,5 +2784,175 @@ mod tests {
             req_lite["generationConfig"]["thinkingConfig"]["thinkingBudget"],
             512
         );
+    }
+
+    #[test]
+    fn batch2_google_vertex_express_location_schema_tool_choice_and_stream() {
+        let _lock = GOOGLE_ENV_MUTEX.lock().unwrap();
+        let _g_proj = EnvGuard::set("GOOGLE_CLOUD_PROJECT", None);
+        let _g_gcloud = EnvGuard::set("GCLOUD_PROJECT", None);
+        let _g_loc = EnvGuard::set("GOOGLE_CLOUD_LOCATION", Some("europe-west4"));
+
+        let mut vertex = Model {
+            id: "gemini-2.5-flash".to_string(),
+            name: "Gemini 2.5 Flash".to_string(),
+            api: "google-vertex".to_string(),
+            provider: "google-vertex".to_string(),
+            reasoning: true,
+            ..Default::default()
+        };
+        let express_url = try_resolve_google_endpoint_for_auth(&vertex, true).unwrap();
+        assert_eq!(
+            express_url,
+            "https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-2.5-flash:streamGenerateContent?alt=sse"
+        );
+
+        let _g_proj2 = EnvGuard::set("GOOGLE_CLOUD_PROJECT", Some("my-proj"));
+        vertex.base_url = "https://aiplatform.googleapis.com".to_string();
+        let regional_url = try_resolve_google_endpoint(&vertex).unwrap();
+        assert_eq!(
+            regional_url,
+            "https://europe-west4-aiplatform.googleapis.com/v1/projects/my-proj/locations/europe-west4/publishers/google/models/gemini-2.5-flash:streamGenerateContent?alt=sse"
+        );
+
+        let _g_proj_none = EnvGuard::set("GOOGLE_CLOUD_PROJECT", None);
+        vertex.base_url = "https://us-central1-aiplatform.googleapis.com".to_string();
+        assert_eq!(
+            try_resolve_google_endpoint_for_auth(&vertex, true).unwrap(),
+            "https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-2.5-flash:streamGenerateContent?alt=sse"
+        );
+
+        let deep_schema = serde_json::json!({
+            "type": "object",
+            "$defs": { "Leaf": { "const": "fixed" }, "IntConst": { "const": 7 } },
+            "properties": {
+                "a": { "type": ["string", "null"] },
+                "empty_obj": { "type": "object", "properties": {} },
+                "nested": { "type": "object", "properties": { "x": { "$ref": "#/$defs/Leaf" }, "y": { "$ref": "#/$defs/IntConst" } } }
+            },
+            "additionalProperties": false
+        });
+        let req_req = build_google_request(
+            &vertex,
+            &Context {
+                system_prompt: None,
+                messages: vec![Message::User(UserMessage {
+                    content: UserContent::Text("hi".to_string()),
+                    timestamp: 1,
+                })],
+                tools: Some(vec![ToolDefinition {
+                    name: "fn1".to_string(),
+                    description: "d".to_string(),
+                    parameters: deep_schema.clone(),
+                }]),
+            },
+            &StreamOptions {
+                tool_choice: Some(ToolChoice::Required),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            &req_req["tools"][0]["functionDeclarations"][0]["parametersJsonSchema"],
+            &deep_schema
+        );
+        assert_eq!(
+            req_req["toolConfig"]["functionCallingConfig"]["mode"],
+            "ANY"
+        );
+        assert!(req_req["toolConfig"]["functionCallingConfig"]
+            .get("allowedFunctionNames")
+            .is_none());
+
+        let ctx = Context {
+            system_prompt: None,
+            messages: vec![Message::User(UserMessage {
+                content: UserContent::Text("hi".to_string()),
+                timestamp: 1,
+            })],
+            tools: Some(vec![ToolDefinition {
+                name: "t".to_string(),
+                description: "d".to_string(),
+                parameters: deep_schema,
+            }]),
+        };
+        let req = build_google_request(
+            &vertex,
+            &ctx,
+            &StreamOptions {
+                tool_choice: Some(ToolChoice::None),
+                thinking_budget_tokens: Some(64_000),
+                reasoning: Some(ThinkingLevel::High),
+                ..Default::default()
+            },
+        );
+        assert_eq!(req["toolConfig"]["functionCallingConfig"]["mode"], "NONE");
+        assert_eq!(
+            req["generationConfig"]["thinkingConfig"]["thinkingBudget"],
+            24_576
+        );
+
+        let mut pro = vertex.clone();
+        pro.id = "gemini-2.5-pro".to_string();
+        let req_pro = build_google_request(
+            &pro,
+            &ctx,
+            &StreamOptions {
+                thinking_budget_tokens: Some(0),
+                reasoning: Some(ThinkingLevel::Low),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            req_pro["generationConfig"]["thinkingConfig"]["thinkingBudget"],
+            128
+        );
+
+        let mut st = GoogleStreamState::new(&vertex);
+        let mut ev = Vec::new();
+        st.process_chunk_into(
+            &serde_json::json!({
+                "candidates": [{
+                    "finishReason": "FINISH_REASON_UNSPECIFIED",
+                    "content": { "parts": [{ "text": "hello" }, { "thoughtSignature": "tail_sig" }] }
+                }]
+            })
+            .to_string(),
+            &mut ev,
+        );
+        assert!(!st.received_terminal);
+        match &st.output.content[0] {
+            AssistantContentBlock::Text(t) => assert_eq!(t.text_signature.as_deref(), Some("tail_sig")),
+            other => panic!("expected Text block, got {other:?}"),
+        }
+
+        // Duplicate suffix segments (/models and /publishers/google/models) are deduplicated
+        let mut genai_models_base = test_gemini_model();
+        genai_models_base.base_url = "https://generativelanguage.googleapis.com/v1beta/models".to_string();
+        assert_eq!(
+            try_resolve_google_endpoint(&genai_models_base).unwrap(),
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse"
+        );
+        let mut vertex_pub_base = vertex.clone();
+        vertex_pub_base.base_url =
+            "https://aiplatform.googleapis.com/v1/publishers/google/models".to_string();
+        assert_eq!(
+            try_resolve_google_endpoint(&vertex_pub_base).unwrap(),
+            "https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-2.5-flash:streamGenerateContent?alt=sse"
+        );
+
+        // Partial usageMetadata preserves prior thoughtsTokenCount and recalculates input on late cache_read
+        let mut st_u = GoogleStreamState::new(&vertex);
+        let mut ev_u = Vec::new();
+        st_u.process_chunk_into(
+            &serde_json::json!({"usageMetadata":{"promptTokenCount":100,"thoughtsTokenCount":500}}).to_string(),
+            &mut ev_u,
+        );
+        st_u.process_chunk_into(
+            &serde_json::json!({"usageMetadata":{"candidatesTokenCount":120,"cachedContentTokenCount":40}}).to_string(),
+            &mut ev_u,
+        );
+        assert_eq!(st_u.output.usage.input, 60);
+        assert_eq!(st_u.output.usage.output, 620);
+        assert_eq!(st_u.output.usage.cache_read, 40);
     }
 }

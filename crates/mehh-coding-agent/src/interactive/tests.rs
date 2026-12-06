@@ -752,6 +752,7 @@ fn test_selector_filter_narrows_items_and_backspace_restores() {
         ),
         settings_list: None,
     };
+    assert!(!update_selector_filter(&mut sel, "backspace"));
     for ch in ["b", "e", "t"] {
         assert!(update_selector_filter(&mut sel, ch));
     }
@@ -2222,9 +2223,9 @@ async fn test_slash_command_settings_opens_selector_and_cycles_values() {
     apply_setting_cycle("default_thinking_level", &mut session, &mut state).unwrap();
     assert_eq!(
         session.settings.default_thinking_level,
-        Some(ThinkingLevel::Low)
+        Some(ThinkingLevel::Minimal)
     );
-    assert_eq!(session.thinking_level(), Some(ThinkingLevel::Low));
+    assert_eq!(session.thinking_level(), Some(ThinkingLevel::Minimal));
 
     persist_settings(
         &session.settings,
@@ -3721,7 +3722,7 @@ async fn test_model_hides_unconnected_providers_and_opens_connect_when_empty() {
     let settings_file = dir.path().join("settings.json");
 
     let reg = crate::models_config::ModelRegistry::builtin_only();
-    let claude = reg.resolve("anthropic", Some("claude-sonnet-4-5")).unwrap();
+    let claude = reg.resolve("anthropic", Some("claude-sonnet-5-5")).unwrap();
     let mut session = AgentSession::new_with_trust(
         ws.clone(),
         claude,
@@ -3928,13 +3929,13 @@ async fn test_model_switch_wires_thinking_and_persists_default_model() {
 
     assert_eq!(session.thinking_level(), None);
 
-    apply_interactive_model_switch("anthropic/claude-sonnet-4-5", &mut session, &mut state).await;
+    apply_interactive_model_switch("anthropic/claude-sonnet-5-5", &mut session, &mut state).await;
     assert_eq!(session.thinking_level(), Some(ThinkingLevel::Medium));
     let saved = crate::settings::SettingsManager::load_file(&settings_file).unwrap();
     assert_eq!(saved.default_provider.as_deref(), Some("anthropic"));
-    assert_eq!(saved.default_model.as_deref(), Some("claude-sonnet-4-5"));
+    assert_eq!(saved.default_model.as_deref(), Some("claude-sonnet-5-5"));
 
-    apply_interactive_model_switch("openai/gpt-4o", &mut session, &mut state).await;
+    apply_interactive_model_switch("openai/gpt-4.1", &mut session, &mut state).await;
     assert_eq!(session.thinking_level(), None);
     state.selector = None;
     handle_slash_command("/thinking", &mut session, &mut state, None, false).await;
@@ -3943,7 +3944,7 @@ async fn test_model_switch_wires_thinking_and_persists_default_model() {
         matches!(it, TranscriptItem::System(s) if s.contains("does not support extended thinking"))
     }));
 
-    apply_interactive_model_switch("anthropic/claude-sonnet-4-5", &mut session, &mut state).await;
+    apply_interactive_model_switch("anthropic/claude-sonnet-5-5", &mut session, &mut state).await;
     assert_eq!(session.thinking_level(), Some(ThinkingLevel::Medium));
 }
 
@@ -4302,8 +4303,8 @@ async fn test_mouse_clicks_across_header_footer_scroll_modal_settings_approval_a
 async fn test_thinking_command_rejects_unsupported_level_and_settings_off_clamps_always_on_model() {
     let dir = crate::TempTestDir::new("tui_thinking_norm");
     let reg = crate::models_config::ModelRegistry::builtin_only();
-    let o3 = reg.resolve("openai", Some("o3")).unwrap();
-    let gemini_pro = reg.resolve("google", Some("gemini-2.5-pro")).unwrap();
+    let o3 = reg.resolve("google", Some("gemini-3.8-flash")).unwrap();
+    let gemini_pro = reg.resolve("google", Some("gemini-3.8-flash")).unwrap();
 
     let mut session = make_test_session();
     let mut state = InteractiveState::new(Vec::new(), &session.settings);
@@ -4417,7 +4418,7 @@ async fn test_modal_click_and_paste_isolation_blocks_bleed_through() {
 
     // Open a dismissable modal (/settings) and verify header/footer clicks close it rather than bleeding through.
     let reg = crate::models_config::ModelRegistry::builtin_only();
-    let claude = reg.resolve("anthropic", Some("claude-sonnet-4-5")).unwrap();
+    let claude = reg.resolve("anthropic", Some("claude-sonnet-5-5")).unwrap();
     let prov = AgentSession::default_provider_for_model(&claude);
     session.set_model(claude, prov);
     handle_slash_command("/settings", &mut session, &mut state, None, false).await;
@@ -4545,7 +4546,7 @@ async fn test_discovery_preserves_keyless_ollama_and_ignores_stale_batches() {
 
     let (agent_tx, _agent_rx) = tokio::sync::mpsc::unbounded_channel();
     let gpt4o = crate::models_config::ModelRegistry::builtin_only()
-        .resolve("openai", Some("gpt-4o"))
+        .resolve("openai", Some("gpt-4.1"))
         .unwrap();
 
     let items_before = state.items.len();
@@ -4615,7 +4616,7 @@ async fn test_logout_and_disconnect_clear_active_key_and_remove_custom_provider(
     .unwrap();
 
     let reg = crate::models_config::ModelRegistry::builtin_only();
-    let claude = reg.resolve("anthropic", Some("claude-sonnet-4-5")).unwrap();
+    let claude = reg.resolve("anthropic", Some("claude-sonnet-5-5")).unwrap();
     let mut session = make_test_session_in(home.join("ws"));
     let prov = AgentSession::default_provider_for_model(&claude);
     session.set_model(claude, prov);
@@ -4738,7 +4739,7 @@ async fn test_disconnect_preserves_builtin_models_json_and_clears_key_on_corrupt
     .unwrap();
 
     let reg = crate::models_config::ModelRegistry::builtin_only();
-    let claude = reg.resolve("anthropic", Some("claude-sonnet-4-5")).unwrap();
+    let claude = reg.resolve("anthropic", Some("claude-sonnet-5-5")).unwrap();
     let mut session = make_test_session_in(home.join("ws"));
     let prov = AgentSession::default_provider_for_model(&claude);
     session.set_model(claude.clone(), prov);
@@ -4776,7 +4777,7 @@ async fn test_disconnect_preserves_builtin_models_json_and_clears_key_on_corrupt
     )
     .unwrap();
     std::fs::write(&models_file, "{corrupt json").unwrap();
-    let gpt4o = reg.resolve("openai", Some("gpt-4o")).unwrap();
+    let gpt4o = reg.resolve("openai", Some("gpt-4.1")).unwrap();
     let prov_o = AgentSession::default_provider_for_model(&gpt4o);
     session.set_model(gpt4o, prov_o);
     session.set_api_key(Some("sk-openai-1".to_string()));
@@ -4793,8 +4794,8 @@ async fn test_settings_thinking_cycle_reaches_all_levels_on_non_reasoning_and_al
     let dir = crate::TempTestDir::new("tui_settings_think_cycle");
     let settings_file = dir.path().join("settings.json");
     let reg = crate::models_config::ModelRegistry::builtin_only();
-    let gpt4o = reg.resolve("openai", Some("gpt-4o")).unwrap();
-    let gemini_pro = reg.resolve("google", Some("gemini-2.5-pro")).unwrap();
+    let gpt4o = reg.resolve("openai", Some("gpt-4.1")).unwrap();
+    let gemini_pro = reg.resolve("google", Some("gemini-3.8-flash")).unwrap();
 
     let mut session = make_test_session();
     let prov4o = AgentSession::default_provider_for_model(&gpt4o);
@@ -4828,22 +4829,25 @@ async fn test_settings_thinking_cycle_reaches_all_levels_on_non_reasoning_and_al
         .selected = think_idx;
 
     let mut seen_4o = Vec::new();
-    for _ in 0..4 {
+    for _ in 0..7 {
         handle_non_approval_selector_key("enter", &kb, &mut session, &mut state, &agent_tx).await;
         seen_4o.push(session.settings.default_thinking_level.unwrap());
     }
     assert_eq!(
         seen_4o,
         vec![
+            ThinkingLevel::Minimal,
             ThinkingLevel::Low,
             ThinkingLevel::Medium,
             ThinkingLevel::High,
+            ThinkingLevel::Xhigh,
+            ThinkingLevel::Max,
             ThinkingLevel::Off,
         ],
         "non-reasoning model must still cycle all persisted default thinking levels"
     );
 
-    // Switch to always-on reasoning model (gemini-2.5-pro): must cycle High -> Off -> Low -> Medium.
+    // Switch to always-on reasoning model (gemini-2.5-pro): must cycle all 7 levels starting after current (Medium) -> High -> Xhigh -> Max -> Off -> Minimal -> Low -> Medium.
     state.selector = None;
     session.settings.default_thinking_level = None;
     let prov_gem = AgentSession::default_provider_for_model(&gemini_pro);
@@ -4861,7 +4865,7 @@ async fn test_settings_thinking_cycle_reaches_all_levels_on_non_reasoning_and_al
         .selected = think_idx;
 
     let mut seen_gem = Vec::new();
-    for _ in 0..4 {
+    for _ in 0..7 {
         handle_non_approval_selector_key("enter", &kb, &mut session, &mut state, &agent_tx).await;
         seen_gem.push(session.settings.default_thinking_level.unwrap());
     }
@@ -4869,7 +4873,10 @@ async fn test_settings_thinking_cycle_reaches_all_levels_on_non_reasoning_and_al
         seen_gem,
         vec![
             ThinkingLevel::High,
+            ThinkingLevel::Xhigh,
+            ThinkingLevel::Max,
             ThinkingLevel::Off,
+            ThinkingLevel::Minimal,
             ThinkingLevel::Low,
             ThinkingLevel::Medium,
         ],
@@ -6543,6 +6550,7 @@ async fn i27_ready_for_turn_ignores_stale_provider_api_key() {
             )),
             new_worker_api_key: None,
             compaction: None,
+            worker_warning: None,
             warning: None,
             cancel,
         })),
@@ -8012,11 +8020,11 @@ async fn step3_commands_theme_and_sync_mcp_tools() {
     drop((rec_handle, res_handle));
     assert!(matches!(
         sig1,
-        AgentSignal::McpReconnected(_) | AgentSignal::SystemMessage(_)
+        AgentSignal::McpReconnected { .. } | AgentSignal::SystemMessage(_)
     ));
     assert!(matches!(
         sig2,
-        AgentSignal::McpReconnected(_) | AgentSignal::SystemMessage(_)
+        AgentSignal::McpReconnected { .. } | AgentSignal::SystemMessage(_)
     ));
 }
 
@@ -8262,12 +8270,15 @@ async fn step4_signals_busy_guards_and_error_preview_cap() {
 
 #[test]
 fn wave4b_1_panic_hook_busy_submit_and_scroll_reset() {
-    let ui_id = std::thread::current().id();
-    let other_id = std::thread::spawn(|| std::thread::current().id())
-        .join()
-        .unwrap();
-    assert!(super::events::should_restore_terminal_on_panic(ui_id, ui_id));
-    assert!(!super::events::should_restore_terminal_on_panic(ui_id, other_id));
+    assert!(!super::events::should_restore_terminal_on_panic_active());
+    let restore_across_thread = std::thread::spawn(|| {
+        let _hook = super::events::ScopedPanicHook::with_restore(|| {});
+        // Installed via atomic terminal counter check in production:
+        !super::events::should_restore_terminal_on_panic_active()
+    })
+    .join()
+    .unwrap();
+    assert!(restore_across_thread);
 
     let mut state = make_test_state();
     let session = make_test_session();
@@ -8334,6 +8345,7 @@ async fn wave4b_2_async_signals_and_key_clearing() {
             new_api_key: ApiKeyRefreshOutcome::Resolved(None),
             new_worker_api_key: Some(("anthropic".to_string(), None)),
             compaction: None,
+            worker_warning: None,
             warning: None,
             cancel: CancellationToken::new(),
         })),
@@ -8457,6 +8469,7 @@ async fn wave4b_2_async_signals_and_key_clearing() {
         ),
     ];
     super::events::finish_mcp_reconnect_signal(
+        state.mcp_reconnect_generation,
         outcomes,
         Some(&mut mcp_mgr),
         &mut session,
@@ -8738,7 +8751,7 @@ async fn wave4b_3_commands_transcript_and_render_fixes() {
 
     // 5. /scoped-models warns on unknown and preserves existing models when all are unknown
     handle_slash_command(
-        "/scoped-models openai/gpt-4o",
+        "/scoped-models openai/gpt-4.1",
         &mut session,
         &mut state,
         None,
@@ -8917,4 +8930,526 @@ async fn wave4b_3_commands_transcript_and_render_fixes() {
     }
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn sandbox_command_and_reload_schedule_mcp_reconnect_and_session_scope() {
+    let _env_lock = crate::ENV_MUTEX.lock().await;
+    let dir = crate::TempTestDir::new("interactive_sandbox_scope_reload");
+    let _home = crate::HomeGuard::enter(dir.path(), &_env_lock);
+
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(ws.join(".mehh")).unwrap();
+    std::fs::write(
+        ws.join(".mehh").join("settings.json"),
+        r#"{"sandbox":{"policy":"workspace-write","network":"off"}}"#,
+    )
+    .unwrap();
+
+    let mut session = AgentSession::new_with_trust(
+        ws.clone(),
+        mehh_ai::faux_model(),
+        Arc::new(mehh_ai::FauxProvider::new()),
+        SessionManager::in_memory(&ws),
+        crate::settings::SettingsManager::try_load_with_trust(&ws, true).unwrap(),
+        true,
+    );
+    session.set_cli_sandbox_overrides(crate::agent_session::CliSandboxOverrides {
+        policy: Some(mehh_sandbox::SandboxPolicy::ReadOnly),
+        ..Default::default()
+    });
+    let mut state = make_test_state();
+
+    // 1. /sandbox policy full-access is session-scoped and must not mutate settings.sandbox or erase CLI override across /new.
+    handle_slash_command("/sandbox policy full-access", &mut session, &mut state, None, false)
+        .await;
+    assert_eq!(
+        session.sandbox_config_snapshot().policy,
+        mehh_sandbox::SandboxPolicy::DangerFullAccess
+    );
+    assert_eq!(
+        session.settings.sandbox.as_ref().and_then(|s| s.policy),
+        Some(mehh_sandbox::SandboxPolicy::WorkspaceWrite),
+        "/sandbox must not overwrite persistent session.settings.sandbox"
+    );
+
+    handle_slash_command("/new", &mut session, &mut state, None, false).await;
+    assert_eq!(
+        session.sandbox_config_snapshot().policy,
+        mehh_sandbox::SandboxPolicy::ReadOnly,
+        "/new must clear ephemeral /sandbox policy and restore CLI ReadOnly override"
+    );
+
+    // 2. Without CLI override, tightening session via /sandbox policy read-only must survive /reload when disk is looser (workspace-write).
+    session.set_cli_sandbox_overrides(crate::agent_session::CliSandboxOverrides::default());
+    assert_eq!(
+        session.sandbox_config_snapshot().policy,
+        mehh_sandbox::SandboxPolicy::WorkspaceWrite
+    );
+    handle_slash_command("/sandbox policy read-only", &mut session, &mut state, None, false)
+        .await;
+    assert_eq!(
+        session.sandbox_config_snapshot().policy,
+        mehh_sandbox::SandboxPolicy::ReadOnly
+    );
+    handle_slash_command("/reload", &mut session, &mut state, None, false).await;
+    assert_eq!(
+        session.sandbox_config_snapshot().policy,
+        mehh_sandbox::SandboxPolicy::ReadOnly,
+        "/reload must not loosen active stricter session sandbox policy back to disk workspace-write"
+    );
+
+    // 3. Stdio MCP server present -> /sandbox and /reload schedule PendingMcpReconnect, and /reload refreshes mcp.json.
+    std::fs::write(
+        ws.join(".mehh").join("mcp.json"),
+        r#"{"mcpServers": {"disk_stdio": {"command": "echo"}}}"#,
+    )
+    .unwrap();
+    let mut init_configs = std::collections::HashMap::new();
+    init_configs.insert(
+        "old_stdio".to_string(),
+        mehh_mcp::McpServerConfig {
+            command: Some("echo".to_string()),
+            ..Default::default()
+        },
+    );
+    let mut mcp_mgr = McpManager::connect_with_configs_and_sandbox(
+        &ws,
+        init_configs,
+        Arc::new(mehh_mcp::McpAuthStore::ephemeral()),
+        true,
+        Some(session.sandbox_config.clone()),
+    )
+    .await;
+    assert!(mcp_mgr.has_stdio_servers());
+
+    state.pending_mcp_reconnect = None;
+    handle_slash_command(
+        "/sandbox policy workspace-write",
+        &mut session,
+        &mut state,
+        Some(&mut mcp_mgr),
+        false,
+    )
+    .await;
+    assert_eq!(
+        state.pending_mcp_reconnect,
+        Some(super::state::PendingMcpReconnect::Sandbox { announce: false }),
+        "/sandbox policy change must schedule quiet stdio MCP reconnect"
+    );
+    let last_msg = match state.items.last() {
+        Some(TranscriptItem::System(s)) => s.as_str(),
+        other => panic!("expected system message, got {other:?}"),
+    };
+    assert!(
+        last_msg.contains("reconnecting stdio MCP"),
+        "expected reconnect notice in /sandbox output, got: {last_msg}"
+    );
+
+    // Executing queued Sandbox { announce: false } must not append a duplicate notice.
+    let count_before_spawn = state.items.len();
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let queued = state.pending_mcp_reconnect.take().unwrap();
+    if let Some(handle) = events::spawn_pending_mcp_reconnect(
+        queued,
+        Some(&mut mcp_mgr),
+        &mut session,
+        false,
+        &mut state,
+        &tx,
+    )
+    .await
+    {
+        handle.abort();
+    }
+    assert_eq!(
+        state.items.len(),
+        count_before_spawn,
+        "/sandbox announce:false must avoid duplicate reconnect system message"
+    );
+
+    state.pending_mcp_reconnect = None;
+    handle_slash_command("/reload", &mut session, &mut state, Some(&mut mcp_mgr), false).await;
+    assert_eq!(
+        state.pending_mcp_reconnect,
+        Some(super::state::PendingMcpReconnect::FullReload),
+        "/reload must schedule FullReload when mcp.json has configured servers"
+    );
+    assert!(
+        mcp_mgr.configured_server_names().contains(&"disk_stdio".to_string()),
+        "/reload must load updated mcp.json servers into McpManager"
+    );
+
+    // 4. Even when mcp.json fails to reload on /reload, tightened settings.sandbox must still schedule Sandbox reconnect.
+    std::fs::write(
+        ws.join(".mehh").join("settings.json"),
+        r#"{"sandbox":{"policy":"read-only","network":"off"}}"#,
+    )
+    .unwrap();
+    std::fs::write(ws.join(".mehh").join("mcp.json"), "{invalid").unwrap();
+    state.pending_mcp_reconnect = None;
+    handle_slash_command("/reload", &mut session, &mut state, Some(&mut mcp_mgr), false).await;
+    assert_eq!(
+        session.sandbox_config_snapshot().policy,
+        mehh_sandbox::SandboxPolicy::ReadOnly
+    );
+    assert_eq!(
+        state.pending_mcp_reconnect,
+        Some(super::state::PendingMcpReconnect::Sandbox { announce: true }),
+        "/reload must still schedule stdio reconnect when sandbox tightened despite corrupt mcp.json"
+    );
+    let reload_err_msg = match state.items.last() {
+        Some(TranscriptItem::System(s)) => s.as_str(),
+        other => panic!("expected system message, got {other:?}"),
+    };
+    assert!(
+        reload_err_msg.contains("MCP config reload failed"),
+        "expected MCP reload error notice, got: {reload_err_msg}"
+    );
+}
+
+#[tokio::test]
+async fn unit4_review_fixes_interactive_guards_and_reconnect_generation() {
+    let _env_lock = crate::ENV_MUTEX.lock().await;
+    let dir = crate::TempTestDir::new("u4_interactive");
+    let _home = crate::HomeGuard::enter(dir.path(), &_env_lock);
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let mut session = crate::agent_session::AgentSession::new_with_trust(
+        ws.clone(),
+        mehh_ai::faux_model(),
+        Arc::new(mehh_ai::FauxProvider::new()),
+        crate::session::SessionManager::in_memory(&ws),
+        crate::settings::Settings::default(),
+        true,
+    );
+    let mut state = InteractiveState::new(Vec::new(), &session.settings);
+
+    // 1. queue_mcp_reconnect never clobbers FullReload with Sandbox.
+    state.queue_mcp_reconnect(super::state::PendingMcpReconnect::FullReload);
+    state.queue_mcp_reconnect(super::state::PendingMcpReconnect::Sandbox { announce: true });
+    assert_eq!(
+        state.pending_mcp_reconnect,
+        Some(super::state::PendingMcpReconnect::FullReload)
+    );
+
+    // 2. /undo is blocked when sandbox policy is ReadOnly even in SmartApprove mode.
+    session
+        .set_session_sandbox_policy(mehh_sandbox::SandboxPolicy::ReadOnly)
+        .unwrap();
+    handle_slash_command("/undo", &mut session, &mut state, None, false).await;
+    let last_msg = match state.items.last() {
+        Some(TranscriptItem::System(s)) => s.as_str(),
+        other => panic!("expected system message, got {other:?}"),
+    };
+    assert!(
+        last_msg.contains("read-only"),
+        "/undo must be rejected under ReadOnly sandbox: {last_msg}"
+    );
+
+    // 3. apply_setting_cycle_dir("permission_mode") reads live inspection_manager mode.
+    session
+        .set_permission_mode(crate::tool_inspection::PermissionMode::Approve)
+        .await;
+    session.settings.permission_mode = None;
+    let cycle_msg =
+        super::commands::apply_setting_cycle_dir("permission_mode", true, &mut session, &mut state)
+            .unwrap();
+    assert!(
+        cycle_msg.contains("smart_approve"),
+        "cycling forward from Approve must move to smart_approve, got: {cycle_msg}"
+    );
+
+    // 4. Stale MCP reconnect generation (both sandbox and regular McpReconnected) discards without mutating McpManager.
+    state.mcp_reconnect_generation = 5;
+    let mut mgr = McpManager::default();
+    events::finish_mcp_sandbox_reconnect_signal(
+        4,
+        vec![(
+            "srv".to_string(),
+            crate::mcp_manager::McpReconnectTargetResult::Failed("stale err".to_string()),
+        )],
+        Some(&mut mgr),
+        &mut session,
+        &mut state,
+        false,
+    )
+    .await;
+    assert!(mgr.summaries().is_empty(), "stale generation must not mutate manager");
+    events::finish_mcp_reconnect_signal(
+        4,
+        vec![(
+            "srv".to_string(),
+            crate::mcp_manager::McpReconnectTargetResult::Failed("stale manual err".to_string()),
+        )],
+        Some(&mut mgr),
+        &mut session,
+        &mut state,
+        false,
+    )
+    .await;
+    assert!(mgr.summaries().is_empty(), "stale /mcp reconnect generation must discard");
+
+    // 5. McpAuthCompleted while a multi-server reconnect handle is active reconnects all servers instead of single server.
+    let cfg_a = mehh_mcp::McpServerConfig {
+        url: Some("https://a.invalid/mcp".to_string()),
+        ..Default::default()
+    };
+    let cfg_b = mehh_mcp::McpServerConfig {
+        url: Some("https://b.invalid/mcp".to_string()),
+        ..Default::default()
+    };
+    let mut cfgs = std::collections::HashMap::new();
+    cfgs.insert("a".to_string(), cfg_a);
+    cfgs.insert("b".to_string(), cfg_b);
+    let mgr_auth = McpManager::connect_with_configs(
+        &ws,
+        cfgs,
+        Arc::new(mehh_mcp::McpAuthStore::ephemeral()),
+    )
+    .await;
+    let dummy_handle = tokio::spawn(async { tokio::time::sleep(std::time::Duration::from_secs(60)).await }).abort_handle();
+    state.mcp_reconnect_handle = Some(dummy_handle);
+    let (auth_tx, _auth_rx) = tokio::sync::mpsc::unbounded_channel();
+    if let Some(h) = events::finish_mcp_auth_signal(
+        "a".to_string(),
+        Ok(()),
+        Some(&mgr_auth),
+        &mut state,
+        &auth_tx,
+    ) {
+        h.abort();
+    }
+    let auth_msg = match state.items.last() {
+        Some(TranscriptItem::System(s)) => s.as_str(),
+        other => panic!("expected system message, got {other:?}"),
+    };
+    assert!(
+        auth_msg.contains("all configured servers"),
+        "McpAuthCompleted with active multi-server reconnect must reconnect all servers: {auth_msg}"
+    );
+
+    // 6. SelectorKind::Login and ConnectInput Enter must be blocked when state.is_busy.
+    state.is_busy = true;
+    state.selector = Some(super::state::Selector {
+        kind: super::state::SelectorKind::Login,
+        list: mehh_tui::SelectList::new(
+            vec![mehh_tui::SelectItem::new("openai", "OpenAI")],
+            5,
+        ),
+        settings_list: None,
+    });
+    let kb = state.keybindings.clone();
+    events::handle_non_approval_selector_key(
+        "enter",
+        &kb,
+        &mut session,
+        &mut state,
+        &auth_tx,
+    )
+    .await;
+    let busy_login_msg = match state.items.last() {
+        Some(TranscriptItem::System(s)) => s.as_str(),
+        other => panic!("expected system message, got {other:?}"),
+    };
+    assert!(
+        busy_login_msg.contains("while a turn is running"),
+        "Login selector must be guarded when busy: {busy_login_msg}"
+    );
+
+    state.items.clear();
+    state.selector = Some(super::state::Selector {
+        kind: super::state::SelectorKind::ConnectInput,
+        list: mehh_tui::SelectList::new(Vec::new(), 5),
+        settings_list: None,
+    });
+    state.connect_input = Some(super::state::ConnectInputState {
+        kind: super::state::ConnectInputKind::ApiKey {
+            provider: "openai".to_string(),
+            display_name: "OpenAI".to_string(),
+        },
+        value: "sk-test-123".to_string(),
+        masked: true,
+        error: None,
+    });
+    events::handle_non_approval_selector_key(
+        "enter",
+        &kb,
+        &mut session,
+        &mut state,
+        &auth_tx,
+    )
+    .await;
+    let busy_input_msg = match state.items.last() {
+        Some(TranscriptItem::System(s)) => s.as_str(),
+        other => panic!("expected system message, got {other:?}"),
+    };
+    assert!(
+        busy_input_msg.contains("while a turn is running"),
+        "ConnectInput Enter must be guarded when busy: {busy_input_msg}"
+    );
+
+    // 7. Explicit `/sandbox net off` flips sandbox_mcp_state_snapshot() and queues Sandbox reconnect.
+    let mut sb_session = AgentSession::new_with_trust(
+        ws.clone(),
+        mehh_ai::faux_model(),
+        Arc::new(mehh_ai::FauxProvider::new()),
+        crate::session::SessionManager::in_memory(&ws),
+        crate::settings::Settings::default(),
+        true,
+    );
+    let mut sb_state = InteractiveState::new(Vec::new(), &sb_session.settings);
+    let http_cfg = mehh_mcp::McpServerConfig {
+        url: Some("https://mcp.example.com/mcp".to_string()),
+        ..Default::default()
+    };
+    let mut http_cfgs = std::collections::HashMap::new();
+    http_cfgs.insert("remote".to_string(), http_cfg);
+    let mut mgr_http = McpManager::connect_with_configs(
+        &ws,
+        http_cfgs,
+        Arc::new(mehh_mcp::McpAuthStore::ephemeral()),
+    )
+    .await;
+    handle_slash_command(
+        "/sandbox net off",
+        &mut sb_session,
+        &mut sb_state,
+        Some(&mut mgr_http),
+        false,
+    )
+    .await;
+    assert_eq!(
+        sb_state.pending_mcp_reconnect,
+        Some(super::state::PendingMcpReconnect::Sandbox { announce: false }),
+        "explicit /sandbox net off from implicit default Off must queue MCP sandbox reconnect"
+    );
+    assert!(sb_session.sandbox_mcp_state_snapshot().1);
+
+    // 8. finish_mcp_auth_signal must preserve fail-closed reconnects and handle panics.
+    sb_state.mcp_reconnect_fail_closed = true;
+    sb_state.mcp_reconnect_generation = 9;
+    let auth_during_fc = events::finish_mcp_auth_signal(
+        "remote".to_string(),
+        Ok(()),
+        Some(&mgr_http),
+        &mut sb_state,
+        &auth_tx,
+    );
+    assert!(auth_during_fc.is_none(), "fail-closed auth handoff queues FullReload instead of spawning non-evicting reconnect");
+    assert_eq!(
+        sb_state.pending_mcp_reconnect,
+        Some(super::state::PendingMcpReconnect::FullReload)
+    );
+
+    sb_state.mcp_reconnect_handle = Some(
+        tokio::spawn(async { tokio::time::sleep(std::time::Duration::from_secs(60)).await })
+            .abort_handle(),
+    );
+    events::finish_mcp_reconnect_panicked_signal(9, &mut sb_state);
+    assert!(sb_state.mcp_reconnect_handle.is_none());
+    assert!(!sb_state.mcp_reconnect_fail_closed);
+
+    // 9. refresh_dirty_mcp_tools updates state.mcp_summaries when tools change.
+    let report = crate::mcp_manager::McpRefreshReport {
+        changed: true,
+        errors: Vec::new(),
+    };
+    events::apply_mcp_refresh_report(report, Vec::new(), &mut sb_session, &mut sb_state, false);
+    assert!(sb_state.items.iter().any(|i| matches!(i, TranscriptItem::System(s) if s.contains("tools/list_changed"))));
+}
+
+#[tokio::test]
+async fn part3_interactive_security_and_edge_cases() {
+    let dir = crate::TempTestDir::new("part3_int_sec");
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+
+    // 1. peel_follow_up_prefixes strips trailing bare /follow-up.
+    assert_eq!(super::state::peel_follow_up_prefixes("/follow-up /follow-up"), "");
+    assert_eq!(super::state::peel_follow_up_prefixes("/follow-up   hello"), "hello");
+
+    // 2. Stale/closed PendingApproval does not persist rules and gets pruned.
+    let mut session = AgentSession::new_with_trust(
+        ws.clone(),
+        mehh_ai::faux_model(),
+        Arc::new(mehh_ai::FauxProvider::new()),
+        SessionManager::in_memory(&ws),
+        Settings::default(),
+        true,
+    );
+    let mut state = make_test_state();
+    state.approval_first_rendered_at = Some(
+        std::time::Instant::now() - std::time::Duration::from_secs(5),
+    );
+    let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+    drop(reply_rx);
+    state.pending_approval = Some(PendingApproval {
+        tool_name: "bash".to_string(),
+        args: serde_json::json!({"command": "echo hi"}).as_object().unwrap().clone(),
+        reason: "test".to_string(),
+        preview: None,
+        reply_tx,
+    });
+    state.selector = Some(Selector {
+        kind: SelectorKind::ToolApproval,
+        list: SelectList::new(vec![SelectItem::new("allow_session", "Session")], 4),
+        settings_list: None,
+    });
+    assert!(!events::handle_tool_approval_key(
+        "a",
+        &Keybindings::default_bindings(),
+        &mut session,
+        &mut state,
+    )
+    .await);
+    assert!(state.pending_approval.is_none());
+    assert!(state.selector.is_none());
+    assert!(
+        session.inspection_manager.try_snapshot_session_rules().is_empty(),
+        "closed approval channel must NOT save session permission rule"
+    );
+
+    // 3. Ambient auth providers (bedrock, google-vertex) are exempted from empty-key gate.
+    assert!(events::provider_supports_ambient_auth("amazon-bedrock"));
+    assert!(events::provider_supports_ambient_auth("bedrock"));
+    assert!(events::provider_supports_ambient_auth("google-vertex"));
+    assert!(!events::provider_supports_ambient_auth("openai"));
+
+    // 4. Untrusted /mode auto, /export, /import outside workspace are blocked.
+    let mut untrusted = AgentSession::new_with_trust(
+        ws.clone(),
+        mehh_ai::faux_model(),
+        Arc::new(mehh_ai::FauxProvider::new()),
+        SessionManager::in_memory(&ws),
+        Settings {
+            permission_mode: Some(crate::tool_inspection::PermissionMode::SmartApprove),
+            ..Settings::default()
+        },
+        false,
+    );
+    let mut u_state = make_test_state();
+    handle_slash_command("/mode auto", &mut untrusted, &mut u_state, None, false).await;
+    assert_ne!(
+        untrusted.inspection_manager.mode().await,
+        crate::tool_inspection::PermissionMode::Auto
+    );
+    handle_slash_command("/export out.jsonl", &mut untrusted, &mut u_state, None, false).await;
+    assert!(!ws.join("out.jsonl").exists());
+
+    // 5. refresh_settings_selector_with_status syncs sel.list filter alongside detail.
+    let snap = effective_settings_snapshot(&session).await;
+    let sl = build_settings_list(&snap);
+    let mut list = SelectList::new(super::commands::settings_selector_items_from_list(&sl), 8);
+    list.set_filter("sandbox");
+    let mut detail = sl;
+    detail.set_filter("sandbox");
+    state.open_modal(Selector {
+        kind: SelectorKind::Settings,
+        list,
+        settings_list: Some(detail),
+    });
+    refresh_settings_selector_with_status(&mut state, &snap, Some("sandbox_policy"), None);
+    let sel = state.selector.as_ref().unwrap();
+    assert_eq!(sel.list.filter, "sandbox");
 }

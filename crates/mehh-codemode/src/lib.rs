@@ -464,8 +464,8 @@ mod tests {
     async fn test_models_global_helper() {
         let code = r#"
             const list = models.list();
-            const resolved = models.resolve("claude-sonnet-4-5");
-            const gpt = models.resolve("openai", "gpt-4o");
+            const resolved = models.resolve("claude-sonnet-5-5");
+            const gpt = models.resolve("openai", "gpt-6.2-sol");
             const googleModels = models.getAvailableOfType("google");
             return {
                 listCount: list.length,
@@ -503,13 +503,13 @@ mod tests {
         assert!(context_window > 0);
 
         let resolved_id = val.get("resolvedId").and_then(|v| v.as_str()).unwrap();
-        assert_eq!(resolved_id, "claude-sonnet-4-5");
+        assert_eq!(resolved_id, "claude-sonnet-5-5");
 
         let resolved_provider = val.get("resolvedProvider").and_then(|v| v.as_str()).unwrap();
         assert_eq!(resolved_provider, "anthropic");
 
         let gpt_id = val.get("gptId").and_then(|v| v.as_str()).unwrap();
-        assert_eq!(gpt_id, "gpt-4o");
+        assert_eq!(gpt_id, "gpt-6.2-sol");
 
         let google_count = val.get("googleCount").and_then(|v| v.as_u64()).unwrap();
         assert!(google_count > 0);

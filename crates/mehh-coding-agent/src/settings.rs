@@ -11,8 +11,7 @@ static ATOMIC_TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::Ato
 /// Maps `\\?\UNC\server\share` -> `\\server\share` and `\\?\C:\...` -> `C:\...`.
 pub(crate) fn strip_windows_verbatim_prefix(path: &str) -> std::borrow::Cow<'_, str> {
     if let Some(rest) = path.strip_prefix(r"\\?\") {
-        if let Some(unc_rest) = rest.get(..4).filter(|p| p.eq_ignore_ascii_case(r"unc\")) {
-            let _ = unc_rest;
+        if rest.get(..4).is_some_and(|p| p.eq_ignore_ascii_case(r"unc\")) {
             return std::borrow::Cow::Owned(format!(r"\\{}", &rest[4..]));
         }
         if rest.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("unc/")) {
@@ -111,6 +110,19 @@ pub(crate) fn write_file_atomic(path: &Path, bytes: &[u8], restricted: bool) -> 
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
+    #[cfg(unix)]
+    if restricted {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)
+            .with_context(|| format!("Failed to create directories for: {}", path.display()))?;
+    } else {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("Failed to create directories for: {}", path.display()))?;
+    }
+    #[cfg(not(unix))]
     std::fs::create_dir_all(parent)
         .with_context(|| format!("Failed to create directories for: {}", path.display()))?;
 
@@ -132,7 +144,7 @@ pub(crate) fn write_file_atomic(path: &Path, bytes: &[u8], restricted: bool) -> 
         if restricted {
             use std::os::windows::fs::OpenOptionsExt;
             use windows_sys::Win32::Storage::FileSystem::{FILE_GENERIC_WRITE, WRITE_DAC};
-            opts.access_mode(FILE_GENERIC_WRITE | WRITE_DAC);
+            opts.access_mode(FILE_GENERIC_WRITE | WRITE_DAC).share_mode(0);
         }
         match opts.open(&candidate) {
             Ok(f) => break (candidate, f),
@@ -160,6 +172,18 @@ pub(crate) fn write_file_atomic(path: &Path, bytes: &[u8], restricted: bool) -> 
         }
     }
 
+    #[cfg(unix)]
+    if restricted {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(e) = file.set_permissions(std::fs::Permissions::from_mode(0o600)) {
+            drop(file);
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(e).with_context(|| {
+                format!("Failed to set 0600 permissions on: {}", tmp_path.display())
+            });
+        }
+    }
+
     let write_res = (|| -> std::io::Result<()> {
         use std::io::Write;
         file.write_all(bytes)?;
@@ -171,18 +195,6 @@ pub(crate) fn write_file_atomic(path: &Path, bytes: &[u8], restricted: bool) -> 
         let _ = std::fs::remove_file(&tmp_path);
         return Err(e)
             .with_context(|| format!("Failed to write temporary file: {}", tmp_path.display()));
-    }
-
-    #[cfg(unix)]
-    if restricted {
-        use std::os::unix::fs::PermissionsExt;
-        if let Err(e) = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600))
-        {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(e).with_context(|| {
-                format!("Failed to set 0600 permissions on: {}", tmp_path.display())
-            });
-        }
     }
 
     #[cfg(windows)]
@@ -265,11 +277,11 @@ pub struct WebSettings {
     pub enabled: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<WebProviderSetting>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, alias = "allow_private_urls", skip_serializing_if = "Option::is_none")]
     pub allow_private_urls: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, alias = "fetch_fallback", skip_serializing_if = "Option::is_none")]
     pub fetch_fallback: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, alias = "timeout_seconds", skip_serializing_if = "Option::is_none")]
     pub timeout_seconds: Option<u64>,
 }
 
@@ -281,15 +293,17 @@ pub struct SandboxSettings {
     pub policy: Option<mehh_sandbox::SandboxPolicy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network: Option<mehh_sandbox::NetworkMode>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, alias = "allowed_domains", skip_serializing_if = "Option::is_none")]
     pub allowed_domains: Option<Vec<String>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, alias = "denied_domains", skip_serializing_if = "Option::is_none")]
+    pub denied_domains: Option<Vec<String>>,
+    #[serde(default, alias = "writable_roots", skip_serializing_if = "Option::is_none")]
     pub writable_roots: Option<Vec<PathBuf>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub strict: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, alias = "redact_secrets", skip_serializing_if = "Option::is_none")]
     pub redact_secrets: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, alias = "audit_log", skip_serializing_if = "Option::is_none")]
     pub audit_log: Option<bool>,
 }
 
@@ -364,11 +378,31 @@ impl Settings {
             }
             if let Some(network) = sb.network {
                 cfg.network = network;
+            } else if cfg.policy == mehh_sandbox::SandboxPolicy::DangerFullAccess {
+                cfg.network = mehh_sandbox::NetworkMode::Full;
             }
             if let Some(ref domains) = sb.allowed_domains {
                 cfg.allowed_domains = domains
                     .iter()
-                    .filter_map(|d| mehh_sandbox::normalize_domain_pattern(d).ok())
+                    .filter_map(|d| match mehh_sandbox::normalize_domain_pattern(d) {
+                        Ok(clean) => Some(clean),
+                        Err(e) => {
+                            eprintln!("Warning: Ignoring invalid sandbox.allowedDomains pattern '{d}': {e}");
+                            None
+                        }
+                    })
+                    .collect();
+            }
+            if let Some(ref denied) = sb.denied_domains {
+                cfg.denied_domains = denied
+                    .iter()
+                    .filter_map(|d| match mehh_sandbox::normalize_domain_pattern(d) {
+                        Ok(clean) => Some(clean),
+                        Err(e) => {
+                            eprintln!("Warning: Ignoring invalid sandbox.deniedDomains pattern '{d}': {e}");
+                            None
+                        }
+                    })
                     .collect();
             }
             if let Some(ref roots) = sb.writable_roots {
@@ -481,9 +515,10 @@ impl SettingsManager {
         }
     }
 
-    /// Loads and merges global and project settings for the given working directory.
+    /// Loads settings fail-closed (global only; skips untrusted project `<cwd>/.mehh/settings.json`).
+    /// Prefer [`Self::try_load_with_trust`] once workspace trust has been verified.
     pub fn try_load(cwd: &Path) -> anyhow::Result<Settings> {
-        Self::try_load_with_trust(cwd, true)
+        Self::try_load_with_trust(cwd, false)
     }
 
     /// Loads global settings and, only when `trusted` is true, merges `<cwd>/.mehh/settings.json`.
@@ -524,11 +559,34 @@ impl SettingsManager {
 }
 
 fn project_cwd_from_settings_path(project_path: &Path) -> &Path {
-    project_path
-        .parent()
-        .and_then(Path::parent)
+    let Some(parent) = project_path.parent() else {
+        return Path::new(".");
+    };
+    let candidate = if parent.file_name() == Some(std::ffi::OsStr::new(".mehh")) {
+        parent.parent()
+    } else {
+        Some(parent)
+    };
+    candidate
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."))
+}
+
+fn normalize_domain_list(raw_list: &mut Vec<String>, field: &str, path: &Path) -> anyhow::Result<()> {
+    let mut normalized = Vec::with_capacity(raw_list.len());
+    for raw in raw_list.iter() {
+        let clean = mehh_sandbox::normalize_domain_pattern(raw).map_err(|e| {
+            anyhow::anyhow!(
+                "Invalid sandbox.{field} entry in '{}': {e}",
+                path.display()
+            )
+        })?;
+        if !normalized.contains(&clean) {
+            normalized.push(clean);
+        }
+    }
+    *raw_list = normalized;
+    Ok(())
 }
 
 fn validate_sandbox_settings(settings: &mut Settings, path: &Path) -> anyhow::Result<()> {
@@ -536,19 +594,10 @@ fn validate_sandbox_settings(settings: &mut Settings, path: &Path) -> anyhow::Re
         return Ok(());
     };
     if let Some(ref mut domains) = sb.allowed_domains {
-        let mut normalized = Vec::with_capacity(domains.len());
-        for raw in domains.iter() {
-            let clean = mehh_sandbox::normalize_domain_pattern(raw).map_err(|e| {
-                anyhow::anyhow!(
-                    "Invalid sandbox.allowedDomains entry in '{}': {e}",
-                    path.display()
-                )
-            })?;
-            if !normalized.contains(&clean) {
-                normalized.push(clean);
-            }
-        }
-        *domains = normalized;
+        normalize_domain_list(domains, "allowedDomains", path)?;
+    }
+    if let Some(ref mut denied) = sb.denied_domains {
+        normalize_domain_list(denied, "deniedDomains", path)?;
     }
     Ok(())
 }
@@ -565,6 +614,7 @@ fn merge_sandbox_settings(
             policy: o.policy.or(b.policy),
             network: o.network.or(b.network),
             allowed_domains: o.allowed_domains.or(b.allowed_domains),
+            denied_domains: o.denied_domains.or(b.denied_domains),
             writable_roots: o.writable_roots.or(b.writable_roots),
             strict: o.strict.or(b.strict),
             redact_secrets: o.redact_secrets.or(b.redact_secrets),
@@ -633,6 +683,17 @@ fn enforce_sandbox_escalation_guard(
             }
         }
     }
+    if let Some(ref mut proj_denied) = proj.denied_domains {
+        if let Some(g_denied) = g.and_then(|s| s.denied_domains.as_deref()) {
+            let mut merged = g_denied.to_vec();
+            for d in proj_denied.iter() {
+                if !merged.contains(d) {
+                    merged.push(d.clone());
+                }
+            }
+            *proj_denied = merged;
+        }
+    }
     if let Some(ref mut proj_roots) = proj.writable_roots {
         if !proj_roots.is_empty() {
             let g_roots = g.and_then(|s| s.writable_roots.as_deref()).unwrap_or(&[]);
@@ -698,6 +759,20 @@ fn enforce_web_escalation_guard(global: &Option<WebSettings>, local: &mut Option
         let base_rank = web_provider_rank(base_prov);
         if proj_rank > base_rank || (proj_rank == 1 && base_rank == 1 && proj_prov != base_prov) {
             proj.provider = None;
+        }
+    }
+    if let Some(t) = proj.timeout_seconds {
+        if t == 0 {
+            proj.timeout_seconds = None;
+        } else {
+            let cap = g
+                .and_then(|w| w.timeout_seconds)
+                .filter(|&v| v > 0)
+                .unwrap_or(120)
+                .min(120);
+            if t > cap {
+                proj.timeout_seconds = Some(cap);
+            }
         }
     }
 }
@@ -1225,5 +1300,107 @@ mod tests {
         let secret = dir.path().join("restricted.json");
         write_file_atomic(&secret, br#"{"token":"secret"}"#, true).unwrap();
         assert_eq!(std::fs::read_to_string(&secret).unwrap(), r#"{"token":"secret"}"#);
+    }
+
+    #[tokio::test]
+    async fn unit3_review_fixes_settings_fail_closed_and_web_timeout_cap() {
+        let _env_lock = crate::ENV_MUTEX.lock().await;
+        let dir = crate::TempTestDir::new("u3_settings");
+        let _home = crate::HomeGuard::enter(dir.path(), &_env_lock);
+
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(ws.join(".mehh")).unwrap();
+        std::fs::write(
+            ws.join(".mehh").join("settings.json"),
+            r#"{"permissionMode":"auto"}"#,
+        )
+        .unwrap();
+
+        let untrusted_default = SettingsManager::try_load(&ws).unwrap();
+        assert_ne!(
+            untrusted_default.permission_mode,
+            Some(crate::tool_inspection::PermissionMode::Auto),
+            "try_load must fail closed without loading untrusted project settings"
+        );
+
+        assert_eq!(
+            project_cwd_from_settings_path(Path::new("/tmp/custom/proj.json")),
+            Path::new("/tmp/custom")
+        );
+
+        let global = dir.path().join("global.json");
+        let project = ws.join(".mehh").join("settings.json");
+        std::fs::write(&global, r#"{"web":{"timeoutSeconds":45}}"#).unwrap();
+        std::fs::write(&project, r#"{"web":{"timeoutSeconds":600}}"#).unwrap();
+        let merged = SettingsManager::try_load_from_paths(&global, &project, true).unwrap();
+        assert_eq!(
+            merged.web.as_ref().and_then(|w| w.timeout_seconds),
+            Some(45),
+            "project web timeoutSeconds must not exceed global cap"
+        );
+
+        std::fs::write(&global, r#"{}"#).unwrap();
+        std::fs::write(&project, r#"{"web":{"timeoutSeconds":0}}"#).unwrap();
+        let zero_merged = SettingsManager::try_load_from_paths(&global, &project, true).unwrap();
+        assert_eq!(
+            zero_merged.web.as_ref().and_then(|w| w.timeout_seconds),
+            None,
+            "project web timeoutSeconds=0 must normalize to None (30s default)"
+        );
+    }
+
+    #[test]
+    fn part2_settings_snake_case_aliases_denied_domains_and_danger_full_network() {
+        let dir = crate::TempTestDir::new("part2_settings_fixes");
+        let global = dir.path().join("global.json");
+        let project = dir.path().join("project.json");
+
+        std::fs::write(
+            &global,
+            r#"{
+                "web": {
+                    "allow_private_urls": false,
+                    "fetch_fallback": true,
+                    "timeout_seconds": 35
+                },
+                "sandbox": {
+                    "policy": "danger_full_access",
+                    "allowed_domains": ["API.GitHub.com"],
+                    "denied_domains": ["bad.example"],
+                    "writable_roots": ["extra"],
+                    "redact_secrets": true,
+                    "audit_log": true
+                }
+            }"#,
+        )
+        .unwrap();
+        let loaded = SettingsManager::load_file(&global).unwrap();
+        let web_cfg = loaded.to_web_config();
+        assert_eq!(web_cfg.timeout_seconds, 35);
+        assert!(web_cfg.fetch_fallback);
+        assert!(!web_cfg.allow_private_urls);
+
+        let sb_cfg = loaded.to_sandbox_config(dir.path(), true);
+        assert_eq!(sb_cfg.policy, mehh_sandbox::SandboxPolicy::DangerFullAccess);
+        assert_eq!(
+            sb_cfg.network,
+            mehh_sandbox::NetworkMode::Full,
+            "DangerFullAccess with omitted network must default to Full"
+        );
+        assert_eq!(sb_cfg.allowed_domains, vec!["api.github.com".to_string()]);
+        assert_eq!(sb_cfg.denied_domains, vec!["bad.example".to_string()]);
+
+        // Project settings can add to global denied_domains, never remove global denies.
+        std::fs::write(
+            &project,
+            r#"{"sandbox":{"denied_domains":["extra.bad.example"]}}"#,
+        )
+        .unwrap();
+        let merged = SettingsManager::try_load_from_paths(&global, &project, true).unwrap();
+        let merged_cfg = merged.to_sandbox_config(dir.path(), true);
+        assert_eq!(
+            merged_cfg.denied_domains,
+            vec!["bad.example".to_string(), "extra.bad.example".to_string()]
+        );
     }
 }

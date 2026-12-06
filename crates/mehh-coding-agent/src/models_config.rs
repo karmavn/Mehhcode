@@ -99,6 +99,32 @@ struct DiscoveredModelsFile {
     providers: HashMap<String, DiscoveredProviderModels>,
 }
 
+fn insert_header_ci(map: &mut HashMap<String, String>, key: &str, value: String) {
+    map.retain(|existing, _| !existing.eq_ignore_ascii_case(key));
+    map.insert(key.to_string(), value);
+}
+
+fn normalize_catalog_provider(provider: &str) -> String {
+    match provider.trim().to_ascii_lowercase().as_str() {
+        "gemini" => "google".to_string(),
+        "bedrock" => "amazon-bedrock".to_string(),
+        "azure" | "azure-openai" => "azure-openai-responses".to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn load_discovered_models_or_heal(
+    path: &Path,
+) -> Result<(HashMap<String, DiscoveredProviderModels>, bool)> {
+    match load_discovered_models(Some(path)) {
+        Ok(map) => Ok((map, false)),
+        Err(err) if err.downcast_ref::<serde_json::Error>().is_some() => {
+            Ok((HashMap::new(), true))
+        }
+        Err(err) => Err(err),
+    }
+}
+
 fn sanitize_model_for_disk(model: &Model) -> Model {
     let mut sanitized = model.clone();
     if let Some(ref mut headers) = sanitized.headers {
@@ -205,7 +231,7 @@ fn save_discovered_provider_models_if_active(
         if cancel.is_some_and(|c| c.is_cancelled()) {
             return Ok(false);
         }
-        let mut providers = load_discovered_models(Some(&resolved))?;
+        let (mut providers, _) = load_discovered_models_or_heal(&resolved)?;
         let sanitized: Vec<Model> = models
             .iter()
             .map(|m| {
@@ -264,10 +290,10 @@ pub fn remove_discovered_provider_models(provider: &str, path: Option<&Path>) ->
         None => default_discovered_models_path()?,
     };
     with_config_file_lock(&resolved, || {
-        let mut providers = load_discovered_models(Some(&resolved))?;
+        let (mut providers, healed) = load_discovered_models_or_heal(&resolved)?;
         let before = providers.len();
         providers.retain(|k, _| !k.trim().eq_ignore_ascii_case(&key));
-        if providers.len() == before {
+        if !healed && providers.len() == before {
             return Ok(());
         }
         let file_data = DiscoveredModelsFile { providers };
@@ -339,7 +365,13 @@ pub fn upsert_custom_provider(
             .map(str::trim)
             .filter(|a| !a.is_empty())
             .map(str::to_string)
-            .or(cfg.api)
+            .or_else(|| {
+                cfg.api
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|a| !a.is_empty())
+                    .map(str::to_string)
+            })
             .or_else(|| Some(default_api_for_provider(&provider_key).to_string()));
         file_data.providers.insert(provider_key, cfg);
 
@@ -420,8 +452,9 @@ pub fn disconnect_provider_in_models_file(provider: &str, path: Option<&Path>) -
         Some(p) => p.to_path_buf(),
         None => default_models_path()?,
     };
-    let is_builtin =
-        mehh_ai::find_provider_spec(&provider_key).is_some() || default_base_url(&provider_key).is_some();
+    let is_builtin = mehh_ai::find_provider_spec(&provider_key).is_some()
+        || default_base_url(&provider_key).is_some()
+        || is_env_endpoint_provider(&provider_key);
 
     with_config_file_lock(&resolved, || {
         if !resolved.exists() {
@@ -543,6 +576,11 @@ pub struct ModelRegistry {
     discovered_by_provider: HashMap<String, Vec<Model>>,
     discovered_fetched_at_ms: HashMap<String, i64>,
     explicit_base_url_providers: HashSet<String>,
+}
+
+fn is_env_endpoint_provider(provider_key: &str) -> bool {
+    matches!(provider_key, "amazon-bedrock" | "bedrock" | "google-vertex")
+        || mehh_ai::is_azure_openai_provider(provider_key)
 }
 
 impl Default for ModelRegistry {
@@ -689,7 +727,11 @@ impl ModelRegistry {
                 None => None,
             };
 
-            let default_base = default_base_url(&provider_key);
+            let default_base = if is_env_endpoint_provider(&provider_key) {
+                None
+            } else {
+                default_base_url(&provider_key)
+            };
             if validated_explicit_base.as_deref().is_some_and(|explicit| {
                 default_base.is_none_or(|default| !same_http_endpoint(explicit, default))
             }) {
@@ -739,7 +781,7 @@ impl ModelRegistry {
                         if let Some(ref hdrs) = cfg.headers {
                             let mut merged = existing.headers.take().unwrap_or_default();
                             for (k, v) in hdrs {
-                                merged.insert(k.clone(), v.clone());
+                                insert_header_ci(&mut merged, k, v.clone());
                             }
                             existing.headers = Some(merged);
                         }
@@ -747,11 +789,20 @@ impl ModelRegistry {
                 }
             }
 
+            let mut seen_ids_for_provider = HashSet::new();
             for entry in normalized_models {
                 let id = entry.id.trim().to_string();
                 if id.is_empty() {
                     bail!(
                         "Model entry for provider '{}' in '{}' has empty id",
+                        provider_trimmed,
+                        path.display()
+                    );
+                }
+                if !seen_ids_for_provider.insert(id.to_ascii_lowercase()) {
+                    bail!(
+                        "Duplicate model id '{}' for provider '{}' in '{}'",
+                        id,
                         provider_trimmed,
                         path.display()
                     );
@@ -766,7 +817,7 @@ impl ModelRegistry {
                     .clone()
                     .or_else(|| existing_idx.map(|i| models[i].base_url.clone()))
                     .unwrap_or_default();
-                if base_url.trim().is_empty() {
+                if base_url.trim().is_empty() && !is_env_endpoint_provider(&provider_key) {
                     bail!(
                         "Custom model '{}/{}' in '{}' requires a non-empty baseUrl",
                         provider_trimmed,
@@ -777,8 +828,17 @@ impl ModelRegistry {
 
                 let api = entry
                     .api
-                    .clone()
-                    .or_else(|| cfg.api.clone())
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| {
+                        cfg.api
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                    })
                     .or_else(|| existing_idx.map(|i| models[i].api.clone()))
                     .unwrap_or_else(|| default_api_for_provider(&provider_trimmed).to_string());
 
@@ -787,17 +847,23 @@ impl ModelRegistry {
                     .unwrap_or_default();
                 if let Some(ref p_hdrs) = cfg.headers {
                     for (k, v) in p_hdrs {
-                        headers.insert(k.clone(), v.clone());
+                        insert_header_ci(&mut headers, k, v.clone());
                     }
                 }
                 if let Some(ref m_hdrs) = entry.headers {
                     for (k, v) in m_hdrs {
-                        headers.insert(k.clone(), v.clone());
+                        insert_header_ci(&mut headers, k, v.clone());
                     }
                 }
 
                 let base_existing = existing_idx.map(|i| &models[i]);
-                let model = Model {
+                let raw_context = entry
+                    .context_window
+                    .or_else(|| base_existing.map(|m| m.context_window));
+                let raw_max_tokens = entry
+                    .max_tokens
+                    .or_else(|| base_existing.map(|m| m.max_tokens));
+                let mut model = Model {
                     id: id.clone(),
                     name: entry
                         .name
@@ -818,14 +884,8 @@ impl ModelRegistry {
                         .cost
                         .or_else(|| base_existing.map(|m| m.cost.clone()))
                         .unwrap_or_default(),
-                    context_window: entry
-                        .context_window
-                        .or_else(|| base_existing.map(|m| m.context_window))
-                        .unwrap_or(128_000),
-                    max_tokens: entry
-                        .max_tokens
-                        .or_else(|| base_existing.map(|m| m.max_tokens))
-                        .unwrap_or(16_384),
+                    context_window: raw_context.unwrap_or(0),
+                    max_tokens: raw_max_tokens.unwrap_or(0),
                     headers: if headers.is_empty() {
                         None
                     } else {
@@ -838,6 +898,64 @@ impl ModelRegistry {
                         .thinking_level_map
                         .or_else(|| base_existing.and_then(|m| m.thinking_level_map.clone())),
                 };
+                if base_existing.is_none() && (raw_context.is_none() || raw_max_tokens.is_none()) {
+                    let enriched = mehh_ai::enrich_discovered_model(
+                        &provider_key,
+                        model.clone(),
+                        mehh_ai::builtin_models_slice(),
+                    );
+                    if raw_context.is_none() {
+                        model.context_window = if enriched.context_window > 0 {
+                            enriched.context_window
+                        } else {
+                            128_000
+                        };
+                    }
+                    if raw_max_tokens.is_none() {
+                        model.max_tokens = if enriched.max_tokens > 0 {
+                            enriched.max_tokens
+                        } else {
+                            16_384
+                        };
+                    }
+                }
+                if entry.max_tokens.is_none() && model.context_window > 0 {
+                    model.max_tokens = model.max_tokens.min(model.context_window);
+                }
+                if model.context_window == 0 {
+                    bail!(
+                        "Model '{}/{}' in '{}' must have contextWindow > 0",
+                        provider_trimmed,
+                        model.id,
+                        path.display()
+                    );
+                }
+                if model.max_tokens == 0 {
+                    bail!(
+                        "Model '{}/{}' in '{}' must have maxTokens > 0",
+                        provider_trimmed,
+                        model.id,
+                        path.display()
+                    );
+                }
+                if model.max_tokens > model.context_window {
+                    bail!(
+                        "Model '{}/{}' in '{}' has maxTokens ({}) exceeding contextWindow ({})",
+                        provider_trimmed,
+                        model.id,
+                        path.display(),
+                        model.max_tokens,
+                        model.context_window
+                    );
+                }
+                if model.input.is_empty() {
+                    bail!(
+                        "Model '{}/{}' in '{}' must declare at least one input modality",
+                        provider_trimmed,
+                        model.id,
+                        path.display()
+                    );
+                }
 
                 if let Some(idx) = existing_idx {
                     models[idx] = model;
@@ -904,9 +1022,6 @@ impl ModelRegistry {
             return false;
         }
         let key = provider.trim().to_ascii_lowercase();
-        if self.discovered_models_for(&key).is_none() {
-            return true;
-        }
         let Some(&fetched_at) = self.discovered_fetched_at_ms.get(&key) else {
             return true;
         };
@@ -1002,6 +1117,22 @@ impl ModelRegistry {
                     model.base_url = base.to_string();
                 } else if let Some(builtin_base) = default_base_url(&provider_key) {
                     model.base_url = builtin_base.to_string();
+                } else if is_env_endpoint_provider(&provider_key) {
+                    if !model.base_url.trim().is_empty() {
+                        let valid_cached_url =
+                            mehh_ai::http_safety::normalize_and_validate_http_url(&model.base_url)
+                                .and_then(|u| {
+                                    mehh_ai::http_safety::check_url_host_policy(
+                                        mehh_ai::http_safety::DnsPolicy::AllowPrivate,
+                                        &u,
+                                    )
+                                    .map(|()| u.as_str().trim_end_matches('/').to_string())
+                                });
+                        match valid_cached_url {
+                            Ok(normalized) => model.base_url = normalized,
+                            Err(_) => continue,
+                        }
+                    }
                 } else {
                     if model.base_url.trim().is_empty() {
                         continue;
@@ -1031,7 +1162,7 @@ impl ModelRegistry {
                     if let Some(ref extra_headers) = cfg.headers {
                         let mut headers = model.headers.take().unwrap_or_default();
                         for (k, v) in extra_headers {
-                            headers.insert(k.clone(), v.clone());
+                            insert_header_ci(&mut headers, k, v.clone());
                         }
                         if !headers.is_empty() {
                             model.headers = Some(headers);
@@ -1052,9 +1183,9 @@ impl ModelRegistry {
                 }
             }
 
+            self.discovered_fetched_at_ms
+                .insert(provider_key.clone(), fetched_at_ms);
             if !merged_for_provider.is_empty() {
-                self.discovered_fetched_at_ms
-                    .insert(provider_key.clone(), fetched_at_ms);
                 self.discovered_by_provider
                     .insert(provider_key, merged_for_provider);
             }
@@ -1075,25 +1206,37 @@ impl ModelRegistry {
             if p_lower.is_empty() {
                 continue;
             }
-            if let Some(discovered) = self.discovered_by_provider.get(&p_lower) {
+            let p_canon = normalize_catalog_provider(&p_lower);
+            let discovered_opt = self.discovered_by_provider.get(&p_lower).or_else(|| {
+                (p_canon != p_lower)
+                    .then(|| self.discovered_by_provider.get(&p_canon))
+                    .flatten()
+            });
+            if let Some(discovered) = discovered_opt {
                 for m in discovered {
-                    if seen.insert((p_lower.clone(), m.id.to_ascii_lowercase())) {
+                    if seen.insert((m.provider.to_ascii_lowercase(), m.id.to_ascii_lowercase())) {
                         out.push(m.clone());
                     }
                 }
-                if let Some(cfg) = self.provider_configs.get(&p_lower) {
-                    for custom in &cfg.models {
-                        if let Some(m) = self.resolve_exact(&p_lower, &custom.id) {
-                            if seen.insert((p_lower.clone(), m.id.to_ascii_lowercase())) {
-                                out.push(m);
+                for cfg_key in [&p_lower, &p_canon] {
+                    if let Some(cfg) = self.provider_configs.get(cfg_key) {
+                        for custom in &cfg.models {
+                            if let Some(m) = self.resolve_exact(cfg_key, &custom.id) {
+                                if seen.insert((
+                                    m.provider.to_ascii_lowercase(),
+                                    m.id.to_ascii_lowercase(),
+                                )) {
+                                    out.push(m);
+                                }
                             }
                         }
                     }
                 }
             } else {
                 for m in &self.models {
-                    if m.provider.eq_ignore_ascii_case(&p_lower)
-                        && seen.insert((p_lower.clone(), m.id.to_ascii_lowercase()))
+                    if (m.provider.eq_ignore_ascii_case(&p_lower)
+                        || m.provider.eq_ignore_ascii_case(&p_canon))
+                        && seen.insert((m.provider.to_ascii_lowercase(), m.id.to_ascii_lowercase()))
                     {
                         out.push(m.clone());
                     }
@@ -1106,13 +1249,19 @@ impl ModelRegistry {
 
     /// Resolves an exact `(provider, model_id)` pair without inventing an empty `base_url`.
     pub fn resolve_exact(&self, provider: &str, model_id: &str) -> Option<Model> {
-        self.models
-            .iter()
-            .find(|m| {
-                m.provider.eq_ignore_ascii_case(provider.trim())
-                    && m.id.eq_ignore_ascii_case(model_id.trim())
-            })
-            .cloned()
+        let p = provider.trim();
+        let id = model_id.trim();
+        let find_for_provider = |target: &str| {
+            self.models
+                .iter()
+                .find(|m| m.provider.eq_ignore_ascii_case(target) && m.id.eq_ignore_ascii_case(id))
+                .cloned()
+        };
+        find_for_provider(p).or_else(|| {
+            mehh_ai::is_azure_openai_provider(p)
+                .then(|| find_for_provider("azure-openai-responses"))
+                .flatten()
+        })
     }
 
     /// Resolves `(provider_or_id, Some(model_id))` or a single specifier (`provider/id`, `id`, or `provider`).
@@ -1132,6 +1281,16 @@ impl ModelRegistry {
             }
         }
 
+        let prefer_direct = mehh_ai::infer_provider_from_model_id(needle).is_some();
+        if prefer_direct {
+            if let Some(found) = self.models.iter().find(|m| {
+                m.id.eq_ignore_ascii_case(needle)
+                    && !m.provider.eq_ignore_ascii_case("github-copilot")
+                    && !m.provider.eq_ignore_ascii_case("openrouter")
+            }) {
+                return Some(found.clone());
+            }
+        }
         if let Some(found) = self
             .models
             .iter()
@@ -1140,10 +1299,17 @@ impl ModelRegistry {
             return Some(found.clone());
         }
 
-        self.models
-            .iter()
-            .find(|m| m.provider.eq_ignore_ascii_case(needle))
-            .cloned()
+        let find_provider_default = |target: &str| {
+            self.models
+                .iter()
+                .find(|m| m.provider.eq_ignore_ascii_case(target))
+                .cloned()
+        };
+        find_provider_default(needle).or_else(|| {
+            mehh_ai::is_azure_openai_provider(needle)
+                .then(|| find_provider_default("azure-openai-responses"))
+                .flatten()
+        })
     }
 
     /// Resolves from catalog / `models.json` / `discovered-models.json`, or synthesizes an enriched
@@ -1178,18 +1344,22 @@ impl ModelRegistry {
             return None;
         }
 
-        let prov_key = prov_raw.to_ascii_lowercase();
-        let cfg_opt = self.provider_configs.get(&prov_key);
+        let prov_lower = prov_raw.to_ascii_lowercase();
+        let prov_key = normalize_catalog_provider(&prov_lower);
+        let cfg_opt = self
+            .provider_configs
+            .get(&prov_key)
+            .or_else(|| self.provider_configs.get(&prov_lower));
         let explicit_base = cfg_opt
             .and_then(|c| c.base_url.as_deref())
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
 
-        let base_url = if matches!(prov_key.as_str(), "amazon-bedrock" | "google-vertex")
-            || mehh_ai::is_azure_openai_provider(&prov_key)
-        {
-            if self.provider_has_explicit_endpoint(&prov_key) {
+        let base_url = if is_env_endpoint_provider(&prov_key) {
+            if self.provider_has_explicit_endpoint(&prov_key)
+                || self.provider_has_explicit_endpoint(&prov_lower)
+            {
                 explicit_base.unwrap_or_default()
             } else {
                 String::new()
@@ -1224,11 +1394,11 @@ impl ModelRegistry {
 fn default_api_for_provider(provider: &str) -> &'static str {
     match provider.trim().to_ascii_lowercase().as_str() {
         "anthropic" => "anthropic-messages",
-        "openai-responses" => "openai-responses",
-        "google" => "google-generative-ai",
+        "openai" | "openai-responses" | "openai-codex" | "openai-chatgpt" => "openai-responses",
+        "google" | "gemini" => "google-generative-ai",
         "google-vertex" => "google-vertex",
         "mistral" => "mistral-conversations",
-        "amazon-bedrock" => "bedrock-converse-stream",
+        "amazon-bedrock" | "bedrock" => "bedrock-converse-stream",
         "azure" | "azure-openai" | "azure-openai-responses" => "azure-openai-responses",
         _ => "openai-completions",
     }
@@ -1241,11 +1411,19 @@ mod tests {
     #[test]
     fn test_builtin_registry_resolves_standard_and_rejects_unknown() {
         let reg = ModelRegistry::builtin_only();
-        let sonnet = reg.resolve_exact("anthropic", "claude-sonnet-4-5").unwrap();
+        let sonnet = reg.resolve_exact("anthropic", "claude-sonnet-5-5").unwrap();
         assert!(!sonnet.base_url.is_empty());
         assert!(reg
             .resolve_exact("openai", "nonexistent-model-xyz")
             .is_none());
+        let az = reg.resolve("azure", None).unwrap();
+        assert_eq!(az.provider, "azure-openai-responses");
+        let az_exact = reg.resolve_exact("azure-openai", "gpt-6.2-sol").unwrap();
+        assert_eq!(az_exact.provider, "azure-openai-responses");
+        assert_eq!(default_api_for_provider("openai-codex"), "openai-responses");
+        assert_eq!(default_api_for_provider("openai-chatgpt"), "openai-responses");
+        assert_eq!(default_api_for_provider("bedrock"), "bedrock-converse-stream");
+        assert!(is_env_endpoint_provider("bedrock"));
     }
 
     #[test]
@@ -1519,13 +1697,13 @@ mod tests {
         let disc_path = dir.path().join("discovered-models.json");
 
         let mut custom_sonnet = ModelRegistry::builtin_only()
-            .resolve_exact("anthropic", "claude-sonnet-4-5")
+            .resolve_exact("anthropic", "claude-sonnet-5-5")
             .unwrap();
         custom_sonnet.reasoning = false;
         save_discovered_provider_models("anthropic", &[custom_sonnet], Some(&disc_path)).unwrap();
 
         let reg = ModelRegistry::load_with_discovered(Some(&models_path), Some(&disc_path)).unwrap();
-        let resolved = reg.resolve_exact("anthropic", "claude-sonnet-4-5").unwrap();
+        let resolved = reg.resolve_exact("anthropic", "claude-sonnet-5-5").unwrap();
         assert!(
             !resolved.reasoning,
             "discovered override without models.json explicit model must update reg.resolve() entry"
@@ -1654,8 +1832,8 @@ mod tests {
 
         // Cached discovered model carries a stale proxy URL and padded model id.
         let stale_model = Model {
-            id: "  claude-sonnet-4-5  ".to_string(),
-            name: "Claude Sonnet 4.5".to_string(),
+            id: "  claude-sonnet-5-5  ".to_string(),
+            name: "Claude Sonnet 5.5".to_string(),
             api: "anthropic-messages".to_string(),
             provider: "anthropic".to_string(),
             base_url: "https://stale-proxy.example.com/v1".to_string(),
@@ -1666,8 +1844,8 @@ mod tests {
         // Reload with no anthropic entry in models.json (cfg_opt is None).
         std::fs::write(&models_path, r#"{"providers":{}}"#).unwrap();
         let reg = ModelRegistry::load_with_discovered(Some(&models_path), Some(&disc_path)).unwrap();
-        let resolved = reg.resolve_exact("anthropic", "claude-sonnet-4-5").unwrap();
-        assert_eq!(resolved.id, "claude-sonnet-4-5");
+        let resolved = reg.resolve_exact("anthropic", "claude-sonnet-5-5").unwrap();
+        assert_eq!(resolved.id, "claude-sonnet-5-5");
         assert_eq!(
             resolved.base_url,
             default_base_url("anthropic").unwrap(),
@@ -1909,7 +2087,7 @@ mod tests {
 
         let reg = ModelRegistry::load_with_path(&models_path).unwrap();
         let claude = reg
-            .resolve("anthropic", Some("claude-sonnet-4-5"))
+            .resolve("anthropic", Some("claude-sonnet-5-5"))
             .expect("built-in anthropic model present");
         assert_eq!(
             claude.api, "openai-completions",
@@ -1922,5 +2100,88 @@ mod tests {
             custom.provider, "mycustom",
             "custom model provider must be stored normalized lowercase"
         );
+    }
+
+    #[test]
+    fn batch2_env_providers_allow_empty_base_url_and_zero_discovery_does_not_loop() {
+        let dir = crate::TempTestDir::new("batch2_models_cfg");
+        let models_path = dir.path().join("models.json");
+        std::fs::write(
+            &models_path,
+            r#"{
+                "providers": {
+                    "amazon-bedrock": {
+                        "models": [{ "id": "custom-bedrock-profile" }]
+                    },
+                    "google-vertex": {
+                        "models": [{ "id": "custom-vertex-model" }]
+                    },
+                    "azure-openai-responses": {
+                        "models": [{ "id": "custom-azure-deploy" }]
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        let disc_path = dir.path().join("discovered-models.json");
+        save_discovered_provider_models("openai", &[], Some(&disc_path)).unwrap();
+
+        let reg = ModelRegistry::load_with_discovered(Some(&models_path), Some(&disc_path)).unwrap();
+        assert!(
+            reg.resolve("amazon-bedrock", Some("custom-bedrock-profile"))
+                .unwrap()
+                .base_url
+                .is_empty()
+        );
+        assert!(
+            reg.resolve("google-vertex", Some("custom-vertex-model"))
+                .unwrap()
+                .base_url
+                .is_empty()
+        );
+        assert!(
+            reg.resolve("azure-openai-responses", Some("custom-azure-deploy"))
+                .unwrap()
+                .base_url
+                .is_empty()
+        );
+
+        let now = mehh_ai::now_ms();
+        assert!(
+            !reg.provider_needs_discovery_refresh("openai", now),
+            "fresh 0-model discovery result must not trigger immediate re-fetch loops"
+        );
+
+        // Built-in override with smaller contextWindow and omitted maxTokens clamps max_tokens cleanly,
+        // and explicit baseUrl on env-endpoint alias (`bedrock`) survives resolve_or_infer_known_family.
+        let alias_models_path = dir.path().join("models_alias.json");
+        std::fs::write(
+            &alias_models_path,
+            r#"{
+                "providers": {
+                    "anthropic": {
+                        "models": [{ "id": "claude-sonnet-5-5", "contextWindow": 32000 }]
+                    },
+                    "bedrock": {
+                        "baseUrl": "https://bedrock-proxy.example.com"
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        let reg_alias = ModelRegistry::load_with_path(&alias_models_path).unwrap();
+        let capped = reg_alias.resolve_exact("anthropic", "claude-sonnet-5-5").unwrap();
+        assert_eq!(capped.context_window, 32000);
+        assert_eq!(capped.max_tokens, 32000);
+        let inferred = reg_alias
+            .resolve_or_infer_known_family("bedrock", Some("claude-sonnet-99"))
+            .unwrap();
+        assert_eq!(inferred.base_url, "https://bedrock-proxy.example.com");
+
+        // remove_discovered_provider_models heals corrupt JSON on disk so subsequent loads succeed.
+        let corrupt_disc = dir.path().join("corrupt-disc.json");
+        std::fs::write(&corrupt_disc, b"{not-valid-json").unwrap();
+        remove_discovered_provider_models("openai", Some(&corrupt_disc)).unwrap();
+        assert!(load_discovered_models(Some(&corrupt_disc)).unwrap().is_empty());
     }
 }

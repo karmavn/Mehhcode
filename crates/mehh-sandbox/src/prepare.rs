@@ -39,12 +39,86 @@ impl std::fmt::Display for SandboxError {
 
 impl std::error::Error for SandboxError {}
 
+/// RAII guard retaining per-invocation sandbox artifacts (e.g. Seatbelt `.sbp` profiles and
+/// private temp directories) until the child process finishes.
+#[derive(Debug, Clone)]
+pub struct SandboxCleanupGuard(#[allow(dead_code)] std::sync::Arc<SandboxCleanupInner>);
+
+#[derive(Debug)]
+struct SandboxCleanupInner {
+    files: Vec<PathBuf>,
+    dirs: Vec<PathBuf>,
+}
+
+impl Drop for SandboxCleanupInner {
+    fn drop(&mut self) {
+        for f in &self.files {
+            let _ = std::fs::remove_file(f);
+        }
+        for d in &self.dirs {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+}
+
+impl SandboxCleanupGuard {
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(crate) fn new(files: Vec<PathBuf>, dirs: Vec<PathBuf>) -> Self {
+        Self(std::sync::Arc::new(SandboxCleanupInner { files, dirs }))
+    }
+}
+
 /// A spawn after policy has been applied to it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct SandboxInvocation {
     pub program: String,
     pub args: Vec<String>,
+    pub extra_env: Vec<(String, String)>,
+    pub cwd: PathBuf,
     pub status: SandboxStatus,
+    cleanup_guard: Option<SandboxCleanupGuard>,
+}
+
+impl PartialEq for SandboxInvocation {
+    fn eq(&self, other: &Self) -> bool {
+        self.program == other.program
+            && self.args == other.args
+            && self.extra_env == other.extra_env
+            && self.cwd == other.cwd
+            && self.status == other.status
+    }
+}
+
+impl Eq for SandboxInvocation {}
+
+impl SandboxInvocation {
+    pub(crate) fn new(
+        program: String,
+        args: Vec<String>,
+        extra_env: Vec<(String, String)>,
+        cwd: PathBuf,
+        status: SandboxStatus,
+    ) -> Self {
+        Self {
+            program,
+            args,
+            extra_env,
+            cwd,
+            status,
+            cleanup_guard: None,
+        }
+    }
+
+    /// Detaches the cleanup guard so the caller controls when per-spawn temp files/dirs are deleted.
+    pub fn take_cleanup_guard(&mut self) -> Option<SandboxCleanupGuard> {
+        self.cleanup_guard.take()
+    }
+
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(crate) fn with_cleanup_guard(mut self, guard: SandboxCleanupGuard) -> Self {
+        self.cleanup_guard = Some(guard);
+        self
+    }
 }
 
 /// Complete execution plan passed to an OS backend before spawning a child process.
@@ -52,16 +126,18 @@ pub struct SandboxInvocation {
 pub struct SandboxPlan {
     pub policy: SandboxPolicy,
     pub cwd: PathBuf,
-    /// Paths mounted read-only or masked even when they do not exist yet.
+    /// Paths protected from writes: macOS Seatbelt denies writes even before paths exist;
+    /// Linux `bwrap` mounts existing paths (and existing intermediate ancestors inside writable
+    /// roots) read-only without mutating host directories.
     pub protected_paths: Vec<PathBuf>,
     /// Paths whose contents must never be readable by the child.
     pub deny_read_paths: Vec<PathBuf>,
-    /// Legacy boolean network toggle kept in sync with `network_mode == NetworkMode::Full`.
-    pub network: bool,
     /// Tri-state network mode (`Off`, `Allowlist`, `Full`).
     pub network_mode: NetworkMode,
     /// Normalized domain allowlist used when `network_mode == NetworkMode::Allowlist`.
     pub allowed_domains: Vec<String>,
+    /// Normalized domain denylist overriding `allowed_domains` when `network_mode == NetworkMode::Allowlist`.
+    pub denied_domains: Vec<String>,
     /// Additional writable roots (currently only used when explicitly configured).
     pub extra_writable_roots: Vec<PathBuf>,
     /// Fail closed if the OS backend cannot enforce full sandbox isolation.
@@ -74,14 +150,18 @@ pub struct SandboxPlan {
     pub proxy_uds_path: Option<PathBuf>,
     /// Binary path used to run the Linux UDS bridge (`mehh --__mehh-sandbox-bridge`).
     pub bridge_exe: Option<PathBuf>,
+    /// Optional per-sandbox private temp directory (used by macOS Seatbelt).
+    pub sandbox_tmpdir: Option<PathBuf>,
     /// Extra environment variables injected for the sandboxed child (e.g., proxy URLs).
     pub extra_env: Vec<(String, String)>,
+    pub(crate) env_scan_truncated: bool,
 }
 
 pub(crate) const PROTECTED_NAMES: &[&str] = &[".git", ".mehh", ".agents", ".codex"];
 const SKIP_SCAN_DIR_NAMES: &[&str] = &["target", "node_modules", ".git", ".venv", "dist", "build"];
-const MAX_ENV_FILES: usize = 256;
-const MAX_WALK_DEPTH: usize = 6;
+const MAX_ENV_FILES: usize = 512;
+const MAX_WALK_DEPTH: usize = 12;
+const MAX_WALK_DIRS: usize = 2048;
 
 fn strip_verbatim_for_cmp(path: &Path) -> PathBuf {
     #[cfg(windows)]
@@ -157,13 +237,38 @@ impl SandboxPlan {
         if let Some(home) = home_dir() {
             deny_read_paths.push(home.join(".ssh"));
             deny_read_paths.push(home.join(".aws"));
+            deny_read_paths.push(home.join(".cargo").join("credentials"));
+            deny_read_paths.push(home.join(".cargo").join("credentials.toml"));
+            deny_read_paths.push(home.join(".gnupg"));
+            deny_read_paths.push(home.join(".kube").join("config"));
+            deny_read_paths.push(home.join(".docker").join("config.json"));
+            deny_read_paths.push(home.join(".config").join("gh").join("hosts.yml"));
+            deny_read_paths.push(home.join(".config").join("gcloud"));
+            deny_read_paths.push(home.join(".azure"));
+            deny_read_paths.push(home.join(".config").join("hub"));
+            deny_read_paths.push(home.join(".config").join("pip").join("pip.conf"));
+            deny_read_paths.push(home.join(".netrc"));
+            deny_read_paths.push(home.join(".npmrc"));
+            deny_read_paths.push(home.join(".pypirc"));
+            deny_read_paths.push(home.join(".git-credentials"));
+            deny_read_paths.push(home.join(".pgpass"));
+            deny_read_paths.push(home.join(".my.cnf"));
+            deny_read_paths.push(home.join(".vault-token"));
+            deny_read_paths.push(home.join(".yarnrc"));
+            deny_read_paths.push(home.join(".yarnrc.yml"));
+            deny_read_paths.push(home.join(".gem").join("credentials"));
+            deny_read_paths.push(home.join(".m2").join("settings.xml"));
+            deny_read_paths.push(home.join(".nuget").join("NuGet").join("NuGet.Config"));
             deny_read_paths.push(home.join(".mehh").join("agent").join("auth.json"));
             deny_read_paths.push(home.join(".mehh").join("agent").join("mcp-auth.json"));
             protected_paths.push(home.join(".mehh").join("agent").join("permissions.json"));
             protected_paths.push(home.join(".mehh").join("agent").join("trust.json"));
         }
-        if policy != SandboxPolicy::DangerFullAccess {
-            deny_read_paths.extend(find_env_files(&cwd));
+        let mut env_scan_truncated = false;
+        if policy != SandboxPolicy::DangerFullAccess && !is_forbidden_writable_root(&cwd) {
+            let (env_files, truncated) = find_env_files_bounded(&cwd);
+            deny_read_paths.extend(env_files);
+            env_scan_truncated = truncated;
         }
 
         let network_mode = if matches!(policy, SandboxPolicy::DangerFullAccess) {
@@ -177,22 +282,24 @@ impl SandboxPlan {
             cwd,
             protected_paths,
             deny_read_paths,
-            network: network_mode == NetworkMode::Full,
             network_mode,
             allowed_domains: Vec::new(),
+            denied_domains: Vec::new(),
             extra_writable_roots: Vec::new(),
             strict: false,
             backend: SandboxBackendPreference::Auto,
             proxy_port: None,
             proxy_uds_path: None,
             bridge_exe: None,
+            sandbox_tmpdir: None,
             extra_env: Vec::new(),
+            env_scan_truncated,
         }
     }
 
-    /// Resolves the effective network mode, honoring both legacy `network: true` and `network_mode`.
+    /// Resolves the effective network mode (`DangerFullAccess` always implies `NetworkMode::Full`).
     pub fn effective_network_mode(&self) -> NetworkMode {
-        if self.policy == SandboxPolicy::DangerFullAccess || self.network {
+        if self.policy == SandboxPolicy::DangerFullAccess {
             NetworkMode::Full
         } else {
             self.network_mode
@@ -201,6 +308,11 @@ impl SandboxPlan {
 
     /// Fail-closed check before any ACL or mount is handed to a child.
     pub fn prepare(&self) -> Result<PreparedSandbox, SandboxError> {
+        if self.env_scan_truncated {
+            return Err(SandboxError::new(
+                "refusing sandbox: workspace .env scan exceeded safety limit",
+            ));
+        }
         let cwd = self
             .cwd
             .canonicalize()
@@ -208,12 +320,30 @@ impl SandboxPlan {
         if !cwd.is_dir() {
             return Err(SandboxError::new("cwd is not a directory"));
         }
+        if self.policy == SandboxPolicy::WorkspaceWrite && is_forbidden_writable_root(&cwd) {
+            return Err(SandboxError::new(format!(
+                "refusing sandbox: system directory '{}' cannot be a writable cwd",
+                cwd.display()
+            )));
+        }
         let mut extra_writable_roots = Vec::new();
         let mut protected_inputs = self.protected_paths.clone();
         let mut deny_read_inputs = self.deny_read_paths.clone();
         if crate::backend::cwd_access(self.policy) == crate::backend::CwdAccess::Writable {
             for raw_root in &self.extra_writable_roots {
-                let canon_root = raw_root.canonicalize().map_err(|e| {
+                let anchored_raw = if raw_root.is_absolute() {
+                    if self.cwd != cwd {
+                        raw_root
+                            .strip_prefix(&self.cwd)
+                            .ok()
+                            .map_or_else(|| raw_root.clone(), |rel| cwd.join(rel))
+                    } else {
+                        raw_root.clone()
+                    }
+                } else {
+                    cwd.join(raw_root)
+                };
+                let canon_root = anchored_raw.canonicalize().map_err(|e| {
                     SandboxError::new(format!(
                         "cannot canonicalize writable root {}: {e}",
                         raw_root.display()
@@ -225,11 +355,22 @@ impl SandboxPlan {
                         raw_root.display()
                     )));
                 }
+                if is_forbidden_writable_root(&canon_root) {
+                    return Err(SandboxError::new(format!(
+                        "refusing sandbox: system directory '{}' cannot be an extra writable root",
+                        canon_root.display()
+                    )));
+                }
+                let mut check_roots: Vec<PathBuf> = std::iter::once(&cwd)
+                    .chain(extra_writable_roots.iter())
+                    .map(|r| strip_verbatim_for_cmp(r))
+                    .collect();
                 let norm_root = strip_verbatim_for_cmp(&canon_root);
-                let (hop, resolved_root) = path_through_writable_symlink_and_resolve(
-                    &canon_root,
-                    std::slice::from_ref(&norm_root),
-                )?;
+                if !check_roots.contains(&norm_root) {
+                    check_roots.push(norm_root);
+                }
+                let (hop, resolved_root) =
+                    path_through_writable_symlink_and_resolve(&anchored_raw, &check_roots)?;
                 if hop || resolved_root != canon_root {
                     return Err(SandboxError::new(format!(
                         "refusing sandbox: writable root {} traverses an unsafe symlink",
@@ -240,7 +381,14 @@ impl SandboxPlan {
                     for name in PROTECTED_NAMES {
                         protected_inputs.push(canon_root.join(name));
                     }
-                    deny_read_inputs.extend(find_env_files(&canon_root));
+                    let (env_files, truncated) = find_env_files_bounded(&canon_root);
+                    if truncated {
+                        return Err(SandboxError::new(format!(
+                            "refusing sandbox: .env scan in writable root '{}' exceeded safety limit",
+                            canon_root.display()
+                        )));
+                    }
+                    deny_read_inputs.extend(env_files);
                     extra_writable_roots.push(canon_root);
                 }
             }
@@ -280,24 +428,13 @@ impl SandboxPlan {
                 };
                 let check_path = reanchored.as_deref().unwrap_or(path);
                 let is_relaxed_monorepo_entry = relax_workspace_symlinks && {
-                    let is_auto_env = check_path
+                    check_path
                         .file_name()
                         .and_then(|n| n.to_str())
                         .is_some_and(is_env_file_name)
                         && norm_cwds
                             .iter()
-                            .any(|root| path_starts_with_norm(&strip_verbatim_for_cmp(check_path), root));
-                    let is_relaxed_dir = matches!(
-                        check_path.file_name().and_then(|n| n.to_str()),
-                        Some(".agents" | ".codex")
-                    ) && check_path
-                        .parent()
-                        .is_some_and(|parent| {
-                            norm_cwds
-                                .iter()
-                                .any(|root| strip_verbatim_for_cmp(parent) == *root)
-                        });
-                    is_auto_env || is_relaxed_dir
+                            .any(|root| path_starts_with_norm(&strip_verbatim_for_cmp(check_path), root))
                 };
                 let (through_symlink, resolved) =
                     path_through_writable_symlink_and_resolve(check_path, &norm_writable_roots)?;
@@ -308,7 +445,7 @@ impl SandboxPlan {
                             path.display()
                         )));
                     }
-                    // For monorepo symlinked `.env` / `.agents` / `.codex` entries in WorkspaceWrite,
+                    // For monorepo symlinked `.env*` entries in WorkspaceWrite,
                     // mask both the symlink path and its canonical resolved target without failing setup.
                     let resolved_target =
                         path_through_writable_symlink_and_resolve(check_path, &[])?.1;
@@ -332,6 +469,11 @@ impl SandboxPlan {
         };
         let protected_paths = check_protected_list(&protected_inputs, "protected path", writable_cwd)?;
         let deny_read_paths = check_protected_list(&deny_read_inputs, "protected path", writable_cwd)?;
+        let missing_protected_paths = protected_paths
+            .iter()
+            .filter(|p| !p.exists())
+            .cloned()
+            .collect();
 
         for p in std::iter::once(&cwd)
             .chain(extra_writable_roots.iter())
@@ -362,8 +504,56 @@ impl SandboxPlan {
             cwd,
             extra_writable_roots,
             protected_paths,
+            missing_protected_paths,
             deny_read_paths,
         })
+    }
+}
+
+fn is_forbidden_writable_root(canon: &Path) -> bool {
+    #[cfg(not(windows))]
+    {
+        const FORBIDDEN: &[&str] = &[
+            "/",
+            "/dev",
+            "/proc",
+            "/sys",
+            "/etc",
+            "/usr",
+            "/bin",
+            "/sbin",
+            "/lib",
+            "/lib64",
+            "/boot",
+            "/System",
+            "/Library",
+            "/private/etc",
+            "/private/var/db",
+        ];
+        if FORBIDDEN.iter().any(|p| canon == Path::new(p)) {
+            return true;
+        }
+        canon.starts_with("/dev") || canon.starts_with("/proc") || canon.starts_with("/sys")
+    }
+    #[cfg(windows)]
+    {
+        let norm = strip_verbatim_for_cmp(canon);
+        let mut comps = norm.components();
+        let has_only_drive_root = matches!(comps.next(), Some(std::path::Component::Prefix(_)))
+            && match comps.next() {
+                None => true,
+                Some(std::path::Component::RootDir) => comps.next().is_none(),
+                Some(_) => false,
+            };
+        if has_only_drive_root {
+            return true;
+        }
+        let sys_root = std::env::var_os("SystemRoot")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        let norm_sys = strip_verbatim_for_cmp(&sys_root);
+        path_starts_with_norm(&norm, &norm_sys)
     }
 }
 
@@ -371,6 +561,7 @@ pub struct PreparedSandbox {
     cwd: PathBuf,
     extra_writable_roots: Vec<PathBuf>,
     protected_paths: Vec<PathBuf>,
+    missing_protected_paths: Vec<PathBuf>,
     deny_read_paths: Vec<PathBuf>,
 }
 
@@ -383,6 +574,9 @@ impl PreparedSandbox {
     }
     pub fn protected_paths(&self) -> &[PathBuf] {
         &self.protected_paths
+    }
+    pub fn missing_protected_paths(&self) -> &[PathBuf] {
+        &self.missing_protected_paths
     }
     pub fn deny_read_paths(&self) -> &[PathBuf] {
         &self.deny_read_paths
@@ -398,6 +592,7 @@ impl PreparedSandbox {
             cwd,
             extra_writable_roots,
             protected_paths: Vec::new(),
+            missing_protected_paths: Vec::new(),
             deny_read_paths: Vec::new(),
         }
     }
@@ -435,19 +630,39 @@ fn ends_with_ignore_ascii_case(s: &str, suffix: &str) -> bool {
 }
 
 #[inline]
+fn is_public_env_template_name(name_s: &str) -> bool {
+    name_s.eq_ignore_ascii_case(".env.example")
+        || name_s.eq_ignore_ascii_case(".env.sample")
+        || name_s.eq_ignore_ascii_case(".env.template")
+}
+
+#[inline]
 pub(crate) fn is_env_file_name(name_s: &str) -> bool {
-    name_s.eq_ignore_ascii_case(".env")
-        || starts_with_ignore_ascii_case(name_s, ".env.")
-        || ends_with_ignore_ascii_case(name_s, ".env")
+    !is_public_env_template_name(name_s)
+        && (name_s.eq_ignore_ascii_case(".env")
+            || name_s.eq_ignore_ascii_case(".envrc")
+            || starts_with_ignore_ascii_case(name_s, ".env.")
+            || ends_with_ignore_ascii_case(name_s, ".env"))
 }
 
 /// Walk a bounded tree for `.env` files. Bounded depth and match count keep
 /// startup predictable on large repositories.
-pub(crate) fn find_env_files(root: &Path) -> Vec<PathBuf> {
-    fn visit(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
-        if depth > MAX_WALK_DEPTH || out.len() >= MAX_ENV_FILES {
+pub(crate) fn find_env_files_bounded(root: &Path) -> (Vec<PathBuf>, bool) {
+    fn visit(
+        dir: &Path,
+        depth: usize,
+        dirs_visited: &mut usize,
+        out: &mut Vec<PathBuf>,
+        truncated: &mut bool,
+    ) {
+        if depth > MAX_WALK_DEPTH {
             return;
         }
+        if *dirs_visited >= MAX_WALK_DIRS || out.len() >= MAX_ENV_FILES {
+            *truncated = true;
+            return;
+        }
+        *dirs_visited += 1;
         let entries = match std::fs::read_dir(dir) {
             Ok(entries) => entries,
             Err(_) => return,
@@ -470,23 +685,35 @@ pub(crate) fn find_env_files(root: &Path) -> Vec<PathBuf> {
             let path = entry.path();
             if should_recurse {
                 if is_env {
-                    out.push(path.clone());
                     if out.len() >= MAX_ENV_FILES {
+                        *truncated = true;
                         return;
                     }
+                    out.push(path.clone());
                 }
-                visit(&path, depth + 1, out);
-            } else if is_env {
-                out.push(path);
-                if out.len() >= MAX_ENV_FILES {
+                visit(&path, depth + 1, dirs_visited, out, truncated);
+                if *truncated {
                     return;
                 }
+            } else if is_env {
+                if out.len() >= MAX_ENV_FILES {
+                    *truncated = true;
+                    return;
+                }
+                out.push(path);
             }
         }
     }
     let mut out = Vec::new();
-    visit(root, 0, &mut out);
-    out
+    let mut dirs_visited = 0usize;
+    let mut truncated = false;
+    visit(root, 0, &mut dirs_visited, &mut out, &mut truncated);
+    (out, truncated)
+}
+
+#[cfg(test)]
+pub(crate) fn find_env_files(root: &Path) -> Vec<PathBuf> {
+    find_env_files_bounded(root).0
 }
 
 /// A protected path that crosses a symlink located inside a writable root
@@ -600,8 +827,19 @@ fn path_through_writable_symlink_and_resolve(
                             SandboxError::new(format!("cannot read symlink {}: {e}", next.display()))
                         })?;
                         let mut target_steps = collect_steps(&target);
-                        if target.is_absolute() || target.has_root() {
+                        if target.is_absolute() {
                             cur = PathBuf::new();
+                            missing = false;
+                        } else if target.has_root() {
+                            // Preserve drive prefix (e.g. `C:`) on Windows drive-relative targets like `\foo\bar`.
+                            cur = cur
+                                .components()
+                                .next()
+                                .and_then(|c| {
+                                    matches!(c, std::path::Component::Prefix(_))
+                                        .then(|| PathBuf::from(c.as_os_str()))
+                                })
+                                .unwrap_or_default();
                             missing = false;
                         }
                         pending.push_front(WalkStep::ExitSymlink);
@@ -634,9 +872,31 @@ fn path_through_writable_symlink_and_resolve(
     Ok((false, cur))
 }
 
+pub(crate) fn is_non_secret_aws_config_key(key: &str) -> bool {
+    const NON_SECRET_AWS: &[&str] = &[
+        "AWS_REGION",
+        "AWS_DEFAULT_REGION",
+        "AWS_PROFILE",
+        "AWS_DEFAULT_PROFILE",
+        "AWS_STS_REGIONAL_ENDPOINTS",
+        "AWS_SDK_LOAD_CONFIG",
+        "AWS_CONFIG_FILE",
+        "AWS_SHARED_CREDENTIALS_FILE",
+        "AWS_EC2_METADATA_DISABLED",
+        "AWS_MAX_ATTEMPTS",
+        "AWS_RETRY_MODE",
+    ];
+    NON_SECRET_AWS
+        .iter()
+        .any(|allowed| key.eq_ignore_ascii_case(allowed))
+}
+
 /// Keys matching the denylist are removed before a child is spawned so build
 /// scripts and `npm test` cannot exfiltrate the agent's credentials.
 pub fn is_secret_env_key(key: &str) -> bool {
+    if is_non_secret_aws_config_key(key) {
+        return false;
+    }
     const SUFFIXES: &[&str] = &[
         "_API_KEY",
         "_APIKEY",
@@ -648,11 +908,32 @@ pub fn is_secret_env_key(key: &str) -> bool {
         "_PASSWORD",
         "_PASSWD",
         "_PRIVATE_KEY",
+        "_CREDENTIAL",
         "_CREDENTIALS",
+        "_AUTH",
+        "_AUTH_HEADER",
+        "_PRIVATE_KEY_PEM",
+        "_KEY_PEM",
+        "_CLIENT_KEY",
+        "_TLS_KEY",
+        "_SSL_KEY",
+        "_SIGNING_KEY",
+        "_ENCRYPTION_KEY",
+        "_MASTER_KEY",
         "_DATABASE_URL",
         "_REDIS_URL",
         "_CONNECTION_STRING",
         "_DSN",
+        "_MONGODB_URI",
+        "_MONGO_URI",
+        "_POSTGRES_URL",
+        "_POSTGRESQL_URL",
+        "_MYSQL_URL",
+        "_AMQP_URL",
+        "_BROKER_URL",
+        "_WEBHOOK_URL",
+        "_BEARER",
+        "_BASIC_AUTH",
     ];
     const EXACT: &[&str] = &[
         "API_KEY",
@@ -664,6 +945,22 @@ pub fn is_secret_env_key(key: &str) -> bool {
         "PRIVATE_KEY",
         "DATABASE_URL",
         "REDIS_URL",
+        "PGPASSWORD",
+        "MYSQL_PWD",
+        "KUBECONFIG",
+        "NETRC",
+        "GIT_ASKPASS",
+        "SSH_ASKPASS",
+        "MONGODB_URI",
+        "MONGO_URI",
+        "POSTGRES_URL",
+        "POSTGRESQL_URL",
+        "MYSQL_URL",
+        "AMQP_URL",
+        "CREDENTIAL",
+        "CREDENTIALS",
+        "AUTH",
+        "VAULT_TOKEN",
         "GOOGLE_APPLICATION_CREDENTIALS",
         "CONNECTION_STRING",
         "DSN",
@@ -680,17 +977,39 @@ pub fn is_secret_env_key(key: &str) -> bool {
         || EXACT.iter().any(|exact| key.eq_ignore_ascii_case(exact))
 }
 
-/// Probes the best available sandbox enforcement status for a given configuration.
+/// Checks both the environment variable name and whether its value embeds URL userinfo credentials
+/// (`scheme://user:pass@host`), e.g. `HTTP_PROXY=http://user:pass@proxy:8080`.
+pub fn is_secret_env_entry(key: &str, value: &str) -> bool {
+    if is_secret_env_key(key) {
+        return true;
+    }
+    if let Some((_, rest)) = value.split_once("://") {
+        let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let authority = &rest[..authority_end];
+        if let Some((userinfo, _)) = authority.split_once('@') {
+            if let Some((_, pass)) = userinfo.split_once(':') {
+                return !pass.is_empty();
+            }
+        }
+    }
+    false
+}
+
+/// Probes the best available sandbox enforcement status for a given policy.
+///
+/// Note: on Windows this reports `Partial` because native spawning uses
+/// `backend::windows::spawn_windows_sandboxed`, whereas `wrap()` (an argv wrapper)
+/// returns `Degraded` on Windows.
 pub fn probe_status_for_config(policy: SandboxPolicy) -> SandboxStatus {
     if policy == SandboxPolicy::DangerFullAccess {
         return SandboxStatus::degraded("DangerFullAccess: sandbox disabled by user");
     }
     #[cfg(target_os = "linux")]
     {
-        if crate::backend::bwrap::find_in_path("bwrap").is_some() {
-            return SandboxStatus::active("bwrap");
+        match crate::backend::bwrap::find_usable_bwrap() {
+            Ok(_) => SandboxStatus::active("bwrap"),
+            Err(reason) => SandboxStatus::degraded(reason),
         }
-        SandboxStatus::degraded("bwrap binary not found on PATH")
     }
     #[cfg(target_os = "macos")]
     {
@@ -703,7 +1022,7 @@ pub fn probe_status_for_config(policy: SandboxPolicy) -> SandboxStatus {
     {
         SandboxStatus::partial(
             "windows-restricted-token",
-            "Restricted token + hardened Job Object active; full FS/net namespaces require Linux/macOS",
+            "Restricted token + hardened Job Object active; user-owned files (including .ssh/.aws/.env/auth.json) remain readable; full FS/net isolation requires Linux/macOS",
         )
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
@@ -720,7 +1039,16 @@ pub fn probe_status_for_sandbox_config(cfg: &SandboxConfig) -> SandboxStatus {
     if cfg.backend == SandboxBackendPreference::None {
         return SandboxStatus::degraded("sandbox backend disabled by configuration");
     }
-    probe_status_for_config(cfg.policy)
+    let status = probe_status_for_config(cfg.policy);
+    if cfg.backend == SandboxBackendPreference::Native && !status.is_enforced() {
+        let base_reason = status
+            .degraded_reason()
+            .unwrap_or("native enforcement is unavailable");
+        return SandboxStatus::degraded(format!(
+            "native OS sandbox backend required ({base_reason})"
+        ));
+    }
+    status
 }
 
 /// Host proxy endpoints and environment variables injected into a sandbox plan.
@@ -748,20 +1076,14 @@ impl ProxyPlanArgs {
 fn apply_sandbox_tmpdir_env(
     plan: &mut SandboxPlan,
     config: &SandboxConfig,
-    eff_net: NetworkMode,
     cwd: &Path,
-    is_macos: bool,
+    _is_macos: bool,
     is_linux: bool,
 ) {
     if config.policy == SandboxPolicy::DangerFullAccess
         || config.backend == SandboxBackendPreference::None
         || plan.extra_env.iter().any(|(k, _)| k == "TMPDIR")
     {
-        return;
-    }
-    if is_macos {
-        plan.extra_env
-            .push(("TMPDIR".to_string(), "/private/tmp".to_string()));
         return;
     }
     if is_linux {
@@ -771,10 +1093,7 @@ fn apply_sandbox_tmpdir_env(
                 .extra_writable_roots
                 .iter()
                 .any(|r| r == Path::new("/tmp"));
-        if (writable_cwd || eff_net == NetworkMode::Allowlist)
-            && cwd != Path::new("/tmp")
-            && !extra_has_tmp
-        {
+        if cwd != Path::new("/tmp") && !extra_has_tmp {
             plan.extra_env
                 .push(("TMPDIR".to_string(), "/tmp".to_string()));
         }
@@ -812,8 +1131,8 @@ pub fn build_sandbox_plan_for_os(
         config.network
     };
     plan.network_mode = eff_net;
-    plan.network = eff_net == NetworkMode::Full;
     plan.allowed_domains = config.allowed_domains.clone();
+    plan.denied_domains = config.denied_domains.clone();
     plan.extra_writable_roots = config.extra_writable_roots.clone();
     plan.strict = config.strict;
     plan.backend = config.backend;
@@ -825,9 +1144,9 @@ pub fn build_sandbox_plan_for_os(
     }
     if let Some(uds) = proxy.uds_path {
         plan.proxy_uds_path = Some(uds);
-        plan.bridge_exe = std::env::current_exe().ok();
+        plan.bridge_exe = crate::bridge::resolved_bridge_exe();
     }
-    apply_sandbox_tmpdir_env(&mut plan, config, eff_net, cwd, is_macos, is_linux);
+    apply_sandbox_tmpdir_env(&mut plan, config, cwd, is_macos, is_linux);
     plan
 }
 
@@ -854,18 +1173,15 @@ mod tests {
             uds_path: None,
         };
         let mac_plan = build_sandbox_plan_for_os(&cfg, cwd, proxy.clone(), true, false);
-        assert_eq!(
-            mac_plan.extra_env.iter().filter(|(k, _)| k == "TMPDIR").count(),
-            1
+        assert!(
+            !mac_plan.extra_env.iter().any(|(k, _)| k == "TMPDIR"),
+            "macOS build_sandbox_plan must not expose global /private/tmp via TMPDIR: {:?}",
+            mac_plan.extra_env
         );
         assert!(mac_plan
             .extra_env
             .iter()
             .any(|(k, v)| k == "HTTP_PROXY" && v == "http://127.0.0.1:12345"));
-        assert!(mac_plan
-            .extra_env
-            .iter()
-            .any(|(k, v)| k == "TMPDIR" && v == "/private/tmp"));
 
         let linux_plan = build_sandbox_plan_for_os(&cfg, cwd, proxy, false, true);
         assert_eq!(

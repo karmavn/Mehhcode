@@ -19,7 +19,7 @@ pub(super) use auth::{
 pub use settings_ui::{copy_toggle, persist_settings, persist_settings_keys, theme_source_exists, thinking_level_label};
 pub(super) use settings_ui::{
     PERMISSION_MODES, apply_setting_cycle_dir, apply_setting_value,
-    apply_theme_choice, build_settings_list, cycle_session_thinking, discover_available_themes,
+    apply_theme_choice, cycle_session_thinking, discover_available_themes,
     effective_permission_mode, effective_settings_snapshot, parse_thinking_level_str,
     permission_mode_description, permission_mode_label, permission_rule_status_message,
     refresh_settings_selector_with_status, set_session_thinking_level,
@@ -28,11 +28,11 @@ pub(super) use settings_ui::{
 };
 #[cfg(test)]
 pub(super) use settings_ui::{
-    apply_setting_cycle, refresh_settings_selector, settings_selector_items,
+    apply_setting_cycle, build_settings_list, refresh_settings_selector, settings_selector_items,
 };
 use settings_ui::{
-    available_themes_with_current, select_list_preselected, theme_description,
-    thinking_levels_for_model,
+    available_themes_cached, available_themes_with_current, build_settings_list_with_themes,
+    select_list_preselected, theme_description, thinking_levels_for_model,
 };
 
 #[cfg(test)]
@@ -84,7 +84,7 @@ pub fn builtin_slash_commands() -> Vec<SelectItem> {
         .collect()
 }
 
-pub(super) fn format_sandbox_status(session: &AgentSession) -> String {
+pub(super) async fn format_sandbox_status(session: &AgentSession) -> String {
     let cfg = session.sandbox_config_snapshot();
     let status = mehh_sandbox::probe_status_for_sandbox_config(&cfg);
     let backend_name = status.backend_name().unwrap_or("none");
@@ -95,11 +95,16 @@ pub(super) fn format_sandbox_status(session: &AgentSession) -> String {
         }
         mehh_sandbox::SandboxStatus::Degraded { reason } => format!("degraded: {reason}"),
     };
-    let stats = session.audit_log.stats();
+    let stats = session.audit_log.stats_async().await;
     let domains = if cfg.allowed_domains.is_empty() {
         "(none)".to_string()
     } else {
         cfg.allowed_domains.join(", ")
+    };
+    let denied_str = if cfg.denied_domains.is_empty() {
+        String::new()
+    } else {
+        format!(" | denied: {}", cfg.denied_domains.join(", "))
     };
     let roots = if cfg.extra_writable_roots.is_empty() {
         "(cwd only)".to_string()
@@ -116,13 +121,14 @@ pub(super) fn format_sandbox_status(session: &AgentSession) -> String {
         .map(|p| p.display().to_string())
         .unwrap_or_else(|| "(disabled)".to_string());
     format!(
-        "Sandbox Status:\n  Policy: {}\n  Trusted workspace: {}\n  Backend: {} ({})\n  Network: {} (domains: {})\n  Writable roots: {}\n  Strict: {} | Secret redaction: {} | Audit log: {}\n  Audit stats: {} events, {} blocked, {} violations, {} redacted ({})",
+        "Sandbox Status:\n  Policy: {}\n  Trusted workspace: {}\n  Backend: {} ({})\n  Network: {} (domains: {}{})\n  Writable roots: {}\n  Strict: {} | Secret redaction: {} | Audit log: {}\n  Audit stats: {} events, {} blocked, {} violations, {} redacted ({})",
         cfg.policy,
         session.trusted,
         backend_name,
         status_detail,
         cfg.network,
         domains,
+        denied_str,
         roots,
         cfg.strict,
         cfg.redact_secrets,
@@ -200,10 +206,12 @@ fn message_to_transcript_item(
         },
         Message::ToolResult(tr) => {
             if tr.tool_name == "subagent" {
+                let sub_obj = tr.details.as_ref().and_then(|d| d.get("subagent"));
                 let mode = tool_args_by_id
                     .get(&tr.tool_call_id)
                     .and_then(|a| a.get("mode"))
                     .and_then(|v| v.as_str())
+                    .or_else(|| sub_obj.and_then(|s| s.get("mode")).and_then(|v| v.as_str()))
                     .or_else(|| {
                         tr.details
                             .as_ref()
@@ -212,22 +220,60 @@ fn message_to_transcript_item(
                     })
                     .unwrap_or("research")
                     .to_string();
+                let status = sub_obj
+                    .and_then(|s| s.get("status"))
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| {
+                        if tr.is_error {
+                            "failed".to_string()
+                        } else {
+                            "completed".to_string()
+                        }
+                    });
+                let children = sub_obj
+                    .and_then(|s| s.get("children"))
+                    .and_then(|c| c.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .enumerate()
+                            .filter_map(|(idx, child)| {
+                                let child_id = child
+                                    .get("child_id")
+                                    .and_then(|v| v.as_str())?
+                                    .to_string();
+                                let c_status = child
+                                    .get("status")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("unknown")
+                                    .to_string();
+                                Some(super::state::SubagentChildRow {
+                                    child_id,
+                                    label: format!("#{}", idx + 1),
+                                    status: c_status,
+                                    detail: String::new(),
+                                })
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 return TranscriptItem::Subagent {
                     id: tr.tool_call_id.clone(),
                     mode,
-                    status: if tr.is_error {
-                        "failed".to_string()
-                    } else {
-                        "completed".to_string()
-                    },
+                    status,
                     is_error: tr.is_error,
-                    children: Vec::new(),
+                    children,
                 };
             }
             let args_summary = tool_args_by_id
                 .get(&tr.tool_call_id)
                 .map(|args| super::events::format_tool_args_summary(&tr.tool_name, args))
                 .unwrap_or_default();
+            let output_preview = super::events::extract_tool_error_preview_and_hint(
+                &tr.content,
+                tr.details.as_ref(),
+                tr.is_error,
+            );
             TranscriptItem::ToolCall {
                 id: tr.tool_call_id.clone(),
                 name: tr.tool_name.clone(),
@@ -238,7 +284,7 @@ fn message_to_transcript_item(
                 },
                 is_error: tr.is_error,
                 args_summary,
-                output_preview: Vec::new(),
+                output_preview,
                 diff: tr
                     .details
                     .as_ref()
@@ -269,7 +315,15 @@ pub fn rebuild_transcript_items(session: &AgentSession) -> Vec<TranscriptItem> {
                     }
                 }
             }
-            items.push(message_to_transcript_item(message, &tool_args_by_id));
+            let item = message_to_transcript_item(message, &tool_args_by_id);
+            if matches!(
+                &item,
+                TranscriptItem::Assistant { thinking, text }
+                    if thinking.is_empty() && text.trim().is_empty()
+            ) {
+                continue;
+            }
+            items.push(item);
         }
     }
     items
@@ -300,9 +354,15 @@ pub(super) fn split_system_prompt(prompt: &str) -> (Option<String>, Option<Strin
     };
 
     let addendum = prompt
-        .find("<addendum>\n")
-        .and_then(|start| {
-            let inner = &prompt[start + "<addendum>\n".len()..];
+        .rfind("\n\n<addendum>\n")
+        .or_else(|| prompt.strip_prefix("<addendum>\n").map(|_| 0))
+        .and_then(|pos| {
+            let tag_start = if prompt[pos..].starts_with("<addendum>\n") {
+                pos
+            } else {
+                pos + 2
+            };
+            let inner = &prompt[tag_start + "<addendum>\n".len()..];
             inner
                 .find("\n</addendum>")
                 .map(|end| inner[..end].to_string())
@@ -346,63 +406,71 @@ pub(super) fn open_session_switcher(session: &AgentSession, state: &mut Interact
     ];
     let mut selected_idx = 0usize;
     let cur_id = session.session().session_id();
-    let cur_path = session.session().file_path().map(|p| p.to_path_buf());
+    let cur_path_norm = session.session().file_path().map(|p| {
+        let canon = mehh_tools::core::context::canonicalize_lossy(p);
+        mehh_tools::core::context::normalize_path_for_comparison(&canon)
+    });
+    let mut matched_current = false;
 
     match crate::session::list_sessions(&session.cwd) {
         Ok(sessions) => {
-            if sessions.is_empty() {
+            for summary in &sessions {
+                let sum_norm = mehh_tools::core::context::normalize_path_for_comparison(
+                    &mehh_tools::core::context::canonicalize_lossy(&summary.path),
+                );
+                let is_current = cur_path_norm
+                    .as_ref()
+                    .is_some_and(|p| p == &sum_norm)
+                    || summary.id == cur_id;
+                if is_current {
+                    matched_current = true;
+                    selected_idx = items.len();
+                }
+                let base_label = summary
+                    .name
+                    .as_deref()
+                    .or(summary.first_prompt.as_deref())
+                    .map(|s| {
+                        mehh_tui::sanitize_terminal_text(s, false)
+                            .chars()
+                            .take(50)
+                            .collect::<String>()
+                    })
+                    .unwrap_or_else(|| summary.id.chars().take(12).collect());
+                let label = if is_current {
+                    format!("{base_label} (current)")
+                } else {
+                    base_label
+                };
+                let desc = format!(
+                    "{} · {} msgs · {}",
+                    summary.id.chars().take(8).collect::<String>(),
+                    summary.entry_count,
+                    summary.timestamp.chars().take(19).collect::<String>()
+                );
+                let mut item = SelectItem::new(
+                    summary.path.to_string_lossy().to_string(),
+                    label,
+                )
+                .with_description(desc);
+                if is_current {
+                    item = item.with_label_color(state.theme.accent.clone());
+                }
+                items.push(item);
+            }
+            if !matched_current {
                 let short_id: String = cur_id.chars().take(8).collect();
                 let name = session
                     .session()
                     .session_name()
                     .unwrap_or_else(|| format!("session {short_id}"));
-                items.push(
+                items.insert(
+                    1,
                     SelectItem::new("__action:current_session", format!("{name} (current)"))
                         .with_description("Current active session (not yet saved to disk)")
                         .with_label_color(state.theme.accent.clone()),
                 );
                 selected_idx = 1;
-            } else {
-                for summary in &sessions {
-                    let is_current = cur_path
-                        .as_ref()
-                        .is_some_and(|p| p == &summary.path)
-                        || summary.id == cur_id;
-                    if is_current {
-                        selected_idx = items.len();
-                    }
-                    let base_label = summary
-                        .name
-                        .as_deref()
-                        .or(summary.first_prompt.as_deref())
-                        .map(|s| {
-                            mehh_tui::sanitize_terminal_text(s, false)
-                                .chars()
-                                .take(50)
-                                .collect::<String>()
-                        })
-                        .unwrap_or_else(|| summary.id.chars().take(12).collect());
-                    let label = if is_current {
-                        format!("{base_label} (current)")
-                    } else {
-                        base_label
-                    };
-                    let desc = format!(
-                        "{} · {} msgs · {}",
-                        summary.id.chars().take(8).collect::<String>(),
-                        summary.entry_count,
-                        summary.timestamp.chars().take(19).collect::<String>()
-                    );
-                    let mut item = SelectItem::new(
-                        summary.path.to_string_lossy().to_string(),
-                        label,
-                    )
-                    .with_description(desc);
-                    if is_current {
-                        item = item.with_label_color(state.theme.accent.clone());
-                    }
-                    items.push(item);
-                }
             }
         }
         Err(e) => {
@@ -434,6 +502,7 @@ pub fn format_hotkeys(keybindings: &Keybindings) -> String {
         ),
         (TuiAction::ScrollUp, "Scroll up"),
         (TuiAction::ScrollDown, "Scroll down"),
+        (TuiAction::ScrollBottom, "Jump to bottom"),
         (TuiAction::ToggleThinking, "Toggle thinking expansion"),
         (TuiAction::HistoryPrev, "Previous history item"),
         (TuiAction::HistoryNext, "Next history item"),
@@ -457,7 +526,7 @@ pub async fn handle_slash_command(
     session: &mut AgentSession,
     state: &mut InteractiveState,
     mcp_manager: Option<&mut McpManager>,
-    _codemode_enabled: bool,
+    codemode_enabled: bool,
 ) -> SlashCommandOutcome {
     let trimmed = input.trim();
     if !trimmed.starts_with('/') {
@@ -490,14 +559,15 @@ Commands:
     /mode [mode]                   Pick permission mode (smart_approve / approve / auto / chat)
     /sandbox [subcommand]          Inspect or change sandbox policy, network, domains, and audit
     /model [model_id]              Switch active model (or open picker)
-    /thinking [off|low|med|high]   Set thinking effort (or open picker)
+    /thinking [off|minimal|low|med|high|xhigh|max]
+                                   Set thinking effort (or open picker)
     /theme [name]                  Pick color theme (or open live preview)
     /scoped-models [list]          Configure models for quick cycling
 
   Session & Branching:
     /new                           Start a fresh session
     /sessions (or /resume)         Switch session or start a new one
-    /tree [entry_id]               Browse and switch session branches
+    /tree [entry_id] [--summarize] Browse and switch session branches
     /fork [entry_id]               Fork the session into a new one
     /clone                         Clone the current session
     /compact [instructions]        Summarize older session history
@@ -542,12 +612,21 @@ Keybindings:
             if let Some(mode_str) = full_arg {
                 match mode_str.parse::<PermissionMode>() {
                     Ok(new_mode) => {
-                        session.set_permission_mode(new_mode).await;
-                        state.items.push(TranscriptItem::System(format!(
-                            "Permission mode set to: {:?} — {} (this session; use /settings to save default)",
-                            new_mode,
-                            permission_mode_description(new_mode)
-                        )));
+                        if new_mode == PermissionMode::Auto
+                            && (!session.trusted || session.no_approve())
+                        {
+                            state.items.push(TranscriptItem::System(
+                                "Cannot enable 'auto' permission mode in an untrusted or --no-approve session."
+                                    .to_string(),
+                            ));
+                        } else {
+                            session.set_permission_mode(new_mode).await;
+                            state.items.push(TranscriptItem::System(format!(
+                                "Permission mode set to: {} — {} (this session; use /settings to save default)",
+                                permission_mode_label(new_mode),
+                                permission_mode_description(new_mode)
+                            )));
+                        }
                     }
                     Err(e) => {
                         state.items.push(TranscriptItem::System(format!(
@@ -557,11 +636,20 @@ Keybindings:
                 }
             } else {
                 let current = session.inspection_manager.mode().await;
-                let selected_idx = PERMISSION_MODES
+                let modes: Vec<PermissionMode> = if !session.trusted || session.no_approve() {
+                    PERMISSION_MODES
+                        .iter()
+                        .copied()
+                        .filter(|&m| m != PermissionMode::Auto)
+                        .collect()
+                } else {
+                    PERMISSION_MODES.to_vec()
+                };
+                let selected_idx = modes
                     .iter()
                     .position(|&m| m == current)
                     .unwrap_or(0);
-                let items: Vec<SelectItem> = PERMISSION_MODES
+                let items: Vec<SelectItem> = modes
                     .iter()
                     .map(|&mode| {
                         let key = permission_mode_label(mode);
@@ -589,22 +677,23 @@ Keybindings:
             SlashCommandOutcome::Handled
         }
         "/sandbox" => {
+            let sb_before = session.sandbox_mcp_state_snapshot();
             let parts: Vec<&str> = full_arg
                 .map(|s| s.split_whitespace().collect())
                 .unwrap_or_default();
             let subcmd = parts.first().map(|s| s.to_ascii_lowercase());
             let rest = parts.get(1..).unwrap_or(&[]);
-            let msg = match (subcmd.as_deref(), rest) {
-                (None, []) | (Some("status"), []) => format_sandbox_status(session),
+            let mut msg = match (subcmd.as_deref(), rest) {
+                (None, []) | (Some("status"), []) => format_sandbox_status(session).await,
                 (Some("policy"), [val]) => match val.parse::<mehh_sandbox::SandboxPolicy>() {
-                    Ok(policy) => match session.set_sandbox_policy_setting(policy) {
+                    Ok(policy) => match session.set_session_sandbox_policy(policy) {
                         Ok(()) => format!("Sandbox policy set to: {policy} (for this session)"),
                         Err(e) => e.to_string(),
                     },
                     Err(e) => e.to_string(),
                 },
                 (Some("net" | "network"), [val]) => match val.parse::<mehh_sandbox::NetworkMode>() {
-                    Ok(net) => match session.set_sandbox_network_setting(net) {
+                    Ok(net) => match session.set_session_sandbox_network(net) {
                         Ok(()) => format!("Sandbox network mode set to: {net} (for this session)"),
                         Err(e) => e.to_string(),
                     },
@@ -619,11 +708,15 @@ Keybindings:
                     }
                     Err(e) => e.to_string(),
                 },
-                (Some("deny"), [dom]) => match session.deny_session_domain(dom) {
-                    Ok(true) => format!("Removed domain from session allowlist: {dom}"),
-                    Ok(false) => format!("Domain was not in active allowlist: {dom}"),
-                    Err(e) => e.to_string(),
-                },
+                (Some("deny"), [dom]) => {
+                    let display_dom = mehh_sandbox::normalize_domain_pattern(dom)
+                        .unwrap_or_else(|_| dom.to_string());
+                    match session.deny_session_domain(dom) {
+                        Ok(true) => format!("Denied egress domain for this session: {display_dom}"),
+                        Ok(false) => format!("Domain was not in active allowlist: {display_dom}"),
+                        Err(e) => e.to_string(),
+                    }
+                }
                 (Some("strict"), [val]) => {
                     match settings_ui::parse_bool_toggle(
                         val,
@@ -632,7 +725,7 @@ Keybindings:
                         "on, off",
                     ) {
                         Ok(strict) => {
-                            session.set_sandbox_strict_setting(strict);
+                            session.set_session_sandbox_strict(strict);
                             format!(
                                 "Sandbox strict mode set to: {} (for this session)",
                                 if strict { "on" } else { "off" }
@@ -642,8 +735,9 @@ Keybindings:
                     }
                 }
                 (Some("audit"), []) => {
-                    let stats = session.audit_log.stats();
-                    let recent = session.audit_log.recent_entries(10);
+                    let stats = session.audit_log.stats_async().await;
+                    let skip = stats.recent.len().saturating_sub(10);
+                    let recent = &stats.recent[skip..];
                     let mut lines = vec![format!(
                         "Security Audit: {} events ({} blocked, {} violations, {} redacted){}",
                         stats.total_events,
@@ -659,12 +753,14 @@ Keybindings:
                         lines.push("No audit entries recorded in this session yet.".to_string());
                     } else {
                         for entry in recent {
+                            let safe_summary =
+                                mehh_tui::sanitize_terminal_text(&entry.target_summary, false);
                             lines.push(format!(
                                 "  [{:?}] {} ({}) — {} [policy={}, redacted={}]",
                                 entry.decision,
                                 entry.tool_name,
                                 entry.tool_call_id,
-                                entry.target_summary,
+                                safe_summary,
                                 entry.sandbox_policy,
                                 entry.secrets_redacted
                             ));
@@ -674,13 +770,30 @@ Keybindings:
                 }
                 _ => "Usage: /sandbox [status | policy <read-only|workspace-write|full-access> | net <off|allowlist|full> | allow <domain> | deny <domain> | strict <on|off> | audit]".to_string(),
             };
+            if session.sandbox_mcp_state_snapshot() != sb_before
+                && mcp_manager
+                    .as_deref()
+                    .is_some_and(McpManager::has_sandbox_affected_servers)
+            {
+                state.queue_mcp_reconnect(
+                    super::state::PendingMcpReconnect::Sandbox { announce: false },
+                );
+                if mcp_manager
+                    .as_deref()
+                    .is_some_and(McpManager::has_http_servers)
+                {
+                    msg.push_str("; reconnecting MCP server(s) to apply sandbox change.");
+                } else {
+                    msg.push_str("; reconnecting stdio MCP server(s) to apply sandbox change.");
+                }
+            }
             state.items.push(TranscriptItem::System(msg));
             SlashCommandOutcome::Handled
         }
         "/new" => {
             match session.session_mut().new_session() {
                 Ok(()) => {
-                    session.finish_session_switch().await;
+                    finish_interactive_session_switch(session, state).await;
                     state.status = None;
                     super::state::sync_state_from_session(state, session);
                     state.items.push(TranscriptItem::System(format!(
@@ -705,7 +818,11 @@ Keybindings:
             SlashCommandOutcome::Compact(custom_instructions)
         }
         "/model" => {
-            if let Some(target) = arg {
+            if !rest.trim().is_empty() {
+                state.items.push(TranscriptItem::System(
+                    "Usage: /model [model_id | refresh]".to_string(),
+                ));
+            } else if let Some(target) = arg {
                 if target.eq_ignore_ascii_case("refresh") {
                     state.pending_model_refresh = Some("__all__".to_string());
                     state.pending_open_model_picker = true;
@@ -720,6 +837,12 @@ Keybindings:
             SlashCommandOutcome::Handled
         }
         "/thinking" => {
+            if !rest.trim().is_empty() {
+                state.items.push(TranscriptItem::System(
+                    "Usage: /thinking [off|minimal|low|medium|high|xhigh|max]".to_string(),
+                ));
+                return SlashCommandOutcome::Handled;
+            }
             let profile = mehh_ai::model_thinking_profile(&session.model);
             let supported_labels = || -> String {
                 profile
@@ -835,7 +958,7 @@ Keybindings:
                         .theme
                         .clone()
                         .unwrap_or_else(|| state.theme.name.clone());
-                    let themes = available_themes_with_current(&active_name);
+                    let themes = available_themes_cached(state, &active_name);
                     let selected_idx = themes
                         .iter()
                         .position(|t| t.eq_ignore_ascii_case(&active_name))
@@ -874,10 +997,12 @@ Keybindings:
         }
         "/settings" => {
             let snapshot = effective_settings_snapshot(session).await;
+            let theme_name = snapshot.theme.as_deref().unwrap_or("dark").to_string();
+            let themes = available_themes_cached(state, &theme_name);
             if let Some(first) = arg {
                 let value_part = rest.trim();
                 if value_part.is_empty() {
-                    let mut sl = build_settings_list(&snapshot);
+                    let mut sl = build_settings_list_with_themes(&snapshot, Some(&themes));
                     let mut list = SelectList::new(settings_selector_items_from_list(&sl), 8);
                     list.set_filter(first);
                     sl.set_filter(first);
@@ -887,8 +1012,16 @@ Keybindings:
                         settings_list: Some(sl),
                     });
                 } else {
+                    let sb_before = session.sandbox_mcp_state_snapshot();
                     match apply_setting_value(first, value_part, session, state).await {
                         Ok((key, summary)) => {
+                            if session.sandbox_mcp_state_snapshot() != sb_before {
+                                state.queue_mcp_reconnect(
+                                    super::state::PendingMcpReconnect::Sandbox {
+                                        announce: true,
+                                    },
+                                );
+                            }
                             let msg = match persist_settings(
                                 &session.settings,
                                 &key,
@@ -905,7 +1038,7 @@ Keybindings:
                     }
                 }
             } else {
-                let sl = build_settings_list(&snapshot);
+                let sl = build_settings_list_with_themes(&snapshot, Some(&themes));
                 let items = settings_selector_items_from_list(&sl);
                 state.open_modal(Selector {
                     kind: SelectorKind::Settings,
@@ -951,6 +1084,18 @@ Keybindings:
                 state.items.push(TranscriptItem::System(
                     "Cannot run /undo in chat (read-only) mode. Switch mode with /mode first."
                         .to_string(),
+                ));
+                return SlashCommandOutcome::Handled;
+            }
+            if session.sandbox_config_snapshot().policy == mehh_sandbox::SandboxPolicy::ReadOnly {
+                state.items.push(TranscriptItem::System(
+                    "Cannot run /undo while sandbox policy is read-only.".to_string(),
+                ));
+                return SlashCommandOutcome::Handled;
+            }
+            if !session.trusted || session.no_approve() {
+                state.items.push(TranscriptItem::System(
+                    "Cannot run /undo in an untrusted or --no-approve workspace.".to_string(),
                 ));
                 return SlashCommandOutcome::Handled;
             }
@@ -1086,6 +1231,7 @@ Keybindings:
                         }
                         match session.navigate_tree(id, false, None).await {
                             Ok(_) => {
+                                finish_interactive_session_switch(session, state).await;
                                 super::state::sync_state_from_session(state, session);
                                 state
                                     .items
@@ -1108,6 +1254,8 @@ Keybindings:
                             .items
                             .push(TranscriptItem::System("Session tree is empty.".to_string()));
                     } else {
+                        let selected_idx =
+                            tree.iter().position(|node| node.is_active).unwrap_or(0);
                         let items: Vec<SelectItem> = tree
                             .iter()
                             .map(|node| {
@@ -1124,7 +1272,7 @@ Keybindings:
                             .collect();
                         state.open_modal(Selector {
                             kind: SelectorKind::Tree,
-                            list: SelectList::new(items, 10),
+                            list: select_list_preselected(items, 10, selected_idx),
                             settings_list: None,
                         });
                     }
@@ -1154,7 +1302,7 @@ Keybindings:
                     Ok(new_session) => {
                         let new_id = new_session.session_id().to_string();
                         session.session = new_session;
-                        session.finish_session_switch().await;
+                        finish_interactive_session_switch(session, state).await;
                         super::state::sync_state_from_session(state, session);
                         state.items.push(TranscriptItem::System(format!(
                             "Forked session into {new_id}"
@@ -1172,7 +1320,7 @@ Keybindings:
                 Ok(new_session) => {
                     let new_id = new_session.session_id().to_string();
                     session.session = new_session;
-                    session.finish_session_switch().await;
+                    finish_interactive_session_switch(session, state).await;
                     super::state::sync_state_from_session(state, session);
                     state.items.push(TranscriptItem::System(format!(
                         "Cloned session into {new_id}"
@@ -1185,7 +1333,11 @@ Keybindings:
             SlashCommandOutcome::Handled
         }
         "/connect" => {
-            if let Some(provider) = arg {
+            if !rest.trim().is_empty() {
+                state.items.push(TranscriptItem::System(
+                    "Usage: /connect [provider]".to_string(),
+                ));
+            } else if let Some(provider) = arg {
                 open_connect_for_provider(provider, session, state);
             } else {
                 open_connect_provider_selector(session, state);
@@ -1199,11 +1351,10 @@ Keybindings:
         "/login" => {
             match arg {
                 Some(provider) => {
-                    let api_key = if rest.trim().is_empty() {
-                        None
-                    } else {
-                        Some(rest.trim())
-                    };
+                    let api_key = full_arg
+                        .and_then(|fa| fa.strip_prefix(provider))
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
                     if let Some(key) = api_key {
                         match perform_login(provider, Some(key), state.auth_file.as_deref()).await {
                             Ok(msg) => {
@@ -1231,8 +1382,25 @@ Keybindings:
                     } else if crate::auth::oauth_kind_for_provider(provider).is_some() {
                         SlashCommandOutcome::StartOAuthLogin(provider.to_string())
                     } else {
-                        if !state.has_tool_approval() {
-                            let prov_lower = provider.trim().to_ascii_lowercase();
+                        let prov_lower = provider.trim().to_ascii_lowercase();
+                        let (reg, warn) = load_interactive_registry(state);
+                        if let Some(w) = warn {
+                            state.items.push(TranscriptItem::System(w));
+                        }
+                        let known_provider = mehh_ai::find_provider_spec(&prov_lower).is_some()
+                            || reg
+                                .provider_configs()
+                                .keys()
+                                .any(|p| p.eq_ignore_ascii_case(&prov_lower))
+                            || reg
+                                .models()
+                                .iter()
+                                .any(|m| m.provider.eq_ignore_ascii_case(&prov_lower));
+                        if !known_provider {
+                            state.items.push(TranscriptItem::System(format!(
+                                "Unknown provider '{provider}'. Use /connect to pick a provider or register a custom endpoint."
+                            )));
+                        } else if !state.has_tool_approval() {
                             let display = mehh_ai::find_provider_spec(&prov_lower)
                                 .map(|s| s.display_name.to_string())
                                 .unwrap_or_else(|| prov_lower.clone());
@@ -1261,11 +1429,17 @@ Keybindings:
             }
         }
         "/logout" => {
-            match arg {
-                Some(provider) => disconnect_provider(provider, session, state).await,
-                None => state.items.push(TranscriptItem::System(
+            if !rest.trim().is_empty() {
+                state.items.push(TranscriptItem::System(
                     "Usage: /logout <provider>".to_string(),
-                )),
+                ));
+            } else {
+                match arg {
+                    Some(provider) => disconnect_provider(provider, session, state).await,
+                    None => state.items.push(TranscriptItem::System(
+                        "Usage: /logout <provider>".to_string(),
+                    )),
+                }
             }
             SlashCommandOutcome::Handled
         }
@@ -1295,7 +1469,10 @@ Keybindings:
         "/copy" => {
             let messages = session.session().build_context_messages();
             let last_assistant = messages.iter().rev().find_map(|m| match m {
-                Message::Assistant(a) => Some(a.text_content()),
+                Message::Assistant(a) => {
+                    let t = a.text_content();
+                    (!t.trim().is_empty()).then_some(t)
+                }
                 _ => None,
             });
             match last_assistant {
@@ -1366,7 +1543,9 @@ Keybindings:
             let entries_count = s.entries().len();
             let messages = s.build_context_messages();
             let msg_count = messages.len();
-            let tokens = crate::compaction::estimate_context_tokens(&messages);
+            let msg_tokens = crate::compaction::estimate_context_tokens(&messages);
+            let prompt_tools_tokens = session.cached_prompt_and_tools_tokens;
+            let tokens = msg_tokens.saturating_add(prompt_tools_tokens);
             let mut input: u64 = 0;
             let mut output: u64 = 0;
             let mut cache_read: u64 = 0;
@@ -1412,15 +1591,45 @@ Keybindings:
             SlashCommandOutcome::Handled
         }
         "/reload" => {
+            let sb_before = session.sandbox_mcp_state_snapshot();
             match session.reload() {
                 Ok(()) => {
                     state.theme_preview_cache.clear();
                     state.cached_available_themes = None;
                     state.set_theme(Theme::load(session.settings.theme.as_deref()));
                     refresh_connected_state(session, state);
-                    state.items.push(TranscriptItem::System(
-                        "Reloaded settings, skills, and prompt templates.".to_string(),
-                    ));
+                    let mut reload_msg =
+                        "Reloaded settings, skills, and prompt templates.".to_string();
+                    if let Some(mgr) = mcp_manager {
+                        match mgr.reload_configs_from_disk().await {
+                            Ok(has_servers) => {
+                                state.mcp_summaries = mgr.summaries().to_vec();
+                                sync_mcp_tools(session, mgr.tools().to_vec(), codemode_enabled);
+                                if has_servers {
+                                    state.queue_mcp_reconnect(
+                                        super::state::PendingMcpReconnect::FullReload,
+                                    );
+                                } else {
+                                    state.cancel_active_mcp_reconnect();
+                                }
+                            }
+                            Err(e) => {
+                                reload_msg = format!(
+                                    "Reloaded settings, skills, and prompt templates (MCP config reload failed: {e})"
+                                );
+                                if session.sandbox_mcp_state_snapshot() != sb_before
+                                    && mgr.has_sandbox_affected_servers()
+                                {
+                                    state.queue_mcp_reconnect(
+                                        super::state::PendingMcpReconnect::Sandbox {
+                                            announce: true,
+                                        },
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    state.items.push(TranscriptItem::System(reload_msg));
                 }
                 Err(e) => {
                     state.items.push(TranscriptItem::System(format!(
@@ -1488,6 +1697,32 @@ Keybindings:
             SlashCommandOutcome::Handled
         }
         "/export" => {
+            if session.inspection_manager.mode().await == crate::tool_inspection::PermissionMode::Chat {
+                state.items.push(TranscriptItem::System(
+                    "Cannot run /export in chat (read-only) mode. Switch mode with /mode first."
+                        .to_string(),
+                ));
+                return SlashCommandOutcome::Handled;
+            }
+            if !session.trusted || session.no_approve() {
+                state.items.push(TranscriptItem::System(
+                    "Cannot run /export in an untrusted or --no-approve workspace.".to_string(),
+                ));
+                return SlashCommandOutcome::Handled;
+            }
+            let write_policy = match mehh_tools::core::context::effective_write_path_policy(
+                &session.cwd,
+                &session.path_policy(),
+                Some(&session.sandbox_config),
+            ) {
+                Ok(p) => p,
+                Err(e) => {
+                    state.items.push(TranscriptItem::System(format!(
+                        "Failed to export session: {e}"
+                    )));
+                    return SlashCommandOutcome::Handled;
+                }
+            };
             let default_path =
                 PathBuf::from(format!("session_{}.jsonl", session.session().session_id()));
             let raw_path = full_arg.map(PathBuf::from).unwrap_or(default_path);
@@ -1496,6 +1731,22 @@ Keybindings:
             } else {
                 session.cwd.join(raw_path)
             };
+            let norm_out = mehh_tools::core::context::normalize_path_for_comparison(
+                &mehh_tools::core::context::canonicalize_lossy(&out_path),
+            );
+            if let Err(e) = write_policy.validate(&out_path) {
+                state.items.push(TranscriptItem::System(format!(
+                    "Failed to export session: {e}"
+                )));
+                return SlashCommandOutcome::Handled;
+            }
+            if crate::tool_inspection::is_protected_resolved_path(&norm_out.to_string_lossy()) {
+                state.items.push(TranscriptItem::System(
+                    "Failed to export session: target path points to a protected directory or credential file"
+                        .to_string(),
+                ));
+                return SlashCommandOutcome::Handled;
+            }
             match session.session().export_jsonl(&out_path) {
                 Ok(()) => {
                     state.items.push(TranscriptItem::System(format!(
@@ -1514,7 +1765,37 @@ Keybindings:
         "/import" => {
             match full_arg {
                 Some(file_path_str) => {
-                    let path = PathBuf::from(file_path_str.trim());
+                    let raw = PathBuf::from(file_path_str.trim());
+                    let path = if raw.is_relative() {
+                        session.cwd.join(raw)
+                    } else {
+                        raw
+                    };
+                    let read_policy = session.path_policy();
+                    if let Err(e) = read_policy.validate(&path) {
+                        state.items.push(TranscriptItem::System(format!(
+                            "Failed to import session: {e}"
+                        )));
+                        return SlashCommandOutcome::Handled;
+                    }
+                    let norm_in = mehh_tools::core::context::normalize_path_for_comparison(
+                        &mehh_tools::core::context::canonicalize_lossy(&path),
+                    );
+                    if (!session.trusted
+                        || matches!(
+                            read_policy,
+                            mehh_tools::core::context::PathPolicy::WorkspaceOnly(_)
+                        ))
+                        && crate::tool_inspection::is_protected_resolved_path(
+                            &norm_in.to_string_lossy(),
+                        )
+                    {
+                        state.items.push(TranscriptItem::System(
+                            "Failed to import session: source path points to a protected file"
+                                .to_string(),
+                        ));
+                        return SlashCommandOutcome::Handled;
+                    }
                     match SessionManager::open_existing_file(&path, session.cwd.clone()) {
                         Ok(new_session) => {
                             let id = new_session.session_id().to_string();
@@ -1523,7 +1804,7 @@ Keybindings:
                                 .map(|p| p.display().to_string())
                                 .unwrap_or_else(|| path.display().to_string());
                             session.session = new_session;
-                            session.finish_session_switch().await;
+                            finish_interactive_session_switch(session, state).await;
                             super::state::sync_state_from_session(state, session);
                             state.items.push(TranscriptItem::System(format!(
                                 "Imported session {id} from {display_path}"
@@ -1545,6 +1826,19 @@ Keybindings:
             SlashCommandOutcome::Handled
         }
         _ => SlashCommandOutcome::NotACommand,
+    }
+}
+
+pub(in crate::interactive) async fn finish_interactive_session_switch(
+    session: &mut AgentSession,
+    state: &mut InteractiveState,
+) {
+    let sb_before = session.sandbox_mcp_state_snapshot();
+    session.finish_session_switch().await;
+    if session.sandbox_mcp_state_snapshot() != sb_before {
+        state.queue_mcp_reconnect(super::state::PendingMcpReconnect::Sandbox {
+            announce: true,
+        });
     }
 }
 

@@ -1,7 +1,5 @@
 #[cfg(any(target_os = "linux", test))]
-use std::path::Path;
-#[cfg(target_os = "linux")]
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[cfg(any(target_os = "linux", test))]
 use crate::backend::{cwd_access, CwdAccess};
@@ -29,30 +27,77 @@ pub(crate) fn find_in_path(binary: &str) -> Option<PathBuf> {
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn linux_wrapper(plan: &SandboxPlan, prepared: &PreparedSandbox) -> Option<(String, Vec<String>)> {
-    let bwrap = find_in_path("bwrap")?;
-    Some((
+pub(crate) fn find_usable_bwrap() -> Result<PathBuf, String> {
+    use std::collections::HashMap;
+    use std::process::{Command, Stdio};
+    use std::sync::{Mutex, OnceLock};
+
+    static BWRAP_PROBE_CACHE: OnceLock<Mutex<HashMap<PathBuf, bool>>> = OnceLock::new();
+    let Some(path) = find_in_path("bwrap") else {
+        return Err("bwrap binary not found on PATH".to_string());
+    };
+    let cache = BWRAP_PROBE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(&usable) = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&path)
+    {
+        return if usable {
+            Ok(path)
+        } else {
+            Err("bwrap found but unprivileged user namespaces are blocked by kernel/AppArmor"
+                .to_string())
+        };
+    }
+    let usable = Command::new(&path)
+        .args(["--unshare-user", "--ro-bind", "/", "/", "--", "true"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(path.clone(), usable);
+    if usable {
+        Ok(path)
+    } else {
+        Err("bwrap found but unprivileged user namespaces are blocked by kernel/AppArmor"
+            .to_string())
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn linux_wrapper_with_bwrap(
+    bwrap: &Path,
+    plan: &SandboxPlan,
+    prepared: &PreparedSandbox,
+) -> (String, Vec<String>) {
+    (
         bwrap.to_string_lossy().into_owned(),
         linux_wrapper_args(plan, prepared),
-    ))
+    )
 }
 
 #[cfg(any(target_os = "linux", test))]
 pub(crate) fn linux_wrapper_args(plan: &SandboxPlan, prepared: &PreparedSandbox) -> Vec<String> {
     let writable_cwd = cwd_access(plan.policy) == CwdAccess::Writable;
     let net_mode = plan.effective_network_mode();
-    let cwd_is_tmp = prepared.cwd() == Path::new("/tmp");
-    let extra_has_tmp = writable_cwd
-        && prepared
-            .extra_writable_roots()
-            .iter()
-            .any(|r| r == Path::new("/tmp"));
+    let host_binds_tmp = prepared.cwd() == Path::new("/tmp")
+        || (writable_cwd
+            && prepared
+                .extra_writable_roots()
+                .iter()
+                .any(|r| r == Path::new("/tmp")));
     let mut args = vec![
         "--new-session".to_string(),
         "--die-with-parent".to_string(),
         "--unshare-user".to_string(),
         "--unshare-pid".to_string(),
         "--unshare-ipc".to_string(),
+        "--unshare-uts".to_string(),
+        "--unshare-cgroup-try".to_string(),
     ];
     if net_mode != NetworkMode::Full {
         args.push("--unshare-net".to_string());
@@ -66,25 +111,47 @@ pub(crate) fn linux_wrapper_args(plan: &SandboxPlan, prepared: &PreparedSandbox)
     args.push("/dev".to_string());
     args.push("--proc".to_string());
     args.push("/proc".to_string());
-    if (writable_cwd || net_mode == NetworkMode::Allowlist) && !cwd_is_tmp && !extra_has_tmp {
+    if !host_binds_tmp {
+        if writable_cwd {
+            args.push("--size".to_string());
+            args.push("536870912".to_string());
+        }
         args.push("--tmpfs".to_string());
         args.push("/tmp".to_string());
     }
-    let cwd_is_run = prepared.cwd() == Path::new("/run");
-    let extra_has_run = writable_cwd
-        && prepared
-            .extra_writable_roots()
-            .iter()
-            .any(|r| r == Path::new("/run"));
-    if net_mode == NetworkMode::Allowlist
+    let host_binds_run = prepared.cwd() == Path::new("/run")
+        || (writable_cwd
+            && prepared
+                .extra_writable_roots()
+                .iter()
+                .any(|r| r == Path::new("/run")));
+    let mounted_run_tmpfs = net_mode == NetworkMode::Allowlist
         && plan.proxy_uds_path.is_some()
         && plan.bridge_exe.is_some()
-        && !cwd_is_run
-        && !extra_has_run
-    {
+        && !host_binds_run;
+    if mounted_run_tmpfs {
         // `/run` must be writable before creating `/run/mehh-sandbox` under `--ro-bind / /`.
         args.push("--tmpfs".to_string());
         args.push("/run".to_string());
+    }
+    let is_wsl = Path::new("/run/WSL").exists()
+        || Path::new("/mnt/wslg/distro").exists()
+        || Path::new("/proc/sys/fs/binfmt_misc/WSLInterop").exists();
+    if is_wsl {
+        for letter in b'a'..=b'z' {
+            let mnt_path = format!("/mnt/{}", letter as char);
+            let p = Path::new(&mnt_path);
+            if p.exists()
+                && prepared.cwd() != p
+                && !(writable_cwd
+                    && prepared.extra_writable_roots().iter().any(|r| r == p))
+            {
+                args.push("--tmpfs".to_string());
+                args.push(mnt_path.clone());
+                args.push("--remount-ro".to_string());
+                args.push(mnt_path);
+            }
+        }
     }
     let cwd = prepared.cwd().to_string_lossy().into_owned();
     let cwd_bind = if writable_cwd {
@@ -107,12 +174,37 @@ pub(crate) fn linux_wrapper_args(plan: &SandboxPlan, prepared: &PreparedSandbox)
         }
     }
 
-    for path in prepared.protected_paths() {
-        let rendered = path.to_string_lossy().into_owned();
-        if path.exists() {
+    let mut ro_bound_protected: Vec<String> = Vec::new();
+    let mut push_ro_protected = |p: &Path| {
+        let rendered = p.to_string_lossy().into_owned();
+        if !ro_bound_protected.contains(&rendered) {
             args.push("--ro-bind".to_string());
             args.push(rendered.clone());
-            args.push(rendered);
+            args.push(rendered.clone());
+            ro_bound_protected.push(rendered);
+        }
+    };
+    for path in prepared.protected_paths() {
+        if path.exists() {
+            push_ro_protected(path);
+        } else if writable_cwd {
+            // Lock nearest existing ancestor strictly inside a writable root (never the root itself).
+            let containing_root = std::iter::once(prepared.cwd())
+                .chain(prepared.extra_writable_roots().iter().map(PathBuf::as_path))
+                .find(|root| path.starts_with(root) && path != *root);
+            if let Some(root) = containing_root {
+                let mut anc = path.parent();
+                while let Some(cur) = anc {
+                    if cur == root || !cur.starts_with(root) {
+                        break;
+                    }
+                    if cur.exists() {
+                        push_ro_protected(cur);
+                        break;
+                    }
+                    anc = cur.parent();
+                }
+            }
         }
     }
     for path in prepared.deny_read_paths() {
@@ -123,6 +215,8 @@ pub(crate) fn linux_wrapper_args(plan: &SandboxPlan, prepared: &PreparedSandbox)
             args.push(rendered);
         } else if path.is_dir() {
             args.push("--tmpfs".to_string());
+            args.push(rendered.clone());
+            args.push("--remount-ro".to_string());
             args.push(rendered);
         }
     }
@@ -131,18 +225,39 @@ pub(crate) fn linux_wrapper_args(plan: &SandboxPlan, prepared: &PreparedSandbox)
         if Path::new(wsl_path).exists() {
             args.push("--tmpfs".to_string());
             args.push(wsl_path.to_string());
+            args.push("--remount-ro".to_string());
+            args.push(wsl_path.to_string());
         }
     }
     if net_mode == NetworkMode::Allowlist {
         if let (Some(uds), Some(bridge)) = (&plan.proxy_uds_path, &plan.bridge_exe) {
             let uds_str = uds.to_string_lossy().into_owned();
+            let (proxy_dir, proxy_sock) = if host_binds_run && host_binds_tmp {
+                ("/dev/mehh-sandbox", "/dev/mehh-sandbox/proxy.sock")
+            } else if host_binds_run {
+                ("/tmp/mehh-sandbox", "/tmp/mehh-sandbox/proxy.sock")
+            } else {
+                ("/run/mehh-sandbox", CONTAINER_PROXY_SOCKET_PATH)
+            };
             // Mount the proxy socket in an isolated tmpfs directory independent of `/tmp`,
-            // so `cwd == /tmp` in ReadOnly or WorkspaceWrite never fails (`EROFS`) or touches host `/tmp`.
+            // falling back to `/tmp/mehh-sandbox` or `/dev/mehh-sandbox` when host mounts collide.
             args.push("--tmpfs".to_string());
-            args.push("/run/mehh-sandbox".to_string());
+            args.push(proxy_dir.to_string());
             args.push("--bind".to_string());
             args.push(uds_str);
-            args.push(CONTAINER_PROXY_SOCKET_PATH.to_string());
+            args.push(proxy_sock.to_string());
+            if !writable_cwd {
+                args.push("--remount-ro".to_string());
+                args.push(proxy_dir.to_string());
+                if mounted_run_tmpfs {
+                    args.push("--remount-ro".to_string());
+                    args.push("/run".to_string());
+                }
+                if !host_binds_tmp {
+                    args.push("--remount-ro".to_string());
+                    args.push("/tmp".to_string());
+                }
+            }
 
             let bridge_str = bridge.to_string_lossy().into_owned();
             if !bridge_str.starts_with("/usr/") && !bridge_str.starts_with("/bin/") {
@@ -153,10 +268,14 @@ pub(crate) fn linux_wrapper_args(plan: &SandboxPlan, prepared: &PreparedSandbox)
             args.push("--".to_string());
             args.push(bridge_str);
             args.push(crate::bridge::SANDBOX_BRIDGE_FLAG.to_string());
-            args.push(CONTAINER_PROXY_SOCKET_PATH.to_string());
+            args.push(proxy_sock.to_string());
             args.push("--".to_string());
             return args;
         }
+    }
+    if !writable_cwd && !host_binds_tmp {
+        args.push("--remount-ro".to_string());
+        args.push("/tmp".to_string());
     }
     args.push("--".to_string());
     args

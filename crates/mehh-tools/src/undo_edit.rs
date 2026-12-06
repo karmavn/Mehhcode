@@ -1587,6 +1587,7 @@ pub struct UndoEditTool {
     pub cwd: PathBuf,
     pub path_policy: PathPolicy,
     pub undo_store: Arc<EditUndoStore>,
+    pub sandbox_config: Option<crate::SharedSandboxConfig>,
 }
 
 impl UndoEditTool {
@@ -1595,6 +1596,7 @@ impl UndoEditTool {
             cwd,
             path_policy: PathPolicy::Unrestricted,
             undo_store,
+            sandbox_config: None,
         }
     }
 
@@ -1603,23 +1605,25 @@ impl UndoEditTool {
         self
     }
 
-    fn resolve_path(&self, p: &str) -> Result<PathBuf, String> {
-        context::resolve_path(&self.cwd, &self.path_policy, p)
+    pub fn with_sandbox_config(mut self, sandbox_config: crate::SharedSandboxConfig) -> Self {
+        self.sandbox_config = Some(sandbox_config);
+        self
     }
 
     async fn execute_single_file(
         &self,
         path_str: &str,
+        effective_policy: &PathPolicy,
         params: &serde_json::Map<String, serde_json::Value>,
         cancel: CancellationToken,
     ) -> Result<AgentToolResult, String> {
-        let full_path = self.resolve_path(path_str)?;
+        let full_path = context::resolve_path(&self.cwd, effective_policy, path_str)?;
         // Same revalidation as `write`/`edit`: bound to the inspector-approved
         // target so a swapped symlink cannot redirect the restore.
         let inspected_target = crate::core::fs::inspected_target(params, &full_path).await;
         // The requested path passed policy, but a dangling symlink can resolve
         // to a target outside the allowed roots. Validate the target itself.
-        self.path_policy.validate(&inspected_target)?;
+        effective_policy.validate(&inspected_target)?;
         let undo_store = self.undo_store.clone();
         let cancel_inner = cancel.clone();
         let queue_target = inspected_target.clone();
@@ -1840,6 +1844,12 @@ impl AgentTool for UndoEditTool {
             Some(_) => return Err("Invalid parameter 'force': expected boolean".to_string()),
         };
 
+        let effective_policy = context::effective_write_path_policy(
+            &self.cwd,
+            &self.path_policy,
+            self.sandbox_config.as_ref(),
+        )?;
+
         match (path_arg, scope_arg) {
             (Some(_), Some(UndoScope::LastTx)) => Err(
                 "Conflicting arguments: 'path' cannot be set when scope is 'last_tx'".to_string(),
@@ -1848,14 +1858,15 @@ impl AgentTool for UndoEditTool {
                 Err("Missing required parameter 'path' when scope is 'file'".to_string())
             }
             (Some(p), None | Some(UndoScope::File)) => {
-                self.execute_single_file(p, &params, cancel).await
+                self.execute_single_file(p, &effective_policy, &params, cancel)
+                    .await
             }
             (None, None | Some(UndoScope::LastTx)) => {
                 let inspected_targets = parse_inspected_targets(&params)?;
                 let report = self
                     .undo_store
                     .undo_last_transaction_cancellable(
-                        &self.path_policy,
+                        &effective_policy,
                         force,
                         inspected_targets.as_ref(),
                         &cancel,

@@ -43,13 +43,13 @@ pub const KNOWN_PROVIDERS: &[ProviderSpec] = &[
         api: "anthropic-messages",
         default_base_url: "https://api.anthropic.com/v1",
         env_var: "ANTHROPIC_API_KEY",
-        auth_methods: &[ProviderAuthMethod::ApiKey, ProviderAuthMethod::OAuth],
+        auth_methods: &[ProviderAuthMethod::ApiKey],
         supports_live_models: true,
     },
     ProviderSpec {
         id: "openai",
         display_name: "OpenAI",
-        api: "openai-completions",
+        api: "openai-responses",
         default_base_url: "https://api.openai.com/v1",
         env_var: "OPENAI_API_KEY",
         auth_methods: &[ProviderAuthMethod::ApiKey, ProviderAuthMethod::OAuth],
@@ -199,22 +199,29 @@ pub fn model_thinking_profile(model: &Model) -> ModelThinkingProfile {
         || (is_bedrock && is_anthropic_claude_model(model))
     {
         if let Some(cv) = claude_version_for_model(model) {
-            if cv.major >= 5 {
+            if cv.major >= 5 || (cv.major == 4 && cv.minor.unwrap_or(0) >= 6) {
+                let is_sonnet_55 = cv.is_sonnet && cv.major == 5 && cv.minor == Some(5);
+                let can_disable = is_sonnet_55 || (cv.major == 4 && cv.minor == Some(6));
+                let mut levels = Vec::with_capacity(6);
+                if can_disable {
+                    levels.push(ThinkingLevel::Off);
+                }
+                levels.extend([
+                    ThinkingLevel::Low,
+                    ThinkingLevel::Medium,
+                    ThinkingLevel::High,
+                    ThinkingLevel::Xhigh,
+                    ThinkingLevel::Max,
+                ]);
                 return ModelThinkingProfile {
                     supported: true,
-                    levels: vec![
-                        ThinkingLevel::Low,
-                        ThinkingLevel::Medium,
-                        ThinkingLevel::High,
-                        ThinkingLevel::Xhigh,
-                        ThinkingLevel::Max,
-                    ],
+                    levels,
                     default_level: if cv.is_fable {
                         ThinkingLevel::High
                     } else {
                         ThinkingLevel::Medium
                     },
-                    can_disable: false,
+                    can_disable,
                 };
             }
         }
@@ -254,11 +261,14 @@ pub fn model_thinking_profile(model: &Model) -> ModelThinkingProfile {
     }
 
     if is_openai_family_provider {
-        if let Some((major, _)) = parse_openai_gpt_version(bare_id) {
+        if let Some((major, minor)) = parse_openai_gpt_version(bare_id) {
+            let is_locked = bare_id.contains("-astra")
+                || bare_id.contains("-codex")
+                || bare_id.ends_with("-pro")
+                || bare_id.contains("-pro-");
             if major >= 6 {
-                let is_astra = bare_id.contains("-astra");
                 let mut levels = Vec::with_capacity(6);
-                if !is_astra {
+                if !is_locked {
                     levels.push(ThinkingLevel::Off);
                 }
                 levels.extend([
@@ -272,20 +282,32 @@ pub fn model_thinking_profile(model: &Model) -> ModelThinkingProfile {
                     supported: true,
                     levels,
                     default_level: ThinkingLevel::Medium,
-                    can_disable: !is_astra,
+                    can_disable: !is_locked,
                 };
             }
             if major == 5 {
+                let is_50 = minor.is_none_or(|m| m == 0);
+                let is_52_plus = minor.is_some_and(|m| m >= 2);
+                let mut levels = Vec::with_capacity(5);
+                let can_disable = !is_50 && !is_locked;
+                if can_disable {
+                    levels.push(ThinkingLevel::Off);
+                } else if is_50 && !is_locked {
+                    levels.push(ThinkingLevel::Minimal);
+                }
+                levels.extend([
+                    ThinkingLevel::Low,
+                    ThinkingLevel::Medium,
+                    ThinkingLevel::High,
+                ]);
+                if is_52_plus {
+                    levels.push(ThinkingLevel::Xhigh);
+                }
                 return ModelThinkingProfile {
                     supported: true,
-                    levels: vec![
-                        ThinkingLevel::Off,
-                        ThinkingLevel::Low,
-                        ThinkingLevel::Medium,
-                        ThinkingLevel::High,
-                    ],
+                    levels,
                     default_level: ThinkingLevel::Medium,
-                    can_disable: true,
+                    can_disable,
                 };
             }
         }
@@ -334,6 +356,7 @@ pub fn model_thinking_profile(model: &Model) -> ModelThinkingProfile {
 pub(crate) struct ClaudeVersion {
     pub is_fable: bool,
     pub is_haiku: bool,
+    pub is_sonnet: bool,
     pub major: u32,
     pub minor: Option<u32>,
 }
@@ -378,6 +401,7 @@ pub(crate) fn parse_claude_version(raw: &str) -> Option<ClaudeVersion> {
                 return Some(ClaudeVersion {
                     is_fable: rest.contains("fable"),
                     is_haiku: rest.contains("haiku"),
+                    is_sonnet: rest.contains("sonnet"),
                     major,
                     minor: parse_minor_after_sep(tail),
                 });
@@ -390,6 +414,7 @@ pub(crate) fn parse_claude_version(raw: &str) -> Option<ClaudeVersion> {
                 return Some(ClaudeVersion {
                     is_fable: false,
                     is_haiku: false,
+                    is_sonnet: false,
                     major: 1,
                     minor: None,
                 });
@@ -400,6 +425,7 @@ pub(crate) fn parse_claude_version(raw: &str) -> Option<ClaudeVersion> {
                     return Some(ClaudeVersion {
                         is_fable: tier == "fable",
                         is_haiku: tier == "haiku",
+                        is_sonnet: tier == "sonnet",
                         major,
                         minor: parse_minor_after_sep(tail),
                     });
@@ -415,6 +441,7 @@ pub(crate) fn parse_claude_version(raw: &str) -> Option<ClaudeVersion> {
             return Some(ClaudeVersion {
                 is_fable: after_claude.contains("fable"),
                 is_haiku: after_claude.contains("haiku"),
+                is_sonnet: after_claude.contains("sonnet"),
                 major,
                 minor: parse_minor_after_sep(tail),
             });
@@ -432,6 +459,7 @@ pub(crate) fn parse_claude_version(raw: &str) -> Option<ClaudeVersion> {
                 return Some(ClaudeVersion {
                     is_fable: tier == "fable",
                     is_haiku: tier == "haiku",
+                    is_sonnet: tier == "sonnet",
                     major,
                     minor: parse_minor_after_sep(tail),
                 });
@@ -459,9 +487,10 @@ pub(crate) fn claude_version_for_model(model: &Model) -> Option<ClaudeVersion> {
     parse_claude_version(&model.id).or_else(|| parse_claude_version(&model.name))
 }
 
-/// Returns true for Claude 5+ models where Adaptive Thinking (`output_config.effort`) is always-on.
+/// Returns true for Claude 4.6+ models that support/require Adaptive Thinking (`output_config.effort`).
 pub fn is_claude_adaptive_model(model_id: &str) -> bool {
-    parse_claude_version(model_id).is_some_and(|v| v.major >= 5)
+    parse_claude_version(model_id)
+        .is_some_and(|v| v.major >= 5 || (v.major == 4 && v.minor.unwrap_or(0) >= 6))
 }
 
 pub(crate) fn bare_gemini_id(model_id: &str) -> String {
@@ -655,18 +684,15 @@ const UTILITY_MODEL_EXCLUDES: &[&str] = &[
     "embedding",
     "text-embedding",
     "whisper",
-    "tts",
     "transcribe",
     "dall-e",
     "moderation",
     "gpt-image",
     "gpt-audio",
     "gpt-realtime",
-    "sora",
     "babbage",
     "davinci",
     "imagen",
-    "veo",
     "gemini-omni",
     "gemini-decision",
     "nano-banana",
@@ -674,6 +700,24 @@ const UTILITY_MODEL_EXCLUDES: &[&str] = &[
     "flash-image",
     "lite-image",
 ];
+
+const SHORT_TOKEN_UTILITY_EXCLUDES: &[&str] = &["tts", "veo", "sora"];
+
+fn is_utility_model_id(id_lower: &str) -> bool {
+    if UTILITY_MODEL_EXCLUDES.iter().any(|kw| id_lower.contains(kw)) {
+        return true;
+    }
+    id_lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|tok| {
+            SHORT_TOKEN_UTILITY_EXCLUDES.iter().any(|kw| {
+                tok == *kw
+                    || tok
+                        .strip_prefix(kw)
+                        .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+            })
+        })
+}
 
 fn is_legacy_non_reasoning_claude(bare_lower: &str) -> bool {
     let tail = bare_lower
@@ -703,7 +747,7 @@ fn is_legacy_non_reasoning_claude(bare_lower: &str) -> bool {
 pub fn infer_provider_from_model_id(model_id: &str) -> Option<&'static str> {
     let lower = model_id.trim().to_ascii_lowercase();
     let bare = lower.rsplit('/').next().unwrap_or(&lower);
-    if bare.is_empty() || UTILITY_MODEL_EXCLUDES.iter().any(|kw| bare.contains(kw)) {
+    if bare.is_empty() || is_utility_model_id(bare) {
         return None;
     }
     if bare.starts_with("claude-") {
@@ -721,6 +765,8 @@ pub fn infer_provider_from_model_id(model_id: &str) -> Option<&'static str> {
         || bare.starts_with("codestral-")
         || bare.starts_with("pixtral-")
         || bare.starts_with("magistral-")
+        || bare.starts_with("ministral-")
+        || bare.starts_with("devstral-")
     {
         Some("mistral")
     } else if bare.starts_with("grok-") {
@@ -751,7 +797,7 @@ pub fn infer_reasoning_capability(_provider: &str, model_id: &str) -> bool {
     }
     let bare = id_lower.rsplit('/').next().unwrap_or(&id_lower);
 
-    if UTILITY_MODEL_EXCLUDES.iter().any(|kw| bare.contains(kw)) {
+    if is_utility_model_id(bare) {
         return false;
     }
 
@@ -813,6 +859,12 @@ pub fn infer_reasoning_capability(_provider: &str, model_id: &str) -> bool {
     }
 
     if is_deepseek_r_series(bare)
+        || bare.starts_with("deepseek-flash")
+        || bare.starts_with("deepseek-v4")
+        || bare.starts_with("kimi-k2.5")
+        || bare.starts_with("glm-4.5")
+        || bare.starts_with("glm-5")
+        || bare.starts_with("minimax-m2")
         || bare.contains("magistral")
         || bare.starts_with("qwq")
         || bare.contains("-qwq")
@@ -881,22 +933,43 @@ fn family_defaults(_provider: &str, model_id: &str) -> (u64, u64, Vec<String>) {
             return (1_050_000, 128_000, vision);
         }
         if maj == 5 {
-            return (200_000, 32_768, vision);
+            return (400_000, 128_000, vision);
         }
     }
     if is_openai_o_series(bare) {
-        return (200_000, 32_768, vision);
+        return (200_000, 100_000, vision);
     }
 
     if let Some(maj) = parse_grok_version(bare) {
         if maj >= 4 {
             return (256_000, 32_768, vision);
         }
-        return (128_000, 16_384, vision);
+        return (128_000, 16_384, text_only);
     }
 
+    if bare.starts_with("gpt-4.1") {
+        return (1_047_576, 32_768, vision);
+    }
     if bare.starts_with("gpt-4") {
         return (128_000, 16_384, vision);
+    }
+    if bare.starts_with("deepseek-flash")
+        || bare.starts_with("deepseek-v4")
+        || bare.starts_with("deepseek-reasoner")
+    {
+        return (1_000_000, 64_000, text_only);
+    }
+    if bare.starts_with("deepseek-") {
+        return (128_000, 8_192, text_only);
+    }
+    if bare.starts_with("kimi-") || bare.starts_with("moonshot-") {
+        return (256_000, 32_768, vision);
+    }
+    if bare.starts_with("glm-4.5") || bare.starts_with("glm-5") {
+        return (128_000, 32_768, text_only);
+    }
+    if bare.starts_with("minimax-") {
+        return (200_000, 32_768, text_only);
     }
 
     (128_000, 16_384, text_only)
@@ -1064,13 +1137,18 @@ fn enrich_discovered_model_indexed(
     let is_claude_api = enriched.api.eq_ignore_ascii_case("anthropic-messages")
         || (enriched.api.eq_ignore_ascii_case("bedrock-converse-stream")
             && is_anthropic_claude_model(&enriched));
-    if is_claude_api && claude_ver.is_some_and(|v| v.major >= 5) {
-        let compat = enriched.compat.get_or_insert_with(ModelCompat::default);
-        if compat.force_adaptive_thinking.is_none() {
-            compat.force_adaptive_thinking = Some(true);
+    if is_claude_api {
+        if claude_ver.is_some_and(|v| v.major >= 5 || (v.major == 4 && v.minor.unwrap_or(0) >= 6)) {
+            let compat = enriched.compat.get_or_insert_with(ModelCompat::default);
+            if compat.force_adaptive_thinking.is_none() {
+                compat.force_adaptive_thinking = Some(true);
+            }
         }
-        if compat.supports_long_cache_retention.is_none() {
-            compat.supports_long_cache_retention = Some(true);
+        if claude_ver.is_some_and(|v| v.major >= 5 || (v.major == 4 && v.minor.unwrap_or(0) >= 5)) {
+            let compat = enriched.compat.get_or_insert_with(ModelCompat::default);
+            if compat.supports_long_cache_retention.is_none() {
+                compat.supports_long_cache_retention = Some(true);
+            }
         }
     } else {
         let id_lower = enriched.id.to_ascii_lowercase();
@@ -1237,14 +1315,17 @@ struct OpenAiModelItem {
     #[serde(default)]
     context_length: Option<u64>,
     #[serde(default)]
+    context_window: Option<u64>,
+    #[serde(default)]
+    max_context_length: Option<u64>,
+    #[serde(default)]
     max_tokens: Option<u64>,
+    #[serde(default)]
+    max_completion_tokens: Option<u64>,
 }
 
 fn is_non_chat_openai_id(id: &str) -> bool {
-    let lower = id.to_ascii_lowercase();
-    UTILITY_MODEL_EXCLUDES
-        .iter()
-        .any(|kw| lower.contains(kw))
+    is_utility_model_id(&id.to_ascii_lowercase())
 }
 
 fn parse_per_million_price_opt(raw: Option<&str>) -> Option<f64> {
@@ -1356,7 +1437,7 @@ fn parse_google_models_page(
             continue;
         }
         let lower = id.to_ascii_lowercase();
-        if UTILITY_MODEL_EXCLUDES.iter().any(|kw| lower.contains(kw)) || lower.contains("aqa") {
+        if is_utility_model_id(&lower) || lower.contains("aqa") {
             continue;
         }
         let explicit_reasoning = match &item.thinking {
@@ -1502,8 +1583,17 @@ fn parse_openai_models(
                     api: api.to_string(),
                     provider: provider.to_string(),
                     base_url: base_url.to_string(),
-                    context_window: item.context_length.unwrap_or(0),
-                    max_tokens: item.max_tokens.unwrap_or(0),
+                    context_window: item
+                        .context_length
+                        .filter(|&v| v > 0)
+                        .or_else(|| item.context_window.filter(|&v| v > 0))
+                        .or_else(|| item.max_context_length.filter(|&v| v > 0))
+                        .unwrap_or(0),
+                    max_tokens: item
+                        .max_tokens
+                        .filter(|&v| v > 0)
+                        .or_else(|| item.max_completion_tokens.filter(|&v| v > 0))
+                        .unwrap_or(0),
                     ..Default::default()
                 },
                 explicit_reasoning: None,
@@ -1521,16 +1611,43 @@ fn append_discovery_path_and_query(
     let mut url = base.clone();
     url.set_fragment(None);
     {
+        let existing_tail = url
+            .path_segments()
+            .and_then(|mut s| s.rfind(|seg| !seg.is_empty()).map(str::to_ascii_lowercase));
+        let mut to_add = extra_segments;
+        if existing_tail.as_deref() == Some("models")
+            && to_add.last().is_some_and(|s| s.eq_ignore_ascii_case("models"))
+        {
+            to_add = &[];
+        }
         let mut segs = url
             .path_segments_mut()
             .map_err(|_| "Base URL cannot have path segments".to_string())?;
         segs.pop_if_empty();
-        segs.extend(extra_segments);
+        segs.extend(to_add);
     }
     if !query_pairs.is_empty() {
-        let mut qp = url.query_pairs_mut();
+        let mut existing: Vec<(String, String)> = url
+            .query_pairs()
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        let mut updated = false;
         for &(k, v) in query_pairs {
-            qp.append_pair(k, v);
+            if matches!(k, "after_id" | "pageToken") {
+                existing.retain(|(ek, _)| !ek.eq_ignore_ascii_case(k));
+                existing.push((k.to_string(), v.to_string()));
+                updated = true;
+            } else if !existing.iter().any(|(ek, _)| ek.eq_ignore_ascii_case(k)) {
+                existing.push((k.to_string(), v.to_string()));
+                updated = true;
+            }
+        }
+        if updated {
+            let mut qp = url.query_pairs_mut();
+            qp.clear();
+            for (k, v) in existing {
+                qp.append_pair(&k, &v);
+            }
         }
     }
     Ok(url)
@@ -1554,7 +1671,22 @@ pub async fn fetch_provider_models(
     api_key: Option<&str>,
     api_override: Option<&str>,
 ) -> Result<Vec<Model>, String> {
+    fetch_provider_models_with_headers(client, provider, base_url, api_key, api_override, None)
+        .await
+}
+
+/// Fetches and enriches the live model list from a provider API endpoint, including validated custom headers.
+pub async fn fetch_provider_models_with_headers(
+    client: &reqwest::Client,
+    provider: &str,
+    base_url: &str,
+    api_key: Option<&str>,
+    api_override: Option<&str>,
+    custom_headers: Option<&HashMap<String, String>>,
+) -> Result<Vec<Model>, String> {
     const MAX_DISCOVERY_PAGES: usize = 10;
+    const DISCOVERY_TOTAL_TIMEOUT: Duration = Duration::from_secs(30);
+    let total_deadline = tokio::time::Instant::now() + DISCOVERY_TOTAL_TIMEOUT;
 
     let provider_norm = provider.trim().to_ascii_lowercase();
     if provider_norm.is_empty() {
@@ -1566,13 +1698,14 @@ pub async fn fetch_provider_models(
 
     let clean_base = parsed_url.as_str().trim_end_matches('/').to_string();
     let trimmed_key = api_key.map(str::trim).filter(|k| !k.is_empty());
-    let secret_slice: [&str; 1];
-    let secrets: &[&str] = if let Some(key) = trimmed_key {
-        secret_slice = [key];
-        &secret_slice
-    } else {
-        &[]
-    };
+    let mut secrets_owned: Vec<String> = trimmed_key.into_iter().map(str::to_string).collect();
+    crate::retry::collect_header_secrets(&mut secrets_owned, custom_headers);
+    let secret_refs: Vec<&str> = secrets_owned.iter().map(String::as_str).collect();
+    let secrets: &[&str] = &secret_refs;
+
+    let mut validated_custom_headers = reqwest::header::HeaderMap::new();
+    crate::http_safety::insert_custom_headers(&mut validated_custom_headers, custom_headers)
+        .map_err(|e| crate::oauth::redact_error_body(&e, secrets))?;
 
     let canonical_api = api_override
         .map(str::trim)
@@ -1594,9 +1727,16 @@ pub async fn fetch_provider_models(
     let mut seen_cursors: HashSet<String> = HashSet::new();
 
     for _page in 0..MAX_DISCOVERY_PAGES {
-        let (request_url, mut req) = match canonical_api.as_str() {
+        let remaining_total = total_deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining_total.is_zero() {
+            return Err(format!("Timed out paginating models from {provider_norm}"));
+        }
+        let page_timeout = MODEL_DISCOVERY_TIMEOUT.min(remaining_total);
+
+        let (request_url, mut header_map) = match canonical_api.as_str() {
             "anthropic-messages" => {
                 let needs_v1 = !parsed_url.path().trim_end_matches('/').ends_with("/v1")
+                    && !parsed_url.path().trim_end_matches('/').ends_with("/models")
                     && parsed_url
                         .host_str()
                         .is_some_and(|h| h.eq_ignore_ascii_case("api.anthropic.com"))
@@ -1611,19 +1751,36 @@ pub async fn fetch_provider_models(
                     query_pairs.push(("after_id", cursor.as_str()));
                 }
                 let url = append_discovery_path_and_query(&parsed_url, segments, &query_pairs)?;
-                let mut rb = client
-                    .get(url.clone())
-                    .header("anthropic-version", "2023-06-01");
+                let mut headers = reqwest::header::HeaderMap::new();
+                headers.insert(
+                    reqwest::header::HeaderName::from_static("anthropic-version"),
+                    reqwest::header::HeaderValue::from_static("2023-06-01"),
+                );
                 if let Some(key) = trimmed_key {
                     if is_oauth_token(key) {
-                        rb = rb
-                            .bearer_auth(key)
-                            .header("anthropic-beta", "oauth-2025-04-20");
+                        let val = reqwest::header::HeaderValue::from_str(&format!("Bearer {key}"))
+                            .map_err(|e| {
+                                redact_error_body(
+                                    &format!("Invalid Authorization header for {provider_norm}: {e}"),
+                                    secrets,
+                                )
+                            })?;
+                        headers.insert(reqwest::header::AUTHORIZATION, val);
+                        headers.insert(
+                            reqwest::header::HeaderName::from_static("anthropic-beta"),
+                            reqwest::header::HeaderValue::from_static("oauth-2025-04-20"),
+                        );
                     } else {
-                        rb = rb.header("x-api-key", key);
+                        let val = reqwest::header::HeaderValue::from_str(key).map_err(|e| {
+                            redact_error_body(
+                                &format!("Invalid x-api-key header for {provider_norm}: {e}"),
+                                secrets,
+                            )
+                        })?;
+                        headers.insert(reqwest::header::HeaderName::from_static("x-api-key"), val);
                     }
                 }
-                (url, rb)
+                (url, headers)
             }
             "google-generative-ai" => {
                 let mut query_pairs = vec![("pageSize", "200")];
@@ -1631,31 +1788,70 @@ pub async fn fetch_provider_models(
                     query_pairs.push(("pageToken", token.as_str()));
                 }
                 let url = append_discovery_path_and_query(&parsed_url, &["models"], &query_pairs)?;
-                let mut rb = client.get(url.clone());
+                let mut headers = reqwest::header::HeaderMap::new();
                 if let Some(key) = trimmed_key {
-                    rb = rb.header("x-goog-api-key", key);
+                    let val = reqwest::header::HeaderValue::from_str(key).map_err(|e| {
+                        redact_error_body(
+                            &format!("Invalid x-goog-api-key header for {provider_norm}: {e}"),
+                            secrets,
+                        )
+                    })?;
+                    headers.insert(
+                        reqwest::header::HeaderName::from_static("x-goog-api-key"),
+                        val,
+                    );
                 }
-                (url, rb)
+                (url, headers)
             }
             _ => {
                 let url = append_discovery_path_and_query(&parsed_url, &["models"], &[])?;
-                let mut rb = client.get(url.clone());
+                let mut headers = reqwest::header::HeaderMap::new();
                 if let Some(key) = trimmed_key {
-                    rb = rb.bearer_auth(key);
+                    let val = reqwest::header::HeaderValue::from_str(&format!("Bearer {key}"))
+                        .map_err(|e| {
+                            redact_error_body(
+                                &format!("Invalid Authorization header for {provider_norm}: {e}"),
+                                secrets,
+                            )
+                        })?;
+                    headers.insert(reqwest::header::AUTHORIZATION, val);
                 }
                 if provider_norm == "github-copilot" {
-                    rb = rb
-                        .header("Copilot-Integration-Id", crate::openai::COPILOT_INTEGRATION_ID)
-                        .header("Editor-Version", "mehh/0.1.0");
+                    crate::openai::insert_default_copilot_headers(&mut headers, &provider_norm);
                 }
-                (url, rb)
+                (url, headers)
             }
         };
-
-        req = req.timeout(MODEL_DISCOVERY_TIMEOUT);
+        for (name, val) in &validated_custom_headers {
+            if name.as_str().eq_ignore_ascii_case("anthropic-beta") {
+                if let Some(existing) = header_map.get(name) {
+                    if let (Ok(ex_str), Ok(new_str)) = (existing.to_str(), val.to_str()) {
+                        let mut tokens: Vec<String> = ex_str
+                            .split(',')
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                            .collect();
+                        for part in new_str.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                            if !tokens.iter().any(|t| t == part) {
+                                tokens.push(part.to_string());
+                            }
+                        }
+                        if let Ok(merged_val) = reqwest::header::HeaderValue::from_str(&tokens.join(",")) {
+                            header_map.insert(name.clone(), merged_val);
+                            continue;
+                        }
+                    }
+                }
+            }
+            header_map.insert(name, val.clone());
+        }
+        let req = client
+            .get(request_url.clone())
+            .headers(header_map)
+            .timeout(page_timeout);
         let safe_err_url = sanitize_url_for_error(&request_url, secrets);
 
-        let resp = tokio::time::timeout(MODEL_DISCOVERY_TIMEOUT, req.send())
+        let resp = tokio::time::timeout(page_timeout, req.send())
             .await
             .map_err(|_| format!("Timed out fetching models from {provider_norm} ({safe_err_url})"))?
             .map_err(|e| {
@@ -1671,26 +1867,34 @@ pub async fn fetch_provider_models(
             ));
         }
 
+        let remaining_read = total_deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining_read.is_zero() {
+            return Err(format!("Timed out reading models from {provider_norm} ({safe_err_url})"));
+        }
         let bytes = tokio::time::timeout(
-            MODEL_DISCOVERY_TIMEOUT,
+            MODEL_DISCOVERY_TIMEOUT.min(remaining_read),
             read_bounded_bytes(resp, MAX_MODEL_LIST_BYTES, secrets),
         )
         .await
         .map_err(|_| format!("Timed out reading models from {provider_norm} ({safe_err_url})"))??;
 
+        let parse_api = api_override
+            .map(str::trim)
+            .filter(|a| !a.is_empty())
+            .unwrap_or("");
         let (page_models, next_cursor) = match canonical_api.as_str() {
             "anthropic-messages" => {
-                parse_anthropic_models_page(&bytes, &provider_norm, &clean_base, &canonical_api)?
+                parse_anthropic_models_page(&bytes, &provider_norm, &clean_base, parse_api)?
             }
             "google-generative-ai" => {
-                parse_google_models_page(&bytes, &provider_norm, &clean_base, &canonical_api)?
+                parse_google_models_page(&bytes, &provider_norm, &clean_base, parse_api)?
             }
             _ if provider_norm == "openrouter" => (
-                parse_openrouter_models(&bytes, &provider_norm, &clean_base, &canonical_api)?,
+                parse_openrouter_models(&bytes, &provider_norm, &clean_base, parse_api)?,
                 None,
             ),
             _ => (
-                parse_openai_models(&bytes, &provider_norm, &clean_base, &canonical_api)?,
+                parse_openai_models(&bytes, &provider_norm, &clean_base, parse_api)?,
                 None,
             ),
         };
@@ -1728,7 +1932,7 @@ pub async fn fetch_provider_models(
             catalog,
             Some(&catalog_index),
         );
-        if api_override.is_some_and(|a| !a.trim().is_empty()) {
+        if api_override.is_some_and(|a| !a.trim().is_empty()) || model.api.trim().is_empty() {
             model.api = canonical_api.clone();
         }
         enriched.push(model);
@@ -2152,6 +2356,44 @@ mod tests {
         assert!(infer_reasoning_capability("xai", "grok-3-mini"));
         assert!(infer_reasoning_capability("openrouter", "qwen/qwen3-235b-a22b-thinking"));
         assert!(!infer_reasoning_capability("custom", "model-r1x"));
+        assert!(infer_reasoning_capability("openrouter", "moonshotai/kimi-k2.5"));
+        assert!(infer_reasoning_capability("openrouter", "zhipu/glm-4.5"));
+        assert!(infer_reasoning_capability("openrouter", "zhipu/glm-5"));
+        assert!(infer_reasoning_capability("openrouter", "minimax/minimax-m2"));
+        assert!(infer_reasoning_capability("deepseek", "deepseek-flash"));
+        assert_eq!(infer_provider_from_model_id("ministral-8b"), Some("mistral"));
+        assert_eq!(infer_provider_from_model_id("devstral-small"), Some("mistral"));
+
+        let gpt52 = Model {
+            id: "gpt-5.2".to_string(),
+            provider: "openai".to_string(),
+            api: "openai-responses".to_string(),
+            reasoning: true,
+            ..Default::default()
+        };
+        let p52 = model_thinking_profile(&gpt52);
+        assert!(p52.can_disable);
+        assert!(p52.levels.contains(&ThinkingLevel::Xhigh));
+
+        let gpt50 = Model {
+            id: "gpt-5".to_string(),
+            provider: "openai".to_string(),
+            api: "openai-responses".to_string(),
+            reasoning: true,
+            ..Default::default()
+        };
+        let p50 = model_thinking_profile(&gpt50);
+        assert!(!p50.can_disable);
+        assert!(p50.levels.contains(&ThinkingLevel::Minimal));
+
+        let gpt52_pro = Model {
+            id: "gpt-5.2-pro".to_string(),
+            provider: "openai".to_string(),
+            api: "openai-responses".to_string(),
+            reasoning: true,
+            ..Default::default()
+        };
+        assert!(!model_thinking_profile(&gpt52_pro).can_disable);
     }
 
     #[tokio::test]
@@ -2584,10 +2826,10 @@ mod tests {
         assert!(err.to_ascii_lowercase().contains("vertex"), "{err}");
 
         // 1b. OpenAI/OpenRouter omitted upstream name preserves catalog display name; OpenRouter zero pricing & cache pricing update properly.
-        let oa_bytes = serde_json::json!({ "data": [{ "id": "gpt-4o" }] }).to_string();
+        let oa_bytes = serde_json::json!({ "data": [{ "id": "gpt-4.1" }] }).to_string();
         let oa_raw = parse_openai_models(oa_bytes.as_bytes(), "openai", "https://api.openai.com/v1", "openai-responses").unwrap();
         let oa_enriched = enrich_discovered_model("openai", oa_raw.into_iter().next().unwrap().model, crate::builtin_models_slice());
-        assert_ne!(oa_enriched.name, "gpt-4o");
+        assert_ne!(oa_enriched.name, "gpt-4.1");
 
         let or_bytes = serde_json::json!({
             "data": [{
@@ -2648,5 +2890,83 @@ mod tests {
             ..Default::default()
         };
         assert!(is_anthropic_claude_model(&bare_claude));
+    }
+
+    #[tokio::test]
+    async fn batch2_discovery_reads_max_context_length_completion_tokens_and_custom_headers() {
+        let body = serde_json::json!({
+            "data": [{
+                "id": "custom-model",
+                "max_context_length": 131_072,
+                "max_completion_tokens": 16_384
+            }]
+        })
+        .to_string();
+        let (base_url, rx) = spawn_mock_http_server("200 OK", &body).await;
+        let client = reqwest::Client::new();
+        let mut hdrs = HashMap::new();
+        hdrs.insert("X-Custom-Header".to_string(), "secret-hdr".to_string());
+        let models = fetch_provider_models_with_headers(
+            &client,
+            "mistral",
+            &base_url,
+            Some("tok-1"),
+            None,
+            Some(&hdrs),
+        )
+        .await
+        .expect("discovery with custom headers");
+        let req_raw = rx.await.unwrap().to_ascii_lowercase();
+        assert!(req_raw.contains("x-custom-header: secret-hdr"), "{req_raw}");
+        assert_eq!(models[0].context_window, 131_072);
+        assert_eq!(models[0].max_tokens, 16_384);
+
+        // Custom Authorization / anthropic-version must override defaults without duplicates
+        let (anth_url, anth_rx) = spawn_mock_http_server(
+            "200 OK",
+            &serde_json::json!({ "data": [{ "id": "claude-sonnet-4-5" }] }).to_string(),
+        )
+        .await;
+        let mut ov_hdrs = HashMap::new();
+        ov_hdrs.insert("Authorization".to_string(), "Bearer override-tok".to_string());
+        ov_hdrs.insert("anthropic-version".to_string(), "2024-01-01".to_string());
+        let _ = fetch_provider_models_with_headers(
+            &client,
+            "anthropic",
+            &anth_url,
+            Some("sk-ant-oat-ignored"),
+            None,
+            Some(&ov_hdrs),
+        )
+        .await
+        .expect("anthropic custom headers override");
+        let anth_raw = anth_rx.await.unwrap().to_ascii_lowercase();
+        assert_eq!(anth_raw.matches("authorization:").count(), 1, "{anth_raw}");
+        assert!(anth_raw.contains("authorization: bearer override-tok"), "{anth_raw}");
+        assert_eq!(anth_raw.matches("anthropic-version:").count(), 1, "{anth_raw}");
+        assert!(anth_raw.contains("anthropic-version: 2024-01-01"), "{anth_raw}");
+
+        // Custom provider with api_override = "anthropic-messages" gets Claude compat flags before compat inference
+        let (custom_anth_url, _custom_rx) = spawn_mock_http_server(
+            "200 OK",
+            &serde_json::json!({ "data": [{ "id": "claude-opus-4-6" }] }).to_string(),
+        )
+        .await;
+        let custom_anth_models = fetch_provider_models_with_headers(
+            &client,
+            "my-custom-proxy",
+            &custom_anth_url,
+            Some("sk-custom"),
+            Some("anthropic-messages"),
+            None,
+        )
+        .await
+        .expect("custom anthropic-messages discovery");
+        let opus_compat = custom_anth_models[0]
+            .compat
+            .as_ref()
+            .expect("custom proxy claude-opus-4-6 must infer compat");
+        assert_eq!(opus_compat.force_adaptive_thinking, Some(true));
+        assert_eq!(opus_compat.supports_long_cache_retention, Some(true));
     }
 }

@@ -7,17 +7,17 @@ pub(super) fn format_assistant_stop_notice(msg: &mehh_ai::AssistantMessage) -> S
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| {
-            if msg.stop_reason == StopReason::Aborted {
-                "Aborted"
-            } else {
-                "Provider stream error"
-            }
+        .unwrap_or(match msg.stop_reason {
+            StopReason::Aborted => "Aborted",
+            StopReason::Refusal => "Request refused by model safety policy",
+            StopReason::ContextExceeded => "Model context window exceeded",
+            _ => "Provider stream error",
         });
-    if msg.stop_reason == StopReason::Aborted {
-        format!("Turn aborted: {err_text}")
-    } else {
-        format!("Provider error: {err_text}")
+    match msg.stop_reason {
+        StopReason::Aborted => format!("Turn aborted: {err_text}"),
+        StopReason::Refusal => format!("Model refused request: {err_text}"),
+        StopReason::ContextExceeded => format!("Context limit exceeded: {err_text}"),
+        _ => format!("Provider error: {err_text}"),
     }
 }
 
@@ -217,7 +217,15 @@ pub fn apply_agent_event(state: &mut InteractiveState, event: &AgentEvent) {
                             .join("\n");
                     }
                 }
-                if matches!(a.stop_reason, StopReason::Error | StopReason::Aborted) {
+                if matches!(
+                    state.items.last(),
+                    Some(TranscriptItem::Assistant { text, thinking })
+                        if text.is_empty() && thinking.is_empty()
+                ) {
+                    state.items.pop();
+                    mehh_ai::lock_recover(&state.transcript_cache).truncate(state.items.len());
+                }
+                if a.stop_reason.is_terminal_failure() {
                     let notice = format_assistant_stop_notice(a);
                     push_turn_error_once(state, notice);
                 }
@@ -467,18 +475,12 @@ pub fn apply_agent_event(state: &mut InteractiveState, event: &AgentEvent) {
                             *diff = Some(d.to_string());
                         }
                         if *is_error && output_preview.is_empty() {
-                            'blocks: for block in &result.content {
-                                if let mehh_ai::ToolResultContentBlock::Text(ref tc) = block {
-                                    for line in tc.text.lines().filter(|l| !l.trim().is_empty()) {
-                                        if output_preview.len() >= 8 {
-                                            break 'blocks;
-                                        }
-                                        output_preview.push(line.to_string());
-                                    }
-                                }
-                            }
-                        }
-                        if let Some(hint) = result
+                            *output_preview = extract_tool_error_preview_and_hint(
+                                &result.content,
+                                result.details.as_ref(),
+                                *is_error,
+                            );
+                        } else if let Some(hint) = result
                             .details
                             .as_ref()
                             .and_then(|d| d.get("sandbox"))
@@ -490,7 +492,7 @@ pub fn apply_agent_event(state: &mut InteractiveState, event: &AgentEvent) {
                         {
                             if !output_preview.iter().any(|l| l.contains(hint)) {
                                 if output_preview.len() >= 8 {
-                                    output_preview.truncate(7);
+                                    output_preview.remove(0);
                                 }
                                 output_preview.push(hint.to_string());
                             }
@@ -504,6 +506,43 @@ pub fn apply_agent_event(state: &mut InteractiveState, event: &AgentEvent) {
 }
 
 
+/// Extracts bounded error preview lines + optional `sandbox.violation.remediationHint`.
+pub(in crate::interactive) fn extract_tool_error_preview_and_hint(
+    content: &[mehh_ai::ToolResultContentBlock],
+    details: Option<&serde_json::Value>,
+    is_error: bool,
+) -> Vec<String> {
+    let mut output_preview = Vec::new();
+    if is_error {
+        'blocks: for block in content {
+            if let mehh_ai::ToolResultContentBlock::Text(ref tc) = block {
+                for line in tc.text.lines().filter(|l| !l.trim().is_empty()) {
+                    if output_preview.len() >= 8 {
+                        break 'blocks;
+                    }
+                    output_preview.push(line.to_string());
+                }
+            }
+        }
+    }
+    if let Some(hint) = details
+        .and_then(|d| d.get("sandbox"))
+        .and_then(|s| s.get("violation"))
+        .and_then(|v| v.get("remediationHint"))
+        .and_then(|h| h.as_str())
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+    {
+        if !output_preview.iter().any(|l| l.contains(hint)) {
+            if output_preview.len() >= 8 {
+                output_preview.remove(0);
+            }
+            output_preview.push(hint.to_string());
+        }
+    }
+    output_preview
+}
+
 pub(crate) struct ReadyForTurnPayload {
     pub(crate) prompt_text: String,
     pub(crate) blocks: Vec<UserContentBlock>,
@@ -511,6 +550,7 @@ pub(crate) struct ReadyForTurnPayload {
     pub(crate) new_api_key: crate::agent_session::ApiKeyRefreshOutcome,
     pub(crate) new_worker_api_key: Option<(String, Option<String>)>,
     pub(crate) compaction: Option<(String, String, u64)>,
+    pub(crate) worker_warning: Option<String>,
     pub(crate) warning: Option<String>,
     pub(crate) cancel: CancellationToken,
 }
@@ -567,7 +607,21 @@ pub(crate) enum AgentSignal {
         server: String,
         result: Result<(), String>,
     },
-    McpReconnected(Vec<(String, crate::mcp_manager::McpReconnectTargetResult)>),
+    McpReconnected {
+        generation: u64,
+        outcomes: Vec<(String, crate::mcp_manager::McpReconnectTargetResult)>,
+    },
+    McpReconnectPanicked {
+        generation: u64,
+    },
+    McpSandboxReconnected {
+        generation: u64,
+        outcomes: Vec<(String, crate::mcp_manager::McpReconnectTargetResult)>,
+    },
+    McpSandboxReconnectPanicked {
+        generation: u64,
+        servers: Vec<String>,
+    },
     FileCompletionWarmed,
 }
 
@@ -637,7 +691,7 @@ pub(in crate::interactive) fn apply_agent_signal(
                 .rev()
                 .find(|m| matches!(m, Message::Assistant(_)))
             {
-                if matches!(a.stop_reason, StopReason::Error | StopReason::Aborted) {
+                if a.stop_reason.is_terminal_failure() {
                     let notice = format_assistant_stop_notice(a);
                     push_turn_error_once(state, notice);
                 }
@@ -710,7 +764,10 @@ pub(in crate::interactive) fn apply_agent_signal(
         | AgentSignal::LoginCompleted { .. }
         | AgentSignal::ModelsDiscovered { .. }
         | AgentSignal::McpAuthCompleted { .. }
-        | AgentSignal::McpReconnected(_)
+        | AgentSignal::McpReconnected { .. }
+        | AgentSignal::McpReconnectPanicked { .. }
+        | AgentSignal::McpSandboxReconnected { .. }
+        | AgentSignal::McpSandboxReconnectPanicked { .. }
         | AgentSignal::FileCompletionWarmed => false,
     }
 }
@@ -752,6 +809,7 @@ pub(in crate::interactive) async fn handle_agent_signal_async(
                 new_api_key,
                 new_worker_api_key,
                 compaction,
+                worker_warning,
                 warning,
                 cancel,
             } = *payload;
@@ -790,6 +848,9 @@ pub(in crate::interactive) async fn handle_agent_signal_async(
                     }
                 }
             }
+            if let Some(ww) = worker_warning {
+                state.items.push(TranscriptItem::System(ww));
+            }
             if let Some(w) = warning {
                 state.items.push(TranscriptItem::System(format!(
                     "Warning: proactive auto-compaction failed: {w}"
@@ -820,14 +881,15 @@ pub(in crate::interactive) async fn handle_agent_signal_async(
                         match session.truncate_oversized_kept_tool_results() {
                             Ok(true) => {
                                 state.invalidate_context_tokens();
-                                if let Some(start_idx) = state.turn_start_idx {
-                                    state.items.truncate(start_idx);
-                                    mehh_ai::lock_recover(&state.transcript_cache).truncate(start_idx);
-                                }
                                 let retry_content = state.last_prompt_content.clone().or_else(|| {
                                     state.last_prompt_text.clone().map(|text| (text, Vec::new()))
                                 });
                                 if let Some((retry_text, retry_blocks)) = retry_content {
+                                    if let Some(start_idx) = state.turn_start_idx {
+                                        state.items.truncate(start_idx);
+                                        mehh_ai::lock_recover(&state.transcript_cache)
+                                            .truncate(start_idx);
+                                    }
                                     state.last_turn_error = None;
                                     state.items.push(TranscriptItem::System(
                                         "Context overflow detected; truncated oversized tool output and retrying turn..."
@@ -1104,6 +1166,10 @@ pub(in crate::interactive) async fn handle_agent_signal_async(
                             Some(summary),
                         ) {
                             Ok(()) => {
+                                super::super::commands::finish_interactive_session_switch(
+                                    session, state,
+                                )
+                                .await;
                                 crate::interactive::state::sync_state_from_session(state, session);
                                 state.items.push(TranscriptItem::System(format!(
                                     "Switched to branch at {entry_id} with branch summary ({summary_len})"
@@ -1187,13 +1253,44 @@ pub(in crate::interactive) async fn handle_agent_signal_async(
                     )));
                     if needs_auto_switch && !state.is_busy {
                         if let Some(first) = models.first() {
-                            apply_interactive_resolved_model(
-                                first.clone(),
-                                &reg,
-                                session,
-                                state,
-                            )
-                            .await;
+                            let chosen = reg
+                                .resolve(&first.provider, Some(&first.id))
+                                .unwrap_or_else(|| {
+                                    let mut fallback = first.clone();
+                                    if let Some(cfg) = reg.provider_config(&first.provider) {
+                                        if let Some(base) = cfg
+                                            .base_url
+                                            .as_deref()
+                                            .map(str::trim)
+                                            .filter(|s| !s.is_empty())
+                                        {
+                                            fallback.base_url = base.to_string();
+                                        }
+                                        if let Some(api) = cfg
+                                            .api
+                                            .as_deref()
+                                            .map(str::trim)
+                                            .filter(|s| !s.is_empty())
+                                        {
+                                            fallback.api = api.to_string();
+                                        }
+                                        if let Some(ref hdrs) = cfg.headers {
+                                            let mut merged =
+                                                fallback.headers.take().unwrap_or_default();
+                                            for (k, v) in hdrs {
+                                                merged.retain(|existing, _| {
+                                                    !existing.eq_ignore_ascii_case(k)
+                                                });
+                                                merged.insert(k.clone(), v.clone());
+                                            }
+                                            if !merged.is_empty() {
+                                                fallback.headers = Some(merged);
+                                            }
+                                        }
+                                    }
+                                    fallback
+                                });
+                            apply_interactive_resolved_model(chosen, &reg, session, state).await;
                         }
                     }
                 }
@@ -1242,7 +1339,13 @@ pub(in crate::interactive) fn drain_agent_signals(
     state: &mut InteractiveState,
 ) -> bool {
     let mut turn_ended = false;
-    while let Ok(signal) = agent_rx.try_recv() {
+    const MAX_SIGNALS_PER_TICK: usize = 256;
+    let mut processed = 0usize;
+    while processed < MAX_SIGNALS_PER_TICK {
+        let Ok(signal) = agent_rx.try_recv() else {
+            break;
+        };
+        processed += 1;
         if apply_agent_signal(signal, session, state) {
             turn_ended = true;
         }
@@ -1334,7 +1437,13 @@ pub(in crate::interactive) async fn drain_agent_signals_report_async(
     let mut next_running = None;
     let mut running = false;
     let mut processed_any = false;
-    while let Ok(signal) = agent_rx.try_recv() {
+    const MAX_SIGNALS_PER_TICK: usize = 256;
+    let mut processed = 0usize;
+    while processed < MAX_SIGNALS_PER_TICK {
+        let Ok(signal) = agent_rx.try_recv() else {
+            break;
+        };
+        processed += 1;
         processed_any = true;
         if let AgentSignal::McpAuthCompleted { server, result } = signal {
             let _ = finish_mcp_auth_signal(
@@ -1350,9 +1459,50 @@ pub(in crate::interactive) async fn drain_agent_signals_report_async(
             state.file_completion_warmed = true;
             continue;
         }
-        if let AgentSignal::McpReconnected(outcomes) = signal {
+        if let AgentSignal::McpReconnected {
+            generation,
+            outcomes,
+        } = signal
+        {
             super::tasks::finish_mcp_reconnect_signal(
+                generation,
                 outcomes,
+                mcp_manager.as_deref_mut(),
+                session,
+                state,
+                codemode_enabled,
+            )
+            .await;
+            continue;
+        }
+        if let AgentSignal::McpReconnectPanicked { generation } = signal {
+            super::tasks::finish_mcp_reconnect_panicked_signal(generation, state);
+            continue;
+        }
+        if let AgentSignal::McpSandboxReconnected {
+            generation,
+            outcomes,
+        } = signal
+        {
+            super::tasks::finish_mcp_sandbox_reconnect_signal(
+                generation,
+                outcomes,
+                mcp_manager.as_deref_mut(),
+                session,
+                state,
+                codemode_enabled,
+            )
+            .await;
+            continue;
+        }
+        if let AgentSignal::McpSandboxReconnectPanicked {
+            generation,
+            servers,
+        } = signal
+        {
+            super::tasks::finish_mcp_sandbox_reconnect_panicked_signal(
+                generation,
+                servers,
                 mcp_manager.as_deref_mut(),
                 session,
                 state,

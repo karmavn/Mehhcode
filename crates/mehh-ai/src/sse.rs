@@ -23,6 +23,7 @@ pub struct SseParser {
     overflowed: bool,
     incomplete_at_eof: bool,
     at_stream_start: bool,
+    pending_cr: bool,
 }
 
 impl Default for SseParser {
@@ -43,6 +44,7 @@ impl SseParser {
             overflowed: false,
             incomplete_at_eof: false,
             at_stream_start: true,
+            pending_cr: false,
         }
     }
 
@@ -66,6 +68,7 @@ impl SseParser {
         self.current_event = None;
         self.current_data.clear();
         self.has_data = false;
+        self.pending_cr = false;
     }
 
     /// Returns true if buffered SSE data exceeded `max_buffer_bytes`.
@@ -81,19 +84,41 @@ impl SseParser {
             || self.current_event.is_some()
     }
 
-    /// Feeds raw bytes into the parser, decoding UTF-8 only on complete `\n`-terminated lines.
+    /// Feeds raw bytes into the parser, decoding UTF-8 only on complete `\n` or `\r` lines.
     pub fn feed_bytes(&mut self, chunk: &[u8]) -> Vec<SseEvent> {
-        if self.overflowed {
+        if self.overflowed || chunk.is_empty() {
             return Vec::new();
         }
 
         let mut events = Vec::new();
         let mut cursor = 0usize;
+        if self.pending_cr {
+            self.pending_cr = false;
+            if chunk.first() == Some(&b'\n') {
+                cursor = 1;
+            }
+        }
 
-        while let Some(rel_pos) = chunk[cursor..].iter().position(|&b| b == b'\n') {
-            let nl_pos = cursor + rel_pos;
-            let raw_segment = &chunk[cursor..nl_pos];
-            let next_cursor = nl_pos + 1;
+        while let Some(rel_pos) = chunk[cursor..]
+            .iter()
+            .position(|&b| b == b'\n' || b == b'\r')
+        {
+            let term_pos = cursor + rel_pos;
+            let raw_segment = &chunk[cursor..term_pos];
+            let next_cursor = if chunk[term_pos] == b'\r' {
+                if term_pos + 1 < chunk.len() {
+                    if chunk[term_pos + 1] == b'\n' {
+                        term_pos + 2
+                    } else {
+                        term_pos + 1
+                    }
+                } else {
+                    self.pending_cr = true;
+                    term_pos + 1
+                }
+            } else {
+                term_pos + 1
+            };
 
             if self.raw_buffer.is_empty() {
                 if raw_segment
@@ -171,9 +196,14 @@ impl SseParser {
             if line_bytes.last() == Some(&b'\r') {
                 line_bytes.pop();
             }
-            let line = String::from_utf8(line_bytes)
-                .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
-            let line = self.strip_initial_bom(&line);
+            let line = match String::from_utf8(line_bytes) {
+                Ok(s) => std::borrow::Cow::Owned(s),
+                Err(e) => {
+                    self.incomplete_at_eof = true;
+                    String::from_utf8_lossy(e.as_bytes()).into_owned().into()
+                }
+            };
+            let line = self.strip_initial_bom(line.as_ref());
             let recognized = line.is_empty()
                 || line.starts_with(':')
                 || line == "data"
@@ -464,5 +494,26 @@ mod tests {
             parser.has_pending_bytes(),
             "truncated JSON in unterminated data line must mark incomplete_at_eof"
         );
+    }
+
+    #[test]
+    fn standalone_cr_and_split_crlf_parse_per_whatwg_sse() {
+        let mut parser = SseParser::new();
+        let ev1 = parser.feed_bytes(b"data: one\r\rdata: two\r");
+        assert_eq!(ev1.len(), 1);
+        assert_eq!(ev1[0].data, "one");
+
+        // Next chunk starts with `\n` completing the split `\r\n` after `data: two`, then blank `\r`.
+        let ev2 = parser.feed_bytes(b"\n\rdata: three\r\n\r\n");
+        assert_eq!(ev2.len(), 2);
+        assert_eq!(ev2[0].data, "two");
+        assert_eq!(ev2[1].data, "three");
+        // An empty chunk between `\r` and `\n` must preserve `pending_cr`.
+        let mut p_empty = SseParser::new();
+        assert!(p_empty.feed_bytes(b"data: keep\r").is_empty());
+        assert!(p_empty.feed_bytes(b"").is_empty());
+        let ev_empty = p_empty.feed_bytes(b"\ndata: same-event\r\n\r\n");
+        assert_eq!(ev_empty.len(), 1);
+        assert_eq!(ev_empty[0].data, "keep\nsame-event");
     }
 }

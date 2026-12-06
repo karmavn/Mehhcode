@@ -226,6 +226,7 @@ pub struct PendingApproval {
 pub struct InteractiveApprovalBroker {
     tx: tokio::sync::mpsc::UnboundedSender<AgentSignal>,
     approval_lock: Arc<tokio::sync::Mutex<()>>,
+    active_cancel: Option<Arc<Mutex<Option<CancellationToken>>>>,
 }
 
 impl InteractiveApprovalBroker {
@@ -233,7 +234,16 @@ impl InteractiveApprovalBroker {
         Self {
             tx,
             approval_lock: Arc::new(tokio::sync::Mutex::new(())),
+            active_cancel: None,
         }
+    }
+
+    pub(crate) fn with_active_cancel(
+        mut self,
+        slot: Arc<Mutex<Option<CancellationToken>>>,
+    ) -> Self {
+        self.active_cancel = Some(slot);
+        self
     }
 }
 
@@ -245,7 +255,28 @@ impl crate::tool_inspection::ApprovalHandler for InteractiveApprovalBroker {
         reason: &str,
         preview: Option<&str>,
     ) -> bool {
-        let _guard = self.approval_lock.lock().await;
+        let cancel_opt = self
+            .active_cancel
+            .as_ref()
+            .and_then(|slot| mehh_ai::lock_recover(slot).clone());
+        if cancel_opt.as_ref().is_some_and(CancellationToken::is_cancelled) {
+            return false;
+        }
+        let _guard = match cancel_opt {
+            Some(ref cancel) => tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return false,
+                guard = self.approval_lock.lock() => guard,
+            },
+            None => self.approval_lock.lock().await,
+        };
+        let cancel_opt = self
+            .active_cancel
+            .as_ref()
+            .and_then(|slot| mehh_ai::lock_recover(slot).clone());
+        if cancel_opt.as_ref().is_some_and(CancellationToken::is_cancelled) {
+            return false;
+        }
         let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
         let pending = PendingApproval {
             tool_name: ctx.tool_name.clone(),
@@ -261,7 +292,14 @@ impl crate::tool_inspection::ApprovalHandler for InteractiveApprovalBroker {
         {
             return false;
         }
-        reply_rx.await.unwrap_or(false)
+        match cancel_opt {
+            Some(cancel) => tokio::select! {
+                biased;
+                _ = cancel.cancelled() => false,
+                res = reply_rx => res.unwrap_or(false),
+            },
+            None => reply_rx.await.unwrap_or(false),
+        }
     }
 }
 
@@ -349,11 +387,66 @@ pub struct InteractiveState {
     pub pending_terminal_sequences: Vec<String>,
     /// Set by `drain_agent_signals_report_async` when `FileCompletionWarmed` arrives during key drain.
     pub(in crate::interactive) file_completion_warmed: bool,
+    /// Queued background MCP reconnect required after sandbox, settings, session switch, or `/reload`.
+    pub(in crate::interactive) pending_mcp_reconnect: Option<PendingMcpReconnect>,
+    /// Monotonic generation ID for active background MCP reconnect; stale completions are closed and dropped.
+    pub(in crate::interactive) mcp_reconnect_generation: u64,
+    /// Abort handle for the most recently spawned MCP reconnect task.
+    pub(in crate::interactive) mcp_reconnect_handle: Option<tokio::task::AbortHandle>,
+    /// True when the active background MCP reconnect enforces fail-closed client eviction (`drop_on_failure = true`).
+    pub(in crate::interactive) mcp_reconnect_fail_closed: bool,
     pub(in crate::interactive) cached_custom_provider_ids: Option<Vec<String>>,
     pub(in crate::interactive) cached_available_themes: Option<Vec<String>>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::interactive) enum PendingMcpReconnect {
+    Sandbox { announce: bool },
+    Servers(Vec<String>),
+    FullReload,
+}
+
 impl InteractiveState {
+    /// Queues an MCP reconnect without letting narrower requests clobber broader ones.
+    pub(in crate::interactive) fn queue_mcp_reconnect(&mut self, next: PendingMcpReconnect) {
+        match (&mut self.pending_mcp_reconnect, next) {
+            (Some(PendingMcpReconnect::FullReload), _) => {}
+            (slot, PendingMcpReconnect::FullReload) => {
+                *slot = Some(PendingMcpReconnect::FullReload);
+            }
+            (
+                Some(PendingMcpReconnect::Sandbox { announce }),
+                PendingMcpReconnect::Sandbox {
+                    announce: next_announce,
+                },
+            ) => {
+                *announce |= next_announce;
+            }
+            (Some(PendingMcpReconnect::Servers(existing)), PendingMcpReconnect::Servers(incoming)) => {
+                for srv in incoming {
+                    if !existing.contains(&srv) {
+                        existing.push(srv);
+                    }
+                }
+            }
+            (slot @ Some(_), _) => {
+                *slot = Some(PendingMcpReconnect::FullReload);
+            }
+            (slot @ None, next) => {
+                *slot = Some(next);
+            }
+        }
+    }
+
+    /// Cancels any active MCP reconnect task and advances generation so stale completions discard.
+    pub(in crate::interactive) fn cancel_active_mcp_reconnect(&mut self) {
+        self.mcp_reconnect_generation = self.mcp_reconnect_generation.wrapping_add(1);
+        self.mcp_reconnect_fail_closed = false;
+        if let Some(handle) = self.mcp_reconnect_handle.take() {
+            handle.abort();
+        }
+    }
+
     pub fn new(mcp_summaries: Vec<McpConnectionSummary>, settings: &Settings) -> Self {
         Self {
             items: Vec::new(),
@@ -410,6 +503,10 @@ impl InteractiveState {
             approval_first_rendered_at: None,
             pending_terminal_sequences: Vec::new(),
             file_completion_warmed: false,
+            pending_mcp_reconnect: None,
+            mcp_reconnect_generation: 0,
+            mcp_reconnect_handle: None,
+            mcp_reconnect_fail_closed: false,
             cached_custom_provider_ids: None,
             cached_available_themes: None,
         }
@@ -434,11 +531,34 @@ impl InteractiveState {
     }
 
     pub fn has_tool_approval(&self) -> bool {
-        self.pending_approval.is_some()
+        self.pending_approval
+            .as_ref()
+            .is_some_and(|p| !p.reply_tx.is_closed())
             || self
                 .selector
                 .as_ref()
                 .is_some_and(|s| s.kind == SelectorKind::ToolApproval)
+    }
+
+    /// Drops an orphaned approval prompt if the caller already timed out or cancelled (`reply_tx.is_closed()`).
+    pub(in crate::interactive) fn prune_stale_tool_approval(&mut self) -> bool {
+        let is_closed = self
+            .pending_approval
+            .as_ref()
+            .is_some_and(|p| p.reply_tx.is_closed());
+        if !is_closed {
+            return false;
+        }
+        self.pending_approval = None;
+        self.approval_first_rendered_at = None;
+        if self
+            .selector
+            .as_ref()
+            .is_some_and(|s| s.kind == SelectorKind::ToolApproval)
+        {
+            self.selector = None;
+        }
+        true
     }
 
     pub(crate) fn set_theme(&mut self, theme: Theme) {
@@ -567,7 +687,9 @@ impl InteractiveState {
                 self.total_cache_write_tokens =
                     self.total_cache_write_tokens.saturating_add(u.cache_write);
                 self.total_output_tokens = self.total_output_tokens.saturating_add(u.output);
-                self.total_cost += u.cost.total;
+                if u.cost.total.is_finite() {
+                    self.total_cost += u.cost.total;
+                }
             }
         }
     }
@@ -588,6 +710,7 @@ impl Drop for InteractiveState {
         for handle in self.discovery_handles.drain(..) {
             handle.abort();
         }
+        self.cancel_active_mcp_reconnect();
         self.abort_turn_tasks();
     }
 }
@@ -635,7 +758,12 @@ pub(super) fn peel_follow_up_prefixes(mut input: &str) -> &str {
     while let Some(next) = strip_follow_up_prefix(input) {
         input = next;
     }
-    input.trim()
+    let trimmed = input.trim();
+    if trimmed.eq_ignore_ascii_case("/follow-up") {
+        ""
+    } else {
+        trimmed
+    }
 }
 
 /// Routes editor input submitted while an agent turn is running.

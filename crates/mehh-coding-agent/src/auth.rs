@@ -23,7 +23,6 @@ pub fn default_auth_path() -> anyhow::Result<PathBuf> {
 /// Maps a provider identifier to an OAuthProviderKind, if supported.
 pub fn oauth_kind_for_provider(provider: &str) -> Option<OAuthProviderKind> {
     match provider.trim().to_ascii_lowercase().as_str() {
-        "anthropic" => Some(OAuthProviderKind::Anthropic),
         "openai" | "openai-codex" | "openai-chatgpt" | "openai-responses" => {
             Some(OAuthProviderKind::OpenAiChatGpt)
         }
@@ -96,13 +95,48 @@ fn parse_stored_credential_value(val: serde_json::Value) -> Option<StoredCredent
 
     if let Some(s) = val.as_str() {
         let trimmed = s.trim();
-        if !trimmed.is_empty() {
-            return Some(StoredCredential::ApiKey {
-                key: Some(trimmed.to_string()),
-                env: None,
-            });
-        }
+        return Some(StoredCredential::ApiKey {
+            key: (!trimmed.is_empty()).then(|| trimmed.to_string()),
+            env: None,
+        });
     } else if let Some(obj) = val.as_object().filter(|o| !o.contains_key("type")) {
+        if let Some(refresh) = obj
+            .get("refresh")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let access_str = obj
+                .get("access")
+                .and_then(|v| v.as_str())
+                .map(str::trim);
+            let expires_val = obj.get("expires").and_then(|v| v.as_i64());
+            if access_str.is_some() || expires_val.is_some() {
+                let client_id = obj
+                    .get("clientId")
+                    .or_else(|| obj.get("client_id"))
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                let scopes = obj
+                    .get("scopes")
+                    .and_then(|v| serde_json::from_value::<Vec<String>>(v.clone()).ok());
+                let available_model_ids = obj
+                    .get("availableModelIds")
+                    .or_else(|| obj.get("available_model_ids"))
+                    .and_then(|v| serde_json::from_value::<Vec<String>>(v.clone()).ok());
+                return Some(StoredCredential::OAuth {
+                    access: access_str.unwrap_or("").to_string(),
+                    refresh: refresh.to_string(),
+                    expires: expires_val.unwrap_or(0),
+                    client_id,
+                    scopes,
+                    available_model_ids,
+                });
+            }
+        }
+
+        let mut saw_empty_legacy_field = false;
         for field in &["apiKey", "api_key", "token", "accessToken"] {
             if let Some(s) = obj.get(*field).and_then(|v| v.as_str()) {
                 let trimmed = s.trim();
@@ -112,7 +146,14 @@ fn parse_stored_credential_value(val: serde_json::Value) -> Option<StoredCredent
                         env: None,
                     });
                 }
+                saw_empty_legacy_field = true;
             }
+        }
+        if saw_empty_legacy_field {
+            return Some(StoredCredential::ApiKey {
+                key: None,
+                env: None,
+            });
         }
     }
 
@@ -191,7 +232,20 @@ fn non_empty_trimmed_key(key: Option<&str>) -> Option<String> {
 
 fn is_key_like_env_name(name: &str) -> bool {
     let upper = name.trim().to_ascii_uppercase();
-    upper.contains("KEY") || upper.contains("TOKEN") || upper.contains("SECRET")
+    upper.ends_with("_KEY")
+        || upper.ends_with("_TOKEN")
+        || upper.ends_with("_SECRET")
+        || upper.ends_with("_ACCESS_KEY_ID")
+        || matches!(
+            upper.as_str(),
+            "KEY"
+                | "TOKEN"
+                | "SECRET"
+                | "AWS_ACCESS_KEY_ID"
+                | "AWS_SECRET_ACCESS_KEY"
+                | "AWS_SESSION_TOKEN"
+                | "AWS_BEARER_TOKEN_BEDROCK"
+        )
 }
 
 fn resolve_stored_api_key(
@@ -397,7 +451,7 @@ impl CredentialStore for FileCredentialStore {
 
 /// Acquires an advisory file lock on `<path>.lock`, creating parent directories if needed.
 fn acquire_auth_file_lock(path: &Path) -> anyhow::Result<std::fs::File> {
-    if let Some(parent) = path.parent() {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("Failed to create directories for: {}", path.display()))?;
     }
@@ -1009,10 +1063,7 @@ mod tests {
             env_api_key_name("azure-openai-responses"),
             "AZURE_OPENAI_API_KEY"
         );
-        assert_eq!(
-            oauth_kind_for_provider("anthropic"),
-            Some(OAuthProviderKind::Anthropic)
-        );
+        assert_eq!(oauth_kind_for_provider("anthropic"), None);
         assert_eq!(
             oauth_kind_for_provider("OpenAI-ChatGPT"),
             Some(OAuthProviderKind::OpenAiChatGpt)
@@ -1142,11 +1193,11 @@ mod tests {
             }
         }
 
-        // Clear ambient ANTHROPIC_API_KEY so host credentials cannot bypass OAuth refresh.
-        let _api_key_guard = EnvVarGuard::set("ANTHROPIC_API_KEY", None);
-        // Set ANTHROPIC_TOKEN_URL to point to local mock using RAII guard
+        // Clear ambient OPENAI_API_KEY so host credentials cannot bypass OAuth refresh.
+        let _api_key_guard = EnvVarGuard::set("OPENAI_API_KEY", None);
+        // Set OPENAI_TOKEN_URL to point to local mock using RAII guard
         let token_url = format!("http://127.0.0.1:{port}/token");
-        let _env_guard = EnvVarGuard::set("ANTHROPIC_TOKEN_URL", Some(&token_url));
+        let _env_guard = EnvVarGuard::set("OPENAI_TOKEN_URL", Some(&token_url));
         // Test-only opt-in: the mock is plain HTTP on loopback.
         let _insecure_guard = EnvVarGuard::set("MEHH_OAUTH_ALLOW_INSECURE_REFRESH", Some("1"));
 
@@ -1162,15 +1213,15 @@ mod tests {
             scopes: None,
             available_model_ids: None,
         };
-        save_credential("anthropic", &expired_cred, Some(&auth_path)).unwrap();
+        save_credential("openai", &expired_cred, Some(&auth_path)).unwrap();
 
         // Spawn two concurrent resolve_api_key_async calls
         let auth_path_clone = auth_path.clone();
         let h1 = tokio::spawn(async move {
-            resolve_api_key_async("anthropic", None, Some(&auth_path_clone)).await
+            resolve_api_key_async("openai", None, Some(&auth_path_clone)).await
         });
         let h2 = tokio::spawn(async move {
-            resolve_api_key_async("anthropic", None, Some(&auth_path)).await
+            resolve_api_key_async("openai", None, Some(&auth_path)).await
         });
 
         let (res1, res2) = tokio::join!(h1, h2);
@@ -1683,10 +1734,10 @@ mod tests {
 
         // Already expired with non-empty refresh token on a refreshable OAuth provider -> MUST be connected.
         save_credential(
-            "anthropic",
+            "openai",
             &StoredCredential::OAuth {
                 access: "tok-expired".to_string(),
-                refresh: "valid-anthropic-refresh".to_string(),
+                refresh: "valid-openai-refresh".to_string(),
                 expires: now_ms().saturating_sub(5_000),
                 client_id: None,
                 scopes: None,
@@ -1719,7 +1770,7 @@ mod tests {
         assert!(
             connected
                 .iter()
-                .any(|p| p.provider_id == "anthropic" && p.has_oauth),
+                .any(|p| p.provider_id == "openai" && p.has_oauth),
             "expired OAuth for refreshable provider with refresh token must remain connected: {connected:?}"
         );
     }
@@ -1784,7 +1835,15 @@ mod tests {
         assert_eq!(resolve_provider_env_var("amazon-bedrock"), None);
         assert_eq!(resolve_provider_env_var("bedrock"), None);
 
+        // AWS_PROFILE alone must NOT produce a synthetic Bearer key or shadow auth.json credentials.
+        let prev_profile = std::env::var_os("AWS_PROFILE");
+        std::env::remove_var("AWS_ACCESS_KEY_ID");
+        std::env::set_var("AWS_PROFILE", "prod-profile");
+        assert_eq!(resolve_provider_env_var("amazon-bedrock"), None);
+        assert_eq!(resolve_provider_env_var("bedrock"), None);
+
         // With AWS_BEARER_TOKEN_BEDROCK + AWS_ACCESS_KEY_ID + AWS_SECRET_ACCESS_KEY, bearer wins on both aliases.
+        std::env::set_var("AWS_ACCESS_KEY_ID", "AKIAONLYACCESS");
         std::env::set_var("AWS_SECRET_ACCESS_KEY", "secret-key");
         assert_eq!(
             resolve_provider_env_var("bedrock").as_deref(),
@@ -1804,7 +1863,8 @@ mod tests {
             Some(val) => std::env::set_var(k, val),
             None => std::env::remove_var(k),
         };
-        restore("OPENAI_API_KEY", prev_openai);
+        restore("AWS_PROFILE", prev_profile);
+        restore("OPENAI_API_KEY", prev_openai.clone());
         restore("AWS_BEARER_TOKEN_BEDROCK", prev_bearer);
         restore("AWS_ACCESS_KEY_ID", prev_ak);
         restore("AWS_SECRET_ACCESS_KEY", prev_sk);
@@ -1812,10 +1872,11 @@ mod tests {
 
         // I7.4c: Proactive refresh failure while token is still unexpired (< 60s remaining)
         // must fall back to the still-valid access token; expired tokens still fail closed.
-        let prev_anth = std::env::var_os("ANTHROPIC_API_KEY");
-        std::env::remove_var("ANTHROPIC_API_KEY");
+        let prev_codex = std::env::var_os("OPENAI_CHATGPT_OAUTH_TOKEN");
+        std::env::remove_var("OPENAI_CHATGPT_OAUTH_TOKEN");
+        std::env::remove_var("OPENAI_API_KEY");
         save_credential(
-            "anthropic",
+            "openai-codex",
             &StoredCredential::OAuth {
                 access: "still-valid-access".into(),
                 refresh: "r1".into(),
@@ -1827,17 +1888,17 @@ mod tests {
             Some(&auth_file),
         )
         .unwrap();
-        let valid_fallback = resolve_api_key_async_with("anthropic", None, Some(&auth_file), |_, _| {
+        let refresh_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let refresh_calls_inner = std::sync::Arc::clone(&refresh_calls);
+        let valid_fallback = resolve_api_key_async_with("openai-codex", None, Some(&auth_file), move |_, _| {
+            refresh_calls_inner.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Box::pin(async { Err(anyhow::anyhow!("simulated offline error")) })
         })
         .await
         .expect("proactive refresh failure with unexpired access must fall back");
+        assert_eq!(refresh_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert_eq!(valid_fallback.0.as_deref(), Some("still-valid-access"));
-        restore("ANTHROPIC_API_KEY", prev_anth);
 
-        let prev_codex = std::env::var_os("OPENAI_CHATGPT_OAUTH_TOKEN");
-        std::env::remove_var("OPENAI_CHATGPT_OAUTH_TOKEN");
-        std::env::remove_var("OPENAI_API_KEY");
         save_credential(
             "openai-codex",
             &StoredCredential::OAuth {
@@ -1858,6 +1919,7 @@ mod tests {
         .expect_err("actually expired OAuth token must propagate refresh error");
         assert!(expired_err.to_string().contains("simulated offline error"));
         restore("OPENAI_CHATGPT_OAUTH_TOKEN", prev_codex);
+        restore("OPENAI_API_KEY", prev_openai);
     }
 
     #[tokio::test]
@@ -1876,6 +1938,16 @@ mod tests {
         assert_eq!(
             resolve_stored_api_key("custom", None, Some(&non_key_env)).as_deref(),
             Some("sk-custom-ok")
+        );
+
+        let mut bedrock_env = HashMap::new();
+        bedrock_env.insert(
+            "AWS_BEARER_TOKEN_BEDROCK".to_string(),
+            "ABSK-test-bearer".to_string(),
+        );
+        assert_eq!(
+            resolve_stored_api_key("amazon-bedrock", None, Some(&bedrock_env)).as_deref(),
+            Some("ABSK-test-bearer")
         );
 
         let dir = crate::TempTestDir::new("wave4a_auth_missing_del");

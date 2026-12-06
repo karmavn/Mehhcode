@@ -229,16 +229,12 @@ fn lookup_env_ci(env: &HashMap<String, String>, key: &str) -> Option<std::ffi::O
 }
 
 #[cfg(windows)]
-fn resolve_windows_command(command: &str, env: &HashMap<String, String>) -> std::path::PathBuf {
-    if command.contains(['/', '\\', ':']) {
-        return std::path::PathBuf::from(command);
-    }
-
+fn windows_pathext_list(env: &HashMap<String, String>) -> Vec<String> {
     let pathext_os = lookup_env_ci(env, "PATHEXT")
         .filter(|v| !v.to_string_lossy().trim().is_empty())
         .unwrap_or_else(|| std::ffi::OsString::from(".COM;.EXE;.BAT;.CMD"));
-    let pathext_str = pathext_os.to_string_lossy();
-    let exts: Vec<String> = pathext_str
+    pathext_os
+        .to_string_lossy()
         .split(';')
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -249,10 +245,27 @@ fn resolve_windows_command(command: &str, env: &HashMap<String, String>) -> std:
                 format!(".{}", s.to_ascii_lowercase())
             }
         })
-        .collect();
+        .collect()
+}
 
+#[cfg(windows)]
+fn resolve_windows_command(command: &str, env: &HashMap<String, String>) -> std::path::PathBuf {
+    let exts = windows_pathext_list(env);
     let lower_cmd = command.to_ascii_lowercase();
     let has_known_ext = exts.iter().any(|ext| lower_cmd.ends_with(ext));
+
+    if command.contains(['/', '\\', ':']) {
+        let p = std::path::PathBuf::from(command);
+        if !has_known_ext && !p.is_file() {
+            for ext in &exts {
+                let candidate = std::path::PathBuf::from(format!("{command}{ext}"));
+                if candidate.is_file() {
+                    return candidate;
+                }
+            }
+        }
+        return p;
+    }
 
     if let Some(path_os) = lookup_env_ci(env, "PATH") {
         for dir in std::env::split_paths(&path_os) {
@@ -394,16 +407,22 @@ pub struct StdioTransport {
     stdin_tx: std::sync::Mutex<Option<mpsc::Sender<StdinWriteMsg>>>,
     writer_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     stdout: Mutex<Option<BufReader<Box<dyn AsyncRead + Unpin + Send>>>>,
+    #[cfg(windows)]
+    stdout_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     partial_line: Mutex<Vec<u8>>,
     child: Mutex<Option<Child>>,
     #[cfg(any(unix, windows))]
     process_tree: std::sync::Mutex<Option<ProcessTreeGuard>>,
     #[cfg(windows)]
     sandboxed_child: std::sync::Mutex<Option<Arc<mehh_sandbox::backend::windows::WindowsSandboxedChild>>>,
+    sandbox_status: Option<mehh_sandbox::SandboxStatus>,
     proxy_guard: std::sync::Mutex<Option<mehh_sandbox::SandboxNetworkProxy>>,
+    sandbox_cleanup: std::sync::Mutex<Option<mehh_sandbox::SandboxCleanupGuard>>,
     owned_temp_cwd: std::sync::Mutex<Option<std::path::PathBuf>>,
     stderr_tail: Arc<Mutex<VecDeque<u8>>>,
     stderr_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    #[cfg(windows)]
+    reader_threads: std::sync::Mutex<Vec<std::thread::JoinHandle<()>>>,
     max_message_bytes: usize,
     #[cfg(windows)]
     seen_valid_message: AtomicBool,
@@ -480,7 +499,75 @@ fn prepare_mcp_sandbox_cwd(
     }
 }
 
+fn is_dangerous_wrapper_env_key(key: &str) -> bool {
+    let upper = key.to_ascii_uppercase();
+    upper.starts_with("LD_")
+        || upper.starts_with("DYLD_")
+        || matches!(
+            upper.as_str(),
+            "GCONV_PATH"
+                | "IFS"
+                | "BASH_ENV"
+                | "ENV"
+                | "ZDOTDIR"
+                | "HOSTALIASES"
+                | "LOCPATH"
+                | "NLSPATH"
+                | "RES_OPTIONS"
+        )
+}
+
+fn is_proxy_env_key(key: &str) -> bool {
+    matches!(
+        key.to_ascii_uppercase().as_str(),
+        "HTTP_PROXY" | "HTTPS_PROXY" | "ALL_PROXY" | "NO_PROXY"
+    )
+}
+
+#[cfg(unix)]
+fn is_bwrap_program(program: &str) -> bool {
+    Path::new(program)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n == "bwrap")
+}
+
+#[cfg(unix)]
+fn inject_bwrap_setenv(
+    args: &mut Vec<String>,
+    env: &HashMap<String, String>,
+    sandbox_extra_env: &[(String, String)],
+    strip_proxy_env: bool,
+) {
+    let mut injected = Vec::with_capacity(env.len() * 3);
+    for (k, v) in env {
+        if strip_proxy_env && is_proxy_env_key(k) {
+            continue;
+        }
+        if sandbox_extra_env
+            .iter()
+            .any(|(ek, _)| ek.eq_ignore_ascii_case(k))
+        {
+            continue;
+        }
+        injected.push("--setenv".to_string());
+        injected.push(k.clone());
+        injected.push(v.clone());
+    }
+    if injected.is_empty() {
+        return;
+    }
+    if let Some(sep_idx) = args.iter().position(|a| a == "--") {
+        args.splice(sep_idx..sep_idx, injected);
+    }
+}
+
 impl StdioTransport {
+    /// Returns the recorded sandbox enforcement status when spawned via `spawn_sandboxed`.
+    pub fn sandbox_status(&self) -> Option<&mehh_sandbox::SandboxStatus> {
+        self.sandbox_status.as_ref()
+    }
+
     /// Spawns a child process with standard I/O pipes.
     pub fn spawn(
         command: &str,
@@ -488,7 +575,7 @@ impl StdioTransport {
         env: &HashMap<String, String>,
         cwd: Option<&Path>,
     ) -> anyhow::Result<Self> {
-        Self::spawn_tokio_inner(command, args, env, cwd, &[], None, None)
+        Self::spawn_tokio_inner(command, args, env, cwd, &[], None, None, false, false)
     }
 
     /// Spawns a sandboxed MCP stdio server enforcing filesystem/process/network isolation
@@ -507,33 +594,40 @@ impl StdioTransport {
             let policy = mehh_sandbox::ProxyPolicy {
                 mode: mehh_sandbox::NetworkMode::Allowlist,
                 allowed_domains: sandbox_config.allowed_domains.clone(),
+                denied_domains: sandbox_config.denied_domains.clone(),
                 allow_private_ips: false,
                 ip_validator: Some(Arc::new(|ip| !mehh_ai::http_safety::is_private_or_local_ip(ip))),
                 max_concurrent_conns: 64,
+                ..Default::default()
             };
-            #[cfg(target_os = "linux")]
-            {
-                let p = mehh_sandbox::SandboxNetworkProxy::start_unix_private(
-                    policy,
-                    "mehh-mcp-sb",
-                )
-                .await
-                .map_err(|e| anyhow::anyhow!("MCP sandbox proxy setup failed: {e}"))?;
-                proxy_guard = Some(p);
-            }
-            #[cfg(not(target_os = "linux"))]
-            {
-                let p = mehh_sandbox::SandboxNetworkProxy::start_tcp(policy)
-                    .await
-                    .map_err(|e| anyhow::anyhow!("MCP sandbox proxy setup failed: {e}"))?;
-                proxy_guard = Some(p);
-            }
+            let p = mehh_sandbox::SandboxNetworkProxy::start_for_sandbox(
+                sandbox_config,
+                policy,
+                "mehh-mcp-sb",
+            )
+            .await
+            .map_err(|e| anyhow::anyhow!("MCP sandbox proxy setup failed: {e}"))?;
+            proxy_guard = Some(p);
         }
 
         if sandbox_config.policy == mehh_sandbox::SandboxPolicy::DangerFullAccess {
-            return Self::spawn_tokio_inner(command, args, env, cwd, &[], None, proxy_guard);
+            let strip_proxy_env = sandbox_config.network != mehh_sandbox::NetworkMode::Full;
+            return Self::spawn_tokio_inner(
+                command,
+                args,
+                env,
+                cwd,
+                &[],
+                Some(mehh_sandbox::SandboxStatus::degraded(
+                    "DangerFullAccess: sandbox disabled by user",
+                )),
+                proxy_guard,
+                false,
+                strip_proxy_env,
+            );
         }
 
+        let strip_proxy_env = sandbox_config.network != mehh_sandbox::NetworkMode::Full;
         let (effective_cwd, owned_temp_cwd) = prepare_mcp_sandbox_cwd(cwd)?;
         let mut cwd_cleanup = TempDirCleanup(owned_temp_cwd);
         let cfg_owned = sandbox_config.clone();
@@ -542,19 +636,50 @@ impl StdioTransport {
 
         #[cfg(windows)]
         if sandbox_config.backend != mehh_sandbox::SandboxBackendPreference::None {
-            let plan = tokio::task::spawn_blocking(move || {
-                mehh_sandbox::build_sandbox_plan(&cfg_owned, cwd_for_plan.as_path(), proxy_args)
+            use std::ffi::{OsStr, OsString};
+
+            let cmd_owned = command.to_string();
+            let args_owned = args.to_vec();
+            let env_owned = env.clone();
+            let sb_child = tokio::task::spawn_blocking(move || {
+                let (prog, prog_args, raw_command_line) =
+                    build_windows_raw_stdio_cmdline(&cmd_owned, &args_owned, &env_owned)?;
+                let plan = mehh_sandbox::build_sandbox_plan(
+                    &cfg_owned,
+                    cwd_for_plan.as_path(),
+                    proxy_args,
+                );
+                let prepared = plan
+                    .prepare()
+                    .map_err(|e| anyhow::anyhow!("MCP sandbox prepare failed: {e}"))?;
+                let explicit_env: Vec<(String, String)> = env_owned
+                    .iter()
+                    .filter(|(k, _)| !(strip_proxy_env && is_proxy_env_key(k)))
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
+                let os_args: Vec<OsString> = prog_args.iter().map(OsString::from).collect();
+                mehh_sandbox::backend::windows::spawn_windows_sandboxed(
+                    OsStr::new(&prog),
+                    &os_args,
+                    &plan,
+                    &prepared,
+                    mehh_sandbox::backend::windows::WindowsSpawnOptions {
+                        limits: Default::default(),
+                        stdin_pipe: true,
+                        explicit_env,
+                        raw_command_line,
+                    },
+                )
+                .map_err(|e| {
+                    anyhow::anyhow!("Failed to spawn sandboxed MCP process '{cmd_owned}': {e}")
+                })
             })
             .await
-            .context("MCP sandbox plan task panicked")?;
-            let transport = Self::spawn_windows_sandboxed_inner(
-                command,
-                args,
-                env,
-                Some(effective_cwd.as_path()),
-                plan,
-                proxy_guard,
-            )?;
+            .context("MCP sandbox spawn task panicked")??;
+            if let Some(reason) = sb_child.status().degraded_reason() {
+                tracing::warn!(server_cmd = %command, "MCP stdio sandbox degraded: {reason}");
+            }
+            let transport = Self::wrap_windows_sandboxed_child(sb_child, proxy_guard);
             if let Some(dir) = cwd_cleanup.0.take() {
                 if let Ok(mut guard) = transport.owned_temp_cwd.lock() {
                     *guard = Some(dir);
@@ -565,25 +690,51 @@ impl StdioTransport {
 
         let cmd_owned = command.to_string();
         let args_owned = args.to_vec();
-        let (inv, extra_env) = tokio::task::spawn_blocking(move || {
+        let mut inv = tokio::task::spawn_blocking(move || {
             let plan =
                 mehh_sandbox::build_sandbox_plan(&cfg_owned, cwd_for_plan.as_path(), proxy_args);
-            let extra_env = plan.extra_env.clone();
-            let inv = mehh_sandbox::wrap(&plan, &cmd_owned, &args_owned)
-                .map_err(|e| anyhow::anyhow!("MCP sandbox wrap failed: {e}"))?;
-            Ok::<_, anyhow::Error>((inv, extra_env))
+            mehh_sandbox::wrap(&plan, &cmd_owned, &args_owned)
+                .map_err(|e| anyhow::anyhow!("MCP sandbox wrap failed: {e}"))
         })
         .await
         .context("MCP sandbox wrap task panicked")??;
+        if let Some(reason) = inv.status.degraded_reason() {
+            tracing::warn!(server_cmd = %command, "MCP stdio sandbox degraded: {reason}");
+        }
+        let cleanup_guard = inv.take_cleanup_guard();
+        let wrapper_used = inv.status.is_enforced() || inv.program != command;
+        #[cfg(unix)]
+        let (spawn_env_owned, use_empty_wrapper_env) = if is_bwrap_program(&inv.program) {
+            inject_bwrap_setenv(&mut inv.args, env, &inv.extra_env, strip_proxy_env);
+            (HashMap::new(), true)
+        } else {
+            (HashMap::new(), false)
+        };
+        #[cfg(unix)]
+        let spawn_env_ref = if use_empty_wrapper_env {
+            &spawn_env_owned
+        } else {
+            env
+        };
+        #[cfg(not(unix))]
+        let spawn_env_ref = env;
+
         let transport = Self::spawn_tokio_inner(
             &inv.program,
             &inv.args,
-            env,
-            Some(effective_cwd.as_path()),
-            &extra_env,
-            None,
+            spawn_env_ref,
+            Some(inv.cwd.as_path()),
+            &inv.extra_env,
+            Some(inv.status),
             proxy_guard,
+            wrapper_used,
+            strip_proxy_env,
         )?;
+        if let Some(cg) = cleanup_guard {
+            if let Ok(mut guard) = transport.sandbox_cleanup.lock() {
+                *guard = Some(cg);
+            }
+        }
         if let Some(dir) = cwd_cleanup.0.take() {
             if let Ok(mut guard) = transport.owned_temp_cwd.lock() {
                 *guard = Some(dir);
@@ -593,38 +744,13 @@ impl StdioTransport {
     }
 
     #[cfg(windows)]
-    fn spawn_windows_sandboxed_inner(
-        command: &str,
-        args: &[String],
-        env: &HashMap<String, String>,
-        _cwd: Option<&Path>,
-        plan: mehh_sandbox::SandboxPlan,
+    fn wrap_windows_sandboxed_child(
+        mut sb_child: mehh_sandbox::backend::windows::WindowsSandboxedChild,
         proxy_guard: Option<mehh_sandbox::SandboxNetworkProxy>,
-    ) -> anyhow::Result<Self> {
-        use std::ffi::{OsStr, OsString};
+    ) -> Self {
         use std::io::{Read, Write};
 
-        let (prog, prog_args, raw_command_line) = build_windows_raw_stdio_cmdline(command, args, env)?;
-        let prepared = plan
-            .prepare()
-            .map_err(|e| anyhow::anyhow!("MCP sandbox prepare failed: {e}"))?;
-        let explicit_env: Vec<(String, String)> =
-            env.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-        let os_args: Vec<OsString> = prog_args.iter().map(OsString::from).collect();
-        let mut sb_child = mehh_sandbox::backend::windows::spawn_windows_sandboxed(
-            OsStr::new(&prog),
-            &os_args,
-            &plan,
-            &prepared,
-            mehh_sandbox::backend::windows::WindowsSpawnOptions {
-                limits: Default::default(),
-                stdin_pipe: true,
-                explicit_env,
-                raw_command_line,
-            },
-        )
-        .map_err(|e| anyhow::anyhow!("Failed to spawn sandboxed MCP process '{command}': {e}"))?;
-
+        let sandbox_status = Some(sb_child.status().clone());
         let stdin_file = sb_child.take_stdin();
         let stdout_file = sb_child.take_stdout();
         let stderr_file = sb_child.take_stderr();
@@ -650,10 +776,11 @@ impl StdioTransport {
             (None, None)
         };
 
-        let stdout = if let Some(mut out_file) = stdout_file {
+        let mut reader_threads = Vec::new();
+        let (stdout, stdout_task) = if let Some(mut out_file) = stdout_file {
             let (mut duplex_w, duplex_r) = tokio::io::duplex(64 * 1024);
             let (tx, mut rx) = mpsc::channel::<Vec<u8>>(64);
-            std::thread::spawn(move || {
+            let out_jh = std::thread::spawn(move || {
                 let mut buf = [0u8; 4096];
                 while let Ok(n) = out_file.read(&mut buf) {
                     if n == 0 {
@@ -664,7 +791,8 @@ impl StdioTransport {
                     }
                 }
             });
-            tokio::spawn(async move {
+            reader_threads.push(out_jh);
+            let task = tokio::spawn(async move {
                 while let Some(chunk) = rx.recv().await {
                     if duplex_w.write_all(&chunk).await.is_err() {
                         break;
@@ -673,16 +801,16 @@ impl StdioTransport {
                 let _ = duplex_w.shutdown().await;
             });
             let boxed: Box<dyn AsyncRead + Unpin + Send> = Box::new(duplex_r);
-            Some(BufReader::new(boxed))
+            (Some(BufReader::new(boxed)), Some(task))
         } else {
-            None
+            (None, None)
         };
 
         let stderr_tail = Arc::new(Mutex::new(VecDeque::new()));
         let stderr_task = if let Some(mut err_file) = stderr_file {
             let tail_clone = stderr_tail.clone();
             let (tx, mut rx) = mpsc::channel::<Vec<u8>>(32);
-            std::thread::spawn(move || {
+            let err_jh = std::thread::spawn(move || {
                 let mut buf = [0u8; 4096];
                 while let Ok(n) = err_file.read(&mut buf) {
                     if n == 0 {
@@ -693,6 +821,7 @@ impl StdioTransport {
                     }
                 }
             });
+            reader_threads.push(err_jh);
             Some(tokio::spawn(async move {
                 while let Some(chunk) = rx.recv().await {
                     let mut tail = tail_clone.lock().await;
@@ -708,35 +837,42 @@ impl StdioTransport {
             None
         };
 
-        Ok(Self {
+        Self {
             stdin_tx: std::sync::Mutex::new(stdin_tx),
             writer_task: Mutex::new(writer_task),
             stdout: Mutex::new(stdout),
+            stdout_task: Mutex::new(stdout_task),
             partial_line: Mutex::new(Vec::new()),
             child: Mutex::new(None),
             #[cfg(any(unix, windows))]
             process_tree: std::sync::Mutex::new(None),
             sandboxed_child: std::sync::Mutex::new(Some(sb_arc)),
+            sandbox_status,
             proxy_guard: std::sync::Mutex::new(proxy_guard),
+            sandbox_cleanup: std::sync::Mutex::new(None),
             owned_temp_cwd: std::sync::Mutex::new(None),
             stderr_tail,
             stderr_task: Mutex::new(stderr_task),
+            reader_threads: std::sync::Mutex::new(reader_threads),
             max_message_bytes: DEFAULT_MAX_MESSAGE_BYTES,
             #[cfg(windows)]
             seen_valid_message: AtomicBool::new(false),
             closed: AtomicBool::new(false),
             closed_token: tokio_util::sync::CancellationToken::new(),
-        })
+        }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn spawn_tokio_inner(
         command: &str,
         args: &[String],
         env: &HashMap<String, String>,
         cwd: Option<&Path>,
         sandbox_extra_env: &[(String, String)],
-        _unused: Option<()>,
+        sandbox_status: Option<mehh_sandbox::SandboxStatus>,
         proxy_guard: Option<mehh_sandbox::SandboxNetworkProxy>,
+        is_wrapper_process: bool,
+        strip_proxy_env: bool,
     ) -> anyhow::Result<Self> {
         #[cfg(windows)]
         let mut cmd = build_stdio_command(command, args, env)?;
@@ -749,14 +885,24 @@ impl StdioTransport {
         if let Some(c) = cwd {
             cmd.current_dir(c);
         }
-        // Scrub inherited secret-shaped variables first; declared cfg.env values are applied
-        // next, and sandbox proxy vars are applied last so configs cannot bypass Allowlist proxies.
-        for (key, _) in std::env::vars_os() {
-            if mehh_sandbox::is_secret_env_key(&key.to_string_lossy()) {
+        // Scrub inherited secret-shaped (and when launching a sandbox wrapper,
+        // dangerous dynamic-loader / proxy) variables first; declared cfg.env values
+        // are applied next, and sandbox proxy vars are applied last so configs cannot bypass Allowlist proxies.
+        for (key, val) in std::env::vars_os() {
+            let k_str = key.to_string_lossy();
+            if mehh_sandbox::is_secret_env_entry(&k_str, &val.to_string_lossy())
+                || (is_wrapper_process && is_dangerous_wrapper_env_key(&k_str))
+            {
                 cmd.env_remove(&key);
             }
         }
         for (k, v) in env {
+            if is_wrapper_process && is_dangerous_wrapper_env_key(k) {
+                continue;
+            }
+            if (strip_proxy_env || !sandbox_extra_env.is_empty()) && is_proxy_env_key(k) {
+                continue;
+            }
             cmd.env(k, v);
         }
         for (k, v) in sandbox_extra_env {
@@ -837,16 +983,22 @@ impl StdioTransport {
             stdin_tx: std::sync::Mutex::new(stdin_tx),
             writer_task: Mutex::new(writer_task),
             stdout: Mutex::new(stdout),
+            #[cfg(windows)]
+            stdout_task: Mutex::new(None),
             partial_line: Mutex::new(Vec::new()),
             child: Mutex::new(Some(child)),
             #[cfg(any(unix, windows))]
             process_tree,
             #[cfg(windows)]
             sandboxed_child: std::sync::Mutex::new(None),
+            sandbox_status,
             proxy_guard: std::sync::Mutex::new(proxy_guard),
+            sandbox_cleanup: std::sync::Mutex::new(None),
             owned_temp_cwd: std::sync::Mutex::new(None),
             stderr_tail,
             stderr_task: Mutex::new(stderr_task),
+            #[cfg(windows)]
+            reader_threads: std::sync::Mutex::new(Vec::new()),
             max_message_bytes: DEFAULT_MAX_MESSAGE_BYTES,
             #[cfg(windows)]
             seen_valid_message: AtomicBool::new(false),
@@ -902,6 +1054,10 @@ impl Drop for StdioTransport {
         if let Some(handle) = self.writer_task.get_mut().take() {
             handle.abort();
         }
+        #[cfg(windows)]
+        if let Some(handle) = self.stdout_task.get_mut().take() {
+            handle.abort();
+        }
         if let Some(handle) = self.stderr_task.get_mut().take() {
             handle.abort();
         }
@@ -921,6 +1077,9 @@ impl Drop for StdioTransport {
             if let Some(proxy) = guard.take() {
                 proxy.shutdown();
             }
+        }
+        if let Ok(mut guard) = self.sandbox_cleanup.lock() {
+            let _ = guard.take();
         }
         if let Ok(mut guard) = self.owned_temp_cwd.lock() {
             if let Some(dir) = guard.take() {
@@ -1068,6 +1227,13 @@ impl McpTransport for StdioTransport {
         if let Some(handle) = self.stderr_task.lock().await.take() {
             handle.abort();
         }
+        #[cfg(windows)]
+        if let Some(handle) = self.stdout_task.lock().await.take() {
+            handle.abort();
+        }
+        {
+            let _ = self.stdout.lock().await.take();
+        }
         {
             let mut child_guard = self.child.lock().await;
             #[cfg(any(unix, windows))]
@@ -1078,9 +1244,10 @@ impl McpTransport for StdioTransport {
                 .take();
             if let Some(mut child) = child_guard.take() {
                 // Give the process a short grace period to exit after stdin EOF.
-                let exited_cleanly = tokio::time::timeout(Duration::from_millis(500), child.wait())
-                    .await
-                    .is_ok();
+                let exited_cleanly = matches!(
+                    tokio::time::timeout(Duration::from_millis(500), child.wait()).await,
+                    Ok(Ok(_))
+                );
                 #[cfg(any(unix, windows))]
                 if let Some(mut pt) = pt_guard.take() {
                     let fallback_pid = pt.try_kill_kernel();
@@ -1118,21 +1285,48 @@ impl McpTransport for StdioTransport {
         }
         #[cfg(windows)]
         {
+            struct TerminateOnDrop(Option<Arc<mehh_sandbox::backend::windows::WindowsSandboxedChild>>);
+            impl Drop for TerminateOnDrop {
+                fn drop(&mut self) {
+                    if let Some(sb) = self.0.take() {
+                        sb.terminate();
+                    }
+                }
+            }
+
             let sb_opt = self
                 .sandboxed_child
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .take();
             if let Some(sb) = sb_opt {
+                let mut sb_guard = TerminateOnDrop(Some(Arc::clone(&sb)));
                 let sb_wait = Arc::clone(&sb);
-                let wait_res = tokio::time::timeout(
+                let _ = tokio::task::spawn_blocking(move || sb_wait.wait_timeout(500)).await;
+                sb.terminate();
+                let sb_term = Arc::clone(&sb);
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = sb_term.wait_timeout(200);
+                    sb_term.wait_job_empty_timeout(300);
+                })
+                .await;
+                sb_guard.0 = None;
+            }
+            let threads: Vec<_> = self
+                .reader_threads
+                .lock()
+                .map(|mut g| std::mem::take(&mut *g))
+                .unwrap_or_default();
+            if !threads.is_empty() {
+                let _ = tokio::time::timeout(
                     Duration::from_millis(500),
-                    tokio::task::spawn_blocking(move || sb_wait.wait_blocking()),
+                    tokio::task::spawn_blocking(move || {
+                        for jh in threads {
+                            let _ = jh.join();
+                        }
+                    }),
                 )
                 .await;
-                if !matches!(wait_res, Ok(Ok(Ok(_)))) {
-                    sb.terminate();
-                }
             }
         }
         if let Ok(mut guard) = self.proxy_guard.lock() {
@@ -1140,10 +1334,28 @@ impl McpTransport for StdioTransport {
                 proxy.shutdown();
             }
         }
-        if let Ok(mut guard) = self.owned_temp_cwd.lock() {
-            if let Some(dir) = guard.take() {
-                let _ = std::fs::remove_dir_all(dir);
-            }
+        if let Ok(mut guard) = self.sandbox_cleanup.lock() {
+            let _ = guard.take();
+        }
+        let temp_dir = self
+            .owned_temp_cwd
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.take());
+        if let Some(dir) = temp_dir {
+            let _ = tokio::task::spawn_blocking(move || {
+                let attempts = if cfg!(windows) { 5 } else { 1 };
+                for attempt in 0..attempts {
+                    match std::fs::remove_dir_all(&dir) {
+                        Ok(()) => break,
+                        Err(_) if attempt + 1 < attempts => {
+                            std::thread::sleep(Duration::from_millis(50));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            })
+            .await;
         }
         Ok(())
     }
@@ -1173,7 +1385,7 @@ async fn forward_sse_events(
     delivered_response: &mut bool,
 ) -> bool {
     for ev in events {
-        if ev.data.is_empty() {
+        if ev.data.trim().is_empty() {
             continue;
         }
         let item = serde_json::from_str::<JsonRpcMessage>(&ev.data)
@@ -1192,21 +1404,22 @@ async fn forward_sse_events(
     true
 }
 
-async fn emit_synthetic_sse_error_if_pending(
+async fn emit_sse_stream_failure(
     tx: &mpsc::Sender<anyhow::Result<JsonRpcMessage>>,
     closed: &tokio_util::sync::CancellationToken,
     request_id: Option<serde_json::Value>,
     delivered_response: bool,
     reason: String,
 ) {
-    if delivered_response {
-        return;
+    if !delivered_response {
+        if let Some(req_id) = request_id {
+            let synthetic = crate::jsonrpc::JsonRpcResponse::error(req_id, -32000, reason, None);
+            let _ =
+                send_incoming_or_closed(tx, closed, Ok(JsonRpcMessage::Response(synthetic))).await;
+            return;
+        }
     }
-    if let Some(req_id) = request_id {
-        let synthetic = crate::jsonrpc::JsonRpcResponse::error(req_id, -32000, reason, None);
-        let _ =
-            send_incoming_or_closed(tx, closed, Ok(JsonRpcMessage::Response(synthetic))).await;
-    }
+    let _ = send_incoming_or_closed(tx, closed, Err(anyhow::anyhow!("{reason}"))).await;
 }
 
 /// Strips query, fragment, and userinfo from a URL before interpolating it into error strings.
@@ -1218,7 +1431,19 @@ fn sanitize_url_for_error(raw: &str) -> String {
         let _ = parsed.set_password(None);
         parsed.to_string()
     } else {
-        raw.split(['?', '#']).next().unwrap_or(raw).to_string()
+        let base = raw.split(['?', '#']).next().unwrap_or(raw);
+        if let Some(scheme_pos) = base.find("://") {
+            let prefix = &base[..scheme_pos + 3];
+            let rest = &base[scheme_pos + 3..];
+            let authority_end = rest.find('/').unwrap_or(rest.len());
+            let authority = &rest[..authority_end];
+            let tail = &rest[authority_end..];
+            if let Some(at_pos) = authority.rfind('@') {
+                return format!("{prefix}{}", &rest[at_pos + 1..]);
+            }
+            let _ = tail;
+        }
+        base.to_string()
     }
 }
 
@@ -1244,13 +1469,79 @@ pub(crate) fn validate_mcp_http_url(raw: &str) -> anyhow::Result<reqwest::Url> {
     Ok(url)
 }
 
+fn percent_decode_str_lossy(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(h), Some(l)) = (hi, lo) {
+                decoded.push(((h << 4) | l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        decoded.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&decoded).into_owned()
+}
+
+fn is_secret_query_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    [
+        "key",
+        "token",
+        "secret",
+        "auth",
+        "pass",
+        "pwd",
+        "sig",
+        "credential",
+        "api",
+        "access",
+        "jwt",
+        "session",
+        "bearer",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+fn extract_url_secrets(raw_url: &str) -> Vec<String> {
+    let Ok(parsed) = reqwest::Url::parse(raw_url) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    if let Some(pw) = parsed.password() {
+        if pw.len() >= 3 {
+            out.push(pw.to_string());
+        }
+        let decoded = percent_decode_str_lossy(pw);
+        if decoded.len() >= 3 && decoded != pw {
+            out.push(decoded);
+        }
+    }
+    for (k, val) in parsed.query_pairs() {
+        if val.len() >= 20 || (val.len() >= 6 && is_secret_query_key(&k)) {
+            out.push(val.into_owned());
+        }
+    }
+    out
+}
+
 /// Streamable HTTP transport for remote MCP servers using POST, SSE streams, and session tracking.
 pub struct StreamableHttpTransport {
     client: Result<reqwest::Client, String>,
     url: String,
     validated_url: Result<reqwest::Url, String>,
+    url_secrets: Vec<String>,
     headers: HashMap<String, String>,
+    sandbox_config: Option<Arc<std::sync::RwLock<mehh_sandbox::SandboxConfig>>>,
     request_timeout: Duration,
+    sse_idle_timeout: Duration,
     session_id: Arc<RwLock<Option<String>>>,
     protocol_version: Arc<RwLock<Option<String>>>,
     auth_provider: Option<Arc<dyn McpBearerProvider>>,
@@ -1286,13 +1577,17 @@ impl StreamableHttpTransport {
         let (tx, rx) = mpsc::channel(256);
         let raw_url = url.into();
         let validated_url = validate_mcp_http_url(&raw_url).map_err(|e| e.to_string());
+        let url_secrets = extract_url_secrets(&raw_url);
         let client = shared_mcp_http_client();
         Self {
             client,
             url: raw_url,
             validated_url,
+            url_secrets,
             headers,
+            sandbox_config: None,
             request_timeout: HTTP_REQUEST_TIMEOUT,
+            sse_idle_timeout: SSE_IDLE_TIMEOUT,
             session_id: Arc::new(RwLock::new(None)),
             protocol_version: Arc::new(RwLock::new(None)),
             auth_provider: None,
@@ -1304,15 +1599,128 @@ impl StreamableHttpTransport {
         }
     }
 
+    /// Enforces a static [`mehh_sandbox::SandboxConfig`] network policy on every HTTP request.
+    pub fn with_sandbox_config(mut self, cfg: mehh_sandbox::SandboxConfig) -> Self {
+        self.sandbox_config = Some(Arc::new(std::sync::RwLock::new(cfg)));
+        self
+    }
+
+    /// Enforces a shared live [`mehh_sandbox::SandboxConfig`] network policy on every HTTP request.
+    pub fn with_shared_sandbox_config(
+        mut self,
+        cfg: Arc<std::sync::RwLock<mehh_sandbox::SandboxConfig>>,
+    ) -> Self {
+        self.sandbox_config = Some(cfg);
+        self
+    }
+
+    fn check_sandbox_network_policy(&self, target_url: &reqwest::Url) -> anyhow::Result<()> {
+        let Some(ref sb) = self.sandbox_config else {
+            return Ok(());
+        };
+        let cfg = mehh_ai::read_recover(sb);
+        if cfg.policy == mehh_sandbox::SandboxPolicy::DangerFullAccess {
+            return Ok(());
+        }
+        match cfg.network {
+            mehh_sandbox::NetworkMode::Off => {
+                anyhow::bail!("MCP HTTP request blocked by sandbox network policy (network=off)");
+            }
+            mehh_sandbox::NetworkMode::Allowlist => {
+                let host = mehh_ai::http_safety::normalized_url_host(target_url).ok_or_else(|| {
+                    anyhow::anyhow!("MCP HTTP URL is missing a host for sandbox allowlist check")
+                })?;
+                if !mehh_sandbox::domain_is_allowed(
+                    &host,
+                    &cfg.allowed_domains,
+                    &cfg.denied_domains,
+                ) {
+                    anyhow::bail!(
+                        "MCP HTTP request to '{host}' blocked by sandbox network allowlist"
+                    );
+                }
+                Ok(())
+            }
+            mehh_sandbox::NetworkMode::Full => {
+                if cfg.denied_domains.is_empty() {
+                    return Ok(());
+                }
+                let host = mehh_ai::http_safety::normalized_url_host(target_url).ok_or_else(|| {
+                    anyhow::anyhow!("MCP HTTP URL is missing a host for sandbox deny check")
+                })?;
+                if cfg
+                    .denied_domains
+                    .iter()
+                    .any(|pat| mehh_sandbox::domain_matches_pattern(&host, pat))
+                {
+                    anyhow::bail!(
+                        "MCP HTTP request to '{host}' blocked by sandbox denied_domains policy"
+                    );
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn build_request_headers(
+        &self,
+        token: Option<&str>,
+        session_id: Option<&str>,
+        protocol_version: Option<&str>,
+        is_post: bool,
+    ) -> reqwest::header::HeaderMap {
+        use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
+
+        let mut map = HeaderMap::new();
+        for (k, v) in &self.headers {
+            if token.is_some() && k.eq_ignore_ascii_case("authorization") {
+                continue;
+            }
+            if let (Ok(name), Ok(val)) = (
+                HeaderName::from_bytes(k.as_bytes()),
+                HeaderValue::from_str(v),
+            ) {
+                map.insert(name, val);
+            }
+        }
+        if is_post {
+            map.insert(
+                reqwest::header::ACCEPT,
+                HeaderValue::from_static("application/json, text/event-stream"),
+            );
+            map.insert(
+                reqwest::header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json"),
+            );
+        }
+        if let Some(t) = token {
+            if let Ok(val) = HeaderValue::from_str(&format!("Bearer {t}")) {
+                map.insert(reqwest::header::AUTHORIZATION, val);
+            }
+        }
+        if let Some(sid) = session_id {
+            if let Ok(val) = HeaderValue::from_str(sid) {
+                map.insert(HeaderName::from_static("mcp-session-id"), val);
+            }
+        }
+        if let Some(pv) = protocol_version {
+            if let Ok(val) = HeaderValue::from_str(pv) {
+                map.insert(HeaderName::from_static("mcp-protocol-version"), val);
+            }
+        }
+        map
+    }
+
     /// Configures a dynamic bearer token provider for authentication and 401 token refresh.
     pub fn with_auth_provider(mut self, auth_provider: Arc<dyn McpBearerProvider>) -> Self {
         self.auth_provider = Some(auth_provider);
         self
     }
 
-    /// Configures the per-request HTTP timeout (default: 60s).
+    /// Configures the per-request HTTP and SSE idle timeouts.
     pub fn with_request_timeout(mut self, timeout: Duration) -> Self {
         self.request_timeout = timeout;
+        self.sse_idle_timeout = timeout;
         self
     }
 
@@ -1353,6 +1761,16 @@ impl StreamableHttpTransport {
                 || lower.contains("key")
             {
                 secrets.push(v);
+                if lower == "cookie" {
+                    for part in v.split(';') {
+                        if let Some((_, cookie_val)) = part.trim().split_once('=') {
+                            let cv = cookie_val.trim();
+                            if cv.len() >= 4 {
+                                secrets.push(cv);
+                            }
+                        }
+                    }
+                }
                 if let Some((scheme, rest)) = v.split_once(' ') {
                     if matches!(
                         scheme.to_ascii_lowercase().as_str(),
@@ -1365,6 +1783,9 @@ impl StreamableHttpTransport {
                     }
                 }
             }
+        }
+        for s in &self.url_secrets {
+            secrets.push(s.as_str());
         }
         secrets
     }
@@ -1398,6 +1819,7 @@ impl McpTransport for StreamableHttpTransport {
             .as_ref()
             .map_err(|e| anyhow::anyhow!("{e}"))?
             .clone();
+        self.check_sandbox_network_policy(&target_url)?;
         let client = self
             .client
             .as_ref()
@@ -1410,23 +1832,8 @@ impl McpTransport for StreamableHttpTransport {
         let is_request = request_id.is_some();
         let mut body = serde_json::to_vec(&msg)?;
 
-        let build_req = |token: Option<&str>| {
-            let mut req = client
-                .post(target_url.clone())
-                .header("Accept", "application/json, text/event-stream")
-                .header("Content-Type", "application/json");
-
-            for (k, v) in &self.headers {
-                if token.is_some() && k.eq_ignore_ascii_case("authorization") {
-                    continue;
-                }
-                req = req.header(k, v);
-            }
-            if let Some(t) = token {
-                req = req.header("Authorization", format!("Bearer {t}"));
-            }
-            req
-        };
+        let sid_snapshot = self.session_id.read().await.clone();
+        let pv_snapshot = self.protocol_version.read().await.clone();
 
         let token = if let Some(ref auth) = self.auth_provider {
             tokio::select! {
@@ -1443,13 +1850,13 @@ impl McpTransport for StreamableHttpTransport {
         };
         let mut new_token: Option<String> = None;
 
-        let mut req = build_req(token.as_deref());
-        if let Some(sid) = self.session_id.read().await.as_ref() {
-            req = req.header("Mcp-Session-Id", sid);
-        }
-        if let Some(pv) = self.protocol_version.read().await.as_ref() {
-            req = req.header("MCP-Protocol-Version", pv);
-        }
+        let req_headers = self.build_request_headers(
+            token.as_deref(),
+            sid_snapshot.as_deref(),
+            pv_snapshot.as_deref(),
+            true,
+        );
+        let req = client.post(target_url.clone()).headers(req_headers);
 
         let first_body = if self.auth_provider.is_some() {
             body.clone()
@@ -1481,14 +1888,17 @@ impl McpTransport for StreamableHttpTransport {
 
         if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
             if let Some(ref auth) = self.auth_provider {
-                let www_auth = resp
+                let www_auth_vals: Vec<&str> = resp
                     .headers()
-                    .get("www-authenticate")
-                    .and_then(|v| v.to_str().ok());
+                    .get_all("www-authenticate")
+                    .iter()
+                    .filter_map(|v| v.to_str().ok())
+                    .collect();
+                let joined_www_auth = (!www_auth_vals.is_empty()).then(|| www_auth_vals.join(", "));
                 let should_retry = tokio::select! {
                     biased;
                     _ = self.closed_token.cancelled() => anyhow::bail!("MCP HTTP transport closed during auth refresh"),
-                    res = auth.on_unauthorized(token.as_deref(), www_auth) => {
+                    res = auth.on_unauthorized(token.as_deref(), joined_www_auth.as_deref()) => {
                         res.context("Failed to handle MCP 401 unauthorized challenge")?
                     }
                 };
@@ -1500,13 +1910,13 @@ impl McpTransport for StreamableHttpTransport {
                             res.context("Failed to obtain refreshed MCP bearer token")?
                         }
                     };
-                    let mut retry_req = build_req(new_token.as_deref());
-                    if let Some(sid) = self.session_id.read().await.as_ref() {
-                        retry_req = retry_req.header("Mcp-Session-Id", sid);
-                    }
-                    if let Some(pv) = self.protocol_version.read().await.as_ref() {
-                        retry_req = retry_req.header("MCP-Protocol-Version", pv);
-                    }
+                    let retry_headers = self.build_request_headers(
+                        new_token.as_deref(),
+                        sid_snapshot.as_deref(),
+                        pv_snapshot.as_deref(),
+                        true,
+                    );
+                    let retry_req = client.post(target_url.clone()).headers(retry_headers);
                     resp = tokio::select! {
                         biased;
                         _ = self.closed_token.cancelled() => anyhow::bail!("MCP HTTP transport closed during retry"),
@@ -1538,12 +1948,22 @@ impl McpTransport for StreamableHttpTransport {
         let status = resp.status();
         if status.is_redirection() {
             if let Some(location) = resp.headers().get("location").and_then(|v| v.to_str().ok()) {
-                if let Err(err) = validate_mcp_http_url(location) {
-                    let secrets = self.collect_secrets(token.as_deref(), new_token.as_deref());
-                    anyhow::bail!(
-                        "MCP HTTP redirect ({status}) target rejected: {}",
-                        crate::oauth::redact_oauth_error_body(&err.to_string(), &secrets)
-                    );
+                if reqwest::Url::parse(location).is_ok() {
+                    if let Err(err) = validate_mcp_http_url(location) {
+                        let secrets = self.collect_secrets(token.as_deref(), new_token.as_deref());
+                        anyhow::bail!(
+                            "MCP HTTP redirect ({status}) target rejected: {}",
+                            crate::oauth::redact_oauth_error_body(&err.to_string(), &secrets)
+                        );
+                    }
+                } else if let Ok(resolved) = target_url.join(location) {
+                    if let Err(err) = validate_mcp_http_url(resolved.as_str()) {
+                        let secrets = self.collect_secrets(token.as_deref(), new_token.as_deref());
+                        anyhow::bail!(
+                            "MCP HTTP redirect ({status}) target rejected: {}",
+                            crate::oauth::redact_oauth_error_body(&err.to_string(), &secrets)
+                        );
+                    }
                 }
             }
             anyhow::bail!("MCP HTTP redirects are not supported ({status})");
@@ -1644,6 +2064,7 @@ impl McpTransport for StreamableHttpTransport {
             let mut sse_parser = mehh_ai::sse::SseParser::new();
             let tx = self.incoming_tx.clone();
             let closed = self.closed_token.clone();
+            let sse_idle_timeout = self.sse_idle_timeout;
 
             let handle = tokio::spawn(async move {
                 let mut delivered_response = false;
@@ -1651,7 +2072,7 @@ impl McpTransport for StreamableHttpTransport {
                     let next = tokio::select! {
                         biased;
                         _ = closed.cancelled() => return,
-                        res = tokio::time::timeout(SSE_IDLE_TIMEOUT, byte_stream.next()) => res,
+                        res = tokio::time::timeout(sse_idle_timeout, byte_stream.next()) => res,
                     };
                     match next {
                         Ok(Some(Ok(chunk))) => {
@@ -1660,22 +2081,14 @@ impl McpTransport for StreamableHttpTransport {
                                 let reason = format!(
                                     "MCP SSE buffer exceeded {DEFAULT_MAX_MESSAGE_BYTES} byte limit"
                                 );
-                                if send_incoming_or_closed(
+                                emit_sse_stream_failure(
                                     &tx,
                                     &closed,
-                                    Err(anyhow::anyhow!("{reason}")),
+                                    request_id,
+                                    delivered_response,
+                                    reason,
                                 )
-                                .await
-                                {
-                                    emit_synthetic_sse_error_if_pending(
-                                        &tx,
-                                        &closed,
-                                        request_id,
-                                        delivered_response,
-                                        reason,
-                                    )
-                                    .await;
-                                }
+                                .await;
                                 return;
                             }
                             if !forward_sse_events(
@@ -1692,43 +2105,27 @@ impl McpTransport for StreamableHttpTransport {
                         }
                         Ok(Some(Err(e))) => {
                             let reason = format!("MCP SSE stream error: {}", e.without_url());
-                            if send_incoming_or_closed(
+                            emit_sse_stream_failure(
                                 &tx,
                                 &closed,
-                                Err(anyhow::anyhow!("{reason}")),
+                                request_id,
+                                delivered_response,
+                                reason,
                             )
-                            .await
-                            {
-                                emit_synthetic_sse_error_if_pending(
-                                    &tx,
-                                    &closed,
-                                    request_id,
-                                    delivered_response,
-                                    reason,
-                                )
-                                .await;
-                            }
+                            .await;
                             return;
                         }
                         Ok(None) => break,
                         Err(_) => {
                             let reason = "MCP SSE stream idle timeout".to_string();
-                            if send_incoming_or_closed(
+                            emit_sse_stream_failure(
                                 &tx,
                                 &closed,
-                                Err(anyhow::anyhow!("{reason}")),
+                                request_id,
+                                delivered_response,
+                                reason,
                             )
-                            .await
-                            {
-                                emit_synthetic_sse_error_if_pending(
-                                    &tx,
-                                    &closed,
-                                    request_id,
-                                    delivered_response,
-                                    reason,
-                                )
-                                .await;
-                            }
+                            .await;
                             return;
                         }
                     }
@@ -1738,18 +2135,8 @@ impl McpTransport for StreamableHttpTransport {
                     let reason = format!(
                         "MCP SSE buffer exceeded {DEFAULT_MAX_MESSAGE_BYTES} byte limit"
                     );
-                    if send_incoming_or_closed(&tx, &closed, Err(anyhow::anyhow!("{reason}")))
-                        .await
-                    {
-                        emit_synthetic_sse_error_if_pending(
-                            &tx,
-                            &closed,
-                            request_id,
-                            delivered_response,
-                            reason,
-                        )
+                    emit_sse_stream_failure(&tx, &closed, request_id, delivered_response, reason)
                         .await;
-                    }
                     return;
                 }
                 if !forward_sse_events(
@@ -1763,14 +2150,27 @@ impl McpTransport for StreamableHttpTransport {
                 {
                     return;
                 }
-                emit_synthetic_sse_error_if_pending(
-                    &tx,
-                    &closed,
-                    request_id,
-                    delivered_response,
-                    "MCP SSE stream ended before delivering response".to_string(),
-                )
-                .await;
+                if sse_parser.has_pending_bytes() {
+                    emit_sse_stream_failure(
+                        &tx,
+                        &closed,
+                        request_id,
+                        delivered_response,
+                        "MCP SSE stream ended with incomplete trailing frame".to_string(),
+                    )
+                    .await;
+                    return;
+                }
+                if !delivered_response && request_id.is_some() {
+                    emit_sse_stream_failure(
+                        &tx,
+                        &closed,
+                        request_id,
+                        delivered_response,
+                        "MCP SSE stream ended before delivering response".to_string(),
+                    )
+                    .await;
+                }
             });
 
             let mut tasks = self.sse_tasks.lock().await;
@@ -1796,7 +2196,7 @@ impl McpTransport for StreamableHttpTransport {
                     if let Ok(msgs) = serde_json::from_str::<Vec<JsonRpcMessage>>(trimmed) {
                         if let Some(ref expected) = request_id {
                             let matched = msgs.iter().any(|m| {
-                                matches!(m, JsonRpcMessage::Response(r) if r.id == *expected)
+                                matches!(m, JsonRpcMessage::Response(r) if crate::jsonrpc::id_to_key(&r.id) == crate::jsonrpc::id_to_key(expected))
                             });
                             if !matched {
                                 anyhow::bail!(
@@ -1819,7 +2219,7 @@ impl McpTransport for StreamableHttpTransport {
                     }
                 } else if let Ok(m) = serde_json::from_str::<JsonRpcMessage>(trimmed) {
                     if let Some(ref expected) = request_id {
-                        if !matches!(&m, JsonRpcMessage::Response(r) if r.id == *expected) {
+                        if !matches!(&m, JsonRpcMessage::Response(r) if crate::jsonrpc::id_to_key(&r.id) == crate::jsonrpc::id_to_key(expected)) {
                             anyhow::bail!(
                                 "MCP JSON response did not match pending JSON-RPC request id"
                             );
@@ -1870,38 +2270,32 @@ impl McpTransport for StreamableHttpTransport {
         let pv = self.protocol_version.read().await.clone();
         if let Some(session_id) = sid {
             if let (Ok(client), Ok(target_url)) = (&self.client, &self.validated_url) {
-                // Bound the entire teardown DELETE (including any auth token lookup) to 1 second.
-                let _ = tokio::time::timeout(Duration::from_secs(1), async {
-                    let mut req = client
-                        .delete(target_url.clone())
-                        .header("Mcp-Session-Id", &session_id);
-                    if let Some(ref proto) = pv {
-                        req = req.header("MCP-Protocol-Version", proto);
-                    }
-                    let mut has_auth = false;
-                    if let Some(ref auth) = self.auth_provider {
-                        match auth.bearer_token().await {
-                            Ok(Some(token)) => {
-                                req = req.header("Authorization", format!("Bearer {token}"));
-                                has_auth = true;
+                if self.check_sandbox_network_policy(target_url).is_ok() {
+                    // Bound the entire teardown DELETE (including any auth token lookup) to 1 second.
+                    let _ = tokio::time::timeout(Duration::from_secs(1), async {
+                        let token = if let Some(ref auth) = self.auth_provider {
+                            match auth.bearer_token().await {
+                                Ok(t) => t,
+                                Err(e) => {
+                                    tracing::warn!(
+                                        "Failed to obtain bearer token when closing MCP session: {e}"
+                                    );
+                                    None
+                                }
                             }
-                            Ok(None) => {}
-                            Err(e) => {
-                                tracing::warn!(
-                                    "Failed to obtain bearer token when closing MCP session: {e}"
-                                );
-                            }
-                        }
-                    }
-                    for (k, v) in &self.headers {
-                        if has_auth && k.eq_ignore_ascii_case("authorization") {
-                            continue;
-                        }
-                        req = req.header(k, v);
-                    }
-                    let _ = req.send().await;
-                })
-                .await;
+                        } else {
+                            None
+                        };
+                        let headers = self.build_request_headers(
+                            token.as_deref(),
+                            Some(&session_id),
+                            pv.as_deref(),
+                            false,
+                        );
+                        let _ = client.delete(target_url.clone()).headers(headers).send().await;
+                    })
+                    .await;
+                }
             }
         }
         Ok(())
@@ -2849,16 +3243,22 @@ mod tests {
             stdin_tx: std::sync::Mutex::new(None),
             writer_task: Mutex::new(None),
             stdout: Mutex::new(Some(BufReader::new(boxed))),
+            #[cfg(windows)]
+            stdout_task: Mutex::new(None),
             partial_line: Mutex::new(Vec::new()),
             child: Mutex::new(None),
             #[cfg(any(unix, windows))]
             process_tree: std::sync::Mutex::new(None),
             #[cfg(windows)]
             sandboxed_child: std::sync::Mutex::new(None),
+            sandbox_status: None,
             proxy_guard: std::sync::Mutex::new(None),
+            sandbox_cleanup: std::sync::Mutex::new(None),
             owned_temp_cwd: std::sync::Mutex::new(owner1),
             stderr_tail: Arc::new(Mutex::new(VecDeque::new())),
             stderr_task: Mutex::new(None),
+            #[cfg(windows)]
+            reader_threads: std::sync::Mutex::new(Vec::new()),
             max_message_bytes: DEFAULT_MAX_MESSAGE_BYTES,
             #[cfg(windows)]
             seen_valid_message: AtomicBool::new(false),
@@ -2954,5 +3354,172 @@ mod tests {
             .expect_err("application/json response missing matching JsonRpcMessage::Response must error");
         assert!(!err.to_string().is_empty());
         srv.abort();
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn stdio_transport_temp_cwd_removed_after_forced_close() {
+        let cfg = mehh_sandbox::SandboxConfig::default();
+        let env = HashMap::new();
+        let args = vec![
+            "/d".to_string(),
+            "/c".to_string(),
+            "ping -n 10 127.0.0.1 >NUL".to_string(),
+        ];
+        let tr = StdioTransport::spawn_sandboxed("cmd.exe", &args, &env, None, &cfg)
+            .await
+            .expect("spawn_sandboxed with temp cwd must succeed");
+        let temp_parent = tr
+            .owned_temp_cwd
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("owned_temp_cwd must be allocated when cwd is None");
+        assert!(temp_parent.exists(), "temp cwd parent must exist before close");
+
+        tr.close().await.unwrap();
+        assert!(
+            !temp_parent.exists(),
+            "close() must remove temp cwd parent even after forced TerminateJobObject: {}",
+            temp_parent.display()
+        );
+    }
+
+    #[tokio::test]
+    async fn unit2_review_fixes_transport_secrets_timeout_and_sandbox_status() {
+        let tr = StreamableHttpTransport::try_new(
+            "https://mcp.example.com/mcp?api_key=query_secret_9876",
+            HashMap::new(),
+        )
+        .unwrap()
+        .with_request_timeout(Duration::from_secs(9));
+        let secrets = tr.collect_secrets(None, None);
+        assert!(secrets.contains(&"query_secret_9876"), "{secrets:?}");
+        assert_eq!(tr.sse_idle_timeout, Duration::from_secs(9));
+
+        let tr_userinfo = StreamableHttpTransport::new(
+            "https://user:p%40ss12345@mcp.example.com/mcp?env=production&token=abc12345",
+            HashMap::new(),
+        );
+        let ui_secrets = tr_userinfo.collect_secrets(None, None);
+        assert!(ui_secrets.contains(&"p%40ss12345"), "{ui_secrets:?}");
+        assert!(ui_secrets.contains(&"p@ss12345"), "{ui_secrets:?}");
+        assert!(ui_secrets.contains(&"abc12345"), "{ui_secrets:?}");
+        assert!(!ui_secrets.contains(&"production"), "{ui_secrets:?}");
+
+        let cfg = mehh_sandbox::SandboxConfig::default();
+        let env = HashMap::new();
+        let (cmd, args) = if cfg!(windows) {
+            ("cmd.exe", vec!["/d".into(), "/c".into(), "echo ok".into()])
+        } else {
+            ("sh", vec!["-c".into(), "echo ok".into()])
+        };
+        let stdio = StdioTransport::spawn_sandboxed(cmd, &args, &env, None, &cfg)
+            .await
+            .unwrap();
+        assert!(stdio.sandbox_status().is_some());
+        stdio.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn part2_transport_fixes_headers_sse_sandbox_and_secrets() {
+        // 1. Wrapper dangerous env and proxy env filters + bwrap setenv injection
+        assert!(is_dangerous_wrapper_env_key("LD_PRELOAD"));
+        assert!(is_dangerous_wrapper_env_key("dyld_insert_libraries"));
+        assert!(is_proxy_env_key("no_proxy"));
+
+        #[cfg(unix)]
+        {
+            let mut bwrap_args = vec![
+                "--ro-bind".into(),
+                "/".into(),
+                "/".into(),
+                "--".into(),
+                "node".into(),
+                "srv.js".into(),
+            ];
+            let mut env = HashMap::new();
+            env.insert("FOO".into(), "bar".into());
+            env.insert("no_proxy".into(), "*".into());
+            env.insert("TMPDIR".into(), "/bad".into());
+            inject_bwrap_setenv(
+                &mut bwrap_args,
+                &env,
+                &[("TMPDIR".into(), "/safe".into())],
+                true,
+            );
+            assert!(bwrap_args.windows(3).any(|w| w == ["--setenv", "FOO", "bar"]));
+            assert!(!bwrap_args.iter().any(|a| a == "no_proxy"));
+            assert!(!bwrap_args.iter().any(|a| a == "/bad"));
+        }
+
+        // 2. Windows relative ./foo resolves PATHEXT (.cmd)
+        #[cfg(windows)]
+        {
+            let dir = crate::TempTestDir::new("win_rel_pathext");
+            let script = dir.path().join("mcp_tool.cmd");
+            std::fs::write(&script, "@echo off\r\n").unwrap();
+            let without_ext = dir.path().join("mcp_tool").to_string_lossy().into_owned();
+            let resolved = resolve_windows_command(&without_ext, &HashMap::new());
+            assert_eq!(resolved, script);
+        }
+
+        // 3. sanitize_url_for_error fallback strips userinfo and cookie secrets are split
+        assert_eq!(
+            sanitize_url_for_error("http://[::bad/http://alice:topsecret@host/mcp?k=1#frag"),
+            "http://[::bad/http://alice:topsecret@host/mcp"
+        );
+        assert_eq!(
+            sanitize_url_for_error("https://alice:topsecret@not valid url/mcp?token=x"),
+            "https://not valid url/mcp"
+        );
+
+        let mut hdrs = HashMap::new();
+        hdrs.insert("Cookie".into(), "a=1; session=cookie_secret_xyz; c=2".into());
+        hdrs.insert("accept".into(), "application/custom".into());
+        hdrs.insert("content-type".into(), "text/plain".into());
+        let tr = StreamableHttpTransport::try_new("https://mcp.example.com/mcp", hdrs)
+            .unwrap()
+            .with_sandbox_config(mehh_sandbox::SandboxConfig {
+                policy: mehh_sandbox::SandboxPolicy::WorkspaceWrite,
+                network: mehh_sandbox::NetworkMode::Off,
+                ..Default::default()
+            });
+        let secrets = tr.collect_secrets(None, None);
+        assert!(secrets.contains(&"cookie_secret_xyz"), "{secrets:?}");
+
+        // Header deduplication replaces lowercase accept/content-type rather than duplicating
+        let hmap = tr.build_request_headers(Some("tok"), Some("sid1"), Some("2025-03-26"), true);
+        assert_eq!(hmap.get_all("accept").iter().count(), 1);
+        assert_eq!(hmap.get_all("content-type").iter().count(), 1);
+        assert_eq!(
+            hmap.get("accept").unwrap().to_str().unwrap(),
+            "application/json, text/event-stream"
+        );
+
+        // Sandbox NetworkMode::Off blocks send() on StreamableHttpTransport
+        let err = tr
+            .send(JsonRpcMessage::Notification(
+                crate::jsonrpc::JsonRpcNotification::new("notifications/initialized", None),
+            ))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("network=off"), "{err}");
+
+        // 4. Whitespace-only SSE event skipped, single synthetic error on SSE failure
+        let (tx, mut rx) = mpsc::channel(8);
+        let closed = tokio_util::sync::CancellationToken::new();
+        let mut delivered = false;
+        let ws_events = vec![mehh_ai::sse::SseEvent {
+            event: None,
+            data: "   \t  ".to_string(),
+        }];
+        assert!(forward_sse_events(ws_events, &tx, &closed, Some(&serde_json::json!(7)), &mut delivered).await);
+        assert!(rx.try_recv().is_err(), "whitespace-only SSE keepalive must be ignored");
+
+        emit_sse_stream_failure(&tx, &closed, Some(serde_json::json!(7)), false, "idle timeout".into()).await;
+        let first = rx.recv().await.unwrap().unwrap();
+        assert!(matches!(first, JsonRpcMessage::Response(r) if r.id == serde_json::json!(7)));
+        assert!(rx.try_recv().is_err(), "must emit exactly one synthetic response, not Err + Response");
     }
 }

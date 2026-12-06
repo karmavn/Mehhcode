@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
 use mehh_ai::{
-    now_ms, AssistantContentBlock, Context, LlmProvider, Message, Model, StopReason, StreamOptions,
+    now_ms, AssistantContentBlock, Context, LlmProvider, Message, Model, StreamOptions,
     UserContent, UserMessage,
 };
 
@@ -91,7 +91,7 @@ pub fn estimate_context_tokens(messages: &[Message]) -> usize {
 pub fn effective_context_tokens(messages: &[Message], overhead_tokens: usize) -> usize {
     for (idx, msg) in messages.iter().enumerate().rev() {
         if let Message::Assistant(a) = msg {
-            if matches!(a.stop_reason, StopReason::Error | StopReason::Aborted) {
+            if a.stop_reason.is_terminal_failure() {
                 continue;
             }
             let prompt_used = a
@@ -134,7 +134,7 @@ pub fn effective_context_tokens_for_entries(
             message: Message::Assistant(a),
         } = &entry.kind
         {
-            if matches!(a.stop_reason, StopReason::Error | StopReason::Aborted) {
+            if a.stop_reason.is_terminal_failure() {
                 continue;
             }
             let prompt_used = a
@@ -1113,16 +1113,14 @@ pub async fn compact_with_provider(
         reasoning: mehh_ai::model_thinking_profile(model)
             .can_disable
             .then_some(mehh_ai::ThinkingLevel::Off),
+        cache_retention: Some(mehh_ai::CacheRetention::None),
         ..Default::default()
     };
 
     let mut stream = provider.stream(model, &context, &options, cancel);
     let final_msg = stream.collect_final_message().await?;
 
-    if matches!(
-        final_msg.stop_reason,
-        StopReason::Error | StopReason::Aborted
-    ) {
+    if final_msg.stop_reason.is_terminal_failure() {
         let err = final_msg
             .error_message
             .unwrap_or_else(|| format!("Compaction stopped with {:?}", final_msg.stop_reason));
@@ -2535,6 +2533,11 @@ mod tests {
             reqs[0].options.reasoning,
             Some(mehh_ai::ThinkingLevel::Off),
             "compaction request must explicitly disable thinking when model supports it"
+        );
+        assert_eq!(
+            reqs[0].options.cache_retention,
+            Some(mehh_ai::CacheRetention::None),
+            "one-shot compaction summary must disable prompt cache writes"
         );
         let prompt_len = match &reqs[0].context.messages[0] {
             Message::User(u) => u.content.text().chars().count(),

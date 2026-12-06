@@ -1,11 +1,34 @@
 use crate::types::{ToolCall, ToolDefinition};
 use serde_json::{Map, Value};
 
-fn schema_allows_null(schema: &Value) -> bool {
-    fn check(schema: &Value, depth: usize) -> bool {
+fn resolve_local_ref<'a>(root_schema: &'a Value, schema: &'a Value) -> &'a Value {
+    let mut cur = schema;
+    for _ in 0..=MAX_SCHEMA_DEPTH {
+        let Some(ref_str) = cur.get("$ref").and_then(|v| v.as_str()) else {
+            return cur;
+        };
+        let target = ref_str
+            .strip_prefix("#/$defs/")
+            .and_then(|k| root_schema.get("$defs").and_then(|d| d.get(k)))
+            .or_else(|| {
+                ref_str
+                    .strip_prefix("#/definitions/")
+                    .and_then(|k| root_schema.get("definitions").and_then(|d| d.get(k)))
+            });
+        match target {
+            Some(next) if !std::ptr::eq(next, cur) => cur = next,
+            _ => return cur,
+        }
+    }
+    cur
+}
+
+fn schema_allows_null(root_schema: &Value, schema: &Value) -> bool {
+    fn check(root_schema: &Value, schema: &Value, depth: usize) -> bool {
         if depth > 8 {
             return false;
         }
+        let schema = resolve_local_ref(root_schema, schema);
         match schema.get("type") {
             Some(Value::String(s)) if s == "null" => return true,
             Some(Value::Array(arr)) if arr.iter().any(|v| v.as_str() == Some("null")) => {
@@ -13,16 +36,24 @@ fn schema_allows_null(schema: &Value) -> bool {
             }
             _ => {}
         }
+        if schema.get("const").is_some_and(Value::is_null) {
+            return true;
+        }
         for key in ["anyOf", "oneOf"] {
             if let Some(Value::Array(variants)) = schema.get(key) {
-                if variants.iter().any(|sub| check(sub, depth + 1)) {
+                if variants.iter().any(|sub| check(root_schema, sub, depth + 1)) {
                     return true;
                 }
             }
         }
+        if let Some(Value::Array(variants)) = schema.get("allOf") {
+            if !variants.is_empty() && variants.iter().all(|sub| check(root_schema, sub, depth + 1)) {
+                return true;
+            }
+        }
         false
     }
-    check(schema, 0)
+    check(root_schema, schema, 0)
 }
 
 /// Validates and coerces tool call arguments against a tool's JSON Schema definition.
@@ -48,9 +79,9 @@ pub fn validate_tool_arguments(
     // 1. Coerce values where schema defines expected types
     for (prop_name, val) in &mut args {
         if let Some(prop_schema) = properties.and_then(|p| p.get(prop_name)) {
-            coerce_value(prop_schema, val);
+            coerce_value(&tool.parameters, prop_schema, val);
         } else if let Some(add_schema) = additional_props {
-            coerce_value(add_schema, val);
+            coerce_value(&tool.parameters, add_schema, val);
         }
     }
 
@@ -61,7 +92,7 @@ pub fn validate_tool_arguments(
             if let Some(req_name) = req.as_str() {
                 let allows_null = properties
                     .and_then(|props| props.get(req_name))
-                    .is_some_and(schema_allows_null);
+                    .is_some_and(|s| schema_allows_null(&tool.parameters, s));
                 match args.get(req_name) {
                     None => {
                         return Err(format!(
@@ -90,11 +121,19 @@ pub fn validate_tool_arguments(
                 if val.is_null() && !is_required {
                     continue;
                 }
-                validate_schema(prop_name, prop_schema, val, &tool.name)?;
+                validate_schema(prop_name, &tool.parameters, prop_schema, val, &tool.name)?;
             }
         }
     }
-    check_additional_properties(None, &tool.parameters, properties, &args, &tool.name)?;
+    check_additional_properties(
+        None,
+        &tool.parameters,
+        &tool.parameters,
+        properties,
+        &args,
+        &tool.name,
+        0,
+    )?;
 
     Ok(args)
 }
@@ -103,10 +142,12 @@ pub fn validate_tool_arguments(
 /// and validates them against a schema object when one is supplied.
 fn check_additional_properties(
     parent_path: Option<&str>,
+    root_schema: &Value,
     schema: &Value,
     properties: Option<&Map<String, Value>>,
     map: &Map<String, Value>,
     tool_name: &str,
+    depth: usize,
 ) -> Result<(), String> {
     let format_path = |name: &str| match parent_path {
         Some(prefix) => format!("{prefix}.{name}"),
@@ -135,7 +176,7 @@ fn check_additional_properties(
             .unwrap_or(false);
         if !declared {
             let prop_path = format_path(name);
-            validate_schema(&prop_path, additional, val, tool_name)?;
+            validate_schema_depth(&prop_path, root_schema, additional, val, tool_name, depth + 1)?;
         }
     }
     Ok(())
@@ -156,15 +197,17 @@ fn json_enum_matches(allowed: &Value, val: &Value) -> bool {
 /// Validates a value against every supported JSON Schema keyword used by tools.
 fn validate_schema(
     path: &str,
+    root_schema: &Value,
     schema: &Value,
     val: &Value,
     tool_name: &str,
 ) -> Result<(), String> {
-    validate_schema_depth(path, schema, val, tool_name, 0)
+    validate_schema_depth(path, root_schema, schema, val, tool_name, 0)
 }
 
 fn validate_schema_depth(
     path: &str,
+    root_schema: &Value,
     schema: &Value,
     val: &Value,
     tool_name: &str,
@@ -176,24 +219,58 @@ fn validate_schema_depth(
         ));
     }
 
+    let schema = resolve_local_ref(root_schema, schema);
+    if let Some(allowed) = schema.as_bool() {
+        return if allowed {
+            Ok(())
+        } else {
+            Err(format!(
+                "Property \"{path}\" in tool \"{tool_name}\" is disallowed by boolean schema false"
+            ))
+        };
+    }
+
+    if let Some(variants) = schema.get("allOf").and_then(|v| v.as_array()) {
+        for sub in variants {
+            validate_schema_depth(path, root_schema, sub, val, tool_name, depth + 1)?;
+        }
+    }
+
     if let Some(variants) = schema.get("anyOf").and_then(|v| v.as_array()) {
-        if !variants.is_empty()
-            && !variants
-                .iter()
-                .any(|sub| validate_schema_depth(path, sub, val, tool_name, depth + 1).is_ok())
-        {
-            return Err(format!(
-                "Property \"{path}\" in tool \"{tool_name}\" did not match anyOf variants"
-            ));
+        if !variants.is_empty() {
+            let mut matched = false;
+            for sub in variants {
+                match validate_schema_depth(path, root_schema, sub, val, tool_name, depth + 1) {
+                    Ok(()) => {
+                        matched = true;
+                        break;
+                    }
+                    Err(e) if e.contains("Schema validation depth exceeded maximum") => {
+                        return Err(e);
+                    }
+                    Err(_) => {}
+                }
+            }
+            if !matched {
+                return Err(format!(
+                    "Property \"{path}\" in tool \"{tool_name}\" did not match anyOf variants"
+                ));
+            }
         }
     }
 
     if let Some(variants) = schema.get("oneOf").and_then(|v| v.as_array()) {
         if !variants.is_empty() {
-            let match_count = variants
-                .iter()
-                .filter(|sub| validate_schema_depth(path, sub, val, tool_name, depth + 1).is_ok())
-                .count();
+            let mut match_count = 0usize;
+            for sub in variants {
+                match validate_schema_depth(path, root_schema, sub, val, tool_name, depth + 1) {
+                    Ok(()) => match_count += 1,
+                    Err(e) if e.contains("Schema validation depth exceeded maximum") => {
+                        return Err(e);
+                    }
+                    Err(_) => {}
+                }
+            }
             if match_count != 1 {
                 return Err(format!(
                     "Property \"{path}\" in tool \"{tool_name}\" matched {match_count} oneOf variants (expected 1)"
@@ -204,6 +281,14 @@ fn validate_schema_depth(
 
     validate_type(path, schema, val, tool_name)?;
 
+    if let Some(const_val) = schema.get("const") {
+        if !json_enum_matches(const_val, val) {
+            return Err(format!(
+                "Property \"{path}\" in tool \"{tool_name}\" has value {val} != const {const_val}"
+            ));
+        }
+    }
+
     if let Some(allowed) = schema.get("enum").and_then(|e| e.as_array()) {
         if !allowed.iter().any(|v| json_enum_matches(v, val)) {
             return Err(format!(
@@ -212,18 +297,67 @@ fn validate_schema_depth(
         }
     }
 
+    if let Some(s) = val.as_str() {
+        let char_len = s.chars().count() as u64;
+        if let Some(min_len) = schema.get("minLength").and_then(|m| m.as_u64()) {
+            if char_len < min_len {
+                return Err(format!(
+                    "Property \"{path}\" in tool \"{tool_name}\" has length {char_len}, below minLength {min_len}"
+                ));
+            }
+        }
+        if let Some(max_len) = schema.get("maxLength").and_then(|m| m.as_u64()) {
+            if char_len > max_len {
+                return Err(format!(
+                    "Property \"{path}\" in tool \"{tool_name}\" has length {char_len}, exceeding maxLength {max_len}"
+                ));
+            }
+        }
+        if let Some(pat) = schema.get("pattern").and_then(|p| p.as_str()) {
+            if let Ok(re) = regex::Regex::new(pat) {
+                if !re.is_match(s) {
+                    return Err(format!(
+                        "Property \"{path}\" in tool \"{tool_name}\" did not match pattern \"{pat}\""
+                    ));
+                }
+            }
+        }
+    }
+
     if let Some(number) = val.as_f64() {
         if let Some(min) = schema.get("minimum").and_then(|m| m.as_f64()) {
-            if number < min {
+            let ex_bool = schema
+                .get("exclusiveMinimum")
+                .and_then(|m| m.as_bool())
+                .unwrap_or(false);
+            if number < min || (ex_bool && number <= min) {
                 return Err(format!(
                     "Property \"{path}\" in tool \"{tool_name}\" is below minimum {min}: {number}"
                 ));
             }
         }
+        if let Some(ex_min) = schema.get("exclusiveMinimum").and_then(|m| m.as_f64()) {
+            if number <= ex_min {
+                return Err(format!(
+                    "Property \"{path}\" in tool \"{tool_name}\" is not greater than exclusiveMinimum {ex_min}: {number}"
+                ));
+            }
+        }
         if let Some(max) = schema.get("maximum").and_then(|m| m.as_f64()) {
-            if number > max {
+            let ex_bool = schema
+                .get("exclusiveMaximum")
+                .and_then(|m| m.as_bool())
+                .unwrap_or(false);
+            if number > max || (ex_bool && number >= max) {
                 return Err(format!(
                     "Property \"{path}\" in tool \"{tool_name}\" is above maximum {max}: {number}"
+                ));
+            }
+        }
+        if let Some(ex_max) = schema.get("exclusiveMaximum").and_then(|m| m.as_f64()) {
+            if number >= ex_max {
+                return Err(format!(
+                    "Property \"{path}\" in tool \"{tool_name}\" is not less than exclusiveMaximum {ex_max}: {number}"
                 ));
             }
         }
@@ -239,7 +373,7 @@ fn validate_schema_depth(
                 if let Some(req_name) = req.as_str() {
                     let allows_null = nested_props
                         .and_then(|props| props.get(req_name))
-                        .is_some_and(schema_allows_null);
+                        .is_some_and(|s| schema_allows_null(root_schema, s));
                     let present = match obj.get(req_name) {
                         None => false,
                         Some(Value::Null) => allows_null,
@@ -262,14 +396,37 @@ fn validate_schema_depth(
                         continue;
                     }
                     let child_path = format!("{path}.{name}");
-                    validate_schema_depth(&child_path, child_schema, child, tool_name, depth + 1)?;
+                    validate_schema_depth(
+                        &child_path,
+                        root_schema,
+                        child_schema,
+                        child,
+                        tool_name,
+                        depth + 1,
+                    )?;
                 }
             }
         }
-        check_additional_properties(Some(path), schema, nested_props, obj, tool_name)?;
+        check_additional_properties(
+            Some(path),
+            root_schema,
+            schema,
+            nested_props,
+            obj,
+            tool_name,
+            depth,
+        )?;
     }
 
     if let Some(arr) = val.as_array() {
+        if let Some(min_items) = schema.get("minItems").and_then(|m| m.as_u64()) {
+            if (arr.len() as u64) < min_items {
+                return Err(format!(
+                    "Property \"{path}\" in tool \"{tool_name}\" has {} items, below minItems {min_items}",
+                    arr.len()
+                ));
+            }
+        }
         if let Some(max_items) = schema.get("maxItems").and_then(|m| m.as_u64()) {
             if arr.len() as u64 > max_items {
                 return Err(format!(
@@ -278,37 +435,63 @@ fn validate_schema_depth(
                 ));
             }
         }
-        if let Some(items) = schema.get("items") {
-            for (index, item) in arr.iter().enumerate() {
-                let item_path = format!("{path}[{index}]");
-                validate_schema_depth(&item_path, items, item, tool_name, depth + 1)?;
+        match schema.get("items") {
+            Some(Value::Array(tuple_schemas)) => {
+                for (index, item) in arr.iter().enumerate() {
+                    let item_path = format!("{path}[{index}]");
+                    if let Some(item_schema) = tuple_schemas.get(index) {
+                        validate_schema_depth(&item_path, root_schema, item_schema, item, tool_name, depth + 1)?;
+                    } else if let Some(add_items) = schema.get("additionalItems") {
+                        validate_schema_depth(&item_path, root_schema, add_items, item, tool_name, depth + 1)?;
+                    }
+                }
             }
+            Some(items) => {
+                for (index, item) in arr.iter().enumerate() {
+                    let item_path = format!("{path}[{index}]");
+                    validate_schema_depth(&item_path, root_schema, items, item, tool_name, depth + 1)?;
+                }
+            }
+            None => {}
         }
     }
 
     Ok(())
 }
 
-fn coerce_value(schema: &Value, val: &mut Value) {
-    coerce_value_depth(schema, val, 0);
+fn coerce_value(root_schema: &Value, schema: &Value, val: &mut Value) {
+    coerce_value_depth(root_schema, schema, val, 0);
 }
 
-fn coerce_value_depth(schema: &Value, val: &mut Value, depth: usize) {
+fn coerce_value_depth(root_schema: &Value, schema: &Value, val: &mut Value, depth: usize) {
     if depth > MAX_SCHEMA_DEPTH {
         return;
     }
 
-    if let Some(variants) = schema
-        .get("anyOf")
-        .or_else(|| schema.get("oneOf"))
-        .and_then(|v| v.as_array())
-    {
-        for sub in variants {
-            let mut candidate = val.clone();
-            coerce_value_depth(sub, &mut candidate, depth + 1);
-            if validate_schema_depth("$", sub, &candidate, "", depth + 1).is_ok() {
-                *val = candidate;
-                return;
+    let schema = resolve_local_ref(root_schema, schema);
+
+    if let Some(all_of) = schema.get("allOf").and_then(|v| v.as_array()) {
+        for sub in all_of {
+            coerce_value_depth(root_schema, sub, val, depth + 1);
+        }
+    }
+
+    for key in ["anyOf", "oneOf"] {
+        if let Some(variants) = schema.get(key).and_then(|v| v.as_array()) {
+            if variants
+                .iter()
+                .any(|sub| validate_schema_depth("$", root_schema, sub, val, "", depth + 1).is_ok())
+            {
+                continue;
+            }
+            for sub in variants {
+                let mut candidate = val.clone();
+                coerce_value_depth(root_schema, sub, &mut candidate, depth + 1);
+                if validate_schema_depth("$", root_schema, sub, &candidate, "", depth + 1).is_ok()
+                {
+                    *val = candidate;
+                    break;
+                }
             }
         }
     }
@@ -381,17 +564,29 @@ fn coerce_value_depth(schema: &Value, val: &mut Value, depth: usize) {
             let additional = schema.get("additionalProperties").filter(|v| v.is_object());
             for (name, child) in map {
                 if let Some(child_schema) = props.and_then(|p| p.get(name)) {
-                    coerce_value_depth(child_schema, child, depth + 1);
+                    coerce_value_depth(root_schema, child_schema, child, depth + 1);
                 } else if let Some(add_schema) = additional {
-                    coerce_value_depth(add_schema, child, depth + 1);
+                    coerce_value_depth(root_schema, add_schema, child, depth + 1);
                 }
             }
         }
         Value::Array(arr) => {
-            if let Some(items) = schema.get("items") {
-                for item in arr {
-                    coerce_value_depth(items, item, depth + 1);
+            match schema.get("items") {
+                Some(Value::Array(tuple_schemas)) => {
+                    for (index, item) in arr.iter_mut().enumerate() {
+                        if let Some(item_schema) = tuple_schemas.get(index) {
+                            coerce_value_depth(root_schema, item_schema, item, depth + 1);
+                        } else if let Some(add_schema) = schema.get("additionalItems") {
+                            coerce_value_depth(root_schema, add_schema, item, depth + 1);
+                        }
+                    }
                 }
+                Some(items) => {
+                    for item in arr {
+                        coerce_value_depth(root_schema, items, item, depth + 1);
+                    }
+                }
+                None => {}
             }
         }
         _ => {}
@@ -909,5 +1104,156 @@ mod tests {
         assert_eq!(args.get("val"), Some(&serde_json::json!(42)));
 
         assert!(call_with("t", schema, serde_json::json!({ "val": true, "num_enum": 1.0 })).is_err());
+    }
+
+    #[test]
+    fn validates_draft_2020_12_keywords_and_local_refs() {
+        let schema = serde_json::json!({
+            "$defs": {
+                "tag": { "type": "string", "minLength": 2, "maxLength": 5, "pattern": "^[a-z]+$" }
+            },
+            "type": "object",
+            "properties": {
+                "mode": { "const": "strict" },
+                "score": { "type": "number", "exclusiveMinimum": 0.0, "exclusiveMaximum": 1.0 },
+                "tags": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/tag" } },
+                "bounded": { "allOf": [{ "type": "integer", "minimum": 1 }, { "maximum": 3 }] }
+            },
+            "required": ["mode", "score", "tags", "bounded"]
+        });
+        assert!(call_with(
+            "t",
+            schema.clone(),
+            serde_json::json!({ "mode": "strict", "score": 0.5, "tags": ["ok"], "bounded": 2 })
+        )
+        .is_ok());
+
+        for bad in [
+            serde_json::json!({ "mode": "loose", "score": 0.5, "tags": ["ok"], "bounded": 2 }),
+            serde_json::json!({ "mode": "strict", "score": 0.0, "tags": ["ok"], "bounded": 2 }),
+            serde_json::json!({ "mode": "strict", "score": 1.0, "tags": ["ok"], "bounded": 2 }),
+            serde_json::json!({ "mode": "strict", "score": 0.5, "tags": [], "bounded": 2 }),
+            serde_json::json!({ "mode": "strict", "score": 0.5, "tags": ["a"], "bounded": 2 }),
+            serde_json::json!({ "mode": "strict", "score": 0.5, "tags": ["BAD"], "bounded": 2 }),
+            serde_json::json!({ "mode": "strict", "score": 0.5, "tags": ["ok"], "bounded": 4 }),
+        ] {
+            assert!(call_with("t", schema.clone(), bad.clone()).is_err(), "expected err for {bad}");
+        }
+
+        // `allOf` coercion converts stringified integer to integer before constraint check.
+        let coerced_all_of = call_with(
+            "t",
+            schema,
+            serde_json::json!({ "mode": "strict", "score": 0.5, "tags": ["ok"], "bounded": "2" }),
+        )
+        .expect("allOf should coerce stringified integer");
+        assert_eq!(coerced_all_of.get("bounded"), Some(&serde_json::json!(2)));
+
+        // Recursive `additionalProperties` `$ref` enforces MAX_SCHEMA_DEPTH instead of resetting depth to 0.
+        let deep_schema = serde_json::json!({
+            "$defs": {
+                "node": {
+                    "type": "object",
+                    "additionalProperties": { "$ref": "#/$defs/node" }
+                }
+            },
+            "type": "object",
+            "additionalProperties": { "$ref": "#/$defs/node" }
+        });
+        let mut nested = serde_json::json!({});
+        for _ in 0..20 {
+            nested = serde_json::json!({ "k": nested });
+        }
+        let err = call_with("t", deep_schema, nested)
+            .expect_err("recursive additionalProperties must trip depth limit");
+        assert!(
+            err.contains("Schema validation depth exceeded maximum"),
+            "unexpected err: {err}"
+        );
+
+        // `anyOf: null` still allows `oneOf` coercion fallback.
+        let one_of_schema = serde_json::json!({
+            "type": "object",
+            "properties": {
+                "count": {
+                    "anyOf": null,
+                    "oneOf": [{ "type": "integer", "minimum": 1 }]
+                }
+            }
+        });
+        let coerced_null_any = call_with("t", one_of_schema, serde_json::json!({ "count": "7" }))
+            .expect("anyOf: null should fall through to oneOf coercion");
+        assert_eq!(coerced_null_any.get("count"), Some(&serde_json::json!(7)));
+    }
+
+    #[test]
+    fn validation_preserves_matching_any_of_string_handles_bool_tuple_and_draft04() {
+        // String "007" already matches string variant so it must not be coerced to 7.
+        let union_schema = serde_json::json!({
+            "type": "object",
+            "properties": {
+                "code": { "anyOf": [{ "type": "integer" }, { "type": "string" }] },
+                "pair": {
+                    "type": "array",
+                    "items": [{ "type": "integer" }, { "type": "string" }],
+                    "additionalItems": false
+                },
+                "strict_min": { "type": "number", "minimum": 1, "exclusiveMinimum": true }
+            }
+        });
+        let args = call_with(
+            "t",
+            union_schema.clone(),
+            serde_json::json!({ "code": "007", "pair": [1, "ok"], "strict_min": 1.5 }),
+        )
+        .expect("exact matching variants must pass without lossy coercion");
+        assert_eq!(args.get("code"), Some(&serde_json::json!("007")));
+
+        assert!(call_with("t", union_schema.clone(), serde_json::json!({ "pair": [1, "ok", 9] })).is_err());
+        assert!(call_with("t", union_schema, serde_json::json!({ "strict_min": 1 })).is_err());
+
+        let sibling_schema = serde_json::json!({
+            "type": "object",
+            "properties": {
+                "filter": {
+                    "type": "object",
+                    "properties": {
+                        "a": { "type": "string" },
+                        "b": { "type": "string" },
+                        "limit": { "type": "integer" }
+                    },
+                    "anyOf": [
+                        { "required": ["a"] },
+                        { "required": ["b"] }
+                    ]
+                },
+                "strict_all": {
+                    "allOf": [
+                        { "type": ["string", "null"] },
+                        { "type": "string" }
+                    ]
+                }
+            },
+            "required": ["filter", "strict_all"]
+        });
+        let sibling_args = call_with(
+            "t",
+            sibling_schema.clone(),
+            serde_json::json!({ "filter": { "a": "x", "limit": "10" }, "strict_all": "ok" }),
+        )
+        .expect("matching anyOf required branch inside nested property must still coerce sibling properties");
+        assert_eq!(sibling_args["filter"]["limit"], serde_json::json!(10));
+        assert!(call_with(
+            "t",
+            sibling_schema.clone(),
+            serde_json::json!({ "filter": { "limit": "10" }, "strict_all": "ok" }),
+        )
+        .is_err());
+        assert!(call_with(
+            "t",
+            sibling_schema,
+            serde_json::json!({ "filter": { "a": "x", "limit": 1 }, "strict_all": null }),
+        )
+        .is_err());
     }
 }

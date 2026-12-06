@@ -6,11 +6,13 @@ mod scratchpad;
 mod tests;
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use futures::StreamExt;
 use serde_json::{json, Map, Value};
 use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
@@ -19,8 +21,8 @@ use mehh_agent::{AgentTool, AgentToolResult, AgentToolUpdateCallback};
 use mehh_ai::{now_ms, LlmProvider, Model, Usage};
 
 use runner::{
-    accumulate_usage, CancelOnDrop, ChildRunError, ChildRunFailure, ChildRunParams,
-    RegistrationGuard,
+    accumulate_usage, prefixed_update, CancelOnDrop, ChildRunError, ChildRunFailure,
+    ChildRunParams, RegistrationGuard,
 };
 #[cfg(test)]
 use runner::{append_web_tool_guidance, collect_files_touched, finalize_wait_budget};
@@ -51,8 +53,34 @@ pub const SUBAGENT_FINALIZE_TIMEOUT_SECS: u64 = 60;
 /// Shared in-memory notes for one batch fan-out.
 type Scratchpad = Arc<RwLock<HashMap<String, String>>>;
 
-/// Timestamp and OAuth expiry metadata backing cached subagent provider credentials.
-pub(crate) type ApiKeyCacheMeta = Arc<Mutex<HashMap<String, (std::time::Instant, Option<i64>)>>>;
+/// Atomic cached credential + freshness/OAuth expiry metadata.
+#[derive(Debug, Clone)]
+pub struct CachedApiKey {
+    pub key: Option<String>,
+    pub expires_at_ms: Option<i64>,
+    pub cached_at: Instant,
+}
+
+impl CachedApiKey {
+    pub fn from_static(key: Option<String>) -> Self {
+        Self {
+            key,
+            expires_at_ms: None,
+            cached_at: Instant::now(),
+        }
+    }
+
+    pub(crate) fn is_fresh(&self) -> bool {
+        self.cached_at.elapsed() < Duration::from_secs(60)
+            && self
+                .expires_at_ms
+                .is_none_or(|exp| now_ms().saturating_add(60_000) < exp)
+    }
+}
+
+pub type ApiKeyCache = Arc<Mutex<HashMap<String, CachedApiKey>>>;
+pub(crate) type ApiKeyInflightLocks =
+    Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>;
 
 /// Runs a delegated subagent in an isolated context with bounded turns and mode-specific tools.
 pub struct SubagentTool {
@@ -76,9 +104,12 @@ pub struct SubagentTool {
     pub timeout: Duration,
     /// Credential cache shared by every child in one call tree, so a batch
     /// performs one credential-file read / OAuth refresh instead of one per child.
-    pub api_key_cache: Arc<Mutex<HashMap<String, Option<String>>>>,
-    /// Insertion timestamp and OAuth expiry metadata for entries cached via auth lookup.
-    pub(crate) api_key_cache_meta: ApiKeyCacheMeta,
+    pub api_key_cache: ApiKeyCache,
+    /// Per-provider single-flight lock preventing concurrent cache-miss OAuth stampedes.
+    pub(crate) api_key_inflight: ApiKeyInflightLocks,
+    /// Custom auth.json / models.json paths inherited from interactive/CLI state.
+    pub auth_file: Option<PathBuf>,
+    pub models_file: Option<PathBuf>,
     /// Prompt cache retention preference inherited from parent session settings.
     pub cache_retention: Option<mehh_ai::CacheRetention>,
     /// Shared sandbox policy configuration inherited from parent session.
@@ -111,7 +142,9 @@ impl SubagentTool {
             scratchpad: None,
             timeout: Duration::from_secs(SUBAGENT_TIMEOUT_SECS),
             api_key_cache: Arc::new(Mutex::new(HashMap::new())),
-            api_key_cache_meta: Arc::new(Mutex::new(HashMap::new())),
+            api_key_inflight: Arc::new(Mutex::new(HashMap::new())),
+            auth_file: None,
+            models_file: None,
             cache_retention: None,
             sandbox_config: None,
             audit_log: None,
@@ -151,20 +184,18 @@ impl SubagentTool {
         self
     }
 
-    pub fn with_api_key_cache(
-        mut self,
-        cache: Arc<Mutex<HashMap<String, Option<String>>>>,
-    ) -> Self {
+    pub fn with_api_key_cache(mut self, cache: ApiKeyCache) -> Self {
         self.api_key_cache = cache;
-        self.api_key_cache_meta = Arc::new(Mutex::new(HashMap::new()));
         self
     }
 
-    pub(crate) fn with_api_key_cache_meta(
+    pub fn with_config_paths(
         mut self,
-        meta: ApiKeyCacheMeta,
+        auth_file: Option<PathBuf>,
+        models_file: Option<PathBuf>,
     ) -> Self {
-        self.api_key_cache_meta = meta;
+        self.auth_file = auth_file;
+        self.models_file = models_file;
         self
     }
 
@@ -183,12 +214,17 @@ impl SubagentTool {
         self
     }
 
-    fn initial_model_id(&self) -> String {
+    fn initial_model_id(&self, mode: &str, model_tier: Option<&str>) -> String {
         if let Some(ref lw) = self.lead_worker {
             let m = mehh_ai::lock_recover(lw);
-            m.worker_model()
-                .map(|w| w.id.clone())
-                .unwrap_or_else(|| m.lead_model.id.clone())
+            let prefer_lead = mode == "review" || model_tier == Some("lead");
+            if prefer_lead {
+                m.lead_model.id.clone()
+            } else {
+                m.worker_model()
+                    .map(|w| w.id.clone())
+                    .unwrap_or_else(|| m.lead_model.id.clone())
+            }
         } else {
             self.model.id.clone()
         }
@@ -210,7 +246,9 @@ impl SubagentTool {
             scratchpad,
             timeout: self.timeout,
             api_key_cache: self.api_key_cache.clone(),
-            api_key_cache_meta: self.api_key_cache_meta.clone(),
+            api_key_inflight: self.api_key_inflight.clone(),
+            auth_file: self.auth_file.clone(),
+            models_file: self.models_file.clone(),
             cache_retention: self.cache_retention,
             sandbox_config: self.sandbox_config.clone(),
             audit_log: self.audit_log.clone(),
@@ -235,50 +273,75 @@ impl SubagentTool {
     }
 
     /// Resolves one provider credential per call tree. Batch children share
-    /// the cache, so a fan-out performs one credential read / OAuth refresh
-    /// instead of one per child while still bypassing expired OAuth or stale TTL entries.
+    /// the cache and single-flight lock, so a fan-out performs one credential
+    /// read / OAuth refresh instead of one per child while bypassing expired OAuth/TTL entries.
     pub(super) async fn resolved_api_key(&self, provider: &str) -> Result<Option<String>, String> {
-        Self::resolve_cached_api_key(&self.api_key_cache, &self.api_key_cache_meta, provider).await
+        Self::resolve_cached_api_key(
+            &self.api_key_cache,
+            &self.api_key_inflight,
+            provider,
+            self.auth_file.as_deref(),
+            self.models_file.as_deref(),
+        )
+        .await
     }
 
     pub(super) async fn resolve_cached_api_key(
-        cache: &Arc<Mutex<HashMap<String, Option<String>>>>,
-        meta: &ApiKeyCacheMeta,
+        cache: &ApiKeyCache,
+        inflight: &ApiKeyInflightLocks,
         provider: &str,
+        auth_file: Option<&Path>,
+        models_file: Option<&Path>,
     ) -> Result<Option<String>, String> {
         let cache_key = Self::normalize_provider_key(provider);
-        let cached_entry = cache
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&cache_key)
-            .cloned();
-        if let Some(cached) = cached_entry {
-            let meta_entry = meta
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .get(&cache_key)
-                .copied();
-            let is_fresh = match meta_entry {
-                None => true,
-                Some((inserted_at, expires_opt)) => {
-                    inserted_at.elapsed() < Duration::from_secs(60)
-                        && expires_opt
-                            .is_none_or(|exp| mehh_ai::now_ms().saturating_add(60_000) < exp)
-                }
-            };
-            if is_fresh {
-                return Ok(cached);
+        {
+            let guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(entry) = guard.get(&cache_key).filter(|e| e.is_fresh()) {
+                return Ok(entry.key.clone());
             }
         }
-        let (key, expires) = crate::auth::resolve_api_key_with_expiry_async(provider, None, None)
+        let provider_lock = {
+            let mut map = inflight.lock().unwrap_or_else(PoisonError::into_inner);
+            map.entry(cache_key.clone())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+                .clone()
+        };
+        let _single_flight = provider_lock.lock().await;
+        {
+            let guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(entry) = guard.get(&cache_key).filter(|e| e.is_fresh()) {
+                return Ok(entry.key.clone());
+            }
+        }
+        let (mut key, expires) =
+            crate::auth::resolve_api_key_with_expiry_async(provider, None, auth_file)
+                .await
+                .map_err(|e| format!("Failed to resolve credentials for provider '{provider}': {e}"))?;
+        if key.is_none() {
+            let prov_owned = provider.to_string();
+            let models_owned = models_file.map(Path::to_path_buf);
+            if let Ok(Ok(Some(models_key))) = tokio::task::spawn_blocking(move || {
+                crate::models_config::lookup_provider_api_key(
+                    &prov_owned,
+                    models_owned.as_deref(),
+                )
+            })
             .await
-            .map_err(|e| format!("Failed to resolve credentials for provider '{provider}': {e}"))?;
+            {
+                key = Some(models_key);
+            }
+        }
         if key.is_some() {
-            mehh_ai::lock_recover(cache).insert(cache_key.clone(), key.clone());
-            mehh_ai::lock_recover(meta).insert(cache_key, (std::time::Instant::now(), expires));
+            mehh_ai::lock_recover(cache).insert(
+                cache_key,
+                CachedApiKey {
+                    key: key.clone(),
+                    expires_at_ms: expires,
+                    cached_at: Instant::now(),
+                },
+            );
         } else {
             mehh_ai::lock_recover(cache).remove(&cache_key);
-            mehh_ai::lock_recover(meta).remove(&cache_key);
         }
         Ok(key)
     }
@@ -336,10 +399,18 @@ impl SubagentTool {
     /// recursive/stateful/deferred-discovery tools regardless of their annotation.
     pub fn filter_tools_for_mode(&self, mode: &str) -> Vec<Arc<dyn AgentTool>> {
         match mode {
+            // Note: keeping `"subagent"` and `"undo_edit"` out prevents nested
+            // semaphore deadlocks on `SubagentControl` and stops a child from
+            // reverting parent/sibling edit transactions.
             "coding" => self
                 .tools
                 .iter()
-                .filter(|t| !matches!(t.name(), "subagent" | "codemode" | "todo" | "tool_search"))
+                .filter(|t| {
+                    !matches!(
+                        t.name(),
+                        "subagent" | "codemode" | "todo" | "tool_search" | "undo_edit"
+                    )
+                })
                 .cloned()
                 .collect(),
             "review" | "research" => self
@@ -437,10 +508,26 @@ impl AgentTool for SubagentTool {
             ));
         }
 
-        let mode = params
-            .get("mode")
-            .and_then(|v| v.as_str())
-            .unwrap_or("research");
+        let mode_normalized = match params.get("mode") {
+            None => "research".to_string(),
+            Some(v) => {
+                let raw = v
+                    .as_str()
+                    .map(str::trim)
+                    .ok_or_else(|| "Invalid 'mode' parameter: expected a string".to_string())?;
+                match raw.to_ascii_lowercase().as_str() {
+                    "research" => "research".to_string(),
+                    "coding" => "coding".to_string(),
+                    "review" => "review".to_string(),
+                    other => {
+                        return Err(format!(
+                            "Invalid subagent mode '{other}'; expected 'research', 'coding', or 'review'"
+                        ));
+                    }
+                }
+            }
+        };
+        let mode = mode_normalized.as_str();
 
         let custom_sys = params.get("system_prompt").and_then(|v| v.as_str());
         let model_tier = params.get("model_tier").and_then(|v| v.as_str());
@@ -451,34 +538,64 @@ impl AgentTool for SubagentTool {
             .map(|n| (n as usize).clamp(1, SUBAGENT_MAX_TURNS))
             .unwrap_or(SUBAGENT_MAX_TURNS);
 
-        let timeout = params
-            .get("timeout_secs")
-            .and_then(|v| v.as_u64())
-            .map(|n| Duration::from_secs(n.clamp(1, 180)))
-            .unwrap_or(self.timeout);
+        let timeout = match params.get("timeout_secs") {
+            None => self.timeout,
+            Some(v) => {
+                let secs = v
+                    .as_u64()
+                    .filter(|&n| n >= 1)
+                    .ok_or_else(|| {
+                        "Invalid 'timeout_secs' parameter: expected a positive integer >= 1"
+                            .to_string()
+                    })?;
+                Duration::from_secs(secs.min(SUBAGENT_TIMEOUT_SECS)).min(self.timeout)
+            }
+        };
+
+        let non_empty_prompt = params
+            .get("prompt")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
 
         // Check if parallel batch of tasks was provided
-        if let Some(tasks_arr) = params.get("tasks").and_then(|v| v.as_array()) {
+        if let Some(tasks_val) = params.get("tasks") {
+            let tasks_arr = tasks_val
+                .as_array()
+                .ok_or_else(|| "Invalid 'tasks' parameter: expected an array of strings".to_string())?;
+            if tasks_arr.is_empty() {
+                return Err("'tasks' array must not be empty".to_string());
+            }
             if tasks_arr.len() > MAX_BATCH_TASKS {
                 return Err(format!(
                     "Too many batch tasks: {} supplied, maximum is {MAX_BATCH_TASKS}",
                     tasks_arr.len()
                 ));
             }
-            let task_prompts: Vec<String> = tasks_arr
-                .iter()
-                .filter_map(|v| {
-                    v.as_str()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string)
-                })
-                .collect();
+            if non_empty_prompt.is_some() {
+                return Err(
+                    "Specify either 'prompt' or 'tasks', not both in the same subagent call"
+                        .to_string(),
+                );
+            }
+            let mut task_prompts = Vec::with_capacity(tasks_arr.len());
+            for (i, item) in tasks_arr.iter().enumerate() {
+                let s = item
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        format!(
+                            "Invalid task at tasks[{i}]: expected a non-empty string"
+                        )
+                    })?;
+                task_prompts.push(s.to_string());
+            }
 
-            if !task_prompts.is_empty() {
+            {
                 let control = self.control();
                 // Detached batch tasks must die with the caller's future, not
-                // keep running after the tool call has been cancelled or dropped.
+                // keep running after the tool call has cancelled or dropped.
                 let batch_cancel = cancel.child_token();
                 let _batch_cancel_guard = CancelOnDrop(batch_cancel.clone());
                 // Coding tasks share one working tree: run them one at a time
@@ -486,15 +603,14 @@ impl AgentTool for SubagentTool {
                 let local_permits = if mode == "coding" { 1 } else { 4 };
                 let batch_semaphore = Arc::new(tokio::sync::Semaphore::new(local_permits));
                 let batch_pad: Scratchpad = Arc::new(RwLock::new(HashMap::new()));
-                let mut handles = Vec::new();
                 let mut child_manifests: Vec<SubagentManifest> = Vec::new();
+                let mut child_started_ats: Vec<Arc<AtomicI64>> = Vec::new();
                 // Each child's own terminal status, tracked independently of
                 // the aggregate so `details.subagent.children` can report it.
                 let mut child_statuses: Vec<SubagentStatus> = Vec::new();
                 let mut child_events: Vec<Arc<Mutex<Vec<SubagentEvent>>>> = Vec::new();
                 let mut task_ids: Vec<String> = Vec::new();
-                let mut any_failed = false;
-                let mut all_completed = true;
+                let mut pending = futures::stream::FuturesUnordered::new();
 
                 for (idx, task_p) in task_prompts.iter().enumerate() {
                     let task_p = task_p.clone();
@@ -509,10 +625,12 @@ impl AgentTool for SubagentTool {
                     let mut task_manifest_for_task = new_manifest(
                         task_agent_id.clone(),
                         mode_str.clone(),
-                        self.initial_model_id(),
+                        self.initial_model_id(mode, model_tier),
                         now_ms(),
                     );
                     child_manifests.push(task_manifest_for_task.clone());
+                    let started_at_atomic = Arc::new(AtomicI64::new(0));
+                    child_started_ats.push(started_at_atomic.clone());
                     child_statuses.push(SubagentStatus::Running);
                     // Shared with the spawned task so the parent can finalize
                     // the manifest from the child's live event log even when
@@ -522,7 +640,7 @@ impl AgentTool for SubagentTool {
 
                     let task_control = control.clone();
                     let batch_sem = batch_semaphore.clone();
-                    handles.push(tokio::spawn(async move {
+                    let handle = tokio::spawn(async move {
                         let task_prefix = format!("#{}:", idx + 1);
                         let _local_permit = tokio::select! {
                             biased;
@@ -560,6 +678,8 @@ impl AgentTool for SubagentTool {
                                 }
                             }
                         };
+                        // Note: filter_tools_for_mode excludes "subagent", so
+                        // children never recursively contend for control permits.
                         let _permit = tokio::select! {
                             biased;
                             _ = cancel_token.cancelled() => {
@@ -579,6 +699,10 @@ impl AgentTool for SubagentTool {
                             }
                             permit = task_control.acquire() => permit,
                         };
+                        let started = now_ms();
+                        task_manifest_for_task.created_at_ms = started;
+                        started_at_atomic.store(started, Ordering::Release);
+
                         let handle = task_control.register(
                             task_agent_id.clone(),
                             mode_str.clone(),
@@ -586,12 +710,19 @@ impl AgentTool for SubagentTool {
                         );
                         let _registration = RegistrationGuard {
                             control: task_control.clone(),
-                            agent_id: task_agent_id,
+                            agent_id: task_agent_id.clone(),
                         };
                         if let Some(ref cb) = on_update_child {
-                            cb(AgentToolResult::text(format!(
-                                "[subagent:{task_prefix}{mode_str}] Starting task"
-                            )));
+                            cb(prefixed_update(
+                                &task_agent_id,
+                                &mode_str,
+                                &SubagentEvent {
+                                    kind: SubagentEventKind::Started,
+                                    at_ms: started,
+                                    detail: Some(format!("Starting task #{}: {}", idx + 1, task_p)),
+                                },
+                                &task_prefix,
+                            ));
                         }
                         sub.run_child_prompt(
                             ChildRunParams {
@@ -610,24 +741,29 @@ impl AgentTool for SubagentTool {
                             task_events,
                         )
                         .await
-                    }));
+                    });
+                    pending.push(async move { (idx, handle.await) });
                 }
 
-                let mut report = String::new();
+                let n_tasks = task_prompts.len();
                 let mut total_usage = Usage::default();
-                let mut task_meta: Vec<Value> = Vec::new();
-                let mut child_manifest_written = vec![true; child_manifests.len()];
-                for (idx, h) in handles.into_iter().enumerate() {
+                let mut task_reports: Vec<Option<String>> = vec![None; n_tasks];
+                let mut task_metas: Vec<Option<Value>> = vec![None; n_tasks];
+                let mut child_manifest_written = vec![true; n_tasks];
+                let mut any_failed = false;
+                let mut all_completed = true;
+
+                while let Some((idx, res)) = pending.next().await {
                     let task_name = &task_prompts[idx];
-                    report.push_str(&format!("=== Task #{}: {} ===\n", idx + 1, task_name));
-                    match h.await {
+                    let mut section = format!("=== Task #{}: {} ===\n", idx + 1, task_name);
+                    match res {
                         Ok(Ok(out)) => {
                             child_statuses[idx] = SubagentStatus::Completed;
                             accumulate_usage(&mut total_usage, &out.usage);
-                            report.push_str(&out.result_text());
+                            section.push_str(&out.result_text());
                             let mut meta = out.metadata_json();
                             meta["task"] = json!(idx + 1);
-                            task_meta.push(meta);
+                            task_metas[idx] = Some(meta);
                         }
                         Ok(Err(failure)) => {
                             child_statuses[idx] = SubagentStatus::Failed;
@@ -635,17 +771,30 @@ impl AgentTool for SubagentTool {
                                 child_manifest_written[idx] = false;
                             }
                             accumulate_usage(&mut total_usage, &failure.usage);
-                            report.push_str(&format!("Error: {}", failure));
-                            task_meta.push(json!({"task": idx + 1, "status": "error", "error": failure.to_string(), "usage": failure.usage}));
+                            section.push_str(&format!("Error: {}", failure));
+                            task_metas[idx] = Some(json!({
+                                "task": idx + 1,
+                                "status": "error",
+                                "error": failure.to_string(),
+                                "usage": failure.usage
+                            }));
                             any_failed = true;
                             all_completed = false;
                         }
                         Err(join_err) => {
                             child_statuses[idx] = SubagentStatus::Failed;
-                            report.push_str(&format!("Join error: {}", join_err));
-                            task_meta.push(json!({"task": idx + 1, "status": "error", "error": join_err.to_string()}));
+                            section.push_str(&format!("Join error: {}", join_err));
+                            task_metas[idx] = Some(json!({
+                                "task": idx + 1,
+                                "status": "error",
+                                "error": join_err.to_string()
+                            }));
                             control.unregister(&task_ids[idx]);
                             let mut child_manifest = child_manifests[idx].clone();
+                            let actual_start = child_started_ats[idx].load(Ordering::Acquire);
+                            if actual_start > 0 {
+                                child_manifest.created_at_ms = actual_start;
+                            }
                             // Finalize from the shared event log, not the
                             // initial snapshot: the panicked task's in-flight
                             // events (started/tool_started) live there.
@@ -661,17 +810,22 @@ impl AgentTool for SubagentTool {
                             )
                             .await
                             {
-                                if e.contains("manifest write failed") {
-                                    child_manifest_written[idx] = false;
-                                    report.push_str(&format!("\nError: {}", e));
-                                }
+                                child_manifest_written[idx] = false;
+                                section.push_str(&format!("\nError: {}", e));
                             }
                             any_failed = true;
                             all_completed = false;
                         }
                     }
-                    report.push_str("\n\n");
+                    section.push_str("\n\n");
+                    task_reports[idx] = Some(section);
                 }
+
+                let mut report = String::new();
+                for section in task_reports.into_iter().flatten() {
+                    report.push_str(&section);
+                }
+                let task_meta: Vec<Value> = task_metas.into_iter().flatten().collect();
 
                 // Aggregate over every child instead of the last-writer value:
                 // failed if any child failed, completed only when all
@@ -732,11 +886,7 @@ impl AgentTool for SubagentTool {
             }
         }
 
-        let prompt = params
-            .get("prompt")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+        let prompt = non_empty_prompt
             .ok_or_else(|| "Missing required 'prompt' or 'tasks' parameter".to_string())?;
 
         let child_sub = self.clone_for_child(self.depth + 1, self.scratchpad.clone());
@@ -755,7 +905,7 @@ impl AgentTool for SubagentTool {
         let mut manifest = new_manifest(
             handle.agent_id.clone(),
             mode.to_string(),
-            self.initial_model_id(),
+            self.initial_model_id(mode, model_tier),
             now_ms(),
         );
         // Shared event log: finalize copies it back into the manifest, and the

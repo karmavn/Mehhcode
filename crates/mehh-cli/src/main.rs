@@ -166,7 +166,7 @@ pub fn api_for_provider(provider: &str) -> &'static str {
         "anthropic" => "anthropic-messages",
         "google" | "gemini" => "google-generative-ai",
         "google-vertex" => "google-vertex",
-        "openai-responses" => "openai-responses",
+        "openai" | "openai-responses" | "openai-codex" | "openai-chatgpt" => "openai-responses",
         "mistral" => "mistral-conversations",
         "amazon-bedrock" | "bedrock" => "bedrock-converse-stream",
         _ => "openai-completions",
@@ -191,7 +191,7 @@ pub fn base_url_for_provider(provider: &str) -> String {
     }
     match provider.as_str() {
         "gemini" => "https://generativelanguage.googleapis.com/v1beta".to_string(),
-        "bedrock" => "https://bedrock-runtime.us-east-1.amazonaws.com".to_string(),
+        "google-vertex" | "amazon-bedrock" | "bedrock" => String::new(),
         _ => "https://api.openai.com/v1".to_string(),
     }
 }
@@ -267,7 +267,7 @@ pub fn select_startup_model(
     }
 
     registry
-        .resolve("claude-sonnet-4-5", None)
+        .resolve("claude-sonnet-5-5", None)
         .or_else(|| registry.models().first().cloned())
 }
 
@@ -331,13 +331,20 @@ pub fn resolve_or_custom_model_with_registry(
 
         let custom_cfg = registry.provider_config(&provider);
         let api = custom_cfg
-            .and_then(|c| c.api.clone())
+            .and_then(|c| c.api.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
             .unwrap_or_else(|| api_for_provider(&provider).to_string());
         let base_url = custom_cfg
             .and_then(|c| c.base_url.clone())
             .unwrap_or_else(|| base_url_for_provider(&provider));
         let headers = custom_cfg.and_then(|c| c.headers.clone());
-        if base_url.trim().is_empty() {
+        let is_env_endpoint = matches!(
+            provider.as_str(),
+            "amazon-bedrock" | "bedrock" | "google-vertex"
+        ) || mehh_ai::is_azure_openai_provider(&provider);
+        if base_url.trim().is_empty() && !is_env_endpoint {
             return None;
         }
 
@@ -360,7 +367,7 @@ pub fn resolve_or_custom_model_with_registry(
     } else if let Some(dp) = default_provider {
         registry.resolve(dp, None)
     } else {
-        registry.resolve("claude-sonnet-4-5", None)
+        registry.resolve("claude-sonnet-5-5", None)
     }
 }
 
@@ -559,7 +566,7 @@ pub fn resolve_session_manager(args: &CliArgs, cwd: &Path) -> anyhow::Result<Ses
 }
 
 fn main() -> anyhow::Result<()> {
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     {
         let mut raw_args = std::env::args_os();
         let _exe = raw_args.next();
@@ -574,6 +581,9 @@ fn main() -> anyhow::Result<()> {
             let rest: Vec<std::ffi::OsString> = raw_args.collect();
             let code = mehh_coding_agent::run_linux_uds_bridge(std::path::Path::new(&uds_arg), &rest);
             std::process::exit(code);
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            mehh_coding_agent::register_sandbox_bridge_exe(exe);
         }
     }
 
@@ -1080,12 +1090,12 @@ mod tests {
 
     #[test]
     fn test_resolve_or_custom_model_builtin() {
-        let m = resolve_or_custom_model(Some("claude-sonnet-4-5"), None, None).unwrap();
-        assert_eq!(m.id, "claude-sonnet-4-5");
+        let m = resolve_or_custom_model(Some("claude-sonnet-5-5"), None, None).unwrap();
+        assert_eq!(m.id, "claude-sonnet-5-5");
         assert_eq!(m.provider, "anthropic");
 
-        let m_openai = resolve_or_custom_model(Some("gpt-4o"), Some("openai"), None).unwrap();
-        assert_eq!(m_openai.id, "gpt-4o");
+        let m_openai = resolve_or_custom_model(Some("gpt-6.2-sol"), Some("openai"), None).unwrap();
+        assert_eq!(m_openai.id, "gpt-6.2-sol");
         assert_eq!(m_openai.provider, "openai");
     }
 
@@ -1133,7 +1143,7 @@ mod tests {
         // Reasoning prefixes: o1, o3, o4
         let m_o1 = resolve_or_custom_model(Some("o1-custom"), None, None).unwrap();
         assert_eq!(m_o1.provider, "openai");
-        assert_eq!(m_o1.api, "openai-completions");
+        assert_eq!(m_o1.api, "openai-responses");
         assert_eq!(m_o1.base_url, "https://api.openai.com/v1");
         assert!(m_o1.reasoning);
 
@@ -1151,7 +1161,7 @@ mod tests {
         // Fallback to openai when no inference applies
         let m_openai_default = resolve_or_custom_model(Some("unlisted-model"), None, None).unwrap();
         assert_eq!(m_openai_default.provider, "openai");
-        assert_eq!(m_openai_default.api, "openai-completions");
+        assert_eq!(m_openai_default.api, "openai-responses");
         assert_eq!(m_openai_default.base_url, "https://api.openai.com/v1");
         assert!(!m_openai_default.reasoning);
 
@@ -1165,13 +1175,13 @@ mod tests {
     #[test]
     fn test_resolve_or_custom_model_none_model() {
         let m_default = resolve_or_custom_model(None, None, None).unwrap();
-        assert_eq!(m_default.id, "claude-sonnet-4-5");
+        assert_eq!(m_default.id, "claude-sonnet-5-5");
 
         let m_prov = resolve_or_custom_model(None, Some("openai"), None).unwrap();
-        assert_eq!(m_prov.id, "gpt-4o");
+        assert_eq!(m_prov.id, "gpt-6.2-sol");
 
         let m_dp = resolve_or_custom_model(None, None, Some("google")).unwrap();
-        assert_eq!(m_dp.id, "gemini-2.5-pro");
+        assert_eq!(m_dp.id, "gemini-3.8-flash");
     }
 
     #[test]
@@ -1180,8 +1190,10 @@ mod tests {
         assert_eq!(api_for_provider("google"), "google-generative-ai");
         assert_eq!(api_for_provider("gemini"), "google-generative-ai");
         assert_eq!(api_for_provider("google-vertex"), "google-vertex");
-        assert_eq!(api_for_provider("openai"), "openai-completions");
+        assert_eq!(api_for_provider("openai"), "openai-responses");
         assert_eq!(api_for_provider("openai-responses"), "openai-responses");
+        assert_eq!(api_for_provider("openai-codex"), "openai-responses");
+        assert_eq!(api_for_provider("openai-chatgpt"), "openai-responses");
         assert_eq!(api_for_provider("mistral"), "mistral-conversations");
         assert_eq!(api_for_provider("azure"), "azure-openai-responses");
         assert_eq!(api_for_provider("azure-openai"), "azure-openai-responses");
@@ -1205,7 +1217,7 @@ mod tests {
                 "anthropic-messages",
                 "https://api.anthropic.com/v1",
             ),
-            ("openai", "openai-completions", "https://api.openai.com/v1"),
+            ("openai", "openai-responses", "https://api.openai.com/v1"),
             (
                 "openai-responses",
                 "openai-responses",
@@ -1219,12 +1231,12 @@ mod tests {
             (
                 "google-vertex",
                 "google-vertex",
-                "https://us-central1-aiplatform.googleapis.com/v1",
+                "",
             ),
             (
                 "amazon-bedrock",
                 "bedrock-converse-stream",
-                "https://bedrock-runtime.us-east-1.amazonaws.com",
+                "",
             ),
             (
                 "mistral",
@@ -1286,10 +1298,7 @@ mod tests {
             base_url_for_provider("gemini"),
             "https://generativelanguage.googleapis.com/v1beta"
         );
-        assert_eq!(
-            base_url_for_provider("bedrock"),
-            "https://bedrock-runtime.us-east-1.amazonaws.com"
-        );
+        assert_eq!(base_url_for_provider("bedrock"), "");
         assert_eq!(
             base_url_for_provider("unknown-provider"),
             "https://api.openai.com/v1"
@@ -1448,10 +1457,10 @@ mod tests {
             ..Settings::default()
         };
 
-        // Explicit --model gpt-4o without --provider ignores settings.default_provider ("anthropic")
+        // Explicit --model gpt-6.2-sol without --provider ignores settings.default_provider ("anthropic")
         let (model_arg, prov_arg) =
-            select_cli_model_and_provider(Some("gpt-4o"), None, &settings);
-        assert_eq!(model_arg, Some("gpt-4o"));
+            select_cli_model_and_provider(Some("gpt-6.2-sol"), None, &settings);
+        assert_eq!(model_arg, Some("gpt-6.2-sol"));
         assert_eq!(prov_arg, None);
         let resolved = resolve_or_custom_model(
             model_arg,
@@ -1460,7 +1469,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(resolved.provider, "openai");
-        assert_eq!(resolved.id, "gpt-4o");
+        assert_eq!(resolved.id, "gpt-6.2-sol");
 
         // Unlisted gpt model also infers openai before falling back to settings.default_provider
         let unlisted_gpt = resolve_or_custom_model(
@@ -1529,11 +1538,11 @@ mod tests {
         assert_eq!(chosen.provider, "google");
         assert_eq!(chosen.id, "gemini-2.5-pro");
 
-        let explicit_args = CliArgs::parse_from(["mehh", "--model", "gpt-4o"]);
+        let explicit_args = CliArgs::parse_from(["mehh", "--model", "gpt-6.2-sol"]);
         let explicit =
             select_startup_model(&registry, &explicit_args, &settings, &connected).unwrap();
         assert_eq!(explicit.provider, "openai");
-        assert_eq!(explicit.id, "gpt-4o");
+        assert_eq!(explicit.id, "gpt-6.2-sol");
 
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -1895,7 +1904,7 @@ mod tests {
         assert_eq!(o5.provider, "openai");
         assert!(o5.reasoning);
         assert_eq!(o5.context_window, 200_000);
-        assert_eq!(o5.max_tokens, 32_768);
+        assert_eq!(o5.max_tokens, 100_000);
 
         let claude6 = resolve_or_custom_model(Some("claude-mythos-6-0"), None, None).unwrap();
         assert_eq!(claude6.provider, "anthropic");

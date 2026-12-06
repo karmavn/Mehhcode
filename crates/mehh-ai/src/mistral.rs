@@ -109,6 +109,64 @@ pub fn normalize_mistral_tool_call_id(id: &str) -> String {
     normalizer.normalize(id)
 }
 
+fn push_mistral_user_message(messages: &mut Vec<serde_json::Value>, content_val: serde_json::Value) {
+    let is_empty_content = match &content_val {
+        serde_json::Value::String(s) => s.trim().is_empty(),
+        serde_json::Value::Array(a) => a.is_empty(),
+        _ => false,
+    };
+    if is_empty_content {
+        return;
+    }
+    if let Some(last) = messages.last_mut() {
+        if last.get("role").and_then(|r| r.as_str()) == Some("user") {
+            let prev_content = last.get_mut("content");
+            if let Some(prev) = prev_content {
+                match (prev, content_val) {
+                    (serde_json::Value::String(prev_s), serde_json::Value::String(next_s)) => {
+                        if !prev_s.is_empty() && !next_s.is_empty() {
+                            prev_s.push_str("\n\n");
+                        }
+                        prev_s.push_str(&next_s);
+                        return;
+                    }
+                    (serde_json::Value::Array(prev_arr), serde_json::Value::Array(next_arr)) => {
+                        prev_arr.extend(next_arr);
+                        return;
+                    }
+                    (serde_json::Value::Array(prev_arr), serde_json::Value::String(next_s)) => {
+                        prev_arr.push(serde_json::json!({ "type": "text", "text": next_s }));
+                        return;
+                    }
+                    (prev_val, next_val) => {
+                        let prev_owned = prev_val.take();
+                        let mut parts = match prev_owned {
+                            serde_json::Value::String(s) => {
+                                vec![serde_json::json!({ "type": "text", "text": s })]
+                            }
+                            serde_json::Value::Array(a) => a,
+                            other => vec![other],
+                        };
+                        match next_val {
+                            serde_json::Value::String(s) => {
+                                parts.push(serde_json::json!({ "type": "text", "text": s }));
+                            }
+                            serde_json::Value::Array(a) => parts.extend(a),
+                            other => parts.push(other),
+                        }
+                        *prev_val = serde_json::Value::Array(parts);
+                        return;
+                    }
+                }
+            }
+        }
+    }
+    messages.push(serde_json::json!({
+        "role": "user",
+        "content": content_val,
+    }));
+}
+
 /// Builds the JSON request payload for Mistral Chat Completions API.
 pub fn build_mistral_request(
     model: &Model,
@@ -155,15 +213,27 @@ pub fn build_mistral_request(
         }));
     }
 
+    let mut last_was_user_msg = false;
     for msg in &transformed_messages[body_start..] {
         match msg {
             Message::System(sys) => {
                 let sanitized = crate::unicode::sanitize_surrogates_cow(&sys.content);
-                if !sanitized.is_empty() {
-                    messages.push(serde_json::json!({
-                        "role": "user",
-                        "content": sanitized,
-                    }));
+                if !sanitized.trim().is_empty() {
+                    let after_tool = messages
+                        .last()
+                        .and_then(|m| m.get("role"))
+                        .and_then(|r| r.as_str())
+                        == Some("tool");
+                    if after_tool {
+                        messages.push(serde_json::json!({
+                            "role": "system",
+                            "content": sanitized,
+                        }));
+                        last_was_user_msg = false;
+                    } else {
+                        push_mistral_user_message(&mut messages, serde_json::json!(sanitized));
+                        last_was_user_msg = true;
+                    }
                 }
             }
             Message::User(u) => {
@@ -174,39 +244,99 @@ pub fn build_mistral_request(
                     UserContent::Blocks(blocks) => {
                         let chunks: Vec<serde_json::Value> = blocks
                             .iter()
-                            .map(|b| match b {
+                            .filter_map(|b| match b {
                                 UserContentBlock::Text(t) => {
-                                    serde_json::json!({
-                                        "type": "text",
-                                        "text": crate::unicode::sanitize_surrogates_cow(&t.text),
-                                    })
+                                    let sanitized =
+                                        crate::unicode::sanitize_surrogates_cow(&t.text);
+                                    if sanitized.trim().is_empty() {
+                                        None
+                                    } else {
+                                        Some(serde_json::json!({
+                                            "type": "text",
+                                            "text": sanitized,
+                                        }))
+                                    }
                                 }
-                                UserContentBlock::Image(img) => {
-                                    serde_json::json!({
-                                        "type": "image_url",
-                                        "image_url": { "url": format!("data:{};base64,{}", img.mime_type, img.data) },
-                                    })
-                                }
+                                UserContentBlock::Image(img) => Some(serde_json::json!({
+                                    "type": "image_url",
+                                    "image_url": { "url": format!("data:{};base64,{}", img.mime_type, img.data) },
+                                })),
                             })
                             .collect();
                         serde_json::Value::Array(chunks)
                     }
                 };
-                messages.push(serde_json::json!({
-                    "role": "user",
-                    "content": content_val,
-                }));
+                if last_was_user_msg {
+                    push_mistral_user_message(&mut messages, content_val);
+                } else {
+                    let is_empty = match &content_val {
+                        serde_json::Value::String(s) => s.trim().is_empty(),
+                        serde_json::Value::Array(a) => a.is_empty(),
+                        _ => false,
+                    };
+                    let normalized_content = if is_empty {
+                        serde_json::json!("<empty>")
+                    } else {
+                        content_val
+                    };
+                    messages.push(serde_json::json!({
+                        "role": "user",
+                        "content": normalized_content,
+                    }));
+                    last_was_user_msg = true;
+                }
             }
             Message::Assistant(a) => {
+                last_was_user_msg = false;
                 let mut asst_map = serde_json::Map::new();
                 asst_map.insert("role".to_string(), serde_json::json!("assistant"));
 
-                let text_content = a.text_content();
-                if !text_content.is_empty() {
-                    asst_map.insert(
-                        "content".to_string(),
-                        serde_json::json!(crate::unicode::sanitize_surrogates_cow(&text_content)),
-                    );
+                let is_same_model = a.provider.eq_ignore_ascii_case(&model.provider)
+                    && a.api.eq_ignore_ascii_case(&model.api)
+                    && a.model == model.id;
+                let has_same_model_thinking = is_same_model
+                    && a.content.iter().any(|b| {
+                        matches!(b, AssistantContentBlock::Thinking(th) if !th.thinking.trim().is_empty())
+                    });
+                if has_same_model_thinking {
+                    let mut parts: Vec<serde_json::Value> = Vec::new();
+                    for b in &a.content {
+                        match b {
+                            AssistantContentBlock::Thinking(th) => {
+                                let sanitized =
+                                    crate::unicode::sanitize_surrogates_cow(&th.thinking);
+                                if !sanitized.trim().is_empty() {
+                                    parts.push(serde_json::json!({
+                                        "type": "thinking",
+                                        "thinking": [{ "type": "text", "text": sanitized }],
+                                    }));
+                                }
+                            }
+                            AssistantContentBlock::Text(tc) => {
+                                let sanitized = crate::unicode::sanitize_surrogates_cow(&tc.text);
+                                if !sanitized.is_empty() {
+                                    parts.push(serde_json::json!({
+                                        "type": "text",
+                                        "text": sanitized,
+                                    }));
+                                }
+                            }
+                            AssistantContentBlock::ToolCall(_) => {}
+                        }
+                    }
+                    if !parts.is_empty() {
+                        asst_map.insert("content".to_string(), serde_json::Value::Array(parts));
+                    }
+                } else {
+                    let text_content = a.text_content();
+                    if !text_content.is_empty() {
+                        asst_map.insert(
+                            "content".to_string(),
+                            serde_json::json!(crate::unicode::sanitize_surrogates_cow(
+                                &text_content
+                            )),
+                        );
+                    }
                 }
 
                 let tool_calls = a.tool_calls();
@@ -237,6 +367,7 @@ pub fn build_mistral_request(
                 messages.push(serde_json::Value::Object(asst_map));
             }
             Message::ToolResult(tr) => {
+                last_was_user_msg = false;
                 let mut text = String::new();
                 let mut has_text = false;
                 for b in &tr.content {
@@ -246,6 +377,17 @@ pub fn build_mistral_request(
                         }
                         text.push_str(&crate::unicode::sanitize_surrogates_cow(&tc.text));
                         has_text = true;
+                    }
+                }
+
+                if tr.is_error {
+                    if text.trim().is_empty() {
+                        text = "Error: tool execution failed".to_string();
+                    } else if text != "No result provided"
+                        && !text.starts_with("Error:")
+                        && !text.starts_with("[Error]")
+                    {
+                        text = format!("Error: {text}");
                     }
                 }
 
@@ -263,7 +405,10 @@ pub fn build_mistral_request(
                 let content = if images.is_empty() {
                     serde_json::Value::String(text)
                 } else {
-                    let mut parts = vec![serde_json::json!({ "type": "text", "text": text })];
+                    let mut parts = Vec::new();
+                    if !text.trim().is_empty() {
+                        parts.push(serde_json::json!({ "type": "text", "text": text }));
+                    }
                     parts.extend(images);
                     serde_json::Value::Array(parts)
                 };
@@ -276,6 +421,17 @@ pub fn build_mistral_request(
                 }));
             }
         }
+    }
+
+    if !context.messages.is_empty()
+        && messages
+            .iter()
+            .all(|m| m.get("role").and_then(|r| r.as_str()) == Some("system"))
+    {
+        messages.push(serde_json::json!({
+            "role": "user",
+            "content": "<empty>",
+        }));
     }
 
     let mut req_map = serde_json::Map::new();
@@ -299,18 +455,84 @@ pub fn build_mistral_request(
                 })
                 .collect();
             req_map.insert("tools".to_string(), serde_json::Value::Array(decls));
+            match options.tool_choice {
+                Some(ToolChoice::Auto) => {
+                    req_map.insert("tool_choice".to_string(), serde_json::json!("auto"));
+                }
+                Some(ToolChoice::None) => {
+                    req_map.insert("tool_choice".to_string(), serde_json::json!("none"));
+                }
+                Some(ToolChoice::Required) => {
+                    req_map.insert("tool_choice".to_string(), serde_json::json!("any"));
+                }
+                Some(ToolChoice::Tool(ref name)) => {
+                    req_map.insert(
+                        "tool_choice".to_string(),
+                        serde_json::json!({
+                            "type": "function",
+                            "function": { "name": name },
+                        }),
+                    );
+                }
+                None => {}
+            }
         }
     }
 
-    if let Some(temp) = options.temperature {
-        req_map.insert("temperature".to_string(), serde_json::json!(temp));
+    let supports_temperature = model
+        .compat
+        .as_ref()
+        .and_then(|c| c.supports_temperature)
+        .unwrap_or(true);
+    if supports_temperature {
+        if let Some(temp) = options.temperature {
+            req_map.insert("temperature".to_string(), serde_json::json!(temp));
+        }
     }
     if let Some(max_tokens) = options.max_tokens {
         req_map.insert("max_tokens".to_string(), serde_json::json!(max_tokens));
     }
 
-    if model.reasoning && options.reasoning != Some(ThinkingLevel::Off) {
-        req_map.insert("prompt_mode".to_string(), serde_json::json!("reasoning"));
+    if model.reasoning {
+        let is_magistral = model.id.to_ascii_lowercase().contains("magistral");
+        if let Some(level) = &options.reasoning {
+            let level_key = match level {
+                ThinkingLevel::Off => "off",
+                ThinkingLevel::Minimal => "minimal",
+                ThinkingLevel::Low => "low",
+                ThinkingLevel::Medium => "medium",
+                ThinkingLevel::High => "high",
+                ThinkingLevel::Xhigh => "xhigh",
+                ThinkingLevel::Max => "max",
+            };
+            if let Some(mapped) = model
+                .thinking_level_map
+                .as_ref()
+                .and_then(|m| m.get(level_key))
+            {
+                if let Some(effort_val) = mapped {
+                    if is_magistral {
+                        req_map.insert("prompt_mode".to_string(), serde_json::json!(effort_val));
+                    } else {
+                        req_map.insert("reasoning_effort".to_string(), serde_json::json!(effort_val));
+                    }
+                }
+            } else if is_magistral {
+                if *level != ThinkingLevel::Off {
+                    req_map.insert("prompt_mode".to_string(), serde_json::json!("reasoning"));
+                }
+            } else {
+                let effort = match level {
+                    ThinkingLevel::Off => "none",
+                    ThinkingLevel::Minimal | ThinkingLevel::Low => "low",
+                    ThinkingLevel::Medium => "medium",
+                    ThinkingLevel::High | ThinkingLevel::Xhigh | ThinkingLevel::Max => "high",
+                };
+                req_map.insert("reasoning_effort".to_string(), serde_json::json!(effort));
+            }
+        } else if is_magistral {
+            req_map.insert("prompt_mode".to_string(), serde_json::json!("reasoning"));
+        }
     }
 
     serde_json::Value::Object(req_map)
@@ -358,25 +580,22 @@ impl LlmProvider for MistralProvider {
                     return;
                 }
             };
-            let url = mistral_chat_completions_url(&model.base_url);
-            if reqwest::Url::parse(&url)
-                .ok()
-                .is_none_or(|u| !matches!(u.scheme(), "http" | "https") || u.host_str().is_none())
-            {
-                let mut err_msg = AssistantMessage::empty_for_model(&model);
-                err_msg.stop_reason = StopReason::Error;
-                err_msg.error_message = Some(format!(
-                    "Invalid Mistral endpoint URL '{}': must use http or https",
-                    crate::http_safety::sanitize_url_for_error(&url)
-                ));
-                let _ = sender
-                    .send(AssistantMessageEvent::Error {
-                        reason: StopReason::Error,
-                        error: err_msg,
-                    })
-                    .await;
-                return;
-            }
+            let raw_url = mistral_chat_completions_url(&model.base_url);
+            let url = match crate::http_safety::validate_provider_url(&raw_url) {
+                Ok(parsed) => parsed.to_string(),
+                Err(e) => {
+                    let mut err_msg = AssistantMessage::empty_for_model(&model);
+                    err_msg.stop_reason = StopReason::Error;
+                    err_msg.error_message = Some(e.to_string());
+                    let _ = sender
+                        .send(AssistantMessageEvent::Error {
+                            reason: StopReason::Error,
+                            error: err_msg,
+                        })
+                        .await;
+                    return;
+                }
+            };
 
             let api_key = crate::http_safety::non_empty_trimmed(options.api_key.as_deref());
             let mut secrets_owned: Vec<String> = api_key.clone().into_iter().collect();
@@ -485,6 +704,9 @@ impl LlmProvider for MistralProvider {
                                     return;
                                 }
                                 if state.done {
+                                    drop(sender);
+                                    crate::retry::drain_stream_for_keepalive(&mut byte_stream)
+                                        .await;
                                     return;
                                 }
                             }
@@ -515,15 +737,26 @@ impl LlmProvider for MistralProvider {
                 }
             }
 
-            let remaining = sse_parser.finish();
-            let mut batch = Vec::new();
-            for ev in remaining {
-                state.process_chunk_into(&ev.data, &mut batch);
-            }
             if sse_parser.has_overflowed() {
                 state.mark_error("SSE event exceeded maximum buffer size (16 MiB)");
-            } else if sse_parser.has_pending_bytes() || !state.received_terminal {
+                let mut batch = Vec::new();
+                state.finish_into(&mut batch);
+                sender.send_batch(batch).await;
+                return;
+            }
+            let remaining = sse_parser.finish();
+            let mut batch = Vec::new();
+            if sse_parser.has_overflowed() {
+                state.mark_error("SSE event exceeded maximum buffer size (16 MiB)");
+            } else if sse_parser.has_pending_bytes() {
                 state.mark_error("Stream ended prematurely before Mistral completion");
+            } else {
+                for ev in remaining {
+                    state.process_chunk_into(&ev.data, &mut batch);
+                }
+                if !state.received_terminal {
+                    state.mark_error("Stream ended prematurely before Mistral completion");
+                }
             }
             state.finish_into(&mut batch);
             sender.send_batch(batch).await;
@@ -550,6 +783,7 @@ pub struct MistralStreamState {
     active_text_index: Option<usize>,
     active_tool_calls: HashMap<usize, ToolCallInProgress>,
     tool_call_id_normalizer: MistralToolCallIdNormalizer,
+    raw_prompt_tokens: Option<u64>,
     secrets: Vec<String>,
 }
 
@@ -566,6 +800,7 @@ impl MistralStreamState {
             active_text_index: None,
             active_tool_calls: HashMap::new(),
             tool_call_id_normalizer: MistralToolCallIdNormalizer::new(),
+            raw_prompt_tokens: None,
             secrets: Vec::new(),
         }
     }
@@ -663,29 +898,40 @@ impl MistralStreamState {
 
         // Usage
         if let Some(usage) = json.get("usage").filter(|u| u.is_object()) {
-            let prompt = usage.get("prompt_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
-            let completion = usage.get("completion_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
-            let total = usage.get("total_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
-
-            let cached = usage
+            let prompt_opt = usage.get("prompt_tokens").and_then(|v| v.as_u64());
+            let completion_opt = usage.get("completion_tokens").and_then(|v| v.as_u64());
+            let total_opt = usage.get("total_tokens").and_then(|v| v.as_u64());
+            let cached_opt = usage
                 .get("prompt_tokens_details")
                 .and_then(|d| d.get("cached_tokens"))
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0);
+                .and_then(|v| v.as_u64());
 
-            self.output.usage.input = prompt.saturating_sub(cached);
-            self.output.usage.output = completion;
-            self.output.usage.cache_read = cached;
+            if let Some(cached) = cached_opt.filter(|&c| c > 0 || self.output.usage.cache_read == 0)
+            {
+                self.output.usage.cache_read = cached;
+            }
+            if let Some(prompt) = prompt_opt.filter(|&p| p > 0 || self.raw_prompt_tokens.is_none()) {
+                self.raw_prompt_tokens = Some(prompt);
+            }
+            if let Some(raw_prompt) = self.raw_prompt_tokens {
+                self.output.usage.input = raw_prompt.saturating_sub(self.output.usage.cache_read);
+            }
+            if let Some(completion) =
+                completion_opt.filter(|&c| c > 0 || self.output.usage.output == 0)
+            {
+                self.output.usage.output = completion;
+            }
             self.output.usage.cache_write = 0;
-            self.output.usage.total_tokens = if total > 0 {
-                total
-            } else {
-                self.output
+            if let Some(total) = total_opt.filter(|&t| t > 0) {
+                self.output.usage.total_tokens = total;
+            } else if prompt_opt.is_some() || completion_opt.is_some() || cached_opt.is_some() {
+                self.output.usage.total_tokens = self
+                    .output
                     .usage
                     .input
                     .saturating_add(self.output.usage.output)
-                    .saturating_add(cached)
-            };
+                    .saturating_add(self.output.usage.cache_read);
+            }
             self.output.usage.calculate_cost(&self.model.cost);
         }
 
@@ -696,18 +942,16 @@ impl MistralStreamState {
         if let Some(finish_reason) = choice.get("finish_reason").and_then(|r| r.as_str()) {
             if !finish_reason.is_empty() {
                 self.received_terminal = true;
-                if !matches!(
-                    self.output.stop_reason,
-                    StopReason::Error | StopReason::Aborted
-                ) {
+                if !self.output.stop_reason.is_terminal_failure() {
                     self.output.stop_reason = match finish_reason {
                         "stop" => StopReason::Stop,
                         "tool_calls" => StopReason::ToolUse,
                         "length" | "model_length" => StopReason::Length,
-                        "error" => {
+                        "error" | "content_filter" => {
                             if self.output.error_message.is_none() {
-                                self.output.error_message =
-                                    Some("Mistral stream finished with reason: error".to_string());
+                                self.output.error_message = Some(format!(
+                                    "Mistral stream finished with reason: {finish_reason}"
+                                ));
                             }
                             StopReason::Error
                         }
@@ -761,15 +1005,113 @@ impl MistralStreamState {
             self.flush_text_block(events);
             self.flush_thinking_block(events);
 
+            let mut seen_indices_in_chunk = std::collections::HashSet::new();
             for tc_val in tool_calls {
-                let idx = tc_val.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
                 let id_opt = tc_val
                     .get("id")
                     .and_then(|v| v.as_str())
                     .filter(|s| !s.is_empty());
                 let fn_obj = tc_val.get("function");
                 let name_opt = fn_obj.and_then(|f| f.get("name")).and_then(|v| v.as_str());
-                let args_opt = fn_obj.and_then(|f| f.get("arguments")).and_then(|v| v.as_str());
+                let (args_opt, is_structured_args): (Option<std::borrow::Cow<'_, str>>, bool) =
+                    fn_obj
+                        .and_then(|f| f.get("arguments"))
+                        .map_or((None, false), |v| match v {
+                            serde_json::Value::String(s) => {
+                                (Some(std::borrow::Cow::Borrowed(s.as_str())), false)
+                            }
+                            serde_json::Value::Object(_) | serde_json::Value::Array(_) => {
+                                (serde_json::to_string(v).ok().map(std::borrow::Cow::Owned), true)
+                            }
+                            _ => (None, false),
+                        });
+                let idx = if let Some(explicit_idx) = tc_val.get("index").and_then(|v| v.as_u64()) {
+                    explicit_idx as usize
+                } else if let Some(raw_id) = id_opt {
+                    let norm = self.tool_call_id_normalizer.normalize(raw_id);
+                    self.active_tool_calls
+                        .iter()
+                        .find_map(|(&k, in_prog)| {
+                            matches!(
+                                self.output.content.get(in_prog.content_index),
+                                Some(AssistantContentBlock::ToolCall(tc)) if tc.id == norm
+                            )
+                            .then_some(k)
+                        })
+                        .or_else(|| {
+                            name_opt.and_then(|name| {
+                                self.active_tool_calls
+                                    .iter()
+                                    .filter(|(&k, in_prog)| {
+                                        !seen_indices_in_chunk.contains(&k)
+                                            && in_prog.id_is_generated
+                                            && matches!(
+                                                self.output.content.get(in_prog.content_index),
+                                                Some(AssistantContentBlock::ToolCall(tc)) if tc.name == name
+                                            )
+                                            && !in_prog.stream.text().trim().is_empty()
+                                            && serde_json::from_str::<serde_json::Value>(in_prog.stream.text()).is_err()
+                                    })
+                                    .max_by_key(|(&k, _)| k)
+                                    .map(|(&k, _)| k)
+                            })
+                        })
+                        .unwrap_or_else(|| self.active_tool_calls.keys().max().map_or(0, |m| m + 1))
+                } else if let Some(name) = name_opt.filter(|n| !n.is_empty()) {
+                    if let Some((&last_idx, in_prog)) =
+                        self.active_tool_calls.iter().max_by_key(|(&k, _)| k)
+                    {
+                        let same_incomplete_call = !seen_indices_in_chunk.contains(&last_idx)
+                            && in_prog.id_is_generated
+                            && matches!(
+                                self.output.content.get(in_prog.content_index),
+                                Some(AssistantContentBlock::ToolCall(tc)) if tc.name == name
+                            )
+                            && !in_prog.stream.text().trim().is_empty()
+                            && serde_json::from_str::<serde_json::Value>(in_prog.stream.text())
+                                .is_err();
+                        if same_incomplete_call {
+                            last_idx
+                        } else {
+                            last_idx + 1
+                        }
+                    } else {
+                        0
+                    }
+                } else {
+                    self.active_tool_calls.keys().max().copied().unwrap_or(0)
+                };
+                seen_indices_in_chunk.insert(idx);
+
+                let has_collision = id_opt.is_some_and(|new_id| {
+                    let norm = self.tool_call_id_normalizer.normalize(new_id);
+                    self.active_tool_calls.get(&idx).is_some_and(|in_prog| {
+                        !in_prog.id_is_generated
+                            && matches!(
+                                self.output.content.get(in_prog.content_index),
+                                Some(AssistantContentBlock::ToolCall(tc)) if tc.id != norm
+                            )
+                    })
+                });
+                if has_collision {
+                    if let Some(prev) = self.active_tool_calls.remove(&idx) {
+                        let (final_args, args_err) = prev.stream.finish();
+                        let tool_call = if let Some(AssistantContentBlock::ToolCall(tc)) =
+                            self.output.content.get_mut(prev.content_index)
+                        {
+                            tc.arguments = final_args;
+                            tc.arguments_error = args_err;
+                            tc.clone()
+                        } else {
+                            continue;
+                        };
+                        events.push(AssistantMessageEvent::ToolCallEnd {
+                            content_index: prev.content_index,
+                            tool_call,
+                            partial: self.output.clone(),
+                        });
+                    }
+                }
 
                 if !self.active_tool_calls.contains_key(&idx) {
                     let (id, id_is_generated) = match id_opt {
@@ -836,9 +1178,14 @@ impl MistralStreamState {
                             }
                         }
                     }
-                    if let Some(args_delta) = args_opt {
+                    if let Some(args_delta) = args_opt.as_deref() {
                         if !args_delta.is_empty() {
-                            if let Some(parsed) = in_progress.stream.append_if_changed(args_delta) {
+                            let parsed = if is_structured_args {
+                                in_progress.stream.replace_if_changed(args_delta)
+                            } else {
+                                in_progress.stream.append_if_changed(args_delta)
+                            };
+                            if let Some(parsed) = parsed {
                                 if let Some(AssistantContentBlock::ToolCall(tc)) =
                                     self.output.content.get_mut(in_progress.content_index)
                                 {
@@ -848,7 +1195,7 @@ impl MistralStreamState {
                             events.push(AssistantMessageEvent::ToolCallDelta {
                                 content_index: in_progress.content_index,
                                 delta: args_delta.to_string(),
-                                partial: self.output.clone(),
+                                partial: self.output.metadata_clone(),
                             });
                         }
                     }
@@ -1011,10 +1358,7 @@ impl MistralStreamState {
 
         if !self.done {
             self.done = true;
-            if matches!(
-                self.output.stop_reason,
-                StopReason::Error | StopReason::Aborted
-            ) {
+            if self.output.stop_reason.is_terminal_failure() {
                 events.push(AssistantMessageEvent::Error {
                     reason: self.output.stop_reason,
                     error: self.output.clone(),
@@ -1631,7 +1975,8 @@ mod tests {
                 ..
             } => {
                 assert_eq!(*content_index, 1);
-                assert_eq!(partial.content.len(), 2);
+                assert!(partial.content.is_empty());
+                assert_eq!(state.output.content.len(), 2);
             }
             _ => unreachable!(),
         }
@@ -1774,6 +2119,7 @@ mod tests {
         };
         let req = build_mistral_request(&model, &ctx, &StreamOptions::default());
         let msgs = req["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 2);
         assert_eq!(msgs[0]["role"], "system");
         assert_eq!(msgs[0]["content"], "Top sys");
         assert_eq!(msgs[1]["role"], "user");
@@ -1781,8 +2127,10 @@ mod tests {
             msgs[1]["content"][0]["image_url"]["url"],
             "data:image/png;base64,AAAA"
         );
-        assert_eq!(msgs[2]["role"], "user");
-        assert_eq!(msgs[2]["content"], "Mid note");
+        assert_eq!(
+            msgs[1]["content"][1],
+            serde_json::json!({ "type": "text", "text": "Mid note" })
+        );
 
         let mut state = MistralStreamState::new(&model);
         let mut events = Vec::new();
@@ -1806,16 +2154,19 @@ mod tests {
             .rfind(|e| matches!(e, AssistantMessageEvent::ToolCallDelta { .. }))
             .expect("ToolCallDelta emitted");
         match delta {
-            AssistantMessageEvent::ToolCallDelta { partial, .. } => match &partial.content[0] {
-                AssistantContentBlock::ToolCall(tc) => {
-                    assert_eq!(
-                        tc.arguments.get("path").and_then(|v| v.as_str()),
-                        Some("Cargo"),
-                        "Mistral ToolCallDelta must parse partial JSON incrementally"
-                    );
+            AssistantMessageEvent::ToolCallDelta { partial, .. } => {
+                assert!(partial.content.is_empty());
+                match &state.output.content[0] {
+                    AssistantContentBlock::ToolCall(tc) => {
+                        assert_eq!(
+                            tc.arguments.get("path").and_then(|v| v.as_str()),
+                            Some("Cargo"),
+                            "Mistral state.output must parse partial JSON incrementally"
+                        );
+                    }
+                    other => panic!("expected ToolCall, got {other:?}"),
                 }
-                other => panic!("expected ToolCall, got {other:?}"),
-            },
+            }
             _ => unreachable!(),
         }
 
@@ -1823,5 +2174,173 @@ mod tests {
         let mut err_events = Vec::new();
         err_state.process_chunk_into("{bad-json", &mut err_events);
         assert_eq!(err_state.output.stop_reason, StopReason::Error);
+    }
+
+    #[test]
+    fn batch2_mistral_missing_index_object_args_is_error_user_merge_and_tool_choice() {
+        let model = Model {
+            id: "mistral-large-latest".to_string(),
+            api: "mistral-conversations".to_string(),
+            provider: "mistral".to_string(),
+            ..Default::default()
+        };
+        let mut state = MistralStreamState::new(&model);
+        let mut events = Vec::new();
+        state.process_chunk_into(
+            &serde_json::json!({
+                "choices": [{
+                    "delta": {
+                        "tool_calls": [
+                            { "id": "call_a", "function": { "name": "read", "arguments": { "path": "a.rs" } } },
+                            { "id": "call_b", "function": { "name": "edit", "arguments": { "path": "b.rs" } } }
+                        ]
+                    }
+                }]
+            })
+            .to_string(),
+            &mut events,
+        );
+        let msg = state.finish_into(&mut events);
+        assert_eq!(msg.tool_calls().len(), 2);
+        assert_eq!(msg.tool_calls()[0].arguments["path"], "a.rs");
+        assert_eq!(msg.tool_calls()[1].arguments["path"], "b.rs");
+
+        let ctx = Context {
+            system_prompt: None,
+            messages: vec![
+                Message::User(UserMessage {
+                    content: UserContent::Text("u1".to_string()),
+                    timestamp: 1,
+                }),
+                Message::User(UserMessage {
+                    content: UserContent::Text("u2".to_string()),
+                    timestamp: 2,
+                }),
+                Message::Assistant(AssistantMessage {
+                    content: vec![AssistantContentBlock::ToolCall(ToolCall {
+                        id: "c1".to_string(),
+                        name: "read".to_string(),
+                        arguments: serde_json::Map::new(),
+                        arguments_error: None,
+                        thought_signature: None,
+                    })],
+                    api: model.api.clone(),
+                    provider: model.provider.clone(),
+                    model: model.id.clone(),
+                    response_id: None,
+                    usage: Usage::default(),
+                    stop_reason: StopReason::ToolUse,
+                    error_message: None,
+                    timestamp: 2,
+                }),
+                Message::ToolResult(ToolResultMessage {
+                    tool_call_id: "c1".to_string(),
+                    tool_name: "read".to_string(),
+                    content: vec![ToolResultContentBlock::Text(TextContent {
+                        text: "not found".to_string(),
+                        text_signature: None,
+                    })],
+                    details: None,
+                    is_error: true,
+                    timestamp: 3,
+                    duration_ms: None,
+                    usage: None,
+                }),
+            ],
+            tools: Some(vec![ToolDefinition {
+                name: "read".to_string(),
+                description: "read".to_string(),
+                parameters: serde_json::json!({"type": "object"}),
+            }]),
+        };
+        let req = build_mistral_request(
+            &model,
+            &ctx,
+            &StreamOptions {
+                tool_choice: Some(ToolChoice::None),
+                ..Default::default()
+            },
+        );
+        assert_eq!(req["tool_choice"], "none");
+        assert_eq!(req["messages"][0]["role"], "user");
+        assert_eq!(req["messages"][0]["content"], "u1\n\nu2");
+        assert_eq!(req["messages"][2]["content"], "Error: not found");
+
+        // ToolChoice::Required maps to "any" and non-Magistral Off emits reasoning_effort: "none"
+        let mut custom = model.clone();
+        custom.id = "mistral-large-2512".to_string();
+        custom.reasoning = true;
+        let req_any = build_mistral_request(
+            &custom,
+            &ctx,
+            &StreamOptions {
+                tool_choice: Some(ToolChoice::Required),
+                reasoning: Some(ThinkingLevel::Off),
+                ..Default::default()
+            },
+        );
+        assert_eq!(req_any["tool_choice"], "any");
+        assert_eq!(req_any["reasoning_effort"], "none");
+        assert!(req_any.get("prompt_mode").is_none());
+
+        // Magistral keeps prompt_mode when reasoning option is None
+        let mut mag_model = model.clone();
+        mag_model.id = "magistral-medium-latest".to_string();
+        mag_model.reasoning = true;
+        let req_mag = build_mistral_request(&mag_model, &ctx, &StreamOptions::default());
+        assert_eq!(req_mag["prompt_mode"], "reasoning");
+
+        // Synthetic orphan ToolResult "No result provided" keeps exact text without "Error: " prefix
+        let mut no_res_ctx = ctx.clone();
+        no_res_ctx.messages[3] = Message::ToolResult(ToolResultMessage {
+            tool_call_id: "c1".to_string(),
+            tool_name: "read".to_string(),
+            content: vec![ToolResultContentBlock::Text(TextContent {
+                text: "No result provided".to_string(),
+                text_signature: None,
+            })],
+            details: None,
+            is_error: true,
+            timestamp: 3,
+            duration_ms: None,
+            usage: None,
+        });
+        let req_no_res = build_mistral_request(&model, &no_res_ctx, &StreamOptions::default());
+        assert_eq!(req_no_res["messages"][2]["content"], "No result provided");
+
+        // Sequential object-typed arguments replace prior `{}` snapshot instead of concatenating
+        let mut st_obj = MistralStreamState::new(&model);
+        let mut ev_obj = Vec::new();
+        st_obj.process_chunk_into(
+            &serde_json::json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"read","arguments":{}}}]}}]}).to_string(),
+            &mut ev_obj,
+        );
+        st_obj.process_chunk_into(
+            &serde_json::json!({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":{"path":"b.rs"}}}]},"finish_reason":"tool_calls"}]}).to_string(),
+            &mut ev_obj,
+        );
+        let msg_obj = st_obj.finish_into(&mut ev_obj);
+        assert!(msg_obj.tool_calls()[0].arguments_error.is_none());
+        assert_eq!(msg_obj.tool_calls()[0].arguments["path"], "b.rs");
+
+        // Partial usage preserves non-zero counts against trailing zero overwrites & deducts late cached_tokens
+        let mut st_u = MistralStreamState::new(&model);
+        let mut ev_u = Vec::new();
+        st_u.process_chunk_into(
+            &serde_json::json!({"usage":{"prompt_tokens":100,"completion_tokens":25,"total_tokens":125}}).to_string(),
+            &mut ev_u,
+        );
+        st_u.process_chunk_into(
+            &serde_json::json!({"usage":{"prompt_tokens":0,"completion_tokens":0,"total_tokens":0,"prompt_tokens_details":{"cached_tokens":40}}}).to_string(),
+            &mut ev_u,
+        );
+        st_u.process_chunk_into(
+            &serde_json::json!({"usage":{"prompt_tokens":0,"completion_tokens":0,"total_tokens":0,"prompt_tokens_details":{"cached_tokens":0}}}).to_string(),
+            &mut ev_u,
+        );
+        assert_eq!(st_u.output.usage.cache_read, 40);
+        assert_eq!(st_u.output.usage.input, 60);
+        assert_eq!(st_u.output.usage.output, 25);
+        assert_eq!(st_u.output.usage.total_tokens, 125);
     }
 }

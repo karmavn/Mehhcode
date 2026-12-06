@@ -77,14 +77,33 @@ static DEFAULT_HTTP_CLIENT: std::sync::LazyLock<reqwest::Client> =
                 crate::http_safety::SafeDnsResolver::new(crate::http_safety::DnsPolicy::AllowPrivate),
             ))
             .connect_timeout(Duration::from_secs(15))
+            .tcp_nodelay(true)
+            .tcp_keepalive(Some(Duration::from_secs(30)))
+            .pool_idle_timeout(Some(Duration::from_secs(90)))
+            .http2_keep_alive_interval(Some(Duration::from_secs(30)))
+            .http2_keep_alive_while_idle(true)
             .build()
             .expect("failed to build default HTTP client")
     });
 
 /// Returns a shared pooled HTTP client configured with redirects disabled,
-/// connect-time SSRF DNS protection, and a connection timeout.
+/// connect-time SSRF DNS protection, HTTP/2, keep-alives, and a connection timeout.
 pub fn default_http_client() -> reqwest::Client {
     DEFAULT_HTTP_CLIENT.clone()
+}
+
+/// Polls trailing bytes briefly so HTTP/1.1 chunked `0\r\n\r\n` EOF is observed
+/// and the connection can be returned to the idle Keep-Alive pool.
+pub(crate) async fn drain_stream_for_keepalive<S, B, E>(stream: &mut S)
+where
+    S: futures::Stream<Item = Result<B, E>> + Unpin,
+{
+    for _ in 0..2 {
+        match tokio::time::timeout(Duration::from_millis(250), stream.next()).await {
+            Ok(Some(Ok(_))) => continue,
+            _ => break,
+        }
+    }
 }
 
 /// Returns true if an HTTP status code represents a transient error worth retrying.
@@ -203,29 +222,46 @@ pub(crate) fn redact_error_body_with_limit(
 ) -> String {
     static JSON_SECRET: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(
-            r#"(?i)("(?:(?:access|refresh|client|api|auth|session)[_-]?(?:token|secret|key)|token|secret|authorization|password)"\s*:\s*)"(?:[^"\\]|\\.)*(?:"|$)"#,
+            r#"(?i)("(?:(?:access|refresh|id|client|api|auth|session)[_-]?(?:token|secret|key)|token|device_code|secret|authorization|password)"\s*:\s*)"(?:[^"\\]|\\.)*(?:"|$)"#,
         )
         .expect("valid secret-key regex")
+    });
+    static FORM_SECRET: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r#"(?i)((?:^|[&?\s])(?:(?:access|refresh|id|client|api|auth|session)[_-]?(?:token|secret|key)|device_code|password)=)[^&\s"'<>]+"#,
+        )
+        .expect("valid form-secret regex")
     });
     static BEARER_TOKEN: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r"(?i)bearer\s+[A-Za-z0-9._~+/=-]+").expect("valid bearer regex")
     });
     static TOKEN_SHAPED: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(
-            r"(?:\bsk-[A-Za-z0-9_-]{8,}|AIza[0-9A-Za-z_-]{20,}|gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|(?:AKIA|ASIA)[0-9A-Z]{16}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})",
+            r"(?:\bsk-[A-Za-z0-9_-]{8,}|\bxai-[A-Za-z0-9_-]{8,}|\bgsk_[A-Za-z0-9_-]{12,}|\bfw_[A-Za-z0-9_-]{12,}|\bcsk-[A-Za-z0-9_-]{12,}|\bpplx-[A-Za-z0-9_-]{12,}|\bhf_[A-Za-z0-9_-]{12,}|AIza[0-9A-Za-z_-]{20,}|ya29\.[A-Za-z0-9._-]{10,}|gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|(?:AKIA|ASIA)[0-9A-Z]{16}|ABSK[A-Za-z0-9+/=_-]{16,}|bedrock-api-key-[A-Za-z0-9+/=_-]{12,}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})",
         )
         .expect("valid token-shaped regex")
     });
 
-    // Replace exact request secrets first: providers often echo them in free
-    // text fields such as `error_description`, which no key-based regex sees.
+    // Replace exact request secrets (longest first, including JSON-escaped and
+    // percent-encoded forms) before regex/truncation.
     let mut redacted = body.to_string();
-    for secret in secrets {
-        if !secret.is_empty() {
-            redacted = redacted.replace(secret, "[REDACTED]");
+    let mut sorted_secrets: Vec<&str> = secrets.iter().copied().filter(|s| !s.is_empty()).collect();
+    sorted_secrets.sort_unstable_by_key(|a| std::cmp::Reverse(a.len()));
+    for secret in sorted_secrets {
+        redacted = redacted.replace(secret, "[REDACTED]");
+        if let Ok(quoted) = serde_json::to_string(secret) {
+            let escaped = &quoted[1..quoted.len() - 1];
+            if escaped != secret && !escaped.is_empty() {
+                redacted = redacted.replace(escaped, "[REDACTED]");
+            }
+        }
+        let encoded = crate::oauth::percent_encode(secret);
+        if encoded != secret && !encoded.is_empty() {
+            redacted = redacted.replace(&encoded, "[REDACTED]");
         }
     }
     let redacted = JSON_SECRET.replace_all(&redacted, r#"$1"[REDACTED]""#);
+    let redacted = FORM_SECRET.replace_all(&redacted, "${1}[REDACTED]");
     let redacted = BEARER_TOKEN.replace_all(&redacted, "Bearer [REDACTED]");
     let redacted = TOKEN_SHAPED.replace_all(&redacted, "[REDACTED]");
     // Truncate last: cutting first can remove the closing quote a regex needs,
@@ -276,6 +312,32 @@ pub(crate) fn collect_header_secrets(
     }
 }
 
+fn is_retryable_transport_message(src_lower: &str) -> bool {
+    if src_lower.contains("tls")
+        || src_lower.contains("certificate")
+        || src_lower.contains("blocked ")
+        || src_lower.contains("invalid url")
+        || src_lower.contains("decode")
+    {
+        return false;
+    }
+    src_lower.contains("connection reset")
+        || src_lower.contains("connection aborted")
+        || src_lower.contains("broken pipe")
+        || src_lower.contains("unexpected eof")
+        || src_lower.contains("incomplete message")
+        || src_lower.contains("connection closed before message completed")
+        || src_lower.contains("goaway")
+        || src_lower.contains("refused_stream")
+        || src_lower.contains("stream reset")
+        || src_lower.contains("refused stream")
+        || src_lower.contains("stream error received: unexpected internal error")
+        || src_lower.contains("connection error received: unexpected internal error")
+        || src_lower.contains("stream error received: stream no longer needed")
+        || src_lower.contains("connection error received: not a result of an error")
+        || src_lower.contains("connection error received: detected excessive load")
+}
+
 fn is_retryable_transport_error(err: &reqwest::Error) -> bool {
     if err.is_builder() {
         return false;
@@ -306,13 +368,7 @@ fn is_retryable_transport_error(err: &reqwest::Error) -> bool {
                 return true;
             }
         }
-        if src_lower.contains("connection reset")
-            || src_lower.contains("connection aborted")
-            || src_lower.contains("broken pipe")
-            || src_lower.contains("unexpected eof")
-            || src_lower.contains("incomplete message")
-            || src_lower.contains("connection closed before message completed")
-        {
+        if is_retryable_transport_message(&src_lower) {
             return true;
         }
         source = cur.source();
@@ -397,7 +453,25 @@ where
                 if is_retryable_status(status) && attempt < policy.max_retries {
                     let delay = parse_retry_after(resp.headers())
                         .unwrap_or_else(|| policy.backoff_for_attempt(attempt));
-                    drop(resp);
+                    if status == StatusCode::TOO_MANY_REQUESTS {
+                        let raw_body = tokio::select! {
+                            _ = cancel.cancelled() => return Err(RetryFailure::Cancelled),
+                            text = read_error_body_bytes_capped(resp) => text,
+                        };
+                        let lower = raw_body.to_ascii_lowercase();
+                        if lower.contains("insufficient_quota")
+                            || lower.contains("billing_hard_limit_reached")
+                        {
+                            let body = redact_error_body_with_limit(
+                                &raw_body,
+                                secrets,
+                                MAX_ERROR_BODY_CHARS,
+                            );
+                            return Err(RetryFailure::HttpStatus { status, body });
+                        }
+                    } else {
+                        drop(resp);
+                    }
                     attempt += 1;
                     tokio::select! {
                         _ = cancel.cancelled() => return Err(RetryFailure::Cancelled),
@@ -950,6 +1024,22 @@ mod tests {
         assert!(!redacted.contains("sk-proj-99999"));
         assert!(redacted.contains("task-runner"));
 
+        for tok in [
+            "xai-test12345678",
+            "gsk_test1234567890",
+            "hf_test1234567890",
+            "ABSKTestBedrockToken123456",
+            "bedrock-api-key-test12345678",
+            "fw_test1234567890",
+            "csk-test1234567890",
+            "pplx-test1234567890",
+        ] {
+            let line = format!("Upstream failed with key {tok}");
+            let red = redact_error_body_with_limit(&line, &[], 4096);
+            assert!(!red.contains(tok), "leaked token prefix in {red}");
+            assert!(red.contains("[REDACTED]"));
+        }
+
         let mut hdrs = std::collections::HashMap::new();
         hdrs.insert("X-Custom-Auth".to_string(), "Bearer opaque-secret-value".to_string());
         hdrs.insert("User-Agent".to_string(), "mehh/0.1".to_string());
@@ -1014,5 +1104,74 @@ mod tests {
         .expect("transient EOF/reset on retryable GET should succeed on attempt 2");
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(hits.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn redact_extended_patterns_and_429_insufficient_quota_not_retried() {
+        let raw = r#"{"id_token":"opaque-id","device_code":"dev-123"} access_token=form-at&refresh_token=form-rt ya29.googleOAuthToken123"#;
+        let out = redact_error_body_with_limit(raw, &["abc", "abcdef"], 4096);
+        assert!(!out.contains("opaque-id"), "{out}");
+        assert!(!out.contains("dev-123"), "{out}");
+        assert!(!out.contains("form-at"), "{out}");
+        assert!(!out.contains("form-rt"), "{out}");
+        assert!(!out.contains("ya29.googleOAuthToken123"), "{out}");
+
+        let nested = redact_error_body_with_limit("prefix abcdef suffix", &["abc", "abcdef"], 4096);
+        assert_eq!(nested, "prefix [REDACTED] suffix");
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = Arc::clone(&hits);
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                hits_bg.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 512];
+                let _ = sock.read(&mut buf).await;
+                let body = r#"{"error":{"code":"insufficient_quota"}}"#;
+                let resp = format!(
+                    "HTTP/1.1 429 Too Many Requests\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        let client = reqwest::Client::new();
+        let url = format!("http://{addr}/");
+        let policy = RetryPolicy {
+            max_retries: 3,
+            initial_backoff: Duration::from_millis(5),
+            max_backoff: Duration::from_millis(10),
+        };
+        let err = send_with_retry_with_secrets(
+            || client.get(&url),
+            &policy,
+            &CancellationToken::new(),
+            &[],
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            RetryFailure::HttpStatus {
+                status: StatusCode::TOO_MANY_REQUESTS,
+                ..
+            }
+        ));
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "permanent quota 429 must not retry");
+
+        assert!(is_retryable_transport_message(
+            "stream error received: refused stream before processing any application logic"
+        ));
+        assert!(is_retryable_transport_message(
+            "connection error received: not a result of an error"
+        ));
+        assert!(is_retryable_transport_message(
+            "stream error received: unexpected internal error encountered"
+        ));
+        assert!(!is_retryable_transport_message(
+            "tls handshake failed: certificate verify failed"
+        ));
     }
 }

@@ -466,10 +466,27 @@ impl Agent {
                     AgentEvent::ToolExecutionEnd { tool_call_id, .. } => {
                         st.pending_tool_calls.remove(tool_call_id);
                     }
-                    AgentEvent::TurnEnd { message, .. } => {
-                        if let mehh_ai::StopReason::Error = message.stop_reason {
-                            st.error_message = message.error_message.clone();
-                        }
+                    AgentEvent::TurnEnd { message, .. }
+                        if message.stop_reason.is_error_like() =>
+                    {
+                        let fallback = match message.stop_reason {
+                            mehh_ai::StopReason::ContextExceeded => {
+                                "Model context window exceeded"
+                            }
+                            mehh_ai::StopReason::Refusal => {
+                                "Request refused by model safety policy"
+                            }
+                            _ => "Provider stream error",
+                        };
+                        st.error_message = Some(
+                            message
+                                .error_message
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or(fallback)
+                                .to_string(),
+                        );
                     }
                     _ => {}
                 }

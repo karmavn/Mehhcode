@@ -106,7 +106,13 @@ impl LlmProvider for FauxProvider {
         let message = match response_opt {
             Some(FauxResponse::Message(msg)) => msg,
             Some(FauxResponse::Handler(h)) => h(model, context, options),
-            None => faux_assistant_message("faux default response"),
+            None => {
+                let mut msg = faux_assistant_message("faux default response");
+                msg.api = model.api.clone();
+                msg.provider = model.provider.clone();
+                msg.model = model.id.clone();
+                msg
+            }
         };
 
         let mut partial = AssistantMessage {
@@ -143,7 +149,7 @@ impl LlmProvider for FauxProvider {
                     events.push(AssistantMessageEvent::TextDelta {
                         content_index: index,
                         delta: t.text.clone(),
-                        partial: partial.clone(),
+                        partial: partial.metadata_clone(),
                     });
                     events.push(AssistantMessageEvent::TextEnd {
                         content_index: index,
@@ -169,7 +175,7 @@ impl LlmProvider for FauxProvider {
                     events.push(AssistantMessageEvent::ThinkingDelta {
                         content_index: index,
                         delta: th.thinking.clone(),
-                        partial: partial.clone(),
+                        partial: partial.metadata_clone(),
                     });
                     events.push(AssistantMessageEvent::ThinkingEnd {
                         content_index: index,
@@ -197,7 +203,7 @@ impl LlmProvider for FauxProvider {
                     events.push(AssistantMessageEvent::ToolCallDelta {
                         content_index: index,
                         delta,
-                        partial: partial.clone(),
+                        partial: partial.metadata_clone(),
                     });
                     events.push(AssistantMessageEvent::ToolCallEnd {
                         content_index: index,
@@ -208,7 +214,7 @@ impl LlmProvider for FauxProvider {
             }
         }
 
-        if message.stop_reason == StopReason::Error || message.stop_reason == StopReason::Aborted {
+        if message.stop_reason.is_terminal_failure() {
             events.push(AssistantMessageEvent::Error {
                 reason: message.stop_reason,
                 error: message,
@@ -222,19 +228,32 @@ impl LlmProvider for FauxProvider {
 
         let mut iter = events.into_iter();
         while let Some(ev) = iter.next() {
+            if cancel.is_cancelled() {
+                break;
+            }
             if let Err(err) = sender.try_push(ev) {
                 if let tokio::sync::mpsc::error::TrySendError::Full(unsent) = *err {
                     let mut rest = Vec::with_capacity(iter.len() + 1);
                     rest.push(unsent);
                     rest.extend(iter);
+                    let cancel_bg = cancel.clone();
                     if let Ok(handle) = tokio::runtime::Handle::try_current() {
                         handle.spawn(async move {
-                            let _ = sender.send_batch(rest).await;
+                            for pending in rest {
+                                tokio::select! {
+                                    _ = cancel_bg.cancelled() => break,
+                                    sent = sender.send(pending) => {
+                                        if !sent {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
                         });
                     } else {
                         std::thread::spawn(move || {
                             for pending in rest {
-                                if !sender.blocking_send(pending) {
+                                if cancel_bg.is_cancelled() || !sender.blocking_send(pending) {
                                     break;
                                 }
                             }

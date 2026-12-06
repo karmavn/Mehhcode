@@ -15,21 +15,25 @@ pub mod violation;
 
 #[cfg(unix)]
 pub use bridge::run_linux_uds_bridge;
-pub use bridge::SANDBOX_BRIDGE_FLAG;
-pub use net_proxy::{default_public_ip_allowed, IpValidator, ProxyPolicy, SandboxNetworkProxy};
+pub use bridge::{register_sandbox_bridge_exe, resolved_bridge_exe, SANDBOX_BRIDGE_FLAG};
+pub use net_proxy::{
+    default_public_ip_allowed, select_allowlist_proxy_transport_for_os, AllowlistProxyTransport,
+    IpValidator, ProxyPolicy, SandboxNetworkProxy,
+};
 pub use policy::{
-    domain_matches_pattern, intersect_domain_allowlists, normalize_domain_pattern, NetworkMode,
-    SandboxBackendPreference, SandboxConfig, SandboxPolicy, SandboxStatus,
+    domain_is_allowed, domain_matches_pattern, intersect_domain_allowlists,
+    normalize_domain_pattern, NetworkMode, SandboxBackendPreference, SandboxConfig, SandboxPolicy,
+    SandboxStatus,
 };
 pub use prepare::{
-    build_sandbox_plan, build_sandbox_plan_for_os, is_secret_env_key, probe_status_for_config,
-    probe_status_for_sandbox_config, PreparedSandbox, ProxyPlanArgs, SandboxError,
-    SandboxInvocation, SandboxPlan,
+    build_sandbox_plan, build_sandbox_plan_for_os, is_secret_env_entry, is_secret_env_key,
+    probe_status_for_config, probe_status_for_sandbox_config, PreparedSandbox, ProxyPlanArgs,
+    SandboxCleanupGuard, SandboxError, SandboxInvocation, SandboxPlan,
 };
 pub use redact::{redact_secrets, RedactionSummary};
 pub use violation::{
     classify_violation, detect_violation, BlockedNetworkAttempt, SandboxViolation, ViolationKind,
-    STATUS_DLL_INIT_FAILED,
+    STATUS_ACCESS_DENIED, STATUS_DLL_INIT_FAILED,
 };
 
 /// Apply the plan to a command. Never silently drops restrictions: if no
@@ -41,11 +45,13 @@ pub fn wrap(
     args: &[String],
 ) -> Result<SandboxInvocation, SandboxError> {
     if plan.policy == SandboxPolicy::DangerFullAccess {
-        return Ok(SandboxInvocation {
-            program: program.to_string(),
-            args: args.to_vec(),
-            status: SandboxStatus::degraded("DangerFullAccess: sandbox disabled by user"),
-        });
+        return Ok(SandboxInvocation::new(
+            program.to_string(),
+            args.to_vec(),
+            plan.extra_env.clone(),
+            plan.cwd.clone(),
+            SandboxStatus::degraded("DangerFullAccess: sandbox disabled by user"),
+        ));
     }
     if plan.backend == SandboxBackendPreference::None {
         if plan.strict {
@@ -53,47 +59,54 @@ pub fn wrap(
                 "strict sandbox mode requested, but sandbox backend is set to none",
             ));
         }
-        return Ok(SandboxInvocation {
-            program: program.to_string(),
-            args: args.to_vec(),
-            status: SandboxStatus::degraded("sandbox backend disabled by configuration"),
-        });
+        return Ok(SandboxInvocation::new(
+            program.to_string(),
+            args.to_vec(),
+            plan.extra_env.clone(),
+            plan.cwd.clone(),
+            SandboxStatus::degraded("sandbox backend disabled by configuration"),
+        ));
     }
 
     let eff_net = plan.effective_network_mode();
+    #[cfg(target_os = "linux")]
+    let bwrap_path = backend::bwrap::find_usable_bwrap().ok();
     if eff_net == NetworkMode::Allowlist {
         #[cfg(target_os = "linux")]
-        if plan.proxy_uds_path.is_none() || plan.bridge_exe.is_none() {
+        if bwrap_path.is_some() && (plan.proxy_uds_path.is_none() || plan.bridge_exe.is_none()) {
             return Err(SandboxError::proxy_failed(
                 "allowlist network requires host proxy UDS socket and bridge binary on Linux",
             ));
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(not(target_os = "linux"))]
         if plan.proxy_port.is_none() {
             return Err(SandboxError::proxy_failed(
-                "allowlist network requires host loopback proxy port on macOS",
+                "allowlist network requires host loopback proxy port",
             ));
         }
     }
 
-    #[cfg_attr(
-        not(any(target_os = "linux", target_os = "macos")),
-        allow(unused_variables)
-    )]
     let prepared = plan.prepare()?;
+    #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+    let mut extra_env = plan.extra_env.clone();
+    let effective_cwd = prepared.cwd().to_path_buf();
     #[cfg(target_os = "linux")]
-    let wrapper: Option<(String, Vec<String>)> = backend::bwrap::linux_wrapper(plan, &prepared);
+    let wrapper: Option<(String, Vec<String>)> = bwrap_path
+        .as_deref()
+        .map(|bwrap| backend::bwrap::linux_wrapper_with_bwrap(bwrap, plan, &prepared));
     #[cfg(not(target_os = "linux"))]
     let wrapper: Option<(String, Vec<String>)> = None;
 
     if let Some((wrapper_program, mut prefix)) = wrapper {
         prefix.push(program.to_string());
         prefix.extend(args.iter().cloned());
-        return Ok(SandboxInvocation {
-            program: wrapper_program,
-            args: prefix,
-            status: SandboxStatus::active("bwrap user namespaces + capability drop"),
-        });
+        return Ok(SandboxInvocation::new(
+            wrapper_program,
+            prefix,
+            extra_env,
+            effective_cwd,
+            SandboxStatus::active("bwrap user namespaces + capability drop"),
+        ));
     }
 
     #[cfg(target_os = "macos")]
@@ -101,29 +114,65 @@ pub fn wrap(
         use std::io::Write;
         use std::os::unix::fs::OpenOptionsExt;
 
-        let profile = backend::seatbelt::seatbelt_profile(plan, &prepared);
-        let path = backend::seatbelt::seatbelt_profile_path();
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&path)
-            .map_err(|e| SandboxError::new(format!("cannot create sandbox profile: {e}")))?;
+        let mut owned_tmpdir = None;
+        let mut local_plan = plan.clone();
+        if backend::cwd_access(plan.policy) == backend::CwdAccess::Writable {
+            let tmpdir = match &local_plan.sandbox_tmpdir {
+                Some(existing) => existing.clone(),
+                None => {
+                    let created = backend::seatbelt::create_private_seatbelt_tmpdir()?;
+                    owned_tmpdir = Some(created.clone());
+                    local_plan.sandbox_tmpdir = Some(created.clone());
+                    created
+                }
+            };
+            let tmp_str = tmpdir.to_string_lossy().into_owned();
+            if let Some((_, existing_val)) = extra_env.iter_mut().find(|(k, _)| k == "TMPDIR") {
+                *existing_val = tmp_str;
+            } else {
+                extra_env.push(("TMPDIR".to_string(), tmp_str));
+            }
+        }
+
+        let profile = backend::seatbelt::seatbelt_profile(&local_plan, &prepared);
+        let mut chosen = None;
+        for _ in 0..8 {
+            let candidate = backend::seatbelt::seatbelt_profile_path();
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&candidate)
+            {
+                Ok(file) => {
+                    chosen = Some((candidate, file));
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => {
+                    if let Some(dir) = owned_tmpdir {
+                        let _ = std::fs::remove_dir_all(dir);
+                    }
+                    return Err(SandboxError::new(format!(
+                        "cannot create sandbox profile: {e}"
+                    )));
+                }
+            }
+        }
+        let Some((path, mut file)) = chosen else {
+            if let Some(dir) = owned_tmpdir {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+            return Err(SandboxError::new(
+                "exhausted unique paths creating sandbox profile",
+            ));
+        };
         if let Err(e) = file.write_all(profile.as_bytes()) {
             let _ = std::fs::remove_file(&path);
+            if let Some(dir) = owned_tmpdir {
+                let _ = std::fs::remove_dir_all(dir);
+            }
             return Err(SandboxError::new(format!("cannot write sandbox profile: {e}")));
-        }
-        {
-            // The caller spawns after wrap() returns, so profiles stay guarded
-            // for a short grace period instead of being deleted too early.
-            let now = std::time::Instant::now();
-            let mut guards = backend::seatbelt::PROFILE_GUARDS
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            guards.retain(|(created, _)| {
-                now.duration_since(*created) < backend::seatbelt::PROFILE_RETAIN
-            });
-            guards.push((now, backend::seatbelt::ProfileGuard(path.clone())));
         }
         {
             use std::sync::atomic::{AtomicU64, Ordering};
@@ -137,12 +186,21 @@ pub fn wrap(
                     .compare_exchange(prev, now_secs, Ordering::Relaxed, Ordering::Relaxed)
                     .is_ok()
             {
-                backend::seatbelt::prune_stale_seatbelt_profiles(
-                    &std::env::temp_dir(),
-                    backend::seatbelt::PROFILE_STALE_AGE,
-                );
+                let tmp_dir = std::env::temp_dir();
+                let _ = std::thread::Builder::new()
+                    .name("mehh-sbp-prune".to_string())
+                    .spawn(move || {
+                        backend::seatbelt::prune_stale_seatbelt_profiles(
+                            &tmp_dir,
+                            backend::seatbelt::PROFILE_STALE_AGE,
+                        );
+                    });
             }
         }
+        let guard = SandboxCleanupGuard::new(
+            vec![path.clone()],
+            owned_tmpdir.into_iter().collect(),
+        );
         let mut seatbelt = vec![
             "-f".to_string(),
             path.to_string_lossy().into_owned(),
@@ -150,23 +208,42 @@ pub fn wrap(
         ];
         seatbelt.push(program.to_string());
         seatbelt.extend(args.iter().cloned());
-        return Ok(SandboxInvocation {
-            program: "/usr/bin/sandbox-exec".to_string(),
-            args: seatbelt,
-            status: SandboxStatus::active("Seatbelt sandbox-exec profile"),
-        });
+        return Ok(SandboxInvocation::new(
+            "/usr/bin/sandbox-exec".to_string(),
+            seatbelt,
+            extra_env,
+            effective_cwd,
+            SandboxStatus::active("Seatbelt sandbox-exec profile"),
+        )
+        .with_cleanup_guard(guard));
     }
 
-    if plan.strict {
-        return Err(SandboxError::strict_unavailable(
-            "strict sandbox mode requested, but no full OS sandbox wrapper is available on this platform",
+    if plan.strict || plan.backend == SandboxBackendPreference::Native {
+        let msg = if plan.backend == SandboxBackendPreference::Native {
+            "native OS sandbox backend requested, but no full OS sandbox wrapper is available on this platform"
+        } else {
+            "strict sandbox mode requested, but no full OS sandbox wrapper is available on this platform"
+        };
+        return Err(SandboxError::strict_unavailable(msg));
+    }
+    #[cfg(target_os = "linux")]
+    if eff_net == NetworkMode::Allowlist && plan.proxy_port.is_none() {
+        return Err(SandboxError::proxy_failed(
+            "allowlist network without bwrap requires host loopback proxy port",
         ));
     }
-    Ok(SandboxInvocation {
-        program: program.to_string(),
-        args: args.to_vec(),
-        status: SandboxStatus::degraded("no OS sandbox backend available"),
-    })
+    let degraded_reason = if cfg!(windows) {
+        "Windows sandbox requires backend::windows::spawn_windows_sandboxed (no argv wrapper available)"
+    } else {
+        "no OS sandbox backend available"
+    };
+    Ok(SandboxInvocation::new(
+        program.to_string(),
+        args.to_vec(),
+        extra_env,
+        effective_cwd,
+        SandboxStatus::degraded(degraded_reason),
+    ))
 }
 
 #[cfg(test)]
@@ -397,23 +474,32 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("sandbox-ro-seatbelt-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let ro_plan = SandboxPlan::new(SandboxPolicy::ReadOnly, dir.clone());
-        let rw_plan = SandboxPlan::new(SandboxPolicy::WorkspaceWrite, dir.clone());
+        let mut rw_plan = SandboxPlan::new(SandboxPolicy::WorkspaceWrite, dir.clone());
+        let private_tmp = dir.join("sb_private_tmp");
+        rw_plan.sandbox_tmpdir = Some(private_tmp.clone());
         let ro_prepared = ro_plan.prepare().unwrap();
         let rw_prepared = rw_plan.prepare().unwrap();
         let ro_profile = seatbelt_profile(&ro_plan, &ro_prepared);
         let rw_profile = seatbelt_profile(&rw_plan, &rw_prepared);
 
         let cwd_s = escape_sbpl_string(&ro_prepared.cwd().to_string_lossy());
+        let tmp_s = escape_sbpl_string(&private_tmp.to_string_lossy());
         assert!(
             !ro_profile.contains("(allow file-write* (subpath"),
             "ReadOnly Seatbelt must not allow writing cwd or /private/tmp: {ro_profile}"
+        );
+        assert!(
+            !ro_profile.contains("(subpath \"/private/tmp\")"),
+            "Seatbelt must not expose global /private/tmp: {ro_profile}"
         );
         assert!(
             ro_profile.contains("(allow file-write* (literal \"/dev/null\") (literal \"/dev/zero\"))"),
             "Seatbelt must allow writing /dev/null and /dev/zero: {ro_profile}"
         );
         assert!(
-            rw_profile.contains(&format!("(allow file-write* (subpath \"{cwd_s}\") (subpath \"/private/tmp\"))")),
+            rw_profile.contains(&format!("(allow file-write* (subpath \"{cwd_s}\"))"))
+                && rw_profile.contains(&format!("(allow file-write* (subpath \"{tmp_s}\"))"))
+                && !rw_profile.contains("(subpath \"/private/tmp\")"),
             "{rw_profile}"
         );
         assert!(
@@ -487,6 +573,11 @@ mod tests {
         assert!(
             args.windows(2).any(|w| w == ["--proc", "/proc"]),
             "bwrap must mount fresh /proc: {args:?}"
+        );
+        assert!(
+            args.windows(4)
+                .any(|w| w == ["--size", "536870912", "--tmpfs", "/tmp"]),
+            "bwrap WorkspaceWrite must bound /tmp with --size: {args:?}"
         );
         assert!(
             args.windows(2).any(|w| w == ["--tmpfs", "/tmp"]),
@@ -590,16 +681,10 @@ mod tests {
             ro_prep.deny_read_paths()
         );
 
-        let rw_prep = SandboxPlan::new(SandboxPolicy::WorkspaceWrite, cwd)
-            .prepare()
-            .expect("WorkspaceWrite must prepare cleanly with symlinked .env and .agents");
+        let rw_plan = SandboxPlan::new(SandboxPolicy::WorkspaceWrite, cwd);
         assert!(
-            rw_prep
-                .deny_read_paths()
-                .iter()
-                .any(|p| p.ends_with("shared.env")),
-            "resolved shared.env target must remain in WorkspaceWrite deny_read_paths: {:?}",
-            rw_prep.deny_read_paths()
+            rw_plan.prepare().is_err(),
+            "symlinked .agents inside writable cwd pointing outside must be rejected in WorkspaceWrite"
         );
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -1123,9 +1208,11 @@ mod tests {
         let allow_proxy = SandboxNetworkProxy::start_tcp(ProxyPolicy {
             mode: NetworkMode::Allowlist,
             allowed_domains: vec!["localhost".to_string()],
+            allowed_connect_ports: vec![443, upstream_port],
             allow_private_ips: true,
             ip_validator: None,
             max_concurrent_conns: 8,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -1166,9 +1253,11 @@ mod tests {
         let ssrf_proxy = SandboxNetworkProxy::start_tcp(ProxyPolicy {
             mode: NetworkMode::Allowlist,
             allowed_domains: vec!["localhost".to_string()],
+            allowed_connect_ports: vec![443, upstream_port],
             allow_private_ips: false,
             ip_validator: None,
             max_concurrent_conns: 8,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -1440,6 +1529,7 @@ mod tests {
             allow_private_ips: false,
             ip_validator: None,
             max_concurrent_conns: 4,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -1677,9 +1767,11 @@ mod tests {
         let proxy = SandboxNetworkProxy::start_tcp(ProxyPolicy {
             mode: NetworkMode::Allowlist,
             allowed_domains: vec!["localhost".to_string()],
+            allowed_connect_ports: vec![443, upstream_port],
             allow_private_ips: true,
             ip_validator: None,
             max_concurrent_conns: 4,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -1763,5 +1855,802 @@ mod tests {
         let _ = child.kill().await;
         let _ = child.wait().await;
         assert!(still_alive, "disarm() must clear KILL_ON_JOB_CLOSE so live child stays alive, got status: {status:?}");
+    }
+
+    #[test]
+    fn sandbox_find_env_files_exempts_public_templates_and_keeps_secrets_masked() {
+        let root = std::env::temp_dir().join(format!("sandbox_env_tpl_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for rel in [
+            ".env",
+            ".env.local",
+            ".env.production",
+            ".env.example",
+            ".env.sample",
+            ".env.template",
+            ".env.example.local",
+        ] {
+            let p = root.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, b"KEY=1").unwrap();
+        }
+
+        let found = find_env_files(&root);
+        let rels: Vec<String> = found
+            .iter()
+            .map(|p| {
+                p.strip_prefix(&root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            })
+            .collect();
+
+        for masked in [".env", ".env.local", ".env.production", ".env.example.local"] {
+            assert!(
+                rels.iter().any(|r| r == masked),
+                "expected secret env file {masked} to be masked, got {rels:?}"
+            );
+        }
+        for template in [".env.example", ".env.sample", ".env.template"] {
+            assert!(
+                !rels.iter().any(|r| r == template),
+                "public template {template} must not be masked by /dev/null: {rels:?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn build_sandbox_plan_does_not_inherit_unregistered_current_exe_as_bridge() {
+        let cfg = SandboxConfig {
+            policy: SandboxPolicy::ReadOnly,
+            network: NetworkMode::Allowlist,
+            allowed_domains: vec!["example.com".to_string()],
+            ..Default::default()
+        };
+        let proxy = ProxyPlanArgs {
+            uds_path: Some(PathBuf::from("/tmp/mehh-proxy.sock")),
+            ..Default::default()
+        };
+        let plan = build_sandbox_plan_for_os(
+            &cfg,
+            std::path::Path::new("/work/repo"),
+            proxy,
+            false,
+            true,
+        );
+        assert!(
+            plan.bridge_exe.is_none(),
+            "test runner / embedder without registered bridge must not inherit current_exe(): {:?}",
+            plan.bridge_exe
+        );
+    }
+
+    #[test]
+    fn select_allowlist_proxy_transport_for_os_covers_linux_degraded_and_missing_bridge() {
+        let mut cfg = SandboxConfig {
+            policy: SandboxPolicy::WorkspaceWrite,
+            network: NetworkMode::Allowlist,
+            ..Default::default()
+        };
+        assert_eq!(
+            select_allowlist_proxy_transport_for_os(&cfg, false, false, false),
+            AllowlistProxyTransport::LoopbackTcp
+        );
+        assert_eq!(
+            select_allowlist_proxy_transport_for_os(&cfg, true, false, true),
+            AllowlistProxyTransport::LoopbackTcp
+        );
+        assert_eq!(
+            select_allowlist_proxy_transport_for_os(&cfg, true, true, true),
+            AllowlistProxyTransport::LinuxUdsBridge
+        );
+        assert_eq!(
+            select_allowlist_proxy_transport_for_os(&cfg, true, true, false),
+            AllowlistProxyTransport::FailClosedMissingBridge
+        );
+        cfg.backend = SandboxBackendPreference::None;
+        assert_eq!(
+            select_allowlist_proxy_transport_for_os(&cfg, true, true, true),
+            AllowlistProxyTransport::LoopbackTcp
+        );
+
+        let dir = std::env::temp_dir().join(format!("sandbox_bridge_val_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let real_bin = dir.join("mehh");
+        std::fs::write(&real_bin, b"bin").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&real_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let canon_bin = real_bin.canonicalize().unwrap();
+        assert_eq!(
+            crate::bridge::validate_bridge_exe_path(&real_bin).as_deref(),
+            Some(canon_bin.as_path())
+        );
+        assert!(
+            crate::bridge::validate_bridge_exe_path(std::path::Path::new("./mehh")).is_none(),
+            "relative bridge exe paths must be rejected"
+        );
+        assert!(crate::bridge::validate_bridge_exe_path(&dir.join("missing")).is_none());
+        assert!(
+            crate::bridge::validate_bridge_exe_path(std::path::Path::new(
+                "/usr/local/bin/mehh (deleted)"
+            ))
+            .is_none()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn seatbelt_toolchain_paths_canonicalize_symlinked_home() {
+        let root = std::env::temp_dir().join(format!("sandbox_sb_home_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let real_home = root.join("real_home");
+        std::fs::create_dir_all(real_home.join(".cargo")).unwrap();
+        let link_home = root.join("link_home");
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&real_home, &link_home).is_ok();
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_dir(&real_home, &link_home).is_ok();
+
+        if linked {
+            let paths = backend::seatbelt::resolve_seatbelt_home_toolchain_paths(&link_home);
+            let expected_cargo = real_home.join(".cargo").canonicalize().unwrap();
+            assert_eq!(paths[0], expected_cargo);
+            let expected_rustup = real_home.canonicalize().unwrap().join(".rustup");
+            assert_eq!(paths[1], expected_rustup);
+        } else {
+            let paths = backend::seatbelt::resolve_seatbelt_home_toolchain_paths(&real_home);
+            assert!(paths[0].ends_with(".cargo"));
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn unit1_review_fixes_seatbelt_policy_prepare_bwrap() {
+        // 1. Seatbelt home toolchain paths must NOT expose whole ~/Library, only narrow subpaths.
+        let fake_home = std::env::temp_dir().join(format!("sandbox_u1_home_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&fake_home);
+        std::fs::create_dir_all(fake_home.join("Library").join("Keychains")).unwrap();
+        let sb_home_paths = backend::seatbelt::resolve_seatbelt_home_toolchain_paths(&fake_home);
+        assert!(
+            !sb_home_paths.iter().any(|p| p.ends_with("Library")),
+            "Seatbelt must not expose whole ~/Library: {sb_home_paths:?}"
+        );
+        for required_suffix in ["Library/Developer", "Library/Python", "Library/Caches/pip"] {
+            assert!(
+                sb_home_paths.iter().any(|p| {
+                    p.to_string_lossy()
+                        .replace('\\', "/")
+                        .ends_with(required_suffix)
+                }),
+                "Seatbelt missing {required_suffix} in {sb_home_paths:?}"
+            );
+        }
+
+        // 2. Seatbelt DNS mach-lookup only in NetworkMode::Full; ancestor unlink deny protects nested .env.
+        let ws_dir = fake_home.join("ws");
+        let nested_env = ws_dir.join("apps").join("web").join(".env");
+        std::fs::create_dir_all(nested_env.parent().unwrap()).unwrap();
+        std::fs::write(&nested_env, b"API_KEY=secret12345\n").unwrap();
+
+        let mut ro_off = SandboxPlan::new(SandboxPolicy::ReadOnly, ws_dir.clone());
+        ro_off.network_mode = NetworkMode::Off;
+        let ro_prep = ro_off.prepare().unwrap();
+        let ro_off_profile = backend::seatbelt::seatbelt_profile(&ro_off, &ro_prep);
+        assert!(
+            !ro_off_profile.contains("com.apple.mDNSResponder"),
+            "NetworkMode::Off must not expose mDNSResponder: {ro_off_profile}"
+        );
+
+        let mut ws_allow = SandboxPlan::new(SandboxPolicy::WorkspaceWrite, ws_dir.clone());
+        ws_allow.network_mode = NetworkMode::Allowlist;
+        ws_allow.proxy_port = Some(18080);
+        let ws_prep = ws_allow.prepare().unwrap();
+        let ws_allow_profile = backend::seatbelt::seatbelt_profile(&ws_allow, &ws_prep);
+        assert!(
+            !ws_allow_profile.contains("com.apple.mDNSResponder"),
+            "NetworkMode::Allowlist must not expose mDNSResponder: {ws_allow_profile}"
+        );
+        assert!(
+            !ws_allow_profile.contains("com.apple.SystemConfiguration.DNSConfiguration"),
+            "NetworkMode::Allowlist must not expose DNSConfiguration: {ws_allow_profile}"
+        );
+        let apps_s = backend::seatbelt::escape_sbpl_string(&ws_prep.cwd().join("apps").to_string_lossy());
+        let web_s = backend::seatbelt::escape_sbpl_string(
+            &ws_prep.cwd().join("apps").join("web").to_string_lossy(),
+        );
+        assert!(
+            ws_allow_profile.contains(&format!("(deny file-write-unlink (literal \"{apps_s}\"))")),
+            "Seatbelt missing ancestor unlink deny for apps: {ws_allow_profile}"
+        );
+        assert!(
+            ws_allow_profile.contains(&format!("(deny file-write-unlink (literal \"{web_s}\"))")),
+            "Seatbelt missing ancestor unlink deny for apps/web: {ws_allow_profile}"
+        );
+        assert!(
+            ro_off_profile.contains(r#"(deny file-read* (regex #"^"#)
+                && ro_off_profile.contains(
+                    r##"(/.*)?/(\.[eE][nN][vV](\.[^/]+)?|[^/]+\.[eE][nN][vV]|\.[eE][nN][vV][rR][cC])$"##
+                ),
+            "Seatbelt ReadOnly missing POSIX ERE .env read fallback: {ro_off_profile}"
+        );
+        assert!(
+            ws_allow_profile.contains(r#"(deny file-read* (regex #"^"#)
+                && ws_allow_profile.contains(
+                    r##"(/.*)?/(\.[eE][nN][vV](\.[^/]+)?|[^/]+\.[eE][nN][vV]|\.[eE][nN][vV][rR][cC])$"##
+                )
+                && ws_allow_profile.contains(r#"(allow file-read* (regex #"^"#)
+                && ws_allow_profile.contains(r#"(allow file-write* (regex #"^"#),
+            "Seatbelt WorkspaceWrite missing POSIX ERE .env* or .env.example allow rule: {ws_allow_profile}"
+        );
+        let root_prep = PreparedSandbox::for_test_with_cwd(PathBuf::from("/"));
+        let mut root_plan = SandboxPlan::new(SandboxPolicy::DangerFullAccess, PathBuf::from("/"));
+        root_plan.policy = SandboxPolicy::WorkspaceWrite;
+        root_plan.network_mode = NetworkMode::Off;
+        let root_profile = backend::seatbelt::seatbelt_profile(&root_plan, &root_prep);
+        assert!(
+            !root_profile.contains(r##"regex #"^//"##)
+                && root_profile.contains(
+                    r##"(regex #"^(/.*)?/(\.[eE][nN][vV](\.[^/]+)?|[^/]+\.[eE][nN][vV]|\.[eE][nN][vV][rR][cC])$")"##
+                ),
+            "Seatbelt root == '/' must not emit ^//: {root_profile}"
+        );
+
+        let mut ws_full = SandboxPlan::new(SandboxPolicy::WorkspaceWrite, ws_dir.clone());
+        ws_full.network_mode = NetworkMode::Full;
+        let ws_full_profile = backend::seatbelt::seatbelt_profile(&ws_full, &ws_prep);
+        assert!(
+            ws_full_profile.contains("com.apple.mDNSResponder")
+                && ws_full_profile.contains("com.apple.SystemConfiguration.DNSConfiguration"),
+            "NetworkMode::Full must keep DNS mach-lookup services: {ws_full_profile}"
+        );
+
+        let ptmp_cwd = PathBuf::from("/private/tmp/mehh-test-repo");
+        let ptmp_prep = PreparedSandbox::for_test_with_cwd(ptmp_cwd.clone());
+        let ptmp_plan = SandboxPlan::new(SandboxPolicy::WorkspaceWrite, ptmp_cwd);
+        let ptmp_profile = backend::seatbelt::seatbelt_profile(&ptmp_plan, &ptmp_prep);
+        assert!(
+            ptmp_profile.contains("(deny file-write-unlink (literal \"/private/tmp/mehh-test-repo\"))"),
+            "Seatbelt /private/tmp workspace must deny directory rename/unlink: {ptmp_profile}"
+        );
+
+        // 3. Domain pattern validation rejects single-label hosts, .localhost, and >253 chars.
+        assert!(normalize_domain_pattern("intranet").is_err());
+        assert!(normalize_domain_pattern("foo.localhost").is_err());
+        let too_long = format!("{}.com", "a".repeat(252));
+        assert!(normalize_domain_pattern(&too_long).is_err());
+        assert_eq!(
+            normalize_domain_pattern("api.github.com").unwrap(),
+            "api.github.com"
+        );
+
+        // 4. Secret env keys and expanded home credential denylist.
+        assert!(prepare::is_secret_env_key("PGPASSWORD"));
+        assert!(prepare::is_secret_env_key("MYSQL_PWD"));
+        if let Some(home) = prepare::home_dir() {
+            for rel in [
+                ".cargo/credentials",
+                ".cargo/credentials.toml",
+                ".gnupg",
+                ".kube/config",
+                ".docker/config.json",
+                ".config/gh/hosts.yml",
+                ".config/gcloud",
+                ".netrc",
+                ".npmrc",
+                ".pypirc",
+                ".git-credentials",
+            ] {
+                let mut expected = home.clone();
+                for seg in rel.split('/') {
+                    expected = expected.join(seg);
+                }
+                assert!(
+                    ws_allow.deny_read_paths.contains(&expected),
+                    "deny_read_paths missing {}: {:?}",
+                    expected.display(),
+                    ws_allow.deny_read_paths
+                );
+            }
+        }
+
+        // 5. bwrap consistent ReadOnly /tmp isolation + cwd=/run alternate proxy dir.
+        let mut ro_off_bwrap = SandboxPlan::new(SandboxPolicy::ReadOnly, ws_dir.clone());
+        ro_off_bwrap.network_mode = NetworkMode::Off;
+        let ro_off_args = backend::bwrap::linux_wrapper_args(&ro_off_bwrap, &ro_prep);
+        assert!(
+            ro_off_args.windows(2).any(|w| w == ["--tmpfs", "/tmp"]),
+            "ReadOnly + Off must isolate /tmp when cwd != /tmp: {ro_off_args:?}"
+        );
+
+        let run_prep = PreparedSandbox::for_test_with_cwd(PathBuf::from("/run"));
+        let mut run_allow = SandboxPlan::new(SandboxPolicy::DangerFullAccess, PathBuf::from("/run"));
+        run_allow.policy = SandboxPolicy::ReadOnly;
+        run_allow.network_mode = NetworkMode::Allowlist;
+        run_allow.proxy_uds_path = Some(PathBuf::from("/var/run/host-proxy.sock"));
+        run_allow.bridge_exe = Some(PathBuf::from("/opt/mehh/bin/mehh"));
+        let run_args = backend::bwrap::linux_wrapper_args(&run_allow, &run_prep);
+        assert!(
+            !run_args.windows(2).any(|w| w == ["--tmpfs", "/run/mehh-sandbox"]),
+            "cwd == /run must not mount /run/mehh-sandbox under ro /run: {run_args:?}"
+        );
+        assert!(
+            run_args
+                .windows(3)
+                .any(|w| w == ["--bind", "/var/run/host-proxy.sock", "/tmp/mehh-sandbox/proxy.sock"]),
+            "cwd == /run must bind UDS under /tmp/mehh-sandbox/proxy.sock: {run_args:?}"
+        );
+
+        let tmp_prep = PreparedSandbox::for_test_with_roots(
+            PathBuf::from("/tmp"),
+            vec![PathBuf::from("/run")],
+        );
+        let mut tmp_run_allow =
+            SandboxPlan::new(SandboxPolicy::DangerFullAccess, PathBuf::from("/tmp"));
+        tmp_run_allow.policy = SandboxPolicy::WorkspaceWrite;
+        tmp_run_allow.network_mode = NetworkMode::Allowlist;
+        tmp_run_allow.extra_writable_roots = vec![PathBuf::from("/run")];
+        tmp_run_allow.proxy_uds_path = Some(PathBuf::from("/var/run/host-proxy.sock"));
+        tmp_run_allow.bridge_exe = Some(PathBuf::from("/opt/mehh/bin/mehh"));
+        let tmp_run_args = backend::bwrap::linux_wrapper_args(&tmp_run_allow, &tmp_prep);
+        assert!(
+            tmp_run_args
+                .windows(2)
+                .any(|w| w == ["--tmpfs", "/dev/mehh-sandbox"])
+                && tmp_run_args.windows(3).any(|w| {
+                    w == ["--bind", "/var/run/host-proxy.sock", "/dev/mehh-sandbox/proxy.sock"]
+                }),
+            "dual /tmp + /run bind must place proxy socket under /dev/mehh-sandbox: {tmp_run_args:?}"
+        );
+
+        // 6. Native backend fails closed when no native wrapper is available (and Windows spawn rejects DangerFullAccess/None/missing proxy_port).
+        #[cfg(not(target_os = "macos"))]
+        {
+            let mut native_plan = SandboxPlan::new(SandboxPolicy::WorkspaceWrite, ws_dir.clone());
+            native_plan.backend = SandboxBackendPreference::Native;
+            let cfg_native = SandboxConfig {
+                policy: SandboxPolicy::WorkspaceWrite,
+                backend: SandboxBackendPreference::Native,
+                ..Default::default()
+            };
+            #[cfg(target_os = "linux")]
+            {
+                let has_bwrap = backend::bwrap::find_in_path("bwrap").is_some();
+                let st = probe_status_for_sandbox_config(&cfg_native);
+                assert_eq!(st.is_enforced(), has_bwrap);
+                assert_eq!(wrap(&native_plan, "echo", &[]).is_ok(), has_bwrap);
+            }
+            #[cfg(windows)]
+            {
+                assert!(wrap(&native_plan, "echo", &[]).is_err());
+                let mut dfa_plan = SandboxPlan::new(SandboxPolicy::DangerFullAccess, ws_dir.clone());
+                assert!(
+                    backend::windows::spawn_windows_sandboxed(
+                        std::ffi::OsStr::new("cmd.exe"),
+                        &[],
+                        &dfa_plan,
+                        &ws_prep,
+                        backend::windows::WindowsSpawnOptions::default(),
+                    )
+                    .is_err()
+                );
+                dfa_plan.policy = SandboxPolicy::WorkspaceWrite;
+                dfa_plan.backend = SandboxBackendPreference::None;
+                assert!(
+                    backend::windows::spawn_windows_sandboxed(
+                        std::ffi::OsStr::new("cmd.exe"),
+                        &[],
+                        &dfa_plan,
+                        &ws_prep,
+                        backend::windows::WindowsSpawnOptions::default(),
+                    )
+                    .is_err()
+                );
+                dfa_plan.backend = SandboxBackendPreference::Auto;
+                dfa_plan.network_mode = NetworkMode::Allowlist;
+                dfa_plan.proxy_port = None;
+                let allow_err = match backend::windows::spawn_windows_sandboxed(
+                    std::ffi::OsStr::new("cmd.exe"),
+                    &[],
+                    &dfa_plan,
+                    &ws_prep,
+                    backend::windows::WindowsSpawnOptions::default(),
+                ) {
+                    Err(e) => e,
+                    Ok(_) => panic!("Windows Allowlist without proxy_port must fail closed"),
+                };
+                assert!(
+                    matches!(allow_err, SandboxError::ProxyFailed(_)),
+                    "Windows Allowlist without proxy_port must fail closed with ProxyFailed: {allow_err:?}"
+                );
+                let native_status = probe_status_for_sandbox_config(&cfg_native);
+                assert!(
+                    native_status.is_enforced(),
+                    "Windows native status should report enforced (Partial): {native_status:?}"
+                );
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&fake_home);
+    }
+
+    #[test]
+    fn unit1_review_fixes_redact() {
+        let cert_and_key = "-----BEGIN CERTIFICATE-----AAAA-----END CERTIFICATE----- -----BEGIN PRIVATE KEY-----MIIBVQIBADAN-----END PRIVATE KEY-----";
+        let (out, sum) = redact_secrets(cert_and_key);
+        assert!(
+            out.contains("[REDACTED:private_key]") && !out.contains("MIIBVQIBADAN"),
+            "single-line cert + private key leaked: {out}"
+        );
+        assert!(sum.categories.contains(&"private_key"));
+
+        let sts = "token=ASIAIOSFODNN7EXAMPLE";
+        let (out, _) = redact_secrets(sts);
+        assert_eq!(out, "token=[REDACTED:api_key]");
+
+        let basic = "Authorization: Basic dXNlcjpzZWNyZXQ=";
+        let (out, _) = redact_secrets(basic);
+        assert!(!out.contains("dXNlcjpzZWNyZXQ="), "Basic auth leaked: {out}");
+
+        let proxy_basic = "Proxy-Authorization: Basic dXNlcjpwYXNzMTIz";
+        let (out, _) = redact_secrets(proxy_basic);
+        assert!(!out.contains("dXNlcjpwYXNzMTIz"), "Proxy Basic auth leaked: {out}");
+
+        for benign in [
+            "Basic Authentication failed",
+            "Testing basic HTTP/1.1 proxy",
+            "Run basic Cargo.toml checks",
+            "basic v1.2.3-rc1",
+        ] {
+            let (out, sum) = redact_secrets(benign);
+            assert_eq!(out, benign, "benign Basic prose over-redacted: {out}");
+            assert_eq!(sum.count, 0, "unexpected redaction count on `{benign}`");
+        }
+
+        let escaped = r#"SECRET="abc\"def12345" ok=1"#;
+        let (out, _) = redact_secrets(escaped);
+        assert!(
+            !out.contains("def12345") && out.ends_with(" ok=1"),
+            "escaped quote in env secret truncated early: {out}"
+        );
+    }
+
+    #[tokio::test]
+    async fn unit1_review_fixes_net_proxy() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let policy = ProxyPolicy {
+            mode: NetworkMode::Allowlist,
+            allowed_domains: vec!["*.example.invalid".to_string()],
+            ..Default::default()
+        };
+        let proxy = SandboxNetworkProxy::start_tcp(policy).await.unwrap();
+        let addr = proxy.bind_addr().unwrap();
+
+        // 1. DNS failure on allowlisted domain must return 502/504, NOT 403 or blocked_attempts.
+        let mut s1 = tokio::net::TcpStream::connect(addr).await.unwrap();
+        s1.write_all(b"GET http://nonexistent-unit1.example.invalid/ HTTP/1.1\r\nHost: nonexistent-unit1.example.invalid\r\n\r\n")
+            .await
+            .unwrap();
+        let mut buf = Vec::new();
+        s1.read_to_end(&mut buf).await.unwrap();
+        let resp1 = String::from_utf8_lossy(&buf);
+        assert!(
+            resp1.starts_with("HTTP/1.1 502") || resp1.starts_with("HTTP/1.1 504"),
+            "expected 502/504 on DNS failure, got: {resp1}"
+        );
+        assert!(
+            !resp1.contains("X-Mehh-Sandbox-Blocked"),
+            "DNS failure must not emit blocked header: {resp1}"
+        );
+        assert!(
+            proxy.blocked_attempts().is_empty(),
+            "DNS failure must not pollute blocked_attempts: {:?}",
+            proxy.blocked_attempts()
+        );
+
+        // 2. Duplicate Host header, Upgrade header, Connection framing headers, and malformed header must be rejected with 400.
+        for bad_req in [
+            b"GET http://a.example.invalid/ HTTP/1.1\r\nHost: a.example.invalid\r\nHost: b.example.invalid\r\n\r\n".as_slice(),
+            b"GET http://a.example.invalid/ HTTP/1.1\r\nHost: a.example.invalid\r\nUpgrade: websocket\r\n\r\n".as_slice(),
+            b"GET http://a.example.invalid/ HTTP/1.1\r\nHost: a.example.invalid\r\nConnection: Content-Length\r\nContent-Length: 5\r\n\r\nhello".as_slice(),
+            b"GET http://a.example.invalid/ HTTP/1.1\r\nHost: a.example.invalid\r\nConnection: Transfer-Encoding\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n".as_slice(),
+            b"GET http://a.example.invalid/ HTTP/1.1\r\nHost: a.example.invalid\r\nBadHeaderNoColon\r\n\r\n".as_slice(),
+        ] {
+            let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+            s.write_all(bad_req).await.unwrap();
+            let mut b = Vec::new();
+            s.read_to_end(&mut b).await.unwrap();
+            let r = String::from_utf8_lossy(&b);
+        assert!(
+            r.starts_with("HTTP/1.1 400"),
+            "expected 400 Bad Request, got: {r}"
+        );
+        }
+
+        proxy.shutdown();
+    }
+
+    #[tokio::test]
+    async fn part1_review_fixes_comprehensive_policy_prepare_bwrap_seatbelt_proxy_redact_violation() {
+        use std::net::IpAddr;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::{TcpListener, TcpStream};
+
+        // 1. policy.rs: SandboxPolicy FromStr/as_str alignment, domain_is_allowed,
+        //    double trailing dot & *.com wildcard rejection.
+        let default_cfg = SandboxConfig::default();
+        assert_eq!(default_cfg.policy, SandboxPolicy::WorkspaceWrite);
+        assert_eq!(default_cfg.network, NetworkMode::Off);
+        assert!(default_cfg.redact_secrets);
+        assert_eq!(SandboxPolicy::DangerFullAccess.as_str(), "full_access");
+        assert_eq!(
+            "danger_full_access".parse::<SandboxPolicy>().unwrap(),
+            SandboxPolicy::DangerFullAccess
+        );
+        assert_eq!(
+            "full_access".parse::<SandboxPolicy>().unwrap(),
+            SandboxPolicy::DangerFullAccess
+        );
+        assert!(normalize_domain_pattern("example.com..").is_err());
+        assert!(!domain_matches_pattern("foo.com", "*.com"));
+        assert!(!domain_matches_pattern("example.com..", "example.com"));
+        assert!(!domain_is_allowed(
+            "api.github.com",
+            &["*.github.com".to_string()],
+            &["api.github.com".to_string()]
+        ));
+        assert!(domain_is_allowed(
+            "raw.github.com",
+            &["*.github.com".to_string()],
+            &["api.github.com".to_string()]
+        ));
+
+        // 2. prepare.rs: forbidden root, dead extra_writable_roots symlink check, .envrc, secret env keys.
+        let root = std::env::temp_dir().join(format!("sb_part1_unit_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let ws = root.join("ws");
+        let outside = root.join("outside");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(ws.join(".envrc"), b"export API_TOKEN=12345678\n").unwrap();
+
+        #[cfg(not(windows))]
+        let sys_root = PathBuf::from("/");
+        #[cfg(windows)]
+        let sys_root = PathBuf::from(r"C:\");
+        assert!(
+            SandboxPlan::new(SandboxPolicy::WorkspaceWrite, sys_root)
+                .prepare()
+                .is_err(),
+            "WorkspaceWrite must reject system/drive root as cwd"
+        );
+
+        let ws_prep = SandboxPlan::new(SandboxPolicy::WorkspaceWrite, ws.clone())
+            .prepare()
+            .unwrap();
+        assert!(
+            ws_prep.deny_read_paths().iter().any(|p| p.ends_with(".envrc")),
+            ".envrc must be masked in deny_read_paths: {:?}",
+            ws_prep.deny_read_paths()
+        );
+
+        let extra_link = ws.join("extra_link");
+        #[cfg(unix)]
+        let extra_linked = std::os::unix::fs::symlink(&outside, &extra_link).is_ok();
+        #[cfg(windows)]
+        let extra_linked = std::os::windows::fs::symlink_dir(&outside, &extra_link).is_ok();
+        if extra_linked {
+            let mut p = SandboxPlan::new(SandboxPolicy::WorkspaceWrite, ws.clone());
+            p.extra_writable_roots.push(extra_link);
+            assert!(
+                p.prepare().is_err(),
+                "extra_writable_roots symlink inside cwd pointing outside must be rejected"
+            );
+        }
+
+        assert!(!is_secret_env_key("AWS_REGION"));
+        assert!(!is_secret_env_key("AWS_PROFILE"));
+        assert!(is_secret_env_key("KUBECONFIG"));
+        assert!(is_secret_env_key("MY_CREDENTIAL"));
+        assert!(is_secret_env_key("APP_POSTGRES_URL"));
+        assert!(is_secret_env_entry("HTTP_PROXY", "http://user:pass123@proxy.local:8080"));
+        assert!(!is_secret_env_entry("HTTP_PROXY", "http://127.0.0.1:8080"));
+
+        // 3. bwrap & seatbelt hardening checks.
+        let ro_plan = SandboxPlan::new(SandboxPolicy::ReadOnly, ws.clone());
+        let ro_prep = ro_plan.prepare().unwrap();
+        let ro_bwrap = backend::bwrap::linux_wrapper_args(&ro_plan, &ro_prep);
+        assert!(ro_bwrap.contains(&"--unshare-uts".to_string()));
+        assert!(ro_bwrap.contains(&"--unshare-cgroup-try".to_string()));
+        assert!(ro_bwrap.windows(2).any(|w| w == ["--remount-ro", "/tmp"]));
+        let ro_sb = backend::seatbelt::seatbelt_profile(&ro_plan, &ro_prep);
+        let ro_sb_norm = ro_sb.replace("\\\\", "/").replace('\\', "/");
+        assert!(ro_sb_norm.contains(".local/bin") && !ro_sb.contains("subpath \"/private/tmp\""));
+        assert!(ro_sb.contains("[eE][nN][vV][rR][cC]"));
+
+        // 4. net_proxy: reject invalid *.com policy, block CONNECT :22, block GET https://,
+        //    block plain HTTP pipelining, enforce denied_domains, fail-closed IPv6.
+        assert!(
+            SandboxNetworkProxy::start_tcp(ProxyPolicy {
+                mode: NetworkMode::Allowlist,
+                allowed_domains: vec!["*.com".to_string()],
+                ..Default::default()
+            })
+            .await
+            .is_err()
+        );
+        for non_public_v6 in ["100::1", "2001:2::1", "2001:10::1", "3fff::1", "fe80::1"] {
+            let ip: IpAddr = non_public_v6.parse().unwrap();
+            assert!(!default_public_ip_allowed(ip), "must block IPv6 {non_public_v6}");
+        }
+
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_port = upstream.local_addr().unwrap().port();
+        let seen_requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen_clone = std::sync::Arc::clone(&seen_requests);
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = upstream.accept().await {
+                let seen = std::sync::Arc::clone(&seen_clone);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    seen.lock()
+                        .unwrap()
+                        .push(String::from_utf8_lossy(&buf[..n]).into_owned());
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                        .await;
+                });
+            }
+        });
+
+        let proxy = SandboxNetworkProxy::start_tcp(ProxyPolicy {
+            mode: NetworkMode::Allowlist,
+            allowed_domains: vec!["localhost".to_string(), "*.example.com".to_string()],
+            denied_domains: vec!["blocked.example.com".to_string()],
+            allow_private_ips: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let addr = proxy.bind_addr().unwrap();
+
+        // 4a. CONNECT port 22 blocked by default.
+        let mut s_ssh = TcpStream::connect(addr).await.unwrap();
+        s_ssh
+            .write_all(b"CONNECT localhost:22 HTTP/1.1\r\nHost: localhost:22\r\n\r\n")
+            .await
+            .unwrap();
+        let mut b_ssh = Vec::new();
+        s_ssh.read_to_end(&mut b_ssh).await.unwrap();
+        assert!(String::from_utf8_lossy(&b_ssh).contains("403 Forbidden"));
+
+        // 4b. Plain HTTP `https://` scheme rejected with 400.
+        let mut s_https = TcpStream::connect(addr).await.unwrap();
+        s_https
+            .write_all(b"GET https://localhost/ HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        let mut b_https = Vec::new();
+        s_https.read_to_end(&mut b_https).await.unwrap();
+        assert!(String::from_utf8_lossy(&b_https).contains("400 Bad Request"));
+
+        // 4c. Plain HTTP pipelined second request with Host: evil.example is blocked before upstream.
+        let mut s_pipe = TcpStream::connect(addr).await.unwrap();
+        let pipelined = format!(
+            "GET http://localhost:{upstream_port}/first HTTP/1.1\r\nHost: localhost:{upstream_port}\r\n\r\nGET /second HTTP/1.1\r\nHost: evil.example\r\n\r\n"
+        );
+        s_pipe.write_all(pipelined.as_bytes()).await.unwrap();
+        let mut b_pipe = Vec::new();
+        s_pipe.read_to_end(&mut b_pipe).await.unwrap();
+        assert!(String::from_utf8_lossy(&b_pipe).contains("400 Bad Request"));
+        assert!(
+            seen_requests.lock().unwrap().is_empty(),
+            "pipelined request must not reach upstream: {:?}",
+            *seen_requests.lock().unwrap()
+        );
+
+        // 4d. denied_domains overrides wildcard allowlist.
+        let mut s_den = TcpStream::connect(addr).await.unwrap();
+        s_den
+            .write_all(b"CONNECT blocked.example.com:443 HTTP/1.1\r\nHost: blocked.example.com:443\r\n\r\n")
+            .await
+            .unwrap();
+        let mut b_den = Vec::new();
+        s_den.read_to_end(&mut b_den).await.unwrap();
+        assert!(String::from_utf8_lossy(&b_den).contains("403 Forbidden"));
+        proxy.shutdown();
+
+        // 5. redact.rs: PGP private key, JSON-escaped truncated PEM, timestamped PEM, new prefixes,
+        //    URL password, JSON lowercase password, env value with `(` / `[::1]`.
+        let stripe_tok = ["sk_live_", "51AbCdEfGhIjKlMnOpQrStUvWxYz"].concat();
+        let gitlab_tok = ["glpat-", "AbCdEf1234567890GhIj"].concat();
+        let npm_tok = ["npm_", "AbCdEf1234567890GhIjKlMnOpQrSt"].concat();
+        let google_tok = ["ya29.", "AbCdEf1234567890GhIjKlMnOpQr"].concat();
+        let red_sample = [
+            "-----BEGIN PGP PRIVATE KEY BLOCK-----\n",
+            "lQOYBFtestbase64keyline\n",
+            "-----END PGP PRIVATE KEY BLOCK-----\n",
+            "{\"k\":\"-----BEGIN RSA PRIVATE KEY-----\\nMIIEtruncated123456\"}\n",
+            "2026-12-06T00:00:01Z -----BEGIN EC PRIVATE KEY-----\n",
+            "2026-12-06T00:00:02Z MHcCAQEEIexampleSecretBody12345\n",
+            "2026-12-06T00:00:03Z -----END EC PRIVATE KEY-----\n",
+            "stripe=",
+            stripe_tok.as_str(),
+            "\n",
+            "gitlab=",
+            gitlab_tok.as_str(),
+            "\n",
+            "npm=",
+            npm_tok.as_str(),
+            "\n",
+            "google=",
+            google_tok.as_str(),
+            "\n",
+            "jwt=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3OCJ9.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c\n",
+            "url=postgres://alice:s3cr3tPass!@[::1]/db\n",
+            "{\"password\": \"mySecretPass99\", \"apiKey\": \"keySecretValue123\"}\n",
+            "DB_PASSWORD=p(ss)1234\n",
+            "DATABASE_URL=postgres://bob:pass@[::1]:5432/app\n",
+            "connect(password=user_password)\n",
+        ]
+        .concat();
+        let (red_out, _) = redact_secrets(&red_sample);
+        for leaked in [
+            "lQOYBFtestbase64keyline",
+            "MIIEtruncated123456",
+            "MHcCAQEEIexampleSecretBody12345",
+            stripe_tok.as_str(),
+            gitlab_tok.as_str(),
+            npm_tok.as_str(),
+            google_tok.as_str(),
+            "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c",
+            "s3cr3tPass!",
+            "mySecretPass99",
+            "keySecretValue123",
+            "p(ss)1234",
+            "postgres://bob:pass@[::1]:5432/app",
+        ] {
+            assert!(!red_out.contains(leaked), "secret leaked (`{leaked}`):\n{red_out}");
+        }
+        assert!(
+            red_out.contains("connect(password=user_password)"),
+            "benign code must stay unredacted:\n{red_out}"
+        );
+
+        // 6. violation.rs: exit 0 with blocked_network, STATUS_DLL_INIT_FAILED, bwrap uid map.
+        let v_zero = classify_violation(
+            "ok",
+            Some(0),
+            &[BlockedNetworkAttempt {
+                host: "evil.example".to_string(),
+                port: 443,
+                reason: "domain not in sandbox allowlist".to_string(),
+                timestamp_ms: 1,
+            }],
+        )
+        .unwrap();
+        assert_eq!(v_zero.kind, ViolationKind::NetworkBlocked);
+        assert_eq!(
+            classify_violation("", Some(STATUS_DLL_INIT_FAILED), &[]).map(|v| v.kind),
+            Some(ViolationKind::PrivilegeDenied)
+        );
+        assert_eq!(
+            classify_violation("", Some(STATUS_ACCESS_DENIED), &[]).map(|v| v.kind),
+            Some(ViolationKind::PrivilegeDenied)
+        );
+        assert_eq!(
+            classify_violation("bwrap: setting up uid map: Permission denied", Some(1), &[])
+                .map(|v| v.kind),
+            Some(ViolationKind::PrivilegeDenied)
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

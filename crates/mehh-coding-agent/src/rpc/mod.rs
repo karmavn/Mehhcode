@@ -20,7 +20,7 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite};
 use tokio_util::sync::CancellationToken;
 
 use mehh_agent::AgentEvent;
-use mehh_ai::{Message, StopReason, ThinkingLevel};
+use mehh_ai::{Message, ThinkingLevel};
 
 use crate::agent_session::AgentSession;
 use crate::session::SessionManager;
@@ -80,7 +80,7 @@ pub(crate) fn final_assistant_stop_error(new_messages: &[Message]) -> Option<Str
             Message::Assistant(a) => Some(a),
             _ => None,
         })
-        .filter(|a| matches!(a.stop_reason, StopReason::Error | StopReason::Aborted))
+        .filter(|a| a.stop_reason.is_terminal_failure())
         .map(|a| {
             a.error_message
                 .clone()

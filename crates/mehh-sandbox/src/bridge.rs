@@ -1,6 +1,48 @@
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
 /// Hidden flag passed to `mehh` inside Linux `bwrap --unshare-net` namespaces
 /// to bridge loopback TCP proxy connections onto the host UDS allowlist proxy.
 pub const SANDBOX_BRIDGE_FLAG: &str = "--__mehh-sandbox-bridge";
+
+static REGISTERED_BRIDGE_EXE: OnceLock<PathBuf> = OnceLock::new();
+
+/// Registers the CLI executable capable of handling [`SANDBOX_BRIDGE_FLAG`].
+///
+/// Only the CLI binary implements that entrypoint, so library embedders and test
+/// binaries leave this unset instead of spawning themselves recursively.
+pub fn register_sandbox_bridge_exe(path: PathBuf) {
+    let _ = REGISTERED_BRIDGE_EXE.set(path);
+}
+
+pub(crate) fn validate_bridge_exe_path(path: &Path) -> Option<PathBuf> {
+    if !path.is_absolute() || path.to_string_lossy().ends_with(" (deleted)") {
+        return None;
+    }
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if (meta.permissions().mode() & 0o111) == 0 {
+            return None;
+        }
+    }
+    let canon = path.canonicalize().ok()?;
+    if canon.to_string_lossy().ends_with(" (deleted)") {
+        return None;
+    }
+    Some(canon)
+}
+
+/// Returns the registered sandbox bridge binary when it is still present on disk.
+pub fn resolved_bridge_exe() -> Option<PathBuf> {
+    REGISTERED_BRIDGE_EXE
+        .get()
+        .and_then(|p| validate_bridge_exe_path(p))
+}
 
 #[cfg(unix)]
 pub fn run_linux_uds_bridge<S: AsRef<std::ffi::OsStr>>(
@@ -43,8 +85,6 @@ pub fn run_linux_uds_bridge<S: AsRef<std::ffi::OsStr>>(
             return 1;
         }
     };
-    let _ = listener.set_nonblocking(true);
-
     const MAX_BRIDGE_CONNS: usize = 128;
 
     let stop = Arc::new(AtomicBool::new(false));
@@ -61,11 +101,15 @@ pub fn run_linux_uds_bridge<S: AsRef<std::ffi::OsStr>>(
     let accept_thread = match std::thread::Builder::new()
         .name("mehh-sandbox-bridge".to_string())
         .spawn(move || {
-            while !stop_accept.load(Ordering::Relaxed) {
+            while !stop_accept.load(Ordering::Acquire) {
                 match listener.accept() {
                     Ok((tcp, _)) => {
+                        if stop_accept.load(Ordering::Acquire) {
+                            drop(tcp);
+                            break;
+                        }
                         if active_conns
-                            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
                                 (n < MAX_BRIDGE_CONNS).then_some(n + 1)
                             })
                             .is_err()
@@ -96,12 +140,13 @@ pub fn run_linux_uds_bridge<S: AsRef<std::ffi::OsStr>>(
                                     .name("mehh-sandbox-pipe".to_string())
                                     .spawn(move || {
                                         let _ = io::copy(&mut tcp_read, &mut unix_write);
-                                        let _ = unix_write.shutdown(std::net::Shutdown::Write);
+                                        let _ = unix_write.shutdown(std::net::Shutdown::Both);
                                     });
                                 match t1 {
                                     Ok(handle) => {
                                         let _ = io::copy(&mut unix_read, &mut tcp_write);
-                                        let _ = tcp_write.shutdown(std::net::Shutdown::Write);
+                                        // Shut down both directions so `t1` wakes even if child holds TCP open.
+                                        let _ = tcp_write.shutdown(std::net::Shutdown::Both);
                                         let _ = handle.join();
                                     }
                                     Err(err) => {
@@ -113,17 +158,16 @@ pub fn run_linux_uds_bridge<S: AsRef<std::ffi::OsStr>>(
                             eprintln!("sandbox bridge: conn thread spawn failed: {err}");
                         }
                     }
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(std::time::Duration::from_millis(10));
-                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                     Err(_) => break,
                 }
             }
         }) {
-        Ok(h) => Some(h),
+        Ok(h) => h,
         Err(err) => {
             eprintln!("sandbox bridge: accept thread spawn failed: {err}");
-            None
+            stop.store(true, Ordering::Release);
+            return 1;
         }
     };
 
@@ -153,9 +197,8 @@ pub fn run_linux_uds_bridge<S: AsRef<std::ffi::OsStr>>(
         }
     };
 
-    stop.store(true, Ordering::Relaxed);
-    if let Some(handle) = accept_thread {
-        let _ = handle.join();
-    }
+    stop.store(true, Ordering::Release);
+    let _ = std::net::TcpStream::connect(("127.0.0.1", port));
+    let _ = accept_thread.join();
     exit_code
 }

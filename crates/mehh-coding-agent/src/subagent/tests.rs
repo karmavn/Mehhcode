@@ -32,7 +32,7 @@ async fn resolved_api_key_reuses_cached_credential() {
     sub.api_key_cache
         .lock()
         .unwrap()
-        .insert("anthropic".to_string(), Some("cached-key".to_string()));
+        .insert("anthropic".to_string(), CachedApiKey::from_static(Some("cached-key".to_string())));
     assert_eq!(
         sub.resolved_api_key("anthropic")
             .await
@@ -204,7 +204,7 @@ async fn rescue_resolves_the_lead_key_when_providers_differ() {
     .with_lead_worker(Arc::new(Mutex::new(mgr)));
     sub.api_key_cache.lock().unwrap_or_else(PoisonError::into_inner).insert(
         "lead-provider".to_string(),
-        Some("lead-cached-key".to_string()),
+        CachedApiKey::from_static(Some("lead-cached-key".to_string())),
     );
 
     let mut params = Map::new();
@@ -321,7 +321,7 @@ async fn api_key_cache_stays_usable_after_a_poisoned_lock() {
     sub.api_key_cache
         .lock()
         .unwrap()
-        .insert("anthropic".into(), Some("cached-key".into()));
+        .insert("anthropic".into(), CachedApiKey::from_static(Some("cached-key".into())));
     let victim = sub.api_key_cache.clone();
     let _ = std::thread::spawn(move || {
         let _guard = victim.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1335,4 +1335,226 @@ async fn wave4a_subagent_accumulates_empty_force_finalize_usage() {
         u.output, 77,
         "force-finalization response usage must be accumulated even when text_content is empty"
     );
+}
+
+#[tokio::test]
+async fn subagent_defaults_unset_cache_retention_to_short_and_sets_mode_reasoning() {
+    let _env_lock = crate::ENV_MUTEX.lock().await;
+    struct CacheEnvGuard(Option<std::ffi::OsString>);
+    impl Drop for CacheEnvGuard {
+        fn drop(&mut self) {
+            // SAFETY: Held under crate::ENV_MUTEX.
+            unsafe {
+                match &self.0 {
+                    Some(v) => std::env::set_var("MEHH_CACHE_RETENTION", v),
+                    None => std::env::remove_var("MEHH_CACHE_RETENTION"),
+                }
+            }
+        }
+    }
+    let _cache_guard = CacheEnvGuard(std::env::var_os("MEHH_CACHE_RETENTION"));
+    // SAFETY: Held under crate::ENV_MUTEX.
+    unsafe { std::env::remove_var("MEHH_CACHE_RETENTION"); }
+
+    let dir = crate::TempTestDir::new("subagent_cache_and_reasoning");
+    let mut reasoning_model = mehh_ai::Model {
+        id: "claude-sonnet-5-5".to_string(),
+        name: "Claude Sonnet 5.5".to_string(),
+        api: "anthropic-messages".to_string(),
+        provider: "anthropic".to_string(),
+        base_url: "https://api.anthropic.com".to_string(),
+        reasoning: true,
+        input: vec!["text".to_string()],
+        cost: Default::default(),
+        context_window: 200_000,
+        max_tokens: 16_384,
+        headers: None,
+        compat: None,
+        thinking_level_map: None,
+    };
+
+    for (mode, expected_reasoning) in [
+        ("research", Some(mehh_ai::ThinkingLevel::Low)),
+        ("coding", Some(mehh_ai::ThinkingLevel::Medium)),
+        ("review", Some(mehh_ai::ThinkingLevel::High)),
+    ] {
+        let faux = Arc::new(FauxProvider::with_responses(vec![faux_assistant_message(
+            "done",
+        )]));
+        let sub = SubagentTool::new(
+            dir.path().to_path_buf(),
+            reasoning_model.clone(),
+            faux.clone(),
+            None,
+            Vec::new(),
+            0,
+        );
+        let mut params = Map::new();
+        params.insert("prompt".into(), json!("inspect code"));
+        params.insert("mode".into(), json!(mode));
+        let res = sub
+            .execute("tc_mode", params, CancellationToken::new(), None)
+            .await
+            .expect("subagent execute");
+        assert_ne!(res.is_error, Some(true));
+
+        let reqs = faux.recorded_requests();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(
+            reqs[0].options.cache_retention,
+            Some(mehh_ai::CacheRetention::Short),
+            "unset cache_retention must default to Short for subagents"
+        );
+        assert_eq!(
+            reqs[0].options.reasoning, expected_reasoning,
+            "unexpected reasoning level for mode={mode}"
+        );
+    }
+
+    reasoning_model.reasoning = false;
+    let faux_non_reason = Arc::new(FauxProvider::with_responses(vec![faux_assistant_message(
+        "done",
+    )]));
+    let sub_non_reason = SubagentTool::new(
+        dir.path().to_path_buf(),
+        reasoning_model,
+        faux_non_reason.clone(),
+        None,
+        Vec::new(),
+        0,
+    );
+    let mut params = Map::new();
+    params.insert("prompt".into(), json!("inspect code"));
+    params.insert("mode".into(), json!("research"));
+    sub_non_reason
+        .execute("tc_non_reason", params, CancellationToken::new(), None)
+        .await
+        .expect("subagent execute");
+    assert_eq!(faux_non_reason.recorded_requests()[0].options.reasoning, None);
+}
+
+#[tokio::test]
+async fn subagent_lead_worker_switch_recomputes_reasoning_and_respects_cache_env() {
+    let _env_lock = crate::ENV_MUTEX.lock().await;
+    struct CacheEnvGuard(Option<std::ffi::OsString>);
+    impl Drop for CacheEnvGuard {
+        fn drop(&mut self) {
+            // SAFETY: Held under crate::ENV_MUTEX.
+            unsafe {
+                match &self.0 {
+                    Some(v) => std::env::set_var("MEHH_CACHE_RETENTION", v),
+                    None => std::env::remove_var("MEHH_CACHE_RETENTION"),
+                }
+            }
+        }
+    }
+    let _cache_guard = CacheEnvGuard(std::env::var_os("MEHH_CACHE_RETENTION"));
+    // SAFETY: Held under crate::ENV_MUTEX.
+    unsafe { std::env::set_var("MEHH_CACHE_RETENTION", "none"); }
+
+    let faux = Arc::new(FauxProvider::new());
+    faux.add_handler(|model, _ctx, _opts| {
+        if model.id == "worker-model" {
+            let mut m = faux_assistant_message("");
+            m.stop_reason = StopReason::Error;
+            m.error_message = Some("worker failed".to_string());
+            m
+        } else {
+            faux_assistant_message("lead rescued")
+        }
+    });
+
+    let mut mgr = LeadWorkerManager::new_for_test("lead-model", "worker-model", 0);
+    mgr.lead_model.reasoning = true;
+    if let Some(ref mut wm) = mgr.worker_model {
+        wm.reasoning = false;
+    }
+    mgr.lead_provider = faux.clone();
+    mgr.worker_provider = Some(faux.clone());
+
+    let dir = crate::TempTestDir::new("subagent_lw_reasoning");
+    let sub = SubagentTool::new(
+        dir.path().to_path_buf(),
+        mgr.lead_model.clone(),
+        faux.clone(),
+        None,
+        Vec::new(),
+        0,
+    )
+    .with_lead_worker(Arc::new(Mutex::new(mgr)));
+
+    let mut params = Map::new();
+    params.insert("prompt".into(), json!("research task"));
+    params.insert("mode".into(), json!("research"));
+    let res = sub
+        .execute("tc_lw_reason", params, CancellationToken::new(), None)
+        .await
+        .expect("subagent execute");
+    assert_ne!(res.is_error, Some(true));
+
+    let reqs = faux.recorded_requests();
+    assert_eq!(reqs.len(), 2);
+    assert_eq!(reqs[0].options.reasoning, None, "non-reasoning worker must stay None");
+    assert_eq!(
+        reqs[1].options.reasoning,
+        Some(mehh_ai::ThinkingLevel::Low),
+        "lead rescue onto reasoning lead must recompute research reasoning -> Low"
+    );
+    assert_eq!(
+        reqs[0].options.cache_retention,
+        Some(mehh_ai::CacheRetention::None),
+        "MEHH_CACHE_RETENTION=none must not be overridden to Short"
+    );
+}
+
+#[tokio::test]
+async fn part3_subagent_validation_and_undo_edit_exclusion() {
+    let dir = crate::TempTestDir::new("part3_subagent_val");
+    let tools = mehh_tools::create_coding_tools(dir.path().to_path_buf());
+    let sub = SubagentTool::new(
+        dir.path().to_path_buf(),
+        faux_model(),
+        Arc::new(FauxProvider::new()),
+        None,
+        tools,
+        0,
+    );
+
+    assert!(
+        sub.filter_tools_for_mode("coding")
+            .iter()
+            .all(|t| t.name() != "undo_edit"),
+        "coding subagents must not inherit undo_edit"
+    );
+
+    let mut invalid_mode = Map::new();
+    invalid_mode.insert("prompt".into(), json!("hi"));
+    invalid_mode.insert("mode".into(), json!("code"));
+    assert!(sub
+        .execute("tc_m", invalid_mode, CancellationToken::new(), None)
+        .await
+        .is_err());
+
+    let mut zero_to = Map::new();
+    zero_to.insert("prompt".into(), json!("hi"));
+    zero_to.insert("timeout_secs".into(), json!(0));
+    assert!(sub
+        .execute("tc_t", zero_to, CancellationToken::new(), None)
+        .await
+        .is_err());
+
+    let mut both = Map::new();
+    both.insert("prompt".into(), json!("single"));
+    both.insert("tasks".into(), json!(["batch"]));
+    assert!(sub
+        .execute("tc_both", both, CancellationToken::new(), None)
+        .await
+        .is_err());
+
+    let mut blank_task = Map::new();
+    blank_task.insert("tasks".into(), json!(["ok", "  "]));
+    assert!(sub
+        .execute("tc_blank", blank_task, CancellationToken::new(), None)
+        .await
+        .is_err());
 }

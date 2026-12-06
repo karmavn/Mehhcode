@@ -8,13 +8,21 @@ use std::str::FromStr;
 #[serde(rename_all = "snake_case")]
 pub enum SandboxPolicy {
     /// Read workspace and system, no writes, no network.
-    #[serde(alias = "read-only", alias = "ro")]
+    #[serde(alias = "read-only", alias = "readonly", alias = "ro")]
     ReadOnly,
     /// Write only inside `cwd` (plus its own temp area), no network by default.
-    #[serde(alias = "workspace-write", alias = "ws")]
+    #[serde(alias = "workspace-write", alias = "workspacewrite", alias = "workspace", alias = "ws")]
     WorkspaceWrite,
     /// Explicitly opted out. No kernel restrictions are applied.
-    #[serde(alias = "full_access", alias = "full-access", alias = "danger-full-access")]
+    #[serde(
+        rename = "full_access",
+        alias = "danger_full_access",
+        alias = "danger-full-access",
+        alias = "full-access",
+        alias = "fullaccess",
+        alias = "full",
+        alias = "off"
+    )]
     DangerFullAccess,
 }
 
@@ -77,10 +85,13 @@ impl FromStr for SandboxPolicy {
 pub enum NetworkMode {
     /// Outbound network disabled for sandboxed children.
     #[default]
+    #[serde(alias = "none", alias = "disabled")]
     Off,
     /// Outbound network routed through the host allowlist + anti-SSRF proxy.
+    #[serde(alias = "allow", alias = "proxy", alias = "restricted")]
     Allowlist,
     /// Outbound network allowed without domain filtering.
+    #[serde(alias = "on", alias = "open")]
     Full,
 }
 
@@ -148,11 +159,12 @@ pub enum SandboxBackendPreference {
 
 /// Complete sandbox configuration shared across runtime tools, MCP stdio servers, and UI.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct SandboxConfig {
     pub policy: SandboxPolicy,
     pub network: NetworkMode,
     pub allowed_domains: Vec<String>,
+    pub denied_domains: Vec<String>,
     pub extra_writable_roots: Vec<PathBuf>,
     pub strict: bool,
     pub redact_secrets: bool,
@@ -166,6 +178,7 @@ impl Default for SandboxConfig {
             policy: SandboxPolicy::WorkspaceWrite,
             network: NetworkMode::Off,
             allowed_domains: Vec::new(),
+            denied_domains: Vec::new(),
             extra_writable_roots: Vec::new(),
             strict: false,
             redact_secrets: true,
@@ -252,9 +265,16 @@ impl SandboxStatus {
 ///
 /// Rejects schemes, paths, ports, bare wildcards, multi-wildcards, and raw IP literals.
 pub fn normalize_domain_pattern(raw: &str) -> Result<String, String> {
-    let trimmed = raw.trim().trim_end_matches('.').to_ascii_lowercase();
+    let raw_trimmed = raw.trim();
+    let single_dot_stripped = raw_trimmed.strip_suffix('.').unwrap_or(raw_trimmed);
+    let trimmed = single_dot_stripped.to_ascii_lowercase();
     if trimmed.is_empty() {
         return Err("Domain pattern must not be empty".to_string());
+    }
+    if trimmed.len() > 253 {
+        return Err(format!(
+            "Invalid domain pattern '{raw}': hostname exceeds 253 characters"
+        ));
     }
     if trimmed.contains("://")
         || trimmed.contains('/')
@@ -296,8 +316,8 @@ pub fn normalize_domain_pattern(raw: &str) -> Result<String, String> {
             "Invalid wildcard domain '{raw}': require at least two domain labels after '*.'"
         ));
     }
-    if labels.is_empty() || (labels.len() == 1 && labels[0] == "localhost") {
-        // Explicit localhost is rejected by anti-SSRF anyway; disallow as domain allowlist entry.
+    if labels.len() < 2 || labels.last() == Some(&"localhost") {
+        // Reject single-label hostnames and `.localhost` subdomains; both bypass public DNS scoping.
         return Err(format!(
             "Invalid domain pattern '{raw}': must be a qualified hostname"
         ));
@@ -321,18 +341,25 @@ pub fn normalize_domain_pattern(raw: &str) -> Result<String, String> {
     Ok(trimmed)
 }
 
-/// Checks whether a normalized or raw hostname matches a normalized allowlist pattern.
+/// Checks whether a normalized or raw hostname matches a normalized allowlist/denylist pattern.
 pub fn domain_matches_pattern(host: &str, pattern: &str) -> bool {
-    let norm_host = host
+    let raw_host = host
         .trim()
         .trim_start_matches('[')
-        .trim_end_matches(']')
-        .trim_end_matches('.')
+        .trim_end_matches(']');
+    let norm_host = raw_host
+        .strip_suffix('.')
+        .unwrap_or(raw_host)
         .to_ascii_lowercase();
-    let norm_pat = pattern.trim().trim_end_matches('.').to_ascii_lowercase();
+    let raw_pat = pattern.trim();
+    let norm_pat = raw_pat
+        .strip_suffix('.')
+        .unwrap_or(raw_pat)
+        .to_ascii_lowercase();
     if norm_host.is_empty()
         || norm_pat.is_empty()
         || norm_host.starts_with('.')
+        || norm_host.ends_with('.')
         || norm_host.contains("..")
         || !norm_host
             .bytes()
@@ -341,7 +368,7 @@ pub fn domain_matches_pattern(host: &str, pattern: &str) -> bool {
         return false;
     }
     if let Some(suffix) = norm_pat.strip_prefix("*.") {
-        if norm_host.len() <= suffix.len() {
+        if !suffix.contains('.') || norm_host.len() <= suffix.len() {
             return false;
         }
         norm_host.ends_with(suffix)
@@ -349,6 +376,14 @@ pub fn domain_matches_pattern(host: &str, pattern: &str) -> bool {
     } else {
         norm_host == norm_pat
     }
+}
+
+/// Evaluates whether `host` is permitted by `allowed` after enforcing `denied` overrides.
+pub fn domain_is_allowed(host: &str, allowed: &[String], denied: &[String]) -> bool {
+    if denied.iter().any(|pat| domain_matches_pattern(host, pat)) {
+        return false;
+    }
+    allowed.iter().any(|pat| domain_matches_pattern(host, pat))
 }
 
 /// Computes the symmetric intersection of two domain pattern lists (`*.github.com` ∩ `api.github.com` -> `api.github.com`).

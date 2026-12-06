@@ -18,6 +18,8 @@ use super::{LazyWebRuntime, WebRuntime, WebRuntimeHandle};
 pub struct WebSearchTool {
     runtime: WebRuntimeHandle,
     description: String,
+    sandbox_config: Option<crate::SharedSandboxConfig>,
+    sandbox_explicit_network_off: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl WebSearchTool {
@@ -33,6 +35,19 @@ impl WebSearchTool {
         Self::with_handle(WebRuntimeHandle::Lazy(runtime))
     }
 
+    pub fn with_sandbox_config(mut self, sandbox_config: crate::SharedSandboxConfig) -> Self {
+        self.sandbox_config = Some(sandbox_config);
+        self
+    }
+
+    pub fn with_sandbox_explicit_network_off(
+        mut self,
+        flag: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Self {
+        self.sandbox_explicit_network_off = Some(flag);
+        self
+    }
+
     fn with_handle(runtime: WebRuntimeHandle) -> Self {
         let year = current_utc_year();
         let description = format!(
@@ -41,6 +56,8 @@ impl WebSearchTool {
         Self {
             runtime,
             description,
+            sandbox_config: None,
+            sandbox_explicit_network_off: None,
         }
     }
 }
@@ -111,6 +128,13 @@ impl AgentTool for WebSearchTool {
         let runtime = self.runtime.resolve()?;
         if !runtime.config.enabled || runtime.config.provider == WebProviderChoice::Disabled {
             return Err("Web search is disabled in settings".to_string());
+        }
+        if let Some(ref sb) = self.sandbox_config {
+            let explicit_off = self
+                .sandbox_explicit_network_off
+                .as_ref()
+                .is_some_and(|f| f.load(std::sync::atomic::Ordering::Acquire));
+            super::check_sandbox_network_for_url(sb, explicit_off, None)?;
         }
 
         let query = params

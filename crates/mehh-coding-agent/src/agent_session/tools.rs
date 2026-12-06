@@ -6,6 +6,17 @@ use super::{subagent_api_key, AgentSession, DEFERRED_MCP_TOOL_THRESHOLD};
 use crate::subagent::SubagentTool;
 use crate::tool_search::{DeferredToolCatalog, ToolSearchTool};
 
+pub(crate) fn subagent_cache_retention(
+    parent: Option<mehh_ai::CacheRetention>,
+) -> Option<mehh_ai::CacheRetention> {
+    match mehh_ai::resolve_cache_retention(parent) {
+        mehh_ai::CacheRetention::None => Some(mehh_ai::CacheRetention::None),
+        mehh_ai::CacheRetention::Short | mehh_ai::CacheRetention::Long => {
+            Some(mehh_ai::CacheRetention::Short)
+        }
+    }
+}
+
 fn strip_mcp_tools(tools: &mut Vec<Arc<dyn AgentTool>>) {
     tools.retain(|t| {
         !t.name().starts_with("mcp__")
@@ -314,10 +325,10 @@ impl AgentSession {
             .with_inspection_manager(self.inspection_manager.clone())
             .with_approval_handler_slot(self.approval_handler_slot.clone())
             .with_api_key_cache(self.subagent_api_key_cache.clone())
-            .with_api_key_cache_meta(self.subagent_api_key_cache_meta.clone())
+            .with_config_paths(self.auth_file.clone(), self.models_file.clone())
             .with_control(self.subagent_control.clone())
             .with_lead_worker(self.lead_worker.clone())
-            .with_cache_retention(self.settings.cache_retention)
+            .with_cache_retention(subagent_cache_retention(self.settings.cache_retention))
             .with_sandbox_config(self.sandbox_config.clone())
             .with_audit_log(self.audit_log.clone()),
         )

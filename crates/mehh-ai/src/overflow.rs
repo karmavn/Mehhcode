@@ -10,11 +10,12 @@ static OVERFLOW_PATTERNS: LazyLock<RegexSet> = LazyLock::new(|| {
     RegexSet::new([
         r"(?i)prompt is too long",
         r"(?i)input is too long for requested model",
+        r"(?i)input length and max_tokens exceed context limit",
         r"(?i)exceeds the context window",
         r"(?i)input token count.*exceeds the maximum",
         r"(?i)maximum prompt length is \d+",
         r"(?i)reduce the length of the messages",
-        r"(?i)maximum context length is \d+ tokens",
+        r"(?i)maximum context length is \d+(?:\s+tokens)?",
         r"(?i)exceeds the limit of \d+\s*(?:tokens?|input tokens?|context)",
         r"(?i)exceeds the available context size",
         r"(?i)greater than the context length",
@@ -31,6 +32,10 @@ static OVERFLOW_PATTERNS: LazyLock<RegexSet> = LazyLock::new(|| {
     .expect("overflow regex set must compile")
 });
 
+static RATE_LIMIT_SHORT_TOKENS: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(r"(?i)\b(?:tpm|tpd|rpm|rpd)\b").expect("rate-limit regex must compile")
+});
+
 fn is_rate_limit_error(err: &str) -> bool {
     let lower = err.to_ascii_lowercase();
     lower.contains("http 429")
@@ -44,10 +49,11 @@ fn is_rate_limit_error(err: &str) -> bool {
         || lower.contains("requests per min")
         || lower.contains("tokens per day")
         || lower.contains("requests per day")
-        || lower.contains("tpd")
-        || lower.contains("rpd")
-        || lower.contains("tpm")
-        || lower.contains("quota")
+        || RATE_LIMIT_SHORT_TOKENS.is_match(&lower)
+        || lower.contains("quota exceeded")
+        || lower.contains("insufficient_quota")
+        || lower.contains("exceeded your current quota")
+        || lower.contains("resource_exhausted")
 }
 
 /// Detects whether an `AssistantMessage` indicates the request exceeded the model's context window.
@@ -55,6 +61,10 @@ fn is_rate_limit_error(err: &str) -> bool {
 /// Covers explicit provider error payloads as well as silent token saturation (`StopReason::Stop` or
 /// `StopReason::Length` when `usage` overflows `context_window`).
 pub fn is_context_overflow(message: &AssistantMessage, context_window: u64) -> bool {
+    if message.stop_reason == StopReason::ContextExceeded {
+        return true;
+    }
+
     if message.stop_reason == StopReason::Error {
         if let Some(err) = message.error_message.as_deref() {
             if !is_rate_limit_error(err) && OVERFLOW_PATTERNS.is_match(err) {
@@ -63,7 +73,7 @@ pub fn is_context_overflow(message: &AssistantMessage, context_window: u64) -> b
         }
     }
 
-    if context_window > 0 && message.stop_reason == StopReason::Stop {
+    if context_window > 0 && matches!(message.stop_reason, StopReason::Stop | StopReason::ToolUse) {
         let input_tokens = message
             .usage
             .input
@@ -216,5 +226,31 @@ mod tests {
         assert!(!is_context_overflow(&tools_err, 200_000));
         let tpd_err = err_msg("HTTP 429: tokens per day limit exceeded; exceeds the limit of 500000");
         assert!(!is_context_overflow(&tpd_err, 200_000));
+        let trace_overflow = err_msg("HTTP 400: prompt is too long (trace: req_tpm_999 id_tpd123)");
+        assert!(is_context_overflow(&trace_overflow, 200_000));
+        let explicit_tpm = err_msg("HTTP 429: limit 10000 tpm exceeded the limit of 10000 tokens");
+        assert!(!is_context_overflow(&explicit_tpm, 200_000));
+
+        let mut ce_msg = err_msg("unrelated text");
+        ce_msg.stop_reason = StopReason::ContextExceeded;
+        assert!(is_context_overflow(&ce_msg, 0));
+
+        assert!(is_context_overflow(
+            &err_msg("HTTP 400: input length and max_tokens exceed context limit: 205000 > 200000"),
+            200_000
+        ));
+        assert!(is_context_overflow(
+            &err_msg("HTTP 400: This model's maximum context length is 32768."),
+            32_768
+        ));
+        assert!(!is_context_overflow(
+            &err_msg("HTTP 429: 100 rpm exceeded the limit of 100"),
+            200_000
+        ));
+
+        let mut tool_use_msg = err_msg("");
+        tool_use_msg.stop_reason = StopReason::ToolUse;
+        tool_use_msg.usage.input = 205_000;
+        assert!(is_context_overflow(&tool_use_msg, 200_000));
     }
 }

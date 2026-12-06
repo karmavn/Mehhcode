@@ -87,25 +87,22 @@ impl LlmProvider for OpenAiResponsesProvider {
                     return;
                 }
             };
-            let url = openai_responses_url(&model.base_url);
-            if reqwest::Url::parse(&url)
-                .ok()
-                .is_none_or(|u| !matches!(u.scheme(), "http" | "https") || u.host_str().is_none())
-            {
-                let mut err_msg = AssistantMessage::empty_for_model(&model);
-                err_msg.stop_reason = StopReason::Error;
-                err_msg.error_message = Some(format!(
-                    "Invalid OpenAI Responses endpoint URL '{}': must use http or https",
-                    crate::http_safety::sanitize_url_for_error(&url)
-                ));
-                let _ = sender
-                    .send(AssistantMessageEvent::Error {
-                        reason: StopReason::Error,
-                        error: err_msg,
-                    })
-                    .await;
-                return;
-            }
+            let raw_url = openai_responses_url(&model.base_url);
+            let url = match crate::http_safety::validate_provider_url(&raw_url) {
+                Ok(parsed) => parsed.to_string(),
+                Err(e) => {
+                    let mut err_msg = AssistantMessage::empty_for_model(&model);
+                    err_msg.stop_reason = StopReason::Error;
+                    err_msg.error_message = Some(e.to_string());
+                    let _ = sender
+                        .send(AssistantMessageEvent::Error {
+                            reason: StopReason::Error,
+                            error: err_msg,
+                        })
+                        .await;
+                    return;
+                }
+            };
 
             let api_key = crate::http_safety::non_empty_trimmed(options.api_key.as_deref());
             let mut secrets_owned: Vec<String> = api_key.clone().into_iter().collect();
@@ -118,6 +115,11 @@ impl LlmProvider for OpenAiResponsesProvider {
                 reqwest::header::CONTENT_TYPE,
                 reqwest::header::HeaderValue::from_static("application/json"),
             );
+            header_map.insert(
+                reqwest::header::ACCEPT,
+                reqwest::header::HeaderValue::from_static("text/event-stream"),
+            );
+            crate::openai::insert_affinity_headers(&mut header_map, &model, &options);
             if let Some(ref key) = api_key {
                 match reqwest::header::HeaderValue::from_str(&format!("Bearer {key}")) {
                     Ok(val) => {
@@ -211,6 +213,9 @@ impl LlmProvider for OpenAiResponsesProvider {
                                     return;
                                 }
                                 if state.done {
+                                    drop(sender);
+                                    crate::retry::drain_stream_for_keepalive(&mut byte_stream)
+                                        .await;
                                     return;
                                 }
                             }
@@ -241,15 +246,26 @@ impl LlmProvider for OpenAiResponsesProvider {
                 }
             }
 
-            let remaining = sse_parser.finish();
-            let mut batch = Vec::new();
-            for ev in remaining {
-                state.process_chunk_into(&ev.data, &mut batch);
-            }
             if sse_parser.has_overflowed() {
                 state.mark_error("SSE event exceeded maximum buffer size (16 MiB)");
-            } else if sse_parser.has_pending_bytes() || !state.received_terminal {
+                let mut batch = Vec::new();
+                state.finish_into(&mut batch);
+                sender.send_batch(batch).await;
+                return;
+            }
+            let remaining = sse_parser.finish();
+            let mut batch = Vec::new();
+            if sse_parser.has_overflowed() {
+                state.mark_error("SSE event exceeded maximum buffer size (16 MiB)");
+            } else if sse_parser.has_pending_bytes() {
                 state.mark_error("Stream ended prematurely before OpenAI Responses completion");
+            } else {
+                for ev in remaining {
+                    state.process_chunk_into(&ev.data, &mut batch);
+                }
+                if !state.received_terminal {
+                    state.mark_error("Stream ended prematurely before OpenAI Responses completion");
+                }
             }
             state.finish_into(&mut batch);
             sender.send_batch(batch).await;
@@ -307,13 +323,13 @@ pub fn normalize_responses_tool_call_id(
     let is_foreign = !source.provider.eq_ignore_ascii_case(target_prov)
         || !source.api.eq_ignore_ascii_case(&target_model.api);
     let normalized_item_id = if is_foreign {
-        build_foreign_responses_item_id(item_id)
+        build_foreign_responses_item_id(id)
     } else {
         let raw_clean = crate::transform_messages::sanitize_and_cap_tool_call_id(item_id, 64)
             .trim_end_matches('_')
             .to_string();
         if raw_clean.is_empty() {
-            build_foreign_responses_item_id(item_id)
+            build_foreign_responses_item_id(id)
         } else if raw_clean.starts_with("fc_") {
             raw_clean
         } else {
@@ -321,7 +337,7 @@ pub fn normalize_responses_tool_call_id(
                 .trim_end_matches('_')
                 .to_string();
             if suffix.is_empty() {
-                build_foreign_responses_item_id(item_id)
+                build_foreign_responses_item_id(id)
             } else {
                 format!("fc_{suffix}")
             }
@@ -423,7 +439,7 @@ pub fn build_openai_responses_request(
                 for block in &a.content {
                     match block {
                         AssistantContentBlock::Thinking(th) => {
-                            if is_same_provider_and_api {
+                            if is_same_provider_and_api && !is_different_model {
                                 if let Some(sig) = &th.thinking_signature {
                                     if let Ok(val) = serde_json::from_str::<serde_json::Value>(sig) {
                                         if val
@@ -488,19 +504,50 @@ pub fn build_openai_responses_request(
                     .iter()
                     .any(|b| matches!(b, ToolResultContentBlock::Image(_)));
                 let output = if has_image {
+                    let first_non_empty_text_idx = tr.content.iter().position(|b| {
+                        matches!(b, ToolResultContentBlock::Text(tc) if !tc.text.trim().is_empty())
+                    });
                     let mut parts: Vec<serde_json::Value> = Vec::new();
-                    for b in &tr.content {
+                    let mut error_handled = !tr.is_error;
+                    for (idx, b) in tr.content.iter().enumerate() {
                         match b {
-                            ToolResultContentBlock::Text(tc) => parts.push(serde_json::json!({
-                                "type": "input_text",
-                                "text": sanitize_surrogates_cow(&tc.text),
-                            })),
+                            ToolResultContentBlock::Text(tc) => {
+                                let sanitized = sanitize_surrogates_cow(&tc.text);
+                                let text = if !error_handled
+                                    && first_non_empty_text_idx == Some(idx)
+                                {
+                                    error_handled = true;
+                                    if sanitized == "No result provided"
+                                        || sanitized.starts_with("Error:")
+                                        || sanitized.starts_with("[Error]")
+                                    {
+                                        sanitized.into_owned()
+                                    } else {
+                                        format!("Error: {sanitized}")
+                                    }
+                                } else {
+                                    sanitized.into_owned()
+                                };
+                                parts.push(serde_json::json!({
+                                    "type": "input_text",
+                                    "text": text,
+                                }));
+                            }
                             ToolResultContentBlock::Image(img) => parts.push(serde_json::json!({
                                 "type": "input_image",
                                 "detail": "auto",
                                 "image_url": format!("data:{};base64,{}", img.mime_type, img.data),
                             })),
                         }
+                    }
+                    if tr.is_error && !error_handled {
+                        parts.insert(
+                            0,
+                            serde_json::json!({
+                                "type": "input_text",
+                                "text": "Error: tool execution failed",
+                            }),
+                        );
                     }
                     serde_json::Value::Array(parts)
                 } else {
@@ -515,6 +562,16 @@ pub fn build_openai_responses_request(
                             has_text = true;
                         }
                     }
+                    if tr.is_error {
+                        if text.trim().is_empty() {
+                            text = "Error: tool execution failed".to_string();
+                        } else if text != "No result provided"
+                            && !text.starts_with("Error:")
+                            && !text.starts_with("[Error]")
+                        {
+                            text = format!("Error: {text}");
+                        }
+                    }
                     serde_json::Value::String(text)
                 };
                 input_items.push(serde_json::json!({
@@ -527,6 +584,16 @@ pub fn build_openai_responses_request(
     }
 
     let mut req_map = serde_json::Map::new();
+    let base_host = reqwest::Url::parse(model.base_url.trim())
+        .ok()
+        .and_then(|u| crate::http_safety::normalized_url_host(&u));
+    let is_codex_oauth = (model.provider.trim().eq_ignore_ascii_case("openai-chatgpt")
+        || model.provider.trim().eq_ignore_ascii_case("openai-codex"))
+        && matches!(
+            base_host.as_deref(),
+            Some("chatgpt.com") | Some("www.chatgpt.com")
+        );
+
     req_map.insert("model".to_string(), serde_json::json!(model.id));
     req_map.insert("stream".to_string(), serde_json::json!(true));
     req_map.insert("store".to_string(), serde_json::json!(false));
@@ -536,12 +603,22 @@ pub fn build_openai_responses_request(
             "instructions".to_string(),
             serde_json::json!(instructions),
         );
+    } else if is_codex_oauth {
+        req_map.insert(
+            "instructions".to_string(),
+            serde_json::json!("You are a helpful coding assistant."),
+        );
     }
 
     req_map.insert("input".to_string(), serde_json::Value::Array(input_items));
 
     if let Some(tools) = &context.tools {
         if !tools.is_empty() {
+            let strict_tools = model
+                .compat
+                .as_ref()
+                .and_then(|c| c.supports_strict_tools)
+                .unwrap_or(false);
             let tool_vals: Vec<serde_json::Value> = tools
                 .iter()
                 .map(|t| {
@@ -550,18 +627,42 @@ pub fn build_openai_responses_request(
                         "name": t.name,
                         "description": t.description,
                         "parameters": t.parameters,
+                        "strict": strict_tools,
                     })
                 })
                 .collect();
             req_map.insert("tools".to_string(), serde_json::Value::Array(tool_vals));
+            match options.tool_choice {
+                Some(crate::types::ToolChoice::Auto) => {
+                    req_map.insert("tool_choice".to_string(), serde_json::json!("auto"));
+                }
+                Some(crate::types::ToolChoice::None) => {
+                    req_map.insert("tool_choice".to_string(), serde_json::json!("none"));
+                }
+                Some(crate::types::ToolChoice::Required) => {
+                    req_map.insert("tool_choice".to_string(), serde_json::json!("required"));
+                }
+                Some(crate::types::ToolChoice::Tool(ref name)) => {
+                    req_map.insert(
+                        "tool_choice".to_string(),
+                        serde_json::json!({
+                            "type": "function",
+                            "name": name,
+                        }),
+                    );
+                }
+                None => {}
+            }
         }
     }
 
-    if let Some(max_tokens) = options.max_tokens {
-        req_map.insert(
-            "max_output_tokens".to_string(),
-            serde_json::json!(max_tokens),
-        );
+    if !is_codex_oauth {
+        if let Some(max_tokens) = options.max_tokens {
+            req_map.insert(
+                "max_output_tokens".to_string(),
+                serde_json::json!(max_tokens),
+            );
+        }
     }
 
     let bare_id_lower = model.id.trim().to_ascii_lowercase();
@@ -579,28 +680,66 @@ pub fn build_openai_responses_request(
         }
     }
     if is_reasoning {
+        let wants_summary =
+            is_codex_oauth || options.thinking_display == Some(AnthropicThinkingDisplay::Summarized);
         if options.reasoning == Some(ThinkingLevel::Off) {
             if let Some(effort) =
-                crate::openai::openai_reasoning_effort_str(model, ThinkingLevel::Off)
+                crate::openai::openai_reasoning_effort_value(model, ThinkingLevel::Off)
             {
+                let mut off_obj = serde_json::Map::new();
+                off_obj.insert("effort".to_string(), serde_json::json!(effort));
+                if wants_summary && !effort.eq_ignore_ascii_case("none") {
+                    off_obj.insert("summary".to_string(), serde_json::json!("auto"));
+                }
                 req_map.insert(
                     "reasoning".to_string(),
-                    serde_json::json!({ "effort": effort }),
+                    serde_json::Value::Object(off_obj),
+                );
+                if !effort.eq_ignore_ascii_case("none") {
+                    req_map.insert(
+                        "include".to_string(),
+                        serde_json::json!(["reasoning.encrypted_content"]),
+                    );
+                }
+            } else {
+                // Locked reasoning model ignores Off; keep encrypted_content for stateless replay.
+                if wants_summary {
+                    req_map.insert(
+                        "reasoning".to_string(),
+                        serde_json::json!({ "summary": "auto" }),
+                    );
+                }
+                req_map.insert(
+                    "include".to_string(),
+                    serde_json::json!(["reasoning.encrypted_content"]),
                 );
             }
         } else {
+            let mut is_none_effort = false;
+            let mut reasoning_obj = serde_json::Map::new();
             if let Some(level) = options.reasoning {
-                if let Some(effort) = crate::openai::openai_reasoning_effort_str(model, level) {
-                    req_map.insert(
-                        "reasoning".to_string(),
-                        serde_json::json!({ "effort": effort }),
-                    );
+                if let Some(effort) = crate::openai::openai_reasoning_effort_value(model, level) {
+                    reasoning_obj.insert("effort".to_string(), serde_json::json!(effort));
+                    if effort.eq_ignore_ascii_case("none") {
+                        is_none_effort = true;
+                    }
                 }
             }
-            req_map.insert(
-                "include".to_string(),
-                serde_json::json!(["reasoning.encrypted_content"]),
-            );
+            if !is_none_effort && wants_summary {
+                reasoning_obj.insert("summary".to_string(), serde_json::json!("auto"));
+            }
+            if !reasoning_obj.is_empty() {
+                req_map.insert(
+                    "reasoning".to_string(),
+                    serde_json::Value::Object(reasoning_obj),
+                );
+            }
+            if !is_none_effort {
+                req_map.insert(
+                    "include".to_string(),
+                    serde_json::json!(["reasoning.encrypted_content"]),
+                );
+            }
         }
     }
 
@@ -618,6 +757,7 @@ enum OutputSlot {
     Thinking {
         content_index: usize,
         id: String,
+        last_summary_index: Option<u64>,
     },
     Text {
         content_index: usize,
@@ -733,24 +873,31 @@ impl OpenAiResponsesStreamState {
             return;
         }
 
-        let Ok(json) = serde_json::from_str::<serde_json::Value>(trimmed) else {
-            return;
+        let json = match serde_json::from_str::<serde_json::Value>(trimmed) {
+            Ok(v) => v,
+            Err(e) => {
+                self.received_terminal = true;
+                self.mark_error(format!("Malformed OpenAI Responses SSE JSON payload: {e}"));
+                self.finish_into(events);
+                return;
+            }
         };
 
-        if let Some(err_val) = json.get("error").filter(|v| !v.is_null()) {
-            self.received_terminal = true;
-            let err_msg = err_val
-                .get("message")
-                .and_then(|m| m.as_str())
-                .or_else(|| err_val.as_str())
-                .or_else(|| json.get("message").and_then(|m| m.as_str()))
-                .unwrap_or("OpenAI Responses error");
-            self.mark_error(err_msg);
-            self.finish_into(events);
-            return;
-        }
-
         let ev_type = json.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        if let Some(err_val) = json.get("error").filter(|v| !v.is_null()) {
+            if ev_type != "response.failed" && ev_type != "error" {
+                self.received_terminal = true;
+                let err_msg = err_val
+                    .get("message")
+                    .and_then(|m| m.as_str())
+                    .or_else(|| err_val.as_str())
+                    .or_else(|| json.get("message").and_then(|m| m.as_str()))
+                    .unwrap_or("OpenAI Responses error");
+                self.mark_error(err_msg);
+                self.finish_into(events);
+                return;
+            }
+        }
 
         if !self.started {
             self.started = true;
@@ -773,7 +920,8 @@ impl OpenAiResponsesStreamState {
                 let output_index = json
                     .get("output_index")
                     .and_then(|v| v.as_u64())
-                    .unwrap_or(0) as usize;
+                    .map(|n| n as usize)
+                    .unwrap_or_else(|| self.slots.keys().max().map_or(0, |m| m + 1));
                 if let Some(item) = json.get("item") {
                     let item_type = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
                     let item_id = item
@@ -781,6 +929,12 @@ impl OpenAiResponsesStreamState {
                         .and_then(|v| v.as_str())
                         .unwrap_or("")
                         .to_string();
+
+                    if matches!(item_type, "reasoning" | "message" | "function_call") {
+                        if let Some(prev) = self.slots.remove(&output_index) {
+                            self.close_slot(prev, None, events);
+                        }
+                    }
 
                     match item_type {
                         "reasoning" => {
@@ -797,6 +951,7 @@ impl OpenAiResponsesStreamState {
                                 OutputSlot::Thinking {
                                     content_index,
                                     id: item_id,
+                                    last_summary_index: None,
                                 },
                             );
                             events.push(AssistantMessageEvent::ThinkingStart {
@@ -872,16 +1027,41 @@ impl OpenAiResponsesStreamState {
                     .get("output_index")
                     .and_then(|v| v.as_u64())
                     .unwrap_or(0) as usize;
+                let summary_index = (ev_type == "response.reasoning_summary_text.delta")
+                    .then(|| json.get("summary_index").and_then(|v| v.as_u64()))
+                    .flatten();
                 let delta = json.get("delta").and_then(|v| v.as_str()).unwrap_or("");
                 if !delta.is_empty() {
-                    if let Some(OutputSlot::Thinking { content_index, .. }) =
-                        self.slots.get(&output_index)
+                    if let Some(OutputSlot::Thinking {
+                        content_index,
+                        last_summary_index,
+                        ..
+                    }) = self.slots.get_mut(&output_index)
                     {
                         let ci = *content_index;
+                        let need_sep = matches!(
+                            (summary_index, *last_summary_index),
+                            (Some(curr), Some(prev)) if curr != prev
+                        );
+                        if let Some(curr) = summary_index {
+                            *last_summary_index = Some(curr);
+                        }
+                        let mut emitted_sep = false;
                         if let Some(AssistantContentBlock::Thinking(tc)) =
                             self.output.content.get_mut(ci)
                         {
+                            if need_sep && !tc.thinking.is_empty() {
+                                tc.thinking.push_str("\n\n");
+                                emitted_sep = true;
+                            }
                             tc.thinking.push_str(delta);
+                        }
+                        if emitted_sep {
+                            events.push(AssistantMessageEvent::ThinkingDelta {
+                                content_index: ci,
+                                delta: "\n\n".to_string(),
+                                partial: self.output.metadata_clone(),
+                            });
                         }
                         events.push(AssistantMessageEvent::ThinkingDelta {
                             content_index: ci,
@@ -939,7 +1119,7 @@ impl OpenAiResponsesStreamState {
                         events.push(AssistantMessageEvent::ToolCallDelta {
                             content_index: ci,
                             delta: delta.to_string(),
-                            partial: self.output.clone(),
+                            partial: self.output.metadata_clone(),
                         });
                     }
                 }
@@ -949,7 +1129,14 @@ impl OpenAiResponsesStreamState {
                     .get("output_index")
                     .and_then(|v| v.as_u64())
                     .unwrap_or(0) as usize;
-                if let Some(args_str) = json.get("arguments").and_then(|v| v.as_str()) {
+                let done_args_str: Option<String> = match json.get("arguments") {
+                    Some(serde_json::Value::String(s)) => Some(s.clone()),
+                    Some(v @ (serde_json::Value::Object(_) | serde_json::Value::Array(_))) => {
+                        serde_json::to_string(v).ok()
+                    }
+                    _ => None,
+                };
+                if let Some(args_str) = done_args_str.as_deref() {
                     if let Some(OutputSlot::ToolCall { content_index, stream }) =
                         self.slots.get_mut(&output_index)
                     {
@@ -974,7 +1161,7 @@ impl OpenAiResponsesStreamState {
                             events.push(AssistantMessageEvent::ToolCallDelta {
                                 content_index: *content_index,
                                 delta: d,
-                                partial: self.output.clone(),
+                                partial: self.output.metadata_clone(),
                             });
                         }
                     }
@@ -987,117 +1174,7 @@ impl OpenAiResponsesStreamState {
                     .unwrap_or(0) as usize;
                 let item = json.get("item");
                 if let Some(slot) = self.slots.remove(&output_index) {
-                    match slot {
-                        OutputSlot::Thinking { content_index, id } => {
-                            if let Some(item_obj) = item {
-                                if let Some(AssistantContentBlock::Thinking(tc)) =
-                                    self.output.content.get_mut(content_index)
-                                {
-                                    if tc.thinking.is_empty() {
-                                        if let Some(summary_arr) =
-                                            item_obj.get("summary").and_then(|s| s.as_array())
-                                        {
-                                            let s_text = summary_arr
-                                                .iter()
-                                                .filter_map(|p| {
-                                                    p.get("text").and_then(|v| v.as_str())
-                                                })
-                                                .collect::<Vec<_>>()
-                                                .join("\n\n");
-                                            if !s_text.is_empty() {
-                                                tc.thinking = s_text;
-                                            }
-                                        }
-                                    }
-                                    tc.thinking_signature =
-                                        Some(serde_json::to_string(item_obj).unwrap_or(id));
-                                }
-                            }
-                            let content = if let Some(AssistantContentBlock::Thinking(tc)) =
-                                self.output.content.get(content_index)
-                            {
-                                tc.thinking.clone()
-                            } else {
-                                String::new()
-                            };
-                            events.push(AssistantMessageEvent::ThinkingEnd {
-                                content_index,
-                                content,
-                                partial: self.output.clone(),
-                            });
-                        }
-                        OutputSlot::Text { content_index, id } => {
-                            if let Some(item_obj) = item {
-                                if let Some(AssistantContentBlock::Text(tc)) =
-                                    self.output.content.get_mut(content_index)
-                                {
-                                    if tc.text.is_empty() {
-                                        if let Some(content_arr) =
-                                            item_obj.get("content").and_then(|c| c.as_array())
-                                        {
-                                            let t_text = content_arr
-                                                .iter()
-                                                .filter_map(|p| {
-                                                    p.get("text").and_then(|v| v.as_str())
-                                                })
-                                                .collect::<Vec<_>>()
-                                                .join("");
-                                            if !t_text.is_empty() {
-                                                tc.text = t_text;
-                                            }
-                                        }
-                                    }
-                                    tc.text_signature = Some(id);
-                                }
-                            }
-                            let content = if let Some(AssistantContentBlock::Text(tc)) =
-                                self.output.content.get(content_index)
-                            {
-                                tc.text.clone()
-                            } else {
-                                String::new()
-                            };
-                            events.push(AssistantMessageEvent::TextEnd {
-                                content_index,
-                                content,
-                                partial: self.output.clone(),
-                            });
-                        }
-                        OutputSlot::ToolCall {
-                            content_index,
-                            mut stream,
-                        } => {
-                            if let Some(args_str) =
-                                item.and_then(|i| i.get("arguments")).and_then(|v| v.as_str())
-                            {
-                                if !args_str.is_empty() {
-                                    stream.replace(args_str);
-                                }
-                            }
-                            let (args, err) = stream.finish();
-                            let tool_call = if let Some(AssistantContentBlock::ToolCall(tc)) =
-                                self.output.content.get_mut(content_index)
-                            {
-                                tc.arguments = args;
-                                tc.arguments_error = err;
-                                tc.clone()
-                            } else {
-                                ToolCall {
-                                    id: String::new(),
-                                    name: String::new(),
-                                    arguments: args,
-                                    arguments_error: err,
-                                    thought_signature: None,
-                                }
-                            };
-
-                            events.push(AssistantMessageEvent::ToolCallEnd {
-                                content_index,
-                                tool_call,
-                                partial: self.output.clone(),
-                            });
-                        }
-                    }
+                    self.close_slot(slot, item, events);
                 }
             }
             "response.completed" => {
@@ -1110,10 +1187,7 @@ impl OpenAiResponsesStreamState {
                         self.update_usage(usage);
                     }
                 }
-                if !matches!(
-                    self.output.stop_reason,
-                    StopReason::Error | StopReason::Aborted
-                ) {
+                if !self.output.stop_reason.is_terminal_failure() {
                     if self
                         .output
                         .content
@@ -1142,10 +1216,7 @@ impl OpenAiResponsesStreamState {
                         .and_then(|d| d.get("reason"))
                         .and_then(|v| v.as_str());
                 }
-                if !matches!(
-                    self.output.stop_reason,
-                    StopReason::Error | StopReason::Aborted
-                ) {
+                if !self.output.stop_reason.is_terminal_failure() {
                     if incomplete_reason == Some("content_filter") {
                         self.mark_error("Response incomplete due to content_filter");
                     } else {
@@ -1197,6 +1268,188 @@ impl OpenAiResponsesStreamState {
         out
     }
 
+    fn close_slot(
+        &mut self,
+        slot: OutputSlot,
+        item: Option<&serde_json::Value>,
+        events: &mut Vec<AssistantMessageEvent>,
+    ) {
+        match slot {
+            OutputSlot::Thinking {
+                content_index,
+                id,
+                ..
+            } => {
+                if let Some(item_obj) = item {
+                    if let Some(AssistantContentBlock::Thinking(tc)) =
+                        self.output.content.get_mut(content_index)
+                    {
+                        if tc.thinking.is_empty() {
+                            if let Some(summary_arr) =
+                                item_obj.get("summary").and_then(|s| s.as_array())
+                            {
+                                let s_text = summary_arr
+                                    .iter()
+                                    .filter_map(|p| p.get("text").and_then(|v| v.as_str()))
+                                    .collect::<Vec<_>>()
+                                    .join("\n\n");
+                                if !s_text.is_empty() {
+                                    tc.thinking = s_text;
+                                }
+                            }
+                        }
+                        let has_encrypted = item_obj
+                            .get("encrypted_content")
+                            .and_then(|v| v.as_str())
+                            .is_some_and(|s| !s.is_empty());
+                        if has_encrypted {
+                            tc.thinking_signature =
+                                Some(serde_json::to_string(item_obj).unwrap_or(id));
+                        }
+                    }
+                }
+                let content = if let Some(AssistantContentBlock::Thinking(tc)) =
+                    self.output.content.get(content_index)
+                {
+                    tc.thinking.clone()
+                } else {
+                    String::new()
+                };
+                events.push(AssistantMessageEvent::ThinkingEnd {
+                    content_index,
+                    content,
+                    partial: self.output.clone(),
+                });
+            }
+            OutputSlot::Text { content_index, id } => {
+                if let Some(item_obj) = item {
+                    if let Some(AssistantContentBlock::Text(tc)) =
+                        self.output.content.get_mut(content_index)
+                    {
+                        if tc.text.is_empty() {
+                            if let Some(content_arr) =
+                                item_obj.get("content").and_then(|c| c.as_array())
+                            {
+                                let t_text = content_arr
+                                    .iter()
+                                    .filter_map(|p| {
+                                        p.get("text")
+                                            .and_then(|v| v.as_str())
+                                            .filter(|s| !s.is_empty())
+                                            .or_else(|| {
+                                                p.get("refusal")
+                                                    .and_then(|v| v.as_str())
+                                                    .filter(|s| !s.is_empty())
+                                            })
+                                    })
+                                    .collect::<Vec<_>>()
+                                    .join("");
+                                if !t_text.is_empty() {
+                                    tc.text = t_text;
+                                }
+                            }
+                        }
+                        let effective_sig = if !id.is_empty() {
+                            Some(id)
+                        } else {
+                            item_obj
+                                .get("id")
+                                .and_then(|v| v.as_str())
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string)
+                        };
+                        if let Some(sig) = effective_sig {
+                            tc.text_signature = Some(sig);
+                        }
+                    }
+                }
+                let content = if let Some(AssistantContentBlock::Text(tc)) =
+                    self.output.content.get(content_index)
+                {
+                    tc.text.clone()
+                } else {
+                    String::new()
+                };
+                events.push(AssistantMessageEvent::TextEnd {
+                    content_index,
+                    content,
+                    partial: self.output.clone(),
+                });
+            }
+            OutputSlot::ToolCall {
+                content_index,
+                mut stream,
+            } => {
+                if let Some(item_obj) = item {
+                    match item_obj.get("arguments") {
+                        Some(serde_json::Value::String(args_str)) if !args_str.is_empty() => {
+                            stream.replace(args_str);
+                        }
+                        Some(v @ (serde_json::Value::Object(_) | serde_json::Value::Array(_))) => {
+                            if let Ok(serialized) = serde_json::to_string(v) {
+                                stream.replace(&serialized);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                let (args, err) = stream.finish();
+                let tool_call = if let Some(AssistantContentBlock::ToolCall(tc)) =
+                    self.output.content.get_mut(content_index)
+                {
+                    if let Some(item_obj) = item {
+                        if tc.name.is_empty() {
+                            if let Some(n) = item_obj
+                                .get("name")
+                                .and_then(|v| v.as_str())
+                                .filter(|s| !s.is_empty())
+                            {
+                                tc.name = n.to_string();
+                            }
+                        }
+                        if tc.id.is_empty() || !tc.id.contains('|') {
+                            let call_id = item_obj
+                                .get("call_id")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("");
+                            let item_id =
+                                item_obj.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                            let new_id = if !call_id.is_empty() && !item_id.is_empty() {
+                                Some(format!("{call_id}|{item_id}"))
+                            } else if tc.id.is_empty() && !call_id.is_empty() {
+                                Some(call_id.to_string())
+                            } else if tc.id.is_empty() && !item_id.is_empty() {
+                                Some(item_id.to_string())
+                            } else {
+                                None
+                            };
+                            if let Some(resolved_id) = new_id {
+                                tc.id = resolved_id;
+                            }
+                        }
+                    }
+                    tc.arguments = args;
+                    tc.arguments_error = err;
+                    tc.clone()
+                } else {
+                    ToolCall {
+                        id: String::new(),
+                        name: String::new(),
+                        arguments: args,
+                        arguments_error: err,
+                        thought_signature: None,
+                    }
+                };
+
+                events.push(AssistantMessageEvent::ToolCallEnd {
+                    content_index,
+                    tool_call,
+                    partial: self.output.clone(),
+                });
+            }
+        }
+    }
+
     /// Closes any remaining active blocks and appends the terminal completion event to `events`.
     pub fn finish_into(&mut self, events: &mut Vec<AssistantMessageEvent>) -> AssistantMessage {
         let mut indices: Vec<usize> = self.slots.keys().copied().collect();
@@ -1204,63 +1457,7 @@ impl OpenAiResponsesStreamState {
 
         for idx in indices {
             if let Some(slot) = self.slots.remove(&idx) {
-                match slot {
-                    OutputSlot::Thinking { content_index, .. } => {
-                        let content = if let Some(AssistantContentBlock::Thinking(tc)) =
-                            self.output.content.get(content_index)
-                        {
-                            tc.thinking.clone()
-                        } else {
-                            String::new()
-                        };
-                        events.push(AssistantMessageEvent::ThinkingEnd {
-                            content_index,
-                            content,
-                            partial: self.output.clone(),
-                        });
-                    }
-                    OutputSlot::Text { content_index, .. } => {
-                        let content = if let Some(AssistantContentBlock::Text(tc)) =
-                            self.output.content.get(content_index)
-                        {
-                            tc.text.clone()
-                        } else {
-                            String::new()
-                        };
-                        events.push(AssistantMessageEvent::TextEnd {
-                            content_index,
-                            content,
-                            partial: self.output.clone(),
-                        });
-                    }
-                    OutputSlot::ToolCall {
-                        content_index,
-                        stream,
-                    } => {
-                        let (args, err) = stream.finish();
-                        let tool_call = if let Some(AssistantContentBlock::ToolCall(tc)) =
-                            self.output.content.get_mut(content_index)
-                        {
-                            tc.arguments = args;
-                            tc.arguments_error = err;
-                            tc.clone()
-                        } else {
-                            ToolCall {
-                                id: String::new(),
-                                name: String::new(),
-                                arguments: args,
-                                arguments_error: err,
-                                thought_signature: None,
-                            }
-                        };
-
-                        events.push(AssistantMessageEvent::ToolCallEnd {
-                            content_index,
-                            tool_call,
-                            partial: self.output.clone(),
-                        });
-                    }
-                }
+                self.close_slot(slot, None, events);
             }
         }
 
@@ -1276,10 +1473,7 @@ impl OpenAiResponsesStreamState {
 
         if !self.done {
             self.done = true;
-            if matches!(
-                self.output.stop_reason,
-                StopReason::Error | StopReason::Aborted
-            ) {
+            if self.output.stop_reason.is_terminal_failure() {
                 events.push(AssistantMessageEvent::Error {
                     reason: self.output.stop_reason,
                     error: self.output.clone(),
@@ -1741,12 +1935,13 @@ mod tests {
             } => {
                 assert_eq!(*content_index, 0);
                 assert_eq!(delta, r#"{"query":"hel"#);
-                match &partial.content[0] {
+                assert!(partial.content.is_empty());
+                match &state.output.content[0] {
                     AssistantContentBlock::ToolCall(tc) => {
                         assert_eq!(
                             tc.arguments.get("query").and_then(|v| v.as_str()),
                             Some("hel"),
-                            "ToolCallDelta partial AssistantMessage must reflect parsed partial arguments incrementally"
+                            "state.output must reflect parsed partial arguments incrementally"
                         );
                     }
                     _ => panic!("Expected ToolCall at index 0"),
@@ -1774,12 +1969,13 @@ mod tests {
             } => {
                 assert_eq!(*content_index, 0);
                 assert_eq!(delta, r#"lo"}"#);
-                match &partial.content[0] {
+                assert!(partial.content.is_empty());
+                match &state.output.content[0] {
                     AssistantContentBlock::ToolCall(tc) => {
                         assert_eq!(
                             tc.arguments.get("query").and_then(|v| v.as_str()),
                             Some("hello"),
-                            "ToolCallDelta partial AssistantMessage must reflect parsed arguments incrementally"
+                            "state.output must reflect parsed arguments incrementally"
                         );
                     }
                     _ => panic!("Expected ToolCall at index 0"),
@@ -2164,10 +2360,11 @@ mod tests {
             })
             .expect("ToolCallDelta emitted");
         assert_eq!(delta.0, 1);
-        assert_eq!(delta.1.content.len(), 2);
-        assert!(matches!(delta.1.content[0], AssistantContentBlock::Text(_)));
+        assert!(delta.1.content.is_empty());
+        assert_eq!(state.output.content.len(), 2);
+        assert!(matches!(state.output.content[0], AssistantContentBlock::Text(_)));
         assert!(matches!(
-            delta.1.content[1],
+            state.output.content[1],
             AssistantContentBlock::ToolCall(_)
         ));
     }
@@ -2317,7 +2514,7 @@ mod tests {
             "missing Copilot-Integration-Id default in:\n{raw_req}"
         );
         assert!(
-            lower.contains("editor-plugin-version: copilot-chat/0.26.0\r\n"),
+            lower.contains("editor-plugin-version: copilot-chat/0.35.0\r\n"),
             "missing Editor-Plugin-Version default in:\n{raw_req}"
         );
         assert!(
@@ -2363,7 +2560,7 @@ mod tests {
         assert!(req_none.get("prompt_cache_retention").is_none());
 
         // Azure OpenAI Responses and custom localhost base URL must omit both unless opted in.
-        let azure = crate::catalog::resolve_model("azure-openai-responses", Some("gpt-4o"))
+        let azure = crate::catalog::resolve_model("azure-openai-responses", Some("gpt-6.2-sol"))
             .expect("azure model");
         let req_azure = build_openai_responses_request(&azure, &Context::default(), &long_opts);
         assert!(req_azure.get("prompt_cache_key").is_none());
@@ -2595,5 +2792,255 @@ mod tests {
         let norm = normalize_responses_tool_call_id(&format!("call_1|{long_item}"), &non_reasoning, &same_src);
         let (_, item_part) = norm.split_once('|').unwrap();
         assert!(item_part.starts_with("fc_") && item_part.len() <= 64, "{norm}");
+    }
+
+    #[test]
+    fn batch2_responses_strict_false_summary_auto_codex_oauth_and_tool_choice() {
+        let mut model = test_responses_model();
+        model.reasoning = true;
+        let ctx = Context {
+            system_prompt: None,
+            messages: vec![Message::User(UserMessage {
+                content: UserContent::Text("hi".to_string()),
+                timestamp: 1,
+            })],
+            tools: Some(vec![ToolDefinition {
+                name: "search".to_string(),
+                description: "search".to_string(),
+                parameters: serde_json::json!({"type": "object"}),
+            }]),
+        };
+        let req = build_openai_responses_request(
+            &model,
+            &ctx,
+            &StreamOptions {
+                reasoning: Some(ThinkingLevel::Low),
+                tool_choice: Some(ToolChoice::None),
+                ..Default::default()
+            },
+        );
+        assert_eq!(req["tools"][0]["strict"], false);
+        assert!(req["reasoning"].get("summary").is_none());
+        assert_eq!(req["tool_choice"], "none");
+
+        let req_sum = build_openai_responses_request(
+            &model,
+            &ctx,
+            &StreamOptions {
+                reasoning: Some(ThinkingLevel::Low),
+                thinking_display: Some(AnthropicThinkingDisplay::Summarized),
+                ..Default::default()
+            },
+        );
+        assert_eq!(req_sum["reasoning"]["summary"], "auto");
+
+        let mut gpt51 = test_responses_model();
+        gpt51.id = "gpt-5.1".to_string();
+        gpt51.reasoning = true;
+        let mut tmap = std::collections::HashMap::new();
+        tmap.insert("low".to_string(), Some("none".to_string()));
+        gpt51.thinking_level_map = Some(tmap);
+        let req_none_effort = build_openai_responses_request(
+            &gpt51,
+            &ctx,
+            &StreamOptions {
+                reasoning: Some(ThinkingLevel::Low),
+                ..Default::default()
+            },
+        );
+        assert_eq!(req_none_effort["reasoning"]["effort"], "none");
+        assert!(req_none_effort["reasoning"].get("summary").is_none());
+        assert!(req_none_effort.get("include").is_none());
+
+        let mut codex_api = test_responses_model();
+        codex_api.provider = "openai-codex".to_string();
+        codex_api.base_url = "".to_string();
+        let req_codex_api = build_openai_responses_request(
+            &codex_api,
+            &ctx,
+            &StreamOptions {
+                max_tokens: Some(1024),
+                ..Default::default()
+            },
+        );
+        assert!(req_codex_api.get("instructions").is_none());
+        assert_eq!(req_codex_api["max_output_tokens"], 1024);
+
+        let mut codex = test_responses_model();
+        codex.provider = "openai-chatgpt".to_string();
+        codex.base_url = "https://chatgpt.com/backend-api/codex".to_string();
+        codex.reasoning = true;
+        let req_codex = build_openai_responses_request(
+            &codex,
+            &ctx,
+            &StreamOptions {
+                reasoning: Some(ThinkingLevel::Low),
+                max_tokens: Some(1024),
+                ..Default::default()
+            },
+        );
+        assert_eq!(req_codex["instructions"], "You are a helpful coding assistant.");
+        assert_eq!(req_codex["reasoning"]["summary"], "auto");
+        assert!(req_codex.get("max_output_tokens").is_none());
+    }
+
+    #[test]
+    fn review_fixes_image_first_error_prefix_and_null_refusal_fallback() {
+        let model = test_responses_model();
+        let ctx = Context {
+            system_prompt: None,
+            messages: vec![
+                Message::Assistant(AssistantMessage {
+                    content: vec![
+                        AssistantContentBlock::ToolCall(ToolCall {
+                            id: "c1".to_string(),
+                            name: "read".to_string(),
+                            arguments: serde_json::Map::new(),
+                            arguments_error: None,
+                            thought_signature: None,
+                        }),
+                        AssistantContentBlock::ToolCall(ToolCall {
+                            id: "c2".to_string(),
+                            name: "read".to_string(),
+                            arguments: serde_json::Map::new(),
+                            arguments_error: None,
+                            thought_signature: None,
+                        }),
+                        AssistantContentBlock::ToolCall(ToolCall {
+                            id: "c3".to_string(),
+                            name: "read".to_string(),
+                            arguments: serde_json::Map::new(),
+                            arguments_error: None,
+                            thought_signature: None,
+                        }),
+                    ],
+                    api: model.api.clone(),
+                    provider: model.provider.clone(),
+                    model: model.id.clone(),
+                    response_id: None,
+                    usage: Usage::default(),
+                    stop_reason: StopReason::ToolUse,
+                    error_message: None,
+                    timestamp: 0,
+                }),
+                Message::ToolResult(ToolResultMessage {
+                    tool_call_id: "c1".to_string(),
+                    tool_name: "read".to_string(),
+                    content: vec![
+                        ToolResultContentBlock::Image(ImageContent {
+                            data: "AA==".to_string(),
+                            mime_type: "image/png".to_string(),
+                        }),
+                        ToolResultContentBlock::Text(TextContent {
+                            text: "Error: bad image".to_string(),
+                            text_signature: None,
+                        }),
+                    ],
+                    details: None,
+                    is_error: true,
+                    timestamp: 1,
+                    duration_ms: None,
+                    usage: None,
+                }),
+                Message::ToolResult(ToolResultMessage {
+                    tool_call_id: "c2".to_string(),
+                    tool_name: "read".to_string(),
+                    content: vec![
+                        ToolResultContentBlock::Image(ImageContent {
+                            data: "BB==".to_string(),
+                            mime_type: "image/png".to_string(),
+                        }),
+                        ToolResultContentBlock::Text(TextContent {
+                            text: "click failed".to_string(),
+                            text_signature: None,
+                        }),
+                    ],
+                    details: None,
+                    is_error: true,
+                    timestamp: 2,
+                    duration_ms: None,
+                    usage: None,
+                }),
+                Message::ToolResult(ToolResultMessage {
+                    tool_call_id: "c3".to_string(),
+                    tool_name: "read".to_string(),
+                    content: vec![ToolResultContentBlock::Image(ImageContent {
+                        data: "CC==".to_string(),
+                        mime_type: "image/png".to_string(),
+                    })],
+                    details: None,
+                    is_error: true,
+                    timestamp: 3,
+                    duration_ms: None,
+                    usage: None,
+                }),
+            ],
+            tools: None,
+        };
+        let req = build_openai_responses_request(&model, &ctx, &StreamOptions::default());
+        let outputs: Vec<&serde_json::Value> = req["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|item| item["type"] == "function_call_output")
+            .collect();
+        assert_eq!(outputs.len(), 3);
+        assert_eq!(outputs[0]["output"].as_array().unwrap().len(), 2);
+        assert_eq!(outputs[0]["output"][1]["text"], "Error: bad image");
+        assert_eq!(outputs[1]["output"].as_array().unwrap().len(), 2);
+        assert_eq!(outputs[1]["output"][1]["text"], "Error: click failed");
+        assert_eq!(outputs[2]["output"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            outputs[2]["output"][0]["text"],
+            "Error: tool execution failed"
+        );
+        assert_eq!(outputs[2]["output"][1]["type"], "input_image");
+
+        let mut st = OpenAiResponsesStreamState::new(&model);
+        let mut events = Vec::new();
+        st.process_chunk_into(
+            &serde_json::json!({
+                "type": "response.output_item.added",
+                "output_index": 0,
+                "item": { "type": "message", "id": "msg_1" }
+            }).to_string(),
+            &mut events,
+        );
+        st.process_chunk_into(
+            &serde_json::json!({
+                "type": "response.output_item.done",
+                "output_index": 0,
+                "item": {
+                    "type": "message",
+                    "id": "msg_1",
+                    "content": [{ "type": "refusal", "text": null, "refusal": "Policy violation" }]
+                }
+            }).to_string(),
+            &mut events,
+        );
+        assert_eq!(st.output.text_content(), "Policy violation");
+
+        // ThinkingLevel::Off mapped to non-"none" effort emits summary + encrypted_content include
+        let mut mapped_off_model = model.clone();
+        mapped_off_model.reasoning = true;
+        mapped_off_model.thinking_level_map = Some(crate::types::ThinkingLevelMap::from([(
+            "off".to_string(),
+            Some("low".to_string()),
+        )]));
+        let mapped_off_req = build_openai_responses_request(
+            &mapped_off_model,
+            &Context::default(),
+            &StreamOptions {
+                reasoning: Some(ThinkingLevel::Off),
+                thinking_display: Some(AnthropicThinkingDisplay::Summarized),
+                ..Default::default()
+            },
+        );
+        assert_eq!(mapped_off_req["reasoning"]["effort"], "low");
+        assert_eq!(mapped_off_req["reasoning"]["summary"], "auto");
+        assert_eq!(
+            mapped_off_req["include"],
+            serde_json::json!(["reasoning.encrypted_content"])
+        );
     }
 }

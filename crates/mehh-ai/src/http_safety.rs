@@ -117,10 +117,12 @@ fn is_always_blocked_v4(v4: Ipv4Addr) -> bool {
 fn embedded_v4_from_v6(v6: Ipv6Addr) -> Option<Ipv4Addr> {
     let segs = v6.segments();
     // ::ffff:0:0/96 (IPv4-mapped), ::/96 (IPv4-compatible),
-    // ::ffff:0:0:0/96 (RFC 2765 IPv4-translated), 64:ff9b::/96 (NAT64)
+    // ::ffff:0:0:0/96 (RFC 2765 IPv4-translated), 64:ff9b::/96 (NAT64),
+    // ISATAP (*:0000:5efe::/96 with u/g bits cleared: segs[4] & 0xfcff == 0 && segs[5] == 0x5efe)
     let embeds_v4 = (segs[0..5] == [0, 0, 0, 0, 0] && (segs[5] == 0xffff || segs[5] == 0))
         || (segs[0..4] == [0, 0, 0, 0] && segs[4] == 0xffff && segs[5] == 0)
-        || (segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2..6] == [0, 0, 0, 0]);
+        || (segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2..6] == [0, 0, 0, 0])
+        || ((segs[4] & 0xfcff) == 0 && segs[5] == 0x5efe);
     if embeds_v4 {
         Some(Ipv4Addr::new(
             (segs[6] >> 8) as u8,
@@ -163,8 +165,17 @@ fn transition_embedded_v4_hits_metadata(v6: Ipv6Addr) -> bool {
             return true;
         }
     }
-    // RFC 4380 Teredo (2001:0000::/32): obscured IPv4 in segments 6-7
+    // RFC 4380 Teredo (2001:0000::/32): Teredo server IPv4 in segments 2-3, obscured IPv4 in segments 6-7
     if segs[0] == 0x2001 && segs[1] == 0x0000 {
+        let server_v4 = Ipv4Addr::new(
+            (segs[2] >> 8) as u8,
+            segs[2] as u8,
+            (segs[3] >> 8) as u8,
+            segs[3] as u8,
+        );
+        if is_always_blocked_v4(server_v4) {
+            return true;
+        }
         let hi = !segs[6];
         let lo = !segs[7];
         let v4 = Ipv4Addr::new((hi >> 8) as u8, hi as u8, (lo >> 8) as u8, lo as u8);
@@ -224,7 +235,9 @@ pub fn is_private_or_local_ip(ip: IpAddr) -> bool {
                 return true;
             }
             if let Some(v4) = embedded_v4_from_v6(v6) {
-                return is_private_or_local_ip(IpAddr::V4(v4));
+                if is_private_or_local_ip(IpAddr::V4(v4)) {
+                    return true;
+                }
             }
             let segs = v6.segments();
             // Local NAT64 (64:ff9b:1::/48), 6to4 (2002::/16), Teredo (2001:0000::/32),
@@ -238,6 +251,7 @@ pub fn is_private_or_local_ip(ip: IpAddr) -> bool {
                 || (segs[0] == 0x2001 && segs[1] == 0x0002 && segs[2] == 0)
                 || (segs[0] == 0x2001 && (segs[1] & 0xfff0) == 0x0020)
                 || (segs[0] == 0x2001 && segs[1] == 0x0db8)
+                || (segs[0] == 0x3fff && (segs[1] & 0xf000) == 0)
                 || (segs[0] & 0xfe00) == 0xfc00
                 || (segs[0] & 0xffc0) == 0xfe80
                 || (segs[0] & 0xffc0) == 0xfec0
@@ -316,8 +330,11 @@ pub fn sanitize_url_for_error(raw: &str) -> String {
     }
     let without_frag_query = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
     if let Some((scheme, rest)) = without_frag_query.split_once("://") {
-        let host_part = rest.rsplit_once('@').map(|(_, h)| h).unwrap_or(rest);
-        format!("{scheme}://{host_part}")
+        let auth_end = rest.find('/').unwrap_or(rest.len());
+        let authority = &rest[..auth_end];
+        let suffix = &rest[auth_end..];
+        let host_part = authority.rsplit_once('@').map(|(_, h)| h).unwrap_or(authority);
+        format!("{scheme}://{host_part}{suffix}")
     } else {
         without_frag_query.to_string()
     }
@@ -341,7 +358,10 @@ pub(crate) fn insert_custom_headers(
     headers: Option<&std::collections::HashMap<String, String>>,
 ) -> Result<(), String> {
     if let Some(map) = headers {
-        for (k, v) in map {
+        let mut entries: Vec<(&str, &str)> =
+            map.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        entries.sort_unstable_by(|a, b| a.0.cmp(b.0));
+        for (k, v) in entries {
             let name = reqwest::header::HeaderName::from_bytes(k.as_bytes())
                 .map_err(|e| format!("Invalid header name '{k}': {e}"))?;
             let value = reqwest::header::HeaderValue::from_str(v)
@@ -350,6 +370,21 @@ pub(crate) fn insert_custom_headers(
         }
     }
     Ok(())
+}
+
+/// Normalizes and validates an LLM provider endpoint URL (`http`/`https`, no embedded
+/// credentials, and not targeting cloud metadata hosts/IPs while allowing local/LAN providers).
+pub fn validate_provider_url(raw: &str) -> anyhow::Result<reqwest::Url> {
+    let url = normalize_and_validate_http_url(raw).map_err(|e| {
+        anyhow::anyhow!("Invalid provider URL '{}': {e}", sanitize_url_for_error(raw))
+    })?;
+    check_url_host_policy(DnsPolicy::AllowPrivate, &url).map_err(|e| {
+        anyhow::anyhow!(
+            "Invalid provider URL '{}': {e}",
+            sanitize_url_for_error(url.as_str())
+        )
+    })?;
+    Ok(url)
 }
 
 /// Normalizes a caller-supplied URL (`http`/`https` only, repairs whitespace after `://`,
@@ -541,8 +576,13 @@ fn has_sensitive_token_prefix(raw: &str) -> bool {
                 || candidate.starts_with("xoxp-")
                 || candidate.starts_with("xoxs-")
                 || candidate.starts_with("xoxa-")
+                || candidate.starts_with("xai-")
         }
+        Some(b'f') => candidate.starts_with("fw_"),
+        Some(b'c') => candidate.starts_with("csk-"),
+        Some(b'p') => candidate.starts_with("pplx-"),
         Some(b'h') => candidate.starts_with("hf_"),
+        Some(b'y') => candidate.starts_with("ya29."),
         _ => false,
     }
 }
@@ -642,14 +682,26 @@ pub fn url_contains_potential_secret(url: &reqwest::Url) -> bool {
         }
     }
     if let Some(raw_frag) = url.fragment() {
-        let frag_query = raw_frag.split_once('?').map(|(_, q)| q).unwrap_or(raw_frag);
-        for piece in frag_query.split('&') {
+        let decode_component = |s: &str| -> String {
+            let plus_fixed = if s.contains('+') {
+                Cow::Owned(s.replace('+', " "))
+            } else {
+                Cow::Borrowed(s)
+            };
+            percent_decode_ascii(&plus_fixed).into_owned()
+        };
+        for piece in raw_frag.split(['&', ';', '/', '?']) {
             if piece.is_empty() {
                 continue;
             }
-            let (raw_key, value) = piece.split_once('=').unwrap_or((piece, ""));
-            let key = percent_decode_ascii(raw_key);
-            if query_pair_is_sensitive(&key, value) || has_sensitive_token_prefix(piece) {
+            let (raw_key, raw_val) = piece.split_once('=').unwrap_or((piece, ""));
+            let key = decode_component(raw_key);
+            let value = decode_component(raw_val);
+            if query_pair_is_sensitive(&key, &value) {
+                return true;
+            }
+            let decoded_piece = decode_component(piece);
+            if has_sensitive_token_prefix(piece) || has_sensitive_token_prefix(&decoded_piece) {
                 return true;
             }
         }
@@ -987,6 +1039,10 @@ mod tests {
             "https://example.com/v1/models?key=AIzaSyDummyGoogleKeyValue12345",
             "https://example.com/bedrock/ABSKDummyBedrockTokenValue12345",
             "https://example.com/bedrock/bedrock-api-key-dummy12345",
+            "https://example.com/?k=xai-secret12345",
+            "https://example.com/?k=fw_secret12345",
+            "https://example.com/?k=csk-secret12345",
+            "https://example.com/?k=pplx-secret12345",
         ] {
             let url = reqwest::Url::parse(raw).unwrap();
             assert!(
@@ -994,5 +1050,64 @@ mod tests {
                 "expected secret detection for {raw}"
             );
         }
+        assert!(is_private_or_local_ip("3fff::1".parse().unwrap()));
+        assert!(!is_private_or_local_ip("3ffe::1".parse().unwrap()));
+    }
+
+    #[test]
+    fn http_safety_isatap_teredo_fragment_and_validate_provider_url() {
+        // ISATAP and Teredo server IPv4 metadata checks under AllowPrivate
+        assert!(is_always_blocked_ip(
+            "fe80::5efe:169.254.169.254".parse().unwrap()
+        ));
+        assert!(is_always_blocked_ip(
+            "fc00::5efe:169.254.169.254".parse().unwrap()
+        ));
+        assert!(is_private_or_local_ip(
+            "2001:4860::5efe:127.0.0.1".parse().unwrap()
+        ));
+        // Private/reserved IPv6 prefix with public ISATAP IPv4 must still be treated as private.
+        for addr in [
+            "fd00::5efe:1.1.1.1",
+            "fc00::5efe:8.8.8.8",
+            "2002:0a00:0001::5efe:1.1.1.1",
+        ] {
+            assert!(
+                is_private_or_local_ip(addr.parse().unwrap()),
+                "{addr} must not bypass IPv6 prefix checks"
+            );
+        }
+        assert!(!is_private_or_local_ip("::ffff:1.1.1.1".parse().unwrap()));
+        // Teredo with metadata server IPv4 169.254.169.254 (0xa9fe:a9fe) in segs[2..4]
+        assert!(is_always_blocked_ip(
+            "2001:0000:a9fe:a9fe::1".parse().unwrap()
+        ));
+
+        // Fragment secret bypass cases
+        for raw in [
+            "https://example.com/#access_token=secret?foo=bar",
+            "https://example.com/#/auth/sk-ant-123456",
+            "https://example.com/#q=Bearer+eyJhbGciOiJIUzI1NiJ9",
+            "https://example.com/#sk%2Dant-123456",
+            "https://example.com/#ya29.googleOAuthToken123",
+        ] {
+            let url = reqwest::Url::parse(raw).unwrap();
+            assert!(
+                url_contains_potential_secret(&url),
+                "expected fragment secret detection for {raw}"
+            );
+        }
+
+        // validate_provider_url blocks metadata IP literals and embedded creds while allowing localhost/LAN
+        assert!(validate_provider_url("http://169.254.169.254/v1").is_err());
+        assert!(validate_provider_url("http://[fd00:ec2::254]/v1").is_err());
+        assert!(validate_provider_url("https://user:pass@example.com/v1").is_err());
+        assert!(validate_provider_url("http://127.0.0.1:11434/v1").is_ok());
+
+        // sanitize_url_for_error preserves '@' in unparseable path
+        assert_eq!(
+            sanitize_url_for_error("http://[::1/foo/@bar"),
+            "http://[::1/foo/@bar"
+        );
     }
 }

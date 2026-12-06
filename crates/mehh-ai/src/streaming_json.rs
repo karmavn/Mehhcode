@@ -640,6 +640,7 @@ impl StreamingJsonParser {
             return;
         }
         let slot = self.value_slot();
+        let counted = slot.is_some();
         let is_array = matches!(container, Container::Array(_));
         self.stack.push(Frame {
             container,
@@ -649,24 +650,29 @@ impl StreamingJsonParser {
             key: None,
             phase: if is_array { Phase::Value } else { Phase::Key },
         });
-        self.path_cost += 1;
+        if counted {
+            self.path_cost += 1;
+        }
         self.dirty = true;
     }
 
     fn close_container(&mut self) {
         let Some(frame) = self.stack.pop() else { return; };
+        let counted = frame.slot.is_some();
         self.path_cost = self
             .path_cost
-            .saturating_sub(frame.size + frame.byte_weight + 1);
+            .saturating_sub(frame.size + frame.byte_weight + usize::from(counted));
         self.dirty = true;
         let closed_weight = (frame.size + frame.byte_weight) / 4;
         let val = match frame.container {
             Container::Object(m) => Value::Object(m),
             Container::Array(a) => Value::Array(a),
         };
-        if let Some(parent) = self.stack.last_mut() {
-            parent.byte_weight += closed_weight;
-            self.path_cost += closed_weight;
+        if counted {
+            if let Some(parent) = self.stack.last_mut() {
+                parent.byte_weight += closed_weight;
+                self.path_cost += closed_weight;
+            }
         }
         self.place(frame.slot, val);
         self.value_ended();
@@ -755,6 +761,8 @@ impl StreamingJsonParser {
     }
 }
 
+const MAX_TOOL_ARGS_BYTES: usize = 16 * 1024 * 1024;
+
 /// Helper tracking streaming tool call argument chunks.
 #[derive(Debug, Default)]
 pub struct ToolCallArgumentsStream {
@@ -762,6 +770,7 @@ pub struct ToolCallArgumentsStream {
     parser: StreamingJsonParser,
     snapshot_rev: u64,
     arguments: Map<String, Value>,
+    overflowed: bool,
 }
 
 impl ToolCallArgumentsStream {
@@ -779,6 +788,13 @@ impl ToolCallArgumentsStream {
     }
 
     pub fn append_if_changed(&mut self, delta: &str) -> Option<&Map<String, Value>> {
+        if self.overflowed {
+            return None;
+        }
+        if self.text.len().saturating_add(delta.len()) > MAX_TOOL_ARGS_BYTES {
+            self.overflowed = true;
+            return None;
+        }
         self.text.push_str(delta);
         self.parser.append(delta);
         self.update_partial_if_changed()
@@ -790,7 +806,7 @@ impl ToolCallArgumentsStream {
     }
 
     pub fn replace_if_changed(&mut self, text: &str) -> Option<&Map<String, Value>> {
-        if text.starts_with(&self.text) {
+        if !self.overflowed && text.starts_with(&self.text) {
             let delta = &text[self.text.len()..];
             if delta.is_empty() {
                 None
@@ -803,6 +819,7 @@ impl ToolCallArgumentsStream {
             self.parser = StreamingJsonParser::new();
             self.snapshot_rev = 0;
             self.arguments.clear();
+            self.overflowed = false;
             if let Some(updated) = self.append_if_changed(text) {
                 let _ = updated;
                 Some(&self.arguments)
@@ -815,6 +832,14 @@ impl ToolCallArgumentsStream {
     }
 
     pub fn finish(self) -> (Map<String, Value>, Option<String>) {
+        if self.overflowed {
+            return (
+                Map::new(),
+                Some(format!(
+                    "Tool arguments exceeded maximum size of {MAX_TOOL_ARGS_BYTES} bytes"
+                )),
+            );
+        }
         parse_tool_call_arguments(Some(&self.text))
     }
 
@@ -1017,5 +1042,16 @@ mod tests {
         assert_eq!(acc.replace_if_changed(r#"{"a":1}"#).unwrap().get("a"), Some(&serde_json::json!(1)));
         let cleared = acc.replace_if_changed("").expect("clearing non-empty arguments must signal change");
         assert!(cleared.is_empty());
+    }
+
+    #[test]
+    fn uncounted_container_close_does_not_leak_path_cost() {
+        let mut p = StreamingJsonParser::new();
+        p.append(r#"{"a": 1, {"b": 2, "c": 3}}"#);
+        assert_eq!(p.path_cost, 0);
+        let mut p2 = StreamingJsonParser::new();
+        p2.append(r#"{"a": 1, {"b": 2, "c": 3}"#);
+        // Root object (1) + "a":1 (1) = 2; nested uncounted object elements must not leak.
+        assert_eq!(p2.path_cost, 2);
     }
 }

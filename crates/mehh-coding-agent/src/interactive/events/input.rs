@@ -9,6 +9,9 @@ pub(super) async fn apply_tool_approval_decision(
     state.selector = None;
     state.approval_first_rendered_at = None;
     if let Some(pending) = state.pending_approval.take() {
+        if pending.reply_tx.is_closed() {
+            return;
+        }
         if decision.persist_rule || decision.session_rule {
             let arg_prefix = pending
                 .args
@@ -132,6 +135,12 @@ pub(in crate::interactive) async fn handle_connect_input_key(
             }
         }
         "enter" => {
+            if state.is_busy {
+                state.items.push(TranscriptItem::System(
+                    "Cannot modify provider credentials while a turn is running.".to_string(),
+                ));
+                return;
+            }
             let Some(inp) = state.connect_input.clone() else {
                 state.selector = None;
                 return;
@@ -359,12 +368,21 @@ pub(in crate::interactive) async fn handle_non_approval_selector_key(
                 Some(SelectorKind::Mode) => {
                     match item.id.parse::<crate::tool_inspection::PermissionMode>() {
                         Ok(mode) => {
-                            session.set_permission_mode(mode).await;
-                            state.items.push(TranscriptItem::System(format!(
-                                "Permission mode set to: {:?} — {} (this session; use /settings to save default)",
-                                mode,
-                                permission_mode_description(mode)
-                            )));
+                            if mode == crate::tool_inspection::PermissionMode::Auto
+                                && (!session.trusted || session.no_approve())
+                            {
+                                state.items.push(TranscriptItem::System(
+                                    "Cannot enable 'auto' permission mode in an untrusted or --no-approve session."
+                                        .to_string(),
+                                ));
+                            } else {
+                                session.set_permission_mode(mode).await;
+                                state.items.push(TranscriptItem::System(format!(
+                                    "Permission mode set to: {} — {} (this session; use /settings to save default)",
+                                    super::super::commands::permission_mode_label(mode),
+                                    permission_mode_description(mode)
+                                )));
+                            }
                         }
                         Err(e) => state.items.push(TranscriptItem::System(e)),
                     }
@@ -389,17 +407,27 @@ pub(in crate::interactive) async fn handle_non_approval_selector_key(
                     state.items.push(TranscriptItem::System(msg));
                 }
                 Some(SelectorKind::Tree) => {
-                    match session.navigate_tree(&item.id, false, None).await {
-                        Ok(_) => {
-                            crate::interactive::state::sync_state_from_session(state, session);
-                            state.items.push(TranscriptItem::System(format!(
-                                "Switched to branch at {}",
-                                item.id
-                            )));
+                    if state.is_busy {
+                        state.items.push(TranscriptItem::System(
+                            "Cannot switch branches while a turn is running.".to_string(),
+                        ));
+                    } else {
+                        match session.navigate_tree(&item.id, false, None).await {
+                            Ok(_) => {
+                                super::super::commands::finish_interactive_session_switch(
+                                    session, state,
+                                )
+                                .await;
+                                crate::interactive::state::sync_state_from_session(state, session);
+                                state.items.push(TranscriptItem::System(format!(
+                                    "Switched to branch at {}",
+                                    item.id
+                                )));
+                            }
+                            Err(e) => state.items.push(TranscriptItem::System(format!(
+                                "Failed to switch branch: {e}"
+                            ))),
                         }
-                        Err(e) => state.items.push(TranscriptItem::System(format!(
-                            "Failed to switch branch: {e}"
-                        ))),
                     }
                 }
                 Some(SelectorKind::Resume) => {
@@ -425,7 +453,10 @@ pub(in crate::interactive) async fn handle_non_approval_selector_key(
                         {
                             Ok(mgr) => {
                                 session.session = mgr;
-                                session.finish_session_switch().await;
+                                super::super::commands::finish_interactive_session_switch(
+                                    session, state,
+                                )
+                                .await;
                                 crate::interactive::state::sync_state_from_session(state, session);
                                 state.items.push(TranscriptItem::System(format!(
                                     "Resumed session {}",
@@ -439,14 +470,26 @@ pub(in crate::interactive) async fn handle_non_approval_selector_key(
                     }
                 }
                 Some(SelectorKind::Login) => {
-                    open_connect_for_provider(&item.id, session, state);
+                    if state.is_busy {
+                        state.items.push(TranscriptItem::System(
+                            "Cannot modify provider credentials while a turn is running."
+                                .to_string(),
+                        ));
+                    } else {
+                        open_connect_for_provider(&item.id, session, state);
+                    }
                 }
                 Some(SelectorKind::ConnectMethod) => {
                     let target = state
                         .connect_provider_target
                         .take()
                         .unwrap_or_default();
-                    if !target.is_empty() {
+                    if state.is_busy {
+                        state.items.push(TranscriptItem::System(
+                            "Cannot modify provider credentials while a turn is running."
+                                .to_string(),
+                        ));
+                    } else if !target.is_empty() {
                         match item.id.as_str() {
                             "oauth" => {
                                 let auth_file = state.auth_file.clone();
@@ -684,7 +727,7 @@ pub(in crate::interactive) async fn handle_mouse_event_inner(
                 }
                 ClickAction::OpenSandboxStatus => {
                     state.items.push(TranscriptItem::System(
-                        crate::interactive::commands::format_sandbox_status(session),
+                        crate::interactive::commands::format_sandbox_status(session).await,
                     ));
                 }
                 ClickAction::OpenSessionSwitcher => {
@@ -822,6 +865,9 @@ pub(in crate::interactive) async fn handle_tool_approval_key(
     session: &mut AgentSession,
     state: &mut InteractiveState,
 ) -> bool {
+    if state.prune_stale_tool_approval() {
+        return false;
+    }
     let Some(rendered_at) = state.approval_first_rendered_at else {
         // Zero-frame guard: prompt has not rendered yet, reject all approval keypresses.
         return false;

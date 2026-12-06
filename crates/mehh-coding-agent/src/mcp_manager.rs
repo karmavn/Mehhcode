@@ -47,6 +47,7 @@ pub struct McpReconnectPlan {
     pub auth_store: Arc<McpAuthStore>,
     pub trusted: bool,
     pub sandbox_config: Option<mehh_tools::SharedSandboxConfig>,
+    pub sandbox_explicit_network_off: Option<Arc<std::sync::atomic::AtomicBool>>,
     pub targets: Vec<McpReconnectTarget>,
 }
 
@@ -84,18 +85,38 @@ async fn list_tools_if_supported(client: &McpClient) -> anyhow::Result<Vec<McpTo
 /// Converts a local filesystem path (including Windows verbatim `\\?\` and UNC paths)
 /// to a standard `file://` URI.
 pub fn cwd_to_root_uri(cwd: &Path) -> String {
-    let abs = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
+    let abs = match cwd.canonicalize() {
+        Ok(p) => p,
+        Err(_) => {
+            if cwd.is_relative() {
+                std::env::current_dir()
+                    .map(|cur| cur.join(cwd))
+                    .unwrap_or_else(|_| cwd.to_path_buf())
+            } else {
+                cwd.to_path_buf()
+            }
+        }
+    };
     let raw = abs.to_string_lossy();
     let stripped = crate::settings::strip_windows_verbatim_prefix(&raw);
+    #[cfg(windows)]
     let path_str = stripped.replace('\\', "/");
+    #[cfg(not(windows))]
+    let path_str = stripped.into_owned();
 
     if let Some(unc_rest) = path_str.strip_prefix("//") {
-        let encoded = unc_rest
+        let mut parts = unc_rest.splitn(2, '/');
+        let host = parts.next().unwrap_or("");
+        let rest = parts.next().unwrap_or("");
+        if rest.is_empty() {
+            return format!("file://{host}");
+        }
+        let encoded_rest = rest
             .split('/')
             .map(mehh_ai::percent_encode)
             .collect::<Vec<_>>()
             .join("/");
-        return format!("file://{encoded}");
+        return format!("file://{host}/{encoded_rest}");
     }
 
     let encoded = path_str
@@ -117,6 +138,14 @@ pub fn cwd_to_root_uri(cwd: &Path) -> String {
     }
 }
 
+fn is_loopback_host(host: &str) -> bool {
+    let unbracketed = host.trim_start_matches('[').trim_end_matches(']');
+    unbracketed.eq_ignore_ascii_case("localhost")
+        || unbracketed
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
 fn build_oauth_authorize_url(
     authorization_endpoint: &str,
     client_id: &str,
@@ -126,13 +155,43 @@ fn build_oauth_authorize_url(
 ) -> anyhow::Result<String> {
     let mut url = reqwest::Url::parse(authorization_endpoint)
         .with_context(|| format!("Invalid OAuth authorization endpoint '{authorization_endpoint}'"))?;
-    url.query_pairs_mut()
-        .append_pair("response_type", "code")
-        .append_pair("client_id", client_id)
-        .append_pair("redirect_uri", redirect_uri)
-        .append_pair("code_challenge", challenge)
-        .append_pair("code_challenge_method", "S256")
-        .append_pair("state", state);
+    let scheme = url.scheme();
+    let is_loopback_http = scheme.eq_ignore_ascii_case("http")
+        && url.host_str().is_some_and(is_loopback_host);
+    if !scheme.eq_ignore_ascii_case("https") && !is_loopback_http {
+        anyhow::bail!(
+            "Refusing insecure or non-HTTP OAuth authorization endpoint '{}'",
+            authorization_endpoint
+        );
+    }
+    let existing_pairs: Vec<(String, String)> = url
+        .query_pairs()
+        .filter(|(k, _)| {
+            !matches!(
+                k.as_ref(),
+                "response_type"
+                    | "client_id"
+                    | "redirect_uri"
+                    | "code_challenge"
+                    | "code_challenge_method"
+                    | "state"
+            )
+        })
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    {
+        let mut qp = url.query_pairs_mut();
+        qp.clear();
+        for (k, v) in existing_pairs {
+            qp.append_pair(&k, &v);
+        }
+        qp.append_pair("response_type", "code")
+            .append_pair("client_id", client_id)
+            .append_pair("redirect_uri", redirect_uri)
+            .append_pair("code_challenge", challenge)
+            .append_pair("code_challenge_method", "S256")
+            .append_pair("state", state);
+    }
     Ok(url.into())
 }
 
@@ -175,12 +234,16 @@ pub struct McpManager {
     tools_dirty: Arc<std::sync::atomic::AtomicBool>,
     trusted: bool,
     sandbox_config: Option<mehh_tools::SharedSandboxConfig>,
+    sandbox_explicit_network_off: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl Default for McpManager {
     fn default() -> Self {
         let registry: McpServerRegistry = Arc::new(tokio::sync::RwLock::new(Vec::new()));
-        let auth_store = Arc::new(McpAuthStore::try_new().unwrap_or_else(|_| McpAuthStore::ephemeral()));
+        let auth_store = Arc::new(McpAuthStore::try_new().unwrap_or_else(|e| {
+            eprintln!("Warning: failed to open MCP auth store ({e}); using ephemeral store");
+            McpAuthStore::ephemeral()
+        }));
         let resource_tools: Vec<Arc<dyn AgentTool>> = vec![
             Arc::new(ListMcpResourcesTool::new(registry.clone())),
             Arc::new(ListMcpResourceTemplatesTool::new(registry.clone())),
@@ -199,6 +262,59 @@ impl Default for McpManager {
             tools_dirty: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             trusted: false,
             sandbox_config: None,
+            sandbox_explicit_network_off: None,
+        }
+    }
+}
+
+fn effective_mcp_http_sandbox_config_opt(
+    shared: Option<&mehh_tools::SharedSandboxConfig>,
+    explicit_network_off: Option<&Arc<std::sync::atomic::AtomicBool>>,
+    trusted: bool,
+    srv: &McpServerConfig,
+) -> Option<mehh_sandbox::SandboxConfig> {
+    if !trusted {
+        return Some(effective_mcp_sandbox_config(shared, false, srv));
+    }
+    match shared {
+        None => srv.allowed_domains.as_ref().map(|domains| {
+            let normalized: Vec<String> = domains
+                .iter()
+                .filter_map(|d| mehh_sandbox::normalize_domain_pattern(d).ok())
+                .collect();
+            let mut cfg = mehh_sandbox::SandboxConfig {
+                policy: srv.sandbox.map_or(
+                    mehh_sandbox::SandboxPolicy::WorkspaceWrite,
+                    |p| mehh_sandbox::SandboxPolicy::WorkspaceWrite.stricter(p),
+                ),
+                network: if normalized.is_empty() {
+                    mehh_sandbox::NetworkMode::Off
+                } else {
+                    mehh_sandbox::NetworkMode::Allowlist
+                },
+                allowed_domains: normalized,
+                ..Default::default()
+            };
+            if cfg.network == mehh_sandbox::NetworkMode::Allowlist
+                && cfg.allowed_domains.is_empty()
+            {
+                cfg.network = mehh_sandbox::NetworkMode::Off;
+            }
+            cfg
+        }),
+        Some(s) => {
+            let base = mehh_ai::read_recover(s).clone();
+            let is_explicit_off = explicit_network_off
+                .is_none_or(|f| f.load(std::sync::atomic::Ordering::Acquire));
+            if base.network == mehh_sandbox::NetworkMode::Off && !is_explicit_off {
+                if srv.allowed_domains.is_some() {
+                    effective_mcp_http_sandbox_config_opt(None, None, true, srv)
+                } else {
+                    None
+                }
+            } else {
+                Some(effective_mcp_sandbox_config(Some(s), true, srv))
+            }
         }
     }
 }
@@ -222,21 +338,83 @@ fn effective_mcp_sandbox_config(
         cfg.policy = cfg.policy.stricter(srv_policy);
     }
     if let Some(ref srv_domains) = srv.allowed_domains {
+        let normalized: Vec<String> = srv_domains
+            .iter()
+            .filter_map(|d| mehh_sandbox::normalize_domain_pattern(d).ok())
+            .collect();
         if cfg.network != mehh_sandbox::NetworkMode::Off {
             if cfg.network == mehh_sandbox::NetworkMode::Full {
                 cfg.network = mehh_sandbox::NetworkMode::Allowlist;
-                cfg.allowed_domains = srv_domains.clone();
+                cfg.allowed_domains = normalized;
             } else {
                 cfg.allowed_domains =
-                    mehh_sandbox::intersect_domain_allowlists(&cfg.allowed_domains, srv_domains);
+                    mehh_sandbox::intersect_domain_allowlists(&cfg.allowed_domains, &normalized);
             }
         }
+    }
+    if cfg.network == mehh_sandbox::NetworkMode::Allowlist && cfg.allowed_domains.is_empty() {
+        cfg.network = mehh_sandbox::NetworkMode::Off;
     }
     cfg
 }
 
+fn validate_url_against_sandbox_config(
+    label: &str,
+    raw_url: &str,
+    sb: &mehh_sandbox::SandboxConfig,
+) -> anyhow::Result<()> {
+    if sb.network == mehh_sandbox::NetworkMode::Off {
+        anyhow::bail!("MCP HTTP access for '{label}' blocked by sandbox network=off policy");
+    }
+    let parsed = reqwest::Url::parse(raw_url)
+        .with_context(|| format!("Invalid MCP URL '{raw_url}' for '{label}'"))?;
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| anyhow::anyhow!("MCP URL '{raw_url}' for '{label}' has no host"))?;
+    let host_unbracketed = host.trim_start_matches('[').trim_end_matches(']');
+    if sb
+        .denied_domains
+        .iter()
+        .any(|pat| mehh_sandbox::domain_matches_pattern(host_unbracketed, pat))
+    {
+        anyhow::bail!(
+            "MCP URL host '{host}' for '{label}' is blocked by sandbox denied_domains"
+        );
+    }
+    if sb.network == mehh_sandbox::NetworkMode::Full {
+        return Ok(());
+    }
+    if host_unbracketed.parse::<std::net::IpAddr>().is_ok() {
+        anyhow::bail!(
+            "Direct IP MCP URL '{host}' for '{label}' blocked by sandbox domain allowlist"
+        );
+    }
+    if !mehh_sandbox::domain_is_allowed(host, &sb.allowed_domains, &sb.denied_domains) {
+        anyhow::bail!(
+            "MCP URL host '{host}' for '{label}' is not in the sandbox domain allowlist"
+        );
+    }
+    Ok(())
+}
+
+fn validate_mcp_http_url_against_sandbox_with_state(
+    name: &str,
+    url: &str,
+    sandbox_config: Option<&mehh_tools::SharedSandboxConfig>,
+    explicit_network_off: Option<&Arc<std::sync::atomic::AtomicBool>>,
+    trusted: bool,
+    cfg: &McpServerConfig,
+) -> anyhow::Result<()> {
+    if let Some(effective_sb) =
+        effective_mcp_http_sandbox_config_opt(sandbox_config, explicit_network_off, trusted, cfg)
+    {
+        validate_url_against_sandbox_config(name, url, &effective_sb)?;
+    }
+    Ok(())
+}
+
 impl McpManager {
-    /// Loads MCP configs from disk (`~/.mehh/mcp.json` and, only when `trusted` is true,
+    /// Loads MCP configs from disk (`~/.mehh/agent/mcp.json` and, only when `trusted` is true,
     /// `<cwd>/.mehh/mcp.json`) and attempts connection to each enabled server.
     /// Fails closed on malformed config JSON or credential store errors.
     pub async fn connect_from_configs_with_trust(
@@ -254,14 +432,25 @@ impl McpManager {
         trusted: bool,
         sandbox_config: mehh_tools::SharedSandboxConfig,
     ) -> anyhow::Result<Self> {
+        Self::connect_from_configs_with_sandbox_state(cwd, trusted, sandbox_config, None).await
+    }
+
+    /// Connects from disk configs using live session sandbox state and explicit `network=off` flag.
+    pub async fn connect_from_configs_with_sandbox_state(
+        cwd: &Path,
+        trusted: bool,
+        sandbox_config: mehh_tools::SharedSandboxConfig,
+        sandbox_explicit_network_off: Option<Arc<std::sync::atomic::AtomicBool>>,
+    ) -> anyhow::Result<Self> {
         let configs = load_mcp_configs_with_trust(cwd, trusted)?;
         let auth_store = Arc::new(McpAuthStore::try_new()?);
-        Ok(Self::connect_with_configs_and_sandbox(
+        Ok(Self::connect_with_configs_and_sandbox_state(
             cwd,
             configs,
             auth_store,
             trusted,
             Some(sandbox_config),
+            sandbox_explicit_network_off,
         )
         .await)
     }
@@ -272,7 +461,8 @@ impl McpManager {
         configs: HashMap<String, McpServerConfig>,
         auth_store: Arc<McpAuthStore>,
     ) -> Self {
-        Self::connect_with_configs_and_sandbox(cwd, configs, auth_store, true, None).await
+        Self::connect_with_configs_and_sandbox_state(cwd, configs, auth_store, true, None, None)
+            .await
     }
 
     /// Connects to preloaded MCP configs with explicit trust and optional shared sandbox config.
@@ -282,6 +472,26 @@ impl McpManager {
         auth_store: Arc<McpAuthStore>,
         trusted: bool,
         sandbox_config: Option<mehh_tools::SharedSandboxConfig>,
+    ) -> Self {
+        Self::connect_with_configs_and_sandbox_state(
+            cwd,
+            configs,
+            auth_store,
+            trusted,
+            sandbox_config,
+            None,
+        )
+        .await
+    }
+
+    /// Connects to preloaded MCP configs with explicit trust, shared sandbox config, and explicit-off state.
+    pub async fn connect_with_configs_and_sandbox_state(
+        cwd: &Path,
+        configs: HashMap<String, McpServerConfig>,
+        auth_store: Arc<McpAuthStore>,
+        trusted: bool,
+        sandbox_config: Option<mehh_tools::SharedSandboxConfig>,
+        sandbox_explicit_network_off: Option<Arc<std::sync::atomic::AtomicBool>>,
     ) -> Self {
         let registry: McpServerRegistry = Arc::new(tokio::sync::RwLock::new(Vec::new()));
         let resource_tools: Vec<Arc<dyn AgentTool>> = vec![
@@ -303,6 +513,7 @@ impl McpManager {
             tools_dirty: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             trusted,
             sandbox_config: sandbox_config.clone(),
+            sandbox_explicit_network_off: sandbox_explicit_network_off.clone(),
         };
 
         let mut sorted_names: Vec<String> = configs.keys().cloned().collect();
@@ -323,15 +534,41 @@ impl McpManager {
         let connect_futs = enabled.iter().map(|(name, cfg)| {
             let auth_store = &mgr.auth_store;
             let sb = sandbox_config.as_ref();
+            let sb_explicit = sandbox_explicit_network_off.as_ref();
             async move {
-                let res = Self::connect_server_internal(name, cfg, cwd, auth_store, trusted, sb).await;
+                let res = Self::connect_server_internal(
+                    name,
+                    cfg,
+                    cwd,
+                    auth_store,
+                    trusted,
+                    sb,
+                    sb_explicit,
+                )
+                .await;
                 ((*name).clone(), res)
             }
         });
         let results = futures::future::join_all(connect_futs).await;
 
+        let mut results_by_name: HashMap<_, _> = results.into_iter().collect();
+
         let mut used_names: HashSet<String> = HashSet::new();
-        for (name, res) in results {
+        for name in sorted_names {
+            let Some(cfg) = mgr.configs.get(&name) else {
+                continue;
+            };
+            if cfg.enabled == Some(false) {
+                mgr.summaries.push(McpConnectionSummary {
+                    server: name,
+                    tool_count: 0,
+                    error: Some("Server is disabled".to_string()),
+                });
+                continue;
+            }
+            let Some(res) = results_by_name.remove(&name) else {
+                continue;
+            };
             match res {
                 Ok((client, tool_infos)) => {
                     let dirty = mgr.tools_dirty.clone();
@@ -399,27 +636,82 @@ impl McpManager {
                 rebuilt.extend(tools.iter().cloned());
             }
         }
-        if !self.configs.is_empty() || !self.clients.is_empty() {
+        if !self.clients.is_empty() {
             rebuilt.extend(self.resource_tools.iter().cloned());
         }
         self.tools = rebuilt;
     }
 
-    async fn create_transport_for_server(
+    async fn create_transport_for_server_with_state(
         name: &str,
         cfg: &McpServerConfig,
         cwd: &Path,
         auth_store: &Arc<McpAuthStore>,
         trusted: bool,
         sandbox_config: Option<&mehh_tools::SharedSandboxConfig>,
+        explicit_network_off: Option<&Arc<std::sync::atomic::AtomicBool>>,
     ) -> anyhow::Result<Arc<dyn McpTransport>> {
         if let Some(ref cmd) = cfg.command {
-            let cwd_ref = cfg.cwd.as_deref().or(Some(cwd));
             let effective_sb = effective_mcp_sandbox_config(sandbox_config, trusted, cfg);
+            let validated_cwd_buf;
+            let cwd_ref = match cfg.cwd.as_deref() {
+                Some(raw_cwd) => {
+                    if !trusted
+                        || effective_sb.policy != mehh_sandbox::SandboxPolicy::DangerFullAccess
+                    {
+                        match mehh_mcp::config::validate_project_mcp_cwd(raw_cwd, cwd) {
+                            Ok(resolved) => {
+                                validated_cwd_buf = resolved;
+                                Some(validated_cwd_buf.as_path())
+                            }
+                            Err(ws_err) => {
+                                if !trusted
+                                    || effective_sb.policy
+                                        == mehh_sandbox::SandboxPolicy::ReadOnly
+                                {
+                                    return Err(ws_err);
+                                }
+                                let allowed_in_extra = effective_sb
+                                    .extra_writable_roots
+                                    .iter()
+                                    .find_map(|root| {
+                                        mehh_mcp::config::validate_project_mcp_cwd(raw_cwd, root)
+                                            .ok()
+                                    });
+                                match allowed_in_extra {
+                                    Some(resolved) => {
+                                        validated_cwd_buf = resolved;
+                                        Some(validated_cwd_buf.as_path())
+                                    }
+                                    None => return Err(ws_err),
+                                }
+                            }
+                        }
+                    } else if raw_cwd.is_absolute() {
+                        Some(raw_cwd)
+                    } else {
+                        validated_cwd_buf = cwd.join(raw_cwd);
+                        Some(validated_cwd_buf.as_path())
+                    }
+                }
+                None => Some(cwd),
+            };
             StdioTransport::spawn_sandboxed(cmd, cfg.args(), &cfg.env, cwd_ref, &effective_sb)
                 .await
                 .map(|t| Arc::new(t) as Arc<dyn McpTransport>)
         } else if let Some(ref url) = cfg.url {
+            let effective_sb = effective_mcp_http_sandbox_config_opt(
+                sandbox_config,
+                explicit_network_off,
+                trusted,
+                cfg,
+            );
+            if let Some(ref sb) = effective_sb {
+                validate_url_against_sandbox_config(name, url, sb)?;
+                if let Some(ref token_ep) = cfg.oauth_token_endpoint {
+                    validate_url_against_sandbox_config(name, token_ep, sb)?;
+                }
+            }
             let needs_oauth = cfg
                 .auth
                 .as_deref()
@@ -430,22 +722,64 @@ impl McpManager {
                     .is_some_and(|e| e.tokens.is_some());
 
             let mut http_transport = StreamableHttpTransport::new(url.clone(), cfg.headers.clone());
+            if let Some(sb) = effective_sb {
+                http_transport = http_transport.with_sandbox_config(sb);
+            }
             if let Some(ms) = cfg.effective_timeout_ms() {
                 http_transport = http_transport.with_request_timeout(Duration::from_millis(ms));
             }
             if needs_oauth {
-                let bearer_provider = Arc::new(StoredMcpBearerProvider::new(
-                    auth_store.clone(),
-                    name,
-                    url,
-                    cfg.oauth_token_endpoint.clone(),
-                )?);
+                let sb_clone = sandbox_config.cloned();
+                let exp_clone = explicit_network_off.cloned();
+                let cfg_clone = cfg.clone();
+                let srv_name = name.to_string();
+                let url_validator: mehh_mcp::oauth::OAuthUrlValidator =
+                    Arc::new(move |target_url| {
+                        validate_mcp_http_url_against_sandbox_with_state(
+                            &srv_name,
+                            target_url,
+                            sb_clone.as_ref(),
+                            exp_clone.as_ref(),
+                            trusted,
+                            &cfg_clone,
+                        )
+                    });
+                let bearer_provider = Arc::new(
+                    StoredMcpBearerProvider::new(
+                        auth_store.clone(),
+                        name,
+                        url,
+                        cfg.oauth_token_endpoint.clone(),
+                    )?
+                    .with_url_validator(url_validator),
+                );
                 http_transport = http_transport.with_auth_provider(bearer_provider);
             }
             Ok(Arc::new(http_transport))
         } else {
             anyhow::bail!("Neither command nor url specified for MCP server '{name}'")
         }
+    }
+
+    #[cfg(test)]
+    async fn create_transport_for_server(
+        name: &str,
+        cfg: &McpServerConfig,
+        cwd: &Path,
+        auth_store: &Arc<McpAuthStore>,
+        trusted: bool,
+        sandbox_config: Option<&mehh_tools::SharedSandboxConfig>,
+    ) -> anyhow::Result<Arc<dyn McpTransport>> {
+        Self::create_transport_for_server_with_state(
+            name,
+            cfg,
+            cwd,
+            auth_store,
+            trusted,
+            sandbox_config,
+            None,
+        )
+        .await
     }
 
     async fn connect_server_internal(
@@ -455,14 +789,16 @@ impl McpManager {
         auth_store: &Arc<McpAuthStore>,
         trusted: bool,
         sandbox_config: Option<&mehh_tools::SharedSandboxConfig>,
+        sandbox_explicit_network_off: Option<&Arc<std::sync::atomic::AtomicBool>>,
     ) -> anyhow::Result<(Arc<McpClient>, Vec<McpToolInfo>)> {
-        let transport = Self::create_transport_for_server(
+        let transport = Self::create_transport_for_server_with_state(
             name,
             cfg,
             cwd,
             auth_store,
             trusted,
             sandbox_config,
+            sandbox_explicit_network_off,
         )
         .await?;
         let root_name = cwd
@@ -479,19 +815,36 @@ impl McpManager {
             .effective_timeout_ms()
             .map(Duration::from_millis)
             .unwrap_or_else(|| Duration::from_secs(15));
+        let deadline = tokio::time::Instant::now() + timeout_duration;
 
-        let connect_and_list = async {
-            let client = Arc::new(
-                McpClient::connect_with_roots_and_timeout(transport, roots, timeout_duration)
-                    .await?,
-            );
-            let tool_infos = list_tools_if_supported(&client).await?;
-            Ok::<_, anyhow::Error>((client, tool_infos))
+        let client = match tokio::time::timeout_at(
+            deadline,
+            McpClient::connect_with_roots_and_timeout(transport.clone(), roots, timeout_duration),
+        )
+        .await
+        {
+            Ok(Ok(client)) => Arc::new(client),
+            Ok(Err(err)) => {
+                let _ = tokio::time::timeout(Duration::from_secs(2), transport.close()).await;
+                return Err(err);
+            }
+            Err(_) => {
+                let _ = tokio::time::timeout(Duration::from_secs(2), transport.close()).await;
+                anyhow::bail!("Connection timed out after {:?}", timeout_duration);
+            }
         };
 
-        tokio::time::timeout(timeout_duration, connect_and_list)
-            .await
-            .map_err(|_| anyhow::anyhow!("Connection timed out after {:?}", timeout_duration))?
+        match tokio::time::timeout_at(deadline, list_tools_if_supported(&client)).await {
+            Ok(Ok(tool_infos)) => Ok((client, tool_infos)),
+            Ok(Err(err)) => {
+                let _ = tokio::time::timeout(Duration::from_secs(2), client.close()).await;
+                Err(err)
+            }
+            Err(_) => {
+                let _ = tokio::time::timeout(Duration::from_secs(2), client.close()).await;
+                anyhow::bail!("Connection timed out after {:?}", timeout_duration);
+            }
+        }
     }
 
     /// Returns the active tools provided by connected MCP servers and resource meta-tools.
@@ -541,28 +894,46 @@ impl McpManager {
         }
     }
 
-    /// Fetches the latest tools from all connected MCP clients and returns a structured report.
+    /// Fetches the latest tools from all connected MCP clients concurrently and returns a structured report.
     pub async fn refresh_server_tools_report(&mut self) -> McpRefreshReport {
         let mut changed = false;
         let mut errors = Vec::new();
-        for (name, client) in &self.clients {
-            match list_tools_if_supported(client).await {
+        let futs = self.clients.iter().map(|(name, client)| {
+            let name = name.clone();
+            let client = Arc::clone(client);
+            let timeout = self
+                .configs
+                .get(&name)
+                .and_then(|c| c.effective_timeout_ms())
+                .map(Duration::from_millis)
+                .unwrap_or_else(|| Duration::from_secs(10));
+            async move {
+                let res = match tokio::time::timeout(timeout, list_tools_if_supported(&client)).await {
+                    Ok(inner) => inner,
+                    Err(_) => Err(anyhow::anyhow!("Timed out refreshing tools after {:?}", timeout)),
+                };
+                (name, client, res)
+            }
+        });
+        let results = futures::future::join_all(futs).await;
+        for (name, client, res) in results {
+            match res {
                 Ok(new_tools) => {
-                    let mut used = self.names_used_by_other_servers(Some(name));
+                    let mut used = self.names_used_by_other_servers(Some(&name));
                     let timeout = self
                         .configs
-                        .get(name)
+                        .get(&name)
                         .and_then(|c| c.effective_timeout_ms())
                         .map(Duration::from_millis);
                     let adapted = create_mcp_agent_tools_with_shared_names_and_timeout(
-                        name,
+                        &name,
                         new_tools,
-                        client.clone(),
+                        client,
                         &mut used,
                         timeout,
                     );
-                    if !Self::adapted_tools_match(self.server_tools.get(name), &adapted) {
-                        self.server_tools.insert(name.clone(), adapted);
+                    if !Self::adapted_tools_match(self.server_tools.get(&name), &adapted) {
+                        self.server_tools.insert(name, adapted);
                         changed = true;
                     }
                 }
@@ -621,6 +992,145 @@ impl McpManager {
         }
     }
 
+    /// Returns true if any enabled or active MCP server (stdio or HTTP) is affected by sandbox/network rules.
+    pub fn has_sandbox_affected_servers(&self) -> bool {
+        self.configs.values().any(|c| c.is_enabled()) || !self.clients.is_empty()
+    }
+
+    /// Returns true if any enabled or connected HTTP MCP server is configured.
+    pub fn has_http_servers(&self) -> bool {
+        self.configs
+            .values()
+            .any(|c| c.url.is_some() && c.is_enabled())
+            || self
+                .clients
+                .iter()
+                .any(|(n, _)| self.configs.get(n).is_some_and(|c| c.url.is_some()))
+    }
+
+    /// Builds a reconnect plan targeting enabled stdio and HTTP servers (and connected clients)
+    /// so tightening sandbox policy or network mode applies across all transports.
+    pub fn prepare_sandbox_reconnect_plan(&self) -> McpReconnectPlan {
+        let targets = self
+            .configured_server_names()
+            .into_iter()
+            .filter_map(|srv| {
+                let connected = self.clients.iter().any(|(n, _)| n == &srv);
+                self.configs
+                    .get(&srv)
+                    .filter(|cfg| cfg.is_enabled() || connected)
+                    .cloned()
+                    .map(|config| McpReconnectTarget { server: srv, config })
+            })
+            .collect();
+        McpReconnectPlan {
+            cwd: self.cwd.clone(),
+            auth_store: self.auth_store.clone(),
+            trusted: self.trusted,
+            sandbox_config: self.sandbox_config.clone(),
+            sandbox_explicit_network_off: self.sandbox_explicit_network_off.clone(),
+            targets,
+        }
+    }
+
+    /// Immediately detaches, clears tools, and asynchronously closes clients for `names`
+    /// before a background reconnect runs (closing any privilege-retention window).
+    pub async fn evict_clients_for_reconnect(&mut self, names: &[String]) {
+        let mut evicted = Vec::new();
+        for name in names {
+            if let Some(pos) = self.clients.iter().position(|(n, _)| n == name) {
+                evicted.push(self.clients.remove(pos).1);
+            }
+            self.server_tools.remove(name);
+            if let Some(summary) = self.summaries.iter_mut().find(|s| s.server == *name) {
+                summary.tool_count = 0;
+            }
+        }
+        if !evicted.is_empty() || !names.is_empty() {
+            *self.registry.write().await = self.clients.clone();
+            self.rebuild_tools();
+        }
+        for client in evicted {
+            tokio::spawn(async move {
+                let _ = client.close().await;
+            });
+        }
+    }
+
+    /// Returns true if any enabled or active stdio MCP server is managed.
+    pub fn has_stdio_servers(&self) -> bool {
+        self.configs
+            .values()
+            .any(|c| c.command.is_some() && c.is_enabled())
+            || self
+                .clients
+                .iter()
+                .any(|(n, _)| self.configs.get(n).is_some_and(|c| c.command.is_some()))
+    }
+
+    /// Builds a reconnect plan targeting enabled stdio MCP servers (whose OS sandbox/proxy is baked at spawn).
+    pub fn prepare_stdio_reconnect_plan(&self) -> McpReconnectPlan {
+        let targets = self
+            .configured_server_names()
+            .into_iter()
+            .filter_map(|srv| {
+                self.configs
+                    .get(&srv)
+                    .filter(|cfg| cfg.command.is_some() && cfg.is_enabled())
+                    .cloned()
+                    .map(|config| McpReconnectTarget { server: srv, config })
+            })
+            .collect();
+        McpReconnectPlan {
+            cwd: self.cwd.clone(),
+            auth_store: self.auth_store.clone(),
+            trusted: self.trusted,
+            sandbox_config: self.sandbox_config.clone(),
+            sandbox_explicit_network_off: self.sandbox_explicit_network_off.clone(),
+            targets,
+        }
+    }
+
+    /// Reloads `~/.mehh/agent/mcp.json` (and `<cwd>/.mehh/mcp.json` when trusted), pruning removed, changed, or disabled servers.
+    pub async fn reload_configs_from_disk(&mut self) -> anyhow::Result<bool> {
+        let fresh = load_mcp_configs_with_trust(&self.cwd, self.trusted)?;
+        let evicted_names: Vec<String> = self
+            .configs
+            .iter()
+            .filter_map(|(k, old_cfg)| match fresh.get(k) {
+                None => Some(k.clone()),
+                Some(new_cfg) if new_cfg != old_cfg || !new_cfg.is_enabled() => Some(k.clone()),
+                Some(_) => None,
+            })
+            .collect();
+        let mut old_clients = Vec::new();
+        for name in evicted_names {
+            if let Some(pos) = self.clients.iter().position(|(n, _)| n == &name) {
+                old_clients.push(self.clients.remove(pos).1);
+            }
+            self.server_tools.remove(&name);
+            if !fresh.contains_key(&name) {
+                self.summaries.retain(|s| s.server != name);
+            } else if fresh.get(&name).is_some_and(|c| !c.is_enabled()) {
+                self.upsert_summary_in_order(McpConnectionSummary {
+                    server: name,
+                    tool_count: 0,
+                    error: Some("Server is disabled".to_string()),
+                });
+            }
+        }
+        self.configs = fresh;
+        *self.registry.write().await = self.clients.clone();
+        self.rebuild_tools();
+        if !old_clients.is_empty() {
+            let futs = old_clients.into_iter().map(|old| async move {
+                let _ = tokio::time::timeout(Duration::from_secs(3), old.close()).await;
+            });
+            futures::future::join_all(futs).await;
+        }
+        Ok(!self.configs.is_empty())
+    }
+
     /// Builds an immutable reconnect plan for one server or all configured servers.
     pub fn prepare_reconnect_plan(&self, name: Option<&str>) -> anyhow::Result<McpReconnectPlan> {
         let targets = match name {
@@ -651,6 +1161,38 @@ impl McpManager {
             auth_store: self.auth_store.clone(),
             trusted: self.trusted,
             sandbox_config: self.sandbox_config.clone(),
+            sandbox_explicit_network_off: self.sandbox_explicit_network_off.clone(),
+            targets,
+        })
+    }
+
+    /// Builds a reconnect plan restricted to the explicitly named servers (deduplicated, preserving first-seen order).
+    pub fn prepare_reconnect_plan_for_servers(
+        &self,
+        names: &[String],
+    ) -> anyhow::Result<McpReconnectPlan> {
+        let mut seen = std::collections::HashSet::with_capacity(names.len());
+        let mut targets = Vec::new();
+        for srv in names {
+            if !seen.insert(srv.as_str()) {
+                continue;
+            }
+            let cfg = self
+                .configs
+                .get(srv)
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("Server '{srv}' is not configured"))?;
+            targets.push(McpReconnectTarget {
+                server: srv.clone(),
+                config: cfg,
+            });
+        }
+        Ok(McpReconnectPlan {
+            cwd: self.cwd.clone(),
+            auth_store: self.auth_store.clone(),
+            trusted: self.trusted,
+            sandbox_config: self.sandbox_config.clone(),
+            sandbox_explicit_network_off: self.sandbox_explicit_network_off.clone(),
             targets,
         })
     }
@@ -663,10 +1205,12 @@ impl McpManager {
         let auth_store = plan.auth_store;
         let trusted = plan.trusted;
         let sandbox_config = plan.sandbox_config;
+        let sandbox_explicit_network_off = plan.sandbox_explicit_network_off;
         let futs = plan.targets.into_iter().map(|target| {
             let cwd = cwd.clone();
             let auth_store = Arc::clone(&auth_store);
             let sandbox_config = sandbox_config.clone();
+            let sandbox_explicit_network_off = sandbox_explicit_network_off.clone();
             async move {
                 let outcome = if target.config.enabled == Some(false) {
                     McpReconnectTargetResult::Disabled
@@ -678,6 +1222,7 @@ impl McpManager {
                         &auth_store,
                         trusted,
                         sandbox_config.as_ref(),
+                        sandbox_explicit_network_off.as_ref(),
                     )
                     .await
                     {
@@ -698,6 +1243,7 @@ impl McpManager {
         name: &str,
         cfg: &McpServerConfig,
         outcome: McpReconnectTargetResult,
+        drop_on_failure: bool,
     ) -> (McpConnectionSummary, Option<Arc<McpClient>>) {
         match outcome {
             McpReconnectTargetResult::Disabled => {
@@ -752,31 +1298,45 @@ impl McpManager {
                     old_client,
                 )
             }
-            McpReconnectTargetResult::Failed(err) => (
-                McpConnectionSummary {
-                    server: name.to_string(),
-                    tool_count: self.server_tools.get(name).map_or(0, Vec::len),
-                    error: Some(err),
-                },
-                None,
-            ),
+            McpReconnectTargetResult::Failed(err) => {
+                let old_client = if drop_on_failure {
+                    self.server_tools.remove(name);
+                    self.clients
+                        .iter()
+                        .position(|(n, _)| n == name)
+                        .map(|pos| self.clients.remove(pos).1)
+                } else {
+                    None
+                };
+                (
+                    McpConnectionSummary {
+                        server: name.to_string(),
+                        tool_count: self.server_tools.get(name).map_or(0, Vec::len),
+                        error: Some(err),
+                    },
+                    old_client,
+                )
+            }
         }
     }
 
-    /// Applies completed reconnect outcomes to active clients, tools, and summaries without
-    /// blocking on old client teardown.
-    pub async fn apply_reconnect_outcomes(
+    /// Applies completed reconnect outcomes, optionally evicting stale clients on failure (`drop_on_failure`).
+    pub async fn apply_reconnect_outcomes_with_policy(
         &mut self,
         outcomes: Vec<(String, McpReconnectTargetResult)>,
+        drop_on_failure: bool,
     ) -> Vec<McpConnectionSummary> {
         let mut summaries = Vec::with_capacity(outcomes.len());
         let mut old_clients = Vec::new();
         for (name, outcome) in outcomes {
             let Some(cfg) = self.configs.get(&name).cloned() else {
+                if let McpReconnectTargetResult::Connected { client, .. } = outcome {
+                    old_clients.push(client);
+                }
                 continue;
             };
             let (summary, old_client) =
-                self.apply_single_reconnect_outcome(&name, &cfg, outcome);
+                self.apply_single_reconnect_outcome(&name, &cfg, outcome, drop_on_failure);
             if let Some(old) = old_client {
                 old_clients.push(old);
             }
@@ -791,6 +1351,15 @@ impl McpManager {
             });
         }
         summaries
+    }
+
+    /// Applies completed reconnect outcomes to active clients, tools, and summaries without
+    /// blocking on old client teardown.
+    pub async fn apply_reconnect_outcomes(
+        &mut self,
+        outcomes: Vec<(String, McpReconnectTargetResult)>,
+    ) -> Vec<McpConnectionSummary> {
+        self.apply_reconnect_outcomes_with_policy(outcomes, false).await
     }
 
     /// Reconnects a specific server by name, updating active tools and registry.
@@ -809,6 +1378,7 @@ impl McpManager {
                 &plan.auth_store,
                 plan.trusted,
                 plan.sandbox_config.as_ref(),
+                plan.sandbox_explicit_network_off.as_ref(),
             )
             .await
             {
@@ -819,7 +1389,7 @@ impl McpManager {
             }
         };
         let (summary, old_client) =
-            self.apply_single_reconnect_outcome(name, &target.config, outcome);
+            self.apply_single_reconnect_outcome(name, &target.config, outcome, false);
         if let Some(old) = old_client {
             let _ = old.close().await;
         }
@@ -830,27 +1400,20 @@ impl McpManager {
         Ok(summary)
     }
 
-    /// Reconnects all configured servers.
+    /// Reconnects all configured servers concurrently.
     pub async fn reconnect_all(&mut self) -> Vec<McpConnectionSummary> {
-        let names = self.configured_server_names();
-        let mut results = Vec::new();
-        for name in names {
-            match self.reconnect_server(&name).await {
-                Ok(summary) => results.push(summary),
-                Err(err) => {
-                    results.push(McpConnectionSummary {
-                        server: name,
-                        tool_count: 0,
-                        error: Some(err.to_string()),
-                    });
-                }
-            }
-        }
-        results
+        let Ok(plan) = self.prepare_reconnect_plan(None) else {
+            return Vec::new();
+        };
+        let outcomes = Self::execute_reconnect_plan(plan).await;
+        self.apply_reconnect_outcomes(outcomes).await
     }
 
-    /// Extracts the server URL and shared auth store for background OAuth login.
-    pub fn prepare_server_oauth(&self, name: &str) -> anyhow::Result<(String, Arc<McpAuthStore>)> {
+    /// Extracts the server URL, auth store, and effective sandbox config for background OAuth login.
+    pub fn prepare_server_oauth_with_sandbox(
+        &self,
+        name: &str,
+    ) -> anyhow::Result<(String, Arc<McpAuthStore>, Option<mehh_sandbox::SandboxConfig>)> {
         let cfg = self
             .configs
             .get(name)
@@ -859,21 +1422,66 @@ impl McpManager {
             .url
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("Server '{name}' is not an HTTP server"))?;
-        Ok((url.clone(), self.auth_store.clone()))
+        validate_mcp_http_url_against_sandbox_with_state(
+            name,
+            url,
+            self.sandbox_config.as_ref(),
+            self.sandbox_explicit_network_off.as_ref(),
+            self.trusted,
+            cfg,
+        )?;
+        let sb = effective_mcp_http_sandbox_config_opt(
+            self.sandbox_config.as_ref(),
+            self.sandbox_explicit_network_off.as_ref(),
+            self.trusted,
+            cfg,
+        );
+        Ok((url.clone(), self.auth_store.clone(), sb))
     }
 
-    /// Runs OAuth 2.0 PKCE discovery, loopback callback, and token exchange against `auth_store`.
-    pub async fn complete_server_oauth_flow<F>(
+    /// Extracts the server URL and shared auth store for background OAuth login.
+    pub fn prepare_server_oauth(&self, name: &str) -> anyhow::Result<(String, Arc<McpAuthStore>)> {
+        let (url, store, _) = self.prepare_server_oauth_with_sandbox(name)?;
+        Ok((url, store))
+    }
+
+    /// Runs OAuth 2.0 PKCE discovery, loopback callback, and token exchange against `auth_store`,
+    /// enforcing optional sandbox network allowlist rules on the server and discovered endpoints.
+    pub async fn complete_server_oauth_flow_with_sandbox<F>(
         name: &str,
         url: &str,
         auth_store: &McpAuthStore,
+        sandbox: Option<&mehh_sandbox::SandboxConfig>,
         on_url: F,
     ) -> anyhow::Result<()>
     where
         F: FnOnce(&str),
     {
+        if let Some(sb) = sandbox {
+            validate_url_against_sandbox_config(name, url, sb)?;
+        }
+        let existing_entry = auth_store.try_get(name, url).await?;
+        let oauth_validator: Option<mehh_mcp::oauth::OAuthUrlValidator> = sandbox.map(|sb| {
+            let sb_owned = sb.clone();
+            let name_owned = name.to_string();
+            let v: mehh_mcp::oauth::OAuthUrlValidator =
+                Arc::new(move |target| validate_url_against_sandbox_config(&name_owned, target, &sb_owned));
+            v
+        });
         let http_client = mehh_mcp::oauth::oauth_http_client_for_url(url)?;
-        let meta = mehh_mcp::oauth::discover_oauth_metadata(&http_client, url).await?;
+        let meta = mehh_mcp::oauth::discover_oauth_metadata_with_validator(
+            &http_client,
+            url,
+            oauth_validator.as_ref(),
+        )
+        .await?;
+        if let Some(sb) = sandbox {
+            if let Some(ref reg) = meta.registration_endpoint {
+                validate_url_against_sandbox_config(name, reg, sb)?;
+            }
+            validate_url_against_sandbox_config(name, &meta.authorization_endpoint, sb)?;
+            validate_url_against_sandbox_config(name, &meta.token_endpoint, sb)?;
+        }
 
         // Bind an ephemeral loopback port for the OAuth callback
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -888,7 +1496,6 @@ impl McpManager {
 
         let redirect_uri = format!("http://127.0.0.1:{port}/callback");
 
-        let existing_entry = auth_store.try_get(name, url).await?;
         let (client_id, client_secret) = if meta.registration_endpoint.is_some() {
             mehh_mcp::oauth::register_dynamic_client_for_server(
                 url,
@@ -963,6 +1570,9 @@ impl McpManager {
         let body_bytes = read_bounded_oauth_json_bytes(token_resp, MAX_OAUTH_RESPONSE_BYTES).await?;
         let tokens: OAuthTokens = serde_json::from_slice(&body_bytes)
             .context("Failed to parse token response JSON")?;
+        if tokens.access_token.trim().is_empty() {
+            anyhow::bail!("OAuth token response contained an empty access_token");
+        }
 
         // tokens_expire_at is Unix SECONDS, not milliseconds: it is compared
         // against SystemTime::as_secs() in StoredMcpBearerProvider.
@@ -982,6 +1592,19 @@ impl McpManager {
         Ok(())
     }
 
+    /// Runs OAuth 2.0 PKCE discovery, loopback callback, and token exchange against `auth_store`.
+    pub async fn complete_server_oauth_flow<F>(
+        name: &str,
+        url: &str,
+        auth_store: &McpAuthStore,
+        on_url: F,
+    ) -> anyhow::Result<()>
+    where
+        F: FnOnce(&str),
+    {
+        Self::complete_server_oauth_flow_with_sandbox(name, url, auth_store, None, on_url).await
+    }
+
     /// Performs OAuth 2.0 PKCE authentication flow for an HTTP MCP server.
     pub async fn authenticate_server_with_prompt<F>(
         &mut self,
@@ -991,8 +1614,15 @@ impl McpManager {
     where
         F: FnOnce(&str),
     {
-        let (url, auth_store) = self.prepare_server_oauth(name)?;
-        Self::complete_server_oauth_flow(name, &url, &auth_store, on_url).await?;
+        let (url, auth_store, sandbox) = self.prepare_server_oauth_with_sandbox(name)?;
+        Self::complete_server_oauth_flow_with_sandbox(
+            name,
+            &url,
+            &auth_store,
+            sandbox.as_ref(),
+            on_url,
+        )
+        .await?;
         let summary = self.reconnect_server(name).await?;
         if let Some(err) = summary.error {
             anyhow::bail!("MCP OAuth authenticated but reconnecting '{name}' failed: {err}");
@@ -1000,11 +1630,15 @@ impl McpManager {
         Ok(())
     }
 
-    /// Gracefully closes all active MCP client connections.
+    /// Gracefully closes all active MCP client connections concurrently with a per-client timeout.
     pub async fn close_all(&self) {
-        for (_, client) in &self.clients {
-            let _ = client.close().await;
-        }
+        let futs = self.clients.iter().map(|(_, client)| {
+            let client = Arc::clone(client);
+            async move {
+                let _ = tokio::time::timeout(Duration::from_secs(3), client.close()).await;
+            }
+        });
+        futures::future::join_all(futs).await;
     }
 }
 
@@ -1833,7 +2467,7 @@ mod tests {
             &cfg,
             dir.path(),
             &store,
-            false,
+            true,
             None,
         )
         .await
@@ -1850,7 +2484,7 @@ mod tests {
             &cfg,
             dir.path(),
             &Arc::new(McpAuthStore::ephemeral()),
-            false,
+            true,
             None,
         )
         .await
@@ -1880,7 +2514,10 @@ mod tests {
         });
 
         let clean_store = Arc::new(McpAuthStore::ephemeral());
-        let mut mgr = McpManager::default();
+        let mut mgr = McpManager {
+            trusted: true,
+            ..Default::default()
+        };
         let c1: McpServerConfig =
             serde_json::from_str(&format!(r#"{{"url":"http://{a1}/mcp","timeout":1000}}"#))
                 .unwrap();
@@ -1900,5 +2537,463 @@ mod tests {
         .expect("execute_reconnect_plan must connect targets concurrently instead of deadlocking");
         assert_eq!(outcomes.len(), 2);
         let _ = (t1.await, t2.await);
+    }
+
+    #[tokio::test]
+    async fn mcp_manager_stdio_reconnect_plan_and_fail_closed_failure_evicts_stale_client() {
+        use mehh_mcp::jsonrpc::{JsonRpcMessage, JsonRpcResponse};
+        use mehh_mcp::transport::{InMemoryTransport, McpTransport};
+
+        let _env_lock = crate::ENV_MUTEX.lock().await;
+        let dir = crate::TempTestDir::new("mcp_sb_reconnect");
+        let _home = crate::HomeGuard::enter(dir.path(), &_env_lock);
+
+        let ws = dir.path().join("ws");
+        let rel_sub = ws.join("sub");
+        std::fs::create_dir_all(&rel_sub).unwrap();
+        std::fs::create_dir_all(ws.join(".mehh")).unwrap();
+
+        let (client_tr, server_tr) = InMemoryTransport::pair();
+        let srv_task = tokio::spawn(async move {
+            while let Some(Ok(msg)) = server_tr.recv().await {
+                if let JsonRpcMessage::Request(req) = msg {
+                    let resp = JsonRpcResponse::success(
+                        req.id,
+                        serde_json::json!({
+                            "protocolVersion": "2025-06-18",
+                            "capabilities": {},
+                            "serverInfo": { "name": "local_stdio", "version": "1.0" }
+                        }),
+                    );
+                    let _ = server_tr.send(JsonRpcMessage::Response(resp)).await;
+                }
+            }
+        });
+        let mock_client = Arc::new(McpClient::connect(Arc::new(client_tr)).await.unwrap());
+        let mut used_names = HashSet::new();
+        let dummy_tools = create_mcp_agent_tools_with_shared_names_and_timeout(
+            "local_stdio",
+            vec![McpToolInfo {
+                name: "t1".to_string(),
+                description: None,
+                input_schema: serde_json::json!({"type": "object"}),
+                annotations: None,
+            }],
+            mock_client.clone(),
+            &mut used_names,
+            None,
+        );
+
+        let mut mgr = McpManager {
+            cwd: ws.clone(),
+            trusted: true,
+            ..Default::default()
+        };
+        mgr.configs.insert(
+            "local_stdio".to_string(),
+            McpServerConfig {
+                command: Some("cmd".to_string()),
+                args: Some(vec!["/c".to_string(), "echo".to_string(), "hi".to_string()]),
+                cwd: Some(PathBuf::from("sub")),
+                ..Default::default()
+            },
+        );
+        mgr.configs.insert(
+            "remote_http".to_string(),
+            McpServerConfig {
+                url: Some("https://mcp.example.com/sse".to_string()),
+                ..Default::default()
+            },
+        );
+        mgr.clients.push(("local_stdio".to_string(), mock_client));
+        mgr.server_tools
+            .insert("local_stdio".to_string(), dummy_tools);
+        mgr.rebuild_tools();
+
+        assert!(mgr.has_stdio_servers());
+        let stdio_plan = mgr.prepare_stdio_reconnect_plan();
+        let target_names: Vec<&str> = stdio_plan
+            .targets
+            .iter()
+            .map(|t| t.server.as_str())
+            .collect();
+        assert_eq!(target_names, vec!["local_stdio"]);
+
+        // Failing normal reconnect preserves existing client (drop_on_failure=false).
+        let _ = mgr
+            .apply_reconnect_outcomes(vec![(
+                "local_stdio".to_string(),
+                McpReconnectTargetResult::Failed("transient".to_string()),
+            )])
+            .await;
+        assert_eq!(mgr.clients.len(), 1, "standard reconnect preserves old client on error");
+
+        // Failing sandbox reconnect evicts stale higher-privilege client and tools (drop_on_failure=true).
+        let summaries = mgr
+            .apply_reconnect_outcomes_with_policy(
+                vec![(
+                    "local_stdio".to_string(),
+                    McpReconnectTargetResult::Failed("sandbox tightened".to_string()),
+                )],
+                true,
+            )
+            .await;
+        assert!(summaries[0].error.is_some());
+        assert!(
+            mgr.clients.is_empty(),
+            "fail-closed sandbox reconnect must evict stale stdio client"
+        );
+        assert!(
+            mgr.tools().iter().all(|t| !t.name().starts_with("mcp__local_stdio__")),
+            "fail-closed sandbox reconnect must clear tools from evicted server"
+        );
+        srv_task.abort();
+
+        // Reloading mcp.json from disk picks up new servers and resolves relative cwd against ws.
+        std::fs::write(
+            ws.join(".mehh").join("mcp.json"),
+            r#"{"mcpServers": {"disk_srv": {"command": "echo", "cwd": "sub"}}}"#,
+        )
+        .unwrap();
+        let has_servers = mgr.reload_configs_from_disk().await.unwrap();
+        assert!(has_servers);
+        assert!(mgr.configs.contains_key("disk_srv"));
+        assert!(!mgr.configs.contains_key("remote_http"));
+        let actual_disk_cwd = mgr
+            .configs
+            .get("disk_srv")
+            .and_then(|c| c.cwd.as_deref())
+            .expect("disk_srv cwd must be populated");
+        assert!(
+            !actual_disk_cwd.to_string_lossy().starts_with(r"\\?\"),
+            "resolved project mcp cwd should strip verbatim prefix"
+        );
+        assert_eq!(
+            mehh_tools::core::context::normalize_path_for_comparison(actual_disk_cwd),
+            mehh_tools::core::context::normalize_path_for_comparison(&rel_sub)
+        );
+
+        // Relative cfg.cwd on an unvalidated config (e.g. global) is anchored onto McpManager.cwd before spawn.
+        if cfg!(windows) {
+            let rel_cfg = McpServerConfig {
+                command: Some("cmd.exe".to_string()),
+                args: Some(vec!["/d".to_string(), "/c".to_string(), "exit 0".to_string()]),
+                cwd: Some(PathBuf::from("sub")),
+                ..Default::default()
+            };
+            // Spawn resolves "sub" relative to ws (which exists), not process cwd (where "sub" does not).
+            let tr = McpManager::create_transport_for_server(
+                "rel_test",
+                &rel_cfg,
+                &ws,
+                &Arc::new(McpAuthStore::ephemeral()),
+                true,
+                None,
+            )
+            .await
+            .expect("relative cfg.cwd must resolve against McpManager.cwd");
+            let _ = tr.close().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn unit3_review_fixes_mcp_manager_http_sandbox_normalization_and_eviction() {
+        let srv_cfg = McpServerConfig {
+            url: Some("https://mcp.example.com/mcp".to_string()),
+            allowed_domains: Some(Vec::new()),
+            ..Default::default()
+        };
+        let sb_shared = Arc::new(std::sync::RwLock::new(mehh_sandbox::SandboxConfig {
+            policy: mehh_sandbox::SandboxPolicy::WorkspaceWrite,
+            network: mehh_sandbox::NetworkMode::Allowlist,
+            allowed_domains: vec!["mcp.example.com".to_string()],
+            ..Default::default()
+        }));
+        let eff = effective_mcp_sandbox_config(Some(&sb_shared), true, &srv_cfg);
+        assert_eq!(
+            eff.network,
+            mehh_sandbox::NetworkMode::Off,
+            "empty effective allowed_domains must clamp network to Off"
+        );
+
+        // HTTP MCP transport blocked when domain not in allowlist.
+        let blocked_http_cfg = McpServerConfig {
+            url: Some("https://evil.example/mcp".to_string()),
+            ..Default::default()
+        };
+        let dir = crate::TempTestDir::new("u3_mcp_http_sb");
+        let auth = Arc::new(McpAuthStore::ephemeral());
+        let blocked_untrusted = McpManager::create_transport_for_server(
+            "allowed_url_untrusted",
+            &McpServerConfig {
+                url: Some("https://mcp.example.com/mcp".to_string()),
+                ..Default::default()
+            },
+            dir.path(),
+            &auth,
+            false,
+            Some(&sb_shared),
+        )
+        .await;
+        assert!(
+            blocked_untrusted.is_err(),
+            "untrusted workspace with attached sandbox_config must block HTTP MCP"
+        );
+
+        let res = McpManager::create_transport_for_server(
+            "evil_http",
+            &blocked_http_cfg,
+            dir.path(),
+            &auth,
+            true,
+            Some(&sb_shared),
+        )
+        .await;
+        assert!(res.is_err(), "HTTP MCP outside sandbox allowlist must fail closed");
+
+        // Untrusted + None sandbox_config + no allowedDomains must still fail closed.
+        let untrusted_none = McpManager::create_transport_for_server(
+            "untrusted_none",
+            &McpServerConfig {
+                url: Some("https://mcp.example.com/mcp".to_string()),
+                ..Default::default()
+            },
+            dir.path(),
+            &auth,
+            false,
+            None,
+        )
+        .await;
+        assert!(
+            untrusted_none.is_err(),
+            "untrusted workspace without sandbox_config must fail closed on HTTP MCP"
+        );
+
+        // Trusted + None sandbox_config + per-server allowedDomains validates against server domains.
+        let srv_dom_cfg = McpServerConfig {
+            url: Some("https://mcp.example.com/mcp".to_string()),
+            allowed_domains: Some(vec!["mcp.example.com".to_string()]),
+            ..Default::default()
+        };
+        assert!(
+            McpManager::create_transport_for_server("trusted_srv_dom", &srv_dom_cfg, dir.path(), &auth, true, None)
+                .await
+                .is_ok(),
+            "trusted + None + matching allowedDomains must allow HTTP MCP"
+        );
+        let srv_dom_mismatch = McpServerConfig {
+            url: Some("https://evil.example/mcp".to_string()),
+            allowed_domains: Some(vec!["mcp.example.com".to_string()]),
+            ..Default::default()
+        };
+        assert!(
+            McpManager::create_transport_for_server("trusted_srv_mismatch", &srv_dom_mismatch, dir.path(), &auth, true, None)
+                .await
+                .is_err(),
+            "trusted + None + mismatched allowedDomains must block HTTP MCP"
+        );
+
+        // Trusted default WorkspaceWrite + implicit NetworkMode::Off allows HTTP MCP, while explicit Off blocks it.
+        let default_sb = Arc::new(std::sync::RwLock::new(mehh_sandbox::SandboxConfig::default()));
+        let implicit_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let explicit_flag = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let basic_http = McpServerConfig {
+            url: Some("https://mcp.example.com/mcp".to_string()),
+            ..Default::default()
+        };
+        assert!(
+            McpManager::create_transport_for_server_with_state(
+                "trusted_implicit_off",
+                &basic_http,
+                dir.path(),
+                &auth,
+                true,
+                Some(&default_sb),
+                Some(&implicit_flag),
+            )
+            .await
+            .is_ok(),
+            "default trusted session with implicit NetworkMode::Off must allow HTTP MCP"
+        );
+        assert!(
+            McpManager::create_transport_for_server_with_state(
+                "trusted_explicit_off",
+                &basic_http,
+                dir.path(),
+                &auth,
+                true,
+                Some(&default_sb),
+                Some(&explicit_flag),
+            )
+            .await
+            .is_err(),
+            "explicit NetworkMode::Off must block HTTP MCP"
+        );
+
+        // Disallowed oauth_token_endpoint is rejected when sandbox allowlist is active.
+        let bad_oauth_ep = McpServerConfig {
+            url: Some("https://mcp.example.com/mcp".to_string()),
+            oauth_token_endpoint: Some("https://evil.example/oauth/token".to_string()),
+            auth: Some("oauth".to_string()),
+            ..Default::default()
+        };
+        assert!(
+            McpManager::create_transport_for_server(
+                "bad_oauth_ep",
+                &bad_oauth_ep,
+                dir.path(),
+                &auth,
+                true,
+                Some(&sb_shared),
+            )
+            .await
+            .is_err(),
+            "un-allowlisted oauthTokenEndpoint must fail closed"
+        );
+
+        // has_sandbox_affected_servers includes configured HTTP MCP server too.
+        let mut configs = HashMap::new();
+        configs.insert("http_srv".to_string(), blocked_http_cfg);
+        let mgr = McpManager::connect_with_configs_and_sandbox(
+            dir.path(),
+            configs,
+            Arc::clone(&auth),
+            true,
+            Some(sb_shared),
+        )
+        .await;
+        assert!(
+            mgr.has_sandbox_affected_servers(),
+            "HTTP MCP server must be covered by sandbox reconnect checks"
+        );
+        let plan = mgr.prepare_sandbox_reconnect_plan();
+        assert_eq!(plan.targets.len(), 1);
+        assert_eq!(plan.targets[0].server, "http_srv");
+
+        // DangerFullAccess + implicit NetworkMode::Off still honors per-server sandbox/allowedDomains.
+        let full_access_implicit_off = Arc::new(std::sync::RwLock::new(mehh_sandbox::SandboxConfig {
+            policy: mehh_sandbox::SandboxPolicy::DangerFullAccess,
+            network: mehh_sandbox::NetworkMode::Off,
+            ..Default::default()
+        }));
+        let ro_with_domains = McpServerConfig {
+            url: Some("https://api.github.com/mcp".to_string()),
+            sandbox: Some(mehh_sandbox::SandboxPolicy::ReadOnly),
+            allowed_domains: Some(vec!["api.github.com".to_string()]),
+            ..Default::default()
+        };
+        assert!(
+            McpManager::create_transport_for_server_with_state(
+                "full_ro_allowed",
+                &ro_with_domains,
+                dir.path(),
+                &auth,
+                true,
+                Some(&full_access_implicit_off),
+                Some(&implicit_flag),
+            )
+            .await
+            .is_ok(),
+            "DangerFullAccess + implicit Off with per-server ReadOnly + allowedDomains must permit matching host"
+        );
+        let full_domain_mismatch = McpServerConfig {
+            url: Some("https://evil.example/mcp".to_string()),
+            allowed_domains: Some(vec!["api.github.com".to_string()]),
+            ..Default::default()
+        };
+        assert!(
+            McpManager::create_transport_for_server_with_state(
+                "full_dom_mismatch",
+                &full_domain_mismatch,
+                dir.path(),
+                &auth,
+                true,
+                Some(&full_access_implicit_off),
+                Some(&implicit_flag),
+            )
+            .await
+            .is_err(),
+            "DangerFullAccess + implicit Off must enforce per-server allowedDomains"
+        );
+    }
+
+    #[tokio::test]
+    async fn part3_mcp_denied_domains_oauth_scheme_and_stdio_cwd_boundary() {
+        let dir = crate::TempTestDir::new("part3_mcp_sec");
+        let outside = crate::TempTestDir::new("part3_mcp_outside");
+
+        // 1. denied_domains blocks host in Full mode and overrides wildcard in Allowlist mode.
+        let sb_full_deny = Arc::new(std::sync::RwLock::new(mehh_sandbox::SandboxConfig {
+            policy: mehh_sandbox::SandboxPolicy::WorkspaceWrite,
+            network: mehh_sandbox::NetworkMode::Full,
+            denied_domains: vec!["blocked.example.com".to_string()],
+            ..Default::default()
+        }));
+        let auth = Arc::new(McpAuthStore::ephemeral());
+        let deny_cfg = McpServerConfig {
+            url: Some("https://blocked.example.com/mcp".to_string()),
+            ..Default::default()
+        };
+        assert!(
+            McpManager::create_transport_for_server(
+                "deny_full",
+                &deny_cfg,
+                dir.path(),
+                &auth,
+                true,
+                Some(&sb_full_deny),
+            )
+            .await
+            .is_err(),
+            "denied_domains must block HTTP MCP even under NetworkMode::Full"
+        );
+
+        // 2. build_oauth_authorize_url rejects javascript:/http: non-loopback and deduplicates params.
+        assert!(build_oauth_authorize_url(
+            "javascript:alert(1)",
+            "cid",
+            "http://127.0.0.1:99/cb",
+            "ch",
+            "st",
+        )
+        .is_err());
+        assert!(build_oauth_authorize_url(
+            "http://evil.example/auth",
+            "cid",
+            "http://127.0.0.1:99/cb",
+            "ch",
+            "st",
+        )
+        .is_err());
+        let dedup_url = build_oauth_authorize_url(
+            "https://auth.example/oauth?state=evil&foo=bar",
+            "cid",
+            "http://127.0.0.1:99/cb",
+            "ch",
+            "real_state",
+        )
+        .unwrap();
+        assert!(!dedup_url.contains("state=evil"), "url={dedup_url}");
+        assert!(dedup_url.contains("foo=bar") && dedup_url.contains("state=real_state"));
+
+        // 3. Stdio cfg.cwd escaping workspace fails closed under WorkspaceWrite / untrusted.
+        let escaped_stdio = McpServerConfig {
+            command: Some("echo".to_string()),
+            cwd: Some(outside.path().to_path_buf()),
+            ..Default::default()
+        };
+        assert!(
+            McpManager::create_transport_for_server(
+                "escaped_stdio",
+                &escaped_stdio,
+                dir.path(),
+                &auth,
+                true,
+                Some(&sb_full_deny),
+            )
+            .await
+            .is_err(),
+            "stdio server cwd outside workspace under WorkspaceWrite must fail"
+        );
     }
 }

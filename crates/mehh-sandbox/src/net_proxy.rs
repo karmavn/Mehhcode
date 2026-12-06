@@ -9,18 +9,24 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{watch, Semaphore};
 use tokio::task::JoinHandle;
 
-use crate::policy::{domain_matches_pattern, NetworkMode};
+use crate::policy::{
+    domain_matches_pattern, normalize_domain_pattern, NetworkMode, SandboxBackendPreference,
+    SandboxConfig,
+};
 use crate::prepare::SandboxError;
 use crate::violation::BlockedNetworkAttempt;
 
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const TUNNEL_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 const QUEUE_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 const OVERLOAD_WRITE_TIMEOUT: Duration = Duration::from_secs(1);
 const MAX_QUEUED_CONN_TASKS: usize = 256;
 const MAX_OVERLOAD_RESPONSE_TASKS: usize = 32;
 const MAX_BLOCKED_RECORDED: usize = 64;
+#[cfg(unix)]
+const MAX_UNIX_SUN_PATH_BYTES: usize = 100;
 
 /// Optional IP validation callback injected by higher layers (e.g., `mehh_ai::http_safety`).
 pub type IpValidator = Arc<dyn Fn(IpAddr) -> bool + Send + Sync>;
@@ -61,33 +67,33 @@ fn is_public_ipv4(ip: Ipv4Addr) -> bool {
 
 fn is_public_ipv6(ip: Ipv6Addr) -> bool {
     let seg = ip.segments();
-    let is_ula = (seg[0] & 0xfe00) == 0xfc00;
-    let is_unicast_link_local = (seg[0] & 0xffc0) == 0xfe80;
-    let is_site_local = (seg[0] & 0xffc0) == 0xfec0;
-    let is_doc = seg[0] == 0x2001 && seg[1] == 0x0db8;
-    let is_v4_compat = seg[0..6] == [0, 0, 0, 0, 0, 0];
-    let is_v4_translated = seg[0..4] == [0, 0, 0, 0] && seg[4] == 0xffff && seg[5] == 0;
-    let is_nat64 = seg[0] == 0x0064 && seg[1] == 0xff9b && (seg[2..6] == [0, 0, 0, 0] || seg[2] == 0x0001);
-    let is_6to4 = seg[0] == 0x2002;
+    // Fail-closed: only Global Unicast `2000::/3` may be public.
+    if (seg[0] & 0xe000) != 0x2000 {
+        return false;
+    }
     let is_teredo = seg[0] == 0x2001 && seg[1] == 0x0000;
+    let is_benchmark = seg[0] == 0x2001 && seg[1] == 0x0002 && seg[2] == 0x0000;
+    let is_orchid = seg[0] == 0x2001 && ((seg[1] & 0xfff0) == 0x0010 || (seg[1] & 0xfff0) == 0x0020);
+    let is_doc = seg[0] == 0x2001 && seg[1] == 0x0db8;
+    let is_6to4 = seg[0] == 0x2002;
+    let is_rfc9637_doc = seg[0] == 0x3fff && (seg[1] & 0xf000) == 0x0000;
     !(ip.is_loopback()
         || ip.is_unspecified()
         || ip.is_multicast()
-        || is_ula
-        || is_unicast_link_local
-        || is_site_local
+        || is_teredo
+        || is_benchmark
+        || is_orchid
         || is_doc
-        || is_v4_compat
-        || is_v4_translated
-        || is_nat64
         || is_6to4
-        || is_teredo)
+        || is_rfc9637_doc)
 }
 
 #[derive(Clone)]
 pub struct ProxyPolicy {
     pub mode: NetworkMode,
     pub allowed_domains: Vec<String>,
+    pub denied_domains: Vec<String>,
+    pub allowed_connect_ports: Vec<u16>,
     pub allow_private_ips: bool,
     pub ip_validator: Option<IpValidator>,
     pub max_concurrent_conns: usize,
@@ -98,11 +104,38 @@ impl Default for ProxyPolicy {
         Self {
             mode: NetworkMode::Off,
             allowed_domains: Vec::new(),
+            denied_domains: Vec::new(),
+            allowed_connect_ports: vec![443],
             allow_private_ips: false,
             ip_validator: None,
             max_concurrent_conns: 64,
         }
     }
+}
+
+fn validate_and_normalize_domain_list(list: &[String], label: &str) -> Result<Vec<String>, SandboxError> {
+    let mut out = Vec::with_capacity(list.len());
+    for raw in list {
+        let trimmed = raw.trim();
+        let norm = if trimmed.eq_ignore_ascii_case("localhost") {
+            "localhost".to_string()
+        } else {
+            normalize_domain_pattern(trimmed)
+                .map_err(|e| SandboxError::proxy_failed(format!("invalid {label} entry: {e}")))?
+        };
+        if !out.contains(&norm) {
+            out.push(norm);
+        }
+    }
+    Ok(out)
+}
+
+fn validate_and_normalize_proxy_policy(policy: &mut ProxyPolicy) -> Result<(), SandboxError> {
+    policy.allowed_domains =
+        validate_and_normalize_domain_list(&policy.allowed_domains, "allowed_domains")?;
+    policy.denied_domains =
+        validate_and_normalize_domain_list(&policy.denied_domains, "denied_domains")?;
+    Ok(())
 }
 
 /// Host-side HTTP/HTTPS CONNECT allowlist & anti-SSRF proxy for sandboxed processes.
@@ -197,9 +230,61 @@ fn spawn_accepted_conn<S>(
     });
 }
 
+/// Selected transport for an outbound allowlist proxy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AllowlistProxyTransport {
+    LinuxUdsBridge,
+    LoopbackTcp,
+    FailClosedMissingBridge,
+}
+
+/// Selects the host proxy transport cleanly for OS isolation capabilities.
+pub fn select_allowlist_proxy_transport_for_os(
+    cfg: &SandboxConfig,
+    is_linux: bool,
+    has_bwrap: bool,
+    has_bridge_exe: bool,
+) -> AllowlistProxyTransport {
+    if !is_linux || cfg.backend == SandboxBackendPreference::None || !has_bwrap {
+        AllowlistProxyTransport::LoopbackTcp
+    } else if has_bridge_exe {
+        AllowlistProxyTransport::LinuxUdsBridge
+    } else {
+        AllowlistProxyTransport::FailClosedMissingBridge
+    }
+}
+
 impl SandboxNetworkProxy {
+    /// Starts the appropriate allowlist proxy for the current OS and sandbox backend.
+    pub async fn start_for_sandbox(
+        cfg: &SandboxConfig,
+        policy: ProxyPolicy,
+        unix_prefix: &str,
+    ) -> Result<Self, SandboxError> {
+        #[cfg(target_os = "linux")]
+        {
+            let has_bwrap = crate::backend::bwrap::find_in_path("bwrap").is_some();
+            let has_bridge = crate::bridge::resolved_bridge_exe().is_some();
+            match select_allowlist_proxy_transport_for_os(cfg, true, has_bwrap, has_bridge) {
+                AllowlistProxyTransport::LinuxUdsBridge => {
+                    Self::start_unix_private(policy, unix_prefix).await
+                }
+                AllowlistProxyTransport::LoopbackTcp => Self::start_tcp(policy).await,
+                AllowlistProxyTransport::FailClosedMissingBridge => Err(SandboxError::proxy_failed(
+                    "allowlist network under Linux bwrap requires a registered sandbox bridge binary",
+                )),
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (cfg, unix_prefix);
+            Self::start_tcp(policy).await
+        }
+    }
+
     /// Starts an HTTP/HTTPS proxy on an ephemeral host loopback TCP port (`127.0.0.1:0`).
-    pub async fn start_tcp(policy: ProxyPolicy) -> Result<Self, SandboxError> {
+    pub async fn start_tcp(mut policy: ProxyPolicy) -> Result<Self, SandboxError> {
+        validate_and_normalize_proxy_policy(&mut policy)?;
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .map_err(|e| SandboxError::proxy_failed(format!("failed to bind sandbox proxy: {e}")))?;
@@ -224,10 +309,16 @@ impl SandboxNetworkProxy {
                         }
                     }
                     accept_res = listener.accept() => {
-                        let Ok((stream, _peer)) = accept_res else {
-                            break;
-                        };
-                        spawn_accepted_conn(stream, &sem, &task_cap, &overload_cap, &policy, &blocked_clone, shutdown_rx.clone());
+                        match accept_res {
+                            Ok((stream, _peer)) => {
+                                spawn_accepted_conn(stream, &sem, &task_cap, &overload_cap, &policy, &blocked_clone, shutdown_rx.clone());
+                            }
+                            Err(_) => {
+                                if wait_accept_backoff(&mut shutdown_rx).await {
+                                    break;
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -258,40 +349,66 @@ impl SandboxNetworkProxy {
         let safe_prefix: String = prefix
             .chars()
             .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .take(16)
             .collect();
         let label = if safe_prefix.is_empty() {
-            "mehh-sb"
+            "mehh-sb".to_string()
         } else {
-            &safe_prefix
+            safe_prefix
         };
         let pid = std::process::id();
         let temp_root = std::env::temp_dir();
-        let mut dir = None;
-        for _ in 0..16 {
-            let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-            let nonce = RandomState::new().build_hasher().finish();
-            let candidate = temp_root.join(format!("{label}-{pid}-{seq}-{nonce:016x}"));
-            match std::fs::DirBuilder::new().mode(0o700).create(&candidate) {
-                Ok(()) => {
-                    dir = Some(candidate);
+        let dir = tokio::task::spawn_blocking(move || -> Result<(PathBuf, PathBuf), SandboxError> {
+            let roots = if temp_root != Path::new("/tmp") {
+                vec![temp_root, PathBuf::from("/tmp")]
+            } else {
+                vec![temp_root]
+            };
+            let mut chosen_root = None;
+            for root in &roots {
+                let sample = root.join(format!("{label}-{pid}-0-0000000000000000")).join("proxy.sock");
+                if sample.as_os_str().len() <= MAX_UNIX_SUN_PATH_BYTES {
+                    chosen_root = Some(root.clone());
                     break;
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(e) => {
-                    return Err(SandboxError::proxy_failed(format!(
-                        "failed to create private proxy socket dir: {e}"
-                    )));
+            }
+            let root = chosen_root.ok_or_else(|| {
+                SandboxError::proxy_failed("proxy UDS path exceeds sun_path limit")
+            })?;
+            for _ in 0..16 {
+                let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+                let nonce = RandomState::new().build_hasher().finish();
+                let candidate = root.join(format!("{label}-{pid}-{seq}-{nonce:016x}"));
+                let sock = candidate.join("proxy.sock");
+                if sock.as_os_str().len() > MAX_UNIX_SUN_PATH_BYTES {
+                    return Err(SandboxError::proxy_failed(
+                        "proxy UDS path exceeds sun_path limit",
+                    ));
+                }
+                match std::fs::DirBuilder::new().mode(0o700).create(&candidate) {
+                    Ok(()) => return Ok((candidate, sock)),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => {
+                        return Err(SandboxError::proxy_failed(format!(
+                            "failed to create private proxy socket dir: {e}"
+                        )));
+                    }
                 }
             }
-        }
-        let dir = dir.ok_or_else(|| {
-            SandboxError::proxy_failed("exhausted attempts creating private proxy socket dir")
-        })?;
-        let socket_path = dir.join("proxy.sock");
+            Err(SandboxError::proxy_failed(
+                "exhausted attempts creating private proxy socket dir",
+            ))
+        })
+        .await
+        .map_err(|e| SandboxError::proxy_failed(format!("proxy dir setup task failed: {e}")))??;
+        let (dir, socket_path) = dir;
         match Self::start_unix_with_owned_dir(policy, socket_path, Some(dir.clone())).await {
             Ok(proxy) => Ok(proxy),
             Err(err) => {
-                let _ = std::fs::remove_dir_all(&dir);
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = std::fs::remove_dir_all(&dir);
+                })
+                .await;
                 Err(err)
             }
         }
@@ -305,24 +422,55 @@ impl SandboxNetworkProxy {
 
     #[cfg(unix)]
     async fn start_unix_with_owned_dir(
-        policy: ProxyPolicy,
+        mut policy: ProxyPolicy,
         socket_path: PathBuf,
         owned_uds_dir: Option<PathBuf>,
     ) -> Result<Self, SandboxError> {
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 
-        if let Some(parent) = socket_path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| {
-                SandboxError::proxy_failed(format!("failed to create proxy socket dir: {e}"))
-            })?;
+        validate_and_normalize_proxy_policy(&mut policy)?;
+        if socket_path.as_os_str().len() > MAX_UNIX_SUN_PATH_BYTES {
+            return Err(SandboxError::proxy_failed(
+                "proxy UDS path exceeds sun_path limit",
+            ));
         }
-        let _ = std::fs::remove_file(&socket_path);
+
+        let socket_for_prep = socket_path.clone();
+        let has_owned_dir = owned_uds_dir.is_some();
+        tokio::task::spawn_blocking(move || -> Result<(), SandboxError> {
+            if !has_owned_dir {
+                if let Some(parent) = socket_for_prep.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        std::fs::DirBuilder::new()
+                            .recursive(true)
+                            .mode(0o700)
+                            .create(parent)
+                            .map_err(|e| {
+                                SandboxError::proxy_failed(format!(
+                                    "failed to create proxy socket dir: {e}"
+                                ))
+                            })?;
+                    }
+                }
+            }
+            let _ = std::fs::remove_file(&socket_for_prep);
+            Ok(())
+        })
+        .await
+        .map_err(|e| SandboxError::proxy_failed(format!("proxy socket prep task failed: {e}")))??;
+
         let listener = tokio::net::UnixListener::bind(&socket_path).map_err(|e| {
             SandboxError::proxy_failed(format!("failed to bind sandbox UDS proxy: {e}"))
         })?;
-        std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600)).map_err(
-            |e| SandboxError::proxy_failed(format!("failed to secure proxy UDS permissions: {e}")),
-        )?;
+        let sock_for_perm = socket_path.clone();
+        tokio::task::spawn_blocking(move || {
+            std::fs::set_permissions(&sock_for_perm, std::fs::Permissions::from_mode(0o600))
+        })
+        .await
+        .map_err(|e| SandboxError::proxy_failed(format!("proxy socket perm task failed: {e}")))?
+        .map_err(|e| {
+            SandboxError::proxy_failed(format!("failed to secure proxy UDS permissions: {e}"))
+        })?;
 
         let blocked = Arc::new(Mutex::new(VecDeque::new()));
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
@@ -342,10 +490,16 @@ impl SandboxNetworkProxy {
                         }
                     }
                     accept_res = listener.accept() => {
-                        let Ok((stream, _peer)) = accept_res else {
-                            break;
-                        };
-                        spawn_accepted_conn(stream, &sem, &task_cap, &overload_cap, &policy, &blocked_clone, shutdown_rx.clone());
+                        match accept_res {
+                            Ok((stream, _peer)) => {
+                                spawn_accepted_conn(stream, &sem, &task_cap, &overload_cap, &policy, &blocked_clone, shutdown_rx.clone());
+                            }
+                            Err(_) => {
+                                if wait_accept_backoff(&mut shutdown_rx).await {
+                                    break;
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -481,6 +635,13 @@ async fn write_http_error<S: AsyncWrite + Unpin>(
     let _ = stream.flush().await;
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RequestBodyFraming {
+    None,
+    ContentLength(u64),
+    Chunked,
+}
+
 enum ParsedRequest {
     Connect {
         host: String,
@@ -490,6 +651,7 @@ enum ParsedRequest {
         host: String,
         port: u16,
         rewritten_head: Vec<u8>,
+        body_framing: RequestBodyFraming,
     },
 }
 
@@ -522,7 +684,7 @@ fn parse_host_port(authority: &str, default_port: Option<u16>) -> Option<(String
         !h.is_empty()
             && !h.starts_with('.')
             && h.bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-' || b == b'_')
+                .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
     };
 
     match auth.rsplit_once(':') {
@@ -562,18 +724,92 @@ fn parse_proxy_request(header_lines: &[String]) -> Result<ParsedRequest, &'stati
     if method.eq_ignore_ascii_case("CONNECT") {
         let (host, port) =
             parse_host_port(target, None).ok_or("Malformed CONNECT host:port target")?;
+        let mut seen_host = false;
+        for line in &header_lines[1..] {
+            let Some((name, val)) = line.split_once(':') else {
+                return Err("Malformed HTTP header line");
+            };
+            let trimmed_name = name.trim();
+            if trimmed_name.is_empty() || name.bytes().any(|b| b.is_ascii_whitespace()) {
+                return Err("Malformed HTTP header name");
+            }
+            if trimmed_name.eq_ignore_ascii_case("host") {
+                if seen_host {
+                    return Err("Duplicate Host header");
+                }
+                seen_host = true;
+                let (hdr_host, hdr_port) =
+                    parse_host_port(val.trim(), Some(port)).ok_or("Malformed Host header")?;
+                if !hdr_host.eq_ignore_ascii_case(&host) || hdr_port != port {
+                    return Err("Conflicting Host header");
+                }
+            }
+        }
         return Ok(ParsedRequest::Connect { host, port });
     }
 
     let mut header_host: Option<&str> = None;
+    let mut connection_hop_headers: Vec<String> = Vec::new();
+    let mut content_length: Option<u64> = None;
+    let mut is_chunked = false;
     for line in &header_lines[1..] {
-        if let Some((name, val)) = line.split_once(':') {
-            if name.trim().eq_ignore_ascii_case("host") {
-                header_host = Some(val.trim());
-                break;
+        let Some((name, val)) = line.split_once(':') else {
+            return Err("Malformed HTTP header line");
+        };
+        let trimmed_name = name.trim();
+        if trimmed_name.is_empty() || name.bytes().any(|b| b.is_ascii_whitespace()) {
+            return Err("Malformed HTTP header name");
+        }
+        if trimmed_name.eq_ignore_ascii_case("upgrade") {
+            return Err("Plain HTTP Upgrade requests are not permitted by sandbox proxy");
+        }
+        if trimmed_name.eq_ignore_ascii_case("host") {
+            if header_host.is_some() {
+                return Err("Duplicate Host header");
+            }
+            header_host = Some(val.trim());
+        } else if trimmed_name.eq_ignore_ascii_case("content-length") {
+            if content_length.is_some() {
+                return Err("Duplicate Content-Length header");
+            }
+            let parsed_len = val
+                .trim()
+                .parse::<u64>()
+                .map_err(|_| "Invalid Content-Length header")?;
+            content_length = Some(parsed_len);
+        } else if trimmed_name.eq_ignore_ascii_case("transfer-encoding") {
+            if is_chunked || !val.trim().eq_ignore_ascii_case("chunked") {
+                return Err("Unsupported Transfer-Encoding header");
+            }
+            is_chunked = true;
+        } else if trimmed_name.eq_ignore_ascii_case("connection") {
+            for token in val.split(',') {
+                let tok = token.trim();
+                if tok.eq_ignore_ascii_case("content-length")
+                    || tok.eq_ignore_ascii_case("transfer-encoding")
+                {
+                    return Err("Invalid Connection header");
+                }
+                if !tok.is_empty() {
+                    connection_hop_headers.push(tok.to_ascii_lowercase());
+                }
             }
         }
     }
+    if content_length.is_some() && is_chunked {
+        return Err("Conflicting Content-Length and Transfer-Encoding headers");
+    }
+    let body_framing = if is_chunked {
+        RequestBodyFraming::Chunked
+    } else if let Some(len) = content_length {
+        if len == 0 {
+            RequestBodyFraming::None
+        } else {
+            RequestBodyFraming::ContentLength(len)
+        }
+    } else {
+        RequestBodyFraming::None
+    };
 
     // Absolute-form plain HTTP proxy URL: `http://host[:port][/?#...]`
     let (host, port, origin_target) = if target.len() >= 7
@@ -583,11 +819,17 @@ fn parse_proxy_request(header_lines: &[String]) -> Result<ParsedRequest, &'stati
         let (auth, path) = match after_scheme.find(['/', '?', '#']) {
             Some(idx) => {
                 let tail = &after_scheme[idx..];
-                let normalized_tail = if tail.starts_with('?') || tail.starts_with('#') {
+                let mut normalized_tail = if tail.starts_with('?') || tail.starts_with('#') {
                     format!("/{tail}")
                 } else {
                     tail.to_string()
                 };
+                if let Some(hash) = normalized_tail.find('#') {
+                    normalized_tail.truncate(hash);
+                }
+                if normalized_tail.is_empty() {
+                    normalized_tail.push('/');
+                }
                 (&after_scheme[..idx], normalized_tail)
             }
             None => (after_scheme, "/".to_string()),
@@ -602,9 +844,21 @@ fn parse_proxy_request(header_lines: &[String]) -> Result<ParsedRequest, &'stati
         }
         (host, port, path)
     } else {
+        if target.contains("://")
+            || (!target.starts_with('/') && !(target == "*" && method.eq_ignore_ascii_case("OPTIONS")))
+        {
+            return Err("Unsupported proxy request target; use CONNECT for HTTPS");
+        }
         let host_hdr = header_host.ok_or("Missing Host header")?;
         let (host, port) = parse_host_port(host_hdr, Some(80)).ok_or("Malformed Host header")?;
-        (host, port, target.to_string())
+        let mut clean_target = target.to_string();
+        if let Some(hash) = clean_target.find('#') {
+            clean_target.truncate(hash);
+            if clean_target.is_empty() {
+                clean_target.push('/');
+            }
+        }
+        (host, port, clean_target)
     };
 
     let host_header_val = if host.contains(':') {
@@ -624,6 +878,13 @@ fn parse_proxy_request(header_lines: &[String]) -> Result<ParsedRequest, &'stati
                 || trimmed_name.eq_ignore_ascii_case("connection")
                 || trimmed_name.eq_ignore_ascii_case("keep-alive")
                 || trimmed_name.eq_ignore_ascii_case("host")
+                || trimmed_name.eq_ignore_ascii_case("upgrade")
+                || trimmed_name.eq_ignore_ascii_case("te")
+                || trimmed_name.eq_ignore_ascii_case("trailer")
+                || trimmed_name.eq_ignore_ascii_case("trailers")
+                || connection_hop_headers
+                    .iter()
+                    .any(|h| trimmed_name.eq_ignore_ascii_case(h))
             {
                 continue;
             }
@@ -637,36 +898,87 @@ fn parse_proxy_request(header_lines: &[String]) -> Result<ParsedRequest, &'stati
         host,
         port,
         rewritten_head: head.into_bytes(),
+        body_framing,
     })
+}
+
+async fn wait_accept_backoff(shutdown_rx: &mut watch::Receiver<bool>) -> bool {
+    tokio::select! {
+        _ = wait_for_shutdown(shutdown_rx) => true,
+        _ = tokio::time::sleep(Duration::from_millis(50)) => *shutdown_rx.borrow(),
+    }
+}
+
+enum ResolveTargetError {
+    PolicyBlocked(String),
+    DnsFailed { timed_out: bool, message: String },
 }
 
 async fn resolve_and_validate_target(
     host: &str,
     port: u16,
+    is_connect: bool,
     policy: &ProxyPolicy,
-) -> Result<Vec<SocketAddr>, String> {
+) -> Result<Vec<SocketAddr>, ResolveTargetError> {
     match policy.mode {
         NetworkMode::Off => {
-            return Err("network disabled by sandbox policy".to_string());
+            return Err(ResolveTargetError::PolicyBlocked(
+                "network disabled by sandbox policy".to_string(),
+            ));
         }
         NetworkMode::Allowlist => {
             if host.parse::<IpAddr>().is_ok() {
-                return Err("direct IP connections are blocked; use a domain allowlist".to_string());
+                return Err(ResolveTargetError::PolicyBlocked(
+                    "direct IP connections are blocked; use a domain allowlist".to_string(),
+                ));
+            }
+            if policy
+                .denied_domains
+                .iter()
+                .any(|pat| domain_matches_pattern(host, pat))
+            {
+                return Err(ResolveTargetError::PolicyBlocked(
+                    "domain is denied by sandbox policy".to_string(),
+                ));
             }
             if !policy
                 .allowed_domains
                 .iter()
                 .any(|pat| domain_matches_pattern(host, pat))
             {
-                return Err("domain not in sandbox allowlist".to_string());
+                return Err(ResolveTargetError::PolicyBlocked(
+                    "domain not in sandbox allowlist".to_string(),
+                ));
+            }
+            if is_connect
+                && !policy.allowed_connect_ports.is_empty()
+                && !policy.allowed_connect_ports.contains(&port)
+            {
+                return Err(ResolveTargetError::PolicyBlocked(format!(
+                    "CONNECT port {port} is blocked by sandbox policy"
+                )));
             }
         }
         NetworkMode::Full => {}
     }
 
-    let addrs = tokio::net::lookup_host((host, port))
+    let addrs = match tokio::time::timeout(CONNECT_TIMEOUT, tokio::net::lookup_host((host, port)))
         .await
-        .map_err(|e| format!("DNS resolution failed for '{host}': {e}"))?;
+    {
+        Ok(Ok(addrs)) => addrs,
+        Ok(Err(e)) => {
+            return Err(ResolveTargetError::DnsFailed {
+                timed_out: false,
+                message: format!("DNS resolution failed for '{host}': {e}"),
+            });
+        }
+        Err(_) => {
+            return Err(ResolveTargetError::DnsFailed {
+                timed_out: true,
+                message: format!("DNS resolution timed out for '{host}'"),
+            });
+        }
+    };
 
     let mut saw_any = false;
     let mut allowed_addrs = Vec::new();
@@ -688,22 +1000,233 @@ async fn resolve_and_validate_target(
     if !allowed_addrs.is_empty() {
         Ok(allowed_addrs)
     } else if saw_any {
-        Err("resolved IP blocked by anti-SSRF policy".to_string())
+        Err(ResolveTargetError::PolicyBlocked(
+            "resolved IP blocked by anti-SSRF policy".to_string(),
+        ))
     } else {
-        Err(format!("no addresses resolved for '{host}'"))
+        Err(ResolveTargetError::DnsFailed {
+            timed_out: false,
+            message: format!("no addresses resolved for '{host}'"),
+        })
     }
 }
 
 async fn connect_first_validated(addrs: &[SocketAddr]) -> Result<TcpStream, String> {
+    let deadline = tokio::time::Instant::now() + CONNECT_TIMEOUT;
     let mut last_err = None;
-    for &addr in addrs {
-        match tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr)).await {
+    for &addr in addrs.iter().take(8) {
+        match tokio::time::timeout_at(deadline, TcpStream::connect(addr)).await {
             Ok(Ok(stream)) => return Ok(stream),
             Ok(Err(e)) => last_err = Some(format!("Upstream connect failed: {e}")),
-            Err(_) => last_err = Some("Upstream connect timed out".to_string()),
+            Err(_) => {
+                last_err = Some("Upstream connect timed out".to_string());
+                break;
+            }
         }
     }
     Err(last_err.unwrap_or_else(|| "Upstream connect failed".to_string()))
+}
+
+struct PrefixedReader<'a, R> {
+    prefix: &'a [u8],
+    offset: usize,
+    inner: &'a mut R,
+}
+
+impl<'a, R: AsyncRead + Unpin> PrefixedReader<'a, R> {
+    fn new(prefix: &'a [u8], inner: &'a mut R) -> Self {
+        Self {
+            prefix,
+            offset: 0,
+            inner,
+        }
+    }
+
+    fn remaining_prefix(&self) -> &[u8] {
+        &self.prefix[self.offset..]
+    }
+
+    async fn read_more(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        use tokio::io::AsyncReadExt;
+        if self.offset < self.prefix.len() {
+            let n = (self.prefix.len() - self.offset).min(buf.len());
+            buf[..n].copy_from_slice(&self.prefix[self.offset..self.offset + n]);
+            self.offset += n;
+            return Ok(n);
+        }
+        tokio::time::timeout(TUNNEL_IDLE_TIMEOUT, self.inner.read(buf))
+            .await
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "idle timeout"))?
+    }
+
+    async fn read_line_crlf(&mut self, max_len: usize) -> std::io::Result<Vec<u8>> {
+        let mut line = Vec::new();
+        let mut byte = [0u8; 1];
+        loop {
+            let n = self.read_more(&mut byte).await?;
+            if n == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "unexpected EOF in chunked framing",
+                ));
+            }
+            line.push(byte[0]);
+            if line.len() > max_len {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "chunk header line too large",
+                ));
+            }
+            if byte[0] == b'\n' {
+                return Ok(line);
+            }
+        }
+    }
+}
+
+async fn forward_single_http_body<R, W>(
+    client: &mut R,
+    upstream: &mut W,
+    buffered_tail: &[u8],
+    framing: RequestBodyFraming,
+) -> Result<(), &'static str>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    match framing {
+        RequestBodyFraming::None => {
+            if !buffered_tail.is_empty() {
+                return Err("Pipelined HTTP requests are not supported by sandbox proxy");
+            }
+            Ok(())
+        }
+        RequestBodyFraming::ContentLength(total) => {
+            if (buffered_tail.len() as u64) > total {
+                return Err("Pipelined HTTP requests are not supported by sandbox proxy");
+            }
+            let mut remaining = total;
+            if !buffered_tail.is_empty() {
+                upstream
+                    .write_all(buffered_tail)
+                    .await
+                    .map_err(|_| "Upstream write failed")?;
+                remaining -= buffered_tail.len() as u64;
+            }
+            let mut reader = PrefixedReader::new(&[], client);
+            let mut buf = [0u8; 8192];
+            while remaining > 0 {
+                let to_read = (remaining.min(buf.len() as u64)) as usize;
+                let n = reader
+                    .read_more(&mut buf[..to_read])
+                    .await
+                    .map_err(|_| "Client body read failed")?;
+                if n == 0 {
+                    return Err("Truncated HTTP request body");
+                }
+                upstream
+                    .write_all(&buf[..n])
+                    .await
+                    .map_err(|_| "Upstream write failed")?;
+                remaining -= n as u64;
+            }
+            Ok(())
+        }
+        RequestBodyFraming::Chunked => {
+            let mut reader = PrefixedReader::new(buffered_tail, client);
+            let mut buf = [0u8; 8192];
+            loop {
+                let size_line = reader
+                    .read_line_crlf(1024)
+                    .await
+                    .map_err(|_| "Malformed chunked request body")?;
+                upstream
+                    .write_all(&size_line)
+                    .await
+                    .map_err(|_| "Upstream write failed")?;
+                let size_text = std::str::from_utf8(&size_line)
+                    .map_err(|_| "Malformed chunked size")?
+                    .trim_end_matches(['\r', '\n']);
+                let hex_part = size_text.split(';').next().unwrap_or("").trim();
+                let chunk_len = usize::from_str_radix(hex_part, 16)
+                    .map_err(|_| "Invalid chunked hex size")?;
+                if chunk_len == 0 {
+                    loop {
+                        let trailer = reader
+                            .read_line_crlf(4096)
+                            .await
+                            .map_err(|_| "Malformed chunked trailer")?;
+                        upstream
+                            .write_all(&trailer)
+                            .await
+                            .map_err(|_| "Upstream write failed")?;
+                        if trailer == b"\r\n" || trailer == b"\n" {
+                            break;
+                        }
+                    }
+                    if !reader.remaining_prefix().is_empty() {
+                        return Err("Pipelined HTTP requests are not supported by sandbox proxy");
+                    }
+                    break;
+                }
+                let mut rem = chunk_len + 2; // payload + trailing CRLF
+                while rem > 0 {
+                    let to_read = rem.min(buf.len());
+                    let n = reader
+                        .read_more(&mut buf[..to_read])
+                        .await
+                        .map_err(|_| "Truncated chunked payload")?;
+                    if n == 0 {
+                        return Err("Truncated chunked payload");
+                    }
+                    upstream
+                        .write_all(&buf[..n])
+                        .await
+                        .map_err(|_| "Upstream write failed")?;
+                    rem -= n;
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+async fn copy_with_idle_timeout<R, W>(
+    mut reader: R,
+    mut writer: W,
+    idle_timeout: Duration,
+) -> std::io::Result<()>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    use tokio::io::AsyncReadExt;
+    let mut buf = [0u8; 16 * 1024];
+    loop {
+        let n = tokio::time::timeout(idle_timeout, reader.read(&mut buf))
+            .await
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "idle timeout"))??;
+        if n == 0 {
+            let _ = writer.shutdown().await;
+            return Ok(());
+        }
+        tokio::time::timeout(idle_timeout, writer.write_all(&buf[..n]))
+            .await
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "idle timeout"))??;
+    }
+}
+
+async fn copy_bidirectional_with_idle_timeout<A, B>(a: A, b: B, idle_timeout: Duration)
+where
+    A: AsyncRead + AsyncWrite + Unpin,
+    B: AsyncRead + AsyncWrite + Unpin,
+{
+    let (ar, aw) = tokio::io::split(a);
+    let (br, bw) = tokio::io::split(b);
+    let _ = tokio::join!(
+        copy_with_idle_timeout(ar, bw, idle_timeout),
+        copy_with_idle_timeout(br, aw, idle_timeout),
+    );
 }
 
 async fn read_header_lines<R: AsyncRead + Unpin>(
@@ -779,21 +1302,42 @@ where
         }
     };
 
-    let (host, port, rewritten_head) = match parsed {
-        ParsedRequest::Connect { host, port } => (host, port, None),
+    let (host, port, is_connect, rewritten_head, body_framing) = match parsed {
+        ParsedRequest::Connect { host, port } => (host, port, true, None, RequestBodyFraming::None),
         ParsedRequest::PlainHttp {
             host,
             port,
             rewritten_head,
-        } => (host, port, Some(rewritten_head)),
+            body_framing,
+        } => (host, port, false, Some(rewritten_head), body_framing),
     };
 
-    let target_addrs = match resolve_and_validate_target(&host, port, policy).await {
+    if !is_connect && body_framing == RequestBodyFraming::None && !reader.buffer().is_empty() {
+        write_http_error(
+            reader.get_mut(),
+            "400 Bad Request",
+            None,
+            "Pipelined HTTP requests are not supported by sandbox proxy",
+        )
+        .await;
+        return Err(());
+    }
+
+    let target_addrs = match resolve_and_validate_target(&host, port, is_connect, policy).await {
         Ok(addrs) => addrs,
-        Err(reason) => {
+        Err(ResolveTargetError::PolicyBlocked(reason)) => {
             record_blocked(blocked, host, port, reason.clone());
             let body = format!("Blocked by Mehhcode sandbox: {reason}");
             write_http_error(reader.get_mut(), "403 Forbidden", Some(&reason), &body).await;
+            return Err(());
+        }
+        Err(ResolveTargetError::DnsFailed { timed_out, message }) => {
+            let status = if timed_out {
+                "504 Gateway Timeout"
+            } else {
+                "502 Bad Gateway"
+            };
+            write_http_error(reader.get_mut(), status, None, &message).await;
             return Err(());
         }
     };
@@ -813,9 +1357,15 @@ where
         if upstream.write_all(&head).await.is_err() {
             return Err(());
         }
-        if !buffered_tail.is_empty() && upstream.write_all(&buffered_tail).await.is_err() {
+        if let Err(_msg) =
+            forward_single_http_body(&mut client, &mut upstream, &buffered_tail, body_framing).await
+        {
             return Err(());
         }
+        // Half-close write side to upstream so no pipelined second request can ever be sent.
+        let _ = upstream.shutdown().await;
+        let _ = copy_with_idle_timeout(upstream, client, TUNNEL_IDLE_TIMEOUT).await;
+        return Ok(());
     } else {
         if client
             .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
@@ -832,6 +1382,6 @@ where
         }
     }
 
-    let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+    copy_bidirectional_with_idle_timeout(client, upstream, TUNNEL_IDLE_TIMEOUT).await;
     Ok(())
 }

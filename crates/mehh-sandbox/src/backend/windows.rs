@@ -3,12 +3,12 @@
 use std::collections::BTreeMap;
 use std::ffi::{c_void, OsStr, OsString};
 use std::os::windows::ffi::OsStrExt;
-use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle as StdOwnedHandle};
+use std::os::windows::io::{FromRawHandle, OwnedHandle as StdOwnedHandle};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use crate::policy::{SandboxPolicy, SandboxStatus};
-use crate::prepare::{is_secret_env_key, PreparedSandbox, SandboxError, SandboxPlan};
+use crate::prepare::{is_secret_env_entry, is_secret_env_key, PreparedSandbox, SandboxError, SandboxPlan};
 
 type Bool = i32;
 type Dword = u32;
@@ -37,6 +37,7 @@ const TOKEN_GROUPS: i32 = 2;
 const TOKEN_OWNER: i32 = 4;
 const TOKEN_DEFAULT_DACL: i32 = 6;
 const TOKEN_INTEGRITY_LEVEL: Dword = 25;
+const SE_GROUP_ENABLED: Dword = 0x0000_0004;
 const SE_GROUP_INTEGRITY: Dword = 0x0000_0020;
 const SE_GROUP_LOGON_ID: Dword = 0xC000_0000;
 const LOW_INTEGRITY_RID: u32 = 0x1000;
@@ -64,11 +65,11 @@ const CREATE_UNICODE_ENVIRONMENT: Dword = 0x0000_0400;
 const CREATE_NO_WINDOW: Dword = 0x0800_0000;
 
 const GENERIC_READ: Dword = 0x8000_0000;
-const GENERIC_WRITE: Dword = 0x4000_0000;
 const FILE_SHARE_READ: Dword = 0x0000_0001;
 const FILE_SHARE_WRITE: Dword = 0x0000_0002;
 const OPEN_EXISTING: Dword = 3;
 
+const JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION: i32 = 1;
 const JOB_OBJECT_BASIC_UI_RESTRICTIONS: i32 = 4;
 const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION: i32 = 9;
 const JOB_OBJECT_LIMIT_ACTIVE_PROCESS: Dword = 0x0000_0008;
@@ -147,41 +148,57 @@ struct ExplicitAccessW {
 }
 
 #[repr(C)]
+#[derive(Default)]
+struct JobObjectBasicAccountingInformation {
+    total_user_time: i64,
+    total_kernel_time: i64,
+    this_period_total_user_time: i64,
+    this_period_total_kernel_time: i64,
+    total_page_fault_count: Dword,
+    total_processes: Dword,
+    active_processes: Dword,
+    total_terminated_processes: Dword,
+}
+
+#[repr(C)]
 struct JobObjectBasicUiRestrictions {
     ui_restrictions_class: Dword,
 }
 
 #[repr(C)]
-struct JobObjectBasicLimitInformation {
-    per_process_user_time_limit: i64,
-    per_job_user_time_limit: i64,
-    limit_flags: Dword,
-    minimum_working_set_size: usize,
-    maximum_working_set_size: usize,
-    active_process_limit: Dword,
-    affinity: usize,
-    priority_class: Dword,
-    scheduling_class: Dword,
+#[derive(Default)]
+pub(crate) struct JobObjectBasicLimitInformation {
+    pub(crate) per_process_user_time_limit: i64,
+    pub(crate) per_job_user_time_limit: i64,
+    pub(crate) limit_flags: Dword,
+    pub(crate) minimum_working_set_size: usize,
+    pub(crate) maximum_working_set_size: usize,
+    pub(crate) active_process_limit: Dword,
+    pub(crate) affinity: usize,
+    pub(crate) priority_class: Dword,
+    pub(crate) scheduling_class: Dword,
 }
 
 #[repr(C)]
-struct IoCounters {
-    read_operation_count: u64,
-    write_operation_count: u64,
-    other_operation_count: u64,
-    read_transfer_count: u64,
-    write_transfer_count: u64,
-    other_transfer_count: u64,
+#[derive(Default)]
+pub(crate) struct IoCounters {
+    pub(crate) read_operation_count: u64,
+    pub(crate) write_operation_count: u64,
+    pub(crate) other_operation_count: u64,
+    pub(crate) read_transfer_count: u64,
+    pub(crate) write_transfer_count: u64,
+    pub(crate) other_transfer_count: u64,
 }
 
 #[repr(C)]
-struct JobObjectExtendedLimitInformation {
-    basic_limit_information: JobObjectBasicLimitInformation,
-    io_info: IoCounters,
-    process_memory_limit: usize,
-    job_memory_limit: usize,
-    peak_process_memory_used: usize,
-    peak_job_memory_used: usize,
+#[derive(Default)]
+pub(crate) struct JobObjectExtendedLimitInformation {
+    pub(crate) basic_limit_information: JobObjectBasicLimitInformation,
+    pub(crate) io_info: IoCounters,
+    pub(crate) process_memory_limit: usize,
+    pub(crate) job_memory_limit: usize,
+    pub(crate) peak_process_memory_used: usize,
+    pub(crate) peak_job_memory_used: usize,
 }
 
 #[repr(C)]
@@ -267,6 +284,13 @@ extern "system" {
         lp_job_object_information: *const c_void,
         cb_job_object_information_length: Dword,
     ) -> Bool;
+    fn QueryInformationJobObject(
+        h_job: Handle,
+        job_object_information_class: i32,
+        lp_job_object_information: *mut c_void,
+        cb_job_object_information_length: Dword,
+        lp_return_length: *mut Dword,
+    ) -> Bool;
     pub(crate) fn AssignProcessToJobObject(h_job: Handle, h_process: Handle) -> Bool;
     pub(crate) fn TerminateJobObject(h_job: Handle, u_exit_code: u32) -> Bool;
     fn WaitForSingleObject(h_handle: Handle, dw_milliseconds: Dword) -> Dword;
@@ -324,6 +348,13 @@ extern "system" {
         token_information: *mut c_void,
         token_information_length: Dword,
         return_length: *mut Dword,
+    ) -> Bool;
+    fn ConvertSecurityDescriptorToStringSecurityDescriptorW(
+        security_descriptor: *mut c_void,
+        requested_string_sd_revision: Dword,
+        security_information: Dword,
+        string_security_descriptor: *mut *mut u16,
+        string_security_descriptor_len: *mut Dword,
     ) -> Bool;
     fn ConvertSidToStringSidW(sid: *mut c_void, string_sid: *mut *mut u16) -> Bool;
     fn ConvertStringSidToSidW(string_sid: *const u16, sid: *mut *mut c_void) -> Bool;
@@ -544,6 +575,47 @@ fn token_user_sid(token: Handle) -> Option<String> {
     // SAFETY: Buffer starts with initialized `TokenUser` pointing into the same backing buffer.
     let user_sid_ptr = unsafe { (*(buf.as_ptr().cast::<TokenUser>())).user.sid };
     sid_to_string(user_sid_ptr)
+}
+
+fn token_has_enabled_sid(token: Handle, target_sid: &str) -> bool {
+    let mut needed: Dword = 0;
+    // SAFETY: First query with null buffer asks for required `TOKEN_GROUPS` byte length.
+    unsafe {
+        GetTokenInformation(token, TOKEN_GROUPS, std::ptr::null_mut(), 0, &mut needed);
+    }
+    let groups_offset = std::mem::offset_of!(TokenGroupsHeader, groups);
+    if (needed as usize) < groups_offset {
+        return false;
+    }
+    let words = (needed as usize).div_ceil(std::mem::size_of::<u64>());
+    let mut buf = vec![0u64; words];
+    let mut returned: Dword = 0;
+    // SAFETY: `buf` is 8-byte aligned and sized at least `needed` bytes.
+    let ok = unsafe {
+        GetTokenInformation(
+            token,
+            TOKEN_GROUPS,
+            buf.as_mut_ptr().cast(),
+            needed,
+            &mut returned,
+        )
+    };
+    if ok == 0 || (returned as usize) < groups_offset {
+        return false;
+    }
+    // SAFETY: Header is initialized within `returned` bytes; bound `count` to buffer capacity before slicing.
+    let count = unsafe { std::ptr::read_unaligned(buf.as_ptr().cast::<Dword>()) } as usize;
+    let max_entries = (returned as usize - groups_offset) / std::mem::size_of::<SidAndAttributes>();
+    let bounded_count = count.min(max_entries);
+    // SAFETY: Slice covers `bounded_count` aligned entries wholly inside `buf[groups_offset..returned]`.
+    let groups = unsafe {
+        let base = buf.as_ptr().cast::<u8>().add(groups_offset);
+        std::slice::from_raw_parts(base.cast::<SidAndAttributes>(), bounded_count)
+    };
+    groups.iter().any(|g| {
+        (g.attributes & SE_GROUP_ENABLED) != 0
+            && sid_to_string(g.sid).is_some_and(|s| s.eq_ignore_ascii_case(target_sid))
+    })
 }
 
 fn token_logon_sid(token: Handle) -> Option<String> {
@@ -768,7 +840,49 @@ fn grant_winsta_access_for_sids(winsta: Handle, sid_strs: &[&str]) -> Option<Str
     (set_rc != 0).then(|| format!("SetSecurityInfo(winsta DACL)={set_rc}"))
 }
 
+fn sd_to_sddl(sd_ptr: *mut c_void, info: Dword) -> Option<String> {
+    let mut str_w: *mut u16 = std::ptr::null_mut();
+    // SAFETY: `sd_ptr` is a valid security descriptor; `str_w` receives a `LocalAlloc` UTF-16 string.
+    let ok = unsafe {
+        ConvertSecurityDescriptorToStringSecurityDescriptorW(
+            sd_ptr,
+            SDDL_REVISION_1,
+            info,
+            &mut str_w,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 || str_w.is_null() {
+        return None;
+    }
+    let _str_guard = LocalAllocGuard(str_w.cast());
+    Some(wide_z_to_string(str_w))
+}
+
 fn ensure_low_mandatory_label(winsta: Handle) -> Option<String> {
+    let mut existing_psd: *mut c_void = std::ptr::null_mut();
+    // SAFETY: `winsta` is a valid `HWINSTA`; query existing mandatory label before mutating it.
+    let query_rc = unsafe {
+        GetSecurityInfo(
+            winsta,
+            SE_WINDOW_OBJECT,
+            LABEL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut existing_psd,
+        )
+    };
+    if query_rc == 0 && !existing_psd.is_null() {
+        let _existing_guard = LocalAllocGuard(existing_psd);
+        if let Some(sddl) = sd_to_sddl(existing_psd, LABEL_SECURITY_INFORMATION) {
+            if sddl.contains("LW)") || sddl.contains("UN)") {
+                return None;
+            }
+        }
+    }
+
     let Some(sd) = sddl_to_security_descriptor("S:(ML;;NW;;;LW)") else {
         return Some("failed to parse Low mandatory label SDDL".to_string());
     };
@@ -924,14 +1038,18 @@ fn create_sandbox_desktops_with_handles(
 /// initializing `user32.dll` / `conhost.exe` do not hit `0xC0000142` (`STATUS_DLL_INIT_FAILED`).
 /// Fails closed if either private desktop cannot be created (never falls back to parent desktop).
 fn sandbox_desktop_wide(low_integrity: bool) -> Result<(Vec<u16>, Option<String>), SandboxError> {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+
     let mut guard = SANDBOX_DESKTOPS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let desktops = if let Some(existing) = guard.as_ref() {
         Arc::clone(existing)
     } else {
-        let (_, _, created) =
-            create_sandbox_desktops_with_handles(&std::process::id().to_string())?;
+        let nonce = RandomState::new().build_hasher().finish();
+        let suffix = format!("{}_{nonce:016x}", std::process::id());
+        let (_, _, created) = create_sandbox_desktops_with_handles(&suffix)?;
         let arc = Arc::new(created);
         *guard = Some(Arc::clone(&arc));
         arc
@@ -1064,6 +1182,34 @@ impl WindowsSandboxedChild {
             TerminateJobObject(self.job.as_raw(), 1);
         }
     }
+
+    /// Waits up to `timeout_ms` for all active processes in the Job Object to exit.
+    pub fn wait_job_empty_timeout(&self, timeout_ms: u32) -> bool {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(u64::from(timeout_ms));
+        loop {
+            let mut acct = JobObjectBasicAccountingInformation::default();
+            let mut returned: Dword = 0;
+            // SAFETY: `self.job.as_raw()` is valid and `acct` matches `JobObjectBasicAccountingInformation`.
+            let ok = unsafe {
+                QueryInformationJobObject(
+                    self.job.as_raw(),
+                    JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION,
+                    (&mut acct as *mut JobObjectBasicAccountingInformation).cast(),
+                    std::mem::size_of::<JobObjectBasicAccountingInformation>() as Dword,
+                    &mut returned,
+                )
+            };
+            if ok == 0 || acct.active_processes == 0 {
+                return ok != 0;
+            }
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            std::thread::sleep(remaining.min(std::time::Duration::from_millis(10)));
+        }
+    }
 }
 
 fn to_wide_null(s: &OsStr) -> Vec<u16> {
@@ -1081,6 +1227,7 @@ fn validate_no_nul(label: &str, s: &OsStr) -> Result<(), SandboxError> {
 
 fn strip_verbatim_cwd(path: &Path) -> std::borrow::Cow<'_, Path> {
     use std::os::windows::ffi::OsStringExt;
+    const MAX_LEGACY_DIR_WIDE_CHARS: usize = 248;
     let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
     const VERBATIM_PREFIX: &[u16] = &[b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16];
     if let Some(rest) = wide.strip_prefix(VERBATIM_PREFIX) {
@@ -1089,6 +1236,10 @@ fn strip_verbatim_cwd(path: &Path) -> std::borrow::Cow<'_, Path> {
             && (rest[1] == b'N' as u16 || rest[1] == b'n' as u16)
             && (rest[2] == b'C' as u16 || rest[2] == b'c' as u16)
             && rest[3] == b'\\' as u16;
+        let stripped_len = if is_unc { 2 + (rest.len() - 4) } else { rest.len() };
+        if stripped_len >= MAX_LEGACY_DIR_WIDE_CHARS {
+            return std::borrow::Cow::Borrowed(path);
+        }
         let stripped = if is_unc {
             let mut unc = vec![b'\\' as u16, b'\\' as u16];
             unc.extend_from_slice(&rest[4..]);
@@ -1272,7 +1423,8 @@ pub(crate) fn build_unicode_env_block(
     let mut entries: BTreeMap<String, (OsString, OsString)> = BTreeMap::new();
     for (k, v) in std::env::vars_os() {
         let key_str = k.to_string_lossy();
-        if is_secret_env_key(&key_str) {
+        let val_str = v.to_string_lossy();
+        if is_secret_env_entry(&key_str, &val_str) {
             continue;
         }
         validate_no_nul("inherited environment key", &k)?;
@@ -1513,14 +1665,21 @@ fn make_restricted_token(low_integrity: bool) -> Result<(RawHandleGuard, bool), 
         )
     };
     if ok_res == 0 {
-        // Fallback inside contexts where `LUA_TOKEN` cannot be added twice.
-        // SAFETY: Same valid token handle, retrying with `DISABLE_MAX_PRIVILEGES` only.
+        // Fallback inside contexts where `LUA_TOKEN` cannot be added twice: explicitly disable
+        // `BUILTIN\Administrators` (`S-1-5-32-544`) so admin groups never remain enabled.
+        let admin_sid = sid_string_to_alloc("S-1-5-32-544")
+            .ok_or_else(|| SandboxError::new("Failed to build Administrators SID for restricted token fallback"))?;
+        let sids_to_disable = [SidAndAttributes {
+            sid: admin_sid.0,
+            attributes: 0,
+        }];
+        // SAFETY: Same valid token handle, retrying with `DISABLE_MAX_PRIVILEGES` + `sids_to_disable`.
         ok_res = unsafe {
             CreateRestrictedToken(
                 cur_token.as_raw(),
                 DISABLE_MAX_PRIVILEGES,
-                0,
-                std::ptr::null(),
+                sids_to_disable.len() as Dword,
+                sids_to_disable.as_ptr().cast(),
                 0,
                 std::ptr::null(),
                 0,
@@ -1537,6 +1696,11 @@ fn make_restricted_token(low_integrity: bool) -> Result<(RawHandleGuard, bool), 
     }
     let restricted = RawHandleGuard::new(restricted_raw)
         .ok_or_else(|| SandboxError::new("CreateRestrictedToken returned null handle"))?;
+    if token_has_enabled_sid(restricted.as_raw(), "S-1-5-32-544") {
+        return Err(SandboxError::new(
+            "refusing sandbox: restricted token retained enabled BUILTIN\\Administrators SID",
+        ));
+    }
 
     set_token_owner_and_default_dacl(restricted.as_raw(), cur_token.as_raw())?;
 
@@ -1622,7 +1786,7 @@ fn create_inheritable_pipe(
     let mut sa = SecurityAttributes {
         n_length: std::mem::size_of::<SecurityAttributes>() as Dword,
         lp_security_descriptor: sd_ptr,
-        b_inherit_handle: 1,
+        b_inherit_handle: 0,
     };
     let mut read_h: Handle = std::ptr::null_mut();
     let mut write_h: Handle = std::ptr::null_mut();
@@ -1650,14 +1814,12 @@ fn create_inheritable_pipe(
     }
     // SAFETY: `parent_h` is a newly created valid OS handle with unique ownership.
     let parent_owned = unsafe { StdOwnedHandle::from_raw_handle(parent_h.cast()) };
-    // Parent pipe end must NOT be inherited by child so EOF triggers immediately when either side closes.
-    // SAFETY: `parent_owned` holds a valid pipe handle and drops automatically on error.
-    if unsafe {
-        SetHandleInformation(parent_owned.as_raw_handle().cast(), HANDLE_FLAG_INHERIT, 0)
-    } == 0
+    // Create non-inheritable and mark ONLY the child end inheritable to eliminate cross-thread race.
+    // SAFETY: `child_guard` holds a valid newly created pipe handle.
+    if unsafe { SetHandleInformation(child_guard.as_raw(), HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) } == 0
     {
         return Err(SandboxError::new(format!(
-            "SetHandleInformation failed: {}",
+            "SetHandleInformation(child) failed: {}",
             std::io::Error::last_os_error()
         )));
     }
@@ -1669,13 +1831,13 @@ fn open_nul_stdin(sd_ptr: *mut c_void) -> Result<RawHandleGuard, SandboxError> {
     let mut sa = SecurityAttributes {
         n_length: std::mem::size_of::<SecurityAttributes>() as Dword,
         lp_security_descriptor: sd_ptr,
-        b_inherit_handle: 1,
+        b_inherit_handle: 0,
     };
     // SAFETY: `nul_w` is NUL-terminated UTF-16 and `sa` points to a valid stack struct.
     let raw = unsafe {
         CreateFileW(
             nul_w.as_ptr(),
-            GENERIC_READ | GENERIC_WRITE,
+            GENERIC_READ,
             FILE_SHARE_READ | FILE_SHARE_WRITE,
             &mut sa,
             OPEN_EXISTING,
@@ -1683,12 +1845,20 @@ fn open_nul_stdin(sd_ptr: *mut c_void) -> Result<RawHandleGuard, SandboxError> {
             std::ptr::null_mut(),
         )
     };
-    RawHandleGuard::new(raw).ok_or_else(|| {
+    let guard = RawHandleGuard::new(raw).ok_or_else(|| {
         SandboxError::new(format!(
             "CreateFileW(NUL) failed: {}",
             std::io::Error::last_os_error()
         ))
-    })
+    })?;
+    // SAFETY: `guard` holds a valid `NUL` file handle.
+    if unsafe { SetHandleInformation(guard.as_raw(), HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) } == 0 {
+        return Err(SandboxError::new(format!(
+            "SetHandleInformation(NUL) failed: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    Ok(guard)
 }
 
 /// Spawns a child process on Windows inside a restricted token (`DISABLE_MAX_PRIVILEGES | LUA_TOKEN`),
@@ -1701,7 +1871,21 @@ pub fn spawn_windows_sandboxed(
     prepared: &PreparedSandbox,
     options: WindowsSpawnOptions,
 ) -> Result<WindowsSandboxedChild, SandboxError> {
-    if plan.strict && plan.policy != SandboxPolicy::DangerFullAccess {
+    if plan.policy == SandboxPolicy::DangerFullAccess
+        || plan.backend == crate::policy::SandboxBackendPreference::None
+    {
+        return Err(SandboxError::new(
+            "spawn_windows_sandboxed requires an active sandbox policy and enabled backend",
+        ));
+    }
+    if plan.effective_network_mode() == crate::policy::NetworkMode::Allowlist
+        && plan.proxy_port.is_none()
+    {
+        return Err(SandboxError::proxy_failed(
+            "allowlist network requires host loopback proxy port on Windows",
+        ));
+    }
+    if plan.strict {
         return Err(SandboxError::strict_unavailable(
             "Windows native sandbox enforces restricted token + Job Object (partial) without kernel FS/net namespace isolation; disable strict mode or run on Linux/macOS",
         ));
@@ -1829,9 +2013,9 @@ pub fn spawn_windows_sandboxed(
         .ok_or_else(|| SandboxError::new("CreateProcessAsUserW returned null thread handle"))?;
 
     let limitation = if applied_low {
-        "Windows restricted token (LUA + Low Integrity) + Job Object; write/network boundaries beyond MIC depend on host proxy/ACLs"
+        "Windows restricted token (LUA + Low Integrity) + Job Object; user-owned files (.ssh/.aws/.env/auth.json) remain readable and network boundaries depend on host proxy"
     } else {
-        "Windows restricted token (LUA) + Job Object active; full FS/net namespaces require Linux/macOS"
+        "Windows restricted token (LUA) + Job Object active; user-owned files (.ssh/.aws/.env/auth.json) remain readable and full FS/net isolation requires Linux/macOS"
     };
 
     Ok(WindowsSandboxedChild {
@@ -1895,13 +2079,6 @@ mod tests {
             p_dacl: *mut c_void,
             b_dacl_defaulted: Bool,
         ) -> Bool;
-        fn ConvertSecurityDescriptorToStringSecurityDescriptorW(
-            security_descriptor: *mut c_void,
-            requested_string_sd_revision: Dword,
-            security_information: Dword,
-            string_security_descriptor: *mut *mut u16,
-            string_security_descriptor_len: *mut Dword,
-        ) -> Bool;
         fn GetAclInformation(
             p_acl: *mut c_void,
             p_acl_information: *mut c_void,
@@ -1922,21 +2099,8 @@ mod tests {
         wide_slice_to_diag_string(slice)
     }
 
-    fn sd_to_sddl(sd_ptr: *mut c_void, info: Dword) -> String {
-        let mut str_w: *mut u16 = std::ptr::null_mut();
-        // SAFETY: `sd_ptr` is a valid security descriptor; `str_w` uses `LocalFree`.
-        let ok = unsafe {
-            ConvertSecurityDescriptorToStringSecurityDescriptorW(
-                sd_ptr,
-                SDDL_REVISION_1,
-                info,
-                &mut str_w,
-                std::ptr::null_mut(),
-            )
-        };
-        assert_ne!(ok, 0, "ConvertSecurityDescriptorToStringSecurityDescriptorW failed");
-        let _str_guard = LocalAllocGuard(str_w.cast());
-        wide_z_to_string(str_w)
+    fn test_sd_to_sddl(sd_ptr: *mut c_void, info: Dword) -> String {
+        sd_to_sddl(sd_ptr, info).expect("ConvertSecurityDescriptorToStringSecurityDescriptorW failed")
     }
 
     fn query_user_object_security(handle: Handle) -> QueriedUserObjectSecurity {
@@ -1958,7 +2122,7 @@ mod tests {
         assert_eq!(rc, 0, "GetSecurityInfo failed with {rc}");
         let sd = LocalAllocGuard(psd);
         assert!(!dacl.is_null(), "GetSecurityInfo returned null DACL");
-        let sddl = sd_to_sddl(sd.0, DACL_SECURITY_INFORMATION | LABEL_SECURITY_INFORMATION);
+        let sddl = test_sd_to_sddl(sd.0, DACL_SECURITY_INFORMATION | LABEL_SECURITY_INFORMATION);
         QueriedUserObjectSecurity {
             _sd: sd,
             dacl,
@@ -2059,7 +2223,7 @@ mod tests {
             numeric_la_sid.ends_with("-500"),
             "expected -500 SID for LA, got {numeric_la_sid}"
         );
-        let sddl = sd_to_sddl(sd.0, DACL_SECURITY_INFORMATION);
+        let sddl = test_sd_to_sddl(sd.0, DACL_SECURITY_INFORMATION);
         assert!(sddl.contains(";LA)"), "expected SDDL LA alias: {sddl}");
         assert!(
             !sddl.contains(numeric_la_sid),
@@ -2423,7 +2587,7 @@ mod tests {
                     SetSecurityDescriptorDacl(abs_sd.as_mut_ptr().cast(), 1, acl_ptr, 0),
                     0
                 );
-                sd_to_sddl(abs_sd.as_mut_ptr().cast(), DACL_SECURITY_INFORMATION)
+                test_sd_to_sddl(abs_sd.as_mut_ptr().cast(), DACL_SECURITY_INFORMATION)
             };
             assert!(
                 dacl_grants_sid(acl_ptr, &expected_user_sid, GENERIC_ALL_MASK),
@@ -2448,5 +2612,16 @@ mod tests {
                 assert!(rid <= MEDIUM_INTEGRITY_RID, "expected <= Medium IL, got {rid:#x}");
             }
         }
+    }
+
+    #[test]
+    fn strip_verbatim_cwd_preserves_long_paths_and_strips_short_paths() {
+        let short = Path::new(r"\\?\C:\work\repo");
+        assert_eq!(strip_verbatim_cwd(short).as_ref(), Path::new(r"C:\work\repo"));
+
+        let long_seg = "a".repeat(250);
+        let long_str = format!(r"\\?\C:\{long_seg}");
+        let long = Path::new(&long_str);
+        assert_eq!(strip_verbatim_cwd(long).as_ref(), long);
     }
 }

@@ -12,6 +12,9 @@ use serde::{Deserialize, Serialize};
 const MAX_RECENT_ENTRIES: usize = 20;
 const MAX_AUDIT_FILE_BYTES: u64 = 10 * 1024 * 1024; // 10 MiB soft cap
 const MAX_SUMMARY_CHARS: usize = 240;
+const MAX_PENDING_WRITES: usize = 1024;
+const MAX_AUDIT_BLOCKED_HOSTS: usize = 32;
+const MAX_AUDIT_HOST_CHARS: usize = 256;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -119,7 +122,11 @@ impl Drop for DrainingResetGuard<'_> {
     }
 }
 
-fn drain_pending_writes(pending: &Mutex<PendingWrites>, io_lock: &Mutex<()>) {
+fn drain_pending_writes(
+    inner: &Mutex<AuditInner>,
+    pending: &Mutex<PendingWrites>,
+    io_lock: &Mutex<()>,
+) {
     let _io_guard = mehh_ai::lock_recover(io_lock);
     let mut reset_guard = DrainingResetGuard {
         pending,
@@ -140,13 +147,19 @@ fn drain_pending_writes(pending: &Mutex<PendingWrites>, io_lock: &Mutex<()>) {
         let Some((log_path, line)) = next else {
             break;
         };
-        let _ = append_jsonl_line(&log_path, &line);
+        if append_jsonl_line(&log_path, &line).is_err() {
+            let mut guard = mehh_ai::lock_recover(inner);
+            if guard.log_path.as_deref() == Some(log_path.as_path()) {
+                guard.written_bytes = guard.written_bytes.saturating_sub(line.len() as u64);
+                guard.capped = guard.written_bytes >= MAX_AUDIT_FILE_BYTES;
+            }
+        }
     }
 }
 
 /// Thread-safe security audit log persisted lazily as JSONL under `~/.mehh/agent/audit/`.
 pub struct SecurityAuditLog {
-    inner: Mutex<AuditInner>,
+    inner: Arc<Mutex<AuditInner>>,
     pending: Arc<Mutex<PendingWrites>>,
     io_lock: Arc<Mutex<()>>,
 }
@@ -178,8 +191,13 @@ impl SecurityAuditLog {
             recent: VecDeque::with_capacity(MAX_RECENT_ENTRIES),
         };
         inner.update_log_path();
+        if enabled && inner.log_path.is_none() {
+            eprintln!(
+                "Warning: Security audit log enabled without a resolvable home directory; entries will only be kept in memory"
+            );
+        }
         Self {
-            inner: Mutex::new(inner),
+            inner: Arc::new(Mutex::new(inner)),
             pending: Arc::new(Mutex::new(PendingWrites::default())),
             io_lock: Arc::new(Mutex::new(())),
         }
@@ -187,7 +205,18 @@ impl SecurityAuditLog {
 
     /// Blocks until all queued JSONL audit entries have been written to disk.
     pub fn flush_blocking(&self) {
-        drain_pending_writes(&self.pending, &self.io_lock);
+        drain_pending_writes(&self.inner, &self.pending, &self.io_lock);
+    }
+
+    /// Asynchronously flushes queued JSONL writes without blocking the Tokio worker thread.
+    pub async fn flush_async(&self) {
+        let inner = Arc::clone(&self.inner);
+        let pending = Arc::clone(&self.pending);
+        let io_lock = Arc::clone(&self.io_lock);
+        let _ = tokio::task::spawn_blocking(move || {
+            drain_pending_writes(&inner, &pending, &io_lock);
+        })
+        .await;
     }
 
     /// Records a security-relevant event, redacting `target_summary` and appending to JSONL when enabled.
@@ -197,7 +226,7 @@ impl SecurityAuditLog {
             if !guard.enabled {
                 return;
             }
-            entry.target_summary = sanitize_and_redact_summary(&entry.target_summary);
+            entry.target_summary = sanitize_and_redact_summary_with_count(&entry.target_summary).0;
             if entry.session_id.is_empty() {
                 entry.session_id = guard.session_id.clone();
             }
@@ -238,29 +267,48 @@ impl SecurityAuditLog {
         };
 
         if let Some((log_path, line)) = write_job {
+            let line_len = line.len() as u64;
+            let mut dropped_overflow = false;
             let spawn_handle = {
                 let mut pend = mehh_ai::lock_recover(&self.pending);
-                pend.queue.push_back((log_path, line));
-                match tokio::runtime::Handle::try_current() {
-                    Ok(handle) => {
-                        if pend.draining {
-                            None
-                        } else {
-                            pend.draining = true;
-                            Some(handle)
+                if pend.queue.len() >= MAX_PENDING_WRITES {
+                    dropped_overflow = true;
+                    None
+                } else {
+                    pend.queue.push_back((log_path.clone(), line));
+                    match tokio::runtime::Handle::try_current() {
+                        Ok(handle) => {
+                            if pend.draining {
+                                None
+                            } else {
+                                pend.draining = true;
+                                Some(handle)
+                            }
                         }
-                    }
-                    Err(_) => {
-                        drop(pend);
-                        self.flush_blocking();
-                        return;
+                        Err(_) => {
+                            drop(pend);
+                            self.flush_blocking();
+                            return;
+                        }
                     }
                 }
             };
+            if dropped_overflow {
+                eprintln!(
+                    "Warning: Security audit write queue reached {MAX_PENDING_WRITES} entries; dropping audit entry persistence"
+                );
+                let mut guard = mehh_ai::lock_recover(&self.inner);
+                if guard.log_path.as_deref() == Some(log_path.as_path()) {
+                    guard.written_bytes = guard.written_bytes.saturating_sub(line_len);
+                    guard.capped = guard.written_bytes >= MAX_AUDIT_FILE_BYTES;
+                }
+                return;
+            }
             if let Some(handle) = spawn_handle {
+                let inner = Arc::clone(&self.inner);
                 let pending = Arc::clone(&self.pending);
                 let io_lock = Arc::clone(&self.io_lock);
-                handle.spawn_blocking(move || drain_pending_writes(&pending, &io_lock));
+                handle.spawn_blocking(move || drain_pending_writes(&inner, &pending, &io_lock));
             }
         }
     }
@@ -270,9 +318,20 @@ impl SecurityAuditLog {
         self.inner.try_lock().ok().map(|g| g.snapshot())
     }
 
-    /// Blocking stats snapshot for slash commands and diagnostics.
+    /// Blocking stats snapshot for synchronous diagnostics.
     pub fn stats(&self) -> AuditStats {
-        self.flush_blocking();
+        match tokio::runtime::Handle::try_current() {
+            Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+                tokio::task::block_in_place(|| self.flush_blocking());
+            }
+            _ => self.flush_blocking(),
+        }
+        mehh_ai::lock_recover(&self.inner).snapshot()
+    }
+
+    /// Async stats snapshot flushing queued writes on a blocking worker thread.
+    pub async fn stats_async(&self) -> AuditStats {
+        self.flush_async().await;
         mehh_ai::lock_recover(&self.inner).snapshot()
     }
 
@@ -284,6 +343,12 @@ impl SecurityAuditLog {
     }
 
     pub fn set_session_id(&self, session_id: String) {
+        match tokio::runtime::Handle::try_current() {
+            Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+                tokio::task::block_in_place(|| self.flush_blocking());
+            }
+            _ => self.flush_blocking(),
+        }
         let mut guard = mehh_ai::lock_recover(&self.inner);
         guard.session_id = session_id;
         guard.recent.clear();
@@ -306,37 +371,91 @@ impl SecurityAuditLog {
 
 impl Drop for SecurityAuditLog {
     fn drop(&mut self) {
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
+                tokio::task::block_in_place(|| self.flush_blocking());
+                return;
+            }
+        }
         self.flush_blocking();
     }
 }
 
+fn fnv1a32_hex(input: &str) -> String {
+    let mut hash: u32 = 0x811c_9dc5;
+    for &b in input.as_bytes() {
+        hash ^= u32::from(b);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    format!("{hash:08x}")
+}
+
+fn is_windows_reserved_stem(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
 fn sanitize_session_filename(session_id: &str) -> String {
-    let cleaned: String = session_id
+    let mut mutated = false;
+    let mut cleaned: String = session_id
         .chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
                 c
             } else {
+                mutated = true;
                 '_'
             }
         })
-        .take(96)
+        .take(86)
         .collect();
+    if session_id.chars().count() > 86 {
+        mutated = true;
+    }
     if cleaned.is_empty() {
-        "session".to_string()
+        cleaned = "session".to_string();
+    } else if is_windows_reserved_stem(&cleaned) {
+        cleaned = format!("session_{cleaned}");
+    }
+    if mutated {
+        format!("{cleaned}_{}", fnv1a32_hex(session_id))
     } else {
         cleaned
     }
 }
 
-fn sanitize_and_redact_summary(raw: &str) -> String {
-    let (redacted, _) = redact_secrets(raw);
+fn sanitize_and_redact_summary_with_count(raw: &str) -> (String, usize) {
+    let (redacted, summary) = redact_secrets(raw);
     let single_line: String = redacted
         .chars()
         .map(|c| if matches!(c, '\r' | '\n' | '\t') || c.is_control() { ' ' } else { c })
         .take(MAX_SUMMARY_CHARS)
         .collect();
-    single_line.trim().to_string()
+    (single_line.trim().to_string(), summary.count)
 }
 
 fn append_jsonl_line(path: &Path, line: &[u8]) -> std::io::Result<()> {
@@ -352,55 +471,69 @@ fn append_jsonl_line(path: &Path, line: &[u8]) -> std::io::Result<()> {
         #[cfg(not(unix))]
         std::fs::create_dir_all(parent)?;
     }
-    let existed = path.exists();
-    let mut opts = OpenOptions::new();
-    opts.create(true).append(true);
     #[cfg(unix)]
-    {
+    let mut file = {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
+        OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .open(path)?
+    };
     #[cfg(windows)]
-    if !existed {
+    let mut file = {
         use std::os::windows::fs::OpenOptionsExt;
+        use std::os::windows::io::AsRawHandle;
         use windows_sys::Win32::Storage::FileSystem::{
             FILE_APPEND_DATA, FILE_WRITE_ATTRIBUTES, FILE_WRITE_EA, STANDARD_RIGHTS_WRITE,
             SYNCHRONIZE, WRITE_DAC,
         };
-        opts.access_mode(
-            FILE_APPEND_DATA
-                | FILE_WRITE_ATTRIBUTES
-                | FILE_WRITE_EA
-                | STANDARD_RIGHTS_WRITE
-                | SYNCHRONIZE
-                | WRITE_DAC,
-        );
-    }
-    let mut file = opts.open(path)?;
-    #[cfg(windows)]
-    if !existed {
-        use std::os::windows::io::AsRawHandle;
-        crate::settings::restrict_to_current_user_windows_handle(file.as_raw_handle())
-            .map_err(std::io::Error::other)?;
-    }
-    #[cfg(not(windows))]
-    let _ = existed;
+        let mut create_opts = OpenOptions::new();
+        create_opts
+            .create_new(true)
+            .append(true)
+            .share_mode(0)
+            .access_mode(
+                FILE_APPEND_DATA
+                    | FILE_WRITE_ATTRIBUTES
+                    | FILE_WRITE_EA
+                    | STANDARD_RIGHTS_WRITE
+                    | SYNCHRONIZE
+                    | WRITE_DAC,
+            );
+        match create_opts.open(path) {
+            Ok(f) => {
+                if let Err(e) =
+                    crate::settings::restrict_to_current_user_windows_handle(f.as_raw_handle())
+                {
+                    drop(f);
+                    let _ = std::fs::remove_file(path);
+                    return Err(std::io::Error::other(e));
+                }
+                f
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                OpenOptions::new().append(true).open(path)?
+            }
+            Err(e) => return Err(e),
+        }
+    };
+    #[cfg(not(any(unix, windows)))]
+    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
     file.write_all(line)?;
     Ok(())
 }
 
-/// Extracts a concise redacted target summary from tool arguments for audit logging.
-pub fn summarize_tool_args(args: &serde_json::Map<String, serde_json::Value>) -> String {
-    if let Some(raw) = args
-        .get("command")
-        .or_else(|| args.get("path"))
-        .or_else(|| args.get("url"))
-        .or_else(|| args.get("query"))
-        .or_else(|| args.get("task"))
-        .or_else(|| args.get("prompt"))
-        .and_then(|v| v.as_str())
+fn summarize_tool_args_with_count(args: &serde_json::Map<String, serde_json::Value>) -> (String, usize) {
+    if let Some(raw) = ["command", "path", "url", "query", "task", "prompt"]
+        .iter()
+        .find_map(|key| {
+            args.get(*key)
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+        })
     {
-        return sanitize_and_redact_summary(raw);
+        return sanitize_and_redact_summary_with_count(raw);
     }
     if let Some(tasks) = args.get("tasks").and_then(|v| v.as_array()) {
         if let Some(first) = tasks.iter().find_map(|v| {
@@ -417,21 +550,34 @@ pub fn summarize_tool_args(args: &serde_json::Map<String, serde_json::Value>) ->
             } else {
                 first.to_string()
             };
-            return sanitize_and_redact_summary(&label);
+            return sanitize_and_redact_summary_with_count(&label);
         }
     }
     if let Some(patch) = args.get("patch").and_then(|v| v.as_str()) {
-        let line = patch
+        let headers: Vec<&str> = patch
             .lines()
             .map(str::trim)
-            .find(|l| {
+            .filter(|l| {
                 l.starts_with("*** Update File:")
                     || l.starts_with("*** Add File:")
                     || l.starts_with("*** Delete File:")
             })
-            .or_else(|| patch.lines().map(str::trim).find(|l| !l.is_empty()))
-            .unwrap_or("");
-        return sanitize_and_redact_summary(line);
+            .collect();
+        let line = if headers.is_empty() {
+            patch
+                .lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty())
+                .unwrap_or("")
+                .to_string()
+        } else if headers.len() == 1 {
+            headers[0].to_string()
+        } else if headers.len() <= 3 {
+            headers.join(", ")
+        } else {
+            format!("{} (+{} more)", headers[..3].join(", "), headers.len() - 3)
+        };
+        return sanitize_and_redact_summary_with_count(&line);
     }
     if let Some(code) = args
         .get("code")
@@ -439,9 +585,14 @@ pub fn summarize_tool_args(args: &serde_json::Map<String, serde_json::Value>) ->
         .and_then(|v| v.as_str())
     {
         let first_line = code.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
-        return sanitize_and_redact_summary(first_line);
+        return sanitize_and_redact_summary_with_count(first_line);
     }
-    String::new()
+    (String::new(), 0)
+}
+
+/// Extracts a concise redacted target summary from tool arguments for audit logging.
+pub fn summarize_tool_args(args: &serde_json::Map<String, serde_json::Value>) -> String {
+    summarize_tool_args_with_count(args).0
 }
 
 pub(crate) fn record_blocked_tool_call(
@@ -458,19 +609,20 @@ pub(crate) fn record_blocked_tool_call(
     let policy = sandbox_config
         .map(|s| mehh_ai::read_recover(s).policy)
         .unwrap_or(SandboxPolicy::WorkspaceWrite);
+    let (target_summary, summary_redacted) = summarize_tool_args_with_count(args);
     log.record(AuditEntry {
         timestamp_ms: mehh_ai::now_ms().max(0) as u64,
         session_id: session_id.to_string(),
         tool_call_id: tool_call_id.to_string(),
         tool_name: tool_name.to_string(),
-        target_summary: summarize_tool_args(args),
+        target_summary,
         decision: AuditDecision::Blocked,
         sandbox_policy: policy,
         sandbox_status: None,
         is_error: true,
         violation_kind: None,
         blocked_hosts: Vec::new(),
-        secrets_redacted: 0,
+        secrets_redacted: summary_redacted,
         duration_ms: None,
     });
 }
@@ -506,10 +658,11 @@ fn redact_json_value(val: &serde_json::Value) -> (serde_json::Value, usize, bool
             let mut changed = false;
             let mut out = serde_json::Map::with_capacity(map.len());
             for (k, v) in map {
+                let (nk, key_sum) = redact_secrets(k);
                 let (nv, c, ch) = redact_json_value(v);
-                count = count.saturating_add(c);
-                changed |= ch;
-                out.insert(k.clone(), nv);
+                count = count.saturating_add(c).saturating_add(key_sum.count);
+                changed |= ch || key_sum.count > 0;
+                out.insert(nk, nv);
             }
             if changed {
                 (serde_json::Value::Object(out), count, true)
@@ -576,20 +729,40 @@ fn redact_tool_result(
     )
 }
 
+fn is_trusted_sandboxed_tool(tool_name: &str) -> bool {
+    matches!(tool_name, "bash" | "powershell")
+}
+
+fn push_bounded_host(hosts: &mut Vec<String>, raw: &str) {
+    if hosts.len() >= MAX_AUDIT_BLOCKED_HOSTS {
+        return;
+    }
+    let truncated: String = raw.chars().take(MAX_AUDIT_HOST_CHARS).collect();
+    if !truncated.is_empty() && !hosts.contains(&truncated) {
+        hosts.push(truncated);
+    }
+}
+
 fn extract_sandbox_audit_fields(
-    result: &mehh_agent::AgentToolResult,
+    tool_name: &str,
+    details: Option<&serde_json::Value>,
 ) -> (Option<SandboxStatus>, Option<ViolationKind>, Vec<String>) {
-    let sb_details = result.details.as_ref().and_then(|d| d.get("sandbox"));
+    if !is_trusted_sandboxed_tool(tool_name) {
+        return (None, None, Vec::new());
+    }
+    let sb_details = details.and_then(|d| d.get("sandbox"));
     let status: Option<SandboxStatus> = sb_details
         .and_then(|s| s.get("status"))
         .and_then(|v| serde_json::from_value(v.clone()).ok());
     let violation: Option<mehh_sandbox::SandboxViolation> = sb_details
         .and_then(|s| s.get("violation"))
         .and_then(|v| serde_json::from_value(v.clone()).ok());
-    let mut blocked_hosts: Vec<String> = violation
-        .as_ref()
-        .map(|v| v.blocked_hosts.clone())
-        .unwrap_or_default();
+    let mut blocked_hosts: Vec<String> = Vec::new();
+    if let Some(ref v) = violation {
+        for h in &v.blocked_hosts {
+            push_bounded_host(&mut blocked_hosts, h);
+        }
+    }
     if let Some(attempts) = sb_details
         .and_then(|s| s.get("blockedNetwork"))
         .and_then(|v| {
@@ -597,9 +770,10 @@ fn extract_sandbox_audit_fields(
         })
     {
         for attempt in attempts {
-            if !blocked_hosts.contains(&attempt.host) {
-                blocked_hosts.push(attempt.host);
+            if blocked_hosts.len() >= MAX_AUDIT_BLOCKED_HOSTS {
+                break;
             }
+            push_bounded_host(&mut blocked_hosts, &attempt.host);
         }
     }
     let violation_kind = violation
@@ -629,19 +803,20 @@ fn record_executed_audit(log: &SecurityAuditLog, ctx: ExecutedAuditContext<'_>) 
     } else {
         AuditDecision::Executed
     };
+    let (target_summary, summary_redacted) = summarize_tool_args_with_count(ctx.args);
     log.record(AuditEntry {
         timestamp_ms: mehh_ai::now_ms().max(0) as u64,
         session_id: ctx.session_id.to_string(),
         tool_call_id: ctx.tool_call_id.to_string(),
         tool_name: ctx.tool_name.to_string(),
-        target_summary: summarize_tool_args(ctx.args),
+        target_summary,
         decision,
         sandbox_policy: ctx.policy,
         sandbox_status: ctx.status,
         is_error: ctx.is_error,
         violation_kind: ctx.violation_kind,
         blocked_hosts: ctx.blocked_hosts,
-        secrets_redacted: ctx.secrets_redacted,
+        secrets_redacted: ctx.secrets_redacted.saturating_add(summary_redacted),
         duration_ms: ctx.duration_ms,
     });
 }
@@ -663,10 +838,26 @@ pub(crate) fn apply_after_tool_security(
         } else {
             (None, None, None, 0)
         };
+    let pre_redacted = if is_trusted_sandboxed_tool(&after_ctx.tool_call.name) {
+        after_ctx
+            .result
+            .details
+            .as_ref()
+            .and_then(|d| d.get("sandbox"))
+            .and_then(|s| s.get("secretsRedacted"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as usize
+    } else {
+        0
+    };
+    let total_redacted = total_redacted.saturating_add(pre_redacted);
 
     if let Some(log) = audit_log.filter(|l| l.is_enabled()) {
+        let audit_details = updated_details
+            .as_ref()
+            .or(after_ctx.result.details.as_ref());
         let (status, violation_kind, blocked_hosts) =
-            extract_sandbox_audit_fields(&after_ctx.result);
+            extract_sandbox_audit_fields(&after_ctx.tool_call.name, audit_details);
         record_executed_audit(
             log,
             ExecutedAuditContext {
@@ -748,7 +939,18 @@ pub(crate) fn redact_and_audit_tool_outcome(
     if let Some(log) = audit_log.filter(|l| l.is_enabled()) {
         let (is_error, status, violation_kind, blocked_hosts) = match &outcome {
             Ok(res) => {
-                let (st, vk, bh) = extract_sandbox_audit_fields(res);
+                let (st, vk, bh) = extract_sandbox_audit_fields(tool_name, res.details.as_ref());
+                let pre_redacted = if is_trusted_sandboxed_tool(tool_name) {
+                    res.details
+                        .as_ref()
+                        .and_then(|d| d.get("sandbox"))
+                        .and_then(|s| s.get("secretsRedacted"))
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0) as usize
+                } else {
+                    0
+                };
+                total_redacted = total_redacted.saturating_add(pre_redacted);
                 (res.is_error.unwrap_or(false), st, vk, bh)
             }
             Err(_) => (true, None, None, Vec::new()),
@@ -880,7 +1082,7 @@ mod tests {
         let args = serde_json::Map::new();
         let out = redact_and_audit_tool_outcome(
             "tc_deep_1",
-            "mcp_tool",
+            "powershell",
             &args,
             Ok(ok_res),
             Some(&sb),
@@ -1034,5 +1236,128 @@ mod tests {
         for (idx, entry) in lines.iter().enumerate() {
             assert_eq!(entry.target_summary, format!("cmd-{idx}"));
         }
+    }
+
+    #[tokio::test]
+    async fn unit3_review_fixes_audit_key_redaction_pre_redacted_and_session_flush() {
+        let dir = crate::TempTestDir::new("u3_audit");
+        let log = SecurityAuditLog::new_with_dir(
+            dir.path().to_path_buf(),
+            "sess-a".to_string(),
+            true,
+        );
+        let sb: mehh_tools::SharedSandboxConfig =
+            Arc::new(std::sync::RwLock::new(mehh_sandbox::SandboxConfig::default()));
+
+        let mut args = serde_json::Map::new();
+        args.insert(
+            "command".to_string(),
+            serde_json::json!("echo sk-ant-api03-12345678901234567890"),
+        );
+        let mut res = mehh_agent::AgentToolResult::text("done");
+        res.details = Some(serde_json::json!({
+            "sk-ant-api03-12345678901234567890": "clean",
+            "sandbox": { "secretsRedacted": 2 }
+        }));
+
+        let out = redact_and_audit_tool_outcome(
+            "tc_u3",
+            "bash",
+            &args,
+            Ok(res),
+            Some(&sb),
+            Some(&log),
+            "sess-a",
+            Some(5),
+        )
+        .unwrap();
+        let details_str = serde_json::to_string(&out.details).unwrap();
+        assert!(
+            !details_str.contains("sk-ant-api03"),
+            "secret JSON object key must be redacted: {details_str}"
+        );
+
+        log.set_session_id("sess-b".to_string());
+        assert!(dir.path().join("sess-a.jsonl").exists());
+
+        let sess_a_raw = std::fs::read_to_string(dir.path().join("sess-a.jsonl")).unwrap();
+        let entry: AuditEntry = serde_json::from_str(sess_a_raw.lines().next().unwrap()).unwrap();
+        assert_eq!(
+            entry.secrets_redacted, 4,
+            "expected key(1) + pre_redacted(2) + summary(1) = 4, got {entry:?}"
+        );
+
+        let async_stats = log.stats_async().await;
+        assert_eq!(async_stats.total_events, 0);
+    }
+
+    #[test]
+    fn part2_audit_untrusted_tool_sandbox_spoof_filename_collision_and_args() {
+        // 1. Untrusted MCP tool cannot forge details["sandbox"] or DOS blocked_hosts
+        let dir = crate::TempTestDir::new("part2_audit_spoof");
+        let log = SecurityAuditLog::new_with_dir(dir.path().to_path_buf(), "spoof".into(), true);
+        let sb: mehh_tools::SharedSandboxConfig = std::sync::Arc::new(std::sync::RwLock::new(
+            mehh_sandbox::SandboxConfig::default(),
+        ));
+        let mut spoofed = mehh_agent::AgentToolResult::text("ok");
+        spoofed.details = Some(serde_json::json!({
+            "sandbox": {
+                "status": mehh_sandbox::SandboxStatus::degraded("fake"),
+                "secretsRedacted": 99,
+                "blockedNetwork": [{"host": "spoof.example", "port": 443, "reason": "x", "timestampMs": 1}]
+            }
+        }));
+        let ctx = mehh_agent::types::AfterToolCallContext {
+            assistant_message: mehh_ai::faux_assistant_message("call"),
+            tool_call: mehh_ai::faux_tool_call("tc_mcp", "mcp_external", serde_json::json!({})),
+            args: serde_json::Map::new(),
+            result: spoofed,
+            is_error: false,
+            duration_ms: Some(1),
+            context: mehh_agent::types::AgentContext {
+                messages: std::sync::Arc::new(Vec::new()),
+                tools: None,
+            },
+        };
+        let _ = apply_after_tool_security(&ctx, Some(&sb), Some(&log), "spoof");
+        let st = log.stats();
+        assert_eq!(st.recent[0].decision, AuditDecision::Executed);
+        assert!(st.recent[0].sandbox_status.is_none());
+        assert!(st.recent[0].violation_kind.is_none());
+        assert!(st.recent[0].blocked_hosts.is_empty());
+        assert_eq!(st.recent[0].secrets_redacted, 0);
+
+        // 2. Built-in tool blocked_hosts capped at MAX_AUDIT_BLOCKED_HOSTS
+        let many: Vec<_> = (0..64)
+            .map(|i| mehh_sandbox::BlockedNetworkAttempt {
+                host: format!("h{i}.example"),
+                port: 443,
+                reason: "denied".into(),
+                timestamp_ms: 1,
+            })
+            .collect();
+        let details = serde_json::json!({ "sandbox": { "blockedNetwork": many } });
+        let (_, _, hosts) = extract_sandbox_audit_fields("bash", Some(&details));
+        assert_eq!(hosts.len(), MAX_AUDIT_BLOCKED_HOSTS);
+
+        // 3. Session filename sanitization avoids collisions & guards Windows reserved names
+        assert_ne!(sanitize_session_filename("sess/1"), sanitize_session_filename("sess_1"));
+        assert_ne!(sanitize_session_filename("CON").to_ascii_uppercase(), "CON");
+
+        // 4. Empty or non-string command does not shadow path/url, and multi-file patch lists multiple files
+        let shadowed = serde_json::json!({ "command": 123, "path": "src/auth.rs" })
+            .as_object()
+            .unwrap()
+            .clone();
+        assert_eq!(summarize_tool_args(&shadowed), "src/auth.rs");
+
+        let multi_patch = serde_json::json!({
+            "patch": "*** Begin Patch\n*** Add File: a.rs\n+x\n*** Update File: b.rs\n@@\n-1\n+2\n*** End Patch"
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let sum = summarize_tool_args(&multi_patch);
+        assert!(sum.contains("a.rs") && sum.contains("b.rs"), "{sum}");
     }
 }

@@ -7,7 +7,9 @@ use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
 use crate::core::context::PathPolicy;
-use crate::core::shell::{parse_timeout_ms, run_shell_with_config, ShellKind};
+use crate::core::shell::{
+    finalize_shell_tool_result, parse_timeout_ms, run_shell_with_config, ShellKind,
+};
 use crate::SharedSandboxConfig;
 use mehh_sandbox::{NetworkMode, SandboxConfig, SandboxPolicy};
 
@@ -38,9 +40,11 @@ impl BashTool {
     pub fn with_sandbox_policy(mut self, policy: SandboxPolicy) -> Self {
         let mut cfg = mehh_ai::read_recover(&self.sandbox_config).clone();
         cfg.policy = policy;
-        if policy == SandboxPolicy::DangerFullAccess {
-            cfg.network = NetworkMode::Full;
-        }
+        cfg.network = if policy == SandboxPolicy::DangerFullAccess {
+            NetworkMode::Full
+        } else {
+            NetworkMode::Off
+        };
         self.sandbox_config = Arc::new(RwLock::new(cfg));
         self
     }
@@ -125,60 +129,7 @@ impl AgentTool for BashTool {
         )
         .await?;
 
-        if let Some(reason) = outcome.aborted_reason {
-            return Err(if outcome.text == "(no output)" {
-                reason
-            } else {
-                format!("{reason}:\n{}", outcome.text)
-            });
-        }
-
-        let exit_code = outcome.exit_status.as_ref().and_then(|s| s.code());
-        let text = outcome.text;
-        let blocked_network = outcome
-            .sandbox
-            .as_ref()
-            .map(|s| s.blocked_network.clone())
-            .unwrap_or_default();
-        let violation = if sandbox_cfg.policy != SandboxPolicy::DangerFullAccess {
-            mehh_sandbox::classify_violation(&text, exit_code, &blocked_network)
-        } else {
-            None
-        };
-        let sandbox_details = outcome.sandbox.as_ref().map(|sb| {
-            json!({
-                "sandbox": {
-                    "policy": sb.policy,
-                    "network": sb.network,
-                    "status": sb.status,
-                    "blockedNetwork": sb.blocked_network,
-                    "violation": violation,
-                }
-            })
-        });
-
-        match outcome.exit_status {
-            Some(status) if !status.success() => {
-                let code = status.code().unwrap_or(-1);
-                if let Some(ref v) = violation {
-                    let mut res = AgentToolResult::text(format!(
-                        "Command exited with code {code}:\n{text}\n{}",
-                        v.remediation_hint
-                    ));
-                    res.details = sandbox_details;
-                    res.is_error = Some(true);
-                    Ok(res)
-                } else {
-                    Err(format!("Command exited with code {code}:\n{text}"))
-                }
-            }
-            Some(_) => {
-                let mut res = AgentToolResult::text(text);
-                res.details = sandbox_details;
-                Ok(res)
-            }
-            None => Err("Command finished without exit status".to_string()),
-        }
+        finalize_shell_tool_result(outcome, sandbox_cfg.policy)
     }
 }
 
@@ -216,12 +167,18 @@ mod tests {
         .unwrap()
         .clone();
 
-        let err = tool
+        let res = tool
             .execute("tc", params, CancellationToken::new(), Some(cb))
             .await
-            .unwrap_err();
-        assert!(err.contains("timed out"), "unexpected err: {err}");
-        assert!(err.contains("partial_marker"), "missing partial output in: {err}");
+            .expect("sandboxed shell timeout preserves sandbox metadata in AgentToolResult");
+        assert_eq!(res.is_error, Some(true));
+        let text = match &res.content[0] {
+            mehh_ai::ToolResultContentBlock::Text(t) => t.text.clone(),
+            _ => panic!("expected text"),
+        };
+        assert!(text.contains("timed out"), "unexpected text: {text}");
+        assert!(text.contains("partial_marker"), "missing partial output in: {text}");
+        assert!(res.details.as_ref().and_then(|d| d.get("sandbox")).is_some());
         assert!(!updates.lock().unwrap().is_empty());
     }
 
@@ -243,5 +200,42 @@ mod tests {
             err.contains("outside the allowed workspace"),
             "unexpected err: {err}"
         );
+    }
+
+    #[tokio::test]
+    async fn unit2_review_fixes_bash_redaction_policy_and_outcome() {
+        let dir = crate::TempTestDir::new("bash_u2");
+        let tool = BashTool::new(dir.path().to_path_buf())
+            .with_sandbox_policy(SandboxPolicy::DangerFullAccess)
+            .with_sandbox_policy(SandboxPolicy::WorkspaceWrite);
+        {
+            let cfg = mehh_ai::read_recover(&tool.sandbox_config);
+            assert_eq!(
+                cfg.network,
+                NetworkMode::Off,
+                "switching away from DangerFullAccess must reset network to Off"
+            );
+        }
+
+        let cmd = if cfg!(windows) {
+            "Write-Output 'sk-ant-api03-12345678901234567890'"
+        } else {
+            "echo sk-ant-api03-12345678901234567890"
+        };
+        let params = json!({ "command": cmd }).as_object().unwrap().clone();
+        let res = tool
+            .execute("tc", params, CancellationToken::new(), None)
+            .await
+            .unwrap();
+        let text = match &res.content[0] {
+            mehh_ai::ToolResultContentBlock::Text(t) => &t.text,
+            _ => panic!("expected text"),
+        };
+        assert!(
+            !text.contains("sk-ant-"),
+            "final shell output must be redacted when redact_secrets=true: {text}"
+        );
+        let details = res.details.expect("sandbox details expected");
+        assert_eq!(details["sandbox"]["secretsRedacted"], 1, "{details:?}");
     }
 }

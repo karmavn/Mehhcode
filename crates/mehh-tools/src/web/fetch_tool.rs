@@ -105,12 +105,16 @@ enum Stage2Error {
 #[derive(Clone)]
 pub struct WebFetchTool {
     runtime: WebRuntimeHandle,
+    sandbox_config: Option<crate::SharedSandboxConfig>,
+    sandbox_explicit_network_off: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl WebFetchTool {
     pub fn new(runtime: Result<Arc<WebRuntime>, String>) -> Self {
         Self {
             runtime: WebRuntimeHandle::Eager(runtime),
+            sandbox_config: None,
+            sandbox_explicit_network_off: None,
         }
     }
 
@@ -121,7 +125,22 @@ impl WebFetchTool {
     pub fn lazy(runtime: Arc<LazyWebRuntime>) -> Self {
         Self {
             runtime: WebRuntimeHandle::Lazy(runtime),
+            sandbox_config: None,
+            sandbox_explicit_network_off: None,
         }
+    }
+
+    pub fn with_sandbox_config(mut self, sandbox_config: crate::SharedSandboxConfig) -> Self {
+        self.sandbox_config = Some(sandbox_config);
+        self
+    }
+
+    pub fn with_sandbox_explicit_network_off(
+        mut self,
+        flag: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Self {
+        self.sandbox_explicit_network_off = Some(flag);
+        self
     }
 }
 
@@ -216,6 +235,13 @@ impl AgentTool for WebFetchTool {
         };
 
         let url = normalize_and_validate_http_url(raw_url)?;
+        if let Some(ref sb) = self.sandbox_config {
+            let explicit_off = self
+                .sandbox_explicit_network_off
+                .as_ref()
+                .is_some_and(|f| f.load(std::sync::atomic::Ordering::Acquire));
+            super::check_sandbox_network_for_url(sb, explicit_off, Some(&url))?;
+        }
         let deadline = Instant::now() + Duration::from_secs(timeout_secs);
 
         let (source, content_type, content) = match run_stage1_local(

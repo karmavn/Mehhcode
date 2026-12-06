@@ -1147,6 +1147,8 @@ pub struct ToolInspectionManager {
     persist_lock: Mutex<()>,
     /// Serializes user approval prompts across the session and all subagents.
     approval_lock: Mutex<()>,
+    /// Live sandbox network policy used to gate `web_search` and `web_fetch` URLs.
+    sandbox_web_guard: std::sync::Mutex<Option<(mehh_tools::SharedSandboxConfig, bool, bool)>>,
 }
 
 impl ToolInspectionManager {
@@ -1176,7 +1178,127 @@ impl ToolInspectionManager {
             undo_store,
             persist_lock: Mutex::new(()),
             approval_lock: Mutex::new(()),
+            sandbox_web_guard: std::sync::Mutex::new(None),
         }
+    }
+
+    /// Binds live sandbox network enforcement for `web_search` and `web_fetch`.
+    pub fn set_sandbox_web_guard(
+        &self,
+        sb: mehh_tools::SharedSandboxConfig,
+        trusted: bool,
+        explicit_network_off: bool,
+    ) {
+        *mehh_ai::lock_recover(&self.sandbox_web_guard) =
+            Some((sb, trusted, explicit_network_off));
+    }
+
+    fn check_sandbox_web_access(&self, url: Option<&str>) -> Result<(), String> {
+        let guard = mehh_ai::lock_recover(&self.sandbox_web_guard).clone();
+        let Some((sb, trusted, explicit_network_off)) = guard else {
+            return Ok(());
+        };
+        if !trusted {
+            return Err("Web access blocked while workspace is untrusted".to_string());
+        }
+        let cfg = mehh_ai::read_recover(&sb).clone();
+        if cfg.policy == mehh_sandbox::SandboxPolicy::DangerFullAccess {
+            return Ok(());
+        }
+        match cfg.network {
+            mehh_sandbox::NetworkMode::Full => {
+                if let Some(raw_url) = url {
+                    let parsed = reqwest::Url::parse(raw_url)
+                        .map_err(|_| format!("Web URL '{raw_url}' is invalid"))?;
+                    let host = parsed
+                        .host_str()
+                        .ok_or_else(|| format!("Web URL '{raw_url}' has no host"))?;
+                    let host_unbracketed = host.trim_start_matches('[').trim_end_matches(']');
+                    if cfg
+                        .denied_domains
+                        .iter()
+                        .any(|pat| mehh_sandbox::domain_matches_pattern(host_unbracketed, pat))
+                    {
+                        return Err(format!(
+                            "Web host '{host}' is blocked by sandbox denied_domains"
+                        ));
+                    }
+                }
+                Ok(())
+            }
+            mehh_sandbox::NetworkMode::Off => {
+                if explicit_network_off {
+                    Err("Web access blocked by sandbox network=off".to_string())
+                } else {
+                    Ok(())
+                }
+            }
+            mehh_sandbox::NetworkMode::Allowlist => {
+                let Some(raw_url) = url else {
+                    if cfg.allowed_domains.is_empty() {
+                        return Err(
+                            "Web search blocked by empty sandbox domain allowlist".to_string(),
+                        );
+                    }
+                    return Ok(());
+                };
+                let parsed = reqwest::Url::parse(raw_url)
+                    .map_err(|_| format!("Web URL '{raw_url}' is invalid"))?;
+                let host = parsed
+                    .host_str()
+                    .ok_or_else(|| format!("Web URL '{raw_url}' has no host"))?;
+                let host_unbracketed = host.trim_start_matches('[').trim_end_matches(']');
+                if cfg
+                    .denied_domains
+                    .iter()
+                    .any(|pat| mehh_sandbox::domain_matches_pattern(host_unbracketed, pat))
+                {
+                    return Err(format!(
+                        "Web host '{host}' is blocked by sandbox denied_domains"
+                    ));
+                }
+                if host_unbracketed.parse::<std::net::IpAddr>().is_ok() {
+                    return Err(format!(
+                        "Direct IP web access to '{host}' is blocked by sandbox allowlist"
+                    ));
+                }
+                if !mehh_sandbox::domain_is_allowed(host, &cfg.allowed_domains, &cfg.denied_domains)
+                {
+                    return Err(format!(
+                        "Web host '{host}' is not in the sandbox domain allowlist"
+                    ));
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn check_sandbox_web_tool(&self, ctx: &ToolInspectionContext) -> Result<(), String> {
+        if ctx.tool_name.eq_ignore_ascii_case("web_search") {
+            return self.check_sandbox_web_access(None);
+        }
+        if ctx.tool_name.eq_ignore_ascii_case("web_fetch") {
+            if let Some(target_url) = ctx.args.get("url").and_then(|v| v.as_str()) {
+                return self.check_sandbox_web_access(Some(target_url));
+            }
+            let guard = mehh_ai::lock_recover(&self.sandbox_web_guard).clone();
+            if let Some((sb, trusted, explicit_network_off)) = guard {
+                if !trusted {
+                    return Err("Web access blocked while workspace is untrusted".to_string());
+                }
+                let cfg = mehh_ai::read_recover(&sb).clone();
+                if cfg.policy != mehh_sandbox::SandboxPolicy::DangerFullAccess
+                    && ((cfg.network == mehh_sandbox::NetworkMode::Off && explicit_network_off)
+                        || cfg.network == mehh_sandbox::NetworkMode::Allowlist)
+                {
+                    return Err(
+                        "Web fetch requires a valid URL under active sandbox network policy"
+                            .to_string(),
+                    );
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Attaches or updates the shared `EditUndoStore` used to inspect `undo_edit` (`scope="last_tx"`).
@@ -1233,6 +1355,19 @@ impl ToolInspectionManager {
         mehh_ai::lock_recover(&self.permission).set_mode(mode);
     }
 
+    pub fn set_mode_sync(&self, mode: PermissionMode) {
+        mehh_ai::lock_recover(&self.permission).set_mode(mode);
+    }
+
+    pub(crate) fn try_snapshot_workspace_deny_rules(
+        &self,
+    ) -> Vec<crate::permissions::PermissionRule> {
+        mehh_ai::lock_recover(&self.permission)
+            .store()
+            .workspace_deny_rules()
+            .to_vec()
+    }
+
     pub async fn mode(&self) -> PermissionMode {
         mehh_ai::lock_recover(&self.permission).mode()
     }
@@ -1285,6 +1420,13 @@ impl ToolInspectionManager {
         ctx: &ToolInspectionContext,
         extracted: &ExtractedTargets,
     ) -> (InspectionVerdict, Option<DenialKind>) {
+        if let Err(reason) = self.check_sandbox_web_tool(ctx) {
+            return (
+                InspectionVerdict::Deny { reason },
+                Some(DenialKind::Security),
+            );
+        }
+
         // Priority 1: Security Inspector (runs in all modes, strictly authoritative)
         let sec_verdict = self.security.inspect_with_targets(ctx, extracted);
         if let InspectionVerdict::Deny { .. } = sec_verdict {
@@ -1347,6 +1489,7 @@ impl ToolInspectionManager {
         if let Some(InspectionVerdict::Deny { reason }) = verdict {
             return Err(reason);
         }
+        self.check_sandbox_web_access(Some(url))?;
         Ok(())
     }
 
@@ -1451,6 +1594,16 @@ impl ToolInspectionManager {
 
                     // Re-extract targets and re-evaluate security and permission under the
                     // lock in case an earlier prompt modified rules/mode or undo state.
+                    if let Err(reason) = self.check_sandbox_web_tool(ctx) {
+                        return mehh_agent::BeforeToolCallResult {
+                            block: true,
+                            reason: Some(reason),
+                            details: Some(serde_json::json!({
+                                BLOCK_KIND_DETAIL_KEY: DenialKind::Security.as_str()
+                            })),
+                            ..Default::default()
+                        };
+                    }
                     let fresh_extracted = extract_multi_targets(ctx, Some(&self.undo_store));
                     let (fresh_approved, fresh_approved_paths) =
                         Self::approved_from_extracted(ctx, &fresh_extracted);

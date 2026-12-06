@@ -5,7 +5,9 @@ use std::io::Write;
 use std::sync::{Arc, Mutex};
 
 use mehh_agent::AgentEvent;
-use mehh_ai::{AssistantMessageEvent, Message, StopReason};
+use mehh_ai::{AssistantMessageEvent, Message};
+#[cfg(test)]
+use mehh_ai::StopReason;
 
 use crate::agent_session::AgentSession;
 
@@ -148,7 +150,7 @@ pub async fn run_print_mode_content(
     });
 
     if let Some(ast) = final_assistant {
-        if matches!(ast.stop_reason, StopReason::Error | StopReason::Aborted) {
+        if ast.stop_reason.is_terminal_failure() {
             if let Some(ref printer) = text_printer {
                 mehh_ai::lock_recover(printer).finish("");
             }

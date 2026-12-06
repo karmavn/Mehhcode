@@ -10,7 +10,13 @@ const STALE_AGENTS_TOKENS: &[&str] = &[
     "biome.json",
     "tsconfig.base.json",
     "vitest",
+    "FEATURE_MAP.md",
+    "docs/superpowers/",
+    "landing/README.md",
 ];
+
+const AGENTS_MD_MAX_BYTES: usize = 1500;
+const AGENTS_MD_MAX_NONEMPTY_LINES: usize = 15;
 
 fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -148,7 +154,7 @@ fn extract_repo_paths_from_markdown(md: &str) -> Vec<String> {
             || cleaned.starts_with(".github/")
             || matches!(
                 cleaned,
-                "Cargo.toml" | "clippy.toml" | "deny.toml" | "AGENTS.md" | "FEATURE_MAP.md"
+                "Cargo.toml" | "clippy.toml" | "deny.toml" | "AGENTS.md"
             );
         if is_repo_path {
             paths.insert(cleaned.to_string());
@@ -778,6 +784,255 @@ fn find_raw_keycode_violations(rel_path: &str, raw_src: &str) -> Vec<String> {
     violations
 }
 
+fn has_multiline_cargo_run_block(workflow_yml: &str) -> bool {
+    let lines: Vec<&str> = workflow_yml.lines().collect();
+    for (idx, line) in lines.iter().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('#') {
+            continue;
+        }
+        let is_run_block = trimmed.starts_with("run: |")
+            || trimmed.starts_with("run: >")
+            || trimmed.starts_with("- run: |")
+            || trimmed.starts_with("- run: >");
+        if !is_run_block {
+            continue;
+        }
+        let base_indent = line.len() - line.trim_start().len();
+        for body_line in &lines[idx + 1..] {
+            if body_line.trim().is_empty() {
+                continue;
+            }
+            let indent = body_line.len() - body_line.trim_start().len();
+            if indent <= base_indent {
+                break;
+            }
+            if body_line.trim_start().starts_with("cargo ") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+const ALLOWED_UNSAFE_FFI_PREFIX: &str = "crates/mehh-sandbox/";
+const ALLOWED_UNSAFE_FFI_FILES: &[&str] = &["crates/mehh-coding-agent/src/settings.rs"];
+
+fn find_unsafe_violations(rel_path: &str, raw_src: &str) -> Vec<String> {
+    let norm_path = rel_path.replace('\\', "/");
+    if is_pure_test_module_path(&norm_path) {
+        return Vec::new();
+    }
+    let prod_src = strip_non_code_and_cfg_test(raw_src);
+    let raw_lines: Vec<&str> = raw_src.lines().collect();
+    let mut violations = Vec::new();
+    let is_sandbox = norm_path.starts_with(ALLOWED_UNSAFE_FFI_PREFIX);
+    let is_allowed_ffi = is_sandbox || ALLOWED_UNSAFE_FFI_FILES.contains(&norm_path.as_str());
+
+    for (idx, line) in prod_src.lines().enumerate() {
+        if !contains_token_bounded(line, "unsafe", false) {
+            continue;
+        }
+        if !is_allowed_ffi {
+            violations.push(format!(
+                "{norm_path}:{} disallowed production `unsafe` outside OS FFI allowlist",
+                idx + 1
+            ));
+            continue;
+        }
+        if is_sandbox {
+            let start = idx.saturating_sub(3);
+            let has_safety = raw_lines[start..=idx.min(raw_lines.len().saturating_sub(1))]
+                .iter()
+                .any(|l| l.contains("SAFETY:"));
+            if !has_safety {
+                violations.push(format!(
+                    "{norm_path}:{} production `unsafe` in mehh-sandbox must have a `// SAFETY:` comment",
+                    idx + 1
+                ));
+            }
+        }
+    }
+    violations
+}
+
+const ALLOWED_STDOUT_PRINT_FILES: &[&str] = &[
+    "crates/mehh-sandbox/src/bridge.rs",
+    "crates/mehh-coding-agent/src/modes.rs",
+    "crates/mehh-coding-agent/src/trust.rs",
+    "crates/mehh-coding-agent/src/session/storage.rs",
+    "crates/mehh-coding-agent/src/tool_inspection.rs",
+    "crates/mehh-coding-agent/src/interactive/commands/auth.rs",
+];
+
+fn find_stdout_print_violations(rel_path: &str, raw_src: &str) -> Vec<String> {
+    let norm_path = rel_path.replace('\\', "/");
+    if is_pure_test_module_path(&norm_path)
+        || norm_path.starts_with("crates/mehh-cli/")
+        || ALLOWED_STDOUT_PRINT_FILES.contains(&norm_path.as_str())
+    {
+        return Vec::new();
+    }
+    let prod_src = strip_non_code_and_cfg_test(raw_src);
+    let mut violations = Vec::new();
+    for (idx, line) in prod_src.lines().enumerate() {
+        for mac in ["println!", "eprintln!", "print!", "eprint!"] {
+            if let Some(pos) = line.find(mac) {
+                let left_ok = pos == 0 || !is_ident_byte(line.as_bytes()[pos - 1]);
+                if left_ok {
+                    violations.push(format!(
+                        "{norm_path}:{} disallowed `{mac}` in TUI-reachable/core production code",
+                        idx + 1
+                    ));
+                }
+            }
+        }
+    }
+    violations
+}
+
+const ALLOWED_MANUAL_BOM_STRIP_FILES: &[&str] = &[
+    "crates/mehh-ai/src/sse.rs",
+    "crates/mehh-cli/src/lib.rs",
+    "crates/mehh-coding-agent/src/auth.rs",
+    "crates/mehh-coding-agent/src/file_args.rs",
+    "crates/mehh-coding-agent/src/models_config.rs",
+    "crates/mehh-coding-agent/src/permissions.rs",
+    "crates/mehh-coding-agent/src/session/storage.rs",
+    "crates/mehh-coding-agent/src/settings.rs",
+    "crates/mehh-coding-agent/src/skills.rs",
+    "crates/mehh-coding-agent/src/todo.rs",
+    "crates/mehh-coding-agent/src/trust.rs",
+    "crates/mehh-mcp/src/config.rs",
+    "crates/mehh-mcp/src/oauth.rs",
+    "crates/mehh-tools/src/apply_patch/parser.rs",
+    "crates/mehh-tools/src/core/text.rs",
+    "crates/mehh-tools/src/read.rs",
+    "crates/mehh-tui/src/theme.rs",
+];
+
+fn find_duplicate_bom_strip_violations(rel_path: &str, raw_src: &str) -> Vec<String> {
+    let norm_path = rel_path.replace('\\', "/");
+    if is_pure_test_module_path(&norm_path)
+        || ALLOWED_MANUAL_BOM_STRIP_FILES.contains(&norm_path.as_str())
+    {
+        return Vec::new();
+    }
+    let prod_src = strip_non_code_and_cfg_test(raw_src);
+    let mut violations = Vec::new();
+    for (idx, (raw_line, prod_line)) in raw_src.lines().zip(prod_src.lines()).enumerate() {
+        if prod_line.trim().is_empty() {
+            continue;
+        }
+        let has_bom_literal = raw_line.contains("\\u{feff}") || raw_line.contains("\\u{FEFF}");
+        let has_strip_call = raw_line.contains("strip_prefix") || raw_line.contains("trim_start_matches");
+        if has_bom_literal && has_strip_call {
+            violations.push(format!(
+                "{norm_path}:{} manual UTF-8 BOM stripping outside allowlist (reuse `mehh_tools::core::text::split_bom`)",
+                idx + 1
+            ));
+        }
+    }
+    violations
+}
+
+fn find_lint_silencing_violations(rel_path: &str, raw_src: &str) -> Vec<String> {
+    let norm_path = rel_path.replace('\\', "/");
+    if is_pure_test_module_path(&norm_path) {
+        return Vec::new();
+    }
+    let prod_src = strip_non_code_and_cfg_test(raw_src);
+    let compact: String = prod_src.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    let bytes = compact.as_bytes();
+    const FORBIDDEN_LINTS: &[&str] = &[
+        "warnings",
+        "clippy::all",
+        "clippy::unwrap_used",
+        "clippy::panic",
+        "clippy::dbg_macro",
+        "clippy::todo",
+        "clippy::unimplemented",
+        "clippy::await_holding_lock",
+    ];
+    let mut violations = Vec::new();
+    for kind in ["allow(", "expect("] {
+        let mut search_from = 0usize;
+        while let Some(rel_idx) = compact[search_from..].find(kind) {
+            let start = search_from + rel_idx;
+            let before = start.checked_sub(1).and_then(|i| bytes.get(i).copied());
+            let args_start = start + kind.len();
+            if matches!(before, Some(b'[' | b',')) {
+                let mut depth = 1usize;
+                let mut pos = args_start;
+                while pos < bytes.len() && depth > 0 {
+                    match bytes[pos] {
+                        b'(' => depth += 1,
+                        b')' => depth -= 1,
+                        _ => {}
+                    }
+                    pos += 1;
+                }
+                if depth == 0 && pos > args_start {
+                    let inner = &compact[args_start..pos - 1];
+                    let mut item_start = 0usize;
+                    let mut nested = 0usize;
+                    let inner_bytes = inner.as_bytes();
+                    for i in 0..=inner_bytes.len() {
+                        let at_sep = if i == inner_bytes.len() {
+                            true
+                        } else {
+                            match inner_bytes[i] {
+                                b'(' => {
+                                    nested += 1;
+                                    false
+                                }
+                                b')' => {
+                                    nested = nested.saturating_sub(1);
+                                    false
+                                }
+                                b',' if nested == 0 => true,
+                                _ => false,
+                            }
+                        };
+                        if at_sep {
+                            let item = inner[item_start..i].trim();
+                            if FORBIDDEN_LINTS.contains(&item) {
+                                violations.push(format!(
+                                    "{norm_path}: disallowed production lint suppression `#[{}{})]`",
+                                    kind, item
+                                ));
+                            }
+                            item_start = i + 1;
+                        }
+                    }
+                }
+            }
+            search_from = args_start;
+        }
+    }
+    violations
+}
+
+fn find_supplementary_emoji_violations(rel_path: &str, raw_src: &str) -> Vec<String> {
+    let norm_path = rel_path.replace('\\', "/");
+    if is_pure_test_module_path(&norm_path) {
+        return Vec::new();
+    }
+    let mut violations = Vec::new();
+    for (idx, line) in raw_src.lines().enumerate() {
+        if let Some(ch) = line
+            .chars()
+            .find(|&c| ('\u{1F300}'..='\u{1FAFF}').contains(&c))
+        {
+            violations.push(format!(
+                "{norm_path}:{} supplementary emoji `{ch}` disallowed in source files",
+                idx + 1
+            ));
+        }
+    }
+    violations
+}
+
 fn collect_crate_production_rs_files(root: &Path) -> Vec<(String, PathBuf)> {
     let mut rs_files = Vec::new();
     let crates_dir = root.join("crates");
@@ -870,7 +1125,13 @@ fn all_workspace_crates_enable_guardrail_lints() {
 fn workspace_source_files_have_no_utf8_bom() {
     let root = workspace_root();
     let mut files = Vec::new();
-    for rel in ["Cargo.toml", "clippy.toml", "deny.toml", "AGENTS.md", "FEATURE_MAP.md"] {
+    for rel in [
+        "Cargo.toml",
+        "clippy.toml",
+        "deny.toml",
+        "AGENTS.md",
+        "README.md",
+    ] {
         let p = root.join(rel);
         if p.exists() {
             files.push(p);
@@ -879,6 +1140,10 @@ fn workspace_source_files_have_no_utf8_bom() {
     let workflows = root.join(".github").join("workflows");
     if workflows.is_dir() {
         collect_files_with_extensions(&workflows, &["yml", "yaml"], &mut files);
+    }
+    let agents_dir = root.join(".agents");
+    if agents_dir.is_dir() {
+        collect_files_with_extensions(&agents_dir, &["md", "py"], &mut files);
     }
     collect_files_with_extensions(&root.join("crates"), &["rs", "toml"], &mut files);
 
@@ -897,14 +1162,32 @@ fn workspace_source_files_have_no_utf8_bom() {
 }
 
 #[test]
-fn agents_md_has_no_stale_typescript_workspace_references() {
+fn agents_md_has_no_stale_references_and_stays_compact() {
     let root = workspace_root();
     let agents_md = fs::read_to_string(root.join("AGENTS.md"))
         .expect("AGENTS.md must exist at workspace root");
     let stale = find_stale_agents_tokens(&agents_md);
     assert!(
         stale.is_empty(),
-        "AGENTS.md still contains stale TypeScript workspace references: {stale:?}"
+        "AGENTS.md contains stale or pruned doc references: {stale:?}"
+    );
+    assert!(
+        agents_md.len() <= AGENTS_MD_MAX_BYTES,
+        "AGENTS.md must remain compact (<= {AGENTS_MD_MAX_BYTES} B), got {} B",
+        agents_md.len()
+    );
+    let line_count = agents_md.lines().filter(|l| !l.trim().is_empty()).count();
+    assert!(
+        line_count <= AGENTS_MD_MAX_NONEMPTY_LINES,
+        "AGENTS.md must remain compact (<= {AGENTS_MD_MAX_NONEMPTY_LINES} non-empty lines), got {line_count}"
+    );
+    let missing: Vec<_> = extract_repo_paths_from_markdown(&agents_md)
+        .into_iter()
+        .filter(|rel| !root.join(rel).exists())
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "AGENTS.md references non-existent paths: {missing:?}"
     );
 }
 
@@ -949,6 +1232,10 @@ fn assert_workflow_enforces_guard(workflow_rel_path: &str, workflow_yml: &str, r
             && guard_line.contains("-D clippy::panic"),
         "{workflow_rel_path} workspace unwrap/panic guard must be a single-line step denying unwrap_used/panic with --workspace --no-deps --lib --bins: {guard_line}"
     );
+    assert!(
+        !has_multiline_cargo_run_block(workflow_yml),
+        "{workflow_rel_path} must not run cargo commands inside multi-line `run: |` blocks (Windows pwsh masks earlier failures)"
+    );
 }
 
 #[test]
@@ -963,24 +1250,18 @@ fn ci_enforces_production_unwrap_and_panic_guard() {
 }
 
 #[test]
-fn feature_map_exists_and_all_referenced_paths_exist() {
+fn production_bom_stripping_uses_shared_helper() {
     let root = workspace_root();
-    let map_path = root.join("FEATURE_MAP.md");
-    let content = fs::read_to_string(&map_path)
-        .expect("FEATURE_MAP.md must exist at workspace root");
-    let refs = extract_repo_paths_from_markdown(&content);
+    let mut violations = Vec::new();
+    for (rel, abs) in collect_crate_production_rs_files(&root) {
+        let src = fs::read_to_string(&abs)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", abs.display()));
+        violations.extend(find_duplicate_bom_strip_violations(&rel, &src));
+    }
     assert!(
-        refs.len() >= 15,
-        "FEATURE_MAP.md should reference at least 15 real workspace paths, found {}",
-        refs.len()
-    );
-    let missing: Vec<_> = refs
-        .into_iter()
-        .filter(|rel| !root.join(rel).exists())
-        .collect();
-    assert!(
-        missing.is_empty(),
-        "FEATURE_MAP.md references non-existent paths: {missing:?}"
+        violations.is_empty(),
+        "Duplicate UTF-8 BOM stripping detected in production code:\n{}",
+        violations.join("\n")
     );
 }
 
@@ -1026,6 +1307,70 @@ fn production_raw_keycode_checks_stay_inside_tui_input_boundary() {
     assert!(
         violations.is_empty(),
         "Raw KeyCode/KeyModifiers usage detected outside TUI key normalization boundary:\n{}",
+        violations.join("\n")
+    );
+}
+
+#[test]
+fn production_unsafe_is_confined_to_sandbox_with_safety_comments() {
+    let root = workspace_root();
+    let mut violations = Vec::new();
+    for (rel, abs) in collect_crate_production_rs_files(&root) {
+        let src = fs::read_to_string(&abs)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", abs.display()));
+        violations.extend(find_unsafe_violations(&rel, &src));
+    }
+    assert!(
+        violations.is_empty(),
+        "Disallowed or undocumented production `unsafe` detected:\n{}",
+        violations.join("\n")
+    );
+}
+
+#[test]
+fn production_tui_and_core_crates_avoid_stdout_and_stderr_prints() {
+    let root = workspace_root();
+    let mut violations = Vec::new();
+    for (rel, abs) in collect_crate_production_rs_files(&root) {
+        let src = fs::read_to_string(&abs)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", abs.display()));
+        violations.extend(find_stdout_print_violations(&rel, &src));
+    }
+    assert!(
+        violations.is_empty(),
+        "Stdout/stderr prints detected in TUI-reachable/core production code:\n{}",
+        violations.join("\n")
+    );
+}
+
+#[test]
+fn production_code_does_not_silence_guardrail_lints() {
+    let root = workspace_root();
+    let mut violations = Vec::new();
+    for (rel, abs) in collect_crate_production_rs_files(&root) {
+        let src = fs::read_to_string(&abs)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", abs.display()));
+        violations.extend(find_lint_silencing_violations(&rel, &src));
+    }
+    assert!(
+        violations.is_empty(),
+        "Guardrail lint suppression detected in production code:\n{}",
+        violations.join("\n")
+    );
+}
+
+#[test]
+fn crate_sources_have_no_supplementary_emojis() {
+    let root = workspace_root();
+    let mut violations = Vec::new();
+    for (rel, abs) in collect_crate_production_rs_files(&root) {
+        let src = fs::read_to_string(&abs)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", abs.display()));
+        violations.extend(find_supplementary_emoji_violations(&rel, &src));
+    }
+    assert!(
+        violations.is_empty(),
+        "Supplementary emojis detected in crate source files:\n{}",
         violations.join("\n")
     );
 }
@@ -1266,5 +1611,41 @@ fn prod2() { let _ = reqwest::Client::new(); }
         violations.len(),
         2,
         "cfg(not(test)) and cfg(any(test, ...)) still run in non-test builds and must be checked: {violations:?}"
+    );
+}
+
+#[test]
+fn helper_enforces_new_workspace_guardrails() {
+    assert!(has_multiline_cargo_run_block("      - run: |\n          cargo check\n"));
+    assert!(!has_multiline_cargo_run_block("      - run: cargo check\n"));
+
+    let bad_unsafe = "pub fn f() { unsafe { std::ptr::null::<u8>().read(); } }";
+    assert_eq!(find_unsafe_violations("crates/mehh-tools/src/foo.rs", bad_unsafe).len(), 1);
+    assert_eq!(find_unsafe_violations("crates/mehh-sandbox/src/win.rs", bad_unsafe).len(), 1);
+    let ok_sandbox_unsafe = "// SAFETY: valid pointer\npub fn f() { unsafe { std::ptr::null::<u8>().read(); } }";
+    assert!(find_unsafe_violations("crates/mehh-sandbox/src/win.rs", ok_sandbox_unsafe).is_empty());
+
+    let bad_print = "pub fn warn() { eprintln!(\"oops\"); }";
+    assert_eq!(find_stdout_print_violations("crates/mehh-tools/src/foo.rs", bad_print).len(), 1);
+    assert!(find_stdout_print_violations("crates/mehh-cli/src/main.rs", bad_print).is_empty());
+
+    let bad_allow = "#[allow(clippy::unwrap_used)]\npub fn x() {}";
+    assert_eq!(find_lint_silencing_violations("crates/mehh-ai/src/x.rs", bad_allow).len(), 1);
+    let bad_multi_allow = "#[allow(dead_code, clippy::unwrap_used)]\npub fn x2() {}";
+    assert_eq!(find_lint_silencing_violations("crates/mehh-ai/src/x2.rs", bad_multi_allow).len(), 1);
+    let bad_expect = "#![expect(clippy::panic, reason = \"no\")]\npub fn x3() {}";
+    assert_eq!(find_lint_silencing_violations("crates/mehh-ai/src/x3.rs", bad_expect).len(), 1);
+
+    let bad_emoji = "// \u{1F680} launch\npub fn y() {}";
+    assert_eq!(find_supplementary_emoji_violations("crates/mehh-ai/src/y.rs", bad_emoji).len(), 1);
+
+    let dup_bom = "pub fn parse(s: &str) -> &str { s.strip_prefix('\\u{feff}').unwrap_or(s) }";
+    assert_eq!(
+        find_duplicate_bom_strip_violations("crates/mehh-tools/src/core/fs.rs", dup_bom).len(),
+        1
+    );
+    assert!(
+        find_duplicate_bom_strip_violations("crates/mehh-tools/src/core/text.rs", dup_bom)
+            .is_empty()
     );
 }

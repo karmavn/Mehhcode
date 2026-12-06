@@ -33,6 +33,25 @@ pub enum StopReason {
     Aborted,
     Deferred,
     Pending,
+    Refusal,
+    PauseTurn,
+    ContextExceeded,
+}
+
+impl StopReason {
+    /// Returns true if the turn ended due to any fatal error, abort, policy refusal,
+    /// or hard context-window overflow rather than normal model output or tool handoff.
+    pub fn is_terminal_failure(self) -> bool {
+        matches!(
+            self,
+            Self::Error | Self::Aborted | Self::Refusal | Self::ContextExceeded
+        )
+    }
+
+    /// Returns true if the stop reason represents a non-abort failure condition.
+    pub fn is_error_like(self) -> bool {
+        matches!(self, Self::Error | Self::Refusal | Self::ContextExceeded)
+    }
 }
 
 /// Serializes an AssistantMessage ensuring "role": "assistant" is included.
@@ -423,6 +442,10 @@ pub struct ThinkingBudgets {
     pub medium: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub high: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub xhigh: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -446,7 +469,7 @@ pub fn resolve_cache_retention_from(
     }
     let normalized = env_value.map(|v| v.trim().to_ascii_lowercase());
     match normalized.as_deref() {
-        Some("none" | "off" | "disabled") => CacheRetention::None,
+        Some("none" | "off" | "disabled" | "false" | "0" | "no") => CacheRetention::None,
         Some("long" | "1h" | "24h" | "extended") => CacheRetention::Long,
         _ => CacheRetention::Short,
     }
@@ -456,6 +479,15 @@ pub fn resolve_cache_retention_from(
 pub fn resolve_cache_retention(explicit: Option<CacheRetention>) -> CacheRetention {
     let env_val = std::env::var("MEHH_CACHE_RETENTION").ok();
     resolve_cache_retention_from(explicit, env_val.as_deref())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ToolChoice {
+    Auto,
+    None,
+    Required,
+    Tool(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -473,6 +505,7 @@ pub enum AnthropicEffort {
 pub enum AnthropicThinkingDisplay {
     Summarized,
     Omitted,
+    Updates,
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -546,6 +579,10 @@ pub struct StreamOptions {
     pub thinking_display: Option<AnthropicThinkingDisplay>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub interleaved_thinking: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_affinity_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_choice: Option<ToolChoice>,
 }
 
 impl std::fmt::Debug for StreamOptions {
@@ -563,6 +600,8 @@ impl std::fmt::Debug for StreamOptions {
             .field("effort", &self.effort)
             .field("thinking_display", &self.thinking_display)
             .field("interleaved_thinking", &self.interleaved_thinking)
+            .field("cache_affinity_id", &self.cache_affinity_id)
+            .field("tool_choice", &self.tool_choice)
             .finish()
     }
 }
@@ -871,6 +910,8 @@ mod tests {
                 low: Some(500),
                 medium: Some(1000),
                 high: Some(2000),
+                xhigh: Some(4000),
+                max: Some(8000),
             }),
             thinking_budget_tokens: Some(4096),
             effort: Some(AnthropicEffort::High),

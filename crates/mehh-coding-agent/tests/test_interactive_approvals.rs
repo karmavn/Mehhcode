@@ -36,7 +36,7 @@ async fn test_mode_slash_command_switches_mode() {
 
     let last_item = state.items.last().unwrap();
     if let TranscriptItem::System(msg) = last_item {
-        assert!(msg.contains("Permission mode set to: Chat"));
+        assert!(msg.contains("Permission mode set to: chat"));
     } else {
         panic!("Expected System transcript item");
     }

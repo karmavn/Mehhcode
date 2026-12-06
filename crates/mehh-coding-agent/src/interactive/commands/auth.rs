@@ -152,7 +152,15 @@ where
 
     let code =
         oauth::wait_for_loopback_callback(listener, &state, Duration::from_secs(300)).await?;
-    oauth::exchange_code_for_tokens(client, kind, &code, &pkce.verifier, &redirect_uri).await
+    oauth::exchange_code_for_tokens_with_state(
+        client,
+        kind,
+        &code,
+        &pkce.verifier,
+        &redirect_uri,
+        Some(&state),
+    )
+    .await
 }
 
 /// Runs the GitHub Copilot device code flow until the user approves or the code expires.

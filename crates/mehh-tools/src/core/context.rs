@@ -346,6 +346,38 @@ pub fn resolve_path(cwd: &Path, policy: &PathPolicy, raw: &str) -> Result<PathBu
     Ok(candidate)
 }
 
+/// Computes the effective write `PathPolicy` combining a static `PathPolicy` with
+/// live `SharedSandboxConfig` (`ReadOnly` blocks writes, `WorkspaceWrite` adds
+/// `extra_writable_roots` and constrains `Unrestricted` to `cwd + extra_writable_roots`).
+pub fn effective_write_path_policy(
+    cwd: &Path,
+    static_policy: &PathPolicy,
+    sandbox_config: Option<&crate::SharedSandboxConfig>,
+) -> Result<PathPolicy, String> {
+    let Some(sb) = sandbox_config else {
+        return Ok(static_policy.clone());
+    };
+    let cfg = mehh_ai::read_recover(sb);
+    match cfg.policy {
+        mehh_sandbox::SandboxPolicy::ReadOnly => {
+            Err("Blocked by sandbox policy: workspace is read-only".to_string())
+        }
+        mehh_sandbox::SandboxPolicy::DangerFullAccess => Ok(static_policy.clone()),
+        mehh_sandbox::SandboxPolicy::WorkspaceWrite => {
+            let mut roots = match static_policy {
+                PathPolicy::WorkspaceOnly(existing) => existing.clone(),
+                PathPolicy::Unrestricted => vec![cwd.to_path_buf()],
+            };
+            for extra in &cfg.extra_writable_roots {
+                if !extra.as_os_str().is_empty() && !roots.contains(extra) {
+                    roots.push(extra.clone());
+                }
+            }
+            Ok(PathPolicy::WorkspaceOnly(roots))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

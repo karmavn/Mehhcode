@@ -20,6 +20,9 @@ pub const DEFAULT_MAX_AGENT_TURNS: usize = 200;
 /// context, so without a bound the loop can spin up to `max_turns` times.
 const MAX_CONSECUTIVE_TRUNCATED_TURNS: usize = 2;
 
+/// Maximum number of consecutive `pause_turn` continuations with no local tool calls.
+const MAX_CONSECUTIVE_PAUSE_TURNS: usize = 8;
+
 /// Shared thread-safe handle to dynamic tools list.
 pub type DynamicToolsList = Arc<RwLock<Vec<Arc<dyn AgentTool>>>>;
 
@@ -180,6 +183,7 @@ pub async fn run_agent_loop(
             .collect();
     let mut last_completed_turn: Option<crate::types::AgentTurnContext> = None;
     let mut consecutive_truncated_turns: usize = 0;
+    let mut consecutive_pause_turns: usize = 0;
 
     'outer: loop {
         let mut has_more_tool_calls = true;
@@ -338,9 +342,7 @@ pub async fn run_agent_loop(
             Arc::make_mut(&mut current_messages).push(Message::Assistant(assistant_message.clone()));
             new_messages.push(Message::Assistant(assistant_message.clone()));
 
-            if assistant_message.stop_reason == StopReason::Error
-                || assistant_message.stop_reason == StopReason::Aborted
-            {
+            if assistant_message.stop_reason.is_terminal_failure() {
                 if let Some(ref hook) = config.finish_turn {
                     let turn_ctx = crate::types::AgentTurnContext {
                         turn_index: turns_completed,
@@ -373,6 +375,7 @@ pub async fn run_agent_loop(
             }
 
             if !tool_calls.is_empty() {
+                consecutive_pause_turns = 0;
                 if is_truncated_tool_turn {
                     let batch = fail_truncated_tool_calls(&tool_calls, &on_event);
                     let msgs_mut = Arc::make_mut(&mut current_messages);
@@ -436,6 +439,44 @@ pub async fn run_agent_loop(
                     tool_results.extend(batch);
                     has_more_tool_calls = !terminate;
                 }
+            } else if assistant_message.stop_reason == StopReason::PauseTurn {
+                consecutive_pause_turns += 1;
+                if consecutive_pause_turns > MAX_CONSECUTIVE_PAUSE_TURNS {
+                    let mut error_msg = AssistantMessage::empty_for_model(&current_model);
+                    error_msg.stop_reason = StopReason::Error;
+                    error_msg.error_message = Some(format!(
+                        "Provider returned pause_turn {consecutive_pause_turns} consecutive times without tool execution; stopping to avoid an unbounded loop."
+                    ));
+                    Arc::make_mut(&mut current_messages)
+                        .push(Message::Assistant(error_msg.clone()));
+                    new_messages.push(Message::Assistant(error_msg.clone()));
+                    emit(AgentEvent::MessageStart {
+                        message: Message::Assistant(error_msg.clone()),
+                    });
+                    emit(AgentEvent::MessageEnd {
+                        message: Message::Assistant(error_msg.clone()),
+                    });
+                    if let Some(ref hook) = config.finish_turn {
+                        let turn_ctx = crate::types::AgentTurnContext {
+                            turn_index: turns_completed,
+                            messages: Arc::clone(&current_messages),
+                            assistant_message: error_msg.clone(),
+                            tool_results: tool_results.clone(),
+                        };
+                        let _ = hook(turn_ctx, config.cancel.clone()).await;
+                    }
+                    emit(AgentEvent::TurnEnd {
+                        message: error_msg,
+                        tool_results,
+                    });
+                    emit(AgentEvent::AgentEnd {
+                        messages: new_messages.clone(),
+                    });
+                    return new_messages;
+                }
+                has_more_tool_calls = true;
+            } else {
+                consecutive_pause_turns = 0;
             }
 
             let mut finish_decision = None;
@@ -1171,6 +1212,13 @@ async fn execute_tool_calls_parallel(
     (messages, terminate)
 }
 
+fn is_tool_sequential(tc: &ToolCall, tools: &[Arc<dyn AgentTool>]) -> bool {
+    tools
+        .iter()
+        .find(|t| t.name() == tc.name)
+        .is_some_and(|t| t.execution_mode() == ToolExecutionMode::Sequential)
+}
+
 async fn execute_tool_calls(
     assistant_message: &AssistantMessage,
     tool_calls: &[ToolCall],
@@ -1180,38 +1228,86 @@ async fn execute_tool_calls(
     config: &AgentLoopConfig,
     on_event: &Option<Arc<dyn Fn(AgentEvent) + Send + Sync>>,
 ) -> (Vec<ToolResultMessage>, bool) {
-    let has_sequential = tool_calls.iter().any(|tc| {
-        tools
-            .iter()
-            .find(|t| t.name() == tc.name)
-            .is_some_and(|t| {
-                t.execution_mode() == ToolExecutionMode::Sequential
-            })
-    });
+    let mut messages = Vec::with_capacity(tool_calls.len());
+    let mut terminate = false;
+    let mut idx = 0usize;
 
-    if has_sequential {
-        execute_tool_calls_sequential(
-            assistant_message,
-            tool_calls,
-            tools,
-            static_tool_defs,
-            current_messages,
-            config,
-            on_event,
-        )
-        .await
-    } else {
-        execute_tool_calls_parallel(
-            assistant_message,
-            tool_calls,
-            tools,
-            static_tool_defs,
-            current_messages,
-            config,
-            on_event,
-        )
-        .await
+    while idx < tool_calls.len() {
+        if config.cancel.is_cancelled() {
+            let remaining = emit_synthetic_tool_errors(
+                &tool_calls[idx..],
+                |_| "Tool call aborted because operation was cancelled".to_string(),
+                on_event,
+            );
+            messages.extend(remaining);
+            break;
+        }
+
+        let (batch, batch_terminate, next_idx) = if is_tool_sequential(&tool_calls[idx], tools) {
+            let next_idx = idx + 1;
+            let (batch, batch_terminate) = execute_tool_calls_sequential(
+                assistant_message,
+                &tool_calls[idx..next_idx],
+                tools,
+                static_tool_defs,
+                current_messages,
+                config,
+                on_event,
+            )
+            .await;
+            (batch, batch_terminate, next_idx)
+        } else {
+            let end = (idx + 1..tool_calls.len())
+                .find(|&i| is_tool_sequential(&tool_calls[i], tools))
+                .unwrap_or(tool_calls.len());
+            let (batch, batch_terminate) = if end - idx == 1 {
+                execute_tool_calls_sequential(
+                    assistant_message,
+                    &tool_calls[idx..end],
+                    tools,
+                    static_tool_defs,
+                    current_messages,
+                    config,
+                    on_event,
+                )
+                .await
+            } else {
+                execute_tool_calls_parallel(
+                    assistant_message,
+                    &tool_calls[idx..end],
+                    tools,
+                    static_tool_defs,
+                    current_messages,
+                    config,
+                    on_event,
+                )
+                .await
+            };
+            (batch, batch_terminate, end)
+        };
+
+        messages.extend(batch);
+        terminate |= batch_terminate;
+
+        if (batch_terminate || config.cancel.is_cancelled()) && next_idx < tool_calls.len() {
+            let reason = if batch_terminate {
+                "Tool call skipped because a previous tool terminated the turn"
+            } else {
+                "Tool call aborted because operation was cancelled"
+            };
+            let remaining = emit_synthetic_tool_errors(
+                &tool_calls[next_idx..],
+                |_| reason.to_string(),
+                on_event,
+            );
+            messages.extend(remaining);
+            break;
+        }
+
+        idx = next_idx;
     }
+
+    (messages, terminate)
 }
 
 #[cfg(test)]
@@ -2819,5 +2915,292 @@ mod tests {
             tool_text.contains("<delta>"),
             "tail-only prepare_request mutation must sync to persisted new_messages: {tool_text}"
         );
+    }
+
+    #[tokio::test]
+    async fn execute_tool_calls_partitions_parallel_runs_around_sequential_barriers() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct BarrierTool {
+            tool_name: String,
+            mode: ToolExecutionMode,
+            active_par: Arc<AtomicUsize>,
+            max_par: Arc<AtomicUsize>,
+            log: Arc<Mutex<Vec<String>>>,
+            barrier: Option<Arc<tokio::sync::Barrier>>,
+        }
+
+        #[async_trait::async_trait]
+        impl AgentTool for BarrierTool {
+            fn name(&self) -> &str {
+                &self.tool_name
+            }
+            fn description(&self) -> &str {
+                "Barrier test tool"
+            }
+            fn parameters(&self) -> serde_json::Value {
+                serde_json::json!({ "type": "object", "properties": { "tag": { "type": "string" } } })
+            }
+            fn execution_mode(&self) -> ToolExecutionMode {
+                self.mode
+            }
+            async fn execute(
+                &self,
+                tool_call_id: &str,
+                _params: serde_json::Map<String, serde_json::Value>,
+                _cancel: CancellationToken,
+                _on_update: Option<AgentToolUpdateCallback>,
+            ) -> Result<AgentToolResult, String> {
+                if self.mode == ToolExecutionMode::Parallel {
+                    let cur = self.active_par.fetch_add(1, Ordering::SeqCst) + 1;
+                    self.max_par.fetch_max(cur, Ordering::SeqCst);
+                    if let Some(ref b) = self.barrier {
+                        b.wait().await;
+                    }
+                    self.active_par.fetch_sub(1, Ordering::SeqCst);
+                } else {
+                    assert_eq!(
+                        self.active_par.load(Ordering::SeqCst),
+                        0,
+                        "sequential tool must not overlap with parallel tools"
+                    );
+                }
+                self.log.lock().unwrap().push(tool_call_id.to_string());
+                Ok(AgentToolResult::text(format!("ok:{tool_call_id}")))
+            }
+        }
+
+        let active_par = Arc::new(AtomicUsize::new(0));
+        let max_par = Arc::new(AtomicUsize::new(0));
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+
+        let mut config = AgentLoopConfig::new(faux_model(), Arc::new(FauxProvider::new()));
+        config.tools = vec![
+            Arc::new(BarrierTool {
+                tool_name: "par".to_string(),
+                mode: ToolExecutionMode::Parallel,
+                active_par: active_par.clone(),
+                max_par: max_par.clone(),
+                log: log.clone(),
+                barrier: Some(barrier),
+            }),
+            Arc::new(BarrierTool {
+                tool_name: "seq".to_string(),
+                mode: ToolExecutionMode::Sequential,
+                active_par: active_par.clone(),
+                max_par: max_par.clone(),
+                log: log.clone(),
+                barrier: None,
+            }),
+        ];
+
+        let assistant = faux_assistant_message("mixed batch");
+        let calls = vec![
+            faux_tool_call("c1", "par", serde_json::json!({})),
+            faux_tool_call("c2", "par", serde_json::json!({})),
+            faux_tool_call("c3", "seq", serde_json::json!({})),
+            faux_tool_call("c4", "par", serde_json::json!({})),
+            faux_tool_call("c5", "par", serde_json::json!({})),
+        ];
+        let empty_messages = Arc::new(Vec::new());
+        let (msgs, terminate) = execute_tool_calls(
+            &assistant,
+            &calls,
+            &config.tools,
+            Some(&[]),
+            &empty_messages,
+            &config,
+            &None,
+        )
+        .await;
+
+        assert!(!terminate);
+        assert_eq!(max_par.load(Ordering::SeqCst), 2);
+        let ids: Vec<&str> = msgs.iter().map(|m| m.tool_call_id.as_str()).collect();
+        assert_eq!(ids, vec!["c1", "c2", "c3", "c4", "c5"]);
+        let recorded = log.lock().unwrap().clone();
+        assert_eq!(recorded.len(), 5);
+        assert_eq!(recorded[2], "c3", "sequential tool must run strictly between parallel runs");
+        assert!(recorded[..2].contains(&"c1".to_string()) && recorded[..2].contains(&"c2".to_string()));
+        assert!(recorded[3..].contains(&"c4".to_string()) && recorded[3..].contains(&"c5".to_string()));
+    }
+
+    #[tokio::test]
+    async fn execute_tool_calls_skips_trailing_partitions_on_terminate() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let trailing_execs = Arc::new(AtomicUsize::new(0));
+        let trailing_execs_clone = trailing_execs.clone();
+
+        let mut config = AgentLoopConfig::new(faux_model(), Arc::new(FauxProvider::new()));
+        config.tools = vec![
+            Arc::new(DummyTool {
+                tool_name: "par_ok".to_string(),
+                mode: ToolExecutionMode::Parallel,
+                on_exec: None,
+            }),
+            Arc::new(DummyTool {
+                tool_name: "seq_stop".to_string(),
+                mode: ToolExecutionMode::Sequential,
+                on_exec: None,
+            }),
+            Arc::new(DummyTool {
+                tool_name: "par_after".to_string(),
+                mode: ToolExecutionMode::Parallel,
+                on_exec: Some(Arc::new(move || {
+                    trailing_execs_clone.fetch_add(1, Ordering::SeqCst);
+                })),
+            }),
+        ];
+        config.before_tool_call = Some(Arc::new(|ctx, _cancel| {
+            let terminate = ctx.tool_call.name == "seq_stop";
+            Box::pin(async move {
+                crate::types::BeforeToolCallResult {
+                    terminate,
+                    ..Default::default()
+                }
+            })
+        }));
+
+        let assistant = faux_assistant_message("mixed stop");
+        let calls = vec![
+            faux_tool_call("c1", "par_ok", serde_json::json!({})),
+            faux_tool_call("c2", "seq_stop", serde_json::json!({})),
+            faux_tool_call("c3", "par_after", serde_json::json!({})),
+            faux_tool_call("c4", "par_after", serde_json::json!({})),
+        ];
+        let empty_messages = Arc::new(Vec::new());
+        let (msgs, terminate) = execute_tool_calls(
+            &assistant,
+            &calls,
+            &config.tools,
+            Some(&[]),
+            &empty_messages,
+            &config,
+            &None,
+        )
+        .await;
+
+        assert!(terminate);
+        assert_eq!(trailing_execs.load(Ordering::SeqCst), 0);
+        assert_eq!(msgs.len(), 4);
+        assert!(!msgs[0].is_error);
+        assert!(!msgs[1].is_error);
+        assert!(msgs[2].is_error);
+        assert!(msgs[3].is_error);
+
+        let seq_after_execs = Arc::new(AtomicUsize::new(0));
+        let seq_after_execs_clone = seq_after_execs.clone();
+        let mut par_term_config =
+            AgentLoopConfig::new(faux_model(), Arc::new(FauxProvider::new()));
+        par_term_config.tools = vec![
+            Arc::new(DummyTool {
+                tool_name: "par_stop".to_string(),
+                mode: ToolExecutionMode::Parallel,
+                on_exec: None,
+            }),
+            Arc::new(DummyTool {
+                tool_name: "par_ok".to_string(),
+                mode: ToolExecutionMode::Parallel,
+                on_exec: None,
+            }),
+            Arc::new(DummyTool {
+                tool_name: "seq_after".to_string(),
+                mode: ToolExecutionMode::Sequential,
+                on_exec: Some(Arc::new(move || {
+                    seq_after_execs_clone.fetch_add(1, Ordering::SeqCst);
+                })),
+            }),
+        ];
+        par_term_config.before_tool_call = Some(Arc::new(|ctx, _cancel| {
+            let terminate = ctx.tool_call.name == "par_stop";
+            Box::pin(async move {
+                crate::types::BeforeToolCallResult {
+                    terminate,
+                    ..Default::default()
+                }
+            })
+        }));
+        let par_term_calls = vec![
+            faux_tool_call("p1", "par_stop", serde_json::json!({})),
+            faux_tool_call("p2", "par_ok", serde_json::json!({})),
+            faux_tool_call("s1", "seq_after", serde_json::json!({})),
+        ];
+        let (par_msgs, par_terminate) = execute_tool_calls(
+            &assistant,
+            &par_term_calls,
+            &par_term_config.tools,
+            Some(&[]),
+            &empty_messages,
+            &par_term_config,
+            &None,
+        )
+        .await;
+        assert!(par_terminate);
+        assert_eq!(seq_after_execs.load(Ordering::SeqCst), 0);
+        assert_eq!(par_msgs.len(), 3);
+        assert!(!par_msgs[0].is_error);
+        assert!(!par_msgs[1].is_error);
+        assert!(par_msgs[2].is_error);
+    }
+
+    #[tokio::test]
+    async fn pause_turn_continues_without_tools_and_enforces_cap() {
+        let provider = Arc::new(FauxProvider::new());
+        let mut paused = faux_assistant_message("waiting on server tool...");
+        paused.stop_reason = StopReason::PauseTurn;
+        provider.add_response(paused);
+        provider.add_response(faux_assistant_message("server tool finished"));
+
+        let config = AgentLoopConfig::new(faux_model(), provider);
+        let prompt = Message::User(UserMessage {
+            content: UserContent::Text("run server tool".to_string()),
+            timestamp: now_ms(),
+        });
+        let out = run_agent_loop(vec![prompt], vec![], config, None).await;
+        let assistant_texts: Vec<String> = out
+            .iter()
+            .filter_map(|m| match m {
+                Message::Assistant(a) => Some(a.text_content()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            assistant_texts,
+            vec![
+                "waiting on server tool...".to_string(),
+                "server tool finished".to_string(),
+            ]
+        );
+
+        // Verify consecutive pause_turn cap stops unbounded loops cleanly.
+        let capped_provider = Arc::new(FauxProvider::new());
+        for _ in 0..=(MAX_CONSECUTIVE_PAUSE_TURNS + 2) {
+            let mut p = faux_assistant_message("still paused");
+            p.stop_reason = StopReason::PauseTurn;
+            capped_provider.add_response(p);
+        }
+        let mut capped_config = AgentLoopConfig::new(faux_model(), capped_provider);
+        capped_config.max_turns = Some(50);
+        let prompt2 = Message::User(UserMessage {
+            content: UserContent::Text("loop pause".to_string()),
+            timestamp: now_ms(),
+        });
+        let capped_out = run_agent_loop(vec![prompt2], vec![], capped_config, None).await;
+        let last_ast = capped_out
+            .iter()
+            .rev()
+            .find_map(|m| match m {
+                Message::Assistant(a) => Some(a),
+                _ => None,
+            })
+            .expect("terminal assistant message");
+        assert_eq!(last_ast.stop_reason, StopReason::Error);
+        assert!(last_ast
+            .error_message
+            .as_deref()
+            .unwrap_or("")
+            .contains("pause_turn"));
     }
 }

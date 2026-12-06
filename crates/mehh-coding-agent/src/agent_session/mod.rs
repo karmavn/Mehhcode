@@ -9,6 +9,7 @@ mod tests;
 use anyhow::Result;
 use std::collections::VecDeque;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use tokio_util::sync::CancellationToken;
 
@@ -51,6 +52,8 @@ pub(crate) enum ApiKeyRefreshOutcome {
 
 struct ActiveCancelGuard {
     slot: Arc<Mutex<Option<CancellationToken>>>,
+    gen_slot: Arc<AtomicU64>,
+    expected_gen: u64,
     token: CancellationToken,
     armed: bool,
 }
@@ -58,27 +61,36 @@ struct ActiveCancelGuard {
 impl ActiveCancelGuard {
     /// Installs a fresh token if `slot` is empty (armed), or borrows an existing
     /// outer token (unarmed so an inner call never clears an outer caller's token).
-    fn acquire(slot: Arc<Mutex<Option<CancellationToken>>>) -> (CancellationToken, Self) {
+    fn acquire(
+        slot: Arc<Mutex<Option<CancellationToken>>>,
+        gen_slot: Arc<AtomicU64>,
+    ) -> (CancellationToken, Self) {
         let mut guard = mehh_ai::lock_recover(&slot);
         if let Some(existing) = guard.as_ref() {
             let tok = existing.clone();
+            let expected_gen = gen_slot.load(Ordering::Acquire);
             drop(guard);
             return (
                 tok.clone(),
                 Self {
                     slot,
+                    gen_slot,
+                    expected_gen,
                     token: tok,
                     armed: false,
                 },
             );
         }
         let tok = CancellationToken::new();
+        let expected_gen = gen_slot.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
         *guard = Some(tok.clone());
         drop(guard);
         (
             tok.clone(),
             Self {
                 slot,
+                gen_slot,
+                expected_gen,
                 token: tok,
                 armed: true,
             },
@@ -86,19 +98,30 @@ impl ActiveCancelGuard {
     }
 
     /// Installs a fresh token into `slot` (armed), inheriting prior cancellation if a concurrent abort fired first.
-    fn install_fresh(slot: Arc<Mutex<Option<CancellationToken>>>) -> (CancellationToken, Self) {
+    fn install_fresh(
+        slot: Arc<Mutex<Option<CancellationToken>>>,
+        gen_slot: Arc<AtomicU64>,
+    ) -> (CancellationToken, Self) {
         let tok = CancellationToken::new();
-        {
+        let expected_gen = {
             let mut guard = mehh_ai::lock_recover(&slot);
-            if guard.as_ref().is_some_and(|prev| prev.is_cancelled()) {
-                tok.cancel();
+            if let Some(prev) = guard.as_ref() {
+                if prev.is_cancelled() {
+                    tok.cancel();
+                } else {
+                    prev.cancel();
+                }
             }
+            let next_gen = gen_slot.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
             *guard = Some(tok.clone());
-        }
+            next_gen
+        };
         (
             tok.clone(),
             Self {
                 slot,
+                gen_slot,
+                expected_gen,
                 token: tok,
                 armed: true,
             },
@@ -108,14 +131,19 @@ impl ActiveCancelGuard {
     /// Replaces the tracked token after `prepare_prompt_content` installs a new loop token.
     fn set_token(&mut self, token: CancellationToken) {
         self.token = token;
+        self.expected_gen = self.gen_slot.load(Ordering::Acquire);
         self.armed = true;
     }
 
-    /// Clears the `active_cancel` slot (if armed) and disarms without cancelling the token.
+    /// Clears the `active_cancel` slot (if armed and still owning the active generation)
+    /// and disarms without cancelling the token.
     fn disarm_and_clear(&mut self) {
         if self.armed {
             self.armed = false;
-            *mehh_ai::lock_recover(&self.slot) = None;
+            let mut guard = mehh_ai::lock_recover(&self.slot);
+            if self.gen_slot.load(Ordering::Acquire) == self.expected_gen {
+                *guard = None;
+            }
         }
     }
 }
@@ -124,7 +152,10 @@ impl Drop for ActiveCancelGuard {
     fn drop(&mut self) {
         if self.armed {
             self.token.cancel();
-            *mehh_ai::lock_recover(&self.slot) = None;
+            let mut guard = mehh_ai::lock_recover(&self.slot);
+            if self.gen_slot.load(Ordering::Acquire) == self.expected_gen {
+                *guard = None;
+            }
         }
     }
 }
@@ -167,9 +198,12 @@ pub struct AgentSession {
     pub steering_queue: Arc<Mutex<VecDeque<Message>>>,
     pub follow_up_queue: Arc<Mutex<VecDeque<Message>>>,
     pub active_cancel: Arc<Mutex<Option<CancellationToken>>>,
+    active_cancel_gen: Arc<AtomicU64>,
     pub active_bash_cancel: Arc<Mutex<Option<CancellationToken>>>,
     pub scoped_models: Vec<Model>,
     pub trusted: bool,
+    pub auth_file: Option<PathBuf>,
+    pub models_file: Option<PathBuf>,
     dynamic_tools: Arc<RwLock<Vec<Arc<dyn AgentTool>>>>,
     deferred_catalog: Option<Arc<DeferredToolCatalog>>,
     codemode_tool: Option<Arc<mehh_codemode::CodemodeTool>>,
@@ -180,8 +214,9 @@ pub struct AgentSession {
     /// effect without recreating those tools.
     approval_handler_slot: crate::tool_inspection::ApprovalHandlerSlot,
     /// Credential cache shared across `SubagentTool` runs and invalidated on key/model changes.
-    subagent_api_key_cache: Arc<Mutex<std::collections::HashMap<String, Option<String>>>>,
-    subagent_api_key_cache_meta: crate::subagent::ApiKeyCacheMeta,
+    subagent_api_key_cache: crate::subagent::ApiKeyCache,
+    /// Tracks whether this session was initialized with default tools (including web tools).
+    initial_web_tools_eligible: bool,
     pub todo_state: Arc<tokio::sync::RwLock<crate::todo::TodoState>>,
     pub lead_worker: Arc<Mutex<crate::lead_worker::LeadWorkerManager>>,
     pub subagent_control: Arc<SubagentControl>,
@@ -211,10 +246,44 @@ pub struct AgentSession {
     cli_network_suppressed: bool,
     /// CLI sandbox overrides applied on top of disk settings across `/sandbox`, `/settings`, and `reload()`.
     cli_sandbox_overrides: CliSandboxOverrides,
+    /// Ephemeral `/sandbox` policy/network/strict overrides cleared on session switch.
+    session_sandbox_overrides: SessionSandboxOverrides,
+    /// Monotonic sandbox ratchet populated across `reload()` without mutating `self.settings` or leaking CLI/session overrides.
+    reload_sandbox_ratchet: ReloadSandboxRatchet,
+    /// Mirrors whether effective `NetworkMode::Off` came from an explicit policy/setting vs implicit default.
+    sandbox_explicit_network_off: Arc<std::sync::atomic::AtomicBool>,
     /// CLI session overrides (permission mode, worker model, lead turns, theme, skip flags) preserved across `reload()`.
     cli_session_overrides: CliSessionOverrides,
     /// Non-fatal warnings recorded during the most recent prompt turn (e.g. proactive compaction failure).
     pending_warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct SessionSandboxOverrides {
+    policy: Option<mehh_sandbox::SandboxPolicy>,
+    network: Option<mehh_sandbox::NetworkMode>,
+    strict: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct ReloadSandboxRatchet {
+    max_policy: Option<mehh_sandbox::SandboxPolicy>,
+    max_network: Option<mehh_sandbox::NetworkMode>,
+    implicit_network_off: bool,
+    strict: bool,
+    redact_secrets: bool,
+    audit_log: bool,
+    max_allowed_domains: Option<Vec<String>>,
+    min_denied_domains: Vec<String>,
+    max_writable_roots: Option<Vec<PathBuf>>,
+}
+
+fn stricter_network(a: mehh_sandbox::NetworkMode, b: mehh_sandbox::NetworkMode) -> mehh_sandbox::NetworkMode {
+    if a.strictness_rank() <= b.strictness_rank() {
+        a
+    } else {
+        b
+    }
 }
 
 /// CLI sandbox flag overrides preserved independently from persisted `settings.json`.
@@ -236,6 +305,7 @@ pub struct CliSessionOverrides {
     pub theme: Option<String>,
     pub skip_skills: bool,
     pub skip_prompt_templates: bool,
+    pub no_approve: bool,
 }
 
 /// CLI tool selection filter preserved independently from the startup resolved tool list
@@ -471,11 +541,21 @@ impl AgentSession {
         let undo_store = Arc::new(mehh_tools::EditUndoStore::new());
         inspection_manager.set_undo_store(undo_store.clone());
         let approval_handler_slot = Arc::new(RwLock::new(None));
-        let subagent_api_key_cache = Arc::new(Mutex::new(std::collections::HashMap::new()));
-        let subagent_api_key_cache_meta = Arc::new(Mutex::new(std::collections::HashMap::new()));
+        let subagent_api_key_cache: crate::subagent::ApiKeyCache =
+            Arc::new(Mutex::new(std::collections::HashMap::new()));
         let initial_sb = settings.to_sandbox_config(&cwd, trusted);
         let sandbox_config: mehh_tools::SharedSandboxConfig =
             Arc::new(RwLock::new(initial_sb.clone()));
+        let explicit_net_off = !trusted
+            || settings.sandbox.as_ref().and_then(|s| s.network)
+                == Some(mehh_sandbox::NetworkMode::Off);
+        let sandbox_explicit_network_off =
+            Arc::new(std::sync::atomic::AtomicBool::new(explicit_net_off));
+        inspection_manager.set_sandbox_web_guard(
+            sandbox_config.clone(),
+            trusted,
+            explicit_net_off,
+        );
         let audit_log = Arc::new(crate::audit::SecurityAuditLog::new(
             session.session_id().to_string(),
             initial_sb.audit_log,
@@ -498,6 +578,7 @@ impl AgentSession {
                     web: web_config,
                     undo_store: undo_store.clone(),
                     sandbox_config: sandbox_config.clone(),
+                    sandbox_explicit_network_off: sandbox_explicit_network_off.clone(),
                     path_policy,
                 },
             );
@@ -530,10 +611,9 @@ impl AgentSession {
                 .with_inspection_manager(inspection_manager.clone())
                 .with_approval_handler_slot(approval_handler_slot.clone())
                 .with_api_key_cache(subagent_api_key_cache.clone())
-                .with_api_key_cache_meta(subagent_api_key_cache_meta.clone())
                 .with_control(subagent_control.clone())
                 .with_lead_worker(lead_worker.clone())
-                .with_cache_retention(settings.cache_retention)
+                .with_cache_retention(tools::subagent_cache_retention(settings.cache_retention))
                 .with_sandbox_config(sandbox_config.clone())
                 .with_audit_log(audit_log.clone()),
             );
@@ -582,9 +662,12 @@ impl AgentSession {
             steering_queue: Arc::new(Mutex::new(VecDeque::new())),
             follow_up_queue: Arc::new(Mutex::new(VecDeque::new())),
             active_cancel: Arc::new(Mutex::new(None)),
+            active_cancel_gen: Arc::new(AtomicU64::new(0)),
             active_bash_cancel: Arc::new(Mutex::new(None)),
             scoped_models: Vec::new(),
             trusted,
+            auth_file: None,
+            models_file: None,
             dynamic_tools: Arc::new(RwLock::new(Vec::new())),
             deferred_catalog: None,
             codemode_tool: None,
@@ -593,7 +676,7 @@ impl AgentSession {
             approval_handler: None,
             approval_handler_slot,
             subagent_api_key_cache,
-            subagent_api_key_cache_meta,
+            initial_web_tools_eligible: !options.skip_default_tools,
             todo_state,
             lead_worker,
             subagent_control,
@@ -608,6 +691,9 @@ impl AgentSession {
             network_auto_promoted_by_session: false,
             cli_network_suppressed: false,
             cli_sandbox_overrides: CliSandboxOverrides::default(),
+            session_sandbox_overrides: SessionSandboxOverrides::default(),
+            reload_sandbox_ratchet: ReloadSandboxRatchet::default(),
+            sandbox_explicit_network_off,
             cli_session_overrides: CliSessionOverrides {
                 skip_skills: options.skip_skills,
                 skip_prompt_templates: options.skip_prompt_templates,
@@ -646,25 +732,118 @@ impl AgentSession {
             web: web_config,
             undo_store: self.undo_store.clone(),
             sandbox_config: self.sandbox_config.clone(),
+            sandbox_explicit_network_off: self.sandbox_explicit_network_off.clone(),
             path_policy: self.path_policy(),
         }
     }
 
-    /// Recomputes live sandbox config from settings, CLI overrides, and session grants.
-    pub fn recompute_effective_sandbox_config(&mut self) {
+    /// Returns the shared flag indicating whether effective `NetworkMode::Off` is explicit.
+    pub fn sandbox_explicit_network_off(&self) -> Arc<std::sync::atomic::AtomicBool> {
+        self.sandbox_explicit_network_off.clone()
+    }
+
+    /// Returns `(sandbox_config, explicit_network_off)` so interactive MCP dirty-checks
+    /// detect explicit `network=off` toggles even when `SandboxConfig.network` stays `Off`.
+    pub fn sandbox_mcp_state_snapshot(&self) -> (mehh_sandbox::SandboxConfig, bool) {
+        (
+            self.sandbox_config_snapshot(),
+            self.sandbox_explicit_network_off
+                .load(std::sync::atomic::Ordering::Acquire),
+        )
+    }
+
+    fn apply_reload_sandbox_ratchet(
+        &self,
+        cfg: &mut mehh_sandbox::SandboxConfig,
+        explicit_net_off: &mut bool,
+    ) {
+        if let Some(max_policy) = self.reload_sandbox_ratchet.max_policy {
+            cfg.policy = cfg.policy.stricter(max_policy);
+        }
+        if let Some(max_network) = self.reload_sandbox_ratchet.max_network {
+            if max_network.strictness_rank() < cfg.network.strictness_rank() {
+                cfg.network = max_network;
+                if max_network == mehh_sandbox::NetworkMode::Off {
+                    *explicit_net_off =
+                        *explicit_net_off || !self.reload_sandbox_ratchet.implicit_network_off;
+                }
+            } else if max_network == mehh_sandbox::NetworkMode::Off
+                && cfg.network == mehh_sandbox::NetworkMode::Off
+                && !self.reload_sandbox_ratchet.implicit_network_off
+            {
+                *explicit_net_off = true;
+            }
+        }
+        if self.reload_sandbox_ratchet.strict {
+            cfg.strict = true;
+        }
+        if self.reload_sandbox_ratchet.redact_secrets {
+            cfg.redact_secrets = true;
+        }
+        if self.reload_sandbox_ratchet.audit_log {
+            cfg.audit_log = true;
+        }
+        if let Some(ref max_domains) = self.reload_sandbox_ratchet.max_allowed_domains {
+            if cfg.network == mehh_sandbox::NetworkMode::Allowlist {
+                cfg.allowed_domains =
+                    mehh_sandbox::intersect_domain_allowlists(max_domains, &cfg.allowed_domains);
+            }
+        }
+        for denied in &self.reload_sandbox_ratchet.min_denied_domains {
+            if !cfg
+                .denied_domains
+                .iter()
+                .any(|d| d.eq_ignore_ascii_case(denied))
+            {
+                cfg.denied_domains.push(denied.clone());
+            }
+        }
+        if let Some(ref max_roots) = self.reload_sandbox_ratchet.max_writable_roots {
+            if cfg.policy != mehh_sandbox::SandboxPolicy::DangerFullAccess {
+                let norm_max: Vec<PathBuf> = max_roots
+                    .iter()
+                    .map(|p| {
+                        let canon = mehh_tools::core::context::canonicalize_lossy(p);
+                        mehh_tools::core::context::normalize_path_for_comparison(&canon)
+                    })
+                    .collect();
+                cfg.extra_writable_roots.retain(|r| {
+                    let canon = mehh_tools::core::context::canonicalize_lossy(r);
+                    let norm = mehh_tools::core::context::normalize_path_for_comparison(&canon);
+                    norm_max.iter().any(|mr| norm.starts_with(mr))
+                });
+            }
+        }
+    }
+
+    fn compute_base_sandbox_config(
+        &self,
+        apply_ratchet: bool,
+        apply_cli_domain_auto_promotion: bool,
+    ) -> (mehh_sandbox::SandboxConfig, bool) {
         let mut cfg = self.settings.to_sandbox_config(&self.cwd, self.trusted);
-        if !self.trusted {
+        if !self.trusted || self.cli_session_overrides.no_approve {
             cfg.policy = mehh_sandbox::SandboxPolicy::ReadOnly;
             cfg.network = mehh_sandbox::NetworkMode::Off;
             cfg.allowed_domains.clear();
             cfg.extra_writable_roots.clear();
-            if let Some(strict) = self.cli_sandbox_overrides.strict {
+            if self.reload_sandbox_ratchet.redact_secrets {
+                cfg.redact_secrets = true;
+            }
+            if self.reload_sandbox_ratchet.audit_log {
+                cfg.audit_log = true;
+            }
+            if let Some(strict) = self
+                .session_sandbox_overrides
+                .strict
+                .or(self.cli_sandbox_overrides.strict)
+            {
                 cfg.strict = strict;
             }
-            let audit_enabled = cfg.audit_log;
-            *mehh_ai::write_recover(&self.sandbox_config) = cfg;
-            self.audit_log.set_enabled(audit_enabled);
-            return;
+            if apply_ratchet && self.reload_sandbox_ratchet.strict {
+                cfg.strict = true;
+            }
+            return (cfg, true);
         }
 
         if let Some(policy) = self.cli_sandbox_overrides.policy {
@@ -682,12 +861,58 @@ impl AgentSession {
             cfg.strict = strict;
         }
 
+        if apply_cli_domain_auto_promotion
+            && !self.cli_sandbox_overrides.allowed_domains.is_empty()
+            && !cfg.allowed_domains.is_empty()
+            && self.cli_sandbox_overrides.network.is_none()
+            && !self.cli_network_suppressed
+            && cfg.network == mehh_sandbox::NetworkMode::Off
+        {
+            cfg.network = mehh_sandbox::NetworkMode::Allowlist;
+        }
+
+        let mut explicit_net_off = self.settings.sandbox.as_ref().and_then(|s| s.network)
+            == Some(mehh_sandbox::NetworkMode::Off)
+            || self.cli_sandbox_overrides.network == Some(mehh_sandbox::NetworkMode::Off);
+        if apply_ratchet {
+            self.apply_reload_sandbox_ratchet(&mut cfg, &mut explicit_net_off);
+        }
+        (cfg, explicit_net_off)
+    }
+
+    fn compute_effective_sandbox_config(&self) -> (mehh_sandbox::SandboxConfig, bool, bool) {
+        if !self.trusted || self.cli_session_overrides.no_approve {
+            let (cfg, explicit_net_off) = self.compute_base_sandbox_config(true, false);
+            return (cfg, explicit_net_off, false);
+        }
+
+        let (mut cfg, mut explicit_net_off) = self.compute_base_sandbox_config(false, false);
+
+        if let Some(policy) = self.session_sandbox_overrides.policy {
+            cfg.policy = policy;
+        }
+        if let Some(network) = self.session_sandbox_overrides.network {
+            cfg.network = network;
+        }
+        if let Some(strict) = self.session_sandbox_overrides.strict {
+            cfg.strict = strict;
+        }
+
         cfg.allowed_domains.retain(|d| {
             !self
                 .session_denied_domains
                 .iter()
                 .any(|denied| domain_matches_denied_rule(d, denied))
         });
+        for denied in &self.session_denied_domains {
+            if !cfg
+                .denied_domains
+                .iter()
+                .any(|d| d.eq_ignore_ascii_case(denied))
+            {
+                cfg.denied_domains.push(denied.clone());
+            }
+        }
         for dom in &self.session_allowed_domains {
             if !cfg.allowed_domains.iter().any(|d| d.eq_ignore_ascii_case(dom)) {
                 cfg.allowed_domains.push(dom.clone());
@@ -697,37 +922,74 @@ impl AgentSession {
         if !self.cli_sandbox_overrides.allowed_domains.is_empty()
             && !cfg.allowed_domains.is_empty()
             && self.cli_sandbox_overrides.network.is_none()
+            && self.session_sandbox_overrides.network.is_none()
             && !self.cli_network_suppressed
             && cfg.network == mehh_sandbox::NetworkMode::Off
         {
             cfg.network = mehh_sandbox::NetworkMode::Allowlist;
         }
 
+        let mut clear_auto_promoted = false;
         if self.network_auto_promoted_by_session {
-            if cfg.allowed_domains.is_empty() {
+            if self.session_allowed_domains.is_empty() || cfg.allowed_domains.is_empty() {
                 cfg.network = mehh_sandbox::NetworkMode::Off;
-                self.network_auto_promoted_by_session = false;
+                clear_auto_promoted = true;
             } else if cfg.network == mehh_sandbox::NetworkMode::Off {
                 cfg.network = mehh_sandbox::NetworkMode::Allowlist;
             }
         }
 
+        if self.session_sandbox_overrides.network == Some(mehh_sandbox::NetworkMode::Off) {
+            explicit_net_off = true;
+        }
+
+        self.apply_reload_sandbox_ratchet(&mut cfg, &mut explicit_net_off);
+        (cfg, explicit_net_off, clear_auto_promoted)
+    }
+
+    /// Recomputes live sandbox config from settings, CLI overrides, and session grants.
+    pub fn recompute_effective_sandbox_config(&mut self) {
+        let (cfg, explicit_net_off, clear_auto_promoted) = self.compute_effective_sandbox_config();
+        if clear_auto_promoted {
+            self.network_auto_promoted_by_session = false;
+        }
         let audit_enabled = cfg.audit_log;
         *mehh_ai::write_recover(&self.sandbox_config) = cfg;
+        self.sandbox_explicit_network_off
+            .store(explicit_net_off, std::sync::atomic::Ordering::Release);
         self.audit_log.set_enabled(audit_enabled);
+        self.inspection_manager.set_sandbox_web_guard(
+            self.sandbox_config.clone(),
+            self.trusted,
+            explicit_net_off,
+        );
     }
 
     /// Replaces the live sandbox configuration in-place, clamping untrusted workspaces fail-closed.
     pub fn update_sandbox_config(&mut self, mut cfg: mehh_sandbox::SandboxConfig) {
-        if !self.trusted {
+        self.reload_sandbox_ratchet = ReloadSandboxRatchet::default();
+        if !self.trusted || self.cli_session_overrides.no_approve {
             cfg.policy = mehh_sandbox::SandboxPolicy::ReadOnly;
             cfg.network = mehh_sandbox::NetworkMode::Off;
             cfg.allowed_domains.clear();
             cfg.extra_writable_roots.clear();
         }
+        self.session_sandbox_overrides.policy = Some(cfg.policy);
+        self.session_sandbox_overrides.network = Some(cfg.network);
+        self.session_sandbox_overrides.strict = Some(cfg.strict);
         let audit_enabled = cfg.audit_log;
+        let explicit_net_off = !self.trusted
+            || self.cli_session_overrides.no_approve
+            || cfg.network == mehh_sandbox::NetworkMode::Off;
         *mehh_ai::write_recover(&self.sandbox_config) = cfg;
+        self.sandbox_explicit_network_off
+            .store(explicit_net_off, std::sync::atomic::Ordering::Release);
         self.audit_log.set_enabled(audit_enabled);
+        self.inspection_manager.set_sandbox_web_guard(
+            self.sandbox_config.clone(),
+            self.trusted,
+            explicit_net_off,
+        );
     }
 
     /// Applies CLI `--sandbox*` overrides on top of disk settings and updates runtime state.
@@ -747,6 +1009,15 @@ impl AgentSession {
     /// so `reload()` reapplies them on top of disk settings.
     pub fn set_cli_session_overrides(&mut self, overrides: CliSessionOverrides) {
         self.cli_session_overrides = overrides;
+        self.recompute_effective_sandbox_config();
+    }
+
+    pub fn no_approve(&self) -> bool {
+        self.cli_session_overrides.no_approve
+    }
+
+    pub(crate) fn clear_permission_mode_override(&mut self) {
+        self.cli_session_overrides.permission_mode = None;
     }
 
     /// Updates the session permission mode interactively and clears any CLI permission override.
@@ -762,14 +1033,16 @@ impl AgentSession {
         self.cli_session_overrides.theme = None;
     }
 
-    /// Updates sandbox policy setting and recomputes effective runtime sandbox configuration.
+    /// Updates persistent sandbox policy setting and clears CLI/session overrides.
     pub fn set_sandbox_policy_setting(
         &mut self,
         policy: mehh_sandbox::SandboxPolicy,
     ) -> anyhow::Result<()> {
-        if !self.trusted && policy != mehh_sandbox::SandboxPolicy::ReadOnly {
+        if (!self.trusted || self.cli_session_overrides.no_approve)
+            && policy != mehh_sandbox::SandboxPolicy::ReadOnly
+        {
             anyhow::bail!(
-                "Untrusted workspace clamps sandbox policy to read-only. Trust the workspace first."
+                "Untrusted or --no-approve session clamps sandbox policy to read-only."
             );
         }
         self.settings
@@ -777,18 +1050,23 @@ impl AgentSession {
             .get_or_insert_with(Default::default)
             .policy = Some(policy);
         self.cli_sandbox_overrides.policy = None;
+        self.session_sandbox_overrides.policy = None;
+        self.reload_sandbox_ratchet.max_policy = None;
+        self.reload_sandbox_ratchet.max_writable_roots = None;
         self.recompute_effective_sandbox_config();
         Ok(())
     }
 
-    /// Updates sandbox network setting and recomputes effective runtime sandbox configuration.
+    /// Updates persistent sandbox network setting and clears CLI/session overrides.
     pub fn set_sandbox_network_setting(
         &mut self,
         network: mehh_sandbox::NetworkMode,
     ) -> anyhow::Result<()> {
-        if !self.trusted && network != mehh_sandbox::NetworkMode::Off {
+        if (!self.trusted || self.cli_session_overrides.no_approve)
+            && network != mehh_sandbox::NetworkMode::Off
+        {
             anyhow::bail!(
-                "Untrusted workspace clamps sandbox network to off. Trust the workspace first."
+                "Untrusted or --no-approve session clamps sandbox network to off."
             );
         }
         self.settings
@@ -796,27 +1074,76 @@ impl AgentSession {
             .get_or_insert_with(Default::default)
             .network = Some(network);
         self.cli_sandbox_overrides.network = None;
+        self.session_sandbox_overrides.network = None;
         self.cli_network_suppressed = network == mehh_sandbox::NetworkMode::Off;
         self.network_auto_promoted_by_session = false;
+        self.reload_sandbox_ratchet.max_network = None;
+        self.reload_sandbox_ratchet.implicit_network_off = false;
+        if network == mehh_sandbox::NetworkMode::Full {
+            self.reload_sandbox_ratchet.max_allowed_domains = None;
+        }
         self.recompute_effective_sandbox_config();
         Ok(())
     }
 
-    /// Updates sandbox strict flag and recomputes effective runtime sandbox configuration.
+    /// Updates persistent sandbox strict flag and clears CLI/session overrides.
     pub fn set_sandbox_strict_setting(&mut self, strict: bool) {
         self.settings
             .sandbox
             .get_or_insert_with(Default::default)
             .strict = Some(strict);
         self.cli_sandbox_overrides.strict = None;
+        self.session_sandbox_overrides.strict = None;
+        self.reload_sandbox_ratchet.strict = false;
+        self.recompute_effective_sandbox_config();
+    }
+
+    /// Overrides sandbox policy for the active session without mutating `settings` or CLI overrides.
+    pub fn set_session_sandbox_policy(
+        &mut self,
+        policy: mehh_sandbox::SandboxPolicy,
+    ) -> anyhow::Result<()> {
+        if (!self.trusted || self.cli_session_overrides.no_approve)
+            && policy != mehh_sandbox::SandboxPolicy::ReadOnly
+        {
+            anyhow::bail!(
+                "Untrusted or --no-approve session clamps sandbox policy to read-only."
+            );
+        }
+        self.session_sandbox_overrides.policy = Some(policy);
+        self.recompute_effective_sandbox_config();
+        Ok(())
+    }
+
+    /// Overrides sandbox network mode for the active session without mutating `settings` or CLI overrides.
+    pub fn set_session_sandbox_network(
+        &mut self,
+        network: mehh_sandbox::NetworkMode,
+    ) -> anyhow::Result<()> {
+        if (!self.trusted || self.cli_session_overrides.no_approve)
+            && network != mehh_sandbox::NetworkMode::Off
+        {
+            anyhow::bail!(
+                "Untrusted or --no-approve session clamps sandbox network to off."
+            );
+        }
+        self.session_sandbox_overrides.network = Some(network);
+        self.network_auto_promoted_by_session = false;
+        self.recompute_effective_sandbox_config();
+        Ok(())
+    }
+
+    /// Overrides sandbox strict mode for the active session without mutating `settings` or CLI overrides.
+    pub fn set_session_sandbox_strict(&mut self, strict: bool) {
+        self.session_sandbox_overrides.strict = Some(strict);
         self.recompute_effective_sandbox_config();
     }
 
     /// Grants an additional egress domain for the active trusted session.
     pub fn allow_session_domain(&mut self, raw: &str) -> anyhow::Result<String> {
-        if !self.trusted {
+        if !self.trusted || self.cli_session_overrides.no_approve {
             anyhow::bail!(
-                "Cannot allow egress domains while workspace is untrusted; trust the workspace first"
+                "Cannot allow egress domains while workspace is untrusted or --no-approve is active"
             );
         }
         let clean = mehh_sandbox::normalize_domain_pattern(raw)
@@ -834,53 +1161,60 @@ impl AgentSession {
 
     pub fn clear_subagent_api_key_cache(&self) {
         mehh_ai::lock_recover(&self.subagent_api_key_cache).clear();
-        mehh_ai::lock_recover(&self.subagent_api_key_cache_meta).clear();
     }
 
     #[cfg(test)]
     pub(crate) fn seed_subagent_cache_for_test(&self, provider: &str, key: Option<String>) {
-        mehh_ai::lock_recover(&self.subagent_api_key_cache).insert(provider.to_string(), key);
-        mehh_ai::lock_recover(&self.subagent_api_key_cache_meta)
-            .insert(provider.to_string(), (std::time::Instant::now(), None));
+        mehh_ai::lock_recover(&self.subagent_api_key_cache)
+            .insert(provider.to_string(), crate::subagent::CachedApiKey::from_static(key));
     }
 
     #[cfg(test)]
     pub(crate) fn subagent_cache_counts_for_test(&self) -> (usize, usize) {
-        (
-            mehh_ai::lock_recover(&self.subagent_api_key_cache).len(),
-            mehh_ai::lock_recover(&self.subagent_api_key_cache_meta).len(),
-        )
+        let len = mehh_ai::lock_recover(&self.subagent_api_key_cache).len();
+        (len, len)
     }
 
-    /// Revokes a domain from both session allowlist grants and active config for this session.
+    /// Revokes a domain from session allowlist grants and enforces `denied_domains`
+    /// in active sandbox policy (taking precedence over wildcard allowlists).
     pub fn deny_session_domain(&mut self, raw: &str) -> anyhow::Result<bool> {
         let clean = mehh_sandbox::normalize_domain_pattern(raw)
             .map_err(|e| anyhow::anyhow!("Invalid domain '{raw}': {e}"))?;
-        let was_present = self
+        let live_sb = self.sandbox_config_snapshot();
+        let check_target = clean.strip_prefix("*.").unwrap_or(&clean);
+        let in_session_allows = self
             .session_allowed_domains
             .iter()
-            .any(|d| domain_matches_denied_rule(d, &clean))
-            || self
-                .sandbox_config_snapshot()
-                .allowed_domains
-                .iter()
-                .any(|d| domain_matches_denied_rule(d, &clean));
+            .any(|d| domain_matches_denied_rule(d, &clean));
+        let allowed_in_live = live_sb.network == mehh_sandbox::NetworkMode::Full
+            || (live_sb.network == mehh_sandbox::NetworkMode::Allowlist
+                && live_sb.allowed_domains.iter().any(|d| {
+                    domain_matches_denied_rule(d, &clean)
+                        || mehh_sandbox::domain_matches_pattern(check_target, d)
+                }));
         self.session_allowed_domains
             .retain(|d| !domain_matches_denied_rule(d, &clean));
-        if was_present && !self.session_denied_domains.contains(&clean) {
+        let was_effective = in_session_allows || allowed_in_live;
+        if was_effective
+            && !self
+                .session_denied_domains
+                .iter()
+                .any(|d| d.eq_ignore_ascii_case(&clean))
+        {
             self.session_denied_domains.push(clean);
         }
         self.recompute_effective_sandbox_config();
-        Ok(was_present)
+        Ok(was_effective)
     }
 }
 
 fn domain_matches_denied_rule(domain: &str, denied: &str) -> bool {
     domain.eq_ignore_ascii_case(denied)
         || mehh_sandbox::domain_matches_pattern(domain, denied)
-        || domain
-            .strip_prefix("*.")
-            .is_some_and(|sub| mehh_sandbox::domain_matches_pattern(sub, denied))
+        || match (domain.strip_prefix("*."), denied.strip_prefix("*.")) {
+            (Some(d_sub), Some(_)) => mehh_sandbox::domain_matches_pattern(d_sub, denied),
+            _ => false,
+        }
 }
 
 impl AgentSession {
@@ -895,15 +1229,18 @@ impl AgentSession {
     /// codemode KV storage, and rotates the audit log onto the active session ID.
     pub fn on_session_switched(&mut self) {
         self.pending_warnings.clear();
+        self.session_sandbox_overrides = SessionSandboxOverrides::default();
         self.session_allowed_domains.clear();
         self.session_denied_domains.clear();
         self.network_auto_promoted_by_session = false;
+        mehh_ai::lock_recover(&self.lead_worker).reset_for_new_prompt();
         self.inspection_manager.clear_session_rules();
         mehh_ai::write_recover(&self.dynamic_tools).clear();
         if let Some(ref codemode) = self.codemode_tool {
             mehh_ai::lock_recover(&codemode.kv_store()).clear();
         }
         self.recompute_effective_sandbox_config();
+        self.refresh_web_tools();
         self.audit_log
             .set_session_id(self.session.session_id().to_string());
     }
@@ -914,6 +1251,7 @@ impl AgentSession {
         self.clear_queues();
         self.todo_state.write().await.clear();
         self.undo_store.clear();
+        self.audit_log.flush_async().await;
         self.on_session_switched();
     }
 
@@ -1004,13 +1342,16 @@ impl AgentSession {
 
     /// Cycles to the next model in `scoped_models` (or registry if scoped_models is empty).
     pub fn cycle_model(&mut self) -> Result<Option<Model>> {
-        let models_list: Vec<Model> = if !self.scoped_models.is_empty() {
-            self.scoped_models.clone()
-        } else {
-            let (reg, _) =
-                crate::models_config::ModelRegistry::load_with_discovered_or_default(None, None)?;
-            reg.models().to_vec()
-        };
+        let (models_list, loaded_reg): (Vec<Model>, Option<crate::models_config::ModelRegistry>) =
+            if !self.scoped_models.is_empty() {
+                (self.scoped_models.clone(), None)
+            } else {
+                let (reg, _) = crate::models_config::ModelRegistry::load_with_discovered_or_default(
+                    self.models_file.as_deref(),
+                    None,
+                )?;
+                (reg.models().to_vec(), Some(reg))
+            };
 
         if models_list.is_empty() {
             return Ok(None);
@@ -1025,8 +1366,40 @@ impl AgentSession {
             None => 0,
         };
         let next_model = models_list[next_idx].clone();
+        let provider_changed = !self.model.provider.eq_ignore_ascii_case(&next_model.provider);
         let prov = Self::default_provider_for_model(&next_model);
         self.set_model(next_model.clone(), prov);
+        if provider_changed {
+            if next_model.provider.eq_ignore_ascii_case("faux")
+                || next_model.api.eq_ignore_ascii_case("faux")
+            {
+                self.set_api_key(None);
+            } else {
+                let reg_ref = match loaded_reg {
+                    Some(r) => Some(r),
+                    None => crate::models_config::ModelRegistry::load_with_discovered_or_default(
+                        self.models_file.as_deref(),
+                        None,
+                    )
+                    .ok()
+                    .map(|(r, _)| r),
+                };
+                let resolved = crate::auth::try_resolve_api_key(
+                    &next_model.provider,
+                    None,
+                    self.auth_file.as_deref(),
+                )
+                .ok()
+                .flatten()
+                .or_else(|| {
+                    reg_ref
+                        .as_ref()
+                        .and_then(|r| r.provider_api_key(&next_model.provider))
+                        .map(str::to_string)
+                });
+                self.set_api_key(resolved);
+            }
+        }
         self.sync_thinking_for_model(true);
         Ok(Some(next_model))
     }
@@ -1056,6 +1429,27 @@ impl AgentSession {
     /// Returns the slot holding the active cancellation token.
     pub fn active_cancel_slot(&self) -> Arc<Mutex<Option<CancellationToken>>> {
         self.active_cancel.clone()
+    }
+
+    /// Atomically installs a new cancellation token into `active_cancel` (cancelling any
+    /// uncancelled predecessor) and advances `active_cancel_gen` so stale RAII guards
+    /// cannot accidentally clear it.
+    pub fn set_active_cancel_token(&self, cancel: CancellationToken) {
+        let mut guard = mehh_ai::lock_recover(&self.active_cancel);
+        if let Some(prev) = guard.as_ref() {
+            if !prev.is_cancelled() {
+                prev.cancel();
+            }
+        }
+        self.active_cancel_gen.fetch_add(1, Ordering::AcqRel);
+        *guard = Some(cancel);
+    }
+
+    /// Configures optional custom `auth.json` and `models.json` overrides and updates child runners.
+    pub fn set_config_paths(&mut self, auth_file: Option<PathBuf>, models_file: Option<PathBuf>) {
+        self.auth_file = auth_file;
+        self.models_file = models_file;
+        self.refresh_subagent_tool();
     }
 
     /// Sets or clears the interactive approval handler for tool inspection.
@@ -1161,14 +1555,51 @@ impl AgentSession {
         }
         let worker_registry = if settings.worker_model.is_some() {
             Some(
-                crate::models_config::ModelRegistry::load_with_discovered_or_default(None, None)?
-                    .0,
+                crate::models_config::ModelRegistry::load_with_discovered_or_default(
+                    self.models_file.as_deref(),
+                    None,
+                )?
+                .0,
             )
         } else {
             None
         };
 
+        let prev_default_thinking = self.settings.default_thinking_level;
+        let (prev_base_sb, prev_base_explicit_net_off) =
+            self.compute_base_sandbox_config(true, true);
         self.settings = settings;
+        if self.settings.default_thinking_level != prev_default_thinking {
+            match self.settings.default_thinking_level {
+                Some(ThinkingLevel::Off) => {
+                    self.thinking_explicitly_off = true;
+                    self.thinking_level = None;
+                }
+                other => {
+                    self.thinking_explicitly_off = false;
+                    self.thinking_level = other;
+                }
+            }
+            self.sync_thinking_for_model(false);
+        }
+        let mut disk_sb = self.settings.to_sandbox_config(&self.cwd, self.trusted);
+        if self.cli_session_overrides.no_approve {
+            disk_sb.policy = mehh_sandbox::SandboxPolicy::ReadOnly;
+            disk_sb.network = mehh_sandbox::NetworkMode::Off;
+        }
+        if let Some(p) = self.session_sandbox_overrides.policy {
+            if p.strictness_rank() > disk_sb.policy.strictness_rank() {
+                self.session_sandbox_overrides.policy = None;
+            }
+        }
+        if let Some(n) = self.session_sandbox_overrides.network {
+            if n.strictness_rank() > disk_sb.network.strictness_rank() {
+                self.session_sandbox_overrides.network = None;
+            }
+        }
+        if self.session_sandbox_overrides.strict == Some(false) && disk_sb.strict {
+            self.session_sandbox_overrides.strict = None;
+        }
         self.skills = if self.cli_session_overrides.skip_skills {
             Vec::new()
         } else {
@@ -1189,8 +1620,9 @@ impl AgentSession {
             },
         );
         let prev_session_rules = self.inspection_manager.try_snapshot_session_rules();
+        let prev_ws_denies = self.inspection_manager.try_snapshot_workspace_deny_rules();
         let prev_mode = self.inspection_manager.mode_sync();
-        let permission_mode = if let Some(cli_mode) = self.cli_session_overrides.permission_mode {
+        let mut permission_mode = if let Some(cli_mode) = self.cli_session_overrides.permission_mode {
             self.settings.permission_mode = Some(cli_mode);
             cli_mode
         } else {
@@ -1204,13 +1636,103 @@ impl AgentSession {
                 disk_mode
             }
         };
+        if self.cli_session_overrides.no_approve
+            && permission_mode == crate::tool_inspection::PermissionMode::Auto
+        {
+            permission_mode = crate::tool_inspection::PermissionMode::Chat;
+            self.settings.permission_mode = Some(permission_mode);
+        }
         let mut perm_store =
             crate::permissions::PermissionStore::load_fail_closed(&self.cwd, self.trusted);
+        perm_store.merge_workspace_denies(&prev_ws_denies);
         perm_store.restore_session_rules(prev_session_rules);
         self.inspection_manager
             .reload_policy(permission_mode, perm_store);
         self.clear_subagent_api_key_cache();
 
+        if !self.cli_session_overrides.no_approve {
+            let (after_base_sb, _) = self.compute_base_sandbox_config(false, true);
+            if prev_base_sb.policy.strictness_rank() < after_base_sb.policy.strictness_rank() {
+                let max_p = self
+                    .reload_sandbox_ratchet
+                    .max_policy
+                    .map_or(prev_base_sb.policy, |p| p.stricter(prev_base_sb.policy));
+                self.reload_sandbox_ratchet.max_policy = Some(max_p);
+            }
+            if prev_base_sb.network.strictness_rank() < after_base_sb.network.strictness_rank() {
+                let max_n = self
+                    .reload_sandbox_ratchet
+                    .max_network
+                    .map_or(prev_base_sb.network, |n| stricter_network(n, prev_base_sb.network));
+                self.reload_sandbox_ratchet.max_network = Some(max_n);
+                if prev_base_sb.network == mehh_sandbox::NetworkMode::Off
+                    && !prev_base_explicit_net_off
+                {
+                    self.reload_sandbox_ratchet.implicit_network_off = true;
+                } else if prev_base_explicit_net_off {
+                    self.reload_sandbox_ratchet.implicit_network_off = false;
+                }
+            }
+            if prev_base_sb.strict && !after_base_sb.strict {
+                self.reload_sandbox_ratchet.strict = true;
+            }
+            if prev_base_sb.redact_secrets {
+                self.reload_sandbox_ratchet.redact_secrets = true;
+            }
+            if prev_base_sb.audit_log {
+                self.reload_sandbox_ratchet.audit_log = true;
+            }
+            if prev_base_sb.network == mehh_sandbox::NetworkMode::Allowlist {
+                let kept = if after_base_sb.network == mehh_sandbox::NetworkMode::Allowlist {
+                    mehh_sandbox::intersect_domain_allowlists(
+                        &prev_base_sb.allowed_domains,
+                        &after_base_sb.allowed_domains,
+                    )
+                } else {
+                    prev_base_sb.allowed_domains.clone()
+                };
+                self.reload_sandbox_ratchet.max_allowed_domains = Some(kept);
+            }
+            for denied in &prev_base_sb.denied_domains {
+                if !self
+                    .reload_sandbox_ratchet
+                    .min_denied_domains
+                    .iter()
+                    .any(|d| d.eq_ignore_ascii_case(denied))
+                {
+                    self.reload_sandbox_ratchet
+                        .min_denied_domains
+                        .push(denied.clone());
+                }
+            }
+            if prev_base_sb.policy != mehh_sandbox::SandboxPolicy::DangerFullAccess {
+                let prev_roots: Vec<PathBuf> = prev_base_sb
+                    .extra_writable_roots
+                    .iter()
+                    .map(|p| {
+                        let canon = mehh_tools::core::context::canonicalize_lossy(p);
+                        mehh_tools::core::context::normalize_path_for_comparison(&canon)
+                    })
+                    .collect();
+                let kept_roots: Vec<PathBuf> = if after_base_sb.policy
+                    != mehh_sandbox::SandboxPolicy::DangerFullAccess
+                {
+                    after_base_sb
+                        .extra_writable_roots
+                        .into_iter()
+                        .filter(|r| {
+                            let canon = mehh_tools::core::context::canonicalize_lossy(r);
+                            let norm =
+                                mehh_tools::core::context::normalize_path_for_comparison(&canon);
+                            prev_roots.iter().any(|pr| norm.starts_with(pr))
+                        })
+                        .collect()
+                } else {
+                    prev_base_sb.extra_writable_roots.clone()
+                };
+                self.reload_sandbox_ratchet.max_writable_roots = Some(kept_roots);
+            }
+        }
         self.recompute_effective_sandbox_config();
 
         {
@@ -1229,8 +1751,12 @@ impl AgentSession {
                     {
                         self.api_key.clone()
                     } else {
-                        crate::auth::try_resolve_api_key(&m.provider, None, None)?
-                            .or_else(|| reg.provider_api_key(&m.provider).map(str::to_string))
+                        crate::auth::try_resolve_api_key(
+                            &m.provider,
+                            None,
+                            self.auth_file.as_deref(),
+                        )?
+                        .or_else(|| reg.provider_api_key(&m.provider).map(str::to_string))
                             .or_else(|| {
                                 if m.provider.eq_ignore_ascii_case(&self.model.provider) {
                                     self.api_key.clone()
@@ -1254,13 +1780,21 @@ impl AgentSession {
             }
         }
 
-        // Re-sync web tools with updated WebConfig and live inspection_manager URL checker,
-        // preserving explicit CLI tool allowlists so excluded tools are never re-injected.
-        let web_config = self
-            .settings
-            .to_web_config()
-            .with_url_policy_checker(self.inspection_manager.clone());
-        let fresh_web_tools = mehh_tools::create_web_tools(web_config);
+        self.refresh_web_tools();
+        Ok(())
+    }
+
+    fn refresh_web_tools(&mut self) {
+        // Re-sync web tools with updated WebConfig, live SandboxUrlPolicyChecker, and
+        // inspection_manager URL checker, preserving explicit CLI tool allowlists.
+        let web_names = ["web_search".to_string(), "web_fetch".to_string()];
+        let fresh_web_tools = mehh_tools::select_coding_tools_with_options(
+            self.cwd.clone(),
+            Some(&web_names),
+            &[],
+            self.tool_runtime_options(),
+        )
+        .unwrap_or_default();
 
         let has_core_tools = |tools: &[Arc<dyn AgentTool>]| -> bool {
             tools.iter().any(|t| {
@@ -1282,14 +1816,16 @@ impl AgentSession {
             })
         };
 
-        let sync_web = |tools: &mut Vec<Arc<dyn AgentTool>>, filter: Option<&ToolReloadFilter>| {
+        let sync_web = |tools: &mut Vec<Arc<dyn AgentTool>>,
+                        filter: Option<&ToolReloadFilter>,
+                        eligible_default: bool| {
             let had_core = has_core_tools(tools);
             tools.retain(|t| !matches!(t.name(), "web_search" | "web_fetch"));
             let allowed: Vec<Arc<dyn AgentTool>> = fresh_web_tools
                 .iter()
                 .filter(|wt| match filter {
                     Some(f) => f.allows_web_tool(wt.name()),
-                    None => had_core,
+                    None => had_core || eligible_default,
                 })
                 .cloned()
                 .collect();
@@ -1304,9 +1840,13 @@ impl AgentSession {
             }
         };
 
-        sync_web(&mut self.tools, self.tool_reload_filter.as_ref());
+        sync_web(
+            &mut self.tools,
+            self.tool_reload_filter.as_ref(),
+            self.initial_web_tools_eligible,
+        );
         if let Some(ref mut child_tools) = self.subagent_child_tools {
-            sync_web(child_tools, self.subagent_reload_filter.as_ref());
+            sync_web(child_tools, self.subagent_reload_filter.as_ref(), false);
         }
 
         self.refresh_subagent_tool_only();
@@ -1315,7 +1855,6 @@ impl AgentSession {
         }
 
         self.rebuild_system_prompt();
-        Ok(())
     }
 
 
@@ -1392,12 +1931,6 @@ impl AgentSession {
         }
         let key = provider.trim().to_ascii_lowercase();
         if mehh_ai::lock_recover(&self.subagent_api_key_cache)
-            .remove(&key)
-            .is_some()
-        {
-            cleared = true;
-        }
-        if mehh_ai::lock_recover(&self.subagent_api_key_cache_meta)
             .remove(&key)
             .is_some()
         {
@@ -1493,7 +2026,15 @@ impl AgentSession {
     }
 
     /// Synchronizes `thinking_level` with the active model's thinking capability profile.
-    pub fn sync_thinking_for_model(&mut self, _preserve_existing: bool) {
+    pub fn sync_thinking_for_model(&mut self, preserve_existing: bool) {
+        if !preserve_existing
+            && !self.thinking_explicitly_off
+            && self.thinking_level.is_none()
+        {
+            if let Some(default_lvl) = self.settings.default_thinking_level {
+                self.thinking_level = Some(default_lvl);
+            }
+        }
         self.thinking_level = self.effective_thinking_level();
     }
 
@@ -1536,10 +2077,15 @@ impl AgentSession {
             Arc::new(AzureOpenAiResponsesProvider::new())
         } else if provider == "amazon-bedrock" || provider == "bedrock" {
             Arc::new(BedrockProvider::new())
-        } else if provider == "google" || provider == "gemini" {
+        } else if provider == "google" || provider == "gemini" || provider == "google-vertex" {
             Arc::new(GoogleProvider::new())
         } else if provider == "anthropic" {
             Arc::new(AnthropicProvider::new(default_http_client()))
+        } else if matches!(
+            provider,
+            "openai" | "openai-responses" | "openai-codex" | "openai-chatgpt"
+        ) {
+            Arc::new(OpenAiResponsesProvider::new())
         } else {
             Arc::new(OpenAiCompletionsProvider::new(default_http_client()))
         }

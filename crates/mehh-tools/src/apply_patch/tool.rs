@@ -48,6 +48,7 @@ pub struct ApplyPatchTool {
     pub cwd: PathBuf,
     pub path_policy: PathPolicy,
     pub undo_store: Option<Arc<EditUndoStore>>,
+    pub sandbox_config: Option<crate::SharedSandboxConfig>,
 }
 
 impl ApplyPatchTool {
@@ -56,6 +57,7 @@ impl ApplyPatchTool {
             cwd,
             path_policy: PathPolicy::Unrestricted,
             undo_store: None,
+            sandbox_config: None,
         }
     }
 
@@ -69,8 +71,9 @@ impl ApplyPatchTool {
         self
     }
 
-    fn resolve_path(&self, p: &str) -> Result<PathBuf, String> {
-        context::resolve_path(&self.cwd, &self.path_policy, p)
+    pub fn with_sandbox_config(mut self, sandbox_config: crate::SharedSandboxConfig) -> Self {
+        self.sandbox_config = Some(sandbox_config);
+        self
     }
 }
 
@@ -978,6 +981,11 @@ impl AgentTool for ApplyPatchTool {
             return Err("Tool execution cancelled".to_string());
         }
 
+        let effective_policy = context::effective_write_path_policy(
+            &self.cwd,
+            &self.path_policy,
+            self.sandbox_config.as_ref(),
+        )?;
         let raw_patch = extract_patch_input(&params)
             .ok_or_else(|| "Missing required parameter 'patch'".to_string())?;
         let hunks = parse_patch(raw_patch)?;
@@ -989,7 +997,7 @@ impl AgentTool for ApplyPatchTool {
         for hunk in hunks {
             match hunk {
                 PatchHunk::AddFile { path, contents } => {
-                    let full_path = self.resolve_path(&path)?;
+                    let full_path = context::resolve_path(&self.cwd, &effective_policy, &path)?;
                     lock_paths.push(full_path.clone());
                     resolved.push(ResolvedHunk::Add {
                         raw_path: path,
@@ -998,7 +1006,7 @@ impl AgentTool for ApplyPatchTool {
                     });
                 }
                 PatchHunk::DeleteFile { path } => {
-                    let full_path = self.resolve_path(&path)?;
+                    let full_path = context::resolve_path(&self.cwd, &effective_policy, &path)?;
                     lock_paths.push(full_path.clone());
                     resolved.push(ResolvedHunk::Delete {
                         raw_path: path,
@@ -1010,9 +1018,9 @@ impl AgentTool for ApplyPatchTool {
                     move_to: None,
                     chunks,
                 } => {
-                    let full_path = self.resolve_path(&path)?;
+                    let full_path = context::resolve_path(&self.cwd, &effective_policy, &path)?;
                     let lock_target = resolve_write_target_checked(&full_path).await?;
-                    self.path_policy.validate(&lock_target)?;
+                    effective_policy.validate(&lock_target)?;
                     lock_paths.push(lock_target);
                     resolved.push(ResolvedHunk::Update {
                         raw_path: path,
@@ -1025,8 +1033,8 @@ impl AgentTool for ApplyPatchTool {
                     move_to: Some(dest),
                     chunks,
                 } => {
-                    let full_from = self.resolve_path(&path)?;
-                    let full_to = self.resolve_path(&dest)?;
+                    let full_from = context::resolve_path(&self.cwd, &effective_policy, &path)?;
+                    let full_to = context::resolve_path(&self.cwd, &effective_policy, &dest)?;
                     lock_paths.push(full_from.clone());
                     lock_paths.push(full_to.clone());
                     resolved.push(ResolvedHunk::Move {
@@ -1041,7 +1049,7 @@ impl AgentTool for ApplyPatchTool {
         }
 
         let undo_store = self.undo_store.clone();
-        let path_policy = self.path_policy.clone();
+        let path_policy = effective_policy;
         let cancel_inner = cancel.clone();
 
         with_file_mutation_queue_keys(&lock_paths, |keys| async move {

@@ -335,6 +335,8 @@ impl AgentSession {
             if slot.as_ref().is_some_and(|prev| prev.is_cancelled()) {
                 cancel.cancel();
             }
+            self.active_cancel_gen
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
             *slot = Some(cancel.clone());
         }
 
@@ -624,8 +626,11 @@ impl AgentSession {
         config.prepare_next_turn = Some(Arc::new(move |turn_ctx, _cancel| {
             let lead_worker = lead_worker_turn.clone();
             Box::pin(async move {
-                let mut mgr = mehh_ai::lock_recover(&lead_worker);
                 let stop_reason = turn_ctx.assistant_message.stop_reason;
+                if stop_reason == mehh_ai::StopReason::PauseTurn {
+                    return None;
+                }
+                let mut mgr = mehh_ai::lock_recover(&lead_worker);
                 let is_empty_assistant = turn_ctx.assistant_message.content.is_empty();
                 let repetition_detected = turn_ctx
                     .tool_results
@@ -822,8 +827,10 @@ impl AgentSession {
         on_event: Option<Arc<dyn Fn(AgentEvent) + Send + Sync>>,
     ) -> Result<Vec<Message>> {
         self.pending_warnings.clear();
-        let (pre_cancel, mut cancel_guard) =
-            ActiveCancelGuard::install_fresh(self.active_cancel.clone());
+        let (pre_cancel, mut cancel_guard) = ActiveCancelGuard::install_fresh(
+            self.active_cancel.clone(),
+            self.active_cancel_gen.clone(),
+        );
 
         let auth_res = tokio::select! {
             _ = pre_cancel.cancelled() => anyhow::bail!("Operation aborted"),

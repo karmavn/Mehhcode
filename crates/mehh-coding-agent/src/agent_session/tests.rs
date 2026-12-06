@@ -610,8 +610,8 @@ fn cross_provider_worker_uses_worker_key_at_turn_zero() {
 fn sync_thinking_for_model_handles_reasoning_non_reasoning_and_explicit_off() {
     let dir = crate::TempTestDir::new("sync_thinking_for_model");
     let reg = crate::models_config::ModelRegistry::builtin_only();
-    let claude = reg.resolve("anthropic", Some("claude-sonnet-4-5")).unwrap();
-    let o3 = reg.resolve("openai", Some("o3")).unwrap();
+    let claude = reg.resolve("anthropic", Some("claude-sonnet-5-5")).unwrap();
+    let o3 = reg.resolve("google", Some("gemini-3.8-flash")).unwrap();
     let mut gpt41 = o3.clone();
     gpt41.id = "gpt-4.1".to_string();
     gpt41.reasoning = false;
@@ -820,9 +820,9 @@ fn test_agent_session_applies_web_settings() {
 fn thinking_normalization_prevents_invalid_off_and_non_reasoning_leak() {
     let dir = crate::TempTestDir::new("thinking_norm");
     let reg = crate::models_config::ModelRegistry::builtin_only();
-    let gemini_pro = reg.resolve("google", Some("gemini-2.5-pro")).unwrap();
-    let claude = reg.resolve("anthropic", Some("claude-sonnet-4-5")).unwrap();
-    let gpt4o = reg.resolve("openai", Some("gpt-4o")).unwrap();
+    let gemini_pro = reg.resolve("google", Some("gemini-3.8-flash")).unwrap();
+    let claude = reg.resolve("anthropic", Some("claude-sonnet-5-5")).unwrap();
+    let gpt4o = reg.resolve("openai", Some("gpt-4.1")).unwrap();
 
     let mut session = AgentSession::new_with_trust(
         dir.path().to_path_buf(),
@@ -868,7 +868,7 @@ fn thinking_normalization_prevents_invalid_off_and_non_reasoning_leak() {
         mgr.lead_turns = 0;
     }
     let (_u, _h, cfg) = session.prepare_prompt("hi");
-    assert_eq!(cfg.model.id, "gpt-4o");
+    assert_eq!(cfg.model.id, "gpt-4.1");
     assert_eq!(cfg.stream_options.reasoning, None);
 }
 
@@ -876,9 +876,9 @@ fn thinking_normalization_prevents_invalid_off_and_non_reasoning_leak() {
 fn cycle_model_syncs_thinking_level() {
     let dir = crate::TempTestDir::new("cycle_model_thinking");
     let reg = crate::models_config::ModelRegistry::builtin_only();
-    let claude = reg.resolve("anthropic", Some("claude-sonnet-4-5")).unwrap();
-    let gpt4o = reg.resolve("openai", Some("gpt-4o")).unwrap();
-    let o3 = reg.resolve("openai", Some("o3")).unwrap();
+    let claude = reg.resolve("anthropic", Some("claude-sonnet-5-5")).unwrap();
+    let gpt4o = reg.resolve("openai", Some("gpt-4.1")).unwrap();
+    let o3 = reg.resolve("google", Some("gemini-3.8-flash")).unwrap();
 
     let mut session = AgentSession::new_with_trust(
         dir.path().to_path_buf(),
@@ -894,12 +894,12 @@ fn cycle_model_syncs_thinking_level() {
 
     // claude -> gpt-4o (non-reasoning): must clear thinking_level
     let next = session.cycle_model().unwrap().unwrap();
-    assert_eq!(next.id, "gpt-4o");
+    assert_eq!(next.id, "gpt-4.1");
     assert_eq!(session.thinking_level(), None);
 
     // gpt-4o -> o3 (always-on reasoning): must restore Medium
     let next = session.cycle_model().unwrap().unwrap();
-    assert_eq!(next.id, "o3");
+    assert_eq!(next.id, "gemini-3.8-flash");
     assert_eq!(session.thinking_level(), Some(ThinkingLevel::Medium));
 }
 
@@ -907,9 +907,9 @@ fn cycle_model_syncs_thinking_level() {
 async fn prepare_next_turn_normalizes_thinking_across_lead_and_worker_transitions() {
     let dir = crate::TempTestDir::new("prepare_next_turn_thinking");
     let reg = crate::models_config::ModelRegistry::builtin_only();
-    let claude = reg.resolve("anthropic", Some("claude-sonnet-4-5")).unwrap();
-    let gpt4o = reg.resolve("openai", Some("gpt-4o")).unwrap();
-    let o3 = reg.resolve("openai", Some("o3")).unwrap();
+    let claude = reg.resolve("anthropic", Some("claude-sonnet-5-5")).unwrap();
+    let gpt4o = reg.resolve("openai", Some("gpt-4.1")).unwrap();
+    let o3 = reg.resolve("google", Some("gemini-3.8-flash")).unwrap();
 
     let mut session = AgentSession::new_with_trust(
         dir.path().to_path_buf(),
@@ -946,7 +946,7 @@ async fn prepare_next_turn_normalizes_thinking_across_lead_and_worker_transition
     )
     .await
     .expect("turn 1 should switch from claude lead to gpt-4o worker");
-    assert_eq!(update.model.as_ref().unwrap().id, "gpt-4o");
+    assert_eq!(update.model.as_ref().unwrap().id, "gpt-4.1");
     assert_eq!(
         update.thinking_level,
         Some(None),
@@ -974,7 +974,7 @@ async fn prepare_next_turn_normalizes_thinking_across_lead_and_worker_transition
     )
     .await
     .expect("turn 1 should switch from claude lead to o3 worker");
-    assert_eq!(update2.model.as_ref().unwrap().id, "o3");
+    assert_eq!(update2.model.as_ref().unwrap().id, "gemini-3.8-flash");
     assert_eq!(
         update2.thinking_level,
         Some(Some(ThinkingLevel::Medium)),
@@ -986,8 +986,8 @@ async fn prepare_next_turn_normalizes_thinking_across_lead_and_worker_transition
 fn clear_provider_api_keys_clears_matching_lead_and_worker_keys() {
     let dir = crate::TempTestDir::new("clear_prov_keys");
     let reg = crate::models_config::ModelRegistry::builtin_only();
-    let claude = reg.resolve("anthropic", Some("claude-sonnet-4-5")).unwrap();
-    let gpt4o = reg.resolve("openai", Some("gpt-4o")).unwrap();
+    let claude = reg.resolve("anthropic", Some("claude-sonnet-5-5")).unwrap();
+    let gpt4o = reg.resolve("openai", Some("gpt-4.1")).unwrap();
 
     let mut session = AgentSession::new_with_trust(
         dir.path().to_path_buf(),
@@ -1042,10 +1042,10 @@ async fn ensure_api_key_refreshes_worker_key_and_same_provider_fallback_works() 
     .unwrap();
 
     let reg = crate::models_config::ModelRegistry::builtin_only();
-    let claude = reg.resolve("anthropic", Some("claude-sonnet-4-5")).unwrap();
+    let claude = reg.resolve("anthropic", Some("claude-sonnet-5-5")).unwrap();
     let mut haiku = claude.clone();
     haiku.id = "claude-haiku-4-5".to_string();
-    let gpt4o = reg.resolve("openai", Some("gpt-4o")).unwrap();
+    let gpt4o = reg.resolve("openai", Some("gpt-4.1")).unwrap();
 
     // Cross-provider worker gets its own key refreshed
     let mut session = AgentSession::new_with_trust(
@@ -2321,8 +2321,10 @@ fn clear_provider_api_keys_evicts_cache_only_subagent_credential() {
         Settings::default(),
         false,
     );
-    mehh_ai::lock_recover(&session.subagent_api_key_cache)
-        .insert("openai".to_string(), Some("stale-sub-key".to_string()));
+    mehh_ai::lock_recover(&session.subagent_api_key_cache).insert(
+        "openai".to_string(),
+        crate::subagent::CachedApiKey::from_static(Some("stale-sub-key".to_string())),
+    );
 
     assert!(
         session.clear_provider_api_keys("OpenAI"),
@@ -2405,6 +2407,23 @@ async fn worker_repetition_block_escalates_to_lead_via_typed_detail() {
 
 #[test]
 fn prepare_prompt_sets_session_id_and_cache_retention_on_stream_options() {
+    let _env_lock = crate::ENV_MUTEX.blocking_lock();
+    struct CacheEnvGuard(Option<std::ffi::OsString>);
+    impl Drop for CacheEnvGuard {
+        fn drop(&mut self) {
+            // SAFETY: Held under crate::ENV_MUTEX.
+            unsafe {
+                match &self.0 {
+                    Some(v) => std::env::set_var("MEHH_CACHE_RETENTION", v),
+                    None => std::env::remove_var("MEHH_CACHE_RETENTION"),
+                }
+            }
+        }
+    }
+    let _cache_guard = CacheEnvGuard(std::env::var_os("MEHH_CACHE_RETENTION"));
+    // SAFETY: Held under crate::ENV_MUTEX.
+    unsafe { std::env::remove_var("MEHH_CACHE_RETENTION"); }
+
     let dir = crate::TempTestDir::new("prepare_prompt_cache_opts");
     let session = AgentSession::new_with_trust(
         dir.path().to_path_buf(),
@@ -2426,6 +2445,24 @@ fn prepare_prompt_sets_session_id_and_cache_retention_on_stream_options() {
     assert_eq!(
         config.stream_options.cache_retention,
         Some(mehh_ai::CacheRetention::Long)
+    );
+    assert_eq!(
+        tools::subagent_cache_retention(Some(mehh_ai::CacheRetention::Long)),
+        Some(mehh_ai::CacheRetention::Short)
+    );
+    assert_eq!(
+        tools::subagent_cache_retention(Some(mehh_ai::CacheRetention::None)),
+        Some(mehh_ai::CacheRetention::None)
+    );
+    assert_eq!(
+        tools::subagent_cache_retention(None),
+        Some(mehh_ai::CacheRetention::Short)
+    );
+    // SAFETY: Held under crate::ENV_MUTEX.
+    unsafe { std::env::set_var("MEHH_CACHE_RETENTION", "none"); }
+    assert_eq!(
+        tools::subagent_cache_retention(None),
+        Some(mehh_ai::CacheRetention::None)
     );
 }
 
@@ -3429,7 +3466,7 @@ async fn reload_does_not_loosen_stricter_active_permission_mode_from_disk() {
 async fn set_api_key_syncs_stale_same_provider_worker_api_key() {
     let dir = crate::TempTestDir::new("sync_same_prov_worker_key");
     let reg = crate::models_config::ModelRegistry::builtin_only();
-    let claude = reg.resolve("anthropic", Some("claude-sonnet-4-5")).unwrap();
+    let claude = reg.resolve("anthropic", Some("claude-sonnet-5-5")).unwrap();
     let mut haiku = claude.clone();
     haiku.id = "claude-haiku-4-5".to_string();
 
@@ -3546,7 +3583,7 @@ async fn try_overflow_compaction_refreshes_api_key_before_compacting() {
     }
 
     let reg = crate::models_config::ModelRegistry::builtin_only();
-    let claude = reg.resolve("anthropic", Some("claude-sonnet-4-5")).unwrap();
+    let claude = reg.resolve("anthropic", Some("claude-sonnet-5-5")).unwrap();
     let seen_keys = Arc::new(std::sync::Mutex::new(Vec::new()));
     let provider = Arc::new(KeyCaptureProvider {
         seen_keys: seen_keys.clone(),
@@ -3641,7 +3678,7 @@ async fn reload_preserves_explicit_api_key_for_same_provider_worker() {
     std::fs::write(
         agent_dir.join("settings.json"),
         serde_json::json!({
-            "workerModel": "claude-3-5-haiku-latest",
+            "workerModel": "claude-haiku-5-5",
             "leadTurns": 1
         })
         .to_string(),
@@ -3649,9 +3686,9 @@ async fn reload_preserves_explicit_api_key_for_same_provider_worker() {
     .unwrap();
 
     let reg = crate::models_config::ModelRegistry::builtin_only();
-    let claude = reg.resolve("anthropic", Some("claude-sonnet-4-5")).unwrap();
+    let claude = reg.resolve("anthropic", Some("claude-sonnet-5-5")).unwrap();
     let settings = Settings {
-        worker_model: Some("claude-3-5-haiku-latest".to_string()),
+        worker_model: Some("claude-haiku-5-5".to_string()),
         lead_turns: Some(1),
         ..Default::default()
     };
@@ -3670,7 +3707,7 @@ async fn reload_preserves_explicit_api_key_for_same_provider_worker() {
     let mut lw = session.lead_worker.lock().unwrap();
     assert_eq!(
         lw.worker_model().map(|m| m.id.as_str()),
-        Some("claude-3-5-haiku-latest"),
+        Some("claude-haiku-5-5"),
         "reload must keep same-provider worker model active"
     );
     lw.current_turn_in_prompt = 1;
@@ -3713,7 +3750,7 @@ async fn reload_and_init_resolve_worker_api_key_from_models_json() {
     std::fs::write(agent_dir.join("settings.json"), settings_json.to_string()).unwrap();
 
     let reg = crate::models_config::ModelRegistry::builtin_only();
-    let claude = reg.resolve("anthropic", Some("claude-sonnet-4-5")).unwrap();
+    let claude = reg.resolve("anthropic", Some("claude-sonnet-5-5")).unwrap();
     let settings = Settings {
         worker_model: Some("custom-worker-gw/worker-fast".to_string()),
         lead_turns: Some(1),
@@ -4094,7 +4131,7 @@ async fn cycle_model_fails_closed_and_resolves_discovered_models_alongside_worke
     std::fs::write(
         agent_dir.join("settings.json"),
         serde_json::json!({
-            "workerModel": "claude-3-5-haiku-latest",
+            "workerModel": "claude-haiku-5-5",
             "leadTurns": 1
         })
         .to_string(),
@@ -4106,7 +4143,7 @@ async fn cycle_model_fails_closed_and_resolves_discovered_models_alongside_worke
         Arc::new(FauxProvider::new()),
         SessionManager::in_memory(dir.path()),
         Settings {
-            worker_model: Some("claude-3-5-haiku-latest".to_string()),
+            worker_model: Some("claude-haiku-5-5".to_string()),
             lead_turns: Some(1),
             ..Default::default()
         },
@@ -4119,7 +4156,7 @@ async fn cycle_model_fails_closed_and_resolves_discovered_models_alongside_worke
             .unwrap()
             .worker_model()
             .map(|m| m.id.as_str()),
-        Some("claude-3-5-haiku-latest"),
+        Some("claude-haiku-5-5"),
         "corrupt discovered-models.json must not disable built-in worker_model on startup"
     );
     session.reload().unwrap();
@@ -4130,7 +4167,7 @@ async fn cycle_model_fails_closed_and_resolves_discovered_models_alongside_worke
             .unwrap()
             .worker_model()
             .map(|m| m.id.as_str()),
-        Some("claude-3-5-haiku-latest"),
+        Some("claude-haiku-5-5"),
         "corrupt discovered-models.json must not fail reload()"
     );
     assert!(
@@ -4293,25 +4330,25 @@ fn i10_1_set_model_and_reload_clear_subagent_api_key_cache_meta() {
         Settings::default(),
         false,
     );
-    mehh_ai::lock_recover(&session.subagent_api_key_cache)
-        .insert("openai".to_string(), Some("k".to_string()));
-    mehh_ai::lock_recover(&session.subagent_api_key_cache_meta)
-        .insert("openai".to_string(), (std::time::Instant::now(), None));
+    mehh_ai::lock_recover(&session.subagent_api_key_cache).insert(
+        "openai".to_string(),
+        crate::subagent::CachedApiKey::from_static(Some("k".to_string())),
+    );
 
     session.reload().unwrap();
     assert!(
-        mehh_ai::lock_recover(&session.subagent_api_key_cache_meta).is_empty(),
-        "reload() must also clear subagent_api_key_cache_meta"
+        mehh_ai::lock_recover(&session.subagent_api_key_cache).is_empty(),
+        "reload() must also clear subagent_api_key_cache"
     );
 
-    mehh_ai::lock_recover(&session.subagent_api_key_cache)
-        .insert("anthropic".to_string(), Some("k2".to_string()));
-    mehh_ai::lock_recover(&session.subagent_api_key_cache_meta)
-        .insert("anthropic".to_string(), (std::time::Instant::now(), None));
+    mehh_ai::lock_recover(&session.subagent_api_key_cache).insert(
+        "anthropic".to_string(),
+        crate::subagent::CachedApiKey::from_static(Some("k2".to_string())),
+    );
     session.set_model(faux_model(), Arc::new(FauxProvider::new()));
     assert!(
-        mehh_ai::lock_recover(&session.subagent_api_key_cache_meta).is_empty(),
-        "set_model() must also clear subagent_api_key_cache_meta"
+        mehh_ai::lock_recover(&session.subagent_api_key_cache).is_empty(),
+        "set_model() must also clear subagent_api_key_cache"
     );
 }
 
@@ -4404,8 +4441,8 @@ async fn wave4a_ensure_api_key_clears_stale_keys_when_credentials_disappear() {
     .unwrap();
 
     let reg = crate::models_config::ModelRegistry::builtin_only();
-    let claude = reg.resolve("anthropic", Some("claude-sonnet-4-5")).unwrap();
-    let gpt4o = reg.resolve("openai", Some("gpt-4o")).unwrap();
+    let claude = reg.resolve("anthropic", Some("claude-sonnet-5-5")).unwrap();
+    let gpt4o = reg.resolve("openai", Some("gpt-4.1")).unwrap();
 
     let mut session = AgentSession::new_with_trust(
         dir.path().to_path_buf(),
@@ -4427,8 +4464,10 @@ async fn wave4a_ensure_api_key_clears_stale_keys_when_credentials_disappear() {
         session.lead_worker.lock().unwrap().worker_api_key.as_deref(),
         Some("sk-openai-temp")
     );
-    mehh_ai::lock_recover(&session.subagent_api_key_cache)
-        .insert("anthropic".to_string(), Some("sk-ant-temp".to_string()));
+    mehh_ai::lock_recover(&session.subagent_api_key_cache).insert(
+        "anthropic".to_string(),
+        crate::subagent::CachedApiKey::from_static(Some("sk-ant-temp".to_string())),
+    );
 
     crate::auth::remove_credential("anthropic", Some(&auth_file)).unwrap();
     crate::auth::remove_credential("openai", Some(&auth_file)).unwrap();
@@ -4683,5 +4722,560 @@ async fn wave4a_on_session_switched_clears_session_permission_rules() {
     assert!(
         session.inspection_manager.try_snapshot_session_rules().is_empty(),
         "switching sessions must clear session-scoped permission rules"
+    );
+}
+
+#[tokio::test]
+async fn session_sandbox_overrides_do_not_leak_across_switch_and_reload_never_loosens() {
+    let _env_lock = crate::ENV_MUTEX.lock().await;
+    let dir = crate::TempTestDir::new("session_sb_overrides");
+    let _home = crate::HomeGuard::enter(dir.path(), &_env_lock);
+
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(ws.join(".mehh")).unwrap();
+    std::fs::write(
+        ws.join(".mehh").join("settings.json"),
+        r#"{"sandbox":{"policy":"workspace-write","network":"off","strict":false}}"#,
+    )
+    .unwrap();
+
+    let mut session = AgentSession::new_with_trust(
+        ws.clone(),
+        faux_model(),
+        Arc::new(FauxProvider::new()),
+        SessionManager::in_memory(&ws),
+        crate::settings::SettingsManager::try_load_with_trust(&ws, true).unwrap(),
+        true,
+    );
+
+    // 1. CLI --sandbox read-only + session full-access must not mutate settings or wipe CLI on switch.
+    session.set_cli_sandbox_overrides(crate::agent_session::CliSandboxOverrides {
+        policy: Some(mehh_sandbox::SandboxPolicy::ReadOnly),
+        network: Some(mehh_sandbox::NetworkMode::Allowlist),
+        allowed_domains: vec!["crates.io".to_string()],
+        strict: None,
+    });
+    session
+        .set_session_sandbox_policy(mehh_sandbox::SandboxPolicy::DangerFullAccess)
+        .unwrap();
+    session
+        .set_session_sandbox_network(mehh_sandbox::NetworkMode::Off)
+        .unwrap();
+    assert_eq!(
+        session.sandbox_config_snapshot().policy,
+        mehh_sandbox::SandboxPolicy::DangerFullAccess
+    );
+    assert_eq!(
+        session.sandbox_config_snapshot().network,
+        mehh_sandbox::NetworkMode::Off,
+        "explicit session network=off must suppress CLI allow-domain auto-promotion"
+    );
+
+    session.on_session_switched();
+    assert_eq!(
+        session.sandbox_config_snapshot().policy,
+        mehh_sandbox::SandboxPolicy::ReadOnly
+    );
+    assert_eq!(
+        session.sandbox_config_snapshot().network,
+        mehh_sandbox::NetworkMode::Allowlist
+    );
+
+    // 2. Without CLI overrides: stricter session policy/network/strict survives reload() over looser disk.
+    session.set_cli_sandbox_overrides(crate::agent_session::CliSandboxOverrides::default());
+    session
+        .set_session_sandbox_policy(mehh_sandbox::SandboxPolicy::ReadOnly)
+        .unwrap();
+    session.set_session_sandbox_strict(true);
+    session.reload().unwrap();
+    assert_eq!(
+        session.sandbox_config_snapshot().policy,
+        mehh_sandbox::SandboxPolicy::ReadOnly
+    );
+    assert!(session.sandbox_config_snapshot().strict);
+
+    // 3. Looser session override is tightened when disk settings tighten.
+    session
+        .set_session_sandbox_policy(mehh_sandbox::SandboxPolicy::DangerFullAccess)
+        .unwrap();
+    std::fs::write(
+        ws.join(".mehh").join("settings.json"),
+        r#"{"sandbox":{"policy":"read-only","network":"off","strict":true}}"#,
+    )
+    .unwrap();
+    session.reload().unwrap();
+    assert_eq!(
+        session.sandbox_config_snapshot().policy,
+        mehh_sandbox::SandboxPolicy::ReadOnly
+    );
+    assert!(session.sandbox_config_snapshot().strict);
+}
+
+#[tokio::test]
+async fn unit3_review_fixes_session_web_guard_ratchet_no_approve_and_wildcard_deny() {
+    let _env_lock = crate::ENV_MUTEX.lock().await;
+    let dir = crate::TempTestDir::new("u3_session");
+    let _home = crate::HomeGuard::enter(dir.path(), &_env_lock);
+
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(dir.path().join(".mehh").join("agent")).unwrap();
+    std::fs::write(
+        dir.path().join(".mehh").join("agent").join("settings.json"),
+        r#"{"sandbox":{"policy":"workspace-write","network":"allowlist","allowedDomains":["*.github.com"],"redactSecrets":true,"auditLog":true}}"#,
+    )
+    .unwrap();
+    std::fs::create_dir_all(ws.join(".mehh")).unwrap();
+    std::fs::write(
+        ws.join(".mehh").join("settings.json"),
+        r#"{"permissionMode":"auto","sandbox":{"policy":"workspace-write","network":"allowlist","allowedDomains":["*.github.com"],"redactSecrets":true,"auditLog":true}}"#,
+    )
+    .unwrap();
+
+    // 1. no_approve prevents disk Auto mode and clears domains/roots on reload.
+    let mut session = AgentSession::new_with_trust(
+        ws.clone(),
+        faux_model(),
+        Arc::new(FauxProvider::new()),
+        SessionManager::in_memory(&ws),
+        crate::settings::SettingsManager::try_load_with_trust(&ws, true).unwrap(),
+        true,
+    );
+    session.set_cli_session_overrides(crate::agent_session::CliSessionOverrides {
+        no_approve: true,
+        ..Default::default()
+    });
+    session.reload().unwrap();
+    assert_eq!(
+        session.inspection_manager.mode_sync(),
+        crate::tool_inspection::PermissionMode::Chat,
+        "no_approve must clamp Auto from disk to Chat on reload"
+    );
+    assert_eq!(
+        session.sandbox_config_snapshot().policy,
+        mehh_sandbox::SandboxPolicy::ReadOnly,
+        "no_approve must clamp policy on reload"
+    );
+
+    // 2. Denying an exact host or narrower subdomain wildcard under a broader wildcard
+    // succeeds via denied_domains while preserving sibling hosts on the wildcard.
+    session.cli_session_overrides.no_approve = false;
+    session.reload().unwrap();
+    session.allow_session_domain("api.github.com").unwrap();
+    assert!(
+        session.deny_session_domain("api.github.com").unwrap(),
+        "denying api.github.com under *.github.com wildcard must succeed"
+    );
+    assert!(
+        session.deny_session_domain("*.api.github.com").unwrap(),
+        "denying narrower wildcard under *.github.com wildcard must succeed"
+    );
+    let denied_sb = session.sandbox_config_snapshot();
+    assert!(
+        denied_sb
+            .denied_domains
+            .iter()
+            .any(|d| d.eq_ignore_ascii_case("api.github.com")),
+        "expected api.github.com in denied_domains: {:?}",
+        denied_sb.denied_domains
+    );
+    assert!(
+        session
+            .inspection_manager
+            .check_url_not_denied("https://gist.github.com/")
+            .await
+            .is_ok(),
+        "sibling host under *.github.com must stay allowed"
+    );
+
+    // 3. Live sandbox web guard enforces allowlist, denied_domains & network=off on check_url_not_denied, web_search & missing-url web_fetch.
+    assert!(session
+        .inspection_manager
+        .check_url_not_denied("https://api.github.com/repos")
+        .await
+        .is_err());
+    assert!(session
+        .inspection_manager
+        .check_url_not_denied("https://evil.example/")
+        .await
+        .is_err());
+    let missing_fetch_ctx = crate::tool_inspection::ToolInspectionContext {
+        tool_call_id: "wf-missing".to_string(),
+        tool_name: "web_fetch".to_string(),
+        args: serde_json::Map::new(),
+        is_read_only: Some(true),
+        cwd: ws.clone(),
+        origin: None,
+    };
+    let wf_missing_res = session.inspection_manager.inspect(&missing_fetch_ctx).await;
+    assert!(
+        matches!(
+            wf_missing_res,
+            crate::tool_inspection::InspectionVerdict::Deny { ref reason }
+                if reason.contains("valid URL")
+        ),
+        "web_fetch with missing url must emit web_fetch-specific error, got: {wf_missing_res:?}"
+    );
+
+    // 4. Reload ratchet preserves redactSecrets/auditLog/allowedDomains across later /sandbox calls
+    // and keeps tightened subdirectory writableRoots.
+    let sub_root = ws.join("extra").join("sub");
+    std::fs::create_dir_all(&sub_root).unwrap();
+    std::fs::write(
+        dir.path().join(".mehh").join("agent").join("settings.json"),
+        serde_json::json!({
+            "sandbox": {
+                "policy": "workspace-write",
+                "network": "allowlist",
+                "allowedDomains": ["*.github.com"],
+                "writableRoots": [ws.join("extra")],
+                "redactSecrets": true,
+                "auditLog": true
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(ws.join(".mehh").join("settings.json"), "{}").unwrap();
+    let mut ratchet_session = AgentSession::new_with_trust(
+        ws.clone(),
+        faux_model(),
+        Arc::new(FauxProvider::new()),
+        SessionManager::in_memory(&ws),
+        crate::settings::SettingsManager::try_load_with_trust(&ws, true).unwrap(),
+        true,
+    );
+
+    std::fs::write(
+        dir.path().join(".mehh").join("agent").join("settings.json"),
+        serde_json::json!({
+            "sandbox": {
+                "policy": "workspace-write",
+                "network": "allowlist",
+                "allowedDomains": ["*.github.com", "evil.example"],
+                "writableRoots": [&sub_root],
+                "redactSecrets": false,
+                "auditLog": false
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    ratchet_session.reload().unwrap();
+    ratchet_session.set_session_sandbox_strict(true);
+    let after = ratchet_session.sandbox_config_snapshot();
+    assert!(after.redact_secrets, "reload ratchet must survive /sandbox strict");
+    assert!(after.audit_log, "reload ratchet must survive /sandbox strict");
+    assert!(
+        !after.allowed_domains.iter().any(|d| d == "evil.example"),
+        "reload domain ratchet must survive /sandbox strict: {:?}",
+        after.allowed_domains
+    );
+    assert!(
+        after
+            .extra_writable_roots
+            .iter()
+            .any(|r| r.ends_with("sub")),
+        "reload must keep tightened subdirectory writable root: {:?}",
+        after.extra_writable_roots
+    );
+
+    // 5. Relaxing disk settings from implicit default Off keeps web_search/web_fetch allowed.
+    std::fs::write(dir.path().join(".mehh").join("agent").join("settings.json"), "{}").unwrap();
+    let mut implicit_session = AgentSession::new_with_trust(
+        ws.clone(),
+        faux_model(),
+        Arc::new(FauxProvider::new()),
+        SessionManager::in_memory(&ws),
+        crate::settings::Settings::default(),
+        true,
+    );
+    std::fs::write(
+        ws.join(".mehh").join("settings.json"),
+        r#"{"sandbox":{"network":"allowlist","allowedDomains":["crates.io"]}}"#,
+    )
+    .unwrap();
+    implicit_session.reload().unwrap();
+    assert_eq!(
+        implicit_session.sandbox_config_snapshot().network,
+        mehh_sandbox::NetworkMode::Off
+    );
+    let ws_ctx = crate::tool_inspection::ToolInspectionContext {
+        tool_call_id: "ws-1".to_string(),
+        tool_name: "web_search".to_string(),
+        args: serde_json::Map::new(),
+        is_read_only: Some(true),
+        cwd: ws.clone(),
+        origin: None,
+    };
+    assert!(
+        !matches!(
+            implicit_session.inspection_manager.inspect(&ws_ctx).await,
+            crate::tool_inspection::InspectionVerdict::Deny { ref reason }
+                if reason.contains("sandbox network=off")
+        ),
+        "relaxing disk network from implicit default Off must not break web_search"
+    );
+    assert!(
+        implicit_session
+            .inspection_manager
+            .check_url_not_denied("https://docs.rs/")
+            .await
+            .is_ok(),
+        "relaxing disk network from implicit default Off must not break web_fetch"
+    );
+
+    // 6. Reload ratchet handles cross-mode relaxations (Allowlist -> Full, WorkspaceWrite -> DangerFullAccess),
+    // survives on_session_switched(), and ignores ephemeral /sandbox deny.
+    std::fs::write(
+        dir.path().join(".mehh").join("agent").join("settings.json"),
+        serde_json::json!({
+            "sandbox": {
+                "policy": "workspace-write",
+                "network": "allowlist",
+                "allowedDomains": ["api.github.com"]
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(ws.join(".mehh").join("settings.json"), "{}").unwrap();
+    let mut cross_session = AgentSession::new_with_trust(
+        ws.clone(),
+        faux_model(),
+        Arc::new(FauxProvider::new()),
+        SessionManager::in_memory(&ws),
+        crate::settings::SettingsManager::try_load_with_trust(&ws, true).unwrap(),
+        true,
+    );
+    cross_session.set_cli_sandbox_overrides(crate::agent_session::CliSandboxOverrides {
+        allowed_domains: vec!["crates.io".to_string()],
+        ..Default::default()
+    });
+    // Ephemeral deny must only affect active session, never persistent CLI/reload ratchet.
+    assert!(cross_session.deny_session_domain("api.github.com").unwrap());
+
+    std::fs::write(
+        dir.path().join(".mehh").join("agent").join("settings.json"),
+        serde_json::json!({
+            "sandbox": {
+                "policy": "danger-full-access",
+                "network": "full",
+                "allowedDomains": ["api.github.com", "evil.example"],
+                "writableRoots": [ws.join("extra")]
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    cross_session.reload().unwrap();
+    let after_cross = cross_session.sandbox_config_snapshot();
+    assert_eq!(after_cross.policy, mehh_sandbox::SandboxPolicy::WorkspaceWrite);
+    assert_eq!(after_cross.network, mehh_sandbox::NetworkMode::Allowlist);
+    assert!(
+        !after_cross.allowed_domains.iter().any(|d| d == "evil.example"),
+        "Allowlist -> Full reload must still block unratcheted domains: {:?}",
+        after_cross.allowed_domains
+    );
+    assert!(
+        after_cross.extra_writable_roots.is_empty(),
+        "WorkspaceWrite -> DangerFullAccess reload must still block new writable roots: {:?}",
+        after_cross.extra_writable_roots
+    );
+    assert!(
+        !after_cross.allowed_domains.iter().any(|d| d == "api.github.com"),
+        "active session must retain ephemeral deny"
+    );
+
+    // After session switch, reload ratchet stays active while ephemeral deny clears.
+    cross_session.on_session_switched();
+    let switched_sb = cross_session.sandbox_config_snapshot();
+    assert_eq!(switched_sb.policy, mehh_sandbox::SandboxPolicy::WorkspaceWrite);
+    assert_eq!(switched_sb.network, mehh_sandbox::NetworkMode::Allowlist);
+    assert!(
+        switched_sb.allowed_domains.iter().any(|d| d == "api.github.com"),
+        "ephemeral /sandbox deny must NOT leak past on_session_switched() via reload ratchet: {:?}",
+        switched_sb.allowed_domains
+    );
+    assert!(
+        !switched_sb.allowed_domains.iter().any(|d| d == "evil.example"),
+        "reload ratchet must survive on_session_switched(): {:?}",
+        switched_sb.allowed_domains
+    );
+
+    // 7. no_approve blocks relaxation setters and set_cli_session_overrides applies immediately.
+    cross_session.set_cli_session_overrides(crate::agent_session::CliSessionOverrides {
+        no_approve: true,
+        ..Default::default()
+    });
+    assert_eq!(
+        cross_session.sandbox_config_snapshot().policy,
+        mehh_sandbox::SandboxPolicy::ReadOnly
+    );
+    assert!(cross_session
+        .set_session_sandbox_policy(mehh_sandbox::SandboxPolicy::WorkspaceWrite)
+        .is_err());
+    assert!(cross_session.allow_session_domain("docs.rs").is_err());
+}
+
+#[test]
+fn part3_active_cancel_guard_gen_and_session_switch_lead_worker_reset() {
+    let dir = crate::TempTestDir::new("part3_session_guards");
+    let mut session = AgentSession::new_with_trust(
+        dir.path().to_path_buf(),
+        faux_model(),
+        Arc::new(FauxProvider::new()),
+        SessionManager::in_memory(dir.path()),
+        Settings::default(),
+        true,
+    );
+
+    // 1. Old ActiveCancelGuard drop/disarm never clears newer generation's token.
+    let (_t1, g1) = ActiveCancelGuard::install_fresh(
+        session.active_cancel.clone(),
+        session.active_cancel_gen.clone(),
+    );
+    let (_t2, mut g2) = ActiveCancelGuard::install_fresh(
+        session.active_cancel.clone(),
+        session.active_cancel_gen.clone(),
+    );
+    drop(g1);
+    assert!(
+        mehh_ai::lock_recover(&session.active_cancel).is_some(),
+        "dropping older ActiveCancelGuard must NOT clear newer token"
+    );
+    g2.disarm_and_clear();
+    assert!(mehh_ai::lock_recover(&session.active_cancel).is_none());
+
+    // 2. on_session_switched resets lead_worker prompt turn counters.
+    {
+        let mut lw = mehh_ai::lock_recover(&session.lead_worker);
+        lw.current_turn_in_prompt = 5;
+        lw.escalation_count = 3;
+        lw.locked_to_lead = true;
+    }
+    session.on_session_switched();
+    {
+        let lw = mehh_ai::lock_recover(&session.lead_worker);
+        assert_eq!(lw.current_turn_in_prompt, 0);
+        assert_eq!(lw.escalation_count, 0);
+        assert!(!lw.locked_to_lead);
+    }
+
+    // 3. network_auto_promoted_by_session reverts to Off cleanly even when CLI domain exists.
+    session.set_cli_sandbox_overrides(CliSandboxOverrides {
+        allowed_domains: vec!["cli.example.com".to_string()],
+        ..Default::default()
+    });
+    session
+        .set_session_sandbox_network(mehh_sandbox::NetworkMode::Off)
+        .unwrap();
+    session.allow_session_domain("extra.example.com").unwrap();
+    assert_eq!(
+        session.sandbox_config_snapshot().network,
+        mehh_sandbox::NetworkMode::Allowlist
+    );
+    assert!(session.deny_session_domain("extra.example.com").unwrap());
+    assert_eq!(
+        session.sandbox_config_snapshot().network,
+        mehh_sandbox::NetworkMode::Off,
+        "denying last session-allowed domain must revert session network=off promotion even when CLI domains remain"
+    );
+}
+
+#[tokio::test]
+async fn default_sandbox_allows_web_search_until_explicit_network_off() {
+    let dir = crate::TempTestDir::new("default_sandbox_web_search");
+    let mut session = AgentSession::new_with_trust(
+        dir.path().to_path_buf(),
+        faux_model(),
+        Arc::new(FauxProvider::new()),
+        SessionManager::in_memory(dir.path()),
+        Settings::default(),
+        true,
+    );
+
+    let ws_tool = session
+        .tools()
+        .iter()
+        .find(|t| t.name() == "web_search")
+        .expect("web_search tool present")
+        .clone();
+
+    // Missing query should fail validation, NOT be blocked by sandbox network=off when default.
+    let err_default = ws_tool
+        .execute(
+            "ws-default",
+            serde_json::Map::new(),
+            tokio_util::sync::CancellationToken::new(),
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        err_default.contains("Missing required 'query' parameter"),
+        "default trusted WorkspaceWrite+NetworkOff must not block web_search: {err_default}"
+    );
+    assert!(
+        session
+            .inspection_manager
+            .check_url_not_denied("https://duckduckgo.com/")
+            .await
+            .is_ok(),
+        "default trusted session must allow host web_fetch/web_search URLs"
+    );
+
+    // Explicit `/sandbox network off` must block both web_search and web_fetch URL checks.
+    session
+        .set_session_sandbox_network(mehh_sandbox::NetworkMode::Off)
+        .unwrap();
+    let err_explicit_off = ws_tool
+        .execute(
+            "ws-off",
+            serde_json::Map::new(),
+            tokio_util::sync::CancellationToken::new(),
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        err_explicit_off.contains("network=off"),
+        "explicit /sandbox network off must block web_search: {err_explicit_off}"
+    );
+    assert!(
+        session
+            .inspection_manager
+            .check_url_not_denied("https://duckduckgo.com/")
+            .await
+            .is_err(),
+        "explicit /sandbox network off must block web URLs"
+    );
+
+    // Untrusted workspace must also block web_search with network=off.
+    let untrusted = AgentSession::new_with_trust(
+        dir.path().to_path_buf(),
+        faux_model(),
+        Arc::new(FauxProvider::new()),
+        SessionManager::in_memory(dir.path()),
+        Settings::default(),
+        false,
+    );
+    let untrusted_ws = untrusted
+        .tools()
+        .iter()
+        .find(|t| t.name() == "web_search")
+        .expect("web_search tool present")
+        .clone();
+    let err_untrusted = untrusted_ws
+        .execute(
+            "ws-untrusted",
+            serde_json::Map::new(),
+            tokio_util::sync::CancellationToken::new(),
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        err_untrusted.contains("network=off"),
+        "untrusted session must block web_search with network=off: {err_untrusted}"
     );
 }

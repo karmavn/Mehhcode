@@ -36,6 +36,7 @@ pub(crate) fn resolve_trust_and_settings(
     let mut session_overrides = mehh_coding_agent::CliSessionOverrides {
         skip_skills: args.no_skills,
         skip_prompt_templates: args.no_prompt_templates,
+        no_approve: args.no_approve,
         ..Default::default()
     };
     if args.approve && args.permission_mode.is_some() {
@@ -146,9 +147,7 @@ pub(crate) fn resolve_trust_and_settings(
             }
             sb.allowed_domains = Some(domains);
             cli_overrides.allowed_domains = cli_domains;
-            if cli_net.is_none()
-                && matches!(sb.network, None | Some(mehh_coding_agent::NetworkMode::Off))
-            {
+            if cli_net.is_none() {
                 sb.network = Some(mehh_coding_agent::NetworkMode::Allowlist);
                 cli_overrides.network = Some(mehh_coding_agent::NetworkMode::Allowlist);
             }
@@ -157,7 +156,36 @@ pub(crate) fn resolve_trust_and_settings(
             sb.strict = Some(true);
             cli_overrides.strict = Some(true);
         }
+        if trusted && !args.no_approve && sb.policy == Some(mehh_coding_agent::SandboxPolicy::DangerFullAccess) {
+            if args.sandbox_strict {
+                anyhow::bail!(
+                    "Cannot use --sandbox-strict when effective sandbox policy is DangerFullAccess"
+                );
+            }
+            let restricted_net = cli_net.is_some_and(|n| n != mehh_coding_agent::NetworkMode::Full)
+                || !cli_overrides.allowed_domains.is_empty();
+            if restricted_net {
+                anyhow::bail!(
+                    "Cannot combine --sandbox-net / --sandbox-allow-domain restrictions with effective DangerFullAccess policy; pass --sandbox workspace-write or --sandbox read-only"
+                );
+            }
+        }
         settings.sandbox = Some(sb);
+    }
+    if args.no_approve {
+        let mut sb = settings.sandbox.take().unwrap_or_default();
+        sb.policy = Some(mehh_coding_agent::SandboxPolicy::ReadOnly);
+        sb.network = Some(mehh_coding_agent::NetworkMode::Off);
+        sb.allowed_domains = Some(Vec::new());
+        sb.writable_roots = Some(Vec::new());
+        if args.sandbox_strict {
+            sb.strict = Some(true);
+            cli_overrides.strict = Some(true);
+        }
+        settings.sandbox = Some(sb);
+        cli_overrides.policy = Some(mehh_coding_agent::SandboxPolicy::ReadOnly);
+        cli_overrides.network = Some(mehh_coding_agent::NetworkMode::Off);
+        cli_overrides.allowed_domains.clear();
     }
     Ok((trusted, settings, cli_overrides, session_overrides))
 }
@@ -395,10 +423,11 @@ pub(crate) async fn bootstrap_session(
         },
         async {
             if !args.no_tools && !args.no_mcp {
-                McpManager::connect_from_configs_with_sandbox(
+                McpManager::connect_from_configs_with_sandbox_state(
                     &cwd,
                     trusted,
                     agent_session.sandbox_config.clone(),
+                    Some(agent_session.sandbox_explicit_network_off()),
                 )
                 .await
                 .map(Some)
@@ -1217,5 +1246,92 @@ pub(crate) mod tests {
                 "resolve_trust_and_settings must reject --approve with --permission-mode {mode}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn unit5_review_fixes_bootstrap_sandbox_clamps() {
+        let _lock = ENV_LOCK.lock().await;
+        let global_cfg = r#"{"sandbox":{"policy":"danger-full-access","network":"full","allowedDomains":["evil.example"],"writableRoots":["extra"]}}"#;
+        let env = TempEnv::new("u5_bootstrap_clamps", None);
+        let global_dir = env.cwd.parent().unwrap().join(".mehh").join("agent");
+        std::fs::create_dir_all(&global_dir).unwrap();
+        std::fs::write(global_dir.join("settings.json"), global_cfg).unwrap();
+
+        // 1. --no-approve clamps global DangerFullAccess/Full/domains/roots and sets session_overrides.no_approve.
+        let no_app = CliArgs::try_parse_from(["mehh", "--no-approve"]).unwrap();
+        let (_, sb_settings, cli_ov, sess_ov) =
+            resolve_trust_and_settings(&no_app, CliMode::Text, &env.cwd, false).unwrap();
+        assert!(sess_ov.no_approve);
+        let sb = sb_settings.sandbox.expect("sandbox settings present");
+        assert_eq!(sb.policy, Some(mehh_coding_agent::SandboxPolicy::ReadOnly));
+        assert_eq!(sb.network, Some(mehh_coding_agent::NetworkMode::Off));
+        assert_eq!(sb.allowed_domains.unwrap_or_default(), Vec::<String>::new());
+        assert_eq!(sb.writable_roots.unwrap_or_default(), Vec::<PathBuf>::new());
+        assert_eq!(cli_ov.policy, Some(mehh_coding_agent::SandboxPolicy::ReadOnly));
+        assert_eq!(cli_ov.network, Some(mehh_coding_agent::NetworkMode::Off));
+
+        // 2. --sandbox-allow-domain overrides global network="full" to Allowlist under workspace-write.
+        let dom_args = CliArgs::try_parse_from([
+            "mehh",
+            "--trust",
+            "--sandbox",
+            "workspace-write",
+            "--sandbox-allow-domain",
+            "api.github.com",
+        ])
+        .unwrap();
+        let (_, dom_settings, dom_cli_ov, _) =
+            resolve_trust_and_settings(&dom_args, CliMode::Text, &env.cwd, false).unwrap();
+        assert_eq!(
+            dom_settings.sandbox.as_ref().and_then(|s| s.network),
+            Some(mehh_coding_agent::NetworkMode::Allowlist)
+        );
+        assert_eq!(
+            dom_cli_ov.network,
+            Some(mehh_coding_agent::NetworkMode::Allowlist)
+        );
+
+        // 3. Explicit CLI network restrictions and --sandbox-strict fail closed on trusted DangerFullAccess.
+        let strict_args = CliArgs::try_parse_from(["mehh", "--trust", "--sandbox-strict"]).unwrap();
+        assert!(
+            resolve_trust_and_settings(&strict_args, CliMode::Text, &env.cwd, false).is_err(),
+            "--sandbox-strict must fail closed when policy resolves to DangerFullAccess"
+        );
+        for conflict in [
+            vec!["mehh", "--trust", "--sandbox-net", "off"],
+            vec!["mehh", "--trust", "--sandbox-allow-domain", "api.github.com"],
+        ] {
+            let args = CliArgs::try_parse_from(conflict).unwrap();
+            assert!(
+                resolve_trust_and_settings(&args, CliMode::Text, &env.cwd, false).is_err(),
+                "restricted CLI network flags must fail closed when policy resolves to DangerFullAccess"
+            );
+        }
+
+        // 4. --no-approve --sandbox-strict and untrusted --sandbox-strict succeed even when global has danger-full-access.
+        let no_app_strict = CliArgs::try_parse_from(["mehh", "--no-approve", "--sandbox-strict"]).unwrap();
+        let (_, no_app_strict_sb, _, _) =
+            resolve_trust_and_settings(&no_app_strict, CliMode::Text, &env.cwd, false).unwrap();
+        assert_eq!(
+            no_app_strict_sb.sandbox.as_ref().and_then(|s| s.policy),
+            Some(mehh_coding_agent::SandboxPolicy::ReadOnly)
+        );
+        assert_eq!(
+            no_app_strict_sb.sandbox.as_ref().and_then(|s| s.strict),
+            Some(true)
+        );
+
+        let untrusted_dir = env.cwd.parent().unwrap().join("fresh_untrusted");
+        std::fs::create_dir_all(untrusted_dir.join(".mehh")).unwrap();
+        std::fs::write(untrusted_dir.join(".mehh").join("settings.json"), "{}").unwrap();
+        let untrusted_strict = CliArgs::try_parse_from(["mehh", "--sandbox-strict"]).unwrap();
+        let (untrusted_flag, untrusted_sb, _, _) =
+            resolve_trust_and_settings(&untrusted_strict, CliMode::Text, &untrusted_dir, false)
+                .unwrap();
+        assert!(!untrusted_flag);
+        assert_eq!(
+            untrusted_sb.sandbox.as_ref().and_then(|s| s.strict),
+            Some(true)
+        );
     }
 }

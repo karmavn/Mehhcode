@@ -46,6 +46,7 @@ pub struct SandboxViolation {
 }
 
 const STATUS_COMMITMENT_LIMIT: i32 = 0xC000_012D_u32 as i32;
+pub const STATUS_ACCESS_DENIED: i32 = 0xC000_0022_u32 as i32;
 pub const STATUS_DLL_INIT_FAILED: i32 = 0xC000_0142_u32 as i32;
 const SYSCALL_MARKERS: &[&str] = &["bad system call", "sigsys"];
 const PROCESS_LIMIT_MARKERS: &[&str] = &[
@@ -69,6 +70,10 @@ const PRIVILEGE_MARKERS: &[&str] = &[
     "unauthorizedaccessexception",
     "0x80070005",
     "privilege is not held",
+    "bwrap: setting up uid map",
+    "setting up uid map",
+    "creating new namespace",
+    "user namespace",
 ];
 const FILESYSTEM_MARKERS: &[&str] = &[
     "permission denied",
@@ -95,7 +100,7 @@ pub fn classify_violation(
     blocked_network: &[BlockedNetworkAttempt],
 ) -> Option<SandboxViolation> {
     let hosts = collect_unique_hosts(blocked_network);
-    if !hosts.is_empty() && exit_code != Some(0) {
+    if !hosts.is_empty() {
         let first = &hosts[0];
         let first_is_ip = first.parse::<std::net::IpAddr>().is_ok();
         let ssrf_blocked = blocked_network.iter().any(|a| {
@@ -131,7 +136,8 @@ pub fn classify_violation(
     }
 
     let output_lower = output.to_ascii_lowercase();
-    if exit_code == Some(159) || SYSCALL_MARKERS.iter().any(|m| output_lower.contains(m)) {
+    let sigsys_exit = if cfg!(target_os = "macos") { 140 } else { 159 };
+    if exit_code == Some(sigsys_exit) || SYSCALL_MARKERS.iter().any(|m| output_lower.contains(m)) {
         return Some(SandboxViolation {
             kind: ViolationKind::SyscallBlocked,
             summary: "Command terminated due to a disallowed system call.".to_string(),
@@ -163,6 +169,24 @@ pub fn classify_violation(
             blocked_hosts: hosts,
             remediation_hint:
                 "Run `/sandbox allow <domain>` or `/sandbox net full` if network access is intended."
+                    .to_string(),
+        });
+    }
+
+    if exit_code == Some(STATUS_DLL_INIT_FAILED) || exit_code == Some(STATUS_ACCESS_DENIED) {
+        let code_name = if exit_code == Some(STATUS_DLL_INIT_FAILED) {
+            "STATUS_DLL_INIT_FAILED (0xC0000142)"
+        } else {
+            "STATUS_ACCESS_DENIED (0xC0000022)"
+        };
+        return Some(SandboxViolation {
+            kind: ViolationKind::PrivilegeDenied,
+            summary: format!(
+                "Command failed Windows sandbox token/desktop initialization ({code_name})."
+            ),
+            blocked_hosts: Vec::new(),
+            remediation_hint:
+                "Inspect `/sandbox status`; verify WindowStation/Desktop permissions or run with `/sandbox policy workspace_write`."
                     .to_string(),
         });
     }

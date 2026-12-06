@@ -33,7 +33,8 @@ pub use agent_session::*;
 pub use audit::*;
 pub use auth::*;
 #[cfg(unix)]
-pub use mehh_sandbox::{run_linux_uds_bridge, SANDBOX_BRIDGE_FLAG};
+pub use mehh_sandbox::run_linux_uds_bridge;
+pub use mehh_sandbox::{register_sandbox_bridge_exe, SANDBOX_BRIDGE_FLAG};
 pub use mehh_sandbox::{
     normalize_domain_pattern, probe_status_for_config, probe_status_for_sandbox_config,
     BlockedNetworkAttempt, NetworkMode, SandboxConfig, SandboxPolicy, SandboxStatus,
@@ -85,12 +86,12 @@ pub(crate) fn user_home_dir() -> Option<std::path::PathBuf> {
         if let (Some(drive), Some(homepath)) =
             (std::env::var_os("HOMEDRIVE"), std::env::var_os("HOMEPATH"))
         {
-            let d = drive.to_string_lossy();
-            let p = homepath.to_string_lossy();
-            let d = d.trim();
-            let p = p.trim();
-            if !d.is_empty() && !p.is_empty() {
-                return Some(std::path::PathBuf::from(format!("{d}{p}")));
+            if !drive.to_string_lossy().trim().is_empty()
+                && !homepath.to_string_lossy().trim().is_empty()
+            {
+                let mut combined = drive;
+                combined.push(homepath);
+                return Some(std::path::PathBuf::from(combined));
             }
         }
         None
@@ -671,6 +672,8 @@ mod tests {
         struct EnvGuard {
             userprofile: Option<std::ffi::OsString>,
             home: Option<std::ffi::OsString>,
+            homedrive: Option<std::ffi::OsString>,
+            homepath: Option<std::ffi::OsString>,
         }
         impl Drop for EnvGuard {
             fn drop(&mut self) {
@@ -682,16 +685,24 @@ mod tests {
                     Some(v) => std::env::set_var("HOME", v),
                     None => std::env::remove_var("HOME"),
                 }
+                match &self.homedrive {
+                    Some(v) => std::env::set_var("HOMEDRIVE", v),
+                    None => std::env::remove_var("HOMEDRIVE"),
+                }
+                match &self.homepath {
+                    Some(v) => std::env::set_var("HOMEPATH", v),
+                    None => std::env::remove_var("HOMEPATH"),
+                }
             }
         }
         let _guard = EnvGuard {
             userprofile: std::env::var_os("USERPROFILE"),
             home: std::env::var_os("HOME"),
+            homedrive: std::env::var_os("HOMEDRIVE"),
+            homepath: std::env::var_os("HOMEPATH"),
         };
 
         let expected = std::env::temp_dir().join("mehh_home_fallback_test");
-        let prev_drive = std::env::var_os("HOMEDRIVE");
-        let prev_path = std::env::var_os("HOMEPATH");
         std::env::set_var("USERPROFILE", "");
         std::env::set_var("HOME", &expected);
         std::env::remove_var("HOMEDRIVE");
@@ -713,14 +724,5 @@ mod tests {
         std::env::set_var("HOME", &expected);
         #[cfg(not(windows))]
         assert_eq!(crate::user_home_dir().as_deref(), Some(expected.as_path()));
-
-        match prev_drive {
-            Some(v) => std::env::set_var("HOMEDRIVE", v),
-            None => std::env::remove_var("HOMEDRIVE"),
-        }
-        match prev_path {
-            Some(v) => std::env::set_var("HOMEPATH", v),
-            None => std::env::remove_var("HOMEPATH"),
-        }
     }
 }
