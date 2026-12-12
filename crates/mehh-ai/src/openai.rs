@@ -645,8 +645,11 @@ pub fn build_openai_request(
         Some(|id: &str, m: &Model, _a: &AssistantMessage| normalize_openai_tool_call_id(id, m)),
     );
 
-    let bare_id_lower = model.id.trim().to_ascii_lowercase();
-    let bare_id_lower = bare_id_lower.rsplit('/').next().unwrap_or(&bare_id_lower);
+    let normalized_id = model.id.trim().to_ascii_lowercase();
+    let bare_id_lower = normalized_id.rsplit('/').next().unwrap_or(&normalized_id);
+    let is_openrouter = model.provider.trim().eq_ignore_ascii_case("openrouter");
+    let is_openrouter_anthropic = is_openrouter && normalized_id.starts_with("anthropic/");
+    let is_openrouter_gemini3 = is_openrouter && normalized_id.starts_with("google/gemini-3");
     let is_reasoning = model.reasoning || crate::model_discovery::is_openai_o_series(bare_id_lower);
     let trimmed_base = model.base_url.trim();
     let openai_host_ok = trimmed_base.is_empty()
@@ -745,7 +748,6 @@ pub fn build_openai_request(
                 let mut has_thinking = false;
                 let mut tool_calls = Vec::new();
                 let mut openrouter_reasoning_details: Vec<serde_json::Value> = Vec::new();
-                let is_openrouter = model.provider.trim().eq_ignore_ascii_case("openrouter");
 
                 for block in &a.content {
                     match block {
@@ -764,7 +766,11 @@ pub fn build_openai_request(
                                 thinking_content.push_str(&crate::unicode::sanitize_surrogates_cow(&th.thinking));
                                 has_thinking = true;
                             }
-                            if is_openrouter {
+                            if is_openrouter
+                                && (in_active_turn
+                                    || is_openrouter_anthropic
+                                    || is_openrouter_gemini3)
+                            {
                                 if let Some(sig) = &th.thinking_signature {
                                     if let Ok(serde_json::Value::Array(arr)) =
                                         serde_json::from_str::<serde_json::Value>(sig)
@@ -919,7 +925,7 @@ pub fn build_openai_request(
                 _ => false,
             }
         };
-        // Cache the last non-empty leading system message so mid-turn systems never skip the static prefix.
+        // Cache the first non-empty leading system message so post-compaction summaries never shift the static prefix breakpoint.
         let is_sys_like = |m: &serde_json::Value| {
             matches!(
                 m.get("role").and_then(|r| r.as_str()),
@@ -929,9 +935,6 @@ pub fn build_openai_request(
         let leading_sys_cached = messages
             .iter_mut()
             .take_while(|m| is_sys_like(m))
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
             .any(|m| attach_cc(m, cc));
         if !leading_sys_cached {
             let _ = messages
@@ -1056,7 +1059,6 @@ pub fn build_openai_request(
     }
 
     if is_reasoning {
-        let is_openrouter = model.provider.trim().eq_ignore_ascii_case("openrouter");
         if let Some(level) = &options.reasoning {
             if *level == ThinkingLevel::Off {
                 if is_openrouter {
@@ -3766,5 +3768,208 @@ mod tests {
             }
             other => panic!("expected redacted Thinking block, got {other:?}"),
         }
+    }
+
+    fn make_openrouter_reasoning_ctx(model: &Model) -> Context {
+        Context {
+            system_prompt: None,
+            messages: vec![
+                Message::User(UserMessage {
+                    content: UserContent::Text("q1".to_string()),
+                    timestamp: 1,
+                }),
+                Message::Assistant(AssistantMessage {
+                    content: vec![
+                        AssistantContentBlock::Thinking(ThinkingContent {
+                            thinking: "old thought".to_string(),
+                            thinking_signature: Some(
+                                r#"[{"type":"reasoning.text","text":"old"}]"#.to_string(),
+                            ),
+                            redacted: None,
+                        }),
+                        AssistantContentBlock::Text(TextContent {
+                            text: "a1".to_string(),
+                            text_signature: None,
+                        }),
+                    ],
+                    api: model.api.clone(),
+                    provider: model.provider.clone(),
+                    model: model.id.clone(),
+                    response_id: None,
+                    usage: Usage::default(),
+                    stop_reason: StopReason::Stop,
+                    error_message: None,
+                    timestamp: 2,
+                }),
+                Message::User(UserMessage {
+                    content: UserContent::Text("q2".to_string()),
+                    timestamp: 3,
+                }),
+                Message::Assistant(AssistantMessage {
+                    content: vec![
+                        AssistantContentBlock::Thinking(ThinkingContent {
+                            thinking: "new thought".to_string(),
+                            thinking_signature: Some(
+                                r#"[{"type":"reasoning.text","text":"new"}]"#.to_string(),
+                            ),
+                            redacted: None,
+                        }),
+                        AssistantContentBlock::ToolCall(ToolCall {
+                            id: "call_1".to_string(),
+                            name: "read".to_string(),
+                            arguments: serde_json::Map::new(),
+                            arguments_error: None,
+                            thought_signature: None,
+                        }),
+                    ],
+                    api: model.api.clone(),
+                    provider: model.provider.clone(),
+                    model: model.id.clone(),
+                    response_id: None,
+                    usage: Usage::default(),
+                    stop_reason: StopReason::ToolUse,
+                    error_message: None,
+                    timestamp: 4,
+                }),
+            ],
+            tools: None,
+        }
+    }
+
+    #[test]
+    fn openrouter_deepseek_omits_historical_reasoning_details_outside_active_turn() {
+        for model_id in [
+            "deepseek/deepseek-r1",
+            "qwen/qwen3-235b-a22b",
+            "moonshotai/kimi-k2-thinking",
+        ] {
+            let mut model = test_model();
+            model.provider = "openrouter".to_string();
+            model.id = model_id.to_string();
+            model.base_url = "https://openrouter.ai/api/v1".to_string();
+            model.reasoning = true;
+
+            let ctx = make_openrouter_reasoning_ctx(&model);
+            let req = build_openai_request(&model, &ctx, &StreamOptions::default());
+
+            assert!(
+                req["messages"][1].get("reasoning_details").is_none(),
+                "{model_id}: historical assistant turn must omit reasoning_details: {}",
+                req["messages"][1]
+            );
+            assert!(
+                req["messages"][3]["reasoning_details"].is_array(),
+                "{model_id}: active-turn assistant message must keep reasoning_details: {}",
+                req["messages"][3]
+            );
+        }
+    }
+
+    #[test]
+    fn openrouter_anthropic_and_gemini3_preserve_historical_reasoning_details_across_turns() {
+        for model_id in ["anthropic/claude-sonnet-4", "google/gemini-3-pro-preview"] {
+            let mut model = test_model();
+            model.provider = "openrouter".to_string();
+            model.id = model_id.to_string();
+            model.base_url = "https://openrouter.ai/api/v1".to_string();
+            model.reasoning = true;
+
+            let ctx = make_openrouter_reasoning_ctx(&model);
+            let req = build_openai_request(&model, &ctx, &StreamOptions::default());
+
+            assert!(
+                req["messages"][1]["reasoning_details"].is_array(),
+                "{model_id}: historical assistant turn must retain reasoning_details: {}",
+                req["messages"][1]
+            );
+            assert!(
+                req["messages"][3]["reasoning_details"].is_array(),
+                "{model_id}: active-turn assistant message must retain reasoning_details: {}",
+                req["messages"][3]
+            );
+        }
+    }
+
+    fn count_cache_control_blocks(val: &serde_json::Value) -> usize {
+        match val {
+            serde_json::Value::Object(map) => {
+                usize::from(map.contains_key("cache_control"))
+                    + map.values().map(count_cache_control_blocks).sum::<usize>()
+            }
+            serde_json::Value::Array(arr) => arr.iter().map(count_cache_control_blocks).sum(),
+            _ => 0,
+        }
+    }
+
+    #[test]
+    fn openrouter_anthropic_compaction_keeps_cache_control_on_static_system_prompt() {
+        let mut model = test_model();
+        model.provider = "openrouter".to_string();
+        model.id = "anthropic/claude-sonnet-4".to_string();
+        model.base_url = "https://openrouter.ai/api/v1".to_string();
+
+        let ctx = Context {
+            system_prompt: Some("static prompt".to_string()),
+            messages: vec![
+                Message::System(SystemMessage {
+                    content: "compaction summary".to_string(),
+                    timestamp: 1,
+                }),
+                Message::User(UserMessage {
+                    content: UserContent::Text("u1".to_string()),
+                    timestamp: 2,
+                }),
+                Message::Assistant(AssistantMessage {
+                    content: vec![AssistantContentBlock::Text(TextContent {
+                        text: "a1".to_string(),
+                        text_signature: None,
+                    })],
+                    api: model.api.clone(),
+                    provider: model.provider.clone(),
+                    model: model.id.clone(),
+                    response_id: None,
+                    usage: Usage::default(),
+                    stop_reason: StopReason::Stop,
+                    error_message: None,
+                    timestamp: 3,
+                }),
+                Message::User(UserMessage {
+                    content: UserContent::Text("u2".to_string()),
+                    timestamp: 4,
+                }),
+            ],
+            tools: Some(vec![ToolDefinition {
+                name: "read".to_string(),
+                description: "read".to_string(),
+                parameters: serde_json::json!({"type": "object"}),
+            }]),
+        };
+
+        let req = build_openai_request(
+            &model,
+            &ctx,
+            &StreamOptions {
+                cache_retention: Some(CacheRetention::Short),
+                ..Default::default()
+            },
+        );
+
+        assert!(
+            req["messages"][0]["content"][0]["cache_control"].is_object(),
+            "messages[0] static system prompt must carry cache_control: {}",
+            req["messages"][0]
+        );
+        assert_eq!(
+            count_cache_control_blocks(&req["messages"][1]),
+            0,
+            "messages[1] compaction summary must not steal the static system breakpoint: {}",
+            req["messages"][1]
+        );
+        let total_cc = count_cache_control_blocks(&req["tools"])
+            + count_cache_control_blocks(&req["messages"]);
+        assert!(
+            total_cc <= 4,
+            "total cache_control blocks across tools + messages must be <= 4, got {total_cc}"
+        );
     }
 }
