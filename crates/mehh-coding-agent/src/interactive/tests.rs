@@ -10946,3 +10946,77 @@ fn connect_autocomplete_honors_session_models_file_without_global_fallback() {
         Some(vec!["scoped-proxy".to_string()])
     );
 }
+
+#[tokio::test]
+async fn startup_mcp_signal_attaches_tools_after_first_frame_and_before_first_turn() {
+    use mehh_mcp::jsonrpc::{JsonRpcMessage, JsonRpcResponse};
+    use mehh_mcp::transport::{InMemoryTransport, McpTransport};
+
+    let (c_tr, s_tr) = InMemoryTransport::pair();
+    tokio::spawn(async move {
+        while let Some(Ok(msg)) = s_tr.recv().await {
+            if let JsonRpcMessage::Request(req) = msg {
+                let result = match req.method.as_str() {
+                    "initialize" => serde_json::json!({
+                        "protocolVersion": "2025-06-18",
+                        "capabilities": { "tools": {} },
+                        "serverInfo": { "name": "startup-srv", "version": "1.0" }
+                    }),
+                    "tools/list" => serde_json::json!({
+                        "tools": [{
+                            "name": "ping",
+                            "description": "Ping MCP tool",
+                            "inputSchema": { "type": "object" }
+                        }]
+                    }),
+                    _ => serde_json::json!({}),
+                };
+                let _ = s_tr
+                    .send(JsonRpcMessage::Response(JsonRpcResponse::success(req.id, result)))
+                    .await;
+            }
+        }
+    });
+
+    let client = Arc::new(mehh_mcp::McpClient::connect(Arc::new(c_tr)).await.unwrap());
+    let tools = client.list_tools().await.unwrap();
+    let mut connected_mgr = McpManager::default();
+    connected_mgr.attach_client_for_test("startup-srv", client, tools);
+
+    let dir = crate::TempTestDir::new("startup_mcp_signal");
+    let mut session = make_test_session_in(dir.path().to_path_buf());
+    session.set_api_key(Some("test-key".to_string()));
+    let mut state = make_test_state();
+    state.mcp_connecting = true;
+    state.pending_startup_prompt = Some(("hello mcp".to_string(), "hello mcp".to_string()));
+    assert!(!session.tools().iter().any(|t| t.name().contains("ping")));
+
+    let mut mcp_slot: Option<McpManager> = None;
+    let (agent_tx, _agent_rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut turn_running = false;
+    super::events::apply_startup_mcp_signal(
+        Ok(connected_mgr),
+        &mut mcp_slot,
+        &mut session,
+        &mut state,
+        false,
+        &agent_tx,
+        &mut turn_running,
+    );
+
+    assert!(!state.mcp_connecting);
+    assert!(mcp_slot.is_some());
+    assert!(
+        session.tools().iter().any(|t| t.name().contains("ping")),
+        "startup MCP tools must attach to session before the queued first turn runs"
+    );
+    assert!(state.pending_startup_prompt.is_none());
+    assert!(turn_running, "queued startup prompt must launch once MCP attaches");
+    assert!(state.fg_op_handle.is_some());
+    if let Some(h) = state.fg_op_handle.take() {
+        h.abort();
+    }
+    if let Some(mgr) = mcp_slot {
+        mgr.close_all().await;
+    }
+}

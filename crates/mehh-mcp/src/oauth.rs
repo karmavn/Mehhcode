@@ -457,14 +457,30 @@ impl McpAuthStore {
         Self::try_with_path(default_mcp_auth_path()?)
     }
 
+    /// Creates a store at `~/.mehh/agent/mcp-auth.json` without eagerly reading disk at startup.
+    /// First async access loads from disk and fails closed on corrupt JSON or read errors.
+    pub fn try_new_lazy() -> anyhow::Result<Self> {
+        Self::try_with_path_lazy(default_mcp_auth_path()?)
+    }
+
     /// Creates a store at `path`, failing closed on invalid JSON or read errors other than `NotFound`.
     pub fn try_with_path(path: PathBuf) -> anyhow::Result<Self> {
         let entries = Self::load_from_path(&path)?;
+        Ok(Self::from_path_and_entries(path, entries))
+    }
+
+    /// Creates a store at `path` without reading disk until the first async read/write access.
+    /// First access loads from disk and fails closed on corrupt JSON or read errors.
+    pub fn try_with_path_lazy(path: PathBuf) -> anyhow::Result<Self> {
+        Ok(Self::from_path_and_entries(path, HashMap::new()))
+    }
+
+    fn from_path_and_entries(path: PathBuf, entries: HashMap<String, McpAuthEntry>) -> Self {
         let mut lock_os = path.as_os_str().to_os_string();
         lock_os.push(".lock");
         let lock_path = PathBuf::from(lock_os);
         let process_lock = mehh_ai::oauth::get_path_lock_mutex(&lock_path);
-        Ok(Self {
+        Self {
             path,
             lock_path,
             process_lock,
@@ -473,7 +489,7 @@ impl McpAuthStore {
             ephemeral: false,
             #[cfg(test)]
             load_count: std::sync::atomic::AtomicUsize::new(0),
-        })
+        }
     }
 
     /// Generates an unambiguous key: the byte-length-prefixed name followed by the URL.
@@ -2866,5 +2882,54 @@ mod tests {
         .unwrap();
         assert_eq!(prov.bearer_token().await.unwrap().as_deref(), Some("still-valid-token"));
         assert!(!Path::new(".lock").exists(), "ephemeral store created stray .lock file");
+    }
+
+    #[tokio::test]
+    async fn lazy_mcp_auth_store_does_not_read_disk_until_first_access_and_fails_closed() {
+        let dir = crate::TempTestDir::new("oauth_lazy");
+        let path = dir.path().join("mcp-auth.json");
+        let mut seed = HashMap::new();
+        seed.insert(
+            McpAuthStore::store_key("srv", "https://mcp.example.com"),
+            McpAuthEntry {
+                server_url: "https://mcp.example.com".to_string(),
+                client_id: Some("lazy-cid".to_string()),
+                client_secret: None,
+                tokens: None,
+                tokens_expire_at: None,
+            },
+        );
+        std::fs::write(&path, serde_json::to_vec(&seed).unwrap()).unwrap();
+
+        let lazy_store = McpAuthStore::try_with_path_lazy(path).unwrap();
+        assert_eq!(
+            lazy_store
+                .load_count
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+        let entry = lazy_store
+            .try_get("srv", "https://mcp.example.com")
+            .await
+            .unwrap()
+            .expect("lazy store must load stored entry on first try_get");
+        assert_eq!(entry.client_id.as_deref(), Some("lazy-cid"));
+        assert_eq!(
+            lazy_store
+                .load_count
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+
+        let bad_path = dir.path().join("bad-lazy.json");
+        std::fs::write(&bad_path, "{ not valid json").unwrap();
+        let corrupt_lazy = McpAuthStore::try_with_path_lazy(bad_path).unwrap();
+        assert!(
+            corrupt_lazy
+                .try_get("srv", "https://mcp.example.com")
+                .await
+                .is_err(),
+            "lazy auth store must still fail closed on corrupt JSON at first read"
+        );
     }
 }

@@ -725,7 +725,8 @@ async fn run_async_cli(
         Box::pin(run_interactive_mode_with_registry(
             &mut boot.session,
             &summaries,
-            boot.mcp_manager.as_mut(),
+            &mut boot.mcp_manager,
+            boot.connect_mcp_in_background,
             args.codemode,
             (!is_faux_fast).then_some(model_registry),
         ))

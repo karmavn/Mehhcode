@@ -475,14 +475,51 @@ impl Drop for TempDirCleanup {
     }
 }
 
-fn prepare_mcp_sandbox_cwd(
+const MCP_TEMP_DIR_MAX_AGE: Duration = Duration::from_secs(600);
+
+fn prune_stale_mcp_dirs_in_at(base: &Path, max_age: Duration, now: std::time::SystemTime) {
+    let Ok(entries) = std::fs::read_dir(base) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if !name.to_string_lossy().starts_with("mehh-mcp-") {
+            continue;
+        }
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_dir() {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let Ok(modified) = meta.modified() else {
+            continue;
+        };
+        if now
+            .duration_since(modified)
+            .is_ok_and(|age| age > max_age)
+        {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+fn prepare_mcp_sandbox_cwd_in(
     cwd: Option<&Path>,
+    temp_base: &Path,
 ) -> anyhow::Result<(std::path::PathBuf, Option<std::path::PathBuf>)> {
     match cwd {
         Some(c) => Ok((c.to_path_buf(), None)),
         None => {
-            let parent =
-                std::env::temp_dir().join(format!("mehh-mcp-{}", uuid::Uuid::new_v4()));
+            prune_stale_mcp_dirs_in_at(
+                temp_base,
+                MCP_TEMP_DIR_MAX_AGE,
+                std::time::SystemTime::now(),
+            );
+            let parent = temp_base.join(format!("mehh-mcp-{}", uuid::Uuid::new_v4()));
             std::fs::create_dir_all(&parent)?;
             #[cfg(unix)]
             {
@@ -499,6 +536,12 @@ fn prepare_mcp_sandbox_cwd(
             Ok((dir, Some(parent)))
         }
     }
+}
+
+fn prepare_mcp_sandbox_cwd(
+    cwd: Option<&Path>,
+) -> anyhow::Result<(std::path::PathBuf, Option<std::path::PathBuf>)> {
+    prepare_mcp_sandbox_cwd_in(cwd, &std::env::temp_dir())
 }
 
 #[cfg(unix)]
@@ -1063,7 +1106,16 @@ impl Drop for StdioTransport {
         }
         if let Ok(mut guard) = self.owned_temp_cwd.lock() {
             if let Some(dir) = guard.take() {
-                let _ = std::fs::remove_dir_all(dir);
+                let attempts = if cfg!(windows) { 3 } else { 1 };
+                for attempt in 0..attempts {
+                    match std::fs::remove_dir_all(&dir) {
+                        Ok(()) => break,
+                        Err(_) if attempt + 1 < attempts => {
+                            std::thread::sleep(Duration::from_millis(20));
+                        }
+                        Err(_) => break,
+                    }
+                }
             }
         }
     }
@@ -3435,5 +3487,44 @@ mod tests {
         let first = rx.recv().await.unwrap().unwrap();
         assert!(matches!(first, JsonRpcMessage::Response(r) if r.id == serde_json::json!(7)));
         assert!(rx.try_recv().is_err(), "must emit exactly one synthetic response, not Err + Response");
+    }
+
+    #[test]
+    fn prepare_mcp_sandbox_cwd_prunes_stale_mehh_mcp_dirs_older_than_10m() {
+        let temp_base = crate::TempTestDir::new("mcp_prune");
+        let stale = temp_base.path().join("mehh-mcp-stale-dir");
+        std::fs::create_dir_all(&stale).unwrap();
+        std::fs::write(stale.join("marker"), b"old").unwrap();
+        let unrelated = temp_base.path().join("keep-other-dir");
+        std::fs::create_dir_all(&unrelated).unwrap();
+        std::fs::write(unrelated.join("marker"), b"keep").unwrap();
+
+        let stale_mtime = std::fs::metadata(&stale).unwrap().modified().unwrap();
+
+        // Within 5m (< 10m): must NOT prune stale dir yet.
+        prune_stale_mcp_dirs_in_at(
+            temp_base.path(),
+            Duration::from_secs(600),
+            stale_mtime + Duration::from_secs(300),
+        );
+        assert!(stale.exists(), "dir younger than 10m must not be pruned");
+        assert!(unrelated.exists());
+
+        // Past 10m (601s): stale mehh-mcp-* dir must be pruned, unrelated dir kept.
+        prune_stale_mcp_dirs_in_at(
+            temp_base.path(),
+            Duration::from_secs(600),
+            stale_mtime + Duration::from_secs(601),
+        );
+        assert!(!stale.exists(), "stale mehh-mcp-* dir > 10m must be pruned");
+        assert!(unrelated.exists(), "non-mehh-mcp-* dir must never be pruned");
+
+        // Fresh creation via prepare_mcp_sandbox_cwd_in succeeds inside temp_base.
+        let (dir, cleanup_parent) =
+            prepare_mcp_sandbox_cwd_in(None, temp_base.path()).unwrap();
+        assert!(dir.exists());
+        if let Some(p) = cleanup_parent {
+            let _ = std::fs::remove_dir_all(p);
+        }
     }
 }

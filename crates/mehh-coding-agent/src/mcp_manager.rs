@@ -245,13 +245,14 @@ pub struct McpManager {
     trusted: bool,
     sandbox_config: Option<mehh_tools::SharedSandboxConfig>,
     sandbox_explicit_network_off: Option<Arc<std::sync::atomic::AtomicBool>>,
+    pending_closes: std::sync::Mutex<tokio::task::JoinSet<()>>,
 }
 
 impl Default for McpManager {
     fn default() -> Self {
         let registry: McpServerRegistry = Arc::new(tokio::sync::RwLock::new(Vec::new()));
         let auth_store = Arc::new(
-            McpAuthStore::try_new().unwrap_or_else(|_| McpAuthStore::ephemeral()),
+            McpAuthStore::try_new_lazy().unwrap_or_else(|_| McpAuthStore::ephemeral()),
         );
         let resource_tools: Vec<Arc<dyn AgentTool>> = vec![
             Arc::new(ListMcpResourcesTool::new(registry.clone())),
@@ -272,6 +273,7 @@ impl Default for McpManager {
             trusted: false,
             sandbox_config: None,
             sandbox_explicit_network_off: None,
+            pending_closes: std::sync::Mutex::new(tokio::task::JoinSet::new()),
         }
     }
 }
@@ -441,7 +443,7 @@ impl McpManager {
         trusted: bool,
     ) -> anyhow::Result<Self> {
         let configs = load_mcp_configs_with_trust(cwd, trusted)?;
-        let auth_store = Arc::new(McpAuthStore::try_new()?);
+        let auth_store = Arc::new(McpAuthStore::try_new_lazy()?);
         Ok(Self::connect_with_configs_and_sandbox(cwd, configs, auth_store, trusted, None).await)
     }
 
@@ -453,7 +455,7 @@ impl McpManager {
         sandbox_explicit_network_off: Option<Arc<std::sync::atomic::AtomicBool>>,
     ) -> anyhow::Result<Self> {
         let configs = load_mcp_configs_with_trust(cwd, trusted)?;
-        let auth_store = Arc::new(McpAuthStore::try_new()?);
+        let auth_store = Arc::new(McpAuthStore::try_new_lazy()?);
         Ok(Self::connect_with_configs_and_sandbox_state(
             cwd,
             configs,
@@ -524,6 +526,7 @@ impl McpManager {
             trusted,
             sandbox_config: sandbox_config.clone(),
             sandbox_explicit_network_off: sandbox_explicit_network_off.clone(),
+            pending_closes: std::sync::Mutex::new(tokio::task::JoinSet::new()),
         };
 
         let mut sorted_names: Vec<String> = configs.keys().cloned().collect();
@@ -1079,6 +1082,40 @@ impl McpManager {
         }
     }
 
+    fn schedule_client_close(&self, client: Arc<McpClient>) {
+        let mut set = mehh_ai::lock_recover(&self.pending_closes);
+        while set.try_join_next().is_some() {}
+        set.spawn(async move {
+            let _ = tokio::time::timeout(Duration::from_secs(3), client.close()).await;
+        });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn attach_client_for_test(
+        &mut self,
+        name: &str,
+        client: Arc<McpClient>,
+        tool_infos: Vec<mehh_mcp::McpToolInfo>,
+    ) {
+        let mut used = self.names_used_by_other_servers(Some(name));
+        let adapted = create_mcp_agent_tools_with_shared_names_and_timeout(
+            name,
+            tool_infos,
+            &client,
+            &mut used,
+            None,
+        );
+        let tool_count = adapted.len();
+        self.server_tools.insert(name.to_string(), adapted);
+        self.clients.push((name.to_string(), client));
+        self.upsert_summary_in_order(McpConnectionSummary {
+            server: name.to_string(),
+            tool_count,
+            error: None,
+        });
+        self.rebuild_tools();
+    }
+
     /// Immediately detaches, clears tools, and asynchronously closes clients for `names`
     /// before a background reconnect runs (closing any privilege-retention window).
     pub async fn evict_clients_for_reconnect(&mut self, names: &[String]) {
@@ -1097,9 +1134,7 @@ impl McpManager {
             self.rebuild_tools();
         }
         for client in evicted {
-            tokio::spawn(async move {
-                let _ = client.close().await;
-            });
+            self.schedule_client_close(client);
         }
     }
 
@@ -1392,9 +1427,7 @@ impl McpManager {
         *self.registry.write().await = self.clients.clone();
         self.rebuild_tools();
         for old in old_clients {
-            tokio::spawn(async move {
-                let _ = old.close().await;
-            });
+            self.schedule_client_close(old);
         }
         summaries
     }
@@ -1437,7 +1470,7 @@ impl McpManager {
         let (summary, old_client) =
             self.apply_single_reconnect_outcome(name, &target.config, outcome, false);
         if let Some(old) = old_client {
-            let _ = old.close().await;
+            self.schedule_client_close(old);
         }
         self.upsert_summary_in_order(summary.clone());
         *self.registry.write().await = self.clients.clone();
@@ -1676,7 +1709,8 @@ impl McpManager {
         Ok(())
     }
 
-    /// Gracefully closes all active MCP client connections concurrently with a per-client timeout.
+    /// Gracefully closes all active MCP client connections concurrently with a per-client timeout,
+    /// and drains any tracked background client close tasks.
     pub async fn close_all(&self) {
         let futs = self.clients.iter().map(|(_, client)| {
             let client = Arc::clone(client);
@@ -1685,6 +1719,11 @@ impl McpManager {
             }
         });
         futures::future::join_all(futs).await;
+        let mut pending = std::mem::take(&mut *mehh_ai::lock_recover(&self.pending_closes));
+        let _ = tokio::time::timeout(Duration::from_secs(3), async move {
+            while pending.join_next().await.is_some() {}
+        })
+        .await;
     }
 }
 
@@ -3162,5 +3201,68 @@ mod tests {
         assert!(!report_replaced.changed);
         assert!(report_replaced.errors.is_empty());
         assert!(mgr.tools().is_empty());
+    }
+
+    #[tokio::test]
+    async fn evict_clients_close_completes_before_close_all_returns() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use mehh_mcp::jsonrpc::{JsonRpcMessage, JsonRpcResponse};
+        use mehh_mcp::transport::McpTransport;
+
+        struct DelayedCloseTransport {
+            inner: mehh_mcp::transport::InMemoryTransport,
+            closed_done: Arc<AtomicBool>,
+        }
+
+        #[async_trait::async_trait]
+        impl McpTransport for DelayedCloseTransport {
+            async fn send(&self, msg: JsonRpcMessage) -> anyhow::Result<()> {
+                self.inner.send(msg).await
+            }
+            async fn recv(&self) -> Option<anyhow::Result<JsonRpcMessage>> {
+                self.inner.recv().await
+            }
+            async fn close(&self) -> anyhow::Result<()> {
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                self.closed_done.store(true, Ordering::SeqCst);
+                self.inner.close().await
+            }
+        }
+
+        let (c_tr, s_tr) = mehh_mcp::transport::InMemoryTransport::pair();
+        tokio::spawn(async move {
+            while let Some(Ok(msg)) = s_tr.recv().await {
+                if let JsonRpcMessage::Request(req) = msg {
+                    let resp = JsonRpcResponse::success(
+                        req.id,
+                        serde_json::json!({
+                            "protocolVersion": "2025-06-18",
+                            "capabilities": {},
+                            "serverInfo": { "name": "delayed", "version": "1.0" }
+                        }),
+                    );
+                    let _ = s_tr.send(JsonRpcMessage::Response(resp)).await;
+                }
+            }
+        });
+
+        let closed_done = Arc::new(AtomicBool::new(false));
+        let client = Arc::new(
+            McpClient::connect(Arc::new(DelayedCloseTransport {
+                inner: c_tr,
+                closed_done: Arc::clone(&closed_done),
+            }))
+            .await
+            .unwrap(),
+        );
+
+        let mut mgr = McpManager::default();
+        mgr.clients.push(("srv".to_string(), client));
+        mgr.evict_clients_for_reconnect(&["srv".to_string()]).await;
+        mgr.close_all().await;
+        assert!(
+            closed_done.load(Ordering::SeqCst),
+            "close_all must await pending background closes scheduled by evict_clients_for_reconnect"
+        );
     }
 }

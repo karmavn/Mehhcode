@@ -341,6 +341,137 @@ pub(super) fn sync_autocomplete_on_editor_none_with_tx(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(in crate::interactive) fn launch_foreground_turn(
+    trimmed: String,
+    submitted: String,
+    session: &mut AgentSession,
+    state: &mut InteractiveState,
+    mcp_refresh_targets: Option<Vec<crate::mcp_manager::McpToolRefreshTarget>>,
+    agent_tx: &tokio::sync::mpsc::UnboundedSender<AgentSignal>,
+    turn_running: &mut bool,
+) {
+    let expanded_cmd = session.expand_input(&trimmed);
+    reset_scroll_to_bottom(state);
+    state.items.push(TranscriptItem::User(trimmed.clone()));
+    state.last_prompt_text = Some(trimmed);
+    state.last_prompt_content = None;
+    state.overflow_retried = false;
+    state.begin_busy_operation("Preparing turn...");
+    if let Some(old) = state.fg_op_handle.take() {
+        old.abort();
+    }
+    state.active_fg_op_gen = state.active_fg_op_gen.wrapping_add(1);
+    state.fg_prep_had_mcp_refresh = mcp_refresh_targets.is_some();
+    state.fg_op_handle = Some(start_turn_preparation(
+        session,
+        state.active_fg_op_gen,
+        expanded_cmd,
+        submitted,
+        session.cwd.clone(),
+        mcp_refresh_targets,
+        state.auth_file.as_deref(),
+        agent_tx,
+    ));
+    *turn_running = true;
+}
+
+pub(in crate::interactive) fn apply_startup_mcp_signal(
+    result: Result<McpManager, String>,
+    mcp_slot: &mut Option<McpManager>,
+    session: &mut AgentSession,
+    state: &mut InteractiveState,
+    codemode_enabled: bool,
+    agent_tx: &tokio::sync::mpsc::UnboundedSender<AgentSignal>,
+    turn_running: &mut bool,
+) {
+    state.mcp_connecting = false;
+    match result {
+        Ok(mgr) => {
+            state.mcp_summaries = mgr.summaries().to_vec();
+            sync_mcp_tools(session, mgr.tools().to_vec(), codemode_enabled);
+            for summary in &state.mcp_summaries {
+                if let Some(ref err) = summary.error {
+                    state.items.push(TranscriptItem::System(format!(
+                        "Warning: MCP server '{}' failed to connect: {}",
+                        summary.server, err
+                    )));
+                }
+            }
+            *mcp_slot = Some(mgr);
+        }
+        Err(err) => {
+            state.items.push(TranscriptItem::System(format!(
+                "Warning: MCP startup failed: {err}"
+            )));
+        }
+    }
+    if let Some((trimmed, submitted)) = state.pending_startup_prompt.take() {
+        launch_foreground_turn(
+            trimmed,
+            submitted,
+            session,
+            state,
+            None,
+            agent_tx,
+            turn_running,
+        );
+    }
+}
+
+enum McpManagerSlot<'a> {
+    Borrowed(Option<&'a mut McpManager>),
+    Owned(&'a mut Option<McpManager>),
+}
+
+impl McpManagerSlot<'_> {
+    fn as_deref(&self) -> Option<&McpManager> {
+        match self {
+            Self::Borrowed(opt) => opt.as_deref(),
+            Self::Owned(opt) => opt.as_ref(),
+        }
+    }
+
+    fn as_deref_mut(&mut self) -> Option<&mut McpManager> {
+        match self {
+            Self::Borrowed(opt) => opt.as_deref_mut(),
+            Self::Owned(opt) => opt.as_mut(),
+        }
+    }
+
+    fn apply_startup_result(
+        &mut self,
+        result: Result<McpManager, String>,
+        session: &mut AgentSession,
+        state: &mut InteractiveState,
+        codemode_enabled: bool,
+        agent_tx: &tokio::sync::mpsc::UnboundedSender<AgentSignal>,
+        turn_running: &mut bool,
+    ) {
+        match self {
+            Self::Owned(slot) => {
+                apply_startup_mcp_signal(
+                    result,
+                    slot,
+                    session,
+                    state,
+                    codemode_enabled,
+                    agent_tx,
+                    turn_running,
+                );
+            }
+            Self::Borrowed(_) => {
+                state.mcp_connecting = false;
+                if let Ok(mgr) = result {
+                    tokio::spawn(async move {
+                        let _ = tokio::time::timeout(Duration::from_secs(3), mgr.close_all()).await;
+                    });
+                }
+            }
+        }
+    }
+}
+
 /// Runs the full interactive TUI mode loop.
 pub async fn run_interactive_mode(
     session: &mut AgentSession,
@@ -348,10 +479,11 @@ pub async fn run_interactive_mode(
     mcp_manager: Option<&mut McpManager>,
     codemode_enabled: bool,
 ) -> anyhow::Result<()> {
-    run_interactive_mode_with_registry(
+    run_interactive_mode_inner(
         session,
         mcp_summaries,
-        mcp_manager,
+        McpManagerSlot::Borrowed(mcp_manager),
+        false,
         codemode_enabled,
         None,
     )
@@ -362,7 +494,27 @@ pub async fn run_interactive_mode(
 pub async fn run_interactive_mode_with_registry(
     session: &mut AgentSession,
     mcp_summaries: &[McpConnectionSummary],
-    mut mcp_manager: Option<&mut McpManager>,
+    mcp_manager: &mut Option<McpManager>,
+    connect_mcp_on_startup: bool,
+    codemode_enabled: bool,
+    startup_registry: Option<crate::models_config::ModelRegistry>,
+) -> anyhow::Result<()> {
+    run_interactive_mode_inner(
+        session,
+        mcp_summaries,
+        McpManagerSlot::Owned(mcp_manager),
+        connect_mcp_on_startup,
+        codemode_enabled,
+        startup_registry,
+    )
+    .await
+}
+
+async fn run_interactive_mode_inner(
+    session: &mut AgentSession,
+    mcp_summaries: &[McpConnectionSummary],
+    mut mcp_manager: McpManagerSlot<'_>,
+    connect_mcp_on_startup: bool,
     codemode_enabled: bool,
     startup_registry: Option<crate::models_config::ModelRegistry>,
 ) -> anyhow::Result<()> {
@@ -539,7 +691,7 @@ pub async fn run_interactive_mode_with_registry(
         });
     }
 
-    // Render initial screen
+    // Render initial screen BEFORE connecting MCP servers so frame 0 appears immediately.
     render_and_mark_approval(
         &mut state,
         &mut editor,
@@ -548,6 +700,27 @@ pub async fn run_interactive_mode_with_registry(
         &mut terminal,
         &mut renderer,
     );
+
+    if connect_mcp_on_startup && mcp_manager.as_deref().is_none() {
+        state.mcp_connecting = true;
+        let mcp_cwd = session.cwd.clone();
+        let mcp_trusted = session.trusted;
+        let mcp_sandbox = session.sandbox_config.clone();
+        let mcp_explicit_off = Some(session.sandbox_explicit_network_off());
+        let tx_mcp = agent_tx.clone();
+        let handle = tokio::spawn(async move {
+            let res = McpManager::connect_from_configs_with_sandbox_state(
+                &mcp_cwd,
+                mcp_trusted,
+                mcp_sandbox,
+                mcp_explicit_off,
+            )
+            .await
+            .map_err(|e| format!("{e:#}"));
+            let _ = tx_mcp.send(AgentSignal::McpStartupConnected(Box::new(res)));
+        });
+        background_tasks.push(handle.abort_handle());
+    }
 
     'outer: loop {
         sync_editor_theme(&mut editor, &state, &mut last_editor_theme_gen);
@@ -565,7 +738,8 @@ pub async fn run_interactive_mode_with_registry(
             };
             let ticker_active = (!state.has_tool_approval()
                 && (turn_running || background_busy || state.is_busy))
-                || state.discovery_status.is_some();
+                || state.discovery_status.is_some()
+                || state.mcp_connecting;
             tokio::select! {
                 evt = event_rx.recv() => {
                     let Some(evt) = evt else { break 'outer; };
@@ -618,6 +792,16 @@ pub async fn run_interactive_mode_with_registry(
                             background_tasks.push(handle);
                         }
                         apply_running_transition(running_opt, &mut turn_running, &mut background_busy);
+                        if let Some(res) = state.pending_startup_mcp.take() {
+                            mcp_manager.apply_startup_result(
+                                res,
+                                session,
+                                &mut state,
+                                codemode_enabled,
+                                &agent_tx,
+                                &mut turn_running,
+                            );
+                        }
                         let restored_draft = restore_pending_editor_text(&mut state, &mut editor);
                         let mut warmed_ac = false;
                         if std::mem::take(&mut state.file_completion_warmed)
@@ -734,6 +918,16 @@ pub async fn run_interactive_mode_with_registry(
                         for handle in state.pending_bg_handles.drain(..) {
                             background_tasks.push(handle);
                         }
+                        if let Some(res) = state.pending_startup_mcp.take() {
+                            mcp_manager.apply_startup_result(
+                                res,
+                                session,
+                                &mut state,
+                                codemode_enabled,
+                                &agent_tx,
+                                &mut turn_running,
+                            );
+                        }
                         let reconnected = drain_pending_mcp_reconnect(
                             &mut state,
                             mcp_manager.as_deref_mut(),
@@ -744,6 +938,16 @@ pub async fn run_interactive_mode_with_registry(
                         )
                         .await;
                         apply_running_transition(running_opt, &mut turn_running, &mut background_busy);
+                        if let Some(res) = state.pending_startup_mcp.take() {
+                            mcp_manager.apply_startup_result(
+                                res,
+                                session,
+                                &mut state,
+                                codemode_enabled,
+                                &agent_tx,
+                                &mut turn_running,
+                            );
+                        }
                         let restored_draft = restore_pending_editor_text(&mut state, &mut editor);
                         if std::mem::take(&mut state.file_completion_warmed)
                             && state.selector.is_none()
@@ -802,6 +1006,16 @@ pub async fn run_interactive_mode_with_registry(
                         for handle in state.pending_bg_handles.drain(..) {
                             background_tasks.push(handle);
                         }
+                        if let Some(res) = state.pending_startup_mcp.take() {
+                            mcp_manager.apply_startup_result(
+                                res,
+                                session,
+                                &mut state,
+                                codemode_enabled,
+                                &agent_tx,
+                                &mut turn_running,
+                            );
+                        }
                         let reconnected = drain_pending_mcp_reconnect(
                             &mut state,
                             mcp_manager.as_deref_mut(),
@@ -812,6 +1026,16 @@ pub async fn run_interactive_mode_with_registry(
                         )
                         .await;
                         apply_running_transition(running_opt, &mut turn_running, &mut background_busy);
+                        if let Some(res) = state.pending_startup_mcp.take() {
+                            mcp_manager.apply_startup_result(
+                                res,
+                                session,
+                                &mut state,
+                                codemode_enabled,
+                                &agent_tx,
+                                &mut turn_running,
+                            );
+                        }
                         let restored_draft = restore_pending_editor_text(&mut state, &mut editor);
                         let mut warmed_ac = false;
                         if std::mem::take(&mut state.file_completion_warmed)
@@ -937,7 +1161,7 @@ pub async fn run_interactive_mode_with_registry(
                                         state.active_fg_op_gen = state.active_fg_op_gen.wrapping_add(1);
                                         *mehh_ai::lock_recover(&session.active_cancel_slot()) = None;
                                         if std::mem::take(&mut state.fg_prep_had_mcp_refresh) {
-                                            if let Some(ref mut mgr) = mcp_manager {
+                                            if let Some(mgr) = mcp_manager.as_deref_mut() {
                                                 mgr.mark_tools_dirty();
                                             }
                                         }
@@ -1037,13 +1261,15 @@ pub async fn run_interactive_mode_with_registry(
                                     state.active_fg_op_gen = state.active_fg_op_gen.wrapping_add(1);
                                 }
                                 if std::mem::take(&mut state.fg_prep_had_mcp_refresh) {
-                                    if let Some(ref mut mgr) = mcp_manager {
+                                    if let Some(mgr) = mcp_manager.as_deref_mut() {
                                         mgr.mark_tools_dirty();
                                     }
                                 }
                                 state.cancel_active_discovery();
                                 state.cancel_active_mcp_reconnect();
                                 background_tasks.abort_all();
+                                state.mcp_connecting = false;
+                                state.pending_startup_prompt = None;
                                 background_busy = false;
                                 state.is_busy = false;
                                 state.status = None;
@@ -1443,23 +1669,36 @@ pub async fn run_interactive_mode_with_registry(
                                                 );
                                                 continue 'outer;
                                             }
+                                            if state.mcp_connecting {
+                                                state.pending_startup_prompt =
+                                                    Some((trimmed.to_string(), submitted));
+                                                state.begin_busy_operation(
+                                                    "Connecting MCP servers...",
+                                                );
+                                                render_and_mark_approval(
+                                                    &mut state,
+                                                    &mut editor,
+                                                    &mut last_editor_theme_gen,
+                                                    session,
+                                                    &mut terminal,
+                                                    &mut renderer,
+                                                );
+                                                continue 'outer;
+                                            }
                                             let mcp_refresh_targets = mcp_manager
                                                 .as_deref_mut()
                                                 .filter(|mgr| mgr.take_tools_dirty())
                                                 .map(|mgr| mgr.snapshot_tool_refresh_targets());
-                                            let expanded_cmd = session.expand_input(trimmed);
-                                            reset_scroll_to_bottom(&mut state);
-                                            state.items.push(TranscriptItem::User(trimmed.to_string()));
-                                            state.last_prompt_text = Some(trimmed.to_string());
-                                            state.last_prompt_content = None;
-                                            state.overflow_retried = false;
-                                            state.begin_busy_operation("Preparing turn...");
-                                            if let Some(old) = state.fg_op_handle.take() {
-                                                old.abort();
-                                            }
-                                            state.active_fg_op_gen =
-                                                state.active_fg_op_gen.wrapping_add(1);
-                                            state.fg_prep_had_mcp_refresh = mcp_refresh_targets.is_some();
+                                            let trimmed_owned = trimmed.to_string();
+                                            launch_foreground_turn(
+                                                trimmed_owned,
+                                                submitted,
+                                                session,
+                                                &mut state,
+                                                mcp_refresh_targets,
+                                                &agent_tx,
+                                                &mut turn_running,
+                                            );
                                             render_and_mark_approval(
                                                 &mut state,
                                                 &mut editor,
@@ -1468,17 +1707,6 @@ pub async fn run_interactive_mode_with_registry(
                                                 &mut terminal,
                                                 &mut renderer,
                                             );
-                                            state.fg_op_handle = Some(start_turn_preparation(
-                                                session,
-                                                state.active_fg_op_gen,
-                                                expanded_cmd,
-                                                submitted,
-                                                session.cwd.clone(),
-                                                mcp_refresh_targets,
-                                                state.auth_file.as_deref(),
-                                                &agent_tx,
-                                            ));
-                                            turn_running = true;
                                         }
                                     }
                                 }
@@ -1608,6 +1836,16 @@ pub async fn run_interactive_mode_with_registry(
                         )
                         .await;
                         should_render = true;
+                    } else if let AgentSignal::McpStartupConnected(res) = sig {
+                        mcp_manager.apply_startup_result(
+                            *res,
+                            session,
+                            &mut state,
+                            codemode_enabled,
+                            &agent_tx,
+                            &mut turn_running,
+                        );
+                        should_render = true;
                     } else if matches!(sig, AgentSignal::FileCompletionWarmed) {
                         if state.selector.is_none() && !state.has_tool_approval() {
                             update_autocomplete_for_state(
@@ -1702,6 +1940,13 @@ pub async fn run_interactive_mode_with_registry(
     state.cancel_active_mcp_reconnect();
     state.abort_turn_tasks();
     background_tasks.abort_all();
+    while let Ok(sig) = agent_rx.try_recv() {
+        if let AgentSignal::McpStartupConnected(res) = sig {
+            if let Ok(mgr) = *res {
+                let _ = tokio::time::timeout(Duration::from_secs(3), mgr.close_all()).await;
+            }
+        }
+    }
     if let Some(pending) = state.pending_approval.take() {
         let _ = pending.reply_tx.send(false);
     }

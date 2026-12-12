@@ -638,6 +638,7 @@ pub(crate) enum AgentSignal {
         generation: u64,
         servers: Vec<String>,
     },
+    McpStartupConnected(Box<Result<crate::mcp_manager::McpManager, String>>),
     FileCompletionWarmed,
 }
 
@@ -799,6 +800,7 @@ pub(in crate::interactive) fn apply_agent_signal(
         | AgentSignal::McpReconnectPanicked { .. }
         | AgentSignal::McpSandboxReconnected { .. }
         | AgentSignal::McpSandboxReconnectPanicked { .. }
+        | AgentSignal::McpStartupConnected(_)
         | AgentSignal::FileCompletionWarmed => false,
     }
 }
@@ -1643,6 +1645,10 @@ pub(in crate::interactive) async fn drain_agent_signals_report_async(
         }
         if matches!(signal, AgentSignal::FileCompletionWarmed) {
             state.file_completion_warmed = true;
+            continue;
+        }
+        if let AgentSignal::McpStartupConnected(res) = signal {
+            state.pending_startup_mcp = Some(*res);
             continue;
         }
         if let AgentSignal::McpReconnected {

@@ -16,6 +16,7 @@ use super::{
 pub(crate) struct BootstrappedSession {
     pub(crate) session: AgentSession,
     pub(crate) mcp_manager: Option<McpManager>,
+    pub(crate) connect_mcp_in_background: bool,
     pub(crate) is_interactive: bool,
     pub(crate) cli_mode: CliMode,
 }
@@ -439,7 +440,7 @@ pub(crate) async fn bootstrap_session(
             }
         },
         async {
-            if !args.no_tools && !args.no_mcp {
+            if !is_interactive && !args.no_tools && !args.no_mcp {
                 McpManager::connect_from_configs_with_sandbox_state(
                     &cwd,
                     trusted,
@@ -504,6 +505,7 @@ pub(crate) async fn bootstrap_session(
     Ok(BootstrappedSession {
         session: agent_session,
         mcp_manager,
+        connect_mcp_in_background: is_interactive && !args.no_tools && !args.no_mcp,
         is_interactive,
         cli_mode,
     })
