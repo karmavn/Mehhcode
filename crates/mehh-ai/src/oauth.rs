@@ -1147,6 +1147,23 @@ impl Drop for FileLockGuard {
 /// Acquires an advisory file lock on `<path>.lock`, first serializing in-process tasks
 /// via `tokio::sync::Mutex` without blocking Tokio runtime worker threads, then locking
 /// the file inside `tokio::task::spawn_blocking`.
+/// Ensures `parent` exists, using `0o700` mode on Unix so lock pre-creation
+/// never widens directory permissions ahead of restricted credential/config writes.
+pub fn create_private_dir_all(parent: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(parent)
+    }
+}
+
 pub async fn acquire_file_lock(
     lock_path: &std::path::Path,
     in_process_mutex: std::sync::Arc<tokio::sync::Mutex<()>>,
@@ -1160,7 +1177,7 @@ pub async fn acquire_file_lock(
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
         {
-            std::fs::create_dir_all(parent).with_context(|| {
+            create_private_dir_all(parent).with_context(|| {
                 format!("Failed to create parent directory for lock file '{}'", parent.display())
             })?;
         }

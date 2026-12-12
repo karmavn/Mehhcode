@@ -1088,6 +1088,7 @@ impl Drop for StdioTransport {
         if let Ok(mut guard) = self.sandboxed_child.lock() {
             if let Some(sb) = guard.take() {
                 sb.terminate();
+                let _ = sb.wait_job_empty_timeout(150);
             }
         }
         if let Ok(mut guard) = self.proxy_guard.lock() {

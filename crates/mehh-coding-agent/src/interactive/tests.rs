@@ -10995,7 +10995,7 @@ async fn startup_mcp_signal_attaches_tools_after_first_frame_and_before_first_tu
     let (agent_tx, _agent_rx) = tokio::sync::mpsc::unbounded_channel();
     let mut turn_running = false;
     super::events::apply_startup_mcp_signal(
-        Ok(connected_mgr),
+        (state.startup_mcp_generation, Ok(connected_mgr)),
         &mut mcp_slot,
         &mut session,
         &mut state,
@@ -11019,6 +11019,63 @@ async fn startup_mcp_signal_attaches_tools_after_first_frame_and_before_first_tu
     if let Some(mgr) = mcp_slot {
         mgr.close_all().await;
     }
+}
+
+#[tokio::test]
+async fn stale_startup_mcp_signal_is_ignored_and_duplicate_submit_is_rejected_while_connecting() {
+    let dir = crate::TempTestDir::new("startup_mcp_gen_guard");
+    let mut session = make_test_session_in(dir.path().to_path_buf());
+    session.set_api_key(Some("test-key".to_string()));
+    let mut state = make_test_state();
+    state.mcp_connecting = true;
+    state.startup_mcp_generation = 1;
+    state.pending_startup_prompt = Some(("first prompt".to_string(), "first prompt".to_string()));
+
+    // Duplicate prompt while startup MCP already has a queued prompt must be rejected.
+    let outcome = super::events::handle_busy_submit_or_notice(
+        "second prompt",
+        false,
+        false,
+        false,
+        &session,
+        &mut state,
+    )
+    .await;
+    assert!(matches!(outcome, super::events::BusySubmitOutcome::Rejected));
+    assert_eq!(
+        state.pending_startup_prompt,
+        Some(("first prompt".to_string(), "first prompt".to_string()))
+    );
+
+    // Simulate Esc/Ctrl+C advancing generation, then a stale generation=1 signal arrives.
+    state.startup_mcp_generation = 2;
+    state.mcp_connecting = false;
+    state.pending_startup_prompt = None;
+    let mut mcp_slot: Option<McpManager> = Some(McpManager::default());
+    let (agent_tx, _agent_rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut turn_running = false;
+    super::events::apply_startup_mcp_signal(
+        (1, Ok(McpManager::default())),
+        &mut mcp_slot,
+        &mut session,
+        &mut state,
+        false,
+        &agent_tx,
+        &mut turn_running,
+    );
+    assert!(!turn_running, "stale startup MCP signal must not launch a turn");
+    assert!(state.items.iter().all(|it| !matches!(
+        it,
+        TranscriptItem::System(s) if s.contains("MCP startup failed")
+    )));
+    if let Some(mgr) = mcp_slot {
+        mgr.close_all().await;
+    }
+
+    // Switching sessions (/clear or /new) clears any queued startup prompt.
+    state.pending_startup_prompt = Some(("stale prompt".to_string(), "stale prompt".to_string()));
+    state.reset_transcript_metadata();
+    assert!(state.pending_startup_prompt.is_none());
 }
 
 #[test]

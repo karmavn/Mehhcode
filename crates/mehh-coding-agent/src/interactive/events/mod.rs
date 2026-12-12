@@ -154,8 +154,14 @@ pub(in crate::interactive) async fn handle_busy_submit_or_notice(
         };
     }
     if background_busy {
-        state.items.push(TranscriptItem::System(
+        state.push_item(TranscriptItem::System(
             "Wait for the current background operation to finish before submitting.".to_string(),
+        ));
+        return BusySubmitOutcome::Rejected;
+    }
+    if state.mcp_connecting && state.pending_startup_prompt.is_some() {
+        state.push_item(TranscriptItem::System(
+            "Wait for the initial MCP connection before submitting another prompt.".to_string(),
         ));
         return BusySubmitOutcome::Rejected;
     }
@@ -353,7 +359,7 @@ pub(in crate::interactive) fn launch_foreground_turn(
 ) {
     let expanded_cmd = session.expand_input(&trimmed);
     reset_scroll_to_bottom(state);
-    state.items.push(TranscriptItem::User(trimmed.clone()));
+    state.push_item(TranscriptItem::User(trimmed.clone()));
     state.last_prompt_text = Some(trimmed);
     state.last_prompt_content = None;
     state.overflow_retried = false;
@@ -377,7 +383,7 @@ pub(in crate::interactive) fn launch_foreground_turn(
 }
 
 pub(in crate::interactive) fn apply_startup_mcp_signal(
-    result: Result<McpManager, String>,
+    completion: (u64, Result<McpManager, String>),
     mcp_slot: &mut Option<McpManager>,
     session: &mut AgentSession,
     state: &mut InteractiveState,
@@ -385,14 +391,23 @@ pub(in crate::interactive) fn apply_startup_mcp_signal(
     agent_tx: &tokio::sync::mpsc::UnboundedSender<AgentSignal>,
     turn_running: &mut bool,
 ) {
+    let (generation, result) = completion;
+    if generation != state.startup_mcp_generation {
+        if let Ok(mgr) = result {
+            tokio::spawn(async move {
+                let _ = tokio::time::timeout(Duration::from_secs(3), mgr.close_all()).await;
+            });
+        }
+        return;
+    }
     state.mcp_connecting = false;
     match result {
         Ok(mgr) => {
             state.mcp_summaries = mgr.summaries().to_vec();
             sync_mcp_tools(session, mgr.tools().to_vec(), codemode_enabled);
-            for summary in &state.mcp_summaries {
+            for summary in mgr.summaries() {
                 if let Some(ref err) = summary.error {
-                    state.items.push(TranscriptItem::System(format!(
+                    state.push_item(TranscriptItem::System(format!(
                         "Warning: MCP server '{}' failed to connect: {}",
                         summary.server, err
                     )));
@@ -401,7 +416,7 @@ pub(in crate::interactive) fn apply_startup_mcp_signal(
             *mcp_slot = Some(mgr);
         }
         Err(err) => {
-            state.items.push(TranscriptItem::System(format!(
+            state.push_item(TranscriptItem::System(format!(
                 "Warning: MCP startup failed: {err}"
             )));
         }
@@ -441,17 +456,18 @@ impl McpManagerSlot<'_> {
 
     fn apply_startup_result(
         &mut self,
-        result: Result<McpManager, String>,
+        completion: (u64, Result<McpManager, String>),
         session: &mut AgentSession,
         state: &mut InteractiveState,
         codemode_enabled: bool,
         agent_tx: &tokio::sync::mpsc::UnboundedSender<AgentSignal>,
         turn_running: &mut bool,
     ) {
+        let (generation, result) = completion;
         match self {
             Self::Owned(slot) => {
                 apply_startup_mcp_signal(
-                    result,
+                    (generation, result),
                     slot,
                     session,
                     state,
@@ -461,13 +477,35 @@ impl McpManagerSlot<'_> {
                 );
             }
             Self::Borrowed(_) => {
-                state.mcp_connecting = false;
+                if generation == state.startup_mcp_generation {
+                    state.mcp_connecting = false;
+                }
                 if let Ok(mgr) = result {
                     tokio::spawn(async move {
                         let _ = tokio::time::timeout(Duration::from_secs(3), mgr.close_all()).await;
                     });
                 }
             }
+        }
+    }
+
+    fn drain_pending_startup(
+        &mut self,
+        session: &mut AgentSession,
+        state: &mut InteractiveState,
+        codemode_enabled: bool,
+        agent_tx: &tokio::sync::mpsc::UnboundedSender<AgentSignal>,
+        turn_running: &mut bool,
+    ) {
+        if let Some(completion) = state.pending_startup_mcp.take() {
+            self.apply_startup_result(
+                completion,
+                session,
+                state,
+                codemode_enabled,
+                agent_tx,
+                turn_running,
+            );
         }
     }
 }
@@ -603,6 +641,7 @@ async fn run_interactive_mode_inner(
         handle: Some(reader_handle),
     };
     let mut background_tasks = TaskAbortGuard::new();
+    let mut startup_mcp_handle: Option<tokio::task::JoinHandle<()>> = None;
 
     // Agent event channel. The extra sender keeps the channel open between turns.
     let (agent_tx, mut agent_rx) = tokio::sync::mpsc::unbounded_channel::<AgentSignal>();
@@ -627,7 +666,7 @@ async fn run_interactive_mode_inner(
         None => {
             let (reg, warn) = load_interactive_registry(&state);
             if let Some(w) = warn {
-                state.items.push(TranscriptItem::System(w));
+                state.push_item(TranscriptItem::System(w));
             }
             reg
         }
@@ -723,6 +762,8 @@ async fn run_interactive_mode_inner(
 
     if connect_mcp_on_startup && mcp_manager.as_deref().is_none() {
         state.mcp_connecting = true;
+        state.startup_mcp_generation = state.startup_mcp_generation.wrapping_add(1);
+        let startup_gen = state.startup_mcp_generation;
         let mcp_cwd = session.cwd.clone();
         let mcp_trusted = session.trusted;
         let mcp_sandbox = session.sandbox_config.clone();
@@ -737,9 +778,12 @@ async fn run_interactive_mode_inner(
             )
             .await
             .map_err(|e| format!("{e:#}"));
-            let _ = tx_mcp.send(AgentSignal::McpStartupConnected(Box::new(res)));
+            let _ = tx_mcp.send(AgentSignal::McpStartupConnected {
+                generation: startup_gen,
+                result: Box::new(res),
+            });
         });
-        background_tasks.push(handle.abort_handle());
+        startup_mcp_handle = Some(handle);
     }
 
     'outer: loop {
@@ -812,16 +856,13 @@ async fn run_interactive_mode_inner(
                             background_tasks.push(handle);
                         }
                         apply_running_transition(running_opt, &mut turn_running, &mut background_busy);
-                        if let Some(res) = state.pending_startup_mcp.take() {
-                            mcp_manager.apply_startup_result(
-                                res,
-                                session,
-                                &mut state,
-                                codemode_enabled,
-                                &agent_tx,
-                                &mut turn_running,
-                            );
-                        }
+                        mcp_manager.drain_pending_startup(
+                            session,
+                            &mut state,
+                            codemode_enabled,
+                            &agent_tx,
+                            &mut turn_running,
+                        );
                         let restored_draft = restore_pending_editor_text(&mut state, &mut editor);
                         let mut warmed_ac = false;
                         if std::mem::take(&mut state.file_completion_warmed)
@@ -938,16 +979,13 @@ async fn run_interactive_mode_inner(
                         for handle in state.pending_bg_handles.drain(..) {
                             background_tasks.push(handle);
                         }
-                        if let Some(res) = state.pending_startup_mcp.take() {
-                            mcp_manager.apply_startup_result(
-                                res,
-                                session,
-                                &mut state,
-                                codemode_enabled,
-                                &agent_tx,
-                                &mut turn_running,
-                            );
-                        }
+                        mcp_manager.drain_pending_startup(
+                            session,
+                            &mut state,
+                            codemode_enabled,
+                            &agent_tx,
+                            &mut turn_running,
+                        );
                         let reconnected = drain_pending_mcp_reconnect(
                             &mut state,
                             mcp_manager.as_deref_mut(),
@@ -958,16 +996,13 @@ async fn run_interactive_mode_inner(
                         )
                         .await;
                         apply_running_transition(running_opt, &mut turn_running, &mut background_busy);
-                        if let Some(res) = state.pending_startup_mcp.take() {
-                            mcp_manager.apply_startup_result(
-                                res,
-                                session,
-                                &mut state,
-                                codemode_enabled,
-                                &agent_tx,
-                                &mut turn_running,
-                            );
-                        }
+                        mcp_manager.drain_pending_startup(
+                            session,
+                            &mut state,
+                            codemode_enabled,
+                            &agent_tx,
+                            &mut turn_running,
+                        );
                         let restored_draft = restore_pending_editor_text(&mut state, &mut editor);
                         if std::mem::take(&mut state.file_completion_warmed)
                             && state.selector.is_none()
@@ -1026,16 +1061,13 @@ async fn run_interactive_mode_inner(
                         for handle in state.pending_bg_handles.drain(..) {
                             background_tasks.push(handle);
                         }
-                        if let Some(res) = state.pending_startup_mcp.take() {
-                            mcp_manager.apply_startup_result(
-                                res,
-                                session,
-                                &mut state,
-                                codemode_enabled,
-                                &agent_tx,
-                                &mut turn_running,
-                            );
-                        }
+                        mcp_manager.drain_pending_startup(
+                            session,
+                            &mut state,
+                            codemode_enabled,
+                            &agent_tx,
+                            &mut turn_running,
+                        );
                         let reconnected = drain_pending_mcp_reconnect(
                             &mut state,
                             mcp_manager.as_deref_mut(),
@@ -1046,16 +1078,13 @@ async fn run_interactive_mode_inner(
                         )
                         .await;
                         apply_running_transition(running_opt, &mut turn_running, &mut background_busy);
-                        if let Some(res) = state.pending_startup_mcp.take() {
-                            mcp_manager.apply_startup_result(
-                                res,
-                                session,
-                                &mut state,
-                                codemode_enabled,
-                                &agent_tx,
-                                &mut turn_running,
-                            );
-                        }
+                        mcp_manager.drain_pending_startup(
+                            session,
+                            &mut state,
+                            codemode_enabled,
+                            &agent_tx,
+                            &mut turn_running,
+                        );
                         let restored_draft = restore_pending_editor_text(&mut state, &mut editor);
                         let mut warmed_ac = false;
                         if std::mem::take(&mut state.file_completion_warmed)
@@ -1273,6 +1302,10 @@ async fn run_interactive_mode_inner(
                                     && (!state.discovery_is_background_auto
                                         || (editor.is_empty() && editor.autocomplete.is_none())))
                                     || state.mcp_reconnect_handle.is_some()
+                                    || state.mcp_connecting
+                                    || startup_mcp_handle
+                                        .as_ref()
+                                        .is_some_and(|h| !h.is_finished())
                                     || background_tasks.has_pending())
                             {
                                 session.abort();
@@ -1288,13 +1321,27 @@ async fn run_interactive_mode_inner(
                                 state.cancel_active_discovery();
                                 state.cancel_active_mcp_reconnect();
                                 background_tasks.abort_all();
+                                state.startup_mcp_generation =
+                                    state.startup_mcp_generation.wrapping_add(1);
+                                if let Some(h) = startup_mcp_handle.take() {
+                                    h.abort();
+                                }
+                                if let Some((_gen, Ok(mgr))) = state.pending_startup_mcp.take() {
+                                    tokio::spawn(async move {
+                                        let _ = tokio::time::timeout(
+                                            Duration::from_secs(3),
+                                            mgr.close_all(),
+                                        )
+                                        .await;
+                                    });
+                                }
                                 state.mcp_connecting = false;
                                 state.pending_startup_prompt = None;
                                 background_busy = false;
                                 state.is_busy = false;
                                 state.status = None;
                                 state.discovery_status = None;
-                                state.items.push(TranscriptItem::System(
+                                state.push_item(TranscriptItem::System(
                                     "Cancelled background operation.".to_string(),
                                 ));
                                 render_and_mark_approval(
@@ -1856,9 +1903,10 @@ async fn run_interactive_mode_inner(
                         )
                         .await;
                         should_render = true;
-                    } else if let AgentSignal::McpStartupConnected(res) = sig {
+                    } else if let AgentSignal::McpStartupConnected { generation, result } = sig {
+                        startup_mcp_handle = None;
                         mcp_manager.apply_startup_result(
-                            *res,
+                            (generation, *result),
                             session,
                             &mut state,
                             codemode_enabled,
@@ -1960,9 +2008,20 @@ async fn run_interactive_mode_inner(
     state.cancel_active_mcp_reconnect();
     state.abort_turn_tasks();
     background_tasks.abort_all();
+    if let Some(mut handle) = startup_mcp_handle.take() {
+        if tokio::time::timeout(Duration::from_millis(500), &mut handle)
+            .await
+            .is_err()
+        {
+            handle.abort();
+        }
+    }
+    if let Some((_gen, Ok(mgr))) = state.pending_startup_mcp.take() {
+        let _ = tokio::time::timeout(Duration::from_secs(3), mgr.close_all()).await;
+    }
     while let Ok(sig) = agent_rx.try_recv() {
-        if let AgentSignal::McpStartupConnected(res) = sig {
-            if let Ok(mgr) = *res {
+        if let AgentSignal::McpStartupConnected { result, .. } = sig {
+            if let Ok(mgr) = *result {
                 let _ = tokio::time::timeout(Duration::from_secs(3), mgr.close_all()).await;
             }
         }

@@ -28,7 +28,7 @@ fn trust_lock_mutex(path: &Path) -> Arc<Mutex<()>> {
 
 fn with_trust_file_lock<T>(path: &Path, f: impl FnOnce() -> anyhow::Result<T>) -> anyhow::Result<T> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent)
+        mehh_ai::oauth::create_private_dir_all(parent)
             .with_context(|| format!("Failed to create trust directory: {}", parent.display()))?;
     }
     let mut lock_os = path.as_os_str().to_os_string();

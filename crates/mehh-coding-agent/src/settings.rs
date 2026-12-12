@@ -29,7 +29,7 @@ pub(crate) fn with_settings_file_lock<T>(
     f: impl FnOnce() -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent)
+        mehh_ai::oauth::create_private_dir_all(parent)
             .with_context(|| format!("Failed to create directory for {}", path.display()))?;
     }
     let mut lock_os_str = path.as_os_str().to_os_string();

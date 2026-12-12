@@ -430,11 +430,13 @@ pub struct InteractiveState {
     pub(in crate::interactive) mcp_reconnect_fail_closed: bool,
     /// True when initial interactive startup MCP connections are still running in the background.
     pub mcp_connecting: bool,
+    /// Monotonic generation ID for startup MCP connection; stale completions after Esc/Ctrl+C are closed and dropped.
+    pub(in crate::interactive) startup_mcp_generation: u64,
     /// Prompt `(trimmed, submitted)` submitted before startup MCP connections finished.
     pub(in crate::interactive) pending_startup_prompt: Option<(String, String)>,
-    /// Completed startup MCP connection result stashed while draining signals between events.
+    /// Completed startup MCP connection `(generation, result)` stashed while draining signals between events.
     pub(in crate::interactive) pending_startup_mcp:
-        Option<Result<crate::mcp_manager::McpManager, String>>,
+        Option<(u64, Result<crate::mcp_manager::McpManager, String>)>,
     pub(in crate::interactive) cached_custom_provider_ids: Option<Vec<String>>,
     pub(in crate::interactive) cached_available_themes: Option<Vec<String>>,
     pub(crate) item_revisions: Vec<u64>,
@@ -560,6 +562,7 @@ impl InteractiveState {
             mcp_reconnect_handle: None,
             mcp_reconnect_fail_closed: false,
             mcp_connecting: false,
+            startup_mcp_generation: 0,
             pending_startup_prompt: None,
             pending_startup_mcp: None,
             cached_custom_provider_ids: None,
@@ -794,6 +797,7 @@ impl InteractiveState {
         self.overflow_retried = false;
         self.turn_start_idx = None;
         self.last_turn_error = None;
+        self.pending_startup_prompt = None;
         self.approval_first_rendered_at = None;
         self.item_revisions.clear();
         mehh_ai::lock_recover(&self.transcript_cache).clear();
