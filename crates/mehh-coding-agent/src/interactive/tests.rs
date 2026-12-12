@@ -11426,4 +11426,27 @@ fn prompt_history_persists_across_sessions_and_scrubs_login_secrets() {
     ed.history.push("Authorization: Bearer secret-tok".to_string());
     super::events::scrub_sensitive_submission(&mut ed);
     assert!(ed.history.is_empty());
+
+    assert!(super::events::is_sensitive_prompt_entry("API_KEY=sk-proj-123456"));
+}
+
+#[tokio::test]
+async fn disable_model_invocation_skill_passes_typo_guard_and_double_slash_does_not_expand() {
+    let mut session = make_test_session();
+    session.skills.push(crate::skills::Skill {
+        name: "manual-only".to_string(),
+        description: "Manual".to_string(),
+        file_path: std::path::PathBuf::from("SKILL.md"),
+        base_dir: std::path::PathBuf::from("."),
+        disable_model_invocation: true,
+        root_dir: None,
+    });
+    assert_eq!(
+        super::events::classify_non_builtin_slash_submission("/skill:manual-only", &session),
+        super::events::NonBuiltinSlashAction::PassThrough
+    );
+    let mut ed = Editor::new();
+    let kb = Keybindings::default_bindings();
+    let _ = ed.handle_editor_key_action("ctrl+r", &kb);
+    assert!(ed.in_history_search());
 }

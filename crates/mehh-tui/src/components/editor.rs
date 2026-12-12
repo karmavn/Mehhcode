@@ -561,12 +561,13 @@ impl Editor {
                     let first_line = entry.lines().next().unwrap_or("");
                     let clean_entry = sanitize_terminal_text_cow(first_line, false);
                     format!(
-                        "{}(reverse-i-search)`{clean_q}{CURSOR_MARKER}': {clean_entry}",
-                        theme.fg(&theme.accent, "")
+                        "{}`{clean_q}{CURSOR_MARKER}': {clean_entry}",
+                        theme.fg(&theme.accent, "(reverse-i-search)")
                     )
                 }
                 None => format!(
-                    "(reverse-i-search)`{clean_q}{CURSOR_MARKER}': {}",
+                    "{}`{clean_q}{CURSOR_MARKER}': {}",
+                    theme.fg(&theme.accent, "(reverse-i-search)"),
                     theme.fg(&theme.dim, "no match")
                 ),
             };
@@ -721,7 +722,6 @@ impl Editor {
         self.lines = vec![String::new()];
         self.cursor_row = 0;
         self.cursor_col = 0;
-        self.pastes.clear();
         self.history_idx = None;
         self.history_draft = None;
         self.clear_autocomplete();
@@ -729,6 +729,11 @@ impl Editor {
         self.history_search = None;
         self.last_action = None;
         self.last_typing_undo = None;
+    }
+
+    /// Returns `true` when inline reverse history search (`Ctrl+R`) is active.
+    pub fn in_history_search(&self) -> bool {
+        self.history_search.is_some()
     }
 
     /// Replaces editor history (retaining at most the newest [`MAX_HISTORY_ENTRIES`]).
@@ -775,14 +780,13 @@ impl Editor {
         }
     }
 
-    fn visual_wrap_content_width(&self) -> usize {
+    fn visual_wrap_params(&self) -> (usize, usize) {
         let render_w = self.last_render_width.0.load(Ordering::Relaxed);
         if render_w == 0 {
-            return 0;
+            return (0, 0);
         }
         let clean_prefix = sanitize_terminal_text_cow(&self.prompt_prefix, false);
-        let prefix_w = visible_width(&clean_prefix);
-        render_w.saturating_sub(prefix_w).max(1)
+        (visible_width(&clean_prefix), render_w)
     }
 
     /// Pop the most recent history entry if `pred` returns `true` for it.
@@ -1444,22 +1448,32 @@ impl Editor {
 
         if has(TuiAction::CursorUp) {
             self.last_action = Some(EditorLastAction::Other);
-            let content_w = self.visual_wrap_content_width();
+            let (prefix_w, total_w) = self.visual_wrap_params();
             let line = &self.lines[self.cursor_row];
             let clamped_col = self.cursor_col.min(line.chars().count());
-            let chunks = visual_wrap_chunks(line, content_w);
+            let chunks = visual_wrap_chunks(line, prefix_w, total_w);
             let cur_chunk_idx = chunk_index_for_char_col(&chunks, clamped_col);
             let (cur_start, _) = chunks[cur_chunk_idx];
-            let target_disp = *self
-                .preferred_display_col
-                .get_or_insert_with(|| display_col_in_chunk(line, cur_start, clamped_col));
+            let cur_indent = if total_w > 0 && cur_chunk_idx == 0 {
+                prefix_w
+            } else {
+                0
+            };
+            let target_screen_x = *self.preferred_display_col.get_or_insert_with(|| {
+                cur_indent + display_col_in_chunk(line, cur_start, clamped_col)
+            });
 
             if cur_chunk_idx > 0 {
-                let (prev_start, prev_end) = chunks[cur_chunk_idx - 1];
+                let prev_chunk_idx = cur_chunk_idx - 1;
+                let (prev_start, prev_end) = chunks[prev_chunk_idx];
+                let prev_indent = if total_w > 0 && prev_chunk_idx == 0 {
+                    prefix_w
+                } else {
+                    0
+                };
+                let target_local = target_screen_x.saturating_sub(prev_indent);
                 let raw_target =
-                    char_col_for_display_col(line, prev_start, prev_end, target_disp);
-                // Keep non-last wrapped row strictly inside `[prev_start..prev_end)` so a subsequent
-                // Up/Down stays synchronized with the visual row index.
+                    char_col_for_display_col(line, prev_start, prev_end, target_local);
                 self.cursor_col = if raw_target >= prev_end && prev_end > prev_start {
                     prev_grapheme_char_col(line, prev_end)
                 } else {
@@ -1470,10 +1484,17 @@ impl Editor {
             } else if self.cursor_row > 0 {
                 self.cursor_row -= 1;
                 let prev_line = &self.lines[self.cursor_row];
-                let prev_chunks = visual_wrap_chunks(prev_line, content_w);
+                let prev_chunks = visual_wrap_chunks(prev_line, prefix_w, total_w);
+                let last_idx = prev_chunks.len().saturating_sub(1);
                 let (last_start, last_end) = prev_chunks.last().copied().unwrap_or((0, 0));
+                let last_indent = if total_w > 0 && last_idx == 0 {
+                    prefix_w
+                } else {
+                    0
+                };
+                let target_local = target_screen_x.saturating_sub(last_indent);
                 self.cursor_col =
-                    char_col_for_display_col(prev_line, last_start, last_end, target_disp);
+                    char_col_for_display_col(prev_line, last_start, last_end, target_local);
                 self.sync_autocomplete_after_cursor_move();
                 return (EditorKeyResult::HandledNoChange, None);
             } else if self.history_prev() {
@@ -1487,21 +1508,27 @@ impl Editor {
 
         if has(TuiAction::CursorDown) {
             self.last_action = Some(EditorLastAction::Other);
-            let content_w = self.visual_wrap_content_width();
+            let (prefix_w, total_w) = self.visual_wrap_params();
             let line = &self.lines[self.cursor_row];
             let clamped_col = self.cursor_col.min(line.chars().count());
-            let chunks = visual_wrap_chunks(line, content_w);
+            let chunks = visual_wrap_chunks(line, prefix_w, total_w);
             let cur_chunk_idx = chunk_index_for_char_col(&chunks, clamped_col);
             let (cur_start, _) = chunks[cur_chunk_idx];
-            let target_disp = *self
-                .preferred_display_col
-                .get_or_insert_with(|| display_col_in_chunk(line, cur_start, clamped_col));
+            let cur_indent = if total_w > 0 && cur_chunk_idx == 0 {
+                prefix_w
+            } else {
+                0
+            };
+            let target_screen_x = *self.preferred_display_col.get_or_insert_with(|| {
+                cur_indent + display_col_in_chunk(line, cur_start, clamped_col)
+            });
 
             if cur_chunk_idx + 1 < chunks.len() {
                 let next_idx = cur_chunk_idx + 1;
                 let (next_start, next_end) = chunks[next_idx];
+                let target_local = target_screen_x; // continuation chunks start at indent 0
                 let raw_target =
-                    char_col_for_display_col(line, next_start, next_end, target_disp);
+                    char_col_for_display_col(line, next_start, next_end, target_local);
                 let is_last = next_idx + 1 == chunks.len();
                 self.cursor_col = if !is_last && raw_target >= next_end && next_end > next_start {
                     prev_grapheme_char_col(line, next_end)
@@ -1513,10 +1540,12 @@ impl Editor {
             } else if self.cursor_row + 1 < self.lines.len() {
                 self.cursor_row += 1;
                 let next_line = &self.lines[self.cursor_row];
-                let next_chunks = visual_wrap_chunks(next_line, content_w);
+                let next_chunks = visual_wrap_chunks(next_line, prefix_w, total_w);
                 let (first_start, first_end) = next_chunks.first().copied().unwrap_or((0, 0));
+                let first_indent = if total_w > 0 { prefix_w } else { 0 };
+                let target_local = target_screen_x.saturating_sub(first_indent);
                 let raw_target =
-                    char_col_for_display_col(next_line, first_start, first_end, target_disp);
+                    char_col_for_display_col(next_line, first_start, first_end, target_local);
                 let is_last = next_chunks.len() <= 1;
                 self.cursor_col =
                     if !is_last && raw_target >= first_end && first_end > first_start {
@@ -1796,27 +1825,98 @@ fn next_grapheme_char_col(line: &str, cursor_col: usize) -> usize {
     char_pos
 }
 
-fn visual_wrap_chunks(line: &str, content_width: usize) -> Vec<(usize, usize)> {
+fn visual_wrap_chunks(line: &str, prefix_w: usize, total_width: usize) -> Vec<(usize, usize)> {
     let total_chars = line.chars().count();
-    if content_width == 0 || line.is_empty() {
+    if total_width == 0 || line.is_empty() {
         return vec![(0, total_chars)];
     }
-    let mut chunks = Vec::new();
-    let mut start_char = 0usize;
+
+    // Tokenize into alternating whitespace / non-whitespace spans matching `wrap_text_with_ansi`,
+    // keeping chunks contiguous across char indices `[0..total_chars]`.
+    let mut tokens: Vec<(usize, usize, usize, bool)> = Vec::new();
     let mut cur_char = 0usize;
-    let mut col_w = 0usize;
-    for g in line.graphemes(true) {
-        let g_chars = g.chars().count();
-        let gw = visible_width(g);
-        if col_w > 0 && col_w + gw > content_width {
-            chunks.push((start_char, cur_char));
-            start_char = cur_char;
-            col_w = 0;
+    let mut chars_iter = line.chars().peekable();
+    while let Some(&first) = chars_iter.peek() {
+        let is_space = first.is_whitespace();
+        let start_c = cur_char;
+        let mut s = String::new();
+        while let Some(&c) = chars_iter.peek() {
+            if c.is_whitespace() != is_space {
+                break;
+            }
+            s.push(c);
+            chars_iter.next();
+            cur_char += 1;
         }
-        col_w += gw;
-        cur_char += g_chars;
+        let vis_w = visible_width(&s);
+        tokens.push((start_c, cur_char, vis_w, is_space));
     }
-    chunks.push((start_char, cur_char.max(start_char)));
+
+    let mut chunks = Vec::new();
+    let mut chunk_start = 0usize;
+    let mut cur_w = prefix_w.min(total_width);
+    let mut row_min_w = cur_w;
+    let mut has_content = false;
+
+    for (tok_start, tok_end, tok_w, is_space) in tokens {
+        if tok_w > total_width {
+            if has_content {
+                chunks.push((chunk_start, tok_start));
+                chunk_start = tok_start;
+                cur_w = 0;
+                row_min_w = 0;
+                has_content = false;
+            }
+            if is_space {
+                chunks.push((chunk_start, tok_end));
+                chunk_start = tok_end;
+                cur_w = 0;
+                row_min_w = 0;
+                continue;
+            }
+            // Long non-space word > total_width: wrap by grapheme cluster.
+            let slice_start = char_to_byte_idx(line, tok_start).0;
+            let slice_end = char_to_byte_idx(line, tok_end).0;
+            let mut g_char = tok_start;
+            for g in line[slice_start..slice_end].graphemes(true) {
+                let g_chars = g.chars().count();
+                let gw = visible_width(g);
+                if cur_w > row_min_w && cur_w + gw > total_width {
+                    chunks.push((chunk_start, g_char));
+                    chunk_start = g_char;
+                    cur_w = 0;
+                    row_min_w = 0;
+                }
+                cur_w += gw;
+                g_char += g_chars;
+                has_content = true;
+            }
+            continue;
+        }
+
+        if has_content && cur_w + tok_w > total_width {
+            if is_space {
+                chunks.push((chunk_start, tok_end));
+                chunk_start = tok_end;
+                cur_w = 0;
+                row_min_w = 0;
+                has_content = false;
+            } else {
+                chunks.push((chunk_start, tok_start));
+                chunk_start = tok_start;
+                cur_w = tok_w;
+                row_min_w = 0;
+                has_content = true;
+            }
+        } else {
+            cur_w += tok_w;
+            has_content = true;
+        }
+    }
+
+    if chunk_start < total_chars || chunks.is_empty() {
+        chunks.push((chunk_start, total_chars.max(chunk_start)));
+    }
     chunks
 }
 
@@ -2810,5 +2910,39 @@ mod tests {
         }
         let _ = ed.handle_editor_key_action("enter", &kb);
         assert_eq!(ed.text(), "cargo clippy --no-deps");
+    }
+
+    #[test]
+    fn word_wrapped_cursor_up_down_and_paste_undo_after_interrupt() {
+        let kb = Keybindings::default_bindings();
+        let mut ed = Editor::new().with_prefix("> ");
+        ed.history.push("older-history".to_string());
+        // At width 12 with "> " (2 cols), wrap_text_with_ansi renders row 0 as "> hello"
+        // and continuation row 1 as "world foo" (width 12).
+        ed.set_text("hello world foo");
+        let rendered = ed.render_with_options(12, &Theme::dark(), 5);
+        assert_eq!(rendered.len(), 2, "expected 2 rendered rows: {rendered:?}");
+        // Cursor is at end of "world foo" (col 15); pressing Up must stay on logical row 0, visual row 0 ("hello")!
+        let _ = ed.handle_editor_key_action("up", &kb);
+        assert_eq!(ed.text(), "hello world foo");
+        assert_eq!(ed.cursor_row, 0);
+        assert!(
+            ed.cursor_col <= 6,
+            "expected Up from 'world foo' to land on first wrapped row 'hello', got col {}",
+            ed.cursor_col
+        );
+
+        // Long paste > 10 lines creates collapsed marker; Esc clears; Ctrl+Z must keep paste payload intact!
+        let mut paste_ed = Editor::new();
+        let long_paste = (0..12).map(|i| format!("line {i}")).collect::<Vec<_>>().join("\n");
+        paste_ed.insert_text(&long_paste);
+        assert!(paste_ed.lines[0].contains("[paste #"));
+        let _ = paste_ed.handle_editor_key_action("escape", &kb);
+        assert_eq!(paste_ed.text(), "");
+        let _ = paste_ed.handle_editor_key_action("ctrl+z", &kb);
+        assert_eq!(
+            paste_ed.handle_editor_key_action("enter", &kb),
+            EditorKeyAction::Submit(long_paste)
+        );
     }
 }

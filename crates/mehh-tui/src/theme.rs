@@ -534,6 +534,11 @@ impl Theme {
         Self::load(name).with_color_profile(ColorProfile::from_env())
     }
 
+    /// Try to load a theme and adapt it for the active terminal environment (`ColorProfile::from_env()`).
+    pub fn try_load_for_terminal(name_or_path: &str) -> Result<Self, String> {
+        Self::try_load(name_or_path).map(|t| t.with_color_profile(ColorProfile::from_env()))
+    }
+
     /// Return a copy of this theme adapted to `profile` (downsampling RGB SGR sequences or
     /// stripping all SGR tokens when `ColorProfile::None`).
     pub fn with_color_profile(mut self, profile: ColorProfile) -> Self {
@@ -1088,5 +1093,39 @@ mod tests {
             Theme::dark().thinking_text,
             "light theme thinking_text must not reuse dark mode RGB"
         );
+    }
+
+    #[test]
+    fn settings_list_and_try_load_for_terminal_respect_no_color() {
+        let plain = Theme::dark().with_color_profile(ColorProfile::None);
+        let sl = crate::SettingsList::new(
+            vec![
+                crate::SettingItem::new("thinking", "Thinking", "off")
+                    .with_values(vec!["off".into(), "high".into()]),
+            ],
+            5,
+        );
+        let (lines, _, _) = sl.render_with_row_map_themed(50, &plain, None);
+        for line in &lines {
+            assert!(!line.contains("\x1b["), "SettingsList leaked SGR under NO_COLOR: {line:?}");
+        }
+
+        static LOCAL_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _lock = LOCAL_ENV_LOCK.lock().unwrap();
+        struct NoColorGuard(Option<String>);
+        impl Drop for NoColorGuard {
+            fn drop(&mut self) {
+                match &self.0 {
+                    Some(v) => std::env::set_var("NO_COLOR", v),
+                    None => std::env::remove_var("NO_COLOR"),
+                }
+            }
+        }
+        let guard = NoColorGuard(std::env::var("NO_COLOR").ok());
+        std::env::set_var("NO_COLOR", "1");
+        let loaded = Theme::try_load_for_terminal("light").unwrap();
+        assert_eq!(loaded.color_profile, ColorProfile::None);
+        assert_eq!(loaded.accent, "");
+        drop(guard);
     }
 }

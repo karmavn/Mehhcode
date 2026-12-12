@@ -1307,13 +1307,15 @@ pub(in crate::interactive) fn is_sensitive_prompt_entry(entry: &str) -> bool {
     if lower.contains("--api-key") || lower.contains("bearer ") {
         return true;
     }
-    candidate.split_whitespace().any(|tok| {
-        let t = tok.trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';'));
-        t.starts_with("sk-")
-            || t.starts_with("sk-ant-")
-            || t.starts_with("AIza")
-            || t.starts_with("ghp_")
-    })
+    candidate
+        .split(|c: char| c.is_whitespace() || c == '=')
+        .any(|tok| {
+            let t = tok.trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';'));
+            t.starts_with("sk-")
+                || t.starts_with("sk-ant-")
+                || t.starts_with("AIza")
+                || t.starts_with("ghp_")
+        })
 }
 
 pub(in crate::interactive) fn scrub_sensitive_submission(editor: &mut Editor) {

@@ -43,9 +43,9 @@ pub(super) use input::{
     handle_non_approval_selector_key_with_mcp, handle_tool_approval_key, is_login_slash_command,
     is_undo_slash_command, queue_busy_submission, scrub_sensitive_submission,
 };
-pub(in crate::interactive) use input::{append_prompt_history, load_prompt_history};
-#[cfg(test)]
-pub(in crate::interactive) use input::is_sensitive_prompt_entry;
+pub(in crate::interactive) use input::{
+    append_prompt_history, is_sensitive_prompt_entry, load_prompt_history,
+};
 #[cfg(test)]
 pub(super) use input::{
     APPROVAL_MIN_DISPLAY_MS, handle_connect_input_paste, handle_interactive_paste,
@@ -379,7 +379,7 @@ pub(in crate::interactive) fn classify_non_builtin_slash_submission(
         if session
             .skills
             .iter()
-            .any(|s| !s.disable_model_invocation && s.name.eq_ignore_ascii_case(skill_name))
+            .any(|s| s.name.eq_ignore_ascii_case(skill_name))
         {
             return NonBuiltinSlashAction::PassThrough;
         }
@@ -421,6 +421,7 @@ pub(in crate::interactive) fn prepare_retry_submission(
 fn dispatch_foreground_prompt(
     trimmed: String,
     submitted: String,
+    expand_input: bool,
     session: &mut AgentSession,
     state: &mut InteractiveState,
     editor: &mut Editor,
@@ -453,9 +454,10 @@ fn dispatch_foreground_prompt(
     let mcp_refresh_targets = mcp_manager
         .filter(|mgr| mgr.take_tools_dirty())
         .map(|mgr| mgr.snapshot_tool_refresh_targets());
-    launch_foreground_turn(
+    launch_foreground_turn_with_expand(
         trimmed,
         submitted,
+        expand_input,
         session,
         state,
         mcp_refresh_targets,
@@ -475,7 +477,34 @@ pub(in crate::interactive) fn launch_foreground_turn(
     agent_tx: &tokio::sync::mpsc::UnboundedSender<AgentSignal>,
     turn_running: &mut bool,
 ) {
-    let expanded_cmd = session.expand_input(&trimmed);
+    launch_foreground_turn_with_expand(
+        trimmed,
+        submitted,
+        true,
+        session,
+        state,
+        mcp_refresh_targets,
+        agent_tx,
+        turn_running,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn launch_foreground_turn_with_expand(
+    trimmed: String,
+    submitted: String,
+    expand_input: bool,
+    session: &mut AgentSession,
+    state: &mut InteractiveState,
+    mcp_refresh_targets: Option<Vec<crate::mcp_manager::McpToolRefreshTarget>>,
+    agent_tx: &tokio::sync::mpsc::UnboundedSender<AgentSignal>,
+    turn_running: &mut bool,
+) {
+    let expanded_cmd = if expand_input {
+        session.expand_input(&trimmed)
+    } else {
+        trimmed.clone()
+    };
     reset_scroll_to_bottom(state);
     state.push_item(TranscriptItem::User(trimmed.clone()));
     state.last_prompt_text = Some(trimmed);
@@ -1386,8 +1415,9 @@ async fn run_interactive_mode_inner(
                                             )
                                             .await
                                             {
-                                                if editor.history.last().map(String::as_str)
-                                                    != Some(trimmed.as_str())
+                                                if !is_sensitive_prompt_entry(&trimmed)
+                                                    && editor.history.last().map(String::as_str)
+                                                        != Some(trimmed.as_str())
                                                 {
                                                     editor.history.push(trimmed.clone());
                                                 }
@@ -1474,6 +1504,7 @@ async fn run_interactive_mode_inner(
                                 continue 'outer;
                             } else if keybindings.matches(&key_str, TuiAction::ClearOrExit)
                                 && editor.is_empty()
+                                && !editor.in_history_search()
                             {
                                 break 'outer;
                             }
@@ -1548,7 +1579,6 @@ async fn run_interactive_mode_inner(
                                         );
                                         continue 'outer;
                                     }
-                                    append_prompt_history(trimmed);
 
                                     match handle_busy_submit_or_notice(
                                         trimmed,
@@ -1837,6 +1867,7 @@ async fn run_interactive_mode_inner(
                                                     if !dispatch_foreground_prompt(
                                                         retry_trimmed,
                                                         retry_submitted,
+                                                        true,
                                                         session,
                                                         &mut state,
                                                         &mut editor,
@@ -1866,15 +1897,16 @@ async fn run_interactive_mode_inner(
                                             );
                                         }
                                         SlashCommandOutcome::NotACommand => {
-                                            let (effective_trimmed, effective_submitted) =
+                                            let history_entry = trimmed.to_string();
+                                            let ((effective_trimmed, effective_submitted), expand_input) =
                                                 match classify_non_builtin_slash_submission(
                                                     trimmed, session,
                                                 ) {
                                                     NonBuiltinSlashAction::PassThrough => {
-                                                        (trimmed.to_string(), submitted)
+                                                        ((trimmed.to_string(), submitted), true)
                                                     }
                                                     NonBuiltinSlashAction::SendLiteral(literal) => {
-                                                        (literal.clone(), literal)
+                                                        ((literal.clone(), literal), false)
                                                     }
                                                     NonBuiltinSlashAction::RejectUnknownCommand {
                                                         cmd,
@@ -1900,9 +1932,11 @@ async fn run_interactive_mode_inner(
                                                         continue 'outer;
                                                     }
                                                 };
+                                            append_prompt_history(&history_entry);
                                             if !dispatch_foreground_prompt(
                                                 effective_trimmed,
                                                 effective_submitted,
+                                                expand_input,
                                                 session,
                                                 &mut state,
                                                 &mut editor,

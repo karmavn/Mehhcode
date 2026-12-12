@@ -368,7 +368,7 @@ pub(in crate::interactive) async fn apply_theme_choice(
     session: &mut AgentSession,
     state: &mut InteractiveState,
 ) -> String {
-    let theme = match Theme::try_load(name) {
+    let theme = match Theme::try_load_for_terminal(name) {
         Ok(t) => t,
         Err(_) if !theme_file_exists_on_disk(name) => {
             return format!(
@@ -406,7 +406,7 @@ pub(in crate::interactive) fn sync_theme_preview(state: &mut InteractiveState) {
         state.set_theme(cached);
         return;
     }
-    if let Ok(t) = Theme::try_load(&id) {
+    if let Ok(t) = Theme::try_load_for_terminal(&id) {
         state.theme_preview_cache.insert(id, t.clone());
         state.set_theme(t);
     }
@@ -906,7 +906,7 @@ pub(in crate::interactive) fn apply_setting_cycle_dir(
             for _ in 0..themes.len() {
                 scan_idx = cycle_index(themes.len(), scan_idx, forward);
                 let candidate = &themes[scan_idx];
-                match Theme::try_load(candidate) {
+                match Theme::try_load_for_terminal(candidate) {
                     Ok(theme) => {
                         state.set_theme(theme);
                         session.set_theme_setting(candidate.clone());
@@ -1162,7 +1162,7 @@ pub(in crate::interactive) async fn apply_setting_value(
             }
         }
         "theme" => {
-            let theme = Theme::try_load(val).map_err(|e| anyhow::anyhow!("{e}"))?;
+            let theme = Theme::try_load_for_terminal(val).map_err(|e| anyhow::anyhow!("{e}"))?;
             state.set_theme(theme);
             session.set_theme_setting(val.to_string());
             format!("Color theme → {val}")

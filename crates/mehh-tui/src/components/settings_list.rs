@@ -370,7 +370,13 @@ impl SettingsList {
             let clean_v = sanitize_terminal_text_cow(v, false);
             let plain_len = visible_width(&clean_v) + if is_active { 2 } else { 0 };
             let styled = if is_active {
-                format!("\x1b[1m{}[{}]\x1b[0m", theme.accent, clean_v)
+                format!(
+                    "{}{}[{}]{}",
+                    theme.bold_open(),
+                    theme.accent,
+                    clean_v,
+                    theme.reset()
+                )
             } else {
                 theme.fg(&theme.dim, &clean_v)
             };
@@ -585,7 +591,7 @@ impl SettingsList {
             let value_len = visible_width(&clean_val) + if has_cycle { 4 } else { 0 };
             let used = 2 + label_len + label_pad_len + 2 + value_len;
             let tail_pad_len = width.saturating_sub(used);
-            let reset = "\x1b[0m";
+            let reset = theme.reset();
             let bg = theme.selected_bg.as_str();
 
             row.clear();
@@ -595,7 +601,7 @@ impl SettingsList {
                 row.push_str("▎ ");
                 row.push_str(reset);
                 row.push_str(bg);
-                row.push_str("\x1b[1m");
+                row.push_str(theme.bold_open());
                 row.push_str(&theme.text);
                 row.push_str(&clean_label);
                 row.extend(std::iter::repeat_n(' ', label_pad_len));

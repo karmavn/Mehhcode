@@ -897,8 +897,11 @@ fn update_autocomplete_core(
         }
 
         if matches.is_empty() {
+            let is_path_slash = active_line[1..].contains('/');
             editor.clear_autocomplete();
-            editor.autocomplete_status = Some("No matching commands".to_string());
+            if !is_path_slash {
+                editor.autocomplete_status = Some("No matching commands".to_string());
+            }
         } else {
             editor.set_autocomplete_replacing(matches, 0);
             if let Some(ref mut ac) = editor.autocomplete {
