@@ -374,7 +374,7 @@ fn configure_cli_tools_and_flags(
 
     if args.no_skills && !agent_session.skills.is_empty() {
         agent_session.skills.clear();
-        agent_session.rebuild_system_prompt();
+        agent_session.rebuild_system_prompt_if_ready();
     }
     if args.no_prompt_templates {
         agent_session.prompt_templates.clear();
@@ -401,6 +401,12 @@ pub(crate) async fn bootstrap_session(
         || args.no_builtin_tools
         || args.tools.is_some()
         || args.exclude_tools.is_some();
+    let worker_model_resolved = Some(
+        settings
+            .worker_model
+            .as_deref()
+            .and_then(|wm| AgentSession::resolve_worker_model_from_registry(wm, model_registry)),
+    );
     let init_opts = mehh_coding_agent::SessionInitOptions {
         skip_default_tools,
         skip_skills: args.no_skills,
@@ -408,6 +414,8 @@ pub(crate) async fn bootstrap_session(
         no_context_files: args.no_context_files,
         custom_system_prompt: args.system_prompt.clone(),
         append_system_prompt: args.append_system_prompt.clone(),
+        worker_model_resolved,
+        defer_system_prompt: true,
     };
     let mut agent_session = AgentSession::new_with_options(
         cwd.clone(),
@@ -501,6 +509,8 @@ pub(crate) async fn bootstrap_session(
             return Err(err);
         }
     }
+
+    agent_session.finish_bootstrap_system_prompt();
 
     Ok(BootstrappedSession {
         session: agent_session,

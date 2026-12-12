@@ -171,6 +171,11 @@ pub struct SessionInitOptions {
     pub no_context_files: bool,
     pub custom_system_prompt: Option<String>,
     pub append_system_prompt: Option<String>,
+    /// Pre-resolved worker `(Model, api_key)` reused from an existing `ModelRegistry`.
+    /// `None` resolves from disk if `settings.worker_model` is set; `Some(None)` skips loading.
+    pub worker_model_resolved: Option<Option<(Model, Option<String>)>>,
+    /// When true, skips building `system_prompt` until `finish_bootstrap_system_prompt()`.
+    pub defer_system_prompt: bool,
 }
 
 /// High-level agent session that pairs conversation history, model configuration,
@@ -252,7 +257,8 @@ pub struct AgentSession {
     /// Mirrors whether effective `NetworkMode::Off` came from an explicit policy/setting vs implicit default.
     sandbox_explicit_network_off: Arc<std::sync::atomic::AtomicBool>,
     /// CLI session overrides (permission mode, worker model, lead turns, theme, skip flags) preserved across `reload()`.
-    cli_session_overrides: CliSessionOverrides,
+    pub cli_session_overrides: CliSessionOverrides,
+    system_prompt_deferred: bool,
     /// Non-fatal warnings recorded during the most recent prompt turn (e.g. proactive compaction failure).
     pending_warnings: Vec<String>,
 }
@@ -504,29 +510,33 @@ impl AgentSession {
             ),
         );
 
-        let (worker_model, worker_provider, worker_api_key) =
-            if let Some(ref wm) = settings.worker_model {
-                if let Ok((reg, _)) =
-                    crate::models_config::ModelRegistry::load_with_discovered_or_default(None, None)
-                {
-                    if let Some(m) = reg.resolve(wm, None) {
-                        let p = Self::default_provider_for_model(&m);
-                        let key = if m.provider == "faux" || m.api == "faux" {
-                            None
+        let (worker_model, worker_provider, worker_api_key) = match options.worker_model_resolved {
+            Some(Some((m, key))) => {
+                let p = Self::default_provider_for_model(&m);
+                (Some(m), Some(p), key)
+            }
+            Some(None) => (None, None, None),
+            None => {
+                if let Some(ref wm) = settings.worker_model {
+                    if let Ok((reg, _)) =
+                        crate::models_config::ModelRegistry::load_with_discovered_or_default(
+                            None, None,
+                        )
+                    {
+                        if let Some((m, key)) = Self::resolve_worker_model_from_registry(wm, &reg) {
+                            let p = Self::default_provider_for_model(&m);
+                            (Some(m), Some(p), key)
                         } else {
-                            crate::auth::resolve_api_key(&m.provider, None, None)
-                                .or_else(|| reg.provider_api_key(&m.provider).map(str::to_string))
-                        };
-                        (Some(m), Some(p), key)
+                            (None, None, None)
+                        }
                     } else {
                         (None, None, None)
                     }
                 } else {
                     (None, None, None)
                 }
-            } else {
-                (None, None, None)
-            };
+            }
+        };
 
         let mut lw_mgr = crate::lead_worker::LeadWorkerManager::new(
             model.clone(),
@@ -622,6 +632,7 @@ impl AgentSession {
                 skip_prompt_templates: options.skip_prompt_templates,
                 ..CliSessionOverrides::default()
             },
+            system_prompt_deferred: options.defer_system_prompt,
             pending_warnings: Vec::new(),
         };
 
@@ -635,8 +646,23 @@ impl AgentSession {
             base_tools.push(Arc::new(crate::todo::TodoTool::new(agent.todo_state.clone())));
             agent.tools = base_tools;
         }
-        agent.rebuild_system_prompt();
+        agent.rebuild_system_prompt_if_ready();
         agent
+    }
+
+    /// Resolves `(worker_model, worker_api_key)` using an already-loaded `ModelRegistry`.
+    pub fn resolve_worker_model_from_registry(
+        worker_spec: &str,
+        reg: &crate::models_config::ModelRegistry,
+    ) -> Option<(Model, Option<String>)> {
+        let m = reg.resolve(worker_spec, None)?;
+        let key = if m.provider == "faux" || m.api == "faux" {
+            None
+        } else {
+            crate::auth::resolve_api_key(&m.provider, None, None)
+                .or_else(|| reg.provider_api_key(&m.provider).map(str::to_string))
+        };
+        Some((m, key))
     }
 
     /// Returns a cloned snapshot of the current runtime sandbox configuration.
@@ -1513,7 +1539,7 @@ impl AgentSession {
             self.clear_deferred_mcp_tools();
         }
         self.refresh_subagent_tool();
-        self.rebuild_system_prompt();
+        self.rebuild_system_prompt_if_ready();
     }
 
     /// Returns a slice of the active tools.
@@ -1525,6 +1551,19 @@ impl AgentSession {
     pub fn set_custom_system_prompt(&mut self, custom: Option<String>, append: Option<String>) {
         self.custom_system_prompt = custom;
         self.append_system_prompt = append;
+        self.rebuild_system_prompt();
+    }
+
+    /// Rebuilds the structured system prompt only when bootstrap deferral is finished.
+    pub fn rebuild_system_prompt_if_ready(&mut self) {
+        if !self.system_prompt_deferred {
+            self.rebuild_system_prompt();
+        }
+    }
+
+    /// Marks deferred bootstrap setup complete and builds `system_prompt` once.
+    pub fn finish_bootstrap_system_prompt(&mut self) {
+        self.system_prompt_deferred = false;
         self.rebuild_system_prompt();
     }
 

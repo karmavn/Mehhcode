@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -552,15 +553,51 @@ pub struct CustomModelEntry {
 /// Default staleness TTL (1 hour) after which cached `discovered-models.json` entries are refreshed in the background.
 pub const DISCOVERED_MODELS_TTL_MS: i64 = 60 * 60 * 1000;
 
+#[derive(Debug, Clone)]
+struct ModelLookupIndex {
+    by_pair: HashMap<(String, String), usize>,
+    by_id_direct: HashMap<String, usize>,
+    by_id_any: HashMap<String, usize>,
+    by_provider: HashMap<String, usize>,
+}
+
+impl ModelLookupIndex {
+    fn build(models: &[Model]) -> Self {
+        let mut by_pair = HashMap::with_capacity(models.len());
+        let mut by_id_direct = HashMap::with_capacity(models.len());
+        let mut by_id_any = HashMap::with_capacity(models.len());
+        let mut by_provider = HashMap::with_capacity(32);
+        for (idx, m) in models.iter().enumerate() {
+            let p_lower = m.provider.to_ascii_lowercase();
+            let id_lower = m.id.to_ascii_lowercase();
+            by_pair
+                .entry((p_lower.clone(), id_lower.clone()))
+                .or_insert(idx);
+            if p_lower != "github-copilot" && p_lower != "openrouter" {
+                by_id_direct.entry(id_lower.clone()).or_insert(idx);
+            }
+            by_id_any.entry(id_lower).or_insert(idx);
+            by_provider.entry(p_lower).or_insert(idx);
+        }
+        Self {
+            by_pair,
+            by_id_direct,
+            by_id_any,
+            by_provider,
+        }
+    }
+}
+
 /// Registry combining built-in catalog models with validated entries from `~/.mehh/agent/models.json`.
 #[derive(Debug, Clone)]
 pub struct ModelRegistry {
-    models: Vec<Model>,
+    models: Cow<'static, [Model]>,
     provider_api_keys: HashMap<String, String>,
     provider_configs: HashMap<String, ProviderConfig>,
     discovered_by_provider: HashMap<String, Vec<Model>>,
     discovered_fetched_at_ms: HashMap<String, i64>,
     explicit_base_url_providers: HashSet<String>,
+    lookup_index: OnceLock<ModelLookupIndex>,
 }
 
 fn is_env_endpoint_provider(provider_key: &str) -> bool {
@@ -606,16 +643,27 @@ pub fn lookup_provider_api_key(provider: &str, models_file: Option<&Path>) -> Re
 }
 
 impl ModelRegistry {
-    /// Creates a registry containing only the built-in catalog models.
+    /// Creates a registry containing only the built-in catalog models without cloning.
     pub fn builtin_only() -> Self {
         Self {
-            models: builtin_models(),
+            models: Cow::Borrowed(mehh_ai::builtin_models_slice()),
             provider_api_keys: HashMap::new(),
             provider_configs: HashMap::new(),
             discovered_by_provider: HashMap::new(),
             discovered_fetched_at_ms: HashMap::new(),
             explicit_base_url_providers: HashSet::new(),
+            lookup_index: OnceLock::new(),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_borrowed_builtin(&self) -> bool {
+        matches!(self.models, Cow::Borrowed(_))
+    }
+
+    fn lookup_index(&self) -> &ModelLookupIndex {
+        self.lookup_index
+            .get_or_init(|| ModelLookupIndex::build(self.models.as_ref()))
     }
 
     /// Loads models from `~/.mehh/agent/models.json` if present, failing closed on invalid JSON or missing HOME.
@@ -646,6 +694,10 @@ impl ModelRegistry {
         let clean = mehh_ai::strip_utf8_bom(&raw);
         let parsed: ModelsFile = serde_json::from_str(clean)
             .with_context(|| format!("Failed to parse models config '{}'", path.display()))?;
+
+        if parsed.providers.is_empty() {
+            return Ok(Self::builtin_only());
+        }
 
         let mut models = builtin_models();
         let mut provider_api_keys = HashMap::new();
@@ -959,12 +1011,13 @@ impl ModelRegistry {
         }
 
         Ok(Self {
-            models,
+            models: Cow::Owned(models),
             provider_api_keys,
             provider_configs,
             discovered_by_provider: HashMap::new(),
             discovered_fetched_at_ms: HashMap::new(),
             explicit_base_url_providers,
+            lookup_index: OnceLock::new(),
         })
     }
 
@@ -1047,10 +1100,14 @@ impl ModelRegistry {
     }
 
     fn merge_discovered_models(&mut self, discovered: HashMap<String, DiscoveredProviderModels>) {
-        let mut model_index: HashMap<(String, String), usize> = HashMap::with_capacity(
-            self.models.len() + discovered.values().map(|e| e.models.len()).sum::<usize>(),
-        );
-        for (idx, existing) in self.models.iter().enumerate() {
+        if discovered.is_empty() {
+            return;
+        }
+        let extra_cap = discovered.values().map(|e| e.models.len()).sum::<usize>();
+        let models = self.models.to_mut();
+        let mut model_index: HashMap<(String, String), usize> =
+            HashMap::with_capacity(models.len() + extra_cap);
+        for (idx, existing) in models.iter().enumerate() {
             model_index
                 .entry((
                     existing.provider.trim().to_ascii_lowercase(),
@@ -1085,7 +1142,7 @@ impl ModelRegistry {
                 let has_explicit_override = explicit_overrides.contains(&id_lower);
                 if has_explicit_override {
                     if let Some(&idx) = model_index.get(&(provider_key.clone(), id_lower.clone())) {
-                        merged_for_provider.push(self.models[idx].clone());
+                        merged_for_provider.push(models[idx].clone());
                         continue;
                     }
                 }
@@ -1156,11 +1213,11 @@ impl ModelRegistry {
                 let key_pair = (provider_key.clone(), id_lower);
                 if let Some(&idx) = model_index.get(&key_pair) {
                     if !has_explicit_override {
-                        self.models[idx] = model;
+                        models[idx] = model;
                     }
                 } else {
-                    let idx = self.models.len();
-                    self.models.push(model);
+                    let idx = models.len();
+                    models.push(model);
                     model_index.insert(key_pair, idx);
                 }
             }
@@ -1172,6 +1229,7 @@ impl ModelRegistry {
                     .insert(provider_key, merged_for_provider);
             }
         }
+        self.lookup_index = OnceLock::new();
     }
 
     /// Returns models belonging exclusively to the given connected providers.
@@ -1215,7 +1273,7 @@ impl ModelRegistry {
                     }
                 }
             } else {
-                for m in &self.models {
+                for m in self.models.as_ref() {
                     if (m.provider.eq_ignore_ascii_case(&p_lower)
                         || m.provider.eq_ignore_ascii_case(&p_canon))
                         && seen.insert((m.provider.to_ascii_lowercase(), m.id.to_ascii_lowercase()))
@@ -1232,18 +1290,23 @@ impl ModelRegistry {
     /// Resolves an exact `(provider, model_id)` pair without inventing an empty `base_url`.
     pub fn resolve_exact(&self, provider: &str, model_id: &str) -> Option<Model> {
         let p = provider.trim();
-        let id = model_id.trim();
-        let find_for_provider = |target: &str| {
-            self.models
-                .iter()
-                .find(|m| m.provider.eq_ignore_ascii_case(target) && m.id.eq_ignore_ascii_case(id))
-                .cloned()
-        };
-        find_for_provider(p).or_else(|| {
-            mehh_ai::is_azure_openai_provider(p)
-                .then(|| find_for_provider("azure-openai-responses"))
-                .flatten()
-        })
+        let id_lower = model_id.trim().to_ascii_lowercase();
+        let p_lower = p.to_ascii_lowercase();
+        let index = self.lookup_index();
+        index
+            .by_pair
+            .get(&(p_lower, id_lower.clone()))
+            .map(|&idx| self.models[idx].clone())
+            .or_else(|| {
+                mehh_ai::is_azure_openai_provider(p)
+                    .then(|| {
+                        index
+                            .by_pair
+                            .get(&("azure-openai-responses".to_string(), id_lower))
+                            .map(|&idx| self.models[idx].clone())
+                    })
+                    .flatten()
+            })
     }
 
     /// Resolves `(provider_or_id, Some(model_id))` or a single specifier (`provider/id`, `id`, or `provider`).
@@ -1263,31 +1326,25 @@ impl ModelRegistry {
             }
         }
 
+        let needle_lower = needle.to_ascii_lowercase();
+        let index = self.lookup_index();
         let prefer_direct = mehh_ai::infer_provider_from_model_id(needle).is_some();
         if prefer_direct {
-            if let Some(found) = self.models.iter().find(|m| {
-                m.id.eq_ignore_ascii_case(needle)
-                    && !m.provider.eq_ignore_ascii_case("github-copilot")
-                    && !m.provider.eq_ignore_ascii_case("openrouter")
-            }) {
-                return Some(found.clone());
+            if let Some(&idx) = index.by_id_direct.get(&needle_lower) {
+                return Some(self.models[idx].clone());
             }
         }
-        if let Some(found) = self
-            .models
-            .iter()
-            .find(|m| m.id.eq_ignore_ascii_case(needle))
-        {
-            return Some(found.clone());
+        if let Some(&idx) = index.by_id_any.get(&needle_lower) {
+            return Some(self.models[idx].clone());
         }
 
-        let find_provider_default = |target: &str| {
-            self.models
-                .iter()
-                .find(|m| m.provider.eq_ignore_ascii_case(target))
-                .cloned()
+        let find_provider_default = |target_lower: &str| {
+            index
+                .by_provider
+                .get(target_lower)
+                .map(|&idx| self.models[idx].clone())
         };
-        find_provider_default(needle).or_else(|| {
+        find_provider_default(&needle_lower).or_else(|| {
             mehh_ai::is_azure_openai_provider(needle)
                 .then(|| find_provider_default("azure-openai-responses"))
                 .flatten()
@@ -2190,5 +2247,61 @@ mod tests {
         assert!(!reg.provider_supports_live_discovery("azure-openai-responses"));
         assert!(!reg.provider_supports_live_discovery("custom-azure"));
         assert!(reg.provider_supports_live_discovery("custom-openai"));
+    }
+
+    #[test]
+    fn builtin_only_uses_borrowed_slice_and_indexed_resolve_matches_linear_semantics() {
+        let reg = ModelRegistry::builtin_only();
+        assert!(
+            reg.is_borrowed_builtin(),
+            "builtin_only must borrow static catalog without cloning Vec<Model>"
+        );
+
+        let dir = crate::TempTestDir::new("reg_empty_borrowed");
+        let empty_models = dir.path().join("models.json");
+        std::fs::write(&empty_models, r#"{"providers":{}}"#).unwrap();
+        let reg_empty = ModelRegistry::load_with_path(&empty_models).unwrap();
+        assert!(
+            reg_empty.is_borrowed_builtin(),
+            "empty models.json must stay borrowed without cloning"
+        );
+
+        // Linear tie-breaking & Azure fallback parity check
+        assert_eq!(
+            reg.resolve_exact("azure", "gpt-6.2-sol").map(|m| m.provider),
+            Some("azure-openai-responses".to_string())
+        );
+        let direct = reg.resolve("claude-sonnet-5-5", None).unwrap();
+        assert_ne!(direct.provider, "openrouter");
+        assert_ne!(direct.provider, "github-copilot");
+
+        // Index invalidation when discovered models are merged
+        let mut reg_disc = ModelRegistry::builtin_only();
+        assert!(reg_disc.resolve_exact("openai", "discovered-test-99").is_none());
+        let mut disc = HashMap::new();
+        disc.insert(
+            "openai".to_string(),
+            DiscoveredProviderModels {
+                fetched_at_ms: 12345,
+                models: vec![Model {
+                    id: "discovered-test-99".to_string(),
+                    name: "Discovered 99".to_string(),
+                    api: "openai-responses".to_string(),
+                    provider: "openai".to_string(),
+                    base_url: "https://api.openai.com/v1".to_string(),
+                    context_window: 128_000,
+                    max_tokens: 16_384,
+                    ..Default::default()
+                }],
+            },
+        );
+        reg_disc.merge_discovered_models(disc);
+        assert!(!reg_disc.is_borrowed_builtin());
+        assert_eq!(
+            reg_disc
+                .resolve_exact("openai", "discovered-test-99")
+                .map(|m| m.name),
+            Some("Discovered 99".to_string())
+        );
     }
 }

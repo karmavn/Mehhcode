@@ -5453,3 +5453,75 @@ async fn unit4_session_deny_default_off_undo_policy_config_paths_backend_ratchet
             .is_err()
     );
 }
+
+#[test]
+fn session_init_options_pre_resolved_worker_and_deferred_system_prompt_build_once() {
+    let dir = crate::TempTestDir::new("sess_init_deferred");
+    let worker_model = faux_model();
+    let opts = SessionInitOptions {
+        skip_default_tools: true,
+        skip_skills: true,
+        skip_prompt_templates: true,
+        no_context_files: true,
+        custom_system_prompt: Some("CUSTOM_PROMPT_TEST".to_string()),
+        append_system_prompt: Some("APPEND_TEST".to_string()),
+        worker_model_resolved: Some(Some((
+            worker_model.clone(),
+            Some("worker-secret-key".to_string()),
+        ))),
+        defer_system_prompt: true,
+    };
+    let mut settings = Settings::default();
+    settings.worker_model = Some("faux/faux-1".to_string());
+
+    let mut session = AgentSession::new_with_options(
+        dir.path().to_path_buf(),
+        faux_model(),
+        Arc::new(FauxProvider::new()),
+        SessionManager::in_memory(dir.path()),
+        settings.clone(),
+        false,
+        opts,
+    );
+
+    assert!(
+        session.system_prompt.is_empty(),
+        "defer_system_prompt must skip initial build inside new_with_options"
+    );
+    {
+        let lw = mehh_ai::lock_recover(&session.lead_worker);
+        assert_eq!(
+            lw.worker_model().map(|m| m.id.as_str()),
+            Some(worker_model.id.as_str())
+        );
+    }
+
+    session.enable_mcp_and_codemode(Vec::new(), false);
+    assert!(
+        session.system_prompt.is_empty(),
+        "defer_system_prompt must also skip intermediate rebuilds before finish_bootstrap_system_prompt"
+    );
+
+    session.finish_bootstrap_system_prompt();
+    assert!(session.system_prompt.contains("CUSTOM_PROMPT_TEST"));
+    assert!(session.system_prompt.contains("APPEND_TEST"));
+
+    let eager = AgentSession::new_with_options(
+        dir.path().to_path_buf(),
+        faux_model(),
+        Arc::new(FauxProvider::new()),
+        SessionManager::in_memory(dir.path()),
+        settings,
+        false,
+        SessionInitOptions {
+            skip_default_tools: true,
+            skip_skills: true,
+            skip_prompt_templates: true,
+            no_context_files: true,
+            custom_system_prompt: Some("CUSTOM_PROMPT_TEST".to_string()),
+            append_system_prompt: Some("APPEND_TEST".to_string()),
+            ..SessionInitOptions::default()
+        },
+    );
+    assert_eq!(session.system_prompt, eager.system_prompt);
+}

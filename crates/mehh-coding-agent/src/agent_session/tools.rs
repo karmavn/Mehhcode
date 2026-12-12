@@ -98,7 +98,7 @@ impl AgentSession {
                 self.codemode_tool = Some(codemode_tool.clone());
                 self.tools.push(codemode_tool);
             }
-            self.rebuild_system_prompt();
+            self.rebuild_system_prompt_if_ready();
         } else {
             self.codemode_tool = None;
             self.codemode_deferred_tools.clear();
@@ -110,7 +110,7 @@ impl AgentSession {
                 if self.deferred_catalog.is_some() {
                     self.clear_deferred_mcp_tools();
                 }
-                self.rebuild_system_prompt();
+                self.rebuild_system_prompt_if_ready();
                 self.refresh_subagent_tool_only();
             }
         }
@@ -276,7 +276,7 @@ impl AgentSession {
             self.tools.retain(|t| t.name() != "tool_search");
             self.tools.push(Arc::new(ToolSearchTool::new(catalog)));
         }
-        self.rebuild_system_prompt();
+        self.rebuild_system_prompt_if_ready();
     }
 
     pub(super) fn build_subagent_tool(&self, child_tools: Vec<Arc<dyn AgentTool>>) -> Arc<dyn AgentTool> {
@@ -367,7 +367,7 @@ impl AgentSession {
         if let Some(ref codemode) = self.codemode_tool {
             codemode.replace_tools(self.codemode_backing_tools());
         }
-        self.rebuild_system_prompt();
+        self.rebuild_system_prompt_if_ready();
     }
 
     /// Returns the explicit child tool slice configured for subagents, if any.
