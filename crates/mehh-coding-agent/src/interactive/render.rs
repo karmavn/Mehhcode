@@ -1,4 +1,66 @@
 use super::*;
+use std::borrow::Cow;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SystemSeverity {
+    Info,
+    Success,
+    Warning,
+    Error,
+}
+
+fn classify_system_severity(text: &str) -> SystemSeverity {
+    let trimmed = text.trim_start();
+    if trimmed.starts_with("Provider error:")
+        || trimmed.starts_with("Agent turn failed:")
+        || trimmed.starts_with("Error:")
+        || trimmed.starts_with("Failed ")
+        || trimmed.starts_with("Login failed:")
+        || trimmed.starts_with("Unknown model:")
+        || trimmed.starts_with("Unknown provider")
+        || trimmed.starts_with("MCP startup failed")
+        || trimmed.starts_with("Overflow auto-compaction failed")
+        || trimmed.starts_with("Model refused request:")
+        || trimmed.starts_with("Context limit exceeded:")
+    {
+        return SystemSeverity::Error;
+    }
+    if trimmed.starts_with("Warning:")
+        || trimmed.starts_with("Unknown command")
+        || trimmed.starts_with("Unknown /mcp")
+        || trimmed.starts_with("Nothing to retry")
+    {
+        return SystemSeverity::Warning;
+    }
+    if trimmed.starts_with("Switched ")
+        || trimmed.starts_with("Reloaded ")
+        || trimmed.starts_with("Saved ")
+        || trimmed.starts_with("Exported session")
+        || trimmed.starts_with("Imported session")
+        || trimmed.starts_with("Compaction complete:")
+    {
+        return SystemSeverity::Success;
+    }
+    SystemSeverity::Info
+}
+
+fn enrich_system_recovery_hint(text: &str) -> Cow<'_, str> {
+    if text.contains("/retry") {
+        return Cow::Borrowed(text);
+    }
+    let lower = text.to_ascii_lowercase();
+    if text.contains("401")
+        || lower.contains("unauthorized")
+        || lower.contains("invalid api key")
+        || lower.contains("authentication failed")
+    {
+        return Cow::Owned(format!("{text}\nRun /connect or /login, then /retry"));
+    }
+    if text.contains("429") || lower.contains("rate limit") || lower.contains("too many requests") {
+        return Cow::Owned(format!("{text}\nWait briefly, then run /retry"));
+    }
+    Cow::Borrowed(text)
+}
 
 pub(super) fn scrollbar_char(row: usize, visible: usize, total: usize, offset: usize) -> char {
     if visible == 0 || total <= visible {
@@ -1482,6 +1544,13 @@ pub fn render_interactive_frame(
             "...",
             false,
         )));
+    } else if state.mcp_connecting && !state.is_busy {
+        busy_lines.push(RenderedLine::plain(truncate_to_width(
+            &format!("  {}", theme.fg(&theme.accent, "Connecting MCP servers...")),
+            width,
+            "...",
+            false,
+        )));
     }
 
     // Queue counters are pills: print only the queues that actually hold messages.
@@ -1969,6 +2038,15 @@ pub fn render_interactive_frame(
                     }
                     rem = rem.saturating_sub(ac_box.len());
                 }
+            } else if let Some(ref status) = editor.autocomplete_status {
+                let clean_status = mehh_tui::sanitize_terminal_text_cow(status, false);
+                ac_box.push(RenderedLine::plain(truncate_to_width(
+                    &format!("  {}", theme.fg(&theme.dim, &clean_status)),
+                    width,
+                    "...",
+                    false,
+                )));
+                rem = rem.saturating_sub(1);
             }
         }
 
@@ -2347,9 +2425,17 @@ pub fn render_interactive_frame(
                 }
             }
             TranscriptItem::System(text) => {
-                let clean_text = mehh_tui::sanitize_terminal_text_cow(text, true);
+                let severity = classify_system_severity(text);
+                let color = match severity {
+                    SystemSeverity::Error => &theme.error,
+                    SystemSeverity::Warning => &theme.warning,
+                    SystemSeverity::Success => &theme.success,
+                    SystemSeverity::Info => &theme.dim,
+                };
+                let enriched = enrich_system_recovery_hint(text);
+                let clean_text = mehh_tui::sanitize_terminal_text_cow(&enriched, true);
                 for sub in clean_text.split('\n') {
-                    let formatted = theme.fg(&theme.dim, &format!("• {sub}"));
+                    let formatted = theme.fg(color, &format!("• {sub}"));
                     item_lines.extend(wrap_text_with_ansi(&formatted, transcript_width));
                 }
             }

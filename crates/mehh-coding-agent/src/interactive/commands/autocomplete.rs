@@ -765,6 +765,7 @@ fn update_autocomplete_core(
 
         if matches.is_empty() {
             editor.clear_autocomplete();
+            editor.autocomplete_status = Some("No matching commands".to_string());
         } else {
             editor.set_autocomplete_replacing(matches, 0);
             if let Some(ref mut ac) = editor.autocomplete {
@@ -812,11 +813,15 @@ fn update_autocomplete_core(
                     &plan.prefix,
                     !plan.is_settings_key,
                 );
-                if matches.is_empty()
+                if exact_match && prefix_match_count <= 1
                     || (settings_alias_match && prefix_match_count <= 1)
-                    || (exact_match && prefix_match_count <= 1)
                 {
                     editor.clear_autocomplete();
+                } else if matches.is_empty() {
+                    editor.clear_autocomplete();
+                    if !plan.prefix.is_empty() {
+                        editor.autocomplete_status = Some("No matches".to_string());
+                    }
                 } else {
                     editor.set_autocomplete_replacing(matches, plan.replace_start);
                     if let Some(ref mut ac) = editor.autocomplete {
@@ -859,6 +864,7 @@ fn update_autocomplete_core(
                     Some(m) => m,
                     None => {
                         editor.clear_autocomplete();
+                        editor.autocomplete_status = Some("Indexing files...".to_string());
                         return;
                     }
                 }
@@ -891,6 +897,9 @@ fn update_autocomplete_core(
                 .collect();
             if items.is_empty() {
                 editor.clear_autocomplete();
+                if !normalized_query.is_empty() {
+                    editor.autocomplete_status = Some("No matching files".to_string());
+                }
             } else {
                 editor.set_autocomplete_replacing(items, at_q.replace_start);
             }

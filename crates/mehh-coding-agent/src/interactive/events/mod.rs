@@ -347,6 +347,121 @@ pub(super) fn sync_autocomplete_on_editor_none_with_tx(
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::interactive) enum NonBuiltinSlashAction {
+    PassThrough,
+    SendLiteral(String),
+    RejectUnknownCommand {
+        cmd: String,
+        suggestion: Option<&'static str>,
+    },
+}
+
+pub(in crate::interactive) fn classify_non_builtin_slash_submission(
+    trimmed: &str,
+    session: &AgentSession,
+) -> NonBuiltinSlashAction {
+    if let Some(rest) = trimmed.strip_prefix("//") {
+        return NonBuiltinSlashAction::SendLiteral(format!("/{rest}"));
+    }
+    if !trimmed.starts_with('/') {
+        return NonBuiltinSlashAction::PassThrough;
+    }
+    let cmd_token = trimmed.split_whitespace().next().unwrap_or("");
+    let after_slash = &cmd_token[1..];
+    if after_slash.is_empty() || after_slash.contains('/') {
+        return NonBuiltinSlashAction::PassThrough;
+    }
+    if let Some(skill_name) = after_slash.strip_prefix("skill:") {
+        if session
+            .skills
+            .iter()
+            .any(|s| !s.disable_model_invocation && s.name.eq_ignore_ascii_case(skill_name))
+        {
+            return NonBuiltinSlashAction::PassThrough;
+        }
+    }
+    if session
+        .prompt_templates
+        .iter()
+        .any(|t| t.name.eq_ignore_ascii_case(after_slash))
+    {
+        return NonBuiltinSlashAction::PassThrough;
+    }
+    let candidates = super::commands::builtin_slash_command_names();
+    let suggestion = mehh_tui::suggest_closest(cmd_token, &candidates);
+    NonBuiltinSlashAction::RejectUnknownCommand {
+        cmd: cmd_token.to_string(),
+        suggestion,
+    }
+}
+
+pub(in crate::interactive) fn prepare_retry_submission(
+    state: &InteractiveState,
+) -> Result<(String, String), &'static str> {
+    if let Some(ref text) = state.last_prompt_text {
+        let trimmed = text.trim();
+        if !trimmed.is_empty() {
+            return Ok((trimmed.to_string(), trimmed.to_string()));
+        }
+    }
+    if let Some((ref text, _)) = state.last_prompt_content {
+        let trimmed = text.trim();
+        if !trimmed.is_empty() {
+            return Ok((trimmed.to_string(), trimmed.to_string()));
+        }
+    }
+    Err("Nothing to retry yet.")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_foreground_prompt(
+    trimmed: String,
+    submitted: String,
+    session: &mut AgentSession,
+    state: &mut InteractiveState,
+    editor: &mut Editor,
+    last_editor_theme_gen: &mut u64,
+    mcp_manager: Option<&mut crate::mcp_manager::McpManager>,
+    agent_tx: &tokio::sync::mpsc::UnboundedSender<AgentSignal>,
+    turn_running: &mut bool,
+    terminal: &mut dyn Terminal,
+    renderer: &mut TuiRenderer,
+) -> bool {
+    if !session.model.provider.eq_ignore_ascii_case("faux")
+        && !provider_supports_ambient_auth(&session.model.provider)
+        && session.api_key.is_none()
+        && state.connected_provider_count == 0
+    {
+        editor.set_text(&submitted);
+        state.items.push(TranscriptItem::System(
+            "No provider connected yet. Connect a provider first:".to_string(),
+        ));
+        open_connect_provider_selector(session, state);
+        render_and_mark_approval(state, editor, last_editor_theme_gen, session, terminal, renderer);
+        return false;
+    }
+    if state.mcp_connecting {
+        state.pending_startup_prompt = Some((trimmed, submitted));
+        state.begin_busy_operation("Connecting MCP servers...");
+        render_and_mark_approval(state, editor, last_editor_theme_gen, session, terminal, renderer);
+        return false;
+    }
+    let mcp_refresh_targets = mcp_manager
+        .filter(|mgr| mgr.take_tools_dirty())
+        .map(|mgr| mgr.snapshot_tool_refresh_targets());
+    launch_foreground_turn(
+        trimmed,
+        submitted,
+        session,
+        state,
+        mcp_refresh_targets,
+        agent_tx,
+        turn_running,
+    );
+    true
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(in crate::interactive) fn launch_foreground_turn(
     trimmed: String,
@@ -1711,61 +1826,90 @@ async fn run_interactive_mode_inner(
                                                 &mut renderer,
                                             );
                                         }
+                                        SlashCommandOutcome::RetryLastPrompt => {
+                                            match prepare_retry_submission(&state) {
+                                                Ok((retry_trimmed, retry_submitted)) => {
+                                                    if !dispatch_foreground_prompt(
+                                                        retry_trimmed,
+                                                        retry_submitted,
+                                                        session,
+                                                        &mut state,
+                                                        &mut editor,
+                                                        &mut last_editor_theme_gen,
+                                                        mcp_manager.as_deref_mut(),
+                                                        &agent_tx,
+                                                        &mut turn_running,
+                                                        &mut terminal,
+                                                        &mut renderer,
+                                                    ) {
+                                                        continue 'outer;
+                                                    }
+                                                }
+                                                Err(msg) => {
+                                                    state.items.push(TranscriptItem::System(
+                                                        msg.to_string(),
+                                                    ));
+                                                }
+                                            }
+                                            render_and_mark_approval(
+                                                &mut state,
+                                                &mut editor,
+                                                &mut last_editor_theme_gen,
+                                                session,
+                                                &mut terminal,
+                                                &mut renderer,
+                                            );
+                                        }
                                         SlashCommandOutcome::NotACommand => {
-                                            if !session.model.provider.eq_ignore_ascii_case("faux")
-                                                && !provider_supports_ambient_auth(&session.model.provider)
-                                                && session.api_key.is_none()
-                                                && state.connected_provider_count == 0
-                                            {
-                                                editor.set_text(&submitted);
-                                                state.items.push(TranscriptItem::System(
-                                                    "No provider connected yet. Connect a provider first:"
-                                                        .to_string(),
-                                                ));
-                                                open_connect_provider_selector(
-                                                    session,
-                                                    &mut state,
-                                                );
-                                                render_and_mark_approval(
-                                                    &mut state,
-                                                    &mut editor,
-                                                    &mut last_editor_theme_gen,
-                                                    session,
-                                                    &mut terminal,
-                                                    &mut renderer,
-                                                );
-                                                continue 'outer;
-                                            }
-                                            if state.mcp_connecting {
-                                                state.pending_startup_prompt =
-                                                    Some((trimmed.to_string(), submitted));
-                                                state.begin_busy_operation(
-                                                    "Connecting MCP servers...",
-                                                );
-                                                render_and_mark_approval(
-                                                    &mut state,
-                                                    &mut editor,
-                                                    &mut last_editor_theme_gen,
-                                                    session,
-                                                    &mut terminal,
-                                                    &mut renderer,
-                                                );
-                                                continue 'outer;
-                                            }
-                                            let mcp_refresh_targets = mcp_manager
-                                                .as_deref_mut()
-                                                .filter(|mgr| mgr.take_tools_dirty())
-                                                .map(|mgr| mgr.snapshot_tool_refresh_targets());
-                                            let trimmed_owned = trimmed.to_string();
-                                            launch_foreground_turn(
-                                                trimmed_owned,
-                                                submitted,
+                                            let (effective_trimmed, effective_submitted) =
+                                                match classify_non_builtin_slash_submission(
+                                                    trimmed, session,
+                                                ) {
+                                                    NonBuiltinSlashAction::PassThrough => {
+                                                        (trimmed.to_string(), submitted)
+                                                    }
+                                                    NonBuiltinSlashAction::SendLiteral(literal) => {
+                                                        (literal.clone(), literal)
+                                                    }
+                                                    NonBuiltinSlashAction::RejectUnknownCommand {
+                                                        cmd,
+                                                        suggestion,
+                                                    } => {
+                                                        editor.set_text(&submitted);
+                                                        let hint = suggestion
+                                                            .map(|s| format!(" Did you mean '{s}'?"))
+                                                            .unwrap_or_default();
+                                                        state.items.push(TranscriptItem::System(
+                                                            format!(
+                                                                "Unknown command '{cmd}'.{hint} (Prefix with // to send literally)"
+                                                            ),
+                                                        ));
+                                                        render_and_mark_approval(
+                                                            &mut state,
+                                                            &mut editor,
+                                                            &mut last_editor_theme_gen,
+                                                            session,
+                                                            &mut terminal,
+                                                            &mut renderer,
+                                                        );
+                                                        continue 'outer;
+                                                    }
+                                                };
+                                            if !dispatch_foreground_prompt(
+                                                effective_trimmed,
+                                                effective_submitted,
                                                 session,
                                                 &mut state,
-                                                mcp_refresh_targets,
+                                                &mut editor,
+                                                &mut last_editor_theme_gen,
+                                                mcp_manager.as_deref_mut(),
                                                 &agent_tx,
                                                 &mut turn_running,
-                                            );
+                                                &mut terminal,
+                                                &mut renderer,
+                                            ) {
+                                                continue 'outer;
+                                            }
                                             render_and_mark_approval(
                                                 &mut state,
                                                 &mut editor,

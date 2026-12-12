@@ -11153,3 +11153,113 @@ async fn compaction_bounds_state_items_and_preserves_recent_items() {
         "compaction notice must stay at tail"
     );
 }
+
+#[test]
+fn system_error_renders_with_error_color_and_401_429_recovery_hint() {
+    let mut state = make_test_state();
+    state.theme = Theme::dark();
+    state.push_item(TranscriptItem::System(
+        "Provider error: HTTP 401 unauthorized".to_string(),
+    ));
+    state.push_item(TranscriptItem::System(
+        "Agent turn failed: 429 rate limit exceeded".to_string(),
+    ));
+    let session = make_test_session();
+    let editor = Editor::new();
+    let lines = render_interactive_frame(&state, &editor, &session, 100, 30);
+    let joined = lines.join("\n");
+    assert!(
+        joined.contains(&state.theme.error),
+        "error system notice must render in theme.error: {joined:?}"
+    );
+    assert!(
+        joined.contains("Run /connect or /login, then /retry"),
+        "401 notice must include auth recovery hint: {joined:?}"
+    );
+    assert!(
+        joined.contains("Wait briefly, then run /retry"),
+        "429 notice must include backoff recovery hint: {joined:?}"
+    );
+}
+
+#[tokio::test]
+async fn retry_command_replays_last_prompt_and_reports_empty_when_none() {
+    let mut session = make_test_session();
+    let mut state = make_test_state();
+
+    let outcome = handle_slash_command("/retry", &mut session, &mut state, None, false).await;
+    assert_eq!(outcome, SlashCommandOutcome::RetryLastPrompt);
+
+    let err_msg = super::events::prepare_retry_submission(&state).unwrap_err();
+    assert!(err_msg.contains("Nothing to retry yet"), "{err_msg}");
+
+    state.last_prompt_text = Some("Explain async cancellation".to_string());
+    let (trimmed, submitted) = super::events::prepare_retry_submission(&state).unwrap();
+    assert_eq!(trimmed, "Explain async cancellation");
+    assert_eq!(submitted, "Explain async cancellation");
+}
+
+#[tokio::test]
+async fn unknown_single_slash_typo_warns_locally_while_skills_templates_paths_and_double_slash_pass() {
+    let mut session = make_test_session();
+    session.skills.push(crate::skills::Skill {
+        name: "refactor".to_string(),
+        description: "Refactor code".to_string(),
+        file_path: std::path::PathBuf::from("SKILL.md"),
+        base_dir: std::path::PathBuf::from("."),
+        disable_model_invocation: false,
+        root_dir: None,
+    });
+    session.prompt_templates.push(crate::PromptTemplate {
+        name: "custom-template".to_string(),
+        description: "Custom".to_string(),
+        argument_hint: None,
+        content: "Body".to_string(),
+        file_path: std::path::PathBuf::from("custom.md"),
+    });
+
+    assert_eq!(
+        super::events::classify_non_builtin_slash_submission("/modle src/main.rs", &session),
+        super::events::NonBuiltinSlashAction::RejectUnknownCommand {
+            cmd: "/modle".to_string(),
+            suggestion: Some("/model"),
+        }
+    );
+    assert_eq!(
+        super::events::classify_non_builtin_slash_submission("/zzzzzz", &session),
+        super::events::NonBuiltinSlashAction::RejectUnknownCommand {
+            cmd: "/zzzzzz".to_string(),
+            suggestion: None,
+        }
+    );
+    assert_eq!(
+        super::events::classify_non_builtin_slash_submission("//foo bar", &session),
+        super::events::NonBuiltinSlashAction::SendLiteral("/foo bar".to_string())
+    );
+    assert_eq!(
+        super::events::classify_non_builtin_slash_submission("/usr/bin/env python", &session),
+        super::events::NonBuiltinSlashAction::PassThrough
+    );
+    assert_eq!(
+        super::events::classify_non_builtin_slash_submission("/skill:refactor arg", &session),
+        super::events::NonBuiltinSlashAction::PassThrough
+    );
+    assert_eq!(
+        super::events::classify_non_builtin_slash_submission("/custom-template arg", &session),
+        super::events::NonBuiltinSlashAction::PassThrough
+    );
+}
+
+#[tokio::test]
+async fn tools_command_renders_clean_empty_state_when_zero_tools() {
+    let mut session = make_test_session();
+    session.set_tools(Vec::new());
+    let mut state = make_test_state();
+    let outcome = handle_slash_command("/tools", &mut session, &mut state, None, false).await;
+    assert_eq!(outcome, SlashCommandOutcome::Handled);
+    assert!(
+        matches!(state.items.last(), Some(TranscriptItem::System(s)) if s == "No active tools."),
+        "expected clean zero-tools message, got {:?}",
+        state.items.last()
+    );
+}

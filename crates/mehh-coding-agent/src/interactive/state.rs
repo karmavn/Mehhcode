@@ -910,6 +910,7 @@ pub enum SlashCommandOutcome {
     StartMcpReconnect(Option<String>),
     StartMcpResources,
     StartTreeNavigate { entry_id: String, summarize: bool },
+    RetryLastPrompt,
     Quit,
 }
 

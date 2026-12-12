@@ -574,77 +574,7 @@ pub enum CliMode {
     Interactive,
 }
 
-/// Compute bounded optimal string alignment (Damerau-Levenshtein) distance, case-insensitively.
-fn damerau_levenshtein_ci(a: &str, b: &str) -> usize {
-    let a_chars: Vec<char> = a.to_ascii_lowercase().chars().collect();
-    let b_chars: Vec<char> = b.to_ascii_lowercase().chars().collect();
-    let n = a_chars.len();
-    let m = b_chars.len();
-    if n == 0 {
-        return m;
-    }
-    if m == 0 {
-        return n;
-    }
-    let mut dp = vec![vec![0usize; m + 1]; n + 1];
-    for (i, row) in dp.iter_mut().enumerate() {
-        row[0] = i;
-    }
-    for (j, cell) in dp[0].iter_mut().enumerate() {
-        *cell = j;
-    }
-    for i in 1..=n {
-        for j in 1..=m {
-            let cost = usize::from(a_chars[i - 1] != b_chars[j - 1]);
-            let mut best = (dp[i - 1][j] + 1)
-                .min(dp[i][j - 1] + 1)
-                .min(dp[i - 1][j - 1] + cost);
-            if i > 1
-                && j > 1
-                && a_chars[i - 1] == b_chars[j - 2]
-                && a_chars[i - 2] == b_chars[j - 1]
-            {
-                best = best.min(dp[i - 2][j - 2] + 1);
-            }
-            dp[i][j] = best;
-        }
-    }
-    dp[n][m]
-}
-
-/// Suggest the closest candidate string within a conservative edit distance budget (max 1-3).
-pub fn suggest_closest<'a>(needle: &str, candidates: &[&'a str]) -> Option<&'a str> {
-    let trimmed = needle.trim();
-    if trimmed.is_empty() || candidates.is_empty() {
-        return None;
-    }
-    let needle_len = trimmed.chars().count();
-    let max_dist = if needle_len <= 3 {
-        1
-    } else if needle_len <= 6 {
-        2
-    } else {
-        3
-    };
-    let mut best: Option<(&'a str, usize)> = None;
-    for &cand in candidates {
-        let cand_len = cand.chars().count();
-        if cand_len.abs_diff(needle_len) > max_dist {
-            continue;
-        }
-        let dist = damerau_levenshtein_ci(trimmed, cand);
-        if dist <= max_dist && dist * 2 <= needle_len.max(cand_len) {
-            let replace = match best {
-                None => true,
-                Some((prev, prev_dist)) => dist < prev_dist || (dist == prev_dist && cand < prev),
-            };
-            if replace {
-                best = Some((cand, dist));
-            }
-        }
-    }
-    best.map(|(cand, _)| cand)
-}
+pub use mehh_coding_agent::suggest_closest;
 
 pub fn parse_cli_mode(s: &str) -> anyhow::Result<CliMode> {
     match s.trim().to_ascii_lowercase().as_str() {

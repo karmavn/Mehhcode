@@ -419,6 +419,8 @@ pub struct Editor {
     pub autocomplete: Option<SelectList>,
     pub autocomplete_replace_start: Option<usize>,
     autocomplete_row: Option<usize>,
+    /// Non-interactive status notice shown when autocomplete has no selectable list yet (e.g. indexing).
+    pub autocomplete_status: Option<String>,
     pub prompt_prefix: String,
     pub placeholder: String,
     pub theme: Theme,
@@ -449,6 +451,7 @@ impl Editor {
             autocomplete: None,
             autocomplete_replace_start: None,
             autocomplete_row: None,
+            autocomplete_status: None,
             prompt_prefix: "> ".to_string(),
             placeholder: String::new(),
             theme: Theme::default(),
@@ -780,6 +783,7 @@ impl Editor {
         self.autocomplete = Some(SelectList::new_with_theme(items, 5, self.theme.clone()));
         self.autocomplete_replace_start = None;
         self.autocomplete_row = Some(self.cursor_row);
+        self.autocomplete_status = None;
     }
 
     /// Sets autocomplete items that replace `[replace_start..cursor_col]` on the active line.
@@ -787,12 +791,14 @@ impl Editor {
         self.autocomplete = Some(SelectList::new_with_theme(items, 5, self.theme.clone()));
         self.autocomplete_replace_start = Some(replace_start);
         self.autocomplete_row = Some(self.cursor_row);
+        self.autocomplete_status = None;
     }
 
     pub fn clear_autocomplete(&mut self) {
         self.autocomplete = None;
         self.autocomplete_replace_start = None;
         self.autocomplete_row = None;
+        self.autocomplete_status = None;
     }
 
     fn replace_current_line_range(&mut self, start_col: usize, replacement: &str) {

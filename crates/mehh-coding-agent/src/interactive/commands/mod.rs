@@ -69,6 +69,7 @@ const BUILTIN_SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/login", "Log in to a provider (OAuth or API key)"),
     ("/logout", "Remove stored provider credential"),
     ("/follow-up", "Queue a follow-up message after current turn"),
+    ("/retry", "Retry the last prompt"),
     ("/copy", "Copy last assistant reply to clipboard"),
     ("/hotkeys", "Show all keyboard shortcuts"),
     ("/reload", "Reload settings, skills, prompts, and theme"),
@@ -92,6 +93,13 @@ pub(in crate::interactive) fn find_builtin_slash_command(input: &str) -> Option<
         .iter()
         .map(|&(name, _)| name)
         .find(|name| name.eq_ignore_ascii_case(token))
+}
+
+pub(in crate::interactive) fn builtin_slash_command_names() -> Vec<&'static str> {
+    BUILTIN_SLASH_COMMANDS
+        .iter()
+        .map(|&(name, _)| name)
+        .collect()
 }
 
 pub(super) async fn format_sandbox_status(session: &AgentSession) -> String {
@@ -596,6 +604,7 @@ Commands:
     /login [provider] [key]        Log in to a provider (OAuth or API key)
     /logout <provider>             Remove a stored provider credential
     /follow-up <text>              Queue a message for after the current turn
+    /retry                         Retry the last prompt
 
   Transcript & App:
     /help                          Show this help message
@@ -1080,24 +1089,27 @@ Keybindings:
         }
         "/tools" => {
             let tool_names: Vec<&str> = session.tools().iter().map(|t| t.name()).collect();
-            let mut summary = format!(
-                "Active tools ({}): {}",
-                tool_names.len(),
-                tool_names.join(", ")
-            );
             let deferred_cm = session.codemode_deferred_tool_count();
-            if deferred_cm > 0 {
-                summary.push_str(&format!(
-                    " (+{deferred_cm} deferred MCP tools inside codemode)"
-                ));
-            } else if let Some(cat) = session.deferred_catalog() {
-                if !cat.is_empty() {
-                    summary.push_str(&format!(
-                        " (+{} deferred MCP tools via tool_search)",
-                        cat.len()
+            let deferred_cat_len = session.deferred_catalog().map_or(0, |cat| cat.len());
+            let summary = if tool_names.is_empty() && deferred_cm == 0 && deferred_cat_len == 0 {
+                "No active tools.".to_string()
+            } else {
+                let mut msg = format!(
+                    "Active tools ({}): {}",
+                    tool_names.len(),
+                    tool_names.join(", ")
+                );
+                if deferred_cm > 0 {
+                    msg.push_str(&format!(
+                        " (+{deferred_cm} deferred MCP tools inside codemode)"
+                    ));
+                } else if deferred_cat_len > 0 {
+                    msg.push_str(&format!(
+                        " (+{deferred_cat_len} deferred MCP tools via tool_search)"
                     ));
                 }
-            }
+                msg
+            };
             state.items.push(TranscriptItem::System(summary));
             SlashCommandOutcome::Handled
         }
@@ -1232,8 +1244,14 @@ Keybindings:
                     Some(_) => return SlashCommandOutcome::StartMcpResources,
                 },
                 Some(other) => {
+                    let hint = mehh_tui::suggest_closest(
+                        other,
+                        &["status", "reconnect", "auth", "resources"],
+                    )
+                    .map(|best| format!(" Did you mean '{best}'?"))
+                    .unwrap_or_default();
                     state.items.push(TranscriptItem::System(format!(
-                        "Unknown /mcp subcommand: '{other}'. Use status, reconnect, auth or resources."
+                        "Unknown /mcp subcommand: '{other}'.{hint} Use status, reconnect, auth or resources."
                     )));
                 }
             }
@@ -1427,8 +1445,19 @@ Keybindings:
                                 .iter()
                                 .any(|m| m.provider.eq_ignore_ascii_case(&prov_lower));
                         if !known_provider {
+                            let mut provider_candidates: Vec<&str> =
+                                mehh_ai::KNOWN_PROVIDERS.iter().map(|s| s.id).collect();
+                            for k in reg.provider_configs().keys() {
+                                provider_candidates.push(k.as_str());
+                            }
+                            for m in reg.models() {
+                                provider_candidates.push(m.provider.as_str());
+                            }
+                            let hint = mehh_tui::suggest_closest(&prov_lower, &provider_candidates)
+                                .map(|best| format!(" Did you mean '{best}'?"))
+                                .unwrap_or_default();
                             state.items.push(TranscriptItem::System(format!(
-                                "Unknown provider '{provider}'. Use /connect to pick a provider or register a custom endpoint."
+                                "Unknown provider '{provider}'.{hint} Use /connect to pick a provider or register a custom endpoint."
                             )));
                         } else if !state.has_tool_approval() {
                             let display = mehh_ai::find_provider_spec(&prov_lower)
@@ -1508,6 +1537,7 @@ Keybindings:
             }
             SlashCommandOutcome::Handled
         }
+        "/retry" => SlashCommandOutcome::RetryLastPrompt,
         "/copy" => {
             let messages = session.session().build_context_messages();
             let last_assistant = messages.iter().rev().find_map(|m| match m {

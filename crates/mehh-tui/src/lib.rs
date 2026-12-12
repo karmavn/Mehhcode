@@ -17,7 +17,7 @@ pub use components::{
     EditorOutput, KillRing, Loader, MarkdownView, PasteMarkerSpan, RawLines, SelectItem,
     SelectList, SettingItem, SettingsList, SettingsListRowMap, Spacer, Text, BRAILLE_FRAMES,
 };
-pub use fuzzy::{fuzzy_filter, fuzzy_filter_indexed, fuzzy_match, FuzzyMatch};
+pub use fuzzy::{fuzzy_filter, fuzzy_filter_indexed, fuzzy_match, suggest_closest, FuzzyMatch};
 pub use keys::{matches_key, normalize_crossterm_key, Keybindings, TuiAction};
 pub use paste_burst::PasteBurst;
 pub use theme::{hex_to_bg_ansi, hex_to_fg_ansi, ColorProfile, Theme};

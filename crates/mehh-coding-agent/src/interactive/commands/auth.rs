@@ -726,9 +726,13 @@ pub(in crate::interactive) async fn apply_interactive_model_switch(
             .cloned()
     });
     let Some(m) = resolved else {
-        state
-            .items
-            .push(TranscriptItem::System(format!("Unknown model: '{target}'")));
+        let model_ids: Vec<&str> = reg.models().iter().map(|m| m.id.as_str()).collect();
+        let hint = mehh_tui::suggest_closest(target.trim(), &model_ids)
+            .map(|best| format!(" Did you mean '{best}'?"))
+            .unwrap_or_default();
+        state.items.push(TranscriptItem::System(format!(
+            "Unknown model: '{target}'.{hint}"
+        )));
         return;
     };
 
