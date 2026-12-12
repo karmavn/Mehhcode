@@ -6,6 +6,58 @@ use tokio_util::sync::CancellationToken;
 
 use crate::core::context::{self, PathPolicy};
 
+#[derive(Eq, PartialEq)]
+struct BoundedHeapEntry(String);
+
+impl Ord for BoundedHeapEntry {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        crate::core::text::cmp_case_insensitive_deterministic(&self.0, &other.0)
+    }
+}
+
+impl PartialOrd for BoundedHeapEntry {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+struct BoundedSortedPaths {
+    limit: usize,
+    heap: std::collections::BinaryHeap<BoundedHeapEntry>,
+}
+
+impl BoundedSortedPaths {
+    fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            heap: std::collections::BinaryHeap::with_capacity(limit.min(FIND_MAX_RESULTS)),
+        }
+    }
+
+    fn push_cow(&mut self, path: std::borrow::Cow<'_, str>) {
+        if self.limit == 0 {
+            return;
+        }
+        if self.heap.len() < self.limit {
+            self.heap.push(BoundedHeapEntry(path.into_owned()));
+            return;
+        }
+        if let Some(mut top) = self.heap.peek_mut() {
+            if crate::core::text::cmp_case_insensitive_deterministic(path.as_ref(), &top.0)
+                == std::cmp::Ordering::Less
+            {
+                *top = BoundedHeapEntry(path.into_owned());
+            }
+        }
+    }
+
+    fn into_sorted_vec(self) -> Vec<String> {
+        let mut results: Vec<String> = self.heap.into_iter().map(|e| e.0).collect();
+        crate::core::text::sort_strings_case_insensitive_deterministic(&mut results);
+        results
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct FindTool {
     pub cwd: PathBuf,
@@ -155,10 +207,12 @@ impl AgentTool for FindTool {
                 explicit_protected || !context::is_protected_credential_name(name)
             });
 
-            let mut results = Vec::new();
+            let mut top_paths = BoundedSortedPaths::new(limit);
+            let mut total_matched = 0usize;
             let mut total_bytes = 0usize;
             let mut byte_cap_reached = false;
             let mut result_cap_reached = false;
+            let pattern_has_slash = pattern_str.contains('/') || pattern_str.contains('\\');
             let pat_lower = if !has_glob_magic {
                 Some(pattern_str.to_lowercase())
             } else {
@@ -186,66 +240,92 @@ impl AgentTool for FindTool {
                 }
 
                 let file_path = entry.path();
-                let rel_path = file_path
-                    .strip_prefix(&search_path)
-                    .unwrap_or(file_path);
-                let raw_lossy = rel_path.to_string_lossy();
-                let rel_str: std::borrow::Cow<'_, str> = if raw_lossy.contains('\\') {
-                    std::borrow::Cow::Owned(raw_lossy.replace('\\', "/"))
-                } else {
-                    raw_lossy
-                };
-
                 let file_name = file_path
                     .file_name()
                     .and_then(|s| s.to_str())
                     .unwrap_or("");
 
                 let mut matched = false;
-                if let Some(ref matcher) = glob_matcher {
-                    if matcher.is_match(rel_str.as_ref()) || matcher.is_match(file_name) {
-                        matched = true;
+                // Fast-accept on file_name before formatting rel_str when pattern has no '/'.
+                if !pattern_has_slash {
+                    if let Some(ref matcher) = glob_matcher {
+                        if matcher.is_match(file_name) {
+                            matched = true;
+                        }
                     }
-                }
-
-                if !matched {
-                    if let Some(ref pat_lower) = pat_lower {
-                        if pat_is_ascii {
-                            if crate::core::text::contains_ascii_ci(
-                                file_name.as_bytes(),
-                                pat_lower.as_bytes(),
-                            ) || crate::core::text::contains_ascii_ci(
-                                rel_str.as_bytes(),
-                                pat_lower.as_bytes(),
-                            ) {
+                    if !matched {
+                        if let Some(ref pat_lower) = pat_lower {
+                            if pat_is_ascii {
+                                if crate::core::text::contains_ascii_ci(
+                                    file_name.as_bytes(),
+                                    pat_lower.as_bytes(),
+                                ) {
+                                    matched = true;
+                                }
+                            } else if file_name.to_lowercase().contains(pat_lower) {
                                 matched = true;
                             }
-                        } else if file_name.to_lowercase().contains(pat_lower)
-                            || rel_str.to_lowercase().contains(pat_lower)
-                        {
-                            matched = true;
                         }
                     }
                 }
 
+                let compute_rel_str = || {
+                    let rel_path = file_path.strip_prefix(&search_path).unwrap_or(file_path);
+                    let raw_lossy = rel_path.to_string_lossy();
+                    if raw_lossy.contains('\\') {
+                        std::borrow::Cow::Owned(raw_lossy.replace('\\', "/"))
+                    } else {
+                        raw_lossy
+                    }
+                };
+
+                let rel_str = if matched {
+                    compute_rel_str()
+                } else {
+                    let candidate = compute_rel_str();
+                    if let Some(ref matcher) = glob_matcher {
+                        if matcher.is_match(candidate.as_ref()) || matcher.is_match(file_name) {
+                            matched = true;
+                        }
+                    }
+                    if !matched {
+                        if let Some(ref pat_lower) = pat_lower {
+                            if pat_is_ascii {
+                                if crate::core::text::contains_ascii_ci(
+                                    file_name.as_bytes(),
+                                    pat_lower.as_bytes(),
+                                ) || crate::core::text::contains_ascii_ci(
+                                    candidate.as_bytes(),
+                                    pat_lower.as_bytes(),
+                                ) {
+                                    matched = true;
+                                }
+                            } else if file_name.to_lowercase().contains(pat_lower)
+                                || candidate.to_lowercase().contains(pat_lower)
+                            {
+                                matched = true;
+                            }
+                        }
+                    }
+                    candidate
+                };
+
                 if matched {
-                    if results.len() >= FIND_MAX_RESULTS {
+                    if total_matched >= FIND_MAX_RESULTS {
                         result_cap_reached = true;
                         break;
                     }
-                    results.push(rel_str.into_owned());
+                    total_matched += 1;
+                    top_paths.push_cow(rel_str);
                 }
             }
 
-            if results.is_empty() {
+            if total_matched == 0 {
                 return Ok(AgentToolResult::text("No files found"));
             }
 
-            // Sort before limiting: OS walk order is not stable, and truncating
-            // first would make results differ between runs.
-            crate::core::text::sort_strings_case_insensitive_deterministic(&mut results);
-            let limit_reached = results.len() > limit;
-            results.truncate(limit);
+            let limit_reached = total_matched > limit;
+            let results = top_paths.into_sorted_vec();
 
             let out_cap = results
                 .iter()
@@ -432,5 +512,79 @@ mod tests {
             _ => panic!("expected text"),
         };
         assert!(txt2.contains("src/top.rs") && txt2.contains("src/a/nested.rs"), "got: {txt2}");
+    }
+
+    #[tokio::test]
+    async fn find_bounded_heap_matches_full_sort_and_limit_truncation_order() {
+        let inputs = vec![
+            "sub/Zeta.rs",
+            "beta.rs",
+            "Alpha.rs",
+            "alpha.rs",
+            "sub/mid.rs",
+            "docs/a_file.txt",
+            "ALPHA.rs",
+            "gamma.rs",
+        ];
+        let mut expected: Vec<String> = inputs.iter().map(|s| (*s).to_string()).collect();
+        crate::core::text::sort_strings_case_insensitive_deterministic(&mut expected);
+        expected.truncate(4);
+
+        let mut heap = BoundedSortedPaths::new(4);
+        for item in inputs {
+            heap.push_cow(std::borrow::Cow::Borrowed(item));
+        }
+        assert_eq!(heap.into_sorted_vec(), expected);
+
+        let dir = crate::TempTestDir::new("find_bounded_heap");
+        std::fs::create_dir_all(dir.path().join("sub")).unwrap();
+        std::fs::create_dir_all(dir.path().join("docs")).unwrap();
+        for rel in [
+            "sub/Zeta.rs",
+            "beta.rs",
+            "Alpha.rs",
+            "alpha.rs",
+            "sub/mid.rs",
+            "docs/a_file.txt",
+        ] {
+            std::fs::write(dir.path().join(rel), "").unwrap();
+        }
+
+        let tool = FindTool::new(dir.path().to_path_buf());
+        let res = tool
+            .execute(
+                "tc_heap",
+                json!({ "pattern": "*", "limit": 3 }).as_object().unwrap().clone(),
+                CancellationToken::new(),
+                None,
+            )
+            .await
+            .unwrap();
+        let txt = match &res.content[0] {
+            mehh_ai::ToolResultContentBlock::Text(t) => t.text.clone(),
+            _ => panic!("expected text"),
+        };
+        assert!(txt.contains("[Reached limit of 3 results]"), "got: {txt}");
+        let lines: Vec<&str> = txt.lines().take(3).collect();
+        assert_eq!(lines.len(), 3);
+
+        // No-slash pattern must still match directory components via rel_str fallback.
+        let sub_res = tool
+            .execute(
+                "tc_sub",
+                json!({ "pattern": "sub" }).as_object().unwrap().clone(),
+                CancellationToken::new(),
+                None,
+            )
+            .await
+            .unwrap();
+        let sub_txt = match &sub_res.content[0] {
+            mehh_ai::ToolResultContentBlock::Text(t) => t.text.clone(),
+            _ => panic!("expected text"),
+        };
+        assert!(
+            sub_txt.contains("sub/mid.rs") && sub_txt.contains("sub/Zeta.rs"),
+            "no-slash pattern must fall back to rel_str for directory matches: {sub_txt}"
+        );
     }
 }

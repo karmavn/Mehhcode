@@ -186,6 +186,90 @@ fn temp_artifact_path(target: &Path, kind: &str) -> Result<PathBuf, String> {
     )))
 }
 
+fn clear_readonly_and_remove_sync(path: &Path) {
+    #[cfg(windows)]
+    if let Ok(meta) = std::fs::metadata(path) {
+        let mut perms = meta.permissions();
+        if perms.readonly() {
+            // Windows-only cleanup of DOS readonly bit on temporary/hop files during Drop.
+            #[allow(clippy::permissions_set_readonly_false)]
+            perms.set_readonly(false);
+            let _ = std::fs::set_permissions(path, perms);
+        }
+    }
+    let _ = std::fs::remove_file(path);
+}
+
+struct TempFileCleanupGuard {
+    path: Option<PathBuf>,
+}
+
+impl TempFileCleanupGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for TempFileCleanupGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            clear_readonly_and_remove_sync(&path);
+        }
+    }
+}
+
+enum HopRollbackState {
+    Inactive,
+    Staged,
+    Committed,
+}
+
+struct HopRollbackGuard {
+    hop_path: PathBuf,
+    restore_to: PathBuf,
+    state: HopRollbackState,
+}
+
+impl HopRollbackGuard {
+    fn new(hop_path: PathBuf, restore_to: PathBuf) -> Self {
+        Self {
+            hop_path,
+            restore_to,
+            state: HopRollbackState::Inactive,
+        }
+    }
+
+    fn mark_staged(&mut self) {
+        self.state = HopRollbackState::Staged;
+    }
+
+    fn mark_committed(&mut self) {
+        self.state = HopRollbackState::Committed;
+    }
+
+    fn mark_inactive(&mut self) {
+        self.state = HopRollbackState::Inactive;
+    }
+}
+
+impl Drop for HopRollbackGuard {
+    fn drop(&mut self) {
+        match self.state {
+            HopRollbackState::Inactive => {}
+            HopRollbackState::Staged => {
+                let _ = std::fs::rename(&self.hop_path, &self.restore_to);
+            }
+            HopRollbackState::Committed => {
+                clear_readonly_and_remove_sync(&self.hop_path);
+            }
+        }
+    }
+}
+
 pub(crate) async fn remove_file_clearing_readonly_checked(path: &Path) -> std::io::Result<()> {
     #[cfg(windows)]
     if let Ok(meta) = tokio::fs::metadata(path).await {
@@ -198,10 +282,6 @@ pub(crate) async fn remove_file_clearing_readonly_checked(path: &Path) -> std::i
         }
     }
     tokio::fs::remove_file(path).await
-}
-
-async fn remove_file_clearing_readonly(path: &Path) {
-    let _ = remove_file_clearing_readonly_checked(path).await;
 }
 
 async fn atomic_write_inner(
@@ -222,6 +302,7 @@ async fn atomic_write_inner(
     }
     let path = resolved.as_path();
     let temp_path = temp_artifact_path(path, "mehh-tmp")?;
+    let mut temp_guard = TempFileCleanupGuard::new(temp_path.clone());
 
     let permissions = match explicit_permissions {
         Some(perms) => Some(perms),
@@ -232,32 +313,26 @@ async fn atomic_write_inner(
         },
     };
 
-    let write_result = async {
-        write_temp_exclusive(&temp_path, bytes).await?;
-        if let Some(perms) = permissions {
-            tokio::fs::set_permissions(&temp_path, perms)
-                .await
-                .map_err(|e| format!("Failed to copy permissions: {e}"))?;
-        }
-        if let Some(ref ek) = expected_key {
-            let current = resolve_write_target_checked(requested).await?;
-            if canonical_target_key(&current) != *ek {
-                return Err(format!(
-                    "Refusing to write {}: target changed since it was inspected",
-                    requested.display()
-                ));
-            }
-        }
-        tokio::fs::rename(&temp_path, path)
+    write_temp_exclusive(&temp_path, bytes).await?;
+    if let Some(perms) = permissions {
+        tokio::fs::set_permissions(&temp_path, perms)
             .await
-            .map_err(|e| format!("Failed to replace {}: {e}", path.display()))
+            .map_err(|e| format!("Failed to copy permissions: {e}"))?;
     }
-    .await;
-
-    if write_result.is_err() {
-        remove_file_clearing_readonly(&temp_path).await;
+    if let Some(ref ek) = expected_key {
+        let current = resolve_write_target_checked(requested).await?;
+        if canonical_target_key(&current) != *ek {
+            return Err(format!(
+                "Refusing to write {}: target changed since it was inspected",
+                requested.display()
+            ));
+        }
     }
-    write_result
+    tokio::fs::rename(&temp_path, path)
+        .await
+        .map_err(|e| format!("Failed to replace {}: {e}", path.display()))?;
+    temp_guard.disarm();
+    Ok(())
 }
 
 async fn validate_case_rename_endpoints(
@@ -318,31 +393,24 @@ pub async fn atomic_case_rename_with_bytes(
 
     let temp_path = temp_artifact_path(to_req, "mehh-tmp")?;
     let hop_path = temp_artifact_path(from_req, "mehh-case-hop")?;
+    let mut temp_guard = TempFileCleanupGuard::new(temp_path.clone());
+    let mut hop_guard = HopRollbackGuard::new(hop_path.clone(), from_req.to_path_buf());
 
-    let stage_res = async {
-        write_temp_exclusive(&temp_path, bytes).await?;
-        tokio::fs::set_permissions(&temp_path, permissions)
-            .await
-            .map_err(|e| format!("Failed to copy permissions: {e}"))?;
-        validate_case_rename_endpoints(from_req, from_expected, to_req, to_expected).await?;
-        Ok::<(), String>(())
-    }
-    .await;
-    if let Err(e) = stage_res {
-        remove_file_clearing_readonly(&temp_path).await;
-        return Err(e);
-    }
+    write_temp_exclusive(&temp_path, bytes).await?;
+    tokio::fs::set_permissions(&temp_path, permissions)
+        .await
+        .map_err(|e| format!("Failed to copy permissions: {e}"))?;
+    validate_case_rename_endpoints(from_req, from_expected, to_req, to_expected).await?;
 
     if let Err(e) = tokio::fs::rename(from_req, &hop_path).await {
-        remove_file_clearing_readonly(&temp_path).await;
         return Err(format!(
             "Failed to stage case-only rename from {}: {e}",
             from_req.display()
         ));
     }
+    hop_guard.mark_staged();
 
     if let Err(e) = tokio::fs::rename(&temp_path, to_req).await {
-        remove_file_clearing_readonly(&temp_path).await;
         if let Err(rb_err) = tokio::fs::rename(&hop_path, from_req).await {
             return Err(format!(
                 "Failed to finalize case-only rename to {}: {e}; rollback from {} to {} also failed: {rb_err}",
@@ -351,13 +419,15 @@ pub async fn atomic_case_rename_with_bytes(
                 from_req.display()
             ));
         }
+        hop_guard.mark_inactive();
         return Err(format!(
             "Failed to finalize case-only rename to {}: {e}",
             to_req.display()
         ));
     }
 
-    remove_file_clearing_readonly(&hop_path).await;
+    temp_guard.disarm();
+    hop_guard.mark_committed();
     Ok(())
 }
 
@@ -948,5 +1018,80 @@ mod tests {
         .await;
         assert!(err.is_none(), "expected rollback to succeed, got: {err:?}");
         assert!(!created.exists(), "readonly created file should be removed");
+    }
+
+    #[tokio::test]
+    async fn atomic_write_and_case_rename_clean_temp_files_when_future_dropped() {
+        use std::future::Future;
+        let dir = crate::TempTestDir::new("fs_raii_guards");
+
+        // 1. TempFileCleanupGuard removes even readonly temp files on Drop when armed,
+        //    and preserves the file when disarmed.
+        let tmp_ro = dir.path().join(".mehh-tmp-armed");
+        std::fs::write(&tmp_ro, b"temp").unwrap();
+        let mut perms = std::fs::metadata(&tmp_ro).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&tmp_ro, perms).unwrap();
+        {
+            let _guard = TempFileCleanupGuard::new(tmp_ro.clone());
+        }
+        assert!(
+            !tmp_ro.exists(),
+            "armed TempFileCleanupGuard must remove readonly temp file on drop"
+        );
+
+        let tmp_keep = dir.path().join("disarmed-keep.txt");
+        std::fs::write(&tmp_keep, b"keep").unwrap();
+        {
+            let mut guard = TempFileCleanupGuard::new(tmp_keep.clone());
+            guard.disarm();
+        }
+        assert!(tmp_keep.exists(), "disarmed guard must keep file");
+
+        // 2. HopRollbackGuard restores source when dropped while Staged,
+        //    and removes hop when dropped while Committed.
+        let src = dir.path().join("foo.rs");
+        let hop = dir.path().join(".mehh-case-hop-test");
+        std::fs::write(&hop, b"original-content").unwrap();
+        {
+            let mut hop_guard = HopRollbackGuard::new(hop.clone(), src.clone());
+            hop_guard.mark_staged();
+        }
+        assert_eq!(std::fs::read(&src).unwrap(), b"original-content");
+        assert!(!hop.exists(), "Staged drop must rename hop back to source");
+
+        let dst = dir.path().join("Foo.rs");
+        std::fs::write(&hop, b"old").unwrap();
+        std::fs::write(&dst, b"new").unwrap();
+        {
+            let mut hop_guard = HopRollbackGuard::new(hop.clone(), src.clone());
+            hop_guard.mark_staged();
+            hop_guard.mark_committed();
+        }
+        assert!(!hop.exists(), "Committed drop must remove hop file");
+        assert_eq!(std::fs::read(&dst).unwrap(), b"new");
+
+        // 3. Dropping in-flight async atomic write/rename futures leaves zero temp/hop artifacts.
+        let drop_target = dir.path().join("drop_target.txt");
+        let exp = resolve_write_target_checked(&drop_target).await.unwrap();
+        {
+            let mut fut = Box::pin(atomic_write_checked_with_permissions(
+                &drop_target,
+                &exp,
+                b"partial",
+                None,
+            ));
+            let waker = std::task::Waker::noop();
+            let mut cx = std::task::Context::from_waker(&waker);
+            let _ = fut.as_mut().poll(&mut cx);
+        }
+        tokio::task::yield_now().await;
+        for entry in std::fs::read_dir(dir.path()).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            assert!(
+                !name.starts_with(".mehh-tmp") && !name.starts_with(".mehh-case-hop"),
+                "leaked temp artifact after dropped future: {name}"
+            );
+        }
     }
 }

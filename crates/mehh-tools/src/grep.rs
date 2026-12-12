@@ -80,75 +80,53 @@ fn search_in_file(
         return (output_lines, match_count, match_cut_ends);
     }
 
-    let mut first_match: Option<usize> = None;
+    let mut before_buf: std::collections::VecDeque<(usize, &str)> =
+        std::collections::VecDeque::with_capacity(context);
+    let mut output_lines = Vec::new();
+    let mut emitted_src_lines = Vec::new();
+    let mut match_indices = Vec::new();
+    let mut trailing_remaining = 0usize;
+
     for (idx, raw_line) in content.split_inclusive('\n').enumerate() {
         let line = raw_line.strip_suffix('\n').unwrap_or(raw_line);
         let line = line.strip_suffix('\r').unwrap_or(line);
-        if re.is_match(line) {
-            first_match = Some(idx);
-            break;
+
+        let is_match = match_indices.len() < remaining_limit && re.is_match(line);
+        if is_match {
+            while let Some((ctx_idx, ctx_line)) = before_buf.pop_front() {
+                let line_text = truncate_line(ctx_line, 500);
+                emitted_src_lines.push(ctx_idx);
+                output_lines.push(format!("{}-{}-{}", path_display, ctx_idx + 1, line_text));
+            }
+            let line_text = truncate_line(line, 500);
+            emitted_src_lines.push(idx);
+            output_lines.push(format!("{}:{}:{}", path_display, idx + 1, line_text));
+            match_indices.push(idx);
+            trailing_remaining = context;
+        } else if trailing_remaining > 0 {
+            let line_text = truncate_line(line, 500);
+            emitted_src_lines.push(idx);
+            output_lines.push(format!("{}-{}-{}", path_display, idx + 1, line_text));
+            trailing_remaining -= 1;
+            if match_indices.len() >= remaining_limit && trailing_remaining == 0 {
+                break;
+            }
+        } else {
+            if match_indices.len() >= remaining_limit {
+                break;
+            }
+            if before_buf.len() == context {
+                before_buf.pop_front();
+            }
+            before_buf.push_back((idx, line));
         }
     }
 
-    let Some(first_idx) = first_match else {
+    if match_indices.is_empty() {
         return (Vec::new(), 0, match_cut_ends);
-    };
-
-    let lines: Vec<&str> = content
-        .split_inclusive('\n')
-        .map(|l| {
-            let l = l.strip_suffix('\n').unwrap_or(l);
-            l.strip_suffix('\r').unwrap_or(l)
-        })
-        .collect();
-
-    let mut match_indices = vec![first_idx];
-    if remaining_limit > 1 {
-        for (idx, line) in lines.iter().enumerate().skip(first_idx + 1) {
-            if re.is_match(line) {
-                match_indices.push(idx);
-                if match_indices.len() >= remaining_limit {
-                    break;
-                }
-            }
-        }
     }
 
     let match_count = match_indices.len();
-    let mut output_lines = Vec::new();
-    let mut emitted_src_lines = Vec::new();
-
-    let mut ranges: Vec<(usize, usize)> = Vec::new();
-    for &idx in &match_indices {
-        let start = idx.saturating_sub(context);
-        let end = idx.saturating_add(context).saturating_add(1).min(lines.len());
-        if let Some(last) = ranges.last_mut() {
-            if start <= last.1 {
-                last.1 = last.1.max(end);
-                continue;
-            }
-        }
-        ranges.push((start, end));
-    }
-
-    let mut match_cursor = 0usize;
-
-    for (start, end) in ranges {
-        for (offset, line) in lines[start..end].iter().enumerate() {
-            let idx = start + offset;
-            let line_num = idx + 1;
-            let line_text = truncate_line(line, 500);
-            emitted_src_lines.push(idx);
-            while match_cursor < match_indices.len() && match_indices[match_cursor] < idx {
-                match_cursor += 1;
-            }
-            if match_indices.get(match_cursor) == Some(&idx) {
-                output_lines.push(format!("{}:{}:{}", path_display, line_num, line_text));
-            } else {
-                output_lines.push(format!("{}-{}-{}", path_display, line_num, line_text));
-            }
-        }
-    }
 
     for (k, &match_line) in match_indices.iter().enumerate() {
         let max_src = match_line.saturating_add(context);
@@ -1092,5 +1070,45 @@ mod tests {
             vec!["f.txt-1-a".to_string(), "f.txt:2:b".to_string()],
             "trailing newline must not emit phantom empty line 3"
         );
+    }
+
+    #[test]
+    fn grep_context_ring_buffer_merges_overlapping_ranges_and_preserves_truncation() {
+        let content = "\
+line1\r
+line2\r
+hit_one\r
+line4\r
+hit_two\r
+line6\r
+line7\r
+line8\r
+line9\r
+line10\r
+dropped_ctx_before\r
+hit_three\r
+line13\r
+";
+        let re = regex::Regex::new("hit_").unwrap();
+        let (lines, count, cuts) = search_in_file("f.txt", content, &re, 2, 2);
+        assert_eq!(count, 2);
+        assert_eq!(cuts.len(), 2);
+        // Range for hit_one (3 -> 1..=5) merges cleanly with hit_two (5 -> 3..=7): lines 1..=7 once each.
+        assert_eq!(
+            lines,
+            vec![
+                "f.txt-1-line1".to_string(),
+                "f.txt-2-line2".to_string(),
+                "f.txt:3:hit_one".to_string(),
+                "f.txt-4-line4".to_string(),
+                "f.txt:5:hit_two".to_string(),
+                "f.txt-6-line6".to_string(),
+                "f.txt-7-line7".to_string(),
+            ]
+        );
+        // Cut after hit_one stops at line 4 (one before hit_two on line 5).
+        assert_eq!(&lines[..cuts[0]], &lines[..4]);
+        // Cut after hit_two stops at line 7 (no dropped_ctx_before or hit_three).
+        assert_eq!(&lines[..cuts[1]], &lines[..7]);
     }
 }

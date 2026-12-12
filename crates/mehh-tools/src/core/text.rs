@@ -362,17 +362,25 @@ pub(crate) fn contains_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> bool {
 
 /// Deterministic case-insensitive sort with exact-case tie-breaker and a
 /// zero-allocation ASCII fast path.
+pub(crate) fn cmp_case_insensitive_deterministic(a: &str, b: &str) -> std::cmp::Ordering {
+    if a.is_ascii() && b.is_ascii() {
+        for (&ba, &bb) in a.as_bytes().iter().zip(b.as_bytes()) {
+            let cmp = ba.to_ascii_lowercase().cmp(&bb.to_ascii_lowercase());
+            if cmp != std::cmp::Ordering::Equal {
+                return cmp;
+            }
+        }
+        a.len().cmp(&b.len()).then_with(|| a.cmp(b))
+    } else {
+        a.to_lowercase()
+            .cmp(&b.to_lowercase())
+            .then_with(|| a.cmp(b))
+    }
+}
+
 pub(crate) fn sort_strings_case_insensitive_deterministic(entries: &mut [String]) {
     if entries.iter().all(|s| s.is_ascii()) {
-        entries.sort_by(|a, b| {
-            for (&ba, &bb) in a.as_bytes().iter().zip(b.as_bytes()) {
-                let cmp = ba.to_ascii_lowercase().cmp(&bb.to_ascii_lowercase());
-                if cmp != std::cmp::Ordering::Equal {
-                    return cmp;
-                }
-            }
-            a.len().cmp(&b.len()).then_with(|| a.cmp(b))
-        });
+        entries.sort_by(|a, b| cmp_case_insensitive_deterministic(a, b));
     } else {
         entries.sort_by_cached_key(|s| (s.to_lowercase(), s.clone()));
     }
