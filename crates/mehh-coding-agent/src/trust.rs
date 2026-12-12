@@ -272,6 +272,18 @@ impl TrustStore {
         let key = normalize_project_key(cwd);
         self.projects.insert(key, level);
     }
+
+    /// Persists a single `(cwd -> level)` trust decision atomically via read-modify-write
+    /// under the trust file lock so concurrent processes never overwrite unrelated entries.
+    pub fn record_decision(path: &Path, cwd: &Path, level: TrustLevel) -> anyhow::Result<()> {
+        with_trust_file_lock(path, || {
+            let mut latest = Self::load_from(path)?;
+            latest.set(cwd, level);
+            let json = serde_json::to_string_pretty(&latest)
+                .context("Failed to serialize trust store JSON")?;
+            crate::settings::write_file_atomic(path, json.as_bytes(), true)
+        })
+    }
 }
 
 /// Resolves whether project-local `.mehh/` config and `.agents/skills` should be trusted.
@@ -336,13 +348,7 @@ fn resolve_project_trust_from_reader<R: io::BufRead>(
     } else {
         TrustLevel::Untrusted
     };
-    with_trust_file_lock(&path, || {
-        let mut latest = TrustStore::load_from(&path)?;
-        latest.set(cwd, level);
-        let json = serde_json::to_string_pretty(&latest)
-            .context("Failed to serialize trust store JSON")?;
-        crate::settings::write_file_atomic(&path, json.as_bytes(), true)
-    })?;
+    TrustStore::record_decision(&path, cwd, level)?;
 
     Ok(trusted)
 }
@@ -647,5 +653,22 @@ mod tests {
             "TRUST_LOCKS must evict idle entries past cap, got {}",
             guard.len()
         );
+    }
+
+    #[test]
+    fn trust_store_save_merges_concurrent_project_entries_under_lock() {
+        let dir = crate::TempTestDir::new("trust_record_decision");
+        let store_path = dir.path().join("trust.json");
+        let proj_a = dir.path().join("proj_a");
+        let proj_b = dir.path().join("proj_b");
+        std::fs::create_dir_all(&proj_a).unwrap();
+        std::fs::create_dir_all(&proj_b).unwrap();
+
+        TrustStore::record_decision(&store_path, &proj_a, TrustLevel::Trusted).unwrap();
+        TrustStore::record_decision(&store_path, &proj_b, TrustLevel::Untrusted).unwrap();
+
+        let reloaded = TrustStore::load_from(&store_path).unwrap();
+        assert_eq!(reloaded.get(&proj_a), Some(TrustLevel::Trusted));
+        assert_eq!(reloaded.get(&proj_b), Some(TrustLevel::Untrusted));
     }
 }

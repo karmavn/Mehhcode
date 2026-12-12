@@ -633,6 +633,16 @@ impl McpAuthStore {
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(parent)
+                .with_context(|| format!("Failed to create directory '{}'", parent.display()))?;
+        }
+        #[cfg(not(unix))]
         std::fs::create_dir_all(parent).with_context(|| {
             format!("Failed to create directory '{}'", parent.display())
         })?;
@@ -646,24 +656,12 @@ impl McpAuthStore {
 
         let write_res: anyhow::Result<()> = (|| {
             use std::io::Write;
-            let mut opts = std::fs::OpenOptions::new();
-            opts.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                opts.mode(0o600);
-            }
-            let mut file = opts.open(&tmp_path).with_context(|| {
+            let mut file = mehh_sandbox::create_restricted_file(&tmp_path).with_context(|| {
                 format!("Failed to create temp auth file '{}'", tmp_path.display())
             })?;
             file.write_all(json.as_bytes())?;
             file.sync_all()?;
             drop(file);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600))?;
-            }
             Self::rename_with_windows_retry(&tmp_path, path).with_context(|| {
                 format!(
                     "Failed to atomically replace '{}' with '{}'",
@@ -2931,5 +2929,47 @@ mod tests {
                 .is_err(),
             "lazy auth store must still fail closed on corrupt JSON at first read"
         );
+    }
+
+    #[tokio::test]
+    async fn mcp_auth_store_save_enforces_restricted_dir_and_file_permissions() {
+        let dir = crate::TempTestDir::new("mcp_auth_perms");
+        let auth_dir = dir.path().join("restricted_dir");
+        let auth_path = auth_dir.join("mcp-auth.json");
+        let store = McpAuthStore::try_with_path(auth_path.clone()).unwrap();
+        store
+            .set(
+                "srv",
+                "https://mcp.example.com",
+                McpAuthEntry {
+                    server_url: "https://mcp.example.com".to_string(),
+                    client_id: Some("cid".to_string()),
+                    client_secret: Some("secret".to_string()),
+                    tokens: None,
+                    tokens_expire_at: None,
+                },
+            )
+            .await
+            .unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir_mode = std::fs::metadata(&auth_dir).unwrap().permissions().mode() & 0o777;
+            let file_mode = std::fs::metadata(&auth_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(dir_mode, 0o700, "auth dir must be 0o700");
+            assert_eq!(file_mode, 0o600, "auth file must be 0o600");
+        }
+
+        #[cfg(windows)]
+        {
+            let dacl_sddl = mehh_sandbox::file_dacl_sddl(&auth_path).unwrap();
+            assert!(
+                dacl_sddl.starts_with("D:P")
+                    && dacl_sddl.matches("(A;").count() == 1
+                    && !dacl_sddl.contains(";;;WD)"),
+                "expected protected current-user-only DACL, got: {dacl_sddl}"
+            );
+        }
     }
 }

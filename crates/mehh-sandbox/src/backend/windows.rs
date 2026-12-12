@@ -45,12 +45,18 @@ const MEDIUM_INTEGRITY_RID: u32 = 0x2000;
 
 const UOI_NAME: i32 = 2;
 const SDDL_REVISION_1: Dword = 1;
+const SE_FILE_OBJECT: u32 = 1;
 const SE_WINDOW_OBJECT: u32 = 7;
 const DACL_SECURITY_INFORMATION: Dword = 4;
+const PROTECTED_DACL_SECURITY_INFORMATION: Dword = 0x8000_0000;
 const LABEL_SECURITY_INFORMATION: Dword = 0x0000_0010;
 const READ_CONTROL: Dword = 0x0002_0000;
 const WRITE_DAC: Dword = 0x0004_0000;
 const WRITE_OWNER: Dword = 0x0008_0000;
+const FILE_ALL_ACCESS: Dword = 0x001F_01FF;
+const FILE_GENERIC_WRITE: Dword = 0x0012_0116;
+const CREATE_NEW: Dword = 1;
+const FILE_ATTRIBUTE_NORMAL: Dword = 0x0000_0080;
 const GRANT_ACCESS: i32 = 1;
 const TRUSTEE_IS_SID: i32 = 0;
 const TRUSTEE_IS_UNKNOWN: i32 = 0;
@@ -2038,6 +2044,134 @@ pub fn spawn_windows_sandboxed(
 fn wide_slice_to_diag_string(slice: &[u16]) -> String {
     let len = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
     String::from_utf16_lossy(&slice[..len])
+}
+
+fn current_process_user_sid() -> std::io::Result<String> {
+    let mut token: Handle = std::ptr::null_mut();
+    // SAFETY: `GetCurrentProcess()` returns a pseudo-handle; `token` receives an owned token handle.
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let Some(token_guard) = RawHandleGuard::new(token) else {
+        return Err(std::io::Error::other("OpenProcessToken returned null handle"));
+    };
+    token_user_sid(token_guard.as_raw())
+        .ok_or_else(|| std::io::Error::other("Failed to query current process user SID"))
+}
+
+/// Replaces a file's DACL with a protected DACL granting full access only to the current user.
+///
+/// The caller must hold `WRITE_DAC` permission on `file` (e.g., via [`create_restricted_file`]).
+pub fn restrict_file_to_current_user(file: &std::fs::File) -> std::io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+
+    let user_sid = current_process_user_sid()?;
+    let sid_alloc = sid_string_to_alloc(&user_sid)
+        .ok_or_else(|| std::io::Error::other("Failed to allocate SID for current user"))?;
+    let ea = ExplicitAccessW {
+        grf_access_permissions: FILE_ALL_ACCESS,
+        grf_access_mode: GRANT_ACCESS,
+        grf_inheritance: NO_INHERITANCE,
+        trustee: TrusteeW {
+            p_multiple_trustee: std::ptr::null_mut(),
+            multiple_trustee_operation: 0,
+            trustee_form: TRUSTEE_IS_SID,
+            trustee_type: TRUSTEE_IS_UNKNOWN,
+            ptstr_name: sid_alloc.0.cast(),
+        },
+    };
+    let mut new_dacl: *mut c_void = std::ptr::null_mut();
+    // SAFETY: `ea` and `sid_alloc` remain valid across `SetEntriesInAclW`; `new_dacl` is `LocalAlloc` storage.
+    let acl_rc = unsafe { SetEntriesInAclW(1, &ea, std::ptr::null_mut(), &mut new_dacl) };
+    if acl_rc != 0 || new_dacl.is_null() {
+        return Err(std::io::Error::from_raw_os_error(acl_rc as i32));
+    }
+    let _acl_guard = LocalAllocGuard(new_dacl);
+    let raw_handle = file.as_raw_handle() as Handle;
+    // SAFETY: `raw_handle` is a valid open Win32 file handle and `new_dacl` is a valid ACL.
+    let set_rc = unsafe {
+        SetSecurityInfo(
+            raw_handle,
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            new_dacl,
+            std::ptr::null_mut(),
+        )
+    };
+    if set_rc != 0 {
+        return Err(std::io::Error::from_raw_os_error(set_rc as i32));
+    }
+    Ok(())
+}
+
+/// Atomically creates a new file at `path` restricted exclusively to the current user before any bytes are written.
+pub fn create_restricted_file(path: &Path) -> std::io::Result<std::fs::File> {
+    let wide = to_wide_null(path.as_os_str());
+    // SAFETY: `wide` is NUL-terminated UTF-16; `CreateFileW` returns a new exclusive file handle or `INVALID_HANDLE_VALUE`.
+    let raw = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            FILE_GENERIC_WRITE | WRITE_DAC,
+            0,
+            std::ptr::null_mut(),
+            CREATE_NEW,
+            FILE_ATTRIBUTE_NORMAL,
+            std::ptr::null_mut(),
+        )
+    };
+    if raw.is_null() || raw == INVALID_HANDLE_VALUE {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `raw` was just validated non-null and not `INVALID_HANDLE_VALUE`.
+    let file = std::fs::File::from(unsafe { StdOwnedHandle::from_raw_handle(raw.cast()) });
+    if let Err(err) = restrict_file_to_current_user(&file) {
+        drop(file);
+        let _ = std::fs::remove_file(path);
+        return Err(err);
+    }
+    Ok(file)
+}
+
+/// Reads the DACL of `path` formatted as an SDDL string.
+pub fn file_dacl_sddl(path: &Path) -> std::io::Result<String> {
+    let wide = to_wide_null(path.as_os_str());
+    // SAFETY: `wide` is NUL-terminated UTF-16; opens an existing file with `READ_CONTROL` to inspect its DACL.
+    let raw = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            READ_CONTROL,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            std::ptr::null_mut(),
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            std::ptr::null_mut(),
+        )
+    };
+    let Some(handle) = RawHandleGuard::new(raw) else {
+        return Err(std::io::Error::last_os_error());
+    };
+    let mut psd: *mut c_void = std::ptr::null_mut();
+    // SAFETY: `handle` is open for `READ_CONTROL`; `psd` receives `LocalAlloc` security descriptor storage.
+    let rc = unsafe {
+        GetSecurityInfo(
+            handle.as_raw(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut psd,
+        )
+    };
+    if rc != 0 {
+        return Err(std::io::Error::from_raw_os_error(rc as i32));
+    }
+    let _psd_guard = LocalAllocGuard(psd);
+    sd_to_sddl(psd, DACL_SECURITY_INFORMATION)
+        .ok_or_else(|| std::io::Error::other("Failed to format file DACL as SDDL"))
 }
 
 #[cfg(test)]

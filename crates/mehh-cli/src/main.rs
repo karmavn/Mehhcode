@@ -679,14 +679,41 @@ fn main() -> anyhow::Result<()> {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
-    rt.block_on(run_async_cli(
+    let exit_code = rt.block_on(run_async_cli(
         args,
         cli_mode,
         cli_thinking,
         cwd,
         model_registry,
         is_faux_fast,
-    ))
+    ))?;
+    drop(rt);
+    if let Some(code) = exit_code {
+        std::process::exit(code);
+    }
+    Ok(())
+}
+
+async fn wait_for_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut sigterm = signal(SignalKind::terminate()).ok();
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = async {
+                if let Some(ref mut s) = sigterm {
+                    s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
 }
 
 async fn run_async_cli(
@@ -696,7 +723,7 @@ async fn run_async_cli(
     cwd: PathBuf,
     model_registry: ModelRegistry,
     is_faux_fast: bool,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Option<i32>> {
     let stdin_is_terminal = io::stdin().is_terminal();
     let stdout_is_terminal = io::stdout().is_terminal();
     mehh_cli::validate_interactive_tty(cli_mode, stdin_is_terminal, stdout_is_terminal)?;
@@ -716,13 +743,13 @@ async fn run_async_cli(
     )
     .await?;
 
-    let run_res = if boot.is_interactive {
+    let (run_res, interrupted) = if boot.is_interactive {
         let summaries = boot
             .mcp_manager
             .as_ref()
             .map(|mgr| mgr.summaries().to_vec())
             .unwrap_or_default();
-        Box::pin(run_interactive_mode_with_registry(
+        let res = Box::pin(run_interactive_mode_with_registry(
             &mut boot.session,
             &summaries,
             &mut boot.mcp_manager,
@@ -730,33 +757,41 @@ async fn run_async_cli(
             args.codemode,
             (!is_faux_fast).then_some(model_registry),
         ))
-        .await
+        .await;
+        (res, false)
     } else {
-        match boot.cli_mode {
-            CliMode::Rpc => {
-                rpc::run_rpc_mode(
-                    &mut boot.session,
-                    tokio::io::BufReader::new(tokio::io::stdin()),
-                    tokio::io::stdout(),
-                )
-                .await
+        let headless_fut = async {
+            match boot.cli_mode {
+                CliMode::Rpc => {
+                    let reader = tokio::io::BufReader::new(mehh_cli::detached_stdin_reader()?);
+                    rpc::run_rpc_mode(&mut boot.session, reader, tokio::io::stdout()).await
+                }
+                CliMode::Text => {
+                    run_print_flow(&mut boot.session, &args, OutputMode::Text).await
+                }
+                CliMode::Json => {
+                    run_print_flow(&mut boot.session, &args, OutputMode::Json).await
+                }
+                CliMode::Interactive => {
+                    anyhow::bail!(
+                        "Interactive mode requires a TTY stdout (redirected stdout is not supported)."
+                    );
+                }
             }
-            CliMode::Text => {
-                run_print_flow(&mut boot.session, &args, OutputMode::Text).await
-            }
-            CliMode::Json => {
-                run_print_flow(&mut boot.session, &args, OutputMode::Json).await
-            }
-            CliMode::Interactive => {
-                anyhow::bail!(
-                    "Interactive mode requires a TTY stdout (redirected stdout is not supported)."
-                );
+        };
+        tokio::select! {
+            res = headless_fut => (res, false),
+            _ = wait_for_shutdown_signal() => {
+                boot.session.abort();
+                (Ok(()), true)
             }
         }
     };
 
     bootstrap::close_mcp(boot.mcp_manager.as_ref()).await;
-    run_res
+    drop(boot);
+    run_res?;
+    Ok(interrupted.then_some(130))
 }
 
 async fn run_print_flow(

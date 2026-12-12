@@ -435,6 +435,64 @@ where
     Ok(rx)
 }
 
+/// Async reader backed by a detached OS reader thread so an open/stalled stdin pipe
+/// never prevents the Tokio runtime from shutting down on early exit.
+pub struct ChannelAsyncReader {
+    rx: tokio::sync::mpsc::Receiver<std::io::Result<Vec<u8>>>,
+    buf: Vec<u8>,
+    pos: usize,
+}
+
+pub fn channel_async_reader_from<R>(reader: R) -> anyhow::Result<ChannelAsyncReader>
+where
+    R: Read + Send + 'static,
+{
+    Ok(ChannelAsyncReader {
+        rx: spawn_stdin_reader(reader)?,
+        buf: Vec::new(),
+        pos: 0,
+    })
+}
+
+pub fn detached_stdin_reader() -> anyhow::Result<ChannelAsyncReader> {
+    channel_async_reader_from(std::io::stdin())
+}
+
+impl tokio::io::AsyncRead for ChannelAsyncReader {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        dst: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        if dst.remaining() == 0 {
+            return std::task::Poll::Ready(Ok(()));
+        }
+        loop {
+            if self.pos < self.buf.len() {
+                let n = (self.buf.len() - self.pos).min(dst.remaining());
+                dst.put_slice(&self.buf[self.pos..self.pos + n]);
+                self.pos += n;
+                if self.pos == self.buf.len() {
+                    self.buf.clear();
+                    self.pos = 0;
+                }
+                return std::task::Poll::Ready(Ok(()));
+            }
+            match self.rx.poll_recv(cx) {
+                std::task::Poll::Pending => return std::task::Poll::Pending,
+                std::task::Poll::Ready(None) => return std::task::Poll::Ready(Ok(())),
+                std::task::Poll::Ready(Some(Err(err))) => return std::task::Poll::Ready(Err(err)),
+                std::task::Poll::Ready(Some(Ok(chunk))) => {
+                    if !chunk.is_empty() {
+                        self.buf = chunk;
+                        self.pos = 0;
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn append_capped_chunk(
     bytes: &mut Vec<u8>,
     chunk: &[u8],
@@ -1253,5 +1311,36 @@ mod tests {
             truncated.contains("truncated after timeout"),
             "timeout cut-off must notify model in stdin payload: {truncated:?}"
         );
+    }
+
+    #[test]
+    fn channel_async_reader_does_not_hang_runtime_on_open_stdin() {
+        use tokio::io::AsyncBufReadExt;
+
+        let (tx, rx) = ChannelReader::pair();
+        tx.send(Ok(b"{\"id\":\"1\",\"type\":\"get_state\"}\n".to_vec()))
+            .unwrap();
+        // Hold `tx` open without sending EOF to simulate an idle/open pipe on early RPC exit.
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let reader = channel_async_reader_from(rx).unwrap();
+            let mut buf_reader = tokio::io::BufReader::new(reader);
+            let mut line = String::new();
+            let n = buf_reader.read_line(&mut line).await.unwrap();
+            assert!(n > 0);
+            assert!(line.contains("get_state"));
+        });
+
+        let start = std::time::Instant::now();
+        drop(rt);
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "runtime drop blocked on open stdin reader"
+        );
+        drop(tx);
     }
 }

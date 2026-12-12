@@ -39,6 +39,31 @@ pub use violation::{
     STATUS_ACCESS_DENIED, STATUS_DLL_INIT_FAILED,
 };
 
+#[cfg(windows)]
+pub use backend::windows::{create_restricted_file, file_dacl_sddl, restrict_file_to_current_user};
+
+#[cfg(unix)]
+pub fn restrict_file_to_current_user(file: &std::fs::File) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))
+}
+
+#[cfg(unix)]
+pub fn create_restricted_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?;
+    if let Err(err) = restrict_file_to_current_user(&file) {
+        drop(file);
+        let _ = std::fs::remove_file(path);
+        return Err(err);
+    }
+    Ok(file)
+}
+
 /// Apply the plan to a command. Never silently drops restrictions: if no
 /// kernel backend is available the returned status is `Degraded` (or fails
 /// closed if `plan.strict` is true).
