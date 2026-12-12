@@ -259,8 +259,15 @@ pub(crate) fn resolve_startup_model_and_provider(
         Vec::new()
     };
     let model = select_startup_model(model_registry, args, settings, &connected).ok_or_else(|| {
+        let model_ids: Vec<&str> = model_registry.models().iter().map(|m| m.id.as_str()).collect();
+        let hint = args
+            .model
+            .as_deref()
+            .and_then(|req| mehh_cli::suggest_closest(req, &model_ids))
+            .map(|best| format!(" Did you mean '{best}'?"))
+            .unwrap_or_default();
         anyhow::anyhow!(
-            "Failed to resolve model (model: {:?}, provider: {:?})",
+            "Failed to resolve model (model: {:?}, provider: {:?}).{hint}",
             args.model,
             args.provider
         )
@@ -366,7 +373,14 @@ fn configure_cli_tools_and_flags(
             };
             match model_opt {
                 Some(m) => resolved.push(m),
-                None => eprintln!("warning: unknown model '{token}' in --models; skipped"),
+                None => {
+                    let model_ids: Vec<&str> =
+                        model_registry.models().iter().map(|m| m.id.as_str()).collect();
+                    let hint = mehh_cli::suggest_closest(token, &model_ids)
+                        .map(|best| format!(" Did you mean '{best}'?"))
+                        .unwrap_or_default();
+                    eprintln!("warning: unknown model '{token}' in --models; skipped.{hint}");
+                }
             }
         }
         agent_session.set_scoped_models(resolved);

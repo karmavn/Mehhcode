@@ -11,7 +11,7 @@ use mehh_coding_agent::{
     perform_logout, rpc, run_interactive_mode_with_registry, run_print_mode_content,
     AgentSession, OutputMode, SessionManager, SessionSummary, Settings,
 };
-pub use mehh_cli::{parse_cli_mode, should_run_interactive, CliArgs, CliMode};
+pub use mehh_cli::{parse_cli_mode, should_run_interactive, suggest_closest, CliArgs, CliMode};
 
 mod bootstrap;
 
@@ -156,10 +156,22 @@ pub fn parse_thinking_level(s: &str) -> anyhow::Result<ThinkingLevel> {
         "high" => Ok(ThinkingLevel::High),
         "xhigh" | "x-high" => Ok(ThinkingLevel::Xhigh),
         "max" => Ok(ThinkingLevel::Max),
-        other => anyhow::bail!(
-            "Invalid thinking level '{}'. Allowed: off, minimal, low, medium, high, xhigh, max",
-            other
-        ),
+        other => {
+            if let Some(best) = suggest_closest(
+                other,
+                &["off", "minimal", "low", "medium", "high", "xhigh", "max"],
+            ) {
+                anyhow::bail!(
+                    "Invalid thinking level '{}'. Allowed: off, minimal, low, medium, high, xhigh, max. Did you mean '{}'?",
+                    other,
+                    best
+                );
+            }
+            anyhow::bail!(
+                "Invalid thinking level '{}'. Allowed: off, minimal, low, medium, high, xhigh, max",
+                other
+            );
+        }
     }
 }
 
@@ -449,7 +461,19 @@ pub fn resolve_resume_path(
 
     match prefixed.len() {
         1 => Ok(prefixed[0].path.clone()),
-        0 => anyhow::bail!("No session found matching '{trimmed}'"),
+        0 => {
+            let mut candidates: Vec<&str> = Vec::with_capacity(sessions.len() * 2);
+            for s in sessions {
+                candidates.push(s.id.as_str());
+                if let Some(name) = s.name.as_deref() {
+                    candidates.push(name);
+                }
+            }
+            if let Some(best) = suggest_closest(trimmed, &candidates) {
+                anyhow::bail!("No session found matching '{trimmed}'. Did you mean '{best}'?");
+            }
+            anyhow::bail!("No session found matching '{trimmed}'");
+        }
         _ => anyhow::bail!(
             "Session id '{trimmed}' is ambiguous ({} sessions match)",
             prefixed.len()
@@ -503,12 +527,12 @@ pub fn prompt_session_selection(sessions: &[SessionSummary]) -> anyhow::Result<P
         );
     }
 
-    println!("Available sessions:");
+    eprintln!("Available sessions:");
     for (idx, s) in sessions.iter().enumerate() {
-        println!("  {}) {} — {}", idx + 1, s.timestamp, session_label(s));
+        eprintln!("  {}) {} — {}", idx + 1, s.timestamp, session_label(s));
     }
-    print!("Select session [1-{}]: ", sessions.len());
-    io::stdout().flush()?;
+    eprint!("Select session [1-{}]: ", sessions.len());
+    io::stderr().flush()?;
 
     let mut line = String::new();
     io::stdin().read_line(&mut line)?;
@@ -570,6 +594,13 @@ pub fn resolve_session_manager(args: &CliArgs, cwd: &Path) -> anyhow::Result<Ses
         create_session_manager(false, None, cwd)?
     };
 
+    if sm.skipped_entries() > 0 {
+        eprintln!(
+            "Warning: skipped {} malformed line(s) in session file",
+            sm.skipped_entries()
+        );
+    }
+
     if let Some(ref fork_entry_id) = args.fork {
         sm = sm.fork_at(Some(fork_entry_id.as_str()))?;
     }
@@ -621,7 +652,7 @@ fn main() -> anyhow::Result<()> {
             provider,
             args.api_key.as_deref(),
             None,
-            |msg| println!("{msg}"),
+            |msg| eprintln!("{msg}"),
         ))?;
         println!("{message}");
         return Ok(());
@@ -2046,6 +2077,48 @@ mod tests {
         .expect("trimmed provider/id must resolve cleanly");
         assert_eq!(m.provider, "openai");
         assert_eq!(m.id, "my-custom-m");
+    }
+
+    #[test]
+    fn parse_thinking_level_and_resolve_resume_path_suggest_closest_match() {
+        let thinking_err = parse_thinking_level("meduim").unwrap_err().to_string();
+        assert!(
+            thinking_err.contains("Did you mean 'medium'?"),
+            "expected 'Did you mean' for 'meduim', got: {thinking_err}"
+        );
+        let unrelated_err = parse_thinking_level("zzzzzz").unwrap_err().to_string();
+        assert!(
+            !unrelated_err.contains("Did you mean"),
+            "unrelated thinking level should not suggest match: {unrelated_err}"
+        );
+
+        let sessions = vec![
+            SessionSummary {
+                id: "alpha-1234".to_string(),
+                path: PathBuf::from("alpha-1234.jsonl"),
+                timestamp: "2026-12-12T00:00:00Z".to_string(),
+                name: Some("fix-auth-bug".to_string()),
+                cwd: String::new(),
+                entry_count: 2,
+                first_prompt: None,
+            },
+            SessionSummary {
+                id: "beta-9999".to_string(),
+                path: PathBuf::from("beta-9999.jsonl"),
+                timestamp: "2026-12-12T01:00:00Z".to_string(),
+                name: None,
+                cwd: String::new(),
+                entry_count: 1,
+                first_prompt: None,
+            },
+        ];
+        let res_err = resolve_resume_path(&sessions, "alpa-1234")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            res_err.contains("Did you mean 'alpha-1234'?"),
+            "expected 'Did you mean' for near-match session id, got: {res_err}"
+        );
     }
 }
 

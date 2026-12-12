@@ -15,14 +15,30 @@ const SUPPLEMENTARY_MAX_WALL_BUDGET: Duration = Duration::from_secs(30);
 const FIRST_READ_IDLE_WINDOW: Duration = Duration::from_millis(500);
 
 #[derive(clap::Parser, Debug, Clone, PartialEq, Eq)]
-#[command(name = "mehh", version, about = "mehh coding agent CLI")]
+#[command(
+    name = "mehh",
+    version,
+    about = "mehh coding agent CLI",
+    after_help = "Examples:\n  mehh                                    Start interactive TUI session\n  mehh -p \"Summarize recent git changes\"  Run a single non-interactive prompt\n  mehh --mode json -p \"List crates\"       Stream JSON event lines to stdout\n  mehh -r=abc123                          Resume a specific session by ID or prefix\n  mehh --provider openrouter -m anthropic/claude-sonnet-4 \"Review diff\"\n  mehh --login openrouter                 Store an API key in ~/.mehh/agent/auth.json"
+)]
 pub struct CliArgs {
+    #[arg(help = "Prompt text or @file arguments")]
     pub prompt: Vec<String>,
 
-    #[arg(short = 'p', long = "print")]
+    #[arg(
+        short = 'p',
+        long = "print",
+        help = "Run prompt non-interactively and print the final response",
+        help_heading = "Output & Automation"
+    )]
     pub print: bool,
 
-    #[arg(short = 'c', long = "continue")]
+    #[arg(
+        short = 'c',
+        long = "continue",
+        help = "Continue the most recent saved session for this directory",
+        help_heading = "Session"
+    )]
     pub continue_session: bool,
 
     #[arg(
@@ -30,137 +46,332 @@ pub struct CliArgs {
         long = "resume",
         num_args = 0..=1,
         require_equals = true,
-        value_name = "SESSION"
+        value_name = "SESSION",
+        help = "Resume a saved session (-r=<SESSION> by ID/prefix, or -r interactively)",
+        help_heading = "Session"
     )]
     pub resume: Option<Option<String>>,
 
-    #[arg(long = "login", value_name = "PROVIDER")]
+    #[arg(
+        long = "login",
+        value_name = "PROVIDER",
+        help = "Authenticate and store credentials for a provider",
+        help_heading = "Model & Provider"
+    )]
     pub login: Option<String>,
 
-    #[arg(long = "logout", value_name = "PROVIDER")]
+    #[arg(
+        long = "logout",
+        value_name = "PROVIDER",
+        help = "Remove stored credentials for a provider",
+        help_heading = "Model & Provider"
+    )]
     pub logout: Option<String>,
 
-    #[arg(long = "mode", default_value = "text")]
+    #[arg(
+        long = "mode",
+        default_value = "text",
+        help = "Output mode: text, json, rpc, or interactive",
+        help_heading = "Output & Automation"
+    )]
     pub mode: String,
 
-    #[arg(long = "permission-mode", value_name = "MODE")]
+    #[arg(
+        long = "permission-mode",
+        value_name = "MODE",
+        help = "Approval mode (e.g. default, plan, accept-edits, bypass)",
+        help_heading = "Sandbox & Permissions"
+    )]
     pub permission_mode: Option<String>,
 
-    #[arg(long = "worker-model", value_name = "MODEL")]
+    #[arg(
+        long = "worker-model",
+        value_name = "MODEL",
+        help = "Override model used by subagent workers",
+        help_heading = "Model & Provider"
+    )]
     pub worker_model: Option<String>,
 
-    #[arg(long = "lead-turns", value_name = "TURNS")]
+    #[arg(
+        long = "lead-turns",
+        value_name = "TURNS",
+        help = "Maximum reasoning turns for lead orchestration",
+        help_heading = "Output & Automation"
+    )]
     pub lead_turns: Option<usize>,
 
-    #[arg(short = 'm', long = "model")]
+    #[arg(
+        short = 'm',
+        long = "model",
+        help = "Model ID or provider/model slug (e.g. claude-sonnet-4)",
+        help_heading = "Model & Provider"
+    )]
     pub model: Option<String>,
 
-    #[arg(long = "provider")]
+    #[arg(
+        long = "provider",
+        help = "Provider name (e.g. anthropic, openai, openrouter, gemini)",
+        help_heading = "Model & Provider"
+    )]
     pub provider: Option<String>,
 
-    #[arg(long = "api-key")]
+    #[arg(
+        long = "api-key",
+        help = "Explicit API key override for the selected provider",
+        help_heading = "Model & Provider"
+    )]
     pub api_key: Option<String>,
 
-    #[arg(long = "thinking")]
+    #[arg(
+        long = "thinking",
+        help = "Reasoning effort: off, minimal, low, medium, high, xhigh, max",
+        help_heading = "Model & Provider"
+    )]
     pub thinking: Option<String>,
 
-    #[arg(long = "system-prompt")]
+    #[arg(
+        long = "system-prompt",
+        help = "Replace the default system prompt text or file path",
+        help_heading = "Model & Provider"
+    )]
     pub system_prompt: Option<String>,
 
-    #[arg(long = "append-system-prompt")]
+    #[arg(
+        long = "append-system-prompt",
+        help = "Append additional instructions to the system prompt",
+        help_heading = "Model & Provider"
+    )]
     pub append_system_prompt: Option<String>,
 
-    #[arg(long = "session")]
+    #[arg(
+        long = "session",
+        help = "Use or create an explicit session .jsonl file path",
+        help_heading = "Session"
+    )]
     pub session: Option<PathBuf>,
 
-    #[arg(long = "no-session")]
+    #[arg(
+        long = "no-session",
+        help = "Run in memory without reading or writing session files",
+        help_heading = "Session"
+    )]
     pub no_session: bool,
 
-    #[arg(long = "no-tools")]
+    #[arg(
+        long = "no-tools",
+        help = "Disable all built-in tools and MCP tools",
+        help_heading = "Tools & MCP"
+    )]
     pub no_tools: bool,
 
-    #[arg(long = "no-mcp")]
+    #[arg(
+        long = "no-mcp",
+        help = "Disable loading and connecting configured MCP servers",
+        help_heading = "Tools & MCP"
+    )]
     pub no_mcp: bool,
 
-    #[arg(long = "codemode")]
+    #[arg(
+        long = "codemode",
+        help = "Expose bundled JS sandbox codemode execution tool",
+        help_heading = "Tools & MCP"
+    )]
     pub codemode: bool,
 
-    #[arg(long = "list-models")]
+    #[arg(
+        long = "list-models",
+        help = "Print available catalog and custom models as JSON lines and exit",
+        help_heading = "Model & Provider"
+    )]
     pub list_models: bool,
 
-    #[arg(long = "trust")]
+    #[arg(
+        long = "trust",
+        help = "Trust the current workspace project configuration non-interactively",
+        help_heading = "Session"
+    )]
     pub trust: bool,
 
-    #[arg(long = "name", value_name = "NAME")]
+    #[arg(
+        long = "name",
+        value_name = "NAME",
+        help = "Assign a human-readable display name to the session",
+        help_heading = "Session"
+    )]
     pub name: Option<String>,
 
-    #[arg(long = "session-id", value_name = "ID")]
+    #[arg(
+        long = "session-id",
+        value_name = "ID",
+        help = "Create or target a session with a specific session ID",
+        help_heading = "Session"
+    )]
     pub session_id: Option<String>,
 
-    #[arg(long = "session-dir", value_name = "PATH")]
+    #[arg(
+        long = "session-dir",
+        value_name = "PATH",
+        help = "Override the directory used for reading and saving sessions",
+        help_heading = "Session"
+    )]
     pub session_dir: Option<PathBuf>,
 
-    #[arg(long = "fork", value_name = "ENTRY_ID")]
+    #[arg(
+        long = "fork",
+        value_name = "ENTRY_ID",
+        help = "Fork the session starting from a specific entry ID",
+        help_heading = "Session"
+    )]
     pub fork: Option<String>,
 
-    #[arg(long = "models", value_name = "MODELS")]
+    #[arg(
+        long = "models",
+        value_name = "MODELS",
+        help = "Comma/space-separated list of scoped models for Ctrl+P cycling",
+        help_heading = "Model & Provider"
+    )]
     pub models: Option<String>,
 
-    #[arg(long = "tools", value_name = "TOOLS")]
+    #[arg(
+        long = "tools",
+        value_name = "TOOLS",
+        help = "Comma-separated allowlist of built-in tools to enable",
+        help_heading = "Tools & MCP"
+    )]
     pub tools: Option<String>,
 
-    #[arg(long = "exclude-tools", value_name = "TOOLS")]
+    #[arg(
+        long = "exclude-tools",
+        value_name = "TOOLS",
+        help = "Comma-separated list of built-in tools to disable",
+        help_heading = "Tools & MCP"
+    )]
     pub exclude_tools: Option<String>,
 
-    #[arg(long = "no-builtin-tools")]
+    #[arg(
+        long = "no-builtin-tools",
+        help = "Disable built-in file/shell tools while keeping MCP tools",
+        help_heading = "Tools & MCP"
+    )]
     pub no_builtin_tools: bool,
 
-    #[arg(long = "export", value_name = "SESSION_FILE")]
+    #[arg(
+        long = "export",
+        value_name = "SESSION_FILE",
+        help = "Export a saved session .jsonl file to standalone HTML",
+        help_heading = "Session"
+    )]
     pub export: Option<PathBuf>,
 
-    #[arg(long = "skills")]
+    #[arg(
+        long = "skills",
+        help = "Explicitly enable loading project and user skills",
+        help_heading = "Model & Provider"
+    )]
     pub skills: bool,
 
-    #[arg(long = "no-skills")]
+    #[arg(
+        long = "no-skills",
+        help = "Disable loading skills",
+        help_heading = "Model & Provider"
+    )]
     pub no_skills: bool,
 
-    #[arg(long = "prompt-templates")]
+    #[arg(
+        long = "prompt-templates",
+        help = "Explicitly enable loading slash prompt templates",
+        help_heading = "Model & Provider"
+    )]
     pub prompt_templates: bool,
 
-    #[arg(long = "no-prompt-templates")]
+    #[arg(
+        long = "no-prompt-templates",
+        help = "Disable loading slash prompt templates",
+        help_heading = "Model & Provider"
+    )]
     pub no_prompt_templates: bool,
 
-    #[arg(long = "use-theme", value_name = "THEME")]
+    #[arg(
+        long = "use-theme",
+        value_name = "THEME",
+        help = "Load a built-in theme (dark/light) or custom theme JSON path",
+        help_heading = "Model & Provider"
+    )]
     pub use_theme: Option<String>,
 
-    #[arg(long = "no-themes")]
+    #[arg(
+        long = "no-themes",
+        help = "Ignore custom theme files and use the built-in dark theme",
+        help_heading = "Model & Provider"
+    )]
     pub no_themes: bool,
 
-    #[arg(long = "no-context-files")]
+    #[arg(
+        long = "no-context-files",
+        help = "Skip loading AGENTS.md / MEHH.md context files",
+        help_heading = "Model & Provider"
+    )]
     pub no_context_files: bool,
 
-    #[arg(short = 'v', long = "verbose")]
+    #[arg(
+        short = 'v',
+        long = "verbose",
+        help = "Print resolved model, provider, and diagnostic details to stderr",
+        help_heading = "Output & Automation"
+    )]
     pub verbose: bool,
 
-    #[arg(long = "approve")]
+    #[arg(
+        long = "approve",
+        help = "Approve workspace trust/project commands automatically",
+        help_heading = "Sandbox & Permissions"
+    )]
     pub approve: bool,
 
-    #[arg(long = "no-approve")]
+    #[arg(
+        long = "no-approve",
+        help = "Deny untrusted workspace execution without prompting",
+        help_heading = "Sandbox & Permissions"
+    )]
     pub no_approve: bool,
 
-    #[arg(long = "sandbox", value_name = "POLICY")]
+    #[arg(
+        long = "sandbox",
+        value_name = "POLICY",
+        help = "Filesystem sandbox policy: off, workspace-write, or read-only",
+        help_heading = "Sandbox & Permissions"
+    )]
     pub sandbox: Option<String>,
 
-    #[arg(long = "sandbox-net", value_name = "MODE")]
+    #[arg(
+        long = "sandbox-net",
+        value_name = "MODE",
+        help = "Network access mode inside sandbox: off, allowlist, or full",
+        help_heading = "Sandbox & Permissions"
+    )]
     pub sandbox_net: Option<String>,
 
-    #[arg(long = "sandbox-allow-domain", value_name = "DOMAIN")]
+    #[arg(
+        long = "sandbox-allow-domain",
+        value_name = "DOMAIN",
+        help = "Permit outbound sandbox network access to a specific domain",
+        help_heading = "Sandbox & Permissions"
+    )]
     pub sandbox_allow_domain: Vec<String>,
 
-    #[arg(long = "sandbox-strict")]
+    #[arg(
+        long = "sandbox-strict",
+        help = "Fail closed if the requested OS sandbox backend is unavailable",
+        help_heading = "Sandbox & Permissions"
+    )]
     pub sandbox_strict: bool,
 
-    #[arg(long = "sandbox-backend", value_name = "BACKEND")]
+    #[arg(
+        long = "sandbox-backend",
+        value_name = "BACKEND",
+        help = "Select OS sandbox backend: auto, native, or none",
+        help_heading = "Sandbox & Permissions"
+    )]
     pub sandbox_backend: Option<String>,
 }
 
@@ -363,16 +574,97 @@ pub enum CliMode {
     Interactive,
 }
 
+/// Compute bounded optimal string alignment (Damerau-Levenshtein) distance, case-insensitively.
+fn damerau_levenshtein_ci(a: &str, b: &str) -> usize {
+    let a_chars: Vec<char> = a.to_ascii_lowercase().chars().collect();
+    let b_chars: Vec<char> = b.to_ascii_lowercase().chars().collect();
+    let n = a_chars.len();
+    let m = b_chars.len();
+    if n == 0 {
+        return m;
+    }
+    if m == 0 {
+        return n;
+    }
+    let mut dp = vec![vec![0usize; m + 1]; n + 1];
+    for (i, row) in dp.iter_mut().enumerate() {
+        row[0] = i;
+    }
+    for (j, cell) in dp[0].iter_mut().enumerate() {
+        *cell = j;
+    }
+    for i in 1..=n {
+        for j in 1..=m {
+            let cost = usize::from(a_chars[i - 1] != b_chars[j - 1]);
+            let mut best = (dp[i - 1][j] + 1)
+                .min(dp[i][j - 1] + 1)
+                .min(dp[i - 1][j - 1] + cost);
+            if i > 1
+                && j > 1
+                && a_chars[i - 1] == b_chars[j - 2]
+                && a_chars[i - 2] == b_chars[j - 1]
+            {
+                best = best.min(dp[i - 2][j - 2] + 1);
+            }
+            dp[i][j] = best;
+        }
+    }
+    dp[n][m]
+}
+
+/// Suggest the closest candidate string within a conservative edit distance budget (max 1-3).
+pub fn suggest_closest<'a>(needle: &str, candidates: &[&'a str]) -> Option<&'a str> {
+    let trimmed = needle.trim();
+    if trimmed.is_empty() || candidates.is_empty() {
+        return None;
+    }
+    let needle_len = trimmed.chars().count();
+    let max_dist = if needle_len <= 3 {
+        1
+    } else if needle_len <= 6 {
+        2
+    } else {
+        3
+    };
+    let mut best: Option<(&'a str, usize)> = None;
+    for &cand in candidates {
+        let cand_len = cand.chars().count();
+        if cand_len.abs_diff(needle_len) > max_dist {
+            continue;
+        }
+        let dist = damerau_levenshtein_ci(trimmed, cand);
+        if dist <= max_dist && dist * 2 <= needle_len.max(cand_len) {
+            let replace = match best {
+                None => true,
+                Some((prev, prev_dist)) => dist < prev_dist || (dist == prev_dist && cand < prev),
+            };
+            if replace {
+                best = Some((cand, dist));
+            }
+        }
+    }
+    best.map(|(cand, _)| cand)
+}
+
 pub fn parse_cli_mode(s: &str) -> anyhow::Result<CliMode> {
     match s.trim().to_ascii_lowercase().as_str() {
         "text" => Ok(CliMode::Text),
         "json" => Ok(CliMode::Json),
         "rpc" => Ok(CliMode::Rpc),
         "interactive" | "tui" => Ok(CliMode::Interactive),
-        other => anyhow::bail!(
-            "Invalid mode '{}'. Allowed: text, json, rpc, interactive",
-            other
-        ),
+        other => {
+            if let Some(best) = suggest_closest(other, &["text", "json", "rpc", "interactive"]) {
+                anyhow::bail!(
+                    "Invalid mode '{}'. Allowed: text, json, rpc, interactive. Did you mean '{}'?",
+                    other,
+                    best
+                );
+            }
+            anyhow::bail!(
+                "Invalid mode '{}'. Allowed: text, json, rpc, interactive",
+                other
+            );
+        }
     }
 }
 
@@ -1342,5 +1634,46 @@ mod tests {
             "runtime drop blocked on open stdin reader"
         );
         drop(tx);
+    }
+
+    #[test]
+    fn cli_help_renders_grouped_headings_and_resume_equals_examples() {
+        use clap::CommandFactory;
+        let help = CliArgs::command().render_long_help().to_string();
+        for heading in [
+            "Session",
+            "Model & Provider",
+            "Tools & MCP",
+            "Sandbox & Permissions",
+            "Output & Automation",
+        ] {
+            assert!(
+                help.contains(heading),
+                "expected help heading '{heading}' in:\n{help}"
+            );
+        }
+        assert!(
+            help.contains("-r=<SESSION>") || help.contains("--resume=<SESSION>"),
+            "expected -r=<SESSION> usage/example in:\n{help}"
+        );
+    }
+
+    #[test]
+    fn parse_cli_mode_suggests_closest_match() {
+        let typo = parse_cli_mode("jsn").unwrap_err().to_string();
+        assert!(
+            typo.contains("Did you mean 'json'?"),
+            "expected 'Did you mean' suggestion for 'jsn', got: {typo}"
+        );
+        let unrelated = parse_cli_mode("bogus").unwrap_err().to_string();
+        assert!(
+            !unrelated.contains("Did you mean"),
+            "unrelated mode must not emit bogus suggestion: {unrelated}"
+        );
+        assert!(suggest_closest("jsn", &["text", "json", "rpc", "interactive"]).is_some());
+        assert_eq!(
+            suggest_closest("bogus", &["text", "json", "rpc", "interactive"]),
+            None
+        );
     }
 }
