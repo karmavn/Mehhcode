@@ -51,6 +51,16 @@ impl AssistantEventSender {
         true
     }
 
+    /// Drains and sends all queued events while retaining `events`'s backing allocation.
+    pub async fn send_drain(&self, events: &mut Vec<AssistantMessageEvent>) -> bool {
+        for event in events.drain(..) {
+            if self.sender.send(event).await.is_err() {
+                return false;
+            }
+        }
+        true
+    }
+
     pub(crate) fn blocking_send(&self, event: AssistantMessageEvent) -> bool {
         self.sender.blocking_send(event).is_ok()
     }
@@ -222,5 +232,37 @@ mod tests {
                 .map_err(|e| *e),
             Err(tokio::sync::mpsc::error::TrySendError::Closed(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn test_stream_send_drain_preserves_capacity_and_handles_closed_receiver() {
+        let (sender, mut stream) = create_event_stream();
+        let partial = AssistantMessage::empty_for_model(&crate::faux::faux_model());
+
+        let mut batch = Vec::with_capacity(16);
+        let ptr_before = batch.as_ptr();
+        let cap_before = batch.capacity();
+        batch.push(AssistantMessageEvent::Start {
+            partial: partial.clone(),
+        });
+        batch.push(AssistantMessageEvent::Done {
+            reason: StopReason::Stop,
+            message: partial.clone(),
+        });
+
+        assert!(sender.send_drain(&mut batch).await);
+        assert!(batch.is_empty());
+        assert_eq!(batch.capacity(), cap_before);
+        assert_eq!(batch.as_ptr(), ptr_before);
+
+        let final_msg = stream.collect_final_message().await.unwrap();
+        assert_eq!(final_msg.stop_reason, StopReason::Stop);
+
+        drop(stream);
+        batch.push(AssistantMessageEvent::Start { partial });
+        assert!(!sender.send_drain(&mut batch).await);
+        assert!(batch.is_empty());
+        assert_eq!(batch.capacity(), cap_before);
+        assert_eq!(batch.as_ptr(), ptr_before);
     }
 }

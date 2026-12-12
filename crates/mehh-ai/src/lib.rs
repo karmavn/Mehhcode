@@ -20,6 +20,7 @@ pub mod oauth;
 pub mod openai;
 pub mod openai_responses;
 pub mod sse;
+mod sse_driver;
 
 pub use catalog::*;
 pub use faux::*;
