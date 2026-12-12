@@ -698,9 +698,6 @@ impl StdioTransport {
             })
             .await
             .context("MCP sandbox spawn task panicked")??;
-            if let Some(reason) = sb_child.status().degraded_reason() {
-                tracing::warn!(server_cmd = %command, "MCP stdio sandbox degraded: {reason}");
-            }
             let transport = Self::wrap_windows_sandboxed_child(sb_child, proxy_guard);
             if let Some(dir) = cwd_cleanup.0.take() {
                 if let Ok(mut guard) = transport.owned_temp_cwd.lock() {
@@ -720,9 +717,6 @@ impl StdioTransport {
         })
         .await
         .context("MCP sandbox wrap task panicked")??;
-        if let Some(reason) = inv.status.degraded_reason() {
-            tracing::warn!(server_cmd = %command, "MCP stdio sandbox degraded: {reason}");
-        }
         let cleanup_guard = inv.take_cleanup_guard();
         let wrapper_used = inv.status.is_enforced() || inv.program != command;
         #[cfg(unix)]
@@ -2236,15 +2230,7 @@ impl McpTransport for StreamableHttpTransport {
                     // Bound the entire teardown DELETE (including any auth token lookup) to 1 second.
                     let _ = tokio::time::timeout(Duration::from_secs(1), async {
                         let token = if let Some(ref auth) = self.auth_provider {
-                            match auth.bearer_token().await {
-                                Ok(t) => t,
-                                Err(e) => {
-                                    tracing::warn!(
-                                        "Failed to obtain bearer token when closing MCP session: {e}"
-                                    );
-                                    None
-                                }
-                            }
+                            auth.bearer_token().await.ok().flatten()
                         } else {
                             None
                         };

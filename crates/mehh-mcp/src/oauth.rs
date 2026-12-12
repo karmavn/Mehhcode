@@ -712,10 +712,7 @@ impl McpAuthStore {
                 *self.entries.write().await = disk_map;
                 res
             }
-            Err(e) => {
-                tracing::warn!("Failed to reload MCP auth store '{}': {e}", self.path.display());
-                self.entries.read().await.get(&key).cloned()
-            }
+            Err(_) => self.entries.read().await.get(&key).cloned(),
         }
     }
 
@@ -769,10 +766,7 @@ impl McpAuthStore {
                 *self.entries.write().await = disk_map.clone();
                 disk_map
             }
-            Err(e) => {
-                tracing::warn!("Failed to reload MCP auth store '{}': {e}", self.path.display());
-                self.entries.read().await.clone()
-            }
+            Err(_) => self.entries.read().await.clone(),
         }
     }
 
@@ -1633,10 +1627,6 @@ impl McpBearerProvider for StoredMcpBearerProvider {
             Err(refresh_err) => {
                 if fresh.tokens_expire_at.is_some_and(|exp| exp > now) {
                     if let Some(tokens) = fresh.tokens {
-                        tracing::warn!(
-                            "Proactive MCP token refresh failed for '{}' before expiry; using still-valid token: {refresh_err}",
-                            self.server_name
-                        );
                         return Ok(Some(tokens.access_token));
                     }
                 }

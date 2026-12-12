@@ -239,9 +239,7 @@ fn enqueue_response(
     writer_tx: &tokio::sync::mpsc::Sender<JsonRpcMessage>,
     resp: JsonRpcResponse,
 ) {
-    if let Err(err) = writer_tx.try_send(JsonRpcMessage::Response(resp)) {
-        tracing::warn!("MCP writer queue full/closed; dropping response: {err}");
-    }
+    let _ = writer_tx.try_send(JsonRpcMessage::Response(resp));
 }
 
 /// RAII cleanup for an in-flight request. If the caller's future is dropped
@@ -355,11 +353,10 @@ impl McpClient {
         let closed_writer = closed.clone();
         let writer_handle = tokio::spawn(async move {
             while let Some(msg) = writer_rx.recv().await {
-                if let Err(err) = transport_writer.send(msg).await {
-                    tracing::warn!("MCP writer task failed to send message: {err}");
-                    if closed_writer.load(Ordering::SeqCst) {
-                        break;
-                    }
+                if transport_writer.send(msg).await.is_err()
+                    && closed_writer.load(Ordering::SeqCst)
+                {
+                    break;
                 }
             }
         });
@@ -528,7 +525,6 @@ impl McpClient {
                     Err(e) => {
                         let err_msg = format!("MCP transport error: {e}");
                         last_transport_err = Some(err_msg.clone());
-                        tracing::warn!("{err_msg}");
                         let err_listeners = {
                             let list = lock_std(&err_reader);
                             list.clone()

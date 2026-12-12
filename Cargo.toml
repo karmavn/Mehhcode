@@ -39,7 +39,6 @@ clap = { version = "4", features = ["derive"] }
 crossterm = "0.28"
 unicode-width = "0.2"
 unicode-segmentation = "1"
-tracing = { version = "0.1", default-features = false, features = ["std"] }
 
 mehh-ai = { path = "crates/mehh-ai", version = "0.1.0" }
 mehh-agent = { path = "crates/mehh-agent", version = "0.1.0" }
