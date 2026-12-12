@@ -11316,7 +11316,8 @@ fn slash_argument_autocomplete_completes_model_ids_and_sandbox_backend() {
     session.session.append_message(mehh_ai::Message::User(mehh_ai::UserMessage {
         content: mehh_ai::UserContent::Text("first".to_string()),
         timestamp: mehh_ai::now_ms(),
-    }));
+    }))
+    .unwrap();
 
     let model_plan = super::commands::slash_argument_candidates(
         "/model",
@@ -11384,4 +11385,45 @@ async fn help_and_hotkeys_list_kill_ring_and_newline_bindings() {
         );
     }
     assert!(help_out.contains("/retry"));
+}
+
+#[test]
+fn prompt_history_persists_across_sessions_and_scrubs_login_secrets() {
+    let dir = crate::TempTestDir::new("prompt_history_persist");
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let _env_lock = crate::ENV_MUTEX.blocking_lock();
+    let _home = crate::HomeGuard::enter(&home, &_env_lock);
+
+    assert!(super::events::is_sensitive_prompt_entry("/login openai sk-123456"));
+    assert!(super::events::is_sensitive_prompt_entry("/connect openrouter key"));
+    assert!(super::events::is_sensitive_prompt_entry("mehh --api-key secret"));
+    assert!(super::events::is_sensitive_prompt_entry("sk-ant-api03-abcdef"));
+    assert!(super::events::is_sensitive_prompt_entry("AIzaSyDummyKey12345"));
+    assert!(super::events::is_sensitive_prompt_entry("ghp_1234567890abcdef"));
+    assert!(super::events::is_sensitive_prompt_entry("Authorization: Bearer tok123"));
+    assert!(!super::events::is_sensitive_prompt_entry("explain crates/mehh-tui/src/lib.rs"));
+
+    super::events::append_prompt_history("cargo test -p mehh-tui");
+    super::events::append_prompt_history("/login openai sk-123456");
+    super::events::append_prompt_history("sk-ant-api03-abcdef");
+    super::events::append_prompt_history("explain rust lifetimes");
+
+    let loaded = super::events::load_prompt_history();
+    assert_eq!(
+        loaded,
+        vec![
+            "cargo test -p mehh-tui".to_string(),
+            "explain rust lifetimes".to_string(),
+        ]
+    );
+
+    let mut ed = Editor::new();
+    ed.history.push("/login openrouter sk-or-v1-secret".to_string());
+    super::events::scrub_sensitive_submission(&mut ed);
+    assert!(ed.history.is_empty());
+
+    ed.history.push("Authorization: Bearer secret-tok".to_string());
+    super::events::scrub_sensitive_submission(&mut ed);
+    assert!(ed.history.is_empty());
 }

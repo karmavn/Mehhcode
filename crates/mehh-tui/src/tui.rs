@@ -28,32 +28,55 @@ pub trait Terminal: Send {
 /// Real crossterm-based terminal that manages raw mode and writes to stdout.
 pub struct CrosstermTerminal {
     raw_mode_enabled: bool,
+    #[cfg_attr(windows, allow(dead_code))]
+    keyboard_enhancement_pushed: bool,
 }
 
 impl CrosstermTerminal {
     pub fn new() -> std::io::Result<Self> {
         crossterm::terminal::enable_raw_mode()?;
-        let term = Self {
+        let mut term = Self {
             raw_mode_enabled: true,
+            keyboard_enhancement_pushed: false,
         };
         // crossterm 0.28 reads Win32 ReadConsoleInput on Windows and never emits Event::Paste;
         // sending ?2004h causes Windows terminal modifier interference (crossterm #962),
         // so Windows relies on PasteBurst coalescing instead.
         #[cfg(not(windows))]
-        crossterm::execute!(
-            std::io::stdout(),
-            crossterm::terminal::EnterAlternateScreen,
-            crossterm::cursor::Hide,
-            crossterm::event::EnableBracketedPaste,
-            crossterm::event::EnableMouseCapture
-        )?;
+        {
+            crossterm::execute!(
+                std::io::stdout(),
+                crossterm::terminal::EnterAlternateScreen,
+                crossterm::cursor::Hide,
+                crossterm::event::EnableBracketedPaste,
+                crossterm::event::EnableMouseCapture
+            )?;
+            let is_dumb = std::env::var("TERM")
+                .ok()
+                .is_some_and(|t| t.trim().eq_ignore_ascii_case("dumb"));
+            if !is_dumb
+                && crossterm::terminal::supports_keyboard_enhancement().unwrap_or(false)
+                && crossterm::execute!(
+                    std::io::stdout(),
+                    crossterm::event::PushKeyboardEnhancementFlags(
+                        crossterm::event::KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
+                    )
+                )
+                .is_ok()
+            {
+                term.keyboard_enhancement_pushed = true;
+            }
+        }
         #[cfg(windows)]
-        crossterm::execute!(
-            std::io::stdout(),
-            crossterm::terminal::EnterAlternateScreen,
-            crossterm::cursor::Hide,
-            crossterm::event::EnableMouseCapture
-        )?;
+        {
+            let _ = &mut term;
+            crossterm::execute!(
+                std::io::stdout(),
+                crossterm::terminal::EnterAlternateScreen,
+                crossterm::cursor::Hide,
+                crossterm::event::EnableMouseCapture
+            )?;
+        }
         Ok(term)
     }
 }
@@ -62,13 +85,21 @@ impl Drop for CrosstermTerminal {
     fn drop(&mut self) {
         if self.raw_mode_enabled {
             #[cfg(not(windows))]
-            let _ = crossterm::execute!(
-                std::io::stdout(),
-                crossterm::event::DisableMouseCapture,
-                crossterm::event::DisableBracketedPaste,
-                crossterm::cursor::Show,
-                crossterm::terminal::LeaveAlternateScreen
-            );
+            {
+                if self.keyboard_enhancement_pushed {
+                    let _ = crossterm::execute!(
+                        std::io::stdout(),
+                        crossterm::event::PopKeyboardEnhancementFlags
+                    );
+                }
+                let _ = crossterm::execute!(
+                    std::io::stdout(),
+                    crossterm::event::DisableMouseCapture,
+                    crossterm::event::DisableBracketedPaste,
+                    crossterm::cursor::Show,
+                    crossterm::terminal::LeaveAlternateScreen
+                );
+            }
             #[cfg(windows)]
             let _ = crossterm::execute!(
                 std::io::stdout(),

@@ -43,6 +43,9 @@ pub(super) use input::{
     handle_non_approval_selector_key_with_mcp, handle_tool_approval_key, is_login_slash_command,
     is_undo_slash_command, queue_busy_submission, scrub_sensitive_submission,
 };
+pub(in crate::interactive) use input::{append_prompt_history, load_prompt_history};
+#[cfg(test)]
+pub(in crate::interactive) use input::is_sensitive_prompt_entry;
 #[cfg(test)]
 pub(super) use input::{
     APPROVAL_MIN_DISPLAY_MS, handle_connect_input_paste, handle_interactive_paste,
@@ -681,6 +684,7 @@ async fn run_interactive_mode_inner(
         .with_prefix("> ")
         .with_placeholder("Type a message or /help...")
         .with_theme(state.theme.clone());
+    editor.set_history(load_prompt_history());
     let mut last_editor_theme_gen = state.theme_generation;
     if state.auth_file.is_some() || state.models_file.is_some() {
         session.set_config_paths(state.auth_file.clone(), state.models_file.clone());
@@ -1544,6 +1548,7 @@ async fn run_interactive_mode_inner(
                                         );
                                         continue 'outer;
                                     }
+                                    append_prompt_history(trimmed);
 
                                     match handle_busy_submit_or_notice(
                                         trimmed,

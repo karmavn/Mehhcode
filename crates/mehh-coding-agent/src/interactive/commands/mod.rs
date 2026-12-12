@@ -451,10 +451,8 @@ pub(super) fn open_session_switcher(session: &AgentSession, state: &mut Interact
                     .as_deref()
                     .or(summary.first_prompt.as_deref())
                     .map(|s| {
-                        mehh_tui::sanitize_terminal_text(s, false)
-                            .chars()
-                            .take(50)
-                            .collect::<String>()
+                        let clean = mehh_tui::sanitize_terminal_text(s, false);
+                        mehh_tui::truncate_to_width(&clean, 50, "…", false)
                     })
                     .unwrap_or_else(|| summary.id.chars().take(12).collect());
                 let label = if is_current {
@@ -530,6 +528,7 @@ pub fn format_hotkeys(keybindings: &Keybindings) -> String {
         (TuiAction::ToggleThinking, "Toggle thinking expansion"),
         (TuiAction::HistoryPrev, "Previous history item"),
         (TuiAction::HistoryNext, "Next history item"),
+        (TuiAction::HistorySearch, "Reverse search history"),
         (TuiAction::Undo, "Undo"),
     ];
 
@@ -628,7 +627,7 @@ Keybindings:
   Ctrl+T         Expand / collapse thinking block
   Ctrl+C         Interrupt the turn, clear the input, or exit on an empty prompt
   Esc            Interrupt the turn, clear the input, or close active picker
-  Up / Down      Navigate history (also Alt+P / Alt+N), picker, or autocomplete";
+  Up / Down      Navigate history (Alt+P / Alt+N), Ctrl+R search, picker, or autocomplete";
             state
                 .items
                 .push(TranscriptItem::System(help_text.to_string()));

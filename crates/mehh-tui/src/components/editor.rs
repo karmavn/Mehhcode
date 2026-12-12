@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use unicode_segmentation::UnicodeSegmentation;
@@ -402,6 +403,22 @@ fn normalize_line_endings(text: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
+#[derive(Debug, Default)]
+struct AtomicWidth(AtomicUsize);
+
+impl Clone for AtomicWidth {
+    fn clone(&self) -> Self {
+        Self(AtomicUsize::new(self.0.load(Ordering::Relaxed)))
+    }
+}
+
+#[derive(Debug, Clone)]
+struct HistorySearchState {
+    query: String,
+    match_offset: usize,
+    saved_draft: (Vec<String>, usize, usize),
+}
+
 /// Multiline interactive text editor supporting undo, kill ring, history,
 /// paste collapsing, and autocomplete.
 #[derive(Debug, Clone)]
@@ -421,6 +438,9 @@ pub struct Editor {
     autocomplete_row: Option<usize>,
     /// Non-interactive status notice shown when autocomplete has no selectable list yet (e.g. indexing).
     pub autocomplete_status: Option<String>,
+    last_render_width: AtomicWidth,
+    preferred_display_col: Option<usize>,
+    history_search: Option<HistorySearchState>,
     pub prompt_prefix: String,
     pub placeholder: String,
     pub theme: Theme,
@@ -452,6 +472,9 @@ impl Editor {
             autocomplete_replace_start: None,
             autocomplete_row: None,
             autocomplete_status: None,
+            last_render_width: AtomicWidth::default(),
+            preferred_display_col: None,
+            history_search: None,
             prompt_prefix: "> ".to_string(),
             placeholder: String::new(),
             theme: Theme::default(),
@@ -526,9 +549,33 @@ impl Editor {
         if width == 0 {
             return Vec::new();
         }
+        self.last_render_width.0.store(width, Ordering::Relaxed);
         let max_lines = max_lines.max(1);
         let clean_prefix = sanitize_terminal_text_cow(&self.prompt_prefix, false);
         let cont_prefix = " ".repeat(visible_width(&clean_prefix));
+        if let Some(ref hs) = self.history_search {
+            let matched = self.matching_history_entry(&hs.query, hs.match_offset);
+            let clean_q = sanitize_terminal_text_cow(&hs.query, false);
+            let search_line = match matched {
+                Some(entry) => {
+                    let first_line = entry.lines().next().unwrap_or("");
+                    let clean_entry = sanitize_terminal_text_cow(first_line, false);
+                    format!(
+                        "{}(reverse-i-search)`{clean_q}{CURSOR_MARKER}': {clean_entry}",
+                        theme.fg(&theme.accent, "")
+                    )
+                }
+                None => format!(
+                    "(reverse-i-search)`{clean_q}{CURSOR_MARKER}': {}",
+                    theme.fg(&theme.dim, "no match")
+                ),
+            };
+            let mut rows = wrap_text_with_ansi(&search_line, width);
+            if rows.len() > max_lines {
+                rows.truncate(max_lines);
+            }
+            return rows;
+        }
         let mut result = Vec::new();
 
         if self.is_empty() && !self.placeholder.is_empty() {
@@ -613,6 +660,8 @@ impl Editor {
         }
         self.cursor_row = self.lines.len() - 1;
         self.cursor_col = self.lines[self.cursor_row].chars().count();
+        self.preferred_display_col = None;
+        self.history_search = None;
     }
 
     /// Return buffer content with collapsed paste tokens expanded to their full payloads.
@@ -658,8 +707,82 @@ impl Editor {
         self.history_draft = None;
         self.undo_stack.clear();
         self.clear_autocomplete();
+        self.preferred_display_col = None;
+        self.history_search = None;
         self.last_action = None;
         self.last_typing_undo = None;
+    }
+
+    /// Clears the editor buffer while pushing any non-empty draft onto the undo stack (`Ctrl+Z` recoverable).
+    pub fn clear_preserving_undo(&mut self) {
+        if !self.is_empty() {
+            self.push_undo();
+        }
+        self.lines = vec![String::new()];
+        self.cursor_row = 0;
+        self.cursor_col = 0;
+        self.pastes.clear();
+        self.history_idx = None;
+        self.history_draft = None;
+        self.clear_autocomplete();
+        self.preferred_display_col = None;
+        self.history_search = None;
+        self.last_action = None;
+        self.last_typing_undo = None;
+    }
+
+    /// Replaces editor history (retaining at most the newest [`MAX_HISTORY_ENTRIES`]).
+    pub fn set_history(&mut self, mut history: Vec<String>) {
+        if history.len() > MAX_HISTORY_ENTRIES {
+            history.drain(..history.len() - MAX_HISTORY_ENTRIES);
+        }
+        self.history = history;
+        self.history_idx = None;
+        self.history_draft = None;
+    }
+
+    fn matching_history_entry(&self, query: &str, match_offset: usize) -> Option<&str> {
+        if self.history.is_empty() {
+            return None;
+        }
+        let trimmed = query;
+        let matches: Vec<&str> = if trimmed.is_empty() {
+            self.history.iter().rev().map(String::as_str).collect()
+        } else {
+            let q_lower = trimmed.to_ascii_lowercase();
+            let q_unicode_lower = if trimmed.is_ascii() {
+                None
+            } else {
+                Some(trimmed.to_lowercase())
+            };
+            self.history
+                .iter()
+                .rev()
+                .filter(|entry| {
+                    if let Some(ref ql) = q_unicode_lower {
+                        entry.to_lowercase().contains(ql)
+                    } else {
+                        entry.to_ascii_lowercase().contains(&q_lower)
+                    }
+                })
+                .map(String::as_str)
+                .collect()
+        };
+        if matches.is_empty() {
+            None
+        } else {
+            Some(matches[match_offset % matches.len()])
+        }
+    }
+
+    fn visual_wrap_content_width(&self) -> usize {
+        let render_w = self.last_render_width.0.load(Ordering::Relaxed);
+        if render_w == 0 {
+            return 0;
+        }
+        let clean_prefix = sanitize_terminal_text_cow(&self.prompt_prefix, false);
+        let prefix_w = visible_width(&clean_prefix);
+        render_w.saturating_sub(prefix_w).max(1)
     }
 
     /// Pop the most recent history entry if `pred` returns `true` for it.
@@ -693,6 +816,8 @@ impl Editor {
             self.last_typing_undo = None;
             self.history_idx = None;
             self.history_draft = None;
+            self.preferred_display_col = None;
+            self.history_search = None;
             self.clear_autocomplete();
             true
         } else {
@@ -1120,6 +1245,80 @@ impl Editor {
         let mask = bindings.action_mask(key);
         let has = |action: TuiAction| (mask & action.bit()) != 0;
 
+        if !has(TuiAction::CursorUp) && !has(TuiAction::CursorDown) {
+            self.preferred_display_col = None;
+        }
+
+        if let Some(mut hs) = self.history_search.take() {
+            if has(TuiAction::HistorySearch) {
+                hs.match_offset = hs.match_offset.wrapping_add(1);
+                self.history_search = Some(hs);
+                return (EditorKeyResult::HandledNoChange, None);
+            }
+            if has(TuiAction::Interrupt) || matches!(key, "escape" | "esc" | "ctrl+c") {
+                let (lines, row, col) = hs.saved_draft;
+                self.lines = lines;
+                self.cursor_row = row.min(self.lines.len().saturating_sub(1));
+                self.cursor_col = col.min(self.lines[self.cursor_row].chars().count());
+                return (EditorKeyResult::Changed, None);
+            }
+            if has(TuiAction::Submit)
+                || has(TuiAction::TabComplete)
+                || has(TuiAction::CursorLeft)
+                || has(TuiAction::CursorRight)
+                || matches!(key, "enter" | "return" | "tab")
+            {
+                if let Some(entry) = self
+                    .matching_history_entry(&hs.query, hs.match_offset)
+                    .map(str::to_string)
+                {
+                    let (draft_lines, draft_row, draft_col) = hs.saved_draft;
+                    self.undo_stack.push_back((draft_lines, draft_row, draft_col));
+                    if self.undo_stack.len() > MAX_UNDO_SNAPSHOTS {
+                        self.undo_stack.pop_front();
+                    }
+                    let normalized = normalize_line_endings(&entry);
+                    self.lines = normalized.split('\n').map(str::to_string).collect();
+                    if self.lines.is_empty() {
+                        self.lines.push(String::new());
+                    }
+                    self.cursor_row = self.lines.len() - 1;
+                    self.cursor_col = self.lines[self.cursor_row].chars().count();
+                } else {
+                    let (lines, row, col) = hs.saved_draft;
+                    self.lines = lines;
+                    self.cursor_row = row.min(self.lines.len().saturating_sub(1));
+                    self.cursor_col = col.min(self.lines[self.cursor_row].chars().count());
+                }
+                return (EditorKeyResult::Changed, None);
+            }
+            if has(TuiAction::Backspace) || key == "backspace" {
+                hs.query.pop();
+                hs.match_offset = 0;
+                self.history_search = Some(hs);
+                return (EditorKeyResult::HandledNoChange, None);
+            }
+            if is_insertable_key_text(key) {
+                hs.query.push_str(key);
+                hs.match_offset = 0;
+                self.history_search = Some(hs);
+                return (EditorKeyResult::HandledNoChange, None);
+            }
+            self.history_search = Some(hs);
+            return (EditorKeyResult::HandledNoChange, None);
+        }
+
+        if has(TuiAction::HistorySearch) {
+            self.last_action = None;
+            self.clear_autocomplete();
+            self.history_search = Some(HistorySearchState {
+                query: String::new(),
+                match_offset: 0,
+                saved_draft: (self.lines.clone(), self.cursor_row, self.cursor_col),
+            });
+            return (EditorKeyResult::HandledNoChange, None);
+        }
+
         if let Some(ac) = self.autocomplete.as_mut() {
             match key {
                 "up" => {
@@ -1245,14 +1444,40 @@ impl Editor {
 
         if has(TuiAction::CursorUp) {
             self.last_action = Some(EditorLastAction::Other);
-            if self.cursor_row > 0 {
+            let content_w = self.visual_wrap_content_width();
+            let line = &self.lines[self.cursor_row];
+            let clamped_col = self.cursor_col.min(line.chars().count());
+            let chunks = visual_wrap_chunks(line, content_w);
+            let cur_chunk_idx = chunk_index_for_char_col(&chunks, clamped_col);
+            let (cur_start, _) = chunks[cur_chunk_idx];
+            let target_disp = *self
+                .preferred_display_col
+                .get_or_insert_with(|| display_col_in_chunk(line, cur_start, clamped_col));
+
+            if cur_chunk_idx > 0 {
+                let (prev_start, prev_end) = chunks[cur_chunk_idx - 1];
+                let raw_target =
+                    char_col_for_display_col(line, prev_start, prev_end, target_disp);
+                // Keep non-last wrapped row strictly inside `[prev_start..prev_end)` so a subsequent
+                // Up/Down stays synchronized with the visual row index.
+                self.cursor_col = if raw_target >= prev_end && prev_end > prev_start {
+                    prev_grapheme_char_col(line, prev_end)
+                } else {
+                    raw_target
+                };
+                self.sync_autocomplete_after_cursor_move();
+                return (EditorKeyResult::HandledNoChange, None);
+            } else if self.cursor_row > 0 {
                 self.cursor_row -= 1;
-                self.cursor_col = self
-                    .cursor_col
-                    .min(self.lines[self.cursor_row].chars().count());
+                let prev_line = &self.lines[self.cursor_row];
+                let prev_chunks = visual_wrap_chunks(prev_line, content_w);
+                let (last_start, last_end) = prev_chunks.last().copied().unwrap_or((0, 0));
+                self.cursor_col =
+                    char_col_for_display_col(prev_line, last_start, last_end, target_disp);
                 self.sync_autocomplete_after_cursor_move();
                 return (EditorKeyResult::HandledNoChange, None);
             } else if self.history_prev() {
+                self.preferred_display_col = None;
                 self.sync_autocomplete_after_cursor_move();
                 return (EditorKeyResult::Changed, None);
             } else {
@@ -1262,14 +1487,47 @@ impl Editor {
 
         if has(TuiAction::CursorDown) {
             self.last_action = Some(EditorLastAction::Other);
-            if self.cursor_row + 1 < self.lines.len() {
+            let content_w = self.visual_wrap_content_width();
+            let line = &self.lines[self.cursor_row];
+            let clamped_col = self.cursor_col.min(line.chars().count());
+            let chunks = visual_wrap_chunks(line, content_w);
+            let cur_chunk_idx = chunk_index_for_char_col(&chunks, clamped_col);
+            let (cur_start, _) = chunks[cur_chunk_idx];
+            let target_disp = *self
+                .preferred_display_col
+                .get_or_insert_with(|| display_col_in_chunk(line, cur_start, clamped_col));
+
+            if cur_chunk_idx + 1 < chunks.len() {
+                let next_idx = cur_chunk_idx + 1;
+                let (next_start, next_end) = chunks[next_idx];
+                let raw_target =
+                    char_col_for_display_col(line, next_start, next_end, target_disp);
+                let is_last = next_idx + 1 == chunks.len();
+                self.cursor_col = if !is_last && raw_target >= next_end && next_end > next_start {
+                    prev_grapheme_char_col(line, next_end)
+                } else {
+                    raw_target
+                };
+                self.sync_autocomplete_after_cursor_move();
+                return (EditorKeyResult::HandledNoChange, None);
+            } else if self.cursor_row + 1 < self.lines.len() {
                 self.cursor_row += 1;
-                self.cursor_col = self
-                    .cursor_col
-                    .min(self.lines[self.cursor_row].chars().count());
+                let next_line = &self.lines[self.cursor_row];
+                let next_chunks = visual_wrap_chunks(next_line, content_w);
+                let (first_start, first_end) = next_chunks.first().copied().unwrap_or((0, 0));
+                let raw_target =
+                    char_col_for_display_col(next_line, first_start, first_end, target_disp);
+                let is_last = next_chunks.len() <= 1;
+                self.cursor_col =
+                    if !is_last && raw_target >= first_end && first_end > first_start {
+                        prev_grapheme_char_col(next_line, first_end)
+                    } else {
+                        raw_target
+                    };
                 self.sync_autocomplete_after_cursor_move();
                 return (EditorKeyResult::HandledNoChange, None);
             } else if self.history_next() {
+                self.preferred_display_col = None;
                 self.sync_autocomplete_after_cursor_move();
                 return (EditorKeyResult::Changed, None);
             } else {
@@ -1462,7 +1720,7 @@ impl Editor {
         if has(TuiAction::Interrupt) {
             self.last_action = Some(EditorLastAction::Other);
             if !self.is_empty() {
-                self.clear();
+                self.clear_preserving_undo();
                 return (EditorKeyResult::Changed, None);
             }
             return (EditorKeyResult::HandledNoChange, None);
@@ -1536,6 +1794,94 @@ fn next_grapheme_char_col(line: &str, cursor_col: usize) -> usize {
         char_pos = next_pos;
     }
     char_pos
+}
+
+fn visual_wrap_chunks(line: &str, content_width: usize) -> Vec<(usize, usize)> {
+    let total_chars = line.chars().count();
+    if content_width == 0 || line.is_empty() {
+        return vec![(0, total_chars)];
+    }
+    let mut chunks = Vec::new();
+    let mut start_char = 0usize;
+    let mut cur_char = 0usize;
+    let mut col_w = 0usize;
+    for g in line.graphemes(true) {
+        let g_chars = g.chars().count();
+        let gw = visible_width(g);
+        if col_w > 0 && col_w + gw > content_width {
+            chunks.push((start_char, cur_char));
+            start_char = cur_char;
+            col_w = 0;
+        }
+        col_w += gw;
+        cur_char += g_chars;
+    }
+    chunks.push((start_char, cur_char.max(start_char)));
+    chunks
+}
+
+fn chunk_index_for_char_col(chunks: &[(usize, usize)], cursor_col: usize) -> usize {
+    for (idx, &(start, end)) in chunks.iter().enumerate() {
+        let is_last = idx + 1 == chunks.len();
+        if cursor_col >= start && (cursor_col < end || (is_last && cursor_col <= end)) {
+            return idx;
+        }
+    }
+    chunks.len().saturating_sub(1)
+}
+
+fn display_col_in_chunk(line: &str, chunk_start_char: usize, cursor_col: usize) -> usize {
+    if cursor_col <= chunk_start_char {
+        return 0;
+    }
+    let mut w = 0usize;
+    let mut pos = 0usize;
+    for g in line.graphemes(true) {
+        let g_chars = g.chars().count();
+        let next = pos + g_chars;
+        if pos >= chunk_start_char && next <= cursor_col {
+            w += visible_width(g);
+        } else if next > cursor_col {
+            break;
+        }
+        pos = next;
+    }
+    w
+}
+
+fn char_col_for_display_col(
+    line: &str,
+    chunk_start_char: usize,
+    chunk_end_char: usize,
+    target_disp: usize,
+) -> usize {
+    let mut w = 0usize;
+    let mut pos = 0usize;
+    for g in line.graphemes(true) {
+        let g_chars = g.chars().count();
+        let next = pos + g_chars;
+        if next <= chunk_start_char {
+            pos = next;
+            continue;
+        }
+        if pos >= chunk_end_char {
+            return chunk_end_char;
+        }
+        if w >= target_disp {
+            return pos;
+        }
+        let gw = visible_width(g);
+        if w + gw > target_disp {
+            return if target_disp - w <= (w + gw) - target_disp {
+                pos
+            } else {
+                next.min(chunk_end_char)
+            };
+        }
+        w += gw;
+        pos = next;
+    }
+    chunk_end_char
 }
 
 #[inline]
@@ -2337,5 +2683,132 @@ mod tests {
         oob_left.cursor_col = 99;
         let _ = oob_left.handle_editor_key_action("left", &kb);
         assert_eq!(oob_left.cursor_col, 1);
+    }
+
+    #[test]
+    fn cursor_up_down_respects_vietnamese_nfd_graphemes_and_cjk_display_columns() {
+        let kb = Keybindings::default_bindings();
+        let mut ed = Editor::new();
+        // NFD Vietnamese: "tie\u{0302}\u{0301}ng" = t + i + e\u{0302}\u{0301} + n + g
+        // Line 0: wide CJK "日本語abc" (display widths: 日(2) 本(2) 語(2) a(1) b(1) c(1))
+        // Line 1: "x"
+        // Line 2: "tie\u{0302}\u{0301}ng vie\u{0323}\u{0302}t"
+        ed.set_text("日本語abc\nx\ntie\u{0302}\u{0301}ng vie\u{0323}\u{0302}t");
+        ed.cursor_row = 0;
+        // Start right after "日本語" (char_col = 3, display col = 6)
+        ed.cursor_col = 3;
+
+        // Down into short line "x" clamps to end (1), preserving preferred_display_col (6)
+        let _ = ed.handle_editor_key_action("down", &kb);
+        assert_eq!(ed.cursor_row, 1);
+        assert_eq!(ed.cursor_col, 1);
+
+        // Down into NFD Vietnamese line restores display col 6 -> "tie\u{0302}\u{0301}ng " -> grapheme boundary!
+        let _ = ed.handle_editor_key_action("down", &kb);
+        assert_eq!(ed.cursor_row, 2);
+        let line2 = &ed.lines[2];
+        // Must NEVER land inside combining marks e+\u{0302}+\u{0301}
+        let is_boundary = unicode_segmentation::UnicodeSegmentation::grapheme_indices(line2.as_str(), true)
+            .map(|(byte_idx, _)| line2[..byte_idx].chars().count())
+            .chain(std::iter::once(line2.chars().count()))
+            .any(|c| c == ed.cursor_col);
+        assert!(
+            is_boundary,
+            "cursor_col {} landed mid-grapheme on {:?}",
+            ed.cursor_col,
+            line2
+        );
+        // "t"(1) "i"(1) "e\u{0302}\u{0301}"(1) "n"(1) "g"(1) " "(1) => 6 columns => char_col 8
+        assert_eq!(ed.cursor_col, 8);
+
+        // Up twice back to line 0 restores char_col 3 (display col 6 after "日本語")
+        let _ = ed.handle_editor_key_action("up", &kb);
+        let _ = ed.handle_editor_key_action("up", &kb);
+        assert_eq!(ed.cursor_row, 0);
+        assert_eq!(ed.cursor_col, 3);
+    }
+
+    #[test]
+    fn cursor_up_down_navigates_soft_wrapped_rows_within_long_line() {
+        let kb = Keybindings::default_bindings();
+        let mut ed = Editor::new().with_prefix("> ");
+        ed.history.push("older-history".to_string());
+        ed.set_text("abcdefghij1234567890");
+        // Render at width 12 (prefix "> " takes 2 cols => 10 cols per row => 2 visual rows)
+        let _ = ed.render_with_options(12, &Theme::dark(), 5);
+        assert_eq!(ed.cursor_row, 0);
+        assert_eq!(ed.cursor_col, 20);
+
+        // Up must move from row 1 col 10 -> row 0 col 10 inside the SAME logical line (NOT history)
+        let _ = ed.handle_editor_key_action("up", &kb);
+        assert_eq!(ed.text(), "abcdefghij1234567890");
+        assert_eq!(ed.cursor_row, 0);
+        assert!(
+            ed.cursor_col <= 10,
+            "expected Up to move onto first visual wrapped row, got col {}",
+            ed.cursor_col
+        );
+
+        // Down must move back to the second visual wrapped row of logical row 0
+        let _ = ed.handle_editor_key_action("down", &kb);
+        assert_eq!(ed.cursor_row, 0);
+        assert!(
+            ed.cursor_col >= 10,
+            "expected Down to move back onto second visual wrapped row, got col {}",
+            ed.cursor_col
+        );
+    }
+
+    #[test]
+    fn interrupt_clear_preserves_undo_snapshot_for_ctrl_z_recovery() {
+        let kb = Keybindings::default_bindings();
+        let mut ed = Editor::new();
+        for ch in "important draft".chars() {
+            let s = ch.to_string();
+            let _ = ed.handle_editor_key_action(&s, &kb);
+        }
+        assert_eq!(ed.text(), "important draft");
+
+        // Esc / Interrupt clears the draft...
+        let _ = ed.handle_editor_key_action("escape", &kb);
+        assert_eq!(ed.text(), "");
+
+        // ...and Ctrl+Z must recover it cleanly.
+        let _ = ed.handle_editor_key_action("ctrl+z", &kb);
+        assert_eq!(ed.text(), "important draft");
+    }
+
+    #[test]
+    fn ctrl_r_history_search_filters_and_accepts_previous_prompt() {
+        let kb = Keybindings::default_bindings();
+        let mut ed = Editor::new();
+        ed.set_history(vec![
+            "cargo test -p mehh-tui".to_string(),
+            "git diff main".to_string(),
+            "cargo clippy --no-deps".to_string(),
+        ]);
+        ed.set_text("current draft");
+
+        let _ = ed.handle_editor_key_action("ctrl+r", &kb);
+        for ch in "diff".chars() {
+            let s = ch.to_string();
+            let _ = ed.handle_editor_key_action(&s, &kb);
+        }
+        let rendered = ed.render_with_options(80, &Theme::dark(), 5).join("\n");
+        assert!(rendered.contains("reverse-i-search"), "{rendered}");
+        assert!(rendered.contains("git diff main"), "{rendered}");
+
+        // Esc cancels reverse search and restores original draft
+        let _ = ed.handle_editor_key_action("escape", &kb);
+        assert_eq!(ed.text(), "current draft");
+
+        // Ctrl+R + filter + Enter accepts matched command into buffer
+        let _ = ed.handle_editor_key_action("ctrl+r", &kb);
+        for ch in "clippy".chars() {
+            let s = ch.to_string();
+            let _ = ed.handle_editor_key_action(&s, &kb);
+        }
+        let _ = ed.handle_editor_key_action("enter", &kb);
+        assert_eq!(ed.text(), "cargo clippy --no-deps");
     }
 }

@@ -1287,15 +1287,94 @@ pub(in crate::interactive) fn is_undo_slash_command(input: &str) -> bool {
     matches_slash_command(input, "/undo")
 }
 
-pub(in crate::interactive) fn scrub_sensitive_submission(editor: &mut Editor) {
-    editor.scrub_last_history_if(|entry| {
-        let candidate = crate::interactive::state::peel_follow_up_prefixes(entry.trim_start())
-            .trim_start();
+const MAX_PERSISTED_HISTORY_ENTRIES: usize = 500;
+
+/// Returns `true` when `entry` contains login/connect secrets, API keys, or bearer tokens
+/// that must never remain in editor history or be written to `history.jsonl`.
+pub(in crate::interactive) fn is_sensitive_prompt_entry(entry: &str) -> bool {
+    let candidate =
+        crate::interactive::state::peel_follow_up_prefixes(entry.trim_start()).trim_start();
+    let matches_cmd = |cmd: &str| {
         candidate
-            .get(..6)
-            .is_some_and(|p| p.eq_ignore_ascii_case("/login"))
-            && candidate[6..].starts_with(char::is_whitespace)
-    });
+            .get(..cmd.len())
+            .is_some_and(|p| p.eq_ignore_ascii_case(cmd))
+            && candidate[cmd.len()..].starts_with(char::is_whitespace)
+    };
+    if matches_cmd("/login") || matches_cmd("/connect") {
+        return true;
+    }
+    let lower = candidate.to_ascii_lowercase();
+    if lower.contains("--api-key") || lower.contains("bearer ") {
+        return true;
+    }
+    candidate.split_whitespace().any(|tok| {
+        let t = tok.trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';'));
+        t.starts_with("sk-")
+            || t.starts_with("sk-ant-")
+            || t.starts_with("AIza")
+            || t.starts_with("ghp_")
+    })
+}
+
+pub(in crate::interactive) fn scrub_sensitive_submission(editor: &mut Editor) {
+    editor.scrub_last_history_if(is_sensitive_prompt_entry);
+}
+
+pub(in crate::interactive) fn prompt_history_path() -> Option<std::path::PathBuf> {
+    crate::settings::SettingsManager::global_path()
+        .ok()
+        .and_then(|p| p.parent().map(|dir| dir.join("history.jsonl")))
+}
+
+pub(in crate::interactive) fn load_prompt_history() -> Vec<String> {
+    let Some(path) = prompt_history_path() else {
+        return Vec::new();
+    };
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let mut entries = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(text) = serde_json::from_str::<String>(trimmed) {
+            if !text.trim().is_empty() && !is_sensitive_prompt_entry(&text) {
+                entries.push(text);
+            }
+        }
+    }
+    if entries.len() > MAX_PERSISTED_HISTORY_ENTRIES {
+        entries.drain(..entries.len() - MAX_PERSISTED_HISTORY_ENTRIES);
+    }
+    entries
+}
+
+pub(in crate::interactive) fn append_prompt_history(entry: &str) {
+    let trimmed = entry.trim();
+    if trimmed.is_empty() || is_sensitive_prompt_entry(trimmed) {
+        return;
+    }
+    let Some(path) = prompt_history_path() else {
+        return;
+    };
+    let mut entries = load_prompt_history();
+    if entries.last().is_some_and(|prev| prev == trimmed) {
+        return;
+    }
+    entries.push(trimmed.to_string());
+    if entries.len() > MAX_PERSISTED_HISTORY_ENTRIES {
+        entries.drain(..entries.len() - MAX_PERSISTED_HISTORY_ENTRIES);
+    }
+    let mut buf = String::new();
+    for item in &entries {
+        if let Ok(line) = serde_json::to_string(item) {
+            buf.push_str(&line);
+            buf.push('\n');
+        }
+    }
+    let _ = crate::settings::write_file_atomic(&path, buf.as_bytes(), true);
 }
 
 pub(in crate::interactive) async fn queue_busy_submission(

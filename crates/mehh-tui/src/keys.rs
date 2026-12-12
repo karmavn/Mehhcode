@@ -229,9 +229,10 @@ pub enum TuiAction {
     ScrollDown,
     ScrollBottom,
     ToggleThinking,
+    HistorySearch,
 }
 
-const ALL_TUI_ACTIONS: [TuiAction; 28] = [
+const ALL_TUI_ACTIONS: [TuiAction; 29] = [
     TuiAction::CursorLeft,
     TuiAction::CursorRight,
     TuiAction::CursorUp,
@@ -260,9 +261,10 @@ const ALL_TUI_ACTIONS: [TuiAction; 28] = [
     TuiAction::ScrollDown,
     TuiAction::ScrollBottom,
     TuiAction::ToggleThinking,
+    TuiAction::HistorySearch,
 ];
 
-const _: () = assert!((TuiAction::ToggleThinking as u32) < 64);
+const _: () = assert!((TuiAction::HistorySearch as u32) < 64);
 
 impl TuiAction {
     #[inline]
@@ -383,6 +385,7 @@ impl KeybindingsInner {
             vec!["ctrl+end".into(), "shift+end".into()],
         );
         set(TuiAction::ToggleThinking, vec!["ctrl+t".into()]);
+        set(TuiAction::HistorySearch, vec!["ctrl+r".into()]);
 
         let compiled = std::array::from_fn(|idx| {
             raw[idx].iter().map(|p| CompiledKey::from_raw(p)).collect()

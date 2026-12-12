@@ -1332,7 +1332,8 @@ pub fn render_interactive_frame(
                 .session_name()
                 .map(|n| {
                     let clean_name = mehh_tui::sanitize_terminal_text_cow(&n, false);
-                    format!("session: {} ▾", clean_name.chars().take(16).collect::<String>())
+                    let truncated = mehh_tui::truncate_to_width(&clean_name, 16, "…", false);
+                    format!("session: {truncated} ▾")
                 })
                 .unwrap_or_else(|| format!("session: {short_id} ▾"));
 
