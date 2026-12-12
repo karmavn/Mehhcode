@@ -169,20 +169,6 @@ impl CodemodeTool {
     }
 }
 
-fn accumulate_usage(dst: &mut Option<mehh_ai::Usage>, src: &mehh_ai::Usage) {
-    let acc = dst.get_or_insert_with(mehh_ai::Usage::default);
-    acc.input = acc.input.saturating_add(src.input);
-    acc.output = acc.output.saturating_add(src.output);
-    acc.cache_read = acc.cache_read.saturating_add(src.cache_read);
-    acc.cache_write = acc.cache_write.saturating_add(src.cache_write);
-    acc.total_tokens = acc.total_tokens.saturating_add(src.total_tokens);
-    acc.cost.input += src.cost.input;
-    acc.cost.output += src.cost.output;
-    acc.cost.cache_read += src.cost.cache_read;
-    acc.cost.cache_write += src.cost.cache_write;
-    acc.cost.total += src.cost.total;
-}
-
 const CODEMODE_MAX_OUTPUT_BYTES: usize = 40_000;
 
 fn truncate_codemode_output(text: &str) -> String {
@@ -365,7 +351,9 @@ impl AgentTool for CodemodeTool {
                         outcome
                     }?;
                     if let Some(ref u) = tool_res.usage {
-                        accumulate_usage(&mut mehh_ai::lock_recover(&exec_usage), u);
+                        mehh_ai::lock_recover(&exec_usage)
+                            .get_or_insert_with(mehh_ai::Usage::default)
+                            .saturating_add_assign(u);
                     }
                     if tool_res.terminate == Some(true) {
                         exec_terminate.store(true, std::sync::atomic::Ordering::Release);

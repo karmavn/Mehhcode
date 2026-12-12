@@ -529,6 +529,24 @@ pub(crate) fn apply_openai_cache_params(
     }
 }
 
+/// Formats a tool error message for OpenAI-compatible wire payloads.
+///
+/// Empty or whitespace-only text defaults to `"Error: tool execution failed"`,
+/// while `"No result provided"` and messages already starting with `"Error:"`
+/// or `"[Error]"` are preserved unchanged.
+pub(crate) fn format_openai_tool_error_text(text: String) -> String {
+    if text.trim().is_empty() {
+        "Error: tool execution failed".to_string()
+    } else if text == "No result provided"
+        || text.starts_with("Error:")
+        || text.starts_with("[Error]")
+    {
+        text
+    } else {
+        format!("Error: {text}")
+    }
+}
+
 pub fn build_openai_request(
     model: &Model,
     context: &Context,
@@ -756,16 +774,7 @@ pub fn build_openai_request(
                         "(image attached after the tool results)".to_string()
                     }
                 } else if tr.is_error {
-                    if text_content.trim().is_empty() {
-                        "Error: tool execution failed".to_string()
-                    } else if text_content == "No result provided"
-                        || text_content.starts_with("Error:")
-                        || text_content.starts_with("[Error]")
-                    {
-                        text_content
-                    } else {
-                        format!("Error: {text_content}")
-                    }
+                    format_openai_tool_error_text(text_content)
                 } else {
                     text_content
                 };
@@ -3897,6 +3906,34 @@ mod tests {
         assert!(
             total_cc <= 4,
             "total cache_control blocks across tools + messages must be <= 4, got {total_cc}"
+        );
+    }
+
+    #[test]
+    fn format_openai_tool_error_text_preserves_existing_markers_and_defaults_empty() {
+        assert_eq!(
+            format_openai_tool_error_text(String::new()),
+            "Error: tool execution failed"
+        );
+        assert_eq!(
+            format_openai_tool_error_text("   ".to_string()),
+            "Error: tool execution failed"
+        );
+        assert_eq!(
+            format_openai_tool_error_text("No result provided".to_string()),
+            "No result provided"
+        );
+        assert_eq!(
+            format_openai_tool_error_text("Error: boom".to_string()),
+            "Error: boom"
+        );
+        assert_eq!(
+            format_openai_tool_error_text("[Error] boom".to_string()),
+            "[Error] boom"
+        );
+        assert_eq!(
+            format_openai_tool_error_text("disk full".to_string()),
+            "Error: disk full"
         );
     }
 }

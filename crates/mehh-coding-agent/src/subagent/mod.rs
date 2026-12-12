@@ -21,8 +21,7 @@ use mehh_agent::{AgentTool, AgentToolResult, AgentToolUpdateCallback};
 use mehh_ai::{now_ms, LlmProvider, Model, Usage};
 
 use runner::{
-    accumulate_usage, prefixed_update, ChildRunError, ChildRunFailure, ChildRunParams,
-    RegistrationGuard,
+    prefixed_update, ChildRunError, ChildRunFailure, ChildRunParams, RegistrationGuard,
 };
 #[cfg(test)]
 use runner::{append_web_tool_guidance, collect_files_touched, finalize_wait_budget};
@@ -781,7 +780,7 @@ impl AgentTool for SubagentTool {
                     match res {
                         Ok(Ok(out)) => {
                             child_statuses[idx] = SubagentStatus::Completed;
-                            accumulate_usage(&mut total_usage, &out.usage);
+                            total_usage.saturating_add_assign(&out.usage);
                             section.push_str(&out.result_text());
                             let mut meta = out.metadata_json();
                             meta["task"] = json!(idx + 1);
@@ -792,7 +791,7 @@ impl AgentTool for SubagentTool {
                             if matches!(failure.error, ChildRunError::ManifestWrite(_)) {
                                 child_manifest_written[idx] = false;
                             }
-                            accumulate_usage(&mut total_usage, &failure.usage);
+                            total_usage.saturating_add_assign(&failure.usage);
                             section.push_str(&format!("Error: {}", failure));
                             task_metas[idx] = Some(json!({
                                 "task": idx + 1,

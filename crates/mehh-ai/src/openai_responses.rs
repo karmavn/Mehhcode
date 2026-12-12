@@ -416,14 +416,9 @@ pub fn build_openai_responses_request(
                                     && first_non_empty_text_idx == Some(idx)
                                 {
                                     error_handled = true;
-                                    if sanitized == "No result provided"
-                                        || sanitized.starts_with("Error:")
-                                        || sanitized.starts_with("[Error]")
-                                    {
-                                        sanitized.into_owned()
-                                    } else {
-                                        format!("Error: {sanitized}")
-                                    }
+                                    crate::openai::format_openai_tool_error_text(
+                                        sanitized.into_owned(),
+                                    )
                                 } else {
                                     sanitized.into_owned()
                                 };
@@ -444,7 +439,7 @@ pub fn build_openai_responses_request(
                             0,
                             serde_json::json!({
                                 "type": "input_text",
-                                "text": "Error: tool execution failed",
+                                "text": crate::openai::format_openai_tool_error_text(String::new()),
                             }),
                         );
                     }
@@ -462,14 +457,7 @@ pub fn build_openai_responses_request(
                         }
                     }
                     if tr.is_error {
-                        if text.trim().is_empty() {
-                            text = "Error: tool execution failed".to_string();
-                        } else if text != "No result provided"
-                            && !text.starts_with("Error:")
-                            && !text.starts_with("[Error]")
-                        {
-                            text = format!("Error: {text}");
-                        }
+                        text = crate::openai::format_openai_tool_error_text(text);
                     }
                     serde_json::Value::String(text)
                 };

@@ -213,19 +213,6 @@ impl std::fmt::Display for ChildRunError {
     }
 }
 
-pub(super) fn accumulate_usage(total: &mut Usage, u: &Usage) {
-    total.input += u.input;
-    total.output += u.output;
-    total.cache_read += u.cache_read;
-    total.cache_write += u.cache_write;
-    total.total_tokens += u.total_tokens;
-    total.cost.input += u.cost.input;
-    total.cost.output += u.cost.output;
-    total.cost.cache_read += u.cost.cache_read;
-    total.cost.cache_write += u.cost.cache_write;
-    total.cost.total += u.cost.total;
-}
-
 /// Collects file paths mutated by successful file-mutation tool calls, in first-touch order.
 pub(super) fn collect_files_touched(messages: &[Message]) -> Vec<String> {
     let mut succeeded_ids: HashSet<&str> = HashSet::new();
@@ -919,7 +906,7 @@ impl SubagentTool {
                         if let Ok(msgs) = tokio::time::timeout(SUBAGENT_KILL_GRACE, &mut loop_fut).await {
                             for m in &msgs {
                                 if let Message::Assistant(a) = m {
-                                    accumulate_usage(&mut usage, &a.usage);
+                                    usage.saturating_add_assign(&a.usage);
                                 }
                             }
                         }
@@ -934,7 +921,7 @@ impl SubagentTool {
                         if let Ok(msgs) = tokio::time::timeout(SUBAGENT_CANCEL_GRACE, &mut loop_fut).await {
                             for m in &msgs {
                                 if let Message::Assistant(a) = m {
-                                    accumulate_usage(&mut usage, &a.usage);
+                                    usage.saturating_add_assign(&a.usage);
                                 }
                             }
                         }
@@ -947,7 +934,7 @@ impl SubagentTool {
                 for m in &messages {
                     if let Message::Assistant(a) = m {
                         turns_used += 1;
-                        accumulate_usage(&mut usage, &a.usage);
+                        usage.saturating_add_assign(&a.usage);
                     }
                 }
                 if cancel.is_cancelled() {
@@ -1130,7 +1117,7 @@ impl SubagentTool {
                             return Err(ChildRunError::TimedOut(timeout));
                         }
                         Ok(Ok(fin)) => {
-                            accumulate_usage(&mut usage, &fin.usage);
+                            usage.saturating_add_assign(&fin.usage);
                             if fin.stop_reason == StopReason::Aborted || cancel.is_cancelled() {
                                 return Err(ChildRunError::Aborted);
                             }

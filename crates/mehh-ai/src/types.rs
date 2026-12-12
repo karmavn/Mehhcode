@@ -203,6 +203,31 @@ impl Usage {
                 .saturating_add(self.cache_write);
         }
     }
+
+    /// Accumulates token counts (saturating on `u64` overflow) and finite cost
+    /// fields from `other` into `self`.
+    pub fn saturating_add_assign(&mut self, other: &Usage) {
+        self.input = self.input.saturating_add(other.input);
+        self.output = self.output.saturating_add(other.output);
+        self.cache_read = self.cache_read.saturating_add(other.cache_read);
+        self.cache_write = self.cache_write.saturating_add(other.cache_write);
+        self.total_tokens = self.total_tokens.saturating_add(other.total_tokens);
+        add_finite_cost(&mut self.cost.input, other.cost.input);
+        add_finite_cost(&mut self.cost.output, other.cost.output);
+        add_finite_cost(&mut self.cost.cache_read, other.cost.cache_read);
+        add_finite_cost(&mut self.cost.cache_write, other.cost.cache_write);
+        add_finite_cost(&mut self.cost.total, other.cost.total);
+    }
+}
+
+#[inline]
+fn add_finite_cost(dst: &mut f64, src: f64) {
+    if src.is_finite() {
+        let sum = *dst + src;
+        if sum.is_finite() {
+            *dst = sum;
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1143,5 +1168,101 @@ mod tests {
         let derived_spaced = derive_prompt_cache_key(spaced);
         assert_eq!(derived_spaced.len(), 64);
         assert!(derived_spaced.starts_with("mehh:"));
+    }
+
+    #[test]
+    fn usage_saturating_add_assign_saturates_u64_and_sums_cost() {
+        let mut total = Usage {
+            input: u64::MAX - 5,
+            output: u64::MAX - 5,
+            cache_read: u64::MAX - 5,
+            cache_write: u64::MAX - 5,
+            total_tokens: u64::MAX - 5,
+            cost: UsageCost {
+                input: 0.25,
+                output: 0.50,
+                cache_read: 0.125,
+                cache_write: 0.0625,
+                total: 0.9375,
+            },
+        };
+        let delta = Usage {
+            input: 10,
+            output: 10,
+            cache_read: 10,
+            cache_write: 10,
+            total_tokens: 10,
+            cost: UsageCost {
+                input: 0.75,
+                output: 1.50,
+                cache_read: 0.375,
+                cache_write: 0.1875,
+                total: 2.8125,
+            },
+        };
+        total.saturating_add_assign(&delta);
+        assert_eq!(total.input, u64::MAX);
+        assert_eq!(total.output, u64::MAX);
+        assert_eq!(total.cache_read, u64::MAX);
+        assert_eq!(total.cache_write, u64::MAX);
+        assert_eq!(total.total_tokens, u64::MAX);
+        assert_eq!(
+            total.cost,
+            UsageCost {
+                input: 1.0,
+                output: 2.0,
+                cache_read: 0.5,
+                cache_write: 0.25,
+                total: 3.75,
+            }
+        );
+    }
+
+    #[test]
+    fn usage_saturating_add_assign_ignores_non_finite_costs() {
+        let mut total = Usage {
+            input: 10,
+            output: 20,
+            cache_read: 30,
+            cache_write: 40,
+            total_tokens: 100,
+            cost: UsageCost {
+                input: 1.5,
+                output: 2.5,
+                cache_read: 0.5,
+                cache_write: 0.25,
+                total: 4.75,
+            },
+        };
+        let corrupt = Usage {
+            input: 1,
+            output: 2,
+            cache_read: 3,
+            cache_write: 4,
+            total_tokens: 10,
+            cost: UsageCost {
+                input: f64::NAN,
+                output: f64::INFINITY,
+                cache_read: f64::NEG_INFINITY,
+                cache_write: f64::NAN,
+                total: f64::INFINITY,
+            },
+        };
+        total.saturating_add_assign(&corrupt);
+        assert_eq!(total.input, 11);
+        assert_eq!(total.output, 22);
+        assert_eq!(total.cache_read, 33);
+        assert_eq!(total.cache_write, 44);
+        assert_eq!(total.total_tokens, 110);
+        assert_eq!(
+            total.cost,
+            UsageCost {
+                input: 1.5,
+                output: 2.5,
+                cache_read: 0.5,
+                cache_write: 0.25,
+                total: 4.75,
+            }
+        );
     }
 }

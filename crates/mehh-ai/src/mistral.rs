@@ -383,14 +383,7 @@ pub fn build_mistral_request(
                 }
 
                 if tr.is_error {
-                    if text.trim().is_empty() {
-                        text = "Error: tool execution failed".to_string();
-                    } else if text != "No result provided"
-                        && !text.starts_with("Error:")
-                        && !text.starts_with("[Error]")
-                    {
-                        text = format!("Error: {text}");
-                    }
+                    text = crate::openai::format_openai_tool_error_text(text);
                 }
 
                 let images: Vec<serde_json::Value> = tr
