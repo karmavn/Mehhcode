@@ -38,7 +38,8 @@ use settings_ui::{
 
 #[cfg(test)]
 pub(super) use autocomplete::{
-    slash_argument_candidates, update_autocomplete_with_context, update_autocomplete_with_cwd,
+    slash_argument_candidates, slash_command_candidates_with_session,
+    update_autocomplete_with_context, update_autocomplete_with_cwd,
 };
 pub(super) use autocomplete::update_autocomplete_for_state;
 
@@ -513,6 +514,10 @@ pub fn format_hotkeys(keybindings: &Keybindings) -> String {
     let actions = [
         (TuiAction::Submit, "Submit prompt"),
         (TuiAction::Newline, "Insert newline"),
+        (TuiAction::DeleteWordBackward, "Delete word backward"),
+        (TuiAction::KillToEnd, "Kill to end of line"),
+        (TuiAction::KillToStart, "Kill to start of line"),
+        (TuiAction::Yank, "Yank killed text"),
         (TuiAction::Interrupt, "Cancel turn / Interrupt"),
         (TuiAction::ClearOrExit, "Exit interactive session"),
         (
@@ -532,7 +537,7 @@ pub fn format_hotkeys(keybindings: &Keybindings) -> String {
         if let Some(keys) = keybindings.get_bindings(action) {
             if !keys.is_empty() {
                 let keys_str = keys.join(", ");
-                out.push_str(&format!("  {:<24} {}\n", keys_str, desc));
+                out.push_str(&format!("  {:<32} {}\n", keys_str, desc));
             }
         }
     }
@@ -615,13 +620,15 @@ Commands:
     /exit or /quit                 Exit interactive mode
 
 Keybindings:
-  Enter        Submit prompt (while busy: queue steering message)
-  Shift+Enter  Insert newline
-  Alt+Enter    Queue follow-up message while busy
-  Ctrl+T       Expand / collapse thinking block
-  Ctrl+C       Interrupt the turn, clear the input, or exit on an empty prompt
-  Esc          Interrupt the turn, clear the input, or close active picker
-  Up / Down    Navigate history, picker, or autocomplete";
+  Enter          Submit prompt (while busy: queue steering message)
+  Shift+Enter    Insert newline (also Ctrl+J or Alt+Enter)
+  Alt+Enter      Queue follow-up message while busy
+  Ctrl+W         Delete word backward (Ctrl+K kill end, Ctrl+U kill start, Ctrl+Y yank)
+  Ctrl+Z         Undo last edit
+  Ctrl+T         Expand / collapse thinking block
+  Ctrl+C         Interrupt the turn, clear the input, or exit on an empty prompt
+  Esc            Interrupt the turn, clear the input, or close active picker
+  Up / Down      Navigate history (also Alt+P / Alt+N), picker, or autocomplete";
             state
                 .items
                 .push(TranscriptItem::System(help_text.to_string()));

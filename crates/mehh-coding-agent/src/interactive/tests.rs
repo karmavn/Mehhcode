@@ -11263,3 +11263,125 @@ async fn tools_command_renders_clean_empty_state_when_zero_tools() {
         state.items.last()
     );
 }
+
+#[tokio::test]
+async fn slash_autocomplete_includes_loaded_skills_and_prompt_templates() {
+    let dir = crate::TempTestDir::new("ac_skills_templates");
+    let mut session = make_test_session_in(dir.path().to_path_buf());
+    session.skills.push(crate::skills::Skill {
+        name: "audit-security".to_string(),
+        description: "Security checklist".to_string(),
+        file_path: dir.path().join("audit.md"),
+        base_dir: dir.path().to_path_buf(),
+        disable_model_invocation: false,
+        root_dir: None,
+    });
+    session.skills.push(crate::skills::Skill {
+        name: "hidden-skill".to_string(),
+        description: "Internal only".to_string(),
+        file_path: dir.path().join("hidden.md"),
+        base_dir: dir.path().to_path_buf(),
+        disable_model_invocation: true,
+        root_dir: None,
+    });
+    session.prompt_templates.push(crate::PromptTemplate {
+        name: "review-pr".to_string(),
+        description: "Review pull request diff".to_string(),
+        argument_hint: None,
+        content: "Review".to_string(),
+        file_path: dir.path().join("review.md"),
+    });
+
+    let all = super::commands::slash_command_candidates_with_session(Some(&session));
+    assert!(all.iter().any(|i| i.id == "/skill:audit-security"));
+    assert!(!all.iter().any(|i| i.id == "/skill:hidden-skill"));
+    assert!(all.iter().any(|i| i.id == "/review-pr"));
+
+    let mut editor = Editor::new();
+    editor.set_text("/audit");
+    super::update_autocomplete_with_context(&mut editor, "/audit", dir.path(), Some(&session), Some("dark"));
+    let ac = editor.autocomplete.as_ref().expect("skill autocomplete popup");
+    assert!(ac.items.iter().any(|i| i.id == "/skill:audit-security"));
+
+    editor.set_text("/review");
+    super::update_autocomplete_with_context(&mut editor, "/review", dir.path(), Some(&session), Some("dark"));
+    let ac2 = editor.autocomplete.as_ref().expect("template autocomplete popup");
+    assert!(ac2.items.iter().any(|i| i.id == "/review-pr"));
+}
+
+#[test]
+fn slash_argument_autocomplete_completes_model_ids_and_sandbox_backend() {
+    let dir = crate::TempTestDir::new("ac_model_sb");
+    let mut session = make_test_session_in(dir.path().to_path_buf());
+    session.session.append_message(mehh_ai::Message::User(mehh_ai::UserMessage {
+        content: mehh_ai::UserContent::Text("first".to_string()),
+        timestamp: mehh_ai::now_ms(),
+    }));
+
+    let model_plan = super::commands::slash_argument_candidates(
+        "/model",
+        " claude",
+        13,
+        Some(&session),
+        Some("dark"),
+    )
+    .expect("/model arg plan");
+    assert!(!model_plan.candidates.is_empty(), "expected catalog models");
+
+    let backend_plan = super::commands::slash_argument_candidates(
+        "/sandbox",
+        " backend ",
+        17,
+        Some(&session),
+        Some("dark"),
+    )
+    .expect("/sandbox backend arg plan");
+    let backend_ids: Vec<&str> = backend_plan.candidates.iter().map(|i| i.id.as_str()).collect();
+    assert!(backend_ids.contains(&"auto"));
+    assert!(backend_ids.contains(&"native"));
+    assert!(backend_ids.contains(&"none"));
+
+    let tree_plan = super::commands::slash_argument_candidates(
+        "/tree",
+        " ",
+        6,
+        Some(&session),
+        Some("dark"),
+    )
+    .expect("/tree arg plan");
+    assert!(!tree_plan.candidates.is_empty(), "expected active branch entry ids");
+
+    let resume_plan = super::commands::slash_argument_candidates(
+        "/resume",
+        " ",
+        8,
+        Some(&session),
+        Some("dark"),
+    )
+    .expect("/resume arg plan");
+    let _ = resume_plan.candidates;
+}
+
+#[tokio::test]
+async fn help_and_hotkeys_list_kill_ring_and_newline_bindings() {
+    let mut session = make_test_session();
+    let mut state = make_test_state();
+    let outcome = handle_slash_command("/help", &mut session, &mut state, None, false).await;
+    assert_eq!(outcome, SlashCommandOutcome::Handled);
+    let Some(TranscriptItem::System(help_out)) = state.items.last() else {
+        panic!("expected help system message");
+    };
+    let hotkeys_out = super::commands::format_hotkeys(&Keybindings::default_bindings());
+
+    for needle in ["Ctrl+J", "Ctrl+W", "Ctrl+K", "Ctrl+U", "Ctrl+Y", "Alt+P", "Alt+N"] {
+        assert!(
+            help_out.to_ascii_lowercase().contains(&needle.to_ascii_lowercase()),
+            "/help missing binding {needle}: {help_out}"
+        );
+        assert!(
+            hotkeys_out.to_ascii_lowercase().contains(&needle.to_ascii_lowercase()),
+            "/hotkeys missing binding {needle}: {hotkeys_out}"
+        );
+    }
+    assert!(help_out.contains("/retry"));
+}

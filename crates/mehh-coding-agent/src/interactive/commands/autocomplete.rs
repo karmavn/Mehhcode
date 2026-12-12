@@ -477,6 +477,14 @@ fn slash_argument_candidates_cached(
                         SelectItem::new("off", "off")
                             .with_description("Allow partial OS fallback"),
                     ],
+                    "backend" => vec![
+                        SelectItem::new("auto", "auto")
+                            .with_description("Use best native OS sandbox available"),
+                        SelectItem::new("native", "native")
+                            .with_description("Require native OS sandbox enforcement"),
+                        SelectItem::new("none", "none")
+                            .with_description("Disable OS sandbox backend"),
+                    ],
                     "deny" => session
                         .map(|s| s.sandbox_config_snapshot().allowed_domains)
                         .unwrap_or_default()
@@ -510,9 +518,101 @@ fn slash_argument_candidates_cached(
                     .with_description("Remove a domain from the egress allowlist"),
                 SelectItem::new("strict ", "strict")
                     .with_description("Toggle strict fail-closed sandbox mode (on / off)"),
+                SelectItem::new("backend ", "backend")
+                    .with_description("Select OS sandbox backend (auto / native / none)"),
                 SelectItem::new("audit", "audit")
                     .with_description("Show recent security audit events"),
             ];
+            Some(ArgAutocompletePlan {
+                candidates: items,
+                prefix: trimmed_after.to_string(),
+                replace_start,
+                is_settings_key: false,
+            })
+        }
+        "/model" | "/resume" | "/tree" => {
+            if trimmed_after.chars().any(char::is_whitespace) {
+                return Some(ArgAutocompletePlan {
+                    candidates: Vec::new(),
+                    prefix: String::new(),
+                    replace_start: 0,
+                    is_settings_key: false,
+                });
+            }
+            let replace_start = total_chars.saturating_sub(trimmed_after.chars().count());
+            let items = match lower_cmd.as_str() {
+                "/model" => {
+                    let effective_models_file = caches
+                        .models_file
+                        .or_else(|| session.and_then(|s| s.models_file()));
+                    let reg =
+                        crate::models_config::ModelRegistry::load_or_default(effective_models_file)
+                            .unwrap_or_else(|_| {
+                                crate::models_config::ModelRegistry::builtin_only()
+                            });
+                    let mut seen = std::collections::HashSet::new();
+                    let mut out = Vec::new();
+                    for m in reg.models() {
+                        if seen.insert(m.id.to_ascii_lowercase()) {
+                            out.push(
+                                SelectItem::new(&m.id, &m.id)
+                                    .with_description(format!("{} · {}", m.provider, m.name)),
+                            );
+                        }
+                    }
+                    out
+                }
+                "/resume" => session
+                    .and_then(|s| crate::session::list_sessions(&s.cwd).ok())
+                    .unwrap_or_default()
+                    .into_iter()
+                    .take(30)
+                    .map(|sum| {
+                        let summary_label = sum
+                            .name
+                            .as_deref()
+                            .or(sum.first_prompt.as_deref())
+                            .unwrap_or(&sum.timestamp);
+                        let clean = mehh_tui::sanitize_terminal_text(summary_label, false);
+                        SelectItem::new(&sum.id, &sum.id).with_description(clean)
+                    })
+                    .collect(),
+                "/tree" => session
+                    .map(|s| {
+                        s.session()
+                            .active_path_entries()
+                            .into_iter()
+                            .rev()
+                            .take(30)
+                            .map(|entry| {
+                                let kind_desc = match &entry.kind {
+                                    crate::session::SessionEntryKind::Message { message } => {
+                                        match message {
+                                            mehh_ai::Message::User(_) => "user message".to_string(),
+                                            mehh_ai::Message::Assistant(_) => {
+                                                "assistant message".to_string()
+                                            }
+                                            mehh_ai::Message::ToolResult(_) => {
+                                                "tool result".to_string()
+                                            }
+                                            mehh_ai::Message::System(_) => {
+                                                "system message".to_string()
+                                            }
+                                        }
+                                    }
+                                    crate::session::SessionEntryKind::ModelChange {
+                                        model_id,
+                                        ..
+                                    } => format!("model: {model_id}"),
+                                    _ => "session entry".to_string(),
+                                };
+                                SelectItem::new(&entry.id, &entry.id).with_description(kind_desc)
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                _ => Vec::new(),
+            };
             Some(ArgAutocompletePlan {
                 candidates: items,
                 prefix: trimmed_after.to_string(),
@@ -687,6 +787,36 @@ pub(in crate::interactive) fn update_autocomplete_for_state(
     state.bump_autocomplete_generation();
 }
 
+/// Collect built-in slash commands plus loaded `/skill:<name>` entries and prompt templates.
+pub(in crate::interactive) fn slash_command_candidates_with_session(
+    session: Option<&AgentSession>,
+) -> Vec<SelectItem> {
+    let mut items = builtin_slash_commands();
+    let Some(s) = session else {
+        return items;
+    };
+    let mut seen: std::collections::HashSet<String> =
+        items.iter().map(|i| i.id.to_ascii_lowercase()).collect();
+    for skill in &s.skills {
+        if skill.disable_model_invocation {
+            continue;
+        }
+        let id = format!("/skill:{}", skill.name);
+        if seen.insert(id.to_ascii_lowercase()) {
+            let desc = mehh_tui::sanitize_terminal_text(&skill.description, false);
+            items.push(SelectItem::new(&id, &id).with_description(desc));
+        }
+    }
+    for tpl in &s.prompt_templates {
+        let id = format!("/{}", tpl.name);
+        if seen.insert(id.to_ascii_lowercase()) {
+            let desc = mehh_tui::sanitize_terminal_text(&tpl.description, false);
+            items.push(SelectItem::new(&id, &id).with_description(desc));
+        }
+    }
+    items
+}
+
 #[cfg(test)]
 pub(in crate::interactive) fn update_autocomplete_with_context(
     editor: &mut Editor,
@@ -736,29 +866,32 @@ fn update_autocomplete_core(
         && !active_line.chars().any(char::is_whitespace)
         && editor.cursor_col == line0_chars
     {
-        if BUILTIN_SLASH_COMMANDS
+        let all_cmds = slash_command_candidates_with_session(session);
+        if all_cmds
             .iter()
-            .any(|&(id, _)| id.eq_ignore_ascii_case(active_line))
+            .any(|item| item.id.eq_ignore_ascii_case(active_line))
         {
             editor.clear_autocomplete();
             return;
         }
 
-        let mut matches: Vec<SelectItem> = BUILTIN_SLASH_COMMANDS
-            .iter()
-            .filter(|&&(id, _)| starts_with_ignore_ascii_case(id, active_line))
-            .map(|&(id, desc)| SelectItem::new(id, id).with_description(desc))
-            .collect();
+        let mut seen_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut matches: Vec<SelectItem> = Vec::new();
+        for item in &all_cmds {
+            if starts_with_ignore_ascii_case(&item.id, active_line)
+                && seen_ids.insert(item.id.to_ascii_lowercase())
+            {
+                matches.push(item.clone());
+            }
+        }
 
         if line0_chars >= 2 {
             let query = active_line.trim_start_matches('/');
-            for (_, &(id, desc)) in mehh_tui::fuzzy_filter_indexed(
-                BUILTIN_SLASH_COMMANDS,
-                query,
-                |&(id, desc)| format!("{id} {desc}"),
-            ) {
-                if !matches.iter().any(|existing| existing.id == id) {
-                    matches.push(SelectItem::new(id, id).with_description(desc));
+            for (_, item) in mehh_tui::fuzzy_filter_indexed(&all_cmds, query, |item| {
+                format!("{} {}", item.id, item.description.as_deref().unwrap_or(""))
+            }) {
+                if seen_ids.insert(item.id.to_ascii_lowercase()) {
+                    matches.push(item.clone());
                 }
             }
         }
