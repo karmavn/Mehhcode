@@ -505,7 +505,7 @@ impl InteractiveState {
             selector: None,
             pending_approval: None,
             mcp_summaries,
-            theme: Theme::load(settings.theme.as_deref()),
+            theme: Theme::load_for_terminal(settings.theme.as_deref()),
             keybindings: Keybindings::default_bindings(),
             scroll_offset: 0,
             last_max_scroll: AtomicUsize::new(0),

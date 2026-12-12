@@ -731,7 +731,7 @@ impl SelectList {
             .clamp(10.min(label_cap), label_cap);
 
         let mut lines = Vec::with_capacity(end.saturating_sub(start));
-        let reset = "\x1b[0m";
+        let reset = theme.reset();
         let bg = theme.selected_bg.as_str();
         for (vis_idx, &item_idx) in valid_filtered[start..end].iter().enumerate() {
             let actual_idx = start + vis_idx;
@@ -767,7 +767,11 @@ impl SelectList {
             let sep_w = if has_desc { 2 } else { 0 };
             let used = 2 + label_len + label_pad_len + sep_w + desc_len;
             let tail_pad_len = width.saturating_sub(used);
-            let label_color = item.label_color.as_deref().unwrap_or(&theme.text);
+            let label_color = if theme.color_profile == crate::ColorProfile::None {
+                ""
+            } else {
+                item.label_color.as_deref().unwrap_or(&theme.text)
+            };
 
             let mut line = String::with_capacity(width + 64);
             if is_selected {
@@ -776,7 +780,7 @@ impl SelectList {
                 line.push_str("▎ ");
                 line.push_str(reset);
                 line.push_str(bg);
-                line.push_str("\x1b[1m");
+                line.push_str(theme.bold_open());
                 line.push_str(label_color);
                 line.push_str(&clean_label);
                 line.extend(std::iter::repeat_n(' ', label_pad_len));

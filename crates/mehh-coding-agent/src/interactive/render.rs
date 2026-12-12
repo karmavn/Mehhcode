@@ -439,12 +439,13 @@ pub(super) fn render_user_turn(text: &str, width: usize, theme: &Theme) -> Vec<S
                     + 16,
             );
             row.push_str(&theme.user_prefix);
-            row.push_str("▌\x1b[0m");
+            row.push('▌');
+            row.push_str(theme.reset());
             row.push_str(&theme.user_bg);
             row.push_str(&theme.text);
             row.push_str(&line);
             row.extend(std::iter::repeat_n(' ', pad));
-            row.push_str("\x1b[0m");
+            row.push_str(theme.reset());
             row
         })
         .collect()
@@ -2278,7 +2279,7 @@ pub fn render_interactive_frame(
                         let colorized = format!("{color}{bg}{line_expanded}");
                         for wrapped in wrap_text_with_ansi(&colorized, diff_inner_w) {
                             if bg.is_empty() {
-                                item_lines.push(format!("    {wrapped}\x1b[0m"));
+                                item_lines.push(format!("    {wrapped}{}", theme.reset()));
                             } else {
                                 let body_w = mehh_tui::visible_width(&wrapped);
                                 let pad = transcript_width.saturating_sub(4 + body_w);
@@ -2292,7 +2293,7 @@ pub fn render_interactive_frame(
                                     row.push_str(bg);
                                     row.extend(std::iter::repeat_n(' ', pad));
                                 }
-                                row.push_str("\x1b[0m");
+                                row.push_str(theme.reset());
                                 item_lines.push(row);
                             }
                         }
@@ -2470,13 +2471,16 @@ pub fn render_interactive_frame(
             let line_w = mehh_tui::visible_width(line);
             if line_w <= transcript_width {
                 let pad = transcript_width - line_w;
-                let needs_reset = line.as_bytes().contains(&0x1b) && !line.ends_with("\x1b[0m");
+                let reset = theme.reset();
+                let needs_reset = !reset.is_empty()
+                    && line.as_bytes().contains(&0x1b)
+                    && !line.ends_with(reset);
                 let mut out = String::with_capacity(
                     line.len() + usize::from(needs_reset) * 4 + pad + colored.len(),
                 );
                 out.push_str(line);
                 if needs_reset {
-                    out.push_str("\x1b[0m");
+                    out.push_str(reset);
                 }
                 out.extend(std::iter::repeat_n(' ', pad));
                 out.push_str(colored);

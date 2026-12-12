@@ -1636,7 +1636,7 @@ Keybindings:
                 Ok(()) => {
                     state.theme_preview_cache.clear();
                     state.cached_available_themes = None;
-                    state.set_theme(Theme::load(session.settings.theme.as_deref()));
+                    state.set_theme(Theme::load_for_terminal(session.settings.theme.as_deref()));
                     refresh_connected_state(session, state);
                     let mut reload_msg =
                         "Reloaded settings, skills, and prompt templates.".to_string();

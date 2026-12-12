@@ -61,7 +61,7 @@ fn sanitize_osc8_url(raw: &str) -> Option<String> {
     }
 }
 
-fn close_cell_ansi(fitted: &str, out: &mut String, force_sgr_reset: bool) {
+fn close_cell_ansi(fitted: &str, out: &mut String, force_sgr_reset: bool, reset: &str) {
     let mut closed_sgr = false;
     if fitted.as_bytes().contains(&0x1b) {
         let mut tr = AnsiCodeTracker::default();
@@ -71,21 +71,42 @@ fn close_cell_ansi(fitted: &str, out: &mut String, force_sgr_reset: bool) {
                 out.push_str("\x1b]8;;");
                 out.push_str(term);
             }
-            out.push_str("\x1b[0m");
+            out.push_str(reset);
             closed_sgr = true;
         }
     }
     if force_sgr_reset && !closed_sgr {
-        out.push_str("\x1b[0m");
+        out.push_str(reset);
     }
 }
 
+#[cfg(test)]
 fn format_markdown_table(
     rows: &[Vec<String>],
     alignments: &[Alignment],
     has_header: bool,
     max_width: usize,
     border_color: &str,
+) -> Vec<String> {
+    format_markdown_table_with_styles(
+        rows,
+        alignments,
+        has_header,
+        max_width,
+        border_color,
+        "\x1b[0m",
+        "\x1b[1m",
+    )
+}
+
+fn format_markdown_table_with_styles(
+    rows: &[Vec<String>],
+    alignments: &[Alignment],
+    has_header: bool,
+    max_width: usize,
+    border_color: &str,
+    reset: &str,
+    bold_open: &str,
 ) -> Vec<String> {
     if rows.is_empty() || max_width == 0 {
         return Vec::new();
@@ -120,14 +141,14 @@ fn format_markdown_table(
                 s.push(if i + 1 == cols { right } else { mid });
             }
             if !border_color.is_empty() {
-                s.push_str("\x1b[0m");
+                s.push_str(reset);
             }
             s
         };
         let edge_border = if border_color.is_empty() {
             "│".to_string()
         } else {
-            format!("{border_color}│\x1b[0m")
+            format!("{border_color}│{reset}")
         };
         let mut out = vec![compact_border('┌', '┬', '┐')];
         for (r_idx, row) in rows.iter().enumerate() {
@@ -201,7 +222,7 @@ fn format_markdown_table(
             s.push(if i + 1 == col_widths.len() { right } else { mid });
         }
         if !border_color.is_empty() {
-            s.push_str("\x1b[0m");
+            s.push_str(reset);
         }
         s
     };
@@ -209,7 +230,7 @@ fn format_markdown_table(
     let edge_border = if border_color.is_empty() {
         "│".to_string()
     } else {
-        format!("{border_color}│\x1b[0m")
+        format!("{border_color}│{reset}")
     };
     let cell_sep = format!(" {edge_border}");
     let mut lines = vec![border('┌', '┬', '┐')];
@@ -228,15 +249,15 @@ fn format_markdown_table(
             };
             line.push(' ');
             if has_header && r_idx == 0 {
-                line.push_str("\x1b[1m");
+                line.push_str(bold_open);
                 line.extend(std::iter::repeat_n(' ', left_pad));
                 line.push_str(&fitted);
-                close_cell_ansi(&fitted, &mut line, true);
+                close_cell_ansi(&fitted, &mut line, true, reset);
                 line.extend(std::iter::repeat_n(' ', right_pad));
             } else {
                 line.extend(std::iter::repeat_n(' ', left_pad));
                 line.push_str(&fitted);
-                close_cell_ansi(&fitted, &mut line, false);
+                close_cell_ansi(&fitted, &mut line, false, reset);
                 line.extend(std::iter::repeat_n(' ', right_pad));
             }
             line.push_str(&cell_sep);
@@ -253,14 +274,16 @@ fn format_markdown_table(
 
 struct BlockquotePrefixCache<'a> {
     quote_color: &'a str,
+    reset: &'a str,
     depth: usize,
     prefix: String,
 }
 
 impl<'a> BlockquotePrefixCache<'a> {
-    fn new(quote_color: &'a str) -> Self {
+    fn new(quote_color: &'a str, reset: &'a str) -> Self {
         Self {
             quote_color,
+            reset,
             depth: 0,
             prefix: String::new(),
         }
@@ -269,11 +292,13 @@ impl<'a> BlockquotePrefixCache<'a> {
     fn get(&mut self, quote_depth: usize) -> &str {
         if quote_depth != self.depth {
             self.prefix.clear();
-            let unit_len = self.quote_color.len() + "│\x1b[0m ".len();
+            let unit_len = self.quote_color.len() + "│".len() + self.reset.len() + 1;
             self.prefix.reserve(unit_len * quote_depth);
             for _ in 0..quote_depth {
                 self.prefix.push_str(self.quote_color);
-                self.prefix.push_str("│\x1b[0m ");
+                self.prefix.push('│');
+                self.prefix.push_str(self.reset);
+                self.prefix.push(' ');
             }
             self.depth = quote_depth;
         }
@@ -400,6 +425,7 @@ fn push_blockquote_lines_with_list(
 #[allow(clippy::too_many_arguments)]
 fn reapply_active_styles(
     out: &mut String,
+    theme: &Theme,
     active_heading_style: Option<&str>,
     in_table_head: bool,
     strong_depth: usize,
@@ -412,13 +438,13 @@ fn reapply_active_styles(
         out.push_str(h_style);
     }
     if in_table_head || strong_depth > 0 {
-        out.push_str("\x1b[1m");
+        out.push_str(theme.bold_open());
     }
     if italic_depth > 0 {
-        out.push_str("\x1b[3m");
+        out.push_str(theme.italic_open());
     }
     if strike_depth > 0 {
-        out.push_str("\x1b[9m");
+        out.push_str(theme.strike_open());
     }
     if let Some((ref outer_url, ref outer_style)) = link_style_stack.last() {
         if reopen_osc8 {
@@ -474,22 +500,23 @@ pub fn render_markdown(source: &str, theme: &Theme, width: usize) -> Vec<String>
     let mut strike_depth = 0usize;
     let mut active_heading_is_h1 = false;
 
+    let reset = theme.reset();
     let quote_color = if !theme.md_quote.is_empty() {
         &theme.md_quote
     } else {
-        "\x1b[2m"
+        theme.dim_open()
     };
     let border_color = if !theme.border_muted.is_empty() {
         &theme.border_muted
     } else {
-        "\x1b[2m"
+        theme.dim_open()
     };
     let code_color = if !theme.md_code.is_empty() {
         &theme.md_code
     } else {
         &theme.text
     };
-    let mut quote_cache = BlockquotePrefixCache::new(quote_color);
+    let mut quote_cache = BlockquotePrefixCache::new(quote_color, reset);
 
     let flush_current_line =
         |current: &mut String,
@@ -544,10 +571,10 @@ pub fn render_markdown(source: &str, theme: &Theme, width: usize) -> Vec<String>
                         if !theme.md_heading.is_empty() {
                             theme.md_heading.clone()
                         } else {
-                            "\x1b[1;36m".to_string()
+                            theme.heading_primary_fallback().to_string()
                         }
                     }
-                    _ => format!("\x1b[1m{}", theme.text),
+                    _ => format!("{}{}", theme.bold_open(), theme.text),
                 };
                 current_line.push_str(&heading_style);
                 current_line.push_str(prefix);
@@ -555,7 +582,7 @@ pub fn render_markdown(source: &str, theme: &Theme, width: usize) -> Vec<String>
             }
             Event::End(TagEnd::Heading(_)) => {
                 active_heading_style = None;
-                current_line.push_str("\x1b[0m");
+                current_line.push_str(reset);
                 flush_current_line(
                     &mut current_line,
                     &mut output_lines,
@@ -570,7 +597,7 @@ pub fn render_markdown(source: &str, theme: &Theme, width: usize) -> Vec<String>
                     let mut hline = String::with_capacity(border_color.len() + hline_w * 3 + 4);
                     hline.push_str(border_color);
                     hline.extend(std::iter::repeat_n('─', hline_w));
-                    hline.push_str("\x1b[0m");
+                    hline.push_str(reset);
                     push_blockquote_line_with_list(
                         &mut output_lines,
                         hline,
@@ -673,7 +700,7 @@ pub fn render_markdown(source: &str, theme: &Theme, width: usize) -> Vec<String>
                 if effective_w < 5 {
                     while let Some(line) = first_or_empty {
                         for wrapped in wrap_text_with_ansi(line, effective_w) {
-                            block_lines.push(format!("{code_color}{wrapped}\x1b[0m"));
+                            block_lines.push(format!("{code_color}{wrapped}{reset}"));
                         }
                         first_or_empty = raw_iter.next();
                     }
@@ -697,7 +724,8 @@ pub fn render_markdown(source: &str, theme: &Theme, width: usize) -> Vec<String>
                     top.push_str("┌─");
                     top.push_str(&lang_tag);
                     top.extend(std::iter::repeat_n('─', right_dashes));
-                    top.push_str("┐\x1b[0m");
+                    top.push('┐');
+                    top.push_str(reset);
                     block_lines.push(top);
 
                     while let Some(line) = first_or_empty {
@@ -708,13 +736,17 @@ pub fn render_markdown(source: &str, theme: &Theme, width: usize) -> Vec<String>
                                 border_color.len() * 2 + code_color.len() + line.len() + pad + 24,
                             );
                             row.push_str(border_color);
-                            row.push_str("│\x1b[0m ");
+                            row.push('│');
+                            row.push_str(reset);
+                            row.push(' ');
                             row.push_str(code_color);
                             row.push_str(line);
                             row.extend(std::iter::repeat_n(' ', pad));
-                            row.push_str("\x1b[0m ");
+                            row.push_str(reset);
+                            row.push(' ');
                             row.push_str(border_color);
-                            row.push_str("│\x1b[0m");
+                            row.push('│');
+                            row.push_str(reset);
                             block_lines.push(row);
                         } else {
                             let wrapped = wrap_text_with_ansi(line, inner_w);
@@ -722,7 +754,7 @@ pub fn render_markdown(source: &str, theme: &Theme, width: usize) -> Vec<String>
                                 let fitted =
                                     crate::ansi::truncate_to_width(&wline, inner_w, "", true);
                                 block_lines.push(format!(
-                                    "{border_color}│\x1b[0m {code_color}{fitted}\x1b[0m {border_color}│\x1b[0m"
+                                    "{border_color}│{reset} {code_color}{fitted}{reset} {border_color}│{reset}"
                                 ));
                             }
                         }
@@ -733,7 +765,8 @@ pub fn render_markdown(source: &str, theme: &Theme, width: usize) -> Vec<String>
                     bottom.push_str(border_color);
                     bottom.push('└');
                     bottom.extend(std::iter::repeat_n('─', middle_w));
-                    bottom.push_str("┘\x1b[0m");
+                    bottom.push('┘');
+                    bottom.push_str(reset);
                     block_lines.push(bottom);
                 }
 
@@ -779,12 +812,14 @@ pub fn render_markdown(source: &str, theme: &Theme, width: usize) -> Vec<String>
                     .as_ref()
                     .map_or(0, |(s, _)| visible_width(s));
                 let effective_w = width.saturating_sub(eff_depth * 2 + list_indent).max(1);
-                let table_lines = format_markdown_table(
+                let table_lines = format_markdown_table_with_styles(
                     &table_rows,
                     &table_alignments,
                     table_has_header,
                     effective_w,
                     border_color,
+                    reset,
+                    theme.bold_open(),
                 );
                 push_blockquote_lines_with_list(
                     &mut output_lines,
@@ -902,35 +937,35 @@ pub fn render_markdown(source: &str, theme: &Theme, width: usize) -> Vec<String>
                 } else {
                     (&theme.dim, "[ ]")
                 };
-                let _ = write!(current_line, "{color}{marker}\x1b[0m ");
+                let _ = write!(current_line, "{color}{marker}{reset} ");
             }
             Event::Start(Tag::Emphasis) => {
                 if italic_depth == 0 {
-                    current_line.push_str("\x1b[3m");
+                    current_line.push_str(theme.italic_open());
                 }
                 italic_depth += 1;
             }
             Event::End(TagEnd::Emphasis) => {
                 italic_depth = italic_depth.saturating_sub(1);
                 if italic_depth == 0 {
-                    current_line.push_str("\x1b[23m");
+                    current_line.push_str(theme.italic_close());
                 }
             }
             Event::Start(Tag::Strong) => {
                 if strong_depth == 0 {
-                    current_line.push_str("\x1b[1m");
+                    current_line.push_str(theme.bold_open());
                 }
                 strong_depth += 1;
             }
             Event::End(TagEnd::Strong) => {
                 strong_depth = strong_depth.saturating_sub(1);
                 if strong_depth == 0 {
-                    current_line.push_str("\x1b[22m");
+                    current_line.push_str(theme.bold_close());
                     if let Some(ref h_style) = active_heading_style {
                         current_line.push_str(h_style);
                     }
                     if in_table_head {
-                        current_line.push_str("\x1b[1m");
+                        current_line.push_str(theme.bold_open());
                     }
                     if let Some((_, ref link_style)) = link_style_stack.last() {
                         current_line.push_str(link_style);
@@ -939,23 +974,27 @@ pub fn render_markdown(source: &str, theme: &Theme, width: usize) -> Vec<String>
             }
             Event::Start(Tag::Strikethrough) => {
                 if strike_depth == 0 {
-                    current_line.push_str("\x1b[9m");
+                    current_line.push_str(theme.strike_open());
                 }
                 strike_depth += 1;
             }
             Event::End(TagEnd::Strikethrough) => {
                 strike_depth = strike_depth.saturating_sub(1);
                 if strike_depth == 0 {
-                    current_line.push_str("\x1b[29m");
+                    current_line.push_str(theme.strike_close());
                 }
             }
             Event::Start(Tag::Link { dest_url, .. }) => {
                 let link_style = if !theme.md_link.is_empty() {
                     &theme.md_link
                 } else {
-                    "\x1b[4;34m"
+                    theme.link_fallback()
                 };
-                let safe_url = sanitize_osc8_url(&dest_url);
+                let safe_url = if theme.color_profile == crate::ColorProfile::None {
+                    None
+                } else {
+                    sanitize_osc8_url(&dest_url)
+                };
                 if let Some(ref url) = safe_url {
                     let _ = write!(current_line, "\x1b]8;;{url}\x07{link_style}");
                 } else {
@@ -966,12 +1005,12 @@ pub fn render_markdown(source: &str, theme: &Theme, width: usize) -> Vec<String>
             Event::End(TagEnd::Link) => {
                 let popped = link_style_stack.pop();
                 if popped.as_ref().and_then(|(u, _)| u.as_ref()).is_some() {
-                    current_line.push_str("\x1b]8;;\x07\x1b[0m");
-                } else {
-                    current_line.push_str("\x1b[0m");
+                    current_line.push_str("\x1b]8;;\x07");
                 }
+                current_line.push_str(reset);
                 reapply_active_styles(
                     &mut current_line,
+                    theme,
                     active_heading_style.as_deref(),
                     in_table_head,
                     strong_depth,
@@ -985,9 +1024,13 @@ pub fn render_markdown(source: &str, theme: &Theme, width: usize) -> Vec<String>
                 let link_style = if !theme.md_link.is_empty() {
                     &theme.md_link
                 } else {
-                    "\x1b[4;34m"
+                    theme.link_fallback()
                 };
-                let safe_url = sanitize_osc8_url(&dest_url);
+                let safe_url = if theme.color_profile == crate::ColorProfile::None {
+                    None
+                } else {
+                    sanitize_osc8_url(&dest_url)
+                };
                 current_line.push_str("![");
                 if let Some(ref url) = safe_url {
                     let _ = write!(current_line, "\x1b]8;;{url}\x07{link_style}");
@@ -1005,12 +1048,12 @@ pub fn render_markdown(source: &str, theme: &Theme, width: usize) -> Vec<String>
                 }
                 let popped = link_style_stack.pop();
                 if popped.as_ref().and_then(|(u, _)| u.as_ref()).is_some() {
-                    current_line.push_str("\x1b]8;;\x07\x1b[0m");
-                } else {
-                    current_line.push_str("\x1b[0m");
+                    current_line.push_str("\x1b]8;;\x07");
                 }
+                current_line.push_str(reset);
                 reapply_active_styles(
                     &mut current_line,
+                    theme,
                     active_heading_style.as_deref(),
                     in_table_head,
                     strong_depth,
@@ -1028,11 +1071,12 @@ pub fn render_markdown(source: &str, theme: &Theme, width: usize) -> Vec<String>
                     let clean = sanitize_markdown_text(&text, false);
                     let _ = write!(
                         current_line,
-                        "{}{}{clean}\x1b[0m",
+                        "{}{}{clean}{reset}",
                         theme.surface_elevated, code_color
                     );
                     reapply_active_styles(
                         &mut current_line,
+                        theme,
                         active_heading_style.as_deref(),
                         in_table_head,
                         strong_depth,
@@ -1125,7 +1169,7 @@ pub fn render_markdown(source: &str, theme: &Theme, width: usize) -> Vec<String>
                 let mut rule = String::with_capacity(border_color.len() + rule_w * 3 + 4);
                 rule.push_str(border_color);
                 rule.extend(std::iter::repeat_n('─', rule_w));
-                rule.push_str("\x1b[0m");
+                rule.push_str(reset);
                 push_blockquote_line_with_list(
                     &mut output_lines,
                     rule,
@@ -1154,7 +1198,7 @@ pub fn render_markdown(source: &str, theme: &Theme, width: usize) -> Vec<String>
                     current_line.push_str("\x1b]8;;\x07");
                 }
                 if has_styles {
-                    current_line.push_str("\x1b[0m");
+                    current_line.push_str(reset);
                 }
                 flush_current_line(
                     &mut current_line,
@@ -1166,6 +1210,7 @@ pub fn render_markdown(source: &str, theme: &Theme, width: usize) -> Vec<String>
                 );
                 reapply_active_styles(
                     &mut current_line,
+                    theme,
                     active_heading_style.as_deref(),
                     in_table_head,
                     strong_depth,

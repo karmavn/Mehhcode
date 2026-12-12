@@ -3,6 +3,82 @@
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
+/// Terminal color capability level detected from environment or configured explicitly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ColorProfile {
+    /// Disable all ANSI SGR escape sequences (`NO_COLOR` / `TERM=dumb`).
+    None,
+    /// Basic 16-color ANSI palette.
+    Ansi16,
+    /// Extended 256-color xterm palette.
+    Ansi256,
+    /// 24-bit RGB truecolor palette.
+    #[default]
+    TrueColor,
+}
+
+impl ColorProfile {
+    /// Resolve color capability from explicit `NO_COLOR`, `TERM`, and `COLORTERM` values.
+    pub fn from_env_vars(
+        no_color: Option<&str>,
+        term: Option<&str>,
+        colorterm: Option<&str>,
+    ) -> Self {
+        if no_color.is_some_and(|v| !v.trim().is_empty()) {
+            return Self::None;
+        }
+        if let Some(t) = term {
+            let trimmed = t.trim();
+            if trimmed.eq_ignore_ascii_case("dumb") {
+                return Self::None;
+            }
+        }
+        if let Some(ct) = colorterm {
+            let lower = ct.to_ascii_lowercase();
+            if lower.contains("truecolor") || lower.contains("24bit") {
+                return Self::TrueColor;
+            }
+        }
+        if let Some(t) = term {
+            let lower = t.to_ascii_lowercase();
+            if lower.contains("truecolor") || lower.contains("24bit") || lower.contains("kitty") {
+                return Self::TrueColor;
+            }
+            if lower.contains("256color") {
+                return Self::Ansi256;
+            }
+            if !lower.trim().is_empty() {
+                return Self::Ansi16;
+            }
+        }
+        Self::TrueColor
+    }
+
+    /// Detect the current terminal color capability from process environment variables.
+    pub fn from_env() -> Self {
+        let no_color = std::env::var("NO_COLOR").ok();
+        let term = std::env::var("TERM").ok();
+        let colorterm = std::env::var("COLORTERM").ok();
+        let base = Self::from_env_vars(no_color.as_deref(), term.as_deref(), colorterm.as_deref());
+        if base == Self::None || base == Self::TrueColor {
+            return base;
+        }
+        if std::env::var_os("WT_SESSION").is_some_and(|v| !v.is_empty()) {
+            return Self::TrueColor;
+        }
+        if let Ok(prog) = std::env::var("TERM_PROGRAM") {
+            let lower = prog.to_ascii_lowercase();
+            if matches!(
+                lower.as_str(),
+                "iterm.app" | "wezterm" | "ghostty" | "vscode" | "alacritty"
+            ) {
+                return Self::TrueColor;
+            }
+        }
+        base
+    }
+}
+
 /// Theme color tokens and styling configuration for TUI components.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -39,6 +115,9 @@ pub struct Theme {
     pub md_code: String,
     pub md_quote: String,
     pub md_link: String,
+    /// Active terminal color capability governing emitted SGR escapes.
+    #[serde(skip)]
+    pub color_profile: ColorProfile,
 }
 
 impl Default for Theme {
@@ -143,6 +222,153 @@ fn resolve_color_value(val: &str, is_bg: bool) -> Option<String> {
     }
 }
 
+fn downsample_sgr_token(token: &str, profile: ColorProfile) -> String {
+    match profile {
+        ColorProfile::TrueColor => token.to_string(),
+        ColorProfile::None => String::new(),
+        ColorProfile::Ansi256 | ColorProfile::Ansi16 => {
+            if token.is_empty() {
+                return String::new();
+            }
+            let mut out = String::with_capacity(token.len());
+            let mut rest = token;
+            while let Some(esc_pos) = rest.find("\x1b[") {
+                out.push_str(&rest[..esc_pos]);
+                let after = &rest[esc_pos + 2..];
+                if let Some(m_pos) = after.find('m') {
+                    let params = &after[..m_pos];
+                    let converted = convert_sgr_params(params, profile);
+                    if !converted.is_empty() {
+                        out.push_str("\x1b[");
+                        out.push_str(&converted);
+                        out.push('m');
+                    }
+                    rest = &after[m_pos + 1..];
+                } else {
+                    out.push_str(&rest[esc_pos..]);
+                    rest = "";
+                    break;
+                }
+            }
+            out.push_str(rest);
+            out
+        }
+    }
+}
+
+fn convert_sgr_params(params: &str, profile: ColorProfile) -> String {
+    let parts: Vec<&str> = params.split(';').collect();
+    let mut out: Vec<String> = Vec::with_capacity(parts.len());
+    let mut i = 0;
+    while i < parts.len() {
+        let is_bg = match parts[i] {
+            "38" => Some(false),
+            "48" => Some(true),
+            _ => None,
+        };
+        if let Some(bg) = is_bg {
+            if parts.get(i + 1).copied() == Some("2") {
+                if let (Ok(r), Ok(g), Ok(b)) = (
+                    parts.get(i + 2).copied().unwrap_or("").parse::<u8>(),
+                    parts.get(i + 3).copied().unwrap_or("").parse::<u8>(),
+                    parts.get(i + 4).copied().unwrap_or("").parse::<u8>(),
+                ) {
+                    match profile {
+                        ColorProfile::Ansi256 => {
+                            let idx = rgb_to_ansi256(r, g, b);
+                            out.push(if bg { "48" } else { "38" }.to_string());
+                            out.push("5".to_string());
+                            out.push(idx.to_string());
+                        }
+                        ColorProfile::Ansi16 => {
+                            out.push(rgb_to_ansi16(r, g, b, bg).to_string());
+                        }
+                        ColorProfile::None | ColorProfile::TrueColor => {}
+                    }
+                    i += 5;
+                    continue;
+                }
+            }
+        }
+        out.push(parts[i].to_string());
+        i += 1;
+    }
+    out.join(";")
+}
+
+fn rgb_to_ansi256(r: u8, g: u8, b: u8) -> u8 {
+    const CUBE: [u8; 6] = [0, 95, 135, 175, 215, 255];
+    let nearest_cube_idx = |v: u8| -> usize {
+        CUBE.iter()
+            .enumerate()
+            .min_by_key(|(_, &c)| i32::from(c).abs_diff(i32::from(v)))
+            .map_or(0, |(idx, _)| idx)
+    };
+    let ri = nearest_cube_idx(r);
+    let gi = nearest_cube_idx(g);
+    let bi = nearest_cube_idx(b);
+    let cr = CUBE[ri];
+    let cg = CUBE[gi];
+    let cb = CUBE[bi];
+    let cube_dist = (i32::from(r) - i32::from(cr)).pow(2)
+        + (i32::from(g) - i32::from(cg)).pow(2)
+        + (i32::from(b) - i32::from(cb)).pow(2);
+
+    let avg = ((u16::from(r) + u16::from(g) + u16::from(b)) / 3) as u8;
+    let gray_idx = if avg < 8 {
+        0
+    } else if avg > 238 {
+        23
+    } else {
+        (avg - 8) / 10
+    };
+    let gv = 8 + gray_idx * 10;
+    let gray_dist = (i32::from(r) - i32::from(gv)).pow(2)
+        + (i32::from(g) - i32::from(gv)).pow(2)
+        + (i32::from(b) - i32::from(gv)).pow(2);
+
+    if gray_dist < cube_dist {
+        232 + gray_idx
+    } else {
+        (16 + 36 * ri + 6 * gi + bi) as u8
+    }
+}
+
+fn rgb_to_ansi16(r: u8, g: u8, b: u8, is_bg: bool) -> u8 {
+    const PALETTE: [(u8, u8, u8); 16] = [
+        (0, 0, 0),
+        (128, 0, 0),
+        (0, 128, 0),
+        (128, 128, 0),
+        (0, 0, 128),
+        (128, 0, 128),
+        (0, 128, 128),
+        (192, 192, 192),
+        (128, 128, 128),
+        (255, 0, 0),
+        (0, 255, 0),
+        (255, 255, 0),
+        (0, 0, 255),
+        (255, 0, 255),
+        (0, 255, 255),
+        (255, 255, 255),
+    ];
+    let best = PALETTE
+        .iter()
+        .enumerate()
+        .min_by_key(|(_, &(pr, pg, pb))| {
+            (i32::from(r) - i32::from(pr)).pow(2)
+                + (i32::from(g) - i32::from(pg)).pow(2)
+                + (i32::from(b) - i32::from(pb)).pow(2)
+        })
+        .map_or(7, |(idx, _)| idx as u8);
+    if best < 8 {
+        (if is_bg { 40 } else { 30 }) + best
+    } else {
+        (if is_bg { 100 } else { 90 }) + (best - 8)
+    }
+}
+
 impl Theme {
     /// Built-in dark theme: low-saturation truecolor palette with a warm accent.
     /// Each token is a complete SGR prefix so components never hardcode colors.
@@ -173,6 +399,7 @@ impl Theme {
             md_code: "\x1b[38;2;167;178;181m".to_string(),
             md_quote: "\x1b[38;2;113;113;122m".to_string(),
             md_link: "\x1b[4;38;2;122;162;247m".to_string(),
+            color_profile: ColorProfile::TrueColor,
         }
     }
 
@@ -190,7 +417,7 @@ impl Theme {
             muted: "\x1b[38;2;113;113;122m".to_string(),
             dim: "\x1b[38;2;100;100;110m".to_string(),
             text: "\x1b[38;2;24;24;27m".to_string(),
-            thinking_text: "\x1b[3;38;2;113;113;122m".to_string(),
+            thinking_text: "\x1b[3;38;2;82;82;91m".to_string(),
             user_prefix: "\x1b[1;38;2;180;83;9m".to_string(),
             user_bg: "\x1b[48;2;244;244;245m".to_string(),
             surface_elevated: "\x1b[48;2;244;244;245m".to_string(),
@@ -204,6 +431,7 @@ impl Theme {
             md_code: "\x1b[38;2;63;63;70m".to_string(),
             md_quote: "\x1b[38;2;113;113;122m".to_string(),
             md_link: "\x1b[4;38;2;29;78;216m".to_string(),
+            color_profile: ColorProfile::TrueColor,
         }
     }
 
@@ -285,12 +513,128 @@ impl Theme {
     /// Load a theme by name: checks `~/.mehh/agent/themes/<name>.json` (or a direct path),
     /// supporting `#rrggbb` hex colors converted to `\x1b[38;2;r;g;bm` or valid SGR escapes,
     /// falling back to `Theme::from_name(...)` / `Theme::dark()`.
+    /// Honors `NO_COLOR` and `TERM=dumb` automatically by downgrading to `ColorProfile::None`.
     pub fn load(name: Option<&str>) -> Self {
-        let name_str = match name {
-            Some(n) if !n.trim().is_empty() => n.trim(),
-            _ => return Self::dark(),
+        let base = match name {
+            Some(n) if !n.trim().is_empty() => {
+                let n = n.trim();
+                Self::try_load(n).unwrap_or_else(|_| Self::from_name(n))
+            }
+            _ => Self::dark(),
         };
-        Self::try_load(name_str).unwrap_or_else(|_| Self::from_name(name_str))
+        if ColorProfile::from_env() == ColorProfile::None {
+            base.with_color_profile(ColorProfile::None)
+        } else {
+            base
+        }
+    }
+
+    /// Load a theme configured for the active terminal environment (`ColorProfile::from_env()`).
+    pub fn load_for_terminal(name: Option<&str>) -> Self {
+        Self::load(name).with_color_profile(ColorProfile::from_env())
+    }
+
+    /// Return a copy of this theme adapted to `profile` (downsampling RGB SGR sequences or
+    /// stripping all SGR tokens when `ColorProfile::None`).
+    pub fn with_color_profile(mut self, profile: ColorProfile) -> Self {
+        self.color_profile = profile;
+        if profile == ColorProfile::TrueColor {
+            return self;
+        }
+        let tokens = [
+            &mut self.accent,
+            &mut self.border,
+            &mut self.border_accent,
+            &mut self.border_muted,
+            &mut self.success,
+            &mut self.error,
+            &mut self.warning,
+            &mut self.muted,
+            &mut self.dim,
+            &mut self.text,
+            &mut self.thinking_text,
+            &mut self.user_prefix,
+            &mut self.user_bg,
+            &mut self.surface_elevated,
+            &mut self.diff_add_bg,
+            &mut self.diff_del_bg,
+            &mut self.tool_pending,
+            &mut self.tool_success,
+            &mut self.tool_error,
+            &mut self.selected_bg,
+            &mut self.md_heading,
+            &mut self.md_code,
+            &mut self.md_quote,
+            &mut self.md_link,
+        ];
+        for tok in tokens {
+            *tok = downsample_sgr_token(tok, profile);
+        }
+        self
+    }
+
+    /// SGR reset sequence for the active color profile (`""` when `ColorProfile::None`).
+    pub fn reset(&self) -> &'static str {
+        self.sgr("\x1b[0m")
+    }
+
+    /// SGR bold enable sequence (`""` when `ColorProfile::None`).
+    pub fn bold_open(&self) -> &'static str {
+        self.sgr("\x1b[1m")
+    }
+
+    /// SGR bold reset sequence (`""` when `ColorProfile::None`).
+    pub fn bold_close(&self) -> &'static str {
+        self.sgr("\x1b[22m")
+    }
+
+    /// SGR dim enable sequence (`""` when `ColorProfile::None`).
+    pub fn dim_open(&self) -> &'static str {
+        self.sgr("\x1b[2m")
+    }
+
+    /// SGR italic enable sequence (`""` when `ColorProfile::None`).
+    pub fn italic_open(&self) -> &'static str {
+        self.sgr("\x1b[3m")
+    }
+
+    /// SGR italic reset sequence (`""` when `ColorProfile::None`).
+    pub fn italic_close(&self) -> &'static str {
+        self.sgr("\x1b[23m")
+    }
+
+    /// SGR underline enable sequence (`""` when `ColorProfile::None`).
+    pub fn underline_open(&self) -> &'static str {
+        self.sgr("\x1b[4m")
+    }
+
+    /// SGR strikethrough enable sequence (`""` when `ColorProfile::None`).
+    pub fn strike_open(&self) -> &'static str {
+        self.sgr("\x1b[9m")
+    }
+
+    /// SGR strikethrough reset sequence (`""` when `ColorProfile::None`).
+    pub fn strike_close(&self) -> &'static str {
+        self.sgr("\x1b[29m")
+    }
+
+    /// Fallback heading SGR when `md_heading` is unset (`""` when `ColorProfile::None`).
+    pub fn heading_primary_fallback(&self) -> &'static str {
+        self.sgr("\x1b[1;36m")
+    }
+
+    /// Fallback link SGR when `md_link` is unset (`""` when `ColorProfile::None`).
+    pub fn link_fallback(&self) -> &'static str {
+        self.sgr("\x1b[4;34m")
+    }
+
+    /// Return `code` if color/SGR output is enabled, or `""` under `ColorProfile::None`.
+    pub fn sgr(&self, code: &'static str) -> &'static str {
+        if self.color_profile == ColorProfile::None {
+            ""
+        } else {
+            code
+        }
     }
 
     #[cfg(test)]
@@ -670,6 +1014,79 @@ mod tests {
         assert_eq!(
             Theme::theme_file_path_for_os("custom", true, None, Some(OsStr::new(""))),
             None
+        );
+    }
+
+    #[test]
+    fn color_profile_respects_no_color_and_term_dumb() {
+        assert_eq!(
+            ColorProfile::from_env_vars(Some("1"), Some("xterm-256color"), Some("truecolor")),
+            ColorProfile::None
+        );
+        // Empty NO_COLOR= does NOT disable colors per no-color.org.
+        assert_eq!(
+            ColorProfile::from_env_vars(Some(""), Some("xterm-256color"), Some("truecolor")),
+            ColorProfile::TrueColor
+        );
+        assert_eq!(
+            ColorProfile::from_env_vars(None, Some("dumb"), Some("truecolor")),
+            ColorProfile::None
+        );
+        assert_eq!(
+            ColorProfile::from_env_vars(None, Some("xterm-256color"), None),
+            ColorProfile::Ansi256
+        );
+        assert_eq!(
+            ColorProfile::from_env_vars(None, Some("vt100"), None),
+            ColorProfile::Ansi16
+        );
+    }
+
+    #[test]
+    fn theme_with_color_profile_none_emits_zero_sgr_across_select_list_and_markdown() {
+        let plain_theme = Theme::dark().with_color_profile(ColorProfile::None);
+        assert_eq!(plain_theme.color_profile, ColorProfile::None);
+        assert_eq!(plain_theme.reset(), "");
+        assert_eq!(plain_theme.bold_open(), "");
+
+        let md = crate::render_markdown(
+            "# Title\n\n- **bold** _italic_ ~~strike~~ `code` [link](https://example.com)\n\n> quote\n\n| a | b |\n| - | - |\n| 1 | 2 |\n",
+            &plain_theme,
+            60,
+        );
+        for line in &md {
+            assert!(
+                !line.contains("\x1b["),
+                "NO_COLOR markdown leaked SGR escape: {line:?}"
+            );
+        }
+
+        let list = crate::SelectList::new(
+            vec![crate::SelectItem::new("a", "Alpha").with_description("First")],
+            5,
+        );
+        let list_lines = list.render_with_filtered(40, &plain_theme, 5, &[0]).0;
+        for line in &list_lines {
+            assert!(
+                !line.contains("\x1b["),
+                "NO_COLOR SelectList leaked SGR escape: {line:?}"
+            );
+            assert_eq!(crate::visible_width(line), 40);
+        }
+
+        let ansi256 = Theme::dark().with_color_profile(ColorProfile::Ansi256);
+        assert!(ansi256.accent.contains("38;5;"), "{}", ansi256.accent);
+        let ansi16 = Theme::dark().with_color_profile(ColorProfile::Ansi16);
+        assert!(!ansi16.accent.contains("38;2;"), "{}", ansi16.accent);
+        assert!(!ansi16.accent.contains("38;5;"), "{}", ansi16.accent);
+    }
+
+    #[test]
+    fn light_theme_thinking_text_differs_from_dark_mode_for_bright_terminal_contrast() {
+        assert_ne!(
+            Theme::light().thinking_text,
+            Theme::dark().thinking_text,
+            "light theme thinking_text must not reuse dark mode RGB"
         );
     }
 }
