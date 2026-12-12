@@ -4,7 +4,101 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 use uuid::Uuid;
+
+static SESSION_LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+const MAX_SESSION_LOCKS: usize = 128;
+
+fn session_lock_mutex(path: &Path) -> Arc<Mutex<()>> {
+    let locks = SESSION_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = mehh_ai::normalize_lock_path(path);
+    let mut guard = locks
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if guard.len() >= MAX_SESSION_LOCKS && !guard.contains_key(&key) {
+        guard.retain(|_, lock| Arc::strong_count(lock) > 1);
+    }
+    guard
+        .entry(key)
+        .or_insert_with(|| Arc::new(Mutex::new(())))
+        .clone()
+}
+
+fn with_session_file_lock<T>(path: &Path, f: impl FnOnce() -> Result<T>) -> Result<T> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(parent)
+                .with_context(|| {
+                    format!("Failed to create session directory for '{}'", path.display())
+                })?;
+        }
+        #[cfg(not(unix))]
+        std::fs::create_dir_all(parent).with_context(|| {
+            format!("Failed to create session directory for '{}'", path.display())
+        })?;
+    }
+    let mut lock_os = path.as_os_str().to_os_string();
+    lock_os.push(".lock");
+    let lock_path = PathBuf::from(lock_os);
+
+    let mutex = session_lock_mutex(&lock_path);
+    let _in_proc_guard = mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+    let mut opts = OpenOptions::new();
+    opts.create(true).read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let lock_file = opts
+        .open(&lock_path)
+        .with_context(|| format!("Failed to open session lock file '{}'", lock_path.display()))?;
+    lock_file
+        .lock()
+        .with_context(|| format!("Failed to acquire lock on '{}'", lock_path.display()))?;
+
+    let result = f();
+    let _ = lock_file.unlock();
+    result
+}
+
+/// Prepared batch of session entries ready for blocking disk persistence and commit.
+pub(crate) struct PreparedSessionAppend {
+    entries: Vec<SessionEntry>,
+    disk_plan: Option<SessionDiskWritePlan>,
+}
+
+impl PreparedSessionAppend {
+    pub(crate) fn entries_is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub(crate) fn has_disk_plan(&self) -> bool {
+        self.disk_plan.is_some()
+    }
+
+    pub(crate) fn is_append_disk_plan(&self) -> bool {
+        self.disk_plan
+            .as_ref()
+            .is_some_and(|plan| plan.header_persisted)
+    }
+}
+
+struct SessionDiskWritePlan {
+    path: PathBuf,
+    header: SessionHeader,
+    header_persisted: bool,
+    needs_leading_newline: bool,
+}
 
 use mehh_ai::Message;
 
@@ -434,6 +528,7 @@ impl SessionManager {
             by_id,
             leaf_id,
             file_path: Some(file_path),
+            header_persisted: true,
             needs_leading_newline,
             skipped_entries,
         })
@@ -469,9 +564,32 @@ impl SessionManager {
             by_id: HashMap::new(),
             leaf_id: None,
             file_path: Some(file_path),
+            header_persisted: true,
             needs_leading_newline: false,
             skipped_entries: 0,
         })
+    }
+
+    fn init_lazy_with_id(file_path: PathBuf, cwd_buf: &Path, id: String) -> Self {
+        let header = SessionHeader {
+            kind: "session".to_string(),
+            version: 3,
+            id,
+            timestamp: now_iso8601(),
+            cwd: cwd_buf.to_string_lossy().to_string(),
+            parent_session: None,
+        };
+
+        Self {
+            header,
+            entries: Vec::new(),
+            by_id: HashMap::new(),
+            leaf_id: None,
+            file_path: Some(file_path),
+            header_persisted: false,
+            needs_leading_newline: false,
+            skipped_entries: 0,
+        }
     }
 
     /// Creates a new session file on disk with an explicit session ID in its header.
@@ -484,6 +602,7 @@ impl SessionManager {
     }
 
     /// Creates a new unique session file under `dir` using a timestamp + UUIDv7 filename.
+    /// Disk creation is deferred until the first entry, session name, or branch is persisted.
     pub fn create_file_in_dir(
         dir: impl Into<PathBuf>,
         cwd: impl Into<PathBuf>,
@@ -492,7 +611,7 @@ impl SessionManager {
         let ts = now_iso8601().replace(':', "-");
         let id = Uuid::now_v7().to_string();
         let path = dir_buf.join(format!("{ts}_{id}.jsonl"));
-        Self::init_file_with_id(path, &cwd.into(), id)
+        Ok(Self::init_lazy_with_id(path, &cwd.into(), id))
     }
 
     /// Opens or initializes a session file on disk.
@@ -521,55 +640,12 @@ impl SessionManager {
 
     /// Appends a generic entry to the session tree under the current `leaf_id`.
     pub fn append_entry(&mut self, kind: SessionEntryKind) -> Result<String> {
-        let id = Uuid::now_v7().to_string();
-        if self.by_id.contains_key(&id) {
-            anyhow::bail!("Duplicate session entry ID: {id}");
-        }
-        let parent_id = self.leaf_id.clone();
-        let timestamp = now_iso8601();
-        let entry = SessionEntry {
-            id: id.clone(),
-            parent_id,
-            timestamp,
-            kind,
-        };
-
-        if let Some(path) = &self.file_path {
-            let prepend_nl = self.needs_leading_newline;
-            self.needs_leading_newline = true;
-            let mut opts = OpenOptions::new();
-            opts.create(true).append(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                opts.mode(0o600);
-            }
-            let file = opts
-                .open(path)
-                .with_context(|| format!("Failed to append to session file: {}", path.display()))?;
-            let mut writer = std::io::BufWriter::new(file);
-            if prepend_nl {
-                writer.write_all(b"\n")?;
-            }
-            serde_json::to_writer(&mut writer, &entry)?;
-            writer.write_all(b"\n")?;
-            writer.flush()?;
-            // A flush only reaches the OS page cache; a crash could still lose
-            // the last entry. Force it to stable storage before updating memory.
-            writer.get_ref().sync_all()?;
-            self.needs_leading_newline = false;
-        }
-
-        let idx = self.entries.len();
-        self.by_id.insert(id.clone(), idx);
-        self.entries.push(entry);
-        self.leaf_id = Some(id.clone());
-
-        Ok(id)
+        let mut ids = self.append_entries(std::iter::once(kind))?;
+        ids.pop()
+            .ok_or_else(|| anyhow!("append_entries unexpectedly returned zero IDs"))
     }
 
-    /// Appends multiple entries to the session tree in a single buffered write and `sync_all`.
-    pub fn append_entries<I>(&mut self, kinds: I) -> Result<Vec<String>>
+    pub(crate) fn prepare_append_entries<I>(&self, kinds: I) -> Result<PreparedSessionAppend>
     where
         I: IntoIterator<Item = SessionEntryKind>,
     {
@@ -592,13 +668,42 @@ impl SessionManager {
             prepared.push(entry);
         }
 
-        if prepared.is_empty() {
-            return Ok(Vec::new());
-        }
+        let disk_plan = if prepared.is_empty() {
+            None
+        } else {
+            self.file_path.as_ref().map(|path| SessionDiskWritePlan {
+                path: path.clone(),
+                header: self.header.clone(),
+                header_persisted: self.header_persisted,
+                needs_leading_newline: self.needs_leading_newline,
+            })
+        };
 
-        if let Some(path) = &self.file_path {
-            let prepend_nl = self.needs_leading_newline;
-            self.needs_leading_newline = true;
+        Ok(PreparedSessionAppend {
+            entries: prepared,
+            disk_plan,
+        })
+    }
+
+    pub(crate) fn write_prepared_append_blocking(prepared: &PreparedSessionAppend) -> Result<bool> {
+        let Some(plan) = &prepared.disk_plan else {
+            return Ok(false);
+        };
+        with_session_file_lock(&plan.path, || {
+            if !plan.header_persisted {
+                let mut buf = Vec::with_capacity(
+                    prepared.entries.len().saturating_mul(256).saturating_add(256),
+                );
+                serde_json::to_writer(&mut buf, &plan.header)?;
+                buf.push(b'\n');
+                for entry in &prepared.entries {
+                    serde_json::to_writer(&mut buf, entry)?;
+                    buf.push(b'\n');
+                }
+                crate::settings::write_file_atomic(&plan.path, &buf, true)?;
+                return Ok(true);
+            }
+
             let mut opts = OpenOptions::new();
             opts.create(true).append(true);
             #[cfg(unix)]
@@ -606,63 +711,143 @@ impl SessionManager {
                 use std::os::unix::fs::OpenOptionsExt;
                 opts.mode(0o600);
             }
-            let file = opts
-                .open(path)
-                .with_context(|| format!("Failed to append to session file: {}", path.display()))?;
+            let file = opts.open(&plan.path).with_context(|| {
+                format!("Failed to append to session file: {}", plan.path.display())
+            })?;
             let mut writer = std::io::BufWriter::new(file);
-            if prepend_nl {
+            if plan.needs_leading_newline {
                 writer.write_all(b"\n")?;
             }
-            for entry in &prepared {
+            for entry in &prepared.entries {
                 serde_json::to_writer(&mut writer, entry)?;
                 writer.write_all(b"\n")?;
             }
             writer.flush()?;
+            // A flush only reaches the OS page cache; a crash could still lose
+            // the last entry. Force it to stable storage before updating memory.
             writer.get_ref().sync_all()?;
+            Ok(true)
+        })
+    }
+
+    pub(crate) fn mark_needs_leading_newline(&mut self) {
+        self.needs_leading_newline = true;
+    }
+
+    pub(crate) fn commit_prepared_append(
+        &mut self,
+        prepared: PreparedSessionAppend,
+        wrote_to_disk: bool,
+    ) -> Vec<String> {
+        if wrote_to_disk {
+            self.header_persisted = true;
             self.needs_leading_newline = false;
         }
-
-        let mut ids = Vec::with_capacity(prepared.len());
-        for entry in prepared {
+        let mut ids = Vec::with_capacity(prepared.entries.len());
+        for entry in prepared.entries {
             let idx = self.entries.len();
             ids.push(entry.id.clone());
             self.by_id.insert(entry.id.clone(), idx);
             self.leaf_id = Some(entry.id.clone());
             self.entries.push(entry);
         }
+        ids
+    }
 
-        Ok(ids)
+    pub(crate) async fn execute_prepared_append_async(
+        &mut self,
+        prepared: PreparedSessionAppend,
+    ) -> Result<Vec<String>> {
+        if prepared.entries.is_empty() {
+            return Ok(Vec::new());
+        }
+        let wrote_to_disk = if prepared.has_disk_plan() {
+            if prepared.is_append_disk_plan() {
+                self.mark_needs_leading_newline();
+            }
+            let (res, prepared_back) = tokio::task::spawn_blocking(move || {
+                let res = Self::write_prepared_append_blocking(&prepared);
+                (res, prepared)
+            })
+            .await
+            .map_err(|e| anyhow!("Session persistence task panicked: {e}"))?;
+            let wrote = res?;
+            return Ok(self.commit_prepared_append(prepared_back, wrote));
+        } else {
+            false
+        };
+        Ok(self.commit_prepared_append(prepared, wrote_to_disk))
+    }
+
+    /// Appends multiple entries to the session tree in a single buffered write and `sync_all`.
+    pub fn append_entries<I>(&mut self, kinds: I) -> Result<Vec<String>>
+    where
+        I: IntoIterator<Item = SessionEntryKind>,
+    {
+        let prepared = self.prepare_append_entries(kinds)?;
+        if prepared.entries.is_empty() {
+            return Ok(Vec::new());
+        }
+        if prepared.is_append_disk_plan() {
+            self.mark_needs_leading_newline();
+        }
+        let wrote_to_disk = Self::write_prepared_append_blocking(&prepared)?;
+        Ok(self.commit_prepared_append(prepared, wrote_to_disk))
     }
 
     /// Branches conversation from the specified entry ID and persists active branch selection.
     pub fn branch_from(&mut self, entry_id: &str) -> Result<()> {
         if self.by_id.contains_key(entry_id) {
-            if let Some(path) = &self.file_path {
+            if let Some(path) = self.file_path.clone() {
+                let header_persisted = self.header_persisted;
                 let prepend_nl = self.needs_leading_newline;
-                self.needs_leading_newline = true;
-                let mut opts = OpenOptions::new();
-                opts.create(true).append(true);
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::OpenOptionsExt;
-                    opts.mode(0o600);
+                if header_persisted {
+                    // Preserve partial-write recovery if the append fails before completion.
+                    self.needs_leading_newline = true;
                 }
-                let file = opts
-                    .open(path)
-                    .with_context(|| {
+                let header = &self.header;
+                let entries = &self.entries;
+                with_session_file_lock(&path, || {
+                    if !header_persisted {
+                        let mut buf = Vec::with_capacity(
+                            entries.len().saturating_mul(256).saturating_add(512),
+                        );
+                        serde_json::to_writer(&mut buf, header)?;
+                        buf.push(b'\n');
+                        for entry in entries {
+                            serde_json::to_writer(&mut buf, entry)?;
+                            buf.push(b'\n');
+                        }
+                        serde_json::to_writer(&mut buf, &PersistedBranchSelection::new(entry_id))?;
+                        buf.push(b'\n');
+                        crate::settings::write_file_atomic(&path, &buf, true)?;
+                        return Ok(());
+                    }
+
+                    let mut opts = OpenOptions::new();
+                    opts.create(true).append(true);
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::OpenOptionsExt;
+                        opts.mode(0o600);
+                    }
+                    let file = opts.open(&path).with_context(|| {
                         format!(
                             "Failed to persist branch selection to session file: {}",
                             path.display()
                         )
                     })?;
-                let mut writer = std::io::BufWriter::new(file);
-                if prepend_nl {
+                    let mut writer = std::io::BufWriter::new(file);
+                    if prepend_nl {
+                        writer.write_all(b"\n")?;
+                    }
+                    serde_json::to_writer(&mut writer, &PersistedBranchSelection::new(entry_id))?;
                     writer.write_all(b"\n")?;
-                }
-                serde_json::to_writer(&mut writer, &PersistedBranchSelection::new(entry_id))?;
-                writer.write_all(b"\n")?;
-                writer.flush()?;
-                writer.get_ref().sync_all()?;
+                    writer.flush()?;
+                    writer.get_ref().sync_all()?;
+                    Ok(())
+                })?;
+                self.header_persisted = true;
                 self.needs_leading_newline = false;
             }
             // Only after the selection is durable may memory follow the disk.
@@ -700,10 +885,14 @@ impl SessionManager {
     }
 
     /// Creates a default file-backed session manager for the given working directory.
+    /// Disk creation is deferred until the first entry, session name, or branch is persisted.
     pub fn create_default_file(cwd: impl Into<PathBuf>) -> Result<Self> {
         let cwd_buf = cwd.into();
-        let path = default_session_path(&cwd_buf)?;
-        Self::open_file(path, cwd_buf)
+        let dir = session_dir_for_cwd(&cwd_buf)?;
+        let ts = now_iso8601().replace(':', "-");
+        let id = Uuid::now_v7().to_string();
+        let path = dir.join(format!("{ts}_{id}.jsonl"));
+        Ok(Self::init_lazy_with_id(path, &cwd_buf, id))
     }
 
     /// Resets the session to a fresh session, creating a new file in the same directory if file-backed.
@@ -733,6 +922,9 @@ impl SessionManager {
                 })?;
 
             self.file_path = Some(new_path);
+            self.header_persisted = true;
+        } else {
+            self.header_persisted = false;
         }
 
         // Only discard the old session once its replacement is on disk. A
@@ -773,7 +965,13 @@ impl SessionManager {
         let new_id = Uuid::now_v7().to_string();
         let timestamp = now_iso8601();
         let new_session_path = self.derive_child_session_path(&new_id, &timestamp);
-        let parent_session = self.file_path.as_ref().map(|p| p.display().to_string());
+        let parent_session = if self.header_persisted {
+            self.file_path.as_ref().map(|p| p.display().to_string())
+        } else {
+            None
+        };
+        let should_persist_fork =
+            new_session_path.is_some() && (self.header_persisted || !path_indices.is_empty());
         let new_header = SessionHeader {
             kind: "session".to_string(),
             version: 3,
@@ -784,7 +982,7 @@ impl SessionManager {
         };
 
         let mut content = Vec::with_capacity(path_indices.len().saturating_mul(256).saturating_add(256));
-        if new_session_path.is_some() {
+        if should_persist_fork {
             serde_json::to_writer(&mut content, &new_header)?;
             content.push(b'\n');
         }
@@ -794,17 +992,19 @@ impl SessionManager {
 
         for &idx in &path_indices {
             let entry = self.entries[idx].clone();
-            if new_session_path.is_some() {
+            if should_persist_fork {
                 serde_json::to_writer(&mut content, &entry)?;
                 content.push(b'\n');
             }
             by_id.insert(entry.id.clone(), entries.len());
             entries.push(entry);
         }
-        if let Some(ref dest_path) = new_session_path {
-            crate::settings::write_file_atomic(dest_path, &content, true).with_context(|| {
-                format!("Failed to create forked session file: {}", dest_path.display())
-            })?;
+        if should_persist_fork {
+            if let Some(ref dest_path) = new_session_path {
+                crate::settings::write_file_atomic(dest_path, &content, true).with_context(|| {
+                    format!("Failed to create forked session file: {}", dest_path.display())
+                })?;
+            }
         }
 
         let leaf_id = target.map(str::to_string);
@@ -814,6 +1014,7 @@ impl SessionManager {
             by_id,
             leaf_id,
             file_path: new_session_path,
+            header_persisted: should_persist_fork,
             needs_leading_newline: false,
             skipped_entries: 0,
         })
@@ -860,12 +1061,14 @@ impl SessionManager {
         }
 
         let leaf_id = self.leaf_id.clone();
+        let persisted = new_session_path.is_some();
         Ok(SessionManager {
             header: new_header,
             entries,
             by_id,
             leaf_id,
             file_path: new_session_path,
+            header_persisted: persisted,
             needs_leading_newline: false,
             skipped_entries: 0,
         })

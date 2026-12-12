@@ -34,6 +34,8 @@ pub struct SessionManager {
     by_id: HashMap<String, usize>,
     leaf_id: Option<String>,
     file_path: Option<PathBuf>,
+    /// True once the header line has been materialized on disk for file-backed sessions.
+    header_persisted: bool,
     /// True only if the existing on-disk file lacked a trailing `\n` at load time.
     needs_leading_newline: bool,
     /// Malformed lines encountered while loading; surfaced via `skipped_entries()`.
@@ -60,6 +62,7 @@ impl SessionManager {
             by_id: HashMap::new(),
             leaf_id: None,
             file_path: None,
+            header_persisted: false,
             needs_leading_newline: false,
             skipped_entries: 0,
         }

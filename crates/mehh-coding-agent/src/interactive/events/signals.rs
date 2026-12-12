@@ -874,7 +874,10 @@ pub(in crate::interactive) async fn handle_agent_signal_async(
                 session.set_worker_api_key_for_provider(&worker_provider, worker_key);
             }
             if let Some((summary, first_kept_id, tokens_before)) = compaction {
-                match session.apply_prepared_compaction(summary, first_kept_id, tokens_before) {
+                match session
+                    .apply_prepared_compaction_async(summary, first_kept_id, tokens_before)
+                    .await
+                {
                     Ok(warn) => {
                         state.invalidate_context_tokens();
                         if let Some(w) = warn {
@@ -957,7 +960,7 @@ pub(in crate::interactive) async fn handle_agent_signal_async(
                     // Persist completed prefix BEFORE preparing compaction so prior turns
                     // and current-turn tool results/steering are visible to compaction.
                     let prefix = &messages[..messages.len() - 1];
-                    match session.finish_prompt(prefix) {
+                    match session.finish_prompt_async(prefix).await {
                         Ok(()) => {
                             state.invalidate_context_tokens();
                             if let Some(prep) = session.prepare_overflow_compaction() {
@@ -1039,11 +1042,14 @@ pub(in crate::interactive) async fn handle_agent_signal_async(
                     if let (Ok(summary), Some((first_kept_id, tokens_before))) =
                         (result.as_ref(), prep)
                     {
-                        match session.apply_prepared_compaction(
-                            summary.clone(),
-                            first_kept_id,
-                            tokens_before,
-                        ) {
+                        match session
+                            .apply_prepared_compaction_async(
+                                summary.clone(),
+                                first_kept_id,
+                                tokens_before,
+                            )
+                            .await
+                        {
                             Ok(warn) => {
                                 let _ = session.truncate_oversized_kept_tool_results();
                                 state.invalidate_context_tokens();
@@ -1083,11 +1089,14 @@ pub(in crate::interactive) async fn handle_agent_signal_async(
                         Some((retry_text, retry_blocks)),
                     ) = (result.as_ref(), prep, retry_content)
                     {
-                        match session.apply_prepared_compaction(
-                            summary.clone(),
-                            first_kept_id,
-                            tokens_before,
-                        ) {
+                        match session
+                            .apply_prepared_compaction_async(
+                                summary.clone(),
+                                first_kept_id,
+                                tokens_before,
+                            )
+                            .await
+                        {
                             Ok(warn) => {
                                 let _ = session.truncate_oversized_kept_tool_results();
                                 state.invalidate_context_tokens();
@@ -1157,11 +1166,14 @@ pub(in crate::interactive) async fn handle_agent_signal_async(
             } else {
                 match result {
                     Ok(summary) => {
-                        match session.apply_prepared_compaction(
-                            summary.clone(),
-                            first_kept_id,
-                            tokens_before,
-                        ) {
+                        match session
+                            .apply_prepared_compaction_async(
+                                summary.clone(),
+                                first_kept_id,
+                                tokens_before,
+                            )
+                            .await
+                        {
                             Ok(warn) => {
                                 state.invalidate_context_tokens();
                                 if let Some(w) = warn {

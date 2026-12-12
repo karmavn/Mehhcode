@@ -747,6 +747,23 @@ impl AgentSession {
         Ok(())
     }
 
+    /// Async variant of [`Self::finish_prompt`] that runs blocking disk I/O + `sync_all`
+    /// inside `tokio::task::spawn_blocking`.
+    pub async fn finish_prompt_async(&mut self, new_messages: &[Message]) -> Result<()> {
+        *mehh_ai::lock_recover(&self.active_cancel) = None;
+        let prepared = self.session.prepare_append_entries(
+            new_messages
+                .iter()
+                .cloned()
+                .map(|message| crate::session::SessionEntryKind::Message { message }),
+        )?;
+        if prepared.entries_is_empty() {
+            return Ok(());
+        }
+        let _ = self.session.execute_prepared_append_async(prepared).await?;
+        Ok(())
+    }
+
     fn persist_working_checklist_after_compaction_with_block(&mut self, block: &str) -> Result<()> {
         let active = self.session.active_path_entries();
         let Some(compact_pos) = active
@@ -929,7 +946,7 @@ impl AgentSession {
                             run_agent_loop(vec![retry_user], retry_history, retry_config, on_event)
                                 .await;
                         cancel_guard.disarm_and_clear();
-                        self.finish_prompt(&retry_messages)?;
+                        self.finish_prompt_async(&retry_messages).await?;
                         return Ok(retry_messages);
                     }
                     Ok(false) => {}
@@ -950,7 +967,7 @@ impl AgentSession {
                 // Persist completed prefix (everything before the trailing overflow AssistantMessage),
                 // compact the session, and resume with empty prompts so prior turns/tools are never re-executed.
                 let prefix = &new_messages[..new_messages.len() - 1];
-                self.finish_prompt(prefix)?;
+                self.finish_prompt_async(prefix).await?;
                 match self.try_overflow_compaction().await {
                     Ok(true) => {
                         if pre_cancel.is_cancelled() || turn_cancel.is_cancelled() {
@@ -964,14 +981,15 @@ impl AgentSession {
                             run_agent_loop(Vec::new(), retry_history, retry_config, on_event)
                                 .await;
                         cancel_guard.disarm_and_clear();
-                        self.finish_prompt(&continuation)?;
+                        self.finish_prompt_async(&continuation).await?;
                         let mut combined = prefix.to_vec();
                         combined.extend(continuation);
                         return Ok(combined);
                     }
                     Ok(false) => {
                         cancel_guard.disarm_and_clear();
-                        self.finish_prompt(&new_messages[new_messages.len() - 1..])?;
+                        self.finish_prompt_async(&new_messages[new_messages.len() - 1..])
+                            .await?;
                         return Ok(new_messages);
                     }
                     Err(e) => {
@@ -985,7 +1003,7 @@ impl AgentSession {
         }
 
         cancel_guard.disarm_and_clear();
-        self.finish_prompt(&new_messages)?;
+        self.finish_prompt_async(&new_messages).await?;
         Ok(new_messages)
     }
 

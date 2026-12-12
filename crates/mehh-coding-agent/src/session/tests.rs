@@ -1322,3 +1322,79 @@ fn wave4a_list_sessions_resolves_branched_name_and_guards_iso_year_overflow() {
     let parsed_extreme = parse_iso8601_or_now("9999999999999-01-01T00:00:00Z");
     assert!(parsed_extreme > 0);
 }
+
+#[test]
+fn create_default_file_is_lazy_until_first_entry_or_session_name() {
+    let _env_lock = crate::ENV_MUTEX.blocking_lock();
+    let dir = crate::TempTestDir::new("lazy_default_session");
+    let home = dir.path().join("home");
+    let ws = home.join("ws");
+    create_dir_all(&ws).unwrap();
+    let _home_guard = crate::HomeGuard::enter(&home, &_env_lock);
+
+    let mut sm = SessionManager::create_default_file(&ws).unwrap();
+    let planned_path = sm
+        .file_path()
+        .expect("lazy default session must reserve file_path")
+        .to_path_buf();
+    assert!(
+        !planned_path.exists(),
+        "create_default_file must not write to disk before first entry"
+    );
+
+    sm.append_message(Message::User(UserMessage {
+        content: UserContent::Text("hello lazy".to_string()),
+        timestamp: 100,
+    }))
+    .unwrap();
+    assert!(
+        planned_path.exists(),
+        "first append_message must materialize header + entry on disk"
+    );
+
+    let raw = std::fs::read_to_string(&planned_path).unwrap();
+    let lines: Vec<&str> = raw.lines().collect();
+    assert_eq!(lines.len(), 2, "expected header + 1 entry line, got {lines:?}");
+    let header: SessionHeader = serde_json::from_str(lines[0]).unwrap();
+    assert_eq!(header.id, sm.session_id());
+    let entry: SessionEntry = serde_json::from_str(lines[1]).unwrap();
+    assert!(matches!(entry.kind, SessionEntryKind::Message { .. }));
+
+    let listed = list_sessions(&ws).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].id, sm.session_id());
+}
+
+#[test]
+fn lazy_session_persists_on_set_session_name_and_skips_disk_on_zero_turn_drop() {
+    let _env_lock = crate::ENV_MUTEX.blocking_lock();
+    let dir = crate::TempTestDir::new("lazy_session_name_drop");
+    let home = dir.path().join("home");
+    let ws = home.join("ws");
+    create_dir_all(&ws).unwrap();
+    let _home_guard = crate::HomeGuard::enter(&home, &_env_lock);
+
+    let unused = SessionManager::create_default_file(&ws).unwrap();
+    let unused_path = unused.file_path().unwrap().to_path_buf();
+    let fork_of_unused = unused.fork_at(None).unwrap();
+    assert_eq!(fork_of_unused.header().parent_session, None);
+    drop(fork_of_unused);
+    drop(unused);
+    assert!(
+        !unused_path.exists(),
+        "dropping an unused lazy session must leave zero files on disk"
+    );
+    assert!(list_sessions(&ws).unwrap().is_empty());
+
+    let sess_dir = home.join("dir_sessions");
+    create_dir_all(&sess_dir).unwrap();
+    let mut named = SessionManager::create_file_in_dir(&sess_dir, &ws).unwrap();
+    let named_path = named.file_path().unwrap().to_path_buf();
+    assert!(!named_path.exists());
+
+    named.set_session_name(Some("Named Early")).unwrap();
+    assert!(named_path.exists());
+    let listed = list_sessions_in_dir(&sess_dir).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].name.as_deref(), Some("Named Early"));
+}

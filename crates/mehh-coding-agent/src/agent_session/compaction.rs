@@ -98,6 +98,29 @@ impl AgentSession {
         Ok(warn)
     }
 
+    /// Async variant of [`Self::apply_prepared_compaction`] that offloads blocking disk
+    /// `sync_all()` writes to `tokio::task::spawn_blocking`.
+    pub async fn apply_prepared_compaction_async(
+        &mut self,
+        summary: String,
+        first_kept_entry_id: String,
+        tokens_before: u64,
+    ) -> Result<Option<String>> {
+        let prepared = self.session.prepare_append_entries(std::iter::once(
+            crate::session::SessionEntryKind::Compaction {
+                summary,
+                first_kept_entry_id,
+                tokens_before,
+            },
+        ))?;
+        let _ = self.session.execute_prepared_append_async(prepared).await?;
+        let warn = self
+            .persist_working_checklist_after_compaction()
+            .err()
+            .map(|e| format!("Warning: failed to persist working checklist after compaction: {e}"));
+        Ok(warn)
+    }
+
     /// Runs proactive auto-compaction before a turn when enabled (default `true`).
     /// Returns a non-fatal warning string if compaction failed (never writes directly to stderr).
     #[must_use]
