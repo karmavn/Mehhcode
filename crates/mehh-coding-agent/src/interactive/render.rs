@@ -1361,13 +1361,10 @@ pub fn render_interactive_frame(
         if let Some(cached) = cached_hit {
             cached
         } else {
-            let messages = session.session().build_context_messages();
-            let active_entries = session.session().active_path_entries();
-            let fresh = crate::compaction::effective_context_tokens_for_entries(
-                &active_entries,
-                &messages,
-                overhead_tokens as usize,
-            ) as u64;
+            let fresh = session
+                .session()
+                .estimate_effective_context_tokens(overhead_tokens as usize)
+                as u64;
             *guard = Some(super::state::CachedContextTokens {
                 overhead_tokens,
                 entry_count,
@@ -2103,6 +2100,23 @@ pub fn render_interactive_frame(
             | ((is_thinking_active as u8) << 2)
             | ((is_current_item as u8) << 3);
         let frame_key = if needs_frame { state.loader.frame } else { 0 };
+        let item_rev = (state.item_revisions.len() == state.items.len())
+            .then(|| state.item_revisions[item_idx]);
+        if let Some(rev) = item_rev {
+            if let Some(ref entry) = cache[item_idx] {
+                if entry.width == transcript_width
+                    && entry.flags == flags
+                    && entry.frame == frame_key
+                    && entry.thinking_elapsed == effective_elapsed_tenths
+                    && entry.theme_name_hash == theme_name_hash
+                    && entry.theme_generation == state.theme_generation
+                    && entry.item_rev == Some(rev)
+                {
+                    total_transcript_lines += push_entry_segments(entry, &mut segments);
+                    continue;
+                }
+            }
+        }
         let (pre_thinking_hash, pre_text_hash, item_hash) = match item {
             TranscriptItem::Assistant { thinking, text } => {
                 let th = if thinking.is_empty() {
@@ -2346,6 +2360,7 @@ pub fn render_interactive_frame(
             thinking_elapsed: effective_elapsed_tenths,
             theme_name_hash,
             theme_generation: state.theme_generation,
+            item_rev,
             item_hash,
             thinking_hash,
             thinking_lines,

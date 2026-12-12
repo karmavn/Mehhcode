@@ -335,49 +335,71 @@ fn json_serialized_len<T: serde::Serialize + ?Sized>(value: &T) -> usize {
     }
 }
 
+pub(crate) fn estimate_chars_tokens(chars: usize) -> usize {
+    chars.div_ceil(4)
+}
+
+pub(crate) fn estimate_user_content_tokens(content: &mehh_ai::UserContent) -> usize {
+    let chars = match content {
+        UserContent::Text(t) => t.chars().count(),
+        UserContent::Blocks(blocks) => blocks.iter().fold(0usize, |sum, b| {
+            sum + match b {
+                mehh_ai::UserContentBlock::Text(t) => t.text.chars().count(),
+                mehh_ai::UserContentBlock::Image(_) => 4800,
+            }
+        }),
+    };
+    estimate_chars_tokens(chars)
+}
+
+pub(crate) fn estimate_tool_result_content_tokens(
+    content: &[mehh_ai::ToolResultContentBlock],
+) -> usize {
+    let chars = content.iter().fold(0usize, |sum, b| {
+        sum + match b {
+            mehh_ai::ToolResultContentBlock::Text(t) => t.text.chars().count(),
+            mehh_ai::ToolResultContentBlock::Image(_) => 4800,
+        }
+    });
+    // `details` are session metadata only; they are never serialized to the LLM.
+    estimate_chars_tokens(chars)
+}
+
+pub(crate) fn estimate_assistant_tokens_filtered(
+    a: &mehh_ai::AssistantMessage,
+    mut keep_tool_call: impl FnMut(&str) -> bool,
+) -> (usize, bool) {
+    let mut sum = 0usize;
+    let mut kept_blocks = 0usize;
+    for b in &a.content {
+        match b {
+            AssistantContentBlock::Text(t) => {
+                sum += t.text.chars().count();
+                kept_blocks += 1;
+            }
+            AssistantContentBlock::Thinking(th) => {
+                sum += th.thinking.chars().count();
+                kept_blocks += 1;
+            }
+            AssistantContentBlock::ToolCall(tc) => {
+                if keep_tool_call(&tc.id) {
+                    sum += tc.name.len() + json_serialized_len(&tc.arguments);
+                    kept_blocks += 1;
+                }
+            }
+        }
+    }
+    (estimate_chars_tokens(sum), kept_blocks > 0)
+}
+
 /// Estimated token count for a message using the `chars.div_ceil(4)` heuristic.
 pub fn estimate_message_tokens(msg: &Message) -> usize {
-    let chars = match msg {
-        Message::System(s) => s.content.chars().count(),
-        Message::User(u) => match &u.content {
-            UserContent::Text(t) => t.chars().count(),
-            UserContent::Blocks(blocks) => {
-                let mut sum = 0;
-                for b in blocks {
-                    match b {
-                        mehh_ai::UserContentBlock::Text(t) => sum += t.text.chars().count(),
-                        mehh_ai::UserContentBlock::Image(_) => sum += 4800,
-                    }
-                }
-                sum
-            }
-        },
-        Message::Assistant(a) => {
-            let mut sum = 0;
-            for b in &a.content {
-                match b {
-                    AssistantContentBlock::Text(t) => sum += t.text.chars().count(),
-                    AssistantContentBlock::Thinking(th) => sum += th.thinking.chars().count(),
-                    AssistantContentBlock::ToolCall(tc) => {
-                        sum += tc.name.len() + json_serialized_len(&tc.arguments);
-                    }
-                }
-            }
-            sum
-        }
-        Message::ToolResult(tr) => {
-            let mut sum = 0;
-            for b in &tr.content {
-                match b {
-                    mehh_ai::ToolResultContentBlock::Text(t) => sum += t.text.chars().count(),
-                    mehh_ai::ToolResultContentBlock::Image(_) => sum += 4800,
-                }
-            }
-            // `details` are session metadata only; they are never serialized to the LLM.
-            sum
-        }
-    };
-    chars.div_ceil(4)
+    match msg {
+        Message::System(s) => estimate_chars_tokens(s.content.chars().count()),
+        Message::User(u) => estimate_user_content_tokens(&u.content),
+        Message::Assistant(a) => estimate_assistant_tokens_filtered(a, |_| true).0,
+        Message::ToolResult(tr) => estimate_tool_result_content_tokens(&tr.content),
+    }
 }
 
 /// Token estimate for tool schemas, which occupy context alongside the conversation.

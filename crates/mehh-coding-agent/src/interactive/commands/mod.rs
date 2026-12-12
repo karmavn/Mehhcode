@@ -556,7 +556,7 @@ pub async fn handle_slash_command(
     match cmd.to_ascii_lowercase().as_str() {
         "/exit" | "/quit" => SlashCommandOutcome::Quit,
         "/clear" => {
-            state.items.clear();
+            state.clear_items();
             state.reset_transcript_metadata();
             state.recompute_usage_totals(session);
             state.status = None;
@@ -1583,9 +1583,7 @@ Keybindings:
         "/session" => {
             let s = session.session();
             let entries_count = s.entries().len();
-            let messages = s.build_context_messages();
-            let msg_count = messages.len();
-            let msg_tokens = crate::compaction::estimate_context_tokens(&messages);
+            let (msg_count, msg_tokens) = s.estimate_context_message_count_and_tokens();
             let prompt_tools_tokens = session.cached_prompt_and_tools_tokens;
             let tokens = msg_tokens.saturating_add(prompt_tools_tokens);
             let mut input: u64 = 0;

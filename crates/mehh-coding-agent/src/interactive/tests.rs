@@ -11020,3 +11020,79 @@ async fn startup_mcp_signal_attaches_tools_after_first_frame_and_before_first_tu
         mgr.close_all().await;
     }
 }
+
+#[test]
+fn item_revisions_hit_transcript_cache_without_rehashing_and_invalidate_on_bump() {
+    let mut state = make_test_state();
+    state.push_item(TranscriptItem::User("hello world".to_string()));
+    state.push_item(TranscriptItem::Assistant {
+        thinking: String::new(),
+        text: "first reply".to_string(),
+    });
+    assert_eq!(state.item_revisions.len(), 2);
+    let rev0 = state.item_revisions[0];
+    let rev1 = state.item_revisions[1];
+    assert!(rev0 > 0 && rev1 > rev0);
+
+    let dir = crate::TempTestDir::new("rev_cache_render");
+    let session = make_test_session_in(dir.path().to_path_buf());
+    let editor = Editor::new();
+    let _ = render_interactive_frame(&state, &editor, &session, 80, 24);
+
+    {
+        let cache = state.transcript_cache.lock().unwrap();
+        assert_eq!(cache[0].as_ref().unwrap().item_rev, Some(rev0));
+        assert_eq!(cache[1].as_ref().unwrap().item_rev, Some(rev1));
+    }
+
+    // Mutate item 1 via bump_item_revision -> cache misses on next render & updates item_rev.
+    if let TranscriptItem::Assistant { text, .. } = &mut state.items[1] {
+        *text = "updated reply".to_string();
+    }
+    state.bump_item_revision(1);
+    let rev1_new = state.item_revisions[1];
+    assert!(rev1_new > rev1);
+    let lines = render_interactive_frame(&state, &editor, &session, 80, 24);
+    let frame_str = lines.join("\n");
+    assert!(frame_str.contains("updated reply"), "{frame_str}");
+    let cache = state.transcript_cache.lock().unwrap();
+    assert_eq!(cache[1].as_ref().unwrap().item_rev, Some(rev1_new));
+}
+
+#[tokio::test]
+async fn compaction_bounds_state_items_and_preserves_recent_items() {
+    let dir = crate::TempTestDir::new("compact_bound_items");
+    let mut session = make_test_session_in(dir.path().to_path_buf());
+    let mut state = make_test_state();
+    for i in 0..350 {
+        state.push_item(TranscriptItem::System(format!("entry-{i}")));
+    }
+    let kept_id = session.session.entries().first().map(|e| e.id.clone()).unwrap_or_default();
+    let (agent_tx, _agent_rx) = tokio::sync::mpsc::unbounded_channel();
+    let outcome = super::events::handle_agent_signal_async(
+        super::events::AgentSignal::ManualCompacted(Box::new(
+            super::events::ManualCompactedPayload {
+                op_generation: 0,
+                prep: (kept_id, 1000),
+                result: Ok("summary text".to_string()),
+                cancelled: false,
+                refreshed_api_key: None,
+            },
+        )),
+        &mut session,
+        &mut state,
+        &agent_tx,
+    )
+    .await;
+    assert!(matches!(outcome, super::events::SignalOutcome::BackgroundEnded));
+    assert!(
+        state.items.len() <= super::state::MAX_POST_COMPACTION_ITEMS,
+        "compaction must bound transcript items, got {}",
+        state.items.len()
+    );
+    assert_eq!(state.items.len(), state.item_revisions.len());
+    assert!(
+        matches!(state.items.last(), Some(TranscriptItem::System(s)) if s.contains("Compaction complete: summary text")),
+        "compaction notice must stay at tail"
+    );
+}

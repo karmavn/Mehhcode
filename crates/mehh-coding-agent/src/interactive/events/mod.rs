@@ -633,46 +633,20 @@ async fn run_interactive_mode_inner(
         }
     };
     state.set_cached_custom_providers_from_registry(&startup_reg);
-    let (startup_connected, startup_auth_err) =
-        connected_providers_with_session(session, &state, &startup_reg);
-    state.connected_provider_count = startup_connected
-        .iter()
-        .filter(|p| !p.provider_id.eq_ignore_ascii_case("faux"))
-        .count();
-    session.sync_thinking_for_model(false);
-    if state.connected_provider_count == 0
-        && !session.model.provider.eq_ignore_ascii_case("faux")
-        && !provider_supports_ambient_auth(&session.model.provider)
-        && session.api_key.is_none()
-    {
-        super::commands::open_connect_provider_selector_with(
-            session,
-            &mut state,
-            &startup_reg,
-            &startup_connected,
-            startup_auth_err,
-        );
-    } else {
+    let is_faux_provider = session.model.provider.eq_ignore_ascii_case("faux");
+    let has_direct_or_ambient_auth = is_faux_provider
+        || session.api_key.is_some()
+        || provider_supports_ambient_auth(&session.model.provider);
+    if has_direct_or_ambient_auth {
+        state.connected_provider_count = usize::from(!is_faux_provider);
+        session.sync_thinking_for_model(false);
+        let clean_provider = session.model.provider.trim().to_ascii_lowercase();
         let now_ms = mehh_ai::now_ms();
-        let mut stale_providers: Vec<String> = Vec::new();
-        let mut push_if_stale = |prov: &str| {
-            let clean = prov.trim().to_ascii_lowercase();
-            if !clean.is_empty()
-                && startup_reg.provider_needs_discovery_refresh(&clean, now_ms)
-                && !stale_providers
-                    .iter()
-                    .any(|p| p.eq_ignore_ascii_case(&clean))
-            {
-                stale_providers.push(clean);
-            }
-        };
-        push_if_stale(&session.model.provider);
-        for cp in &startup_connected {
-            push_if_stale(&cp.provider_id);
-        }
-        if !stale_providers.is_empty() {
+        if !clean_provider.is_empty()
+            && startup_reg.provider_needs_discovery_refresh(&clean_provider, now_ms)
+        {
             trigger_providers_model_refresh_with_registry(
-                stale_providers,
+                vec![clean_provider],
                 &startup_reg,
                 session,
                 &mut state,
@@ -680,6 +654,52 @@ async fn run_interactive_mode_inner(
                 &agent_tx,
             );
             state.discovery_is_background_auto = state.discovery_status.is_some();
+        }
+    } else {
+        let (startup_connected, startup_auth_err) =
+            connected_providers_with_session(session, &state, &startup_reg);
+        state.connected_provider_count = startup_connected
+            .iter()
+            .filter(|p| !p.provider_id.eq_ignore_ascii_case("faux"))
+            .count();
+        session.sync_thinking_for_model(false);
+        if state.connected_provider_count == 0 {
+            super::commands::open_connect_provider_selector_with(
+                session,
+                &mut state,
+                &startup_reg,
+                &startup_connected,
+                startup_auth_err,
+            );
+        } else {
+            let now_ms = mehh_ai::now_ms();
+            let mut stale_providers: Vec<String> = Vec::new();
+            let mut push_if_stale = |prov: &str| {
+                let clean = prov.trim().to_ascii_lowercase();
+                if !clean.is_empty()
+                    && startup_reg.provider_needs_discovery_refresh(&clean, now_ms)
+                    && !stale_providers
+                        .iter()
+                        .any(|p| p.eq_ignore_ascii_case(&clean))
+                {
+                    stale_providers.push(clean);
+                }
+            };
+            push_if_stale(&session.model.provider);
+            for cp in &startup_connected {
+                push_if_stale(&cp.provider_id);
+            }
+            if !stale_providers.is_empty() {
+                trigger_providers_model_refresh_with_registry(
+                    stale_providers,
+                    &startup_reg,
+                    session,
+                    &mut state,
+                    false,
+                    &agent_tx,
+                );
+                state.discovery_is_background_auto = state.discovery_status.is_some();
+            }
         }
     }
 

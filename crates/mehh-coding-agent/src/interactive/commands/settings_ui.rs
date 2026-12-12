@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
 static SETTINGS_LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+const MAX_SETTINGS_LOCKS: usize = 128;
 
 fn settings_lock_mutex(path: &Path) -> Arc<Mutex<()>> {
     let locks = SETTINGS_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
@@ -10,6 +11,9 @@ fn settings_lock_mutex(path: &Path) -> Arc<Mutex<()>> {
     let mut guard = locks
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if guard.len() >= MAX_SETTINGS_LOCKS && !guard.contains_key(&key) {
+        guard.retain(|_, lock| Arc::strong_count(lock) > 1);
+    }
     guard
         .entry(key)
         .or_insert_with(|| Arc::new(Mutex::new(())))

@@ -26,7 +26,7 @@ pub(super) fn push_turn_error_once(state: &mut InteractiveState, notice: String)
         return;
     }
     state.last_turn_error = Some(notice.clone());
-    state.items.push(TranscriptItem::System(notice));
+    state.push_item(TranscriptItem::System(notice));
 }
 
 pub(in crate::interactive) fn format_tool_args_summary(
@@ -109,12 +109,12 @@ pub(in crate::interactive) fn format_tool_args_summary(
     }
 }
 
-/// Finds the trailing active `TranscriptItem::Assistant` while skipping over
+/// Returns the index of the trailing active `TranscriptItem::Assistant` while skipping over
 /// interleaved `TranscriptItem::System` notices, but never crossing tool/subagent/user turns.
-fn trailing_active_assistant_mut(items: &mut [TranscriptItem]) -> Option<&mut TranscriptItem> {
-    for item in items.iter_mut().rev() {
+fn trailing_active_assistant_idx(items: &[TranscriptItem]) -> Option<usize> {
+    for (idx, item) in items.iter().enumerate().rev() {
         match item {
-            TranscriptItem::Assistant { .. } => return Some(item),
+            TranscriptItem::Assistant { .. } => return Some(idx),
             TranscriptItem::System(_) => continue,
             TranscriptItem::User(_)
             | TranscriptItem::ToolCall { .. }
@@ -141,8 +141,8 @@ pub fn apply_agent_event(state: &mut InteractiveState, event: &AgentEvent) {
         AgentEvent::MessageStart { message } => {
             state.is_busy = true;
             if let Message::Assistant(_) = message {
-                if trailing_active_assistant_mut(&mut state.items).is_none() {
-                    state.items.push(TranscriptItem::Assistant {
+                if trailing_active_assistant_idx(&state.items).is_none() {
+                    state.push_item(TranscriptItem::Assistant {
                         thinking: String::new(),
                         text: String::new(),
                     });
@@ -155,24 +155,26 @@ pub fn apply_agent_event(state: &mut InteractiveState, event: &AgentEvent) {
         } => match assistant_message_event {
             AssistantMessageEvent::TextDelta { delta, .. } => {
                 record_thinking_elapsed_if_missing(state);
-                if let Some(TranscriptItem::Assistant { text, .. }) =
-                    trailing_active_assistant_mut(&mut state.items)
-                {
-                    text.push_str(delta);
+                if let Some(idx) = trailing_active_assistant_idx(&state.items) {
+                    if let TranscriptItem::Assistant { text, .. } = &mut state.items[idx] {
+                        text.push_str(delta);
+                        state.bump_item_revision(idx);
+                    }
                 } else {
-                    state.items.push(TranscriptItem::Assistant {
+                    state.push_item(TranscriptItem::Assistant {
                         thinking: String::new(),
                         text: delta.clone(),
                     });
                 }
             }
             AssistantMessageEvent::ThinkingDelta { delta, .. } => {
-                if let Some(TranscriptItem::Assistant { thinking, .. }) =
-                    trailing_active_assistant_mut(&mut state.items)
-                {
-                    thinking.push_str(delta);
+                if let Some(idx) = trailing_active_assistant_idx(&state.items) {
+                    if let TranscriptItem::Assistant { thinking, .. } = &mut state.items[idx] {
+                        thinking.push_str(delta);
+                        state.bump_item_revision(idx);
+                    }
                 } else {
-                    state.items.push(TranscriptItem::Assistant {
+                    state.push_item(TranscriptItem::Assistant {
                         thinking: delta.clone(),
                         text: String::new(),
                     });
@@ -203,22 +205,28 @@ pub fn apply_agent_event(state: &mut InteractiveState, event: &AgentEvent) {
                 state.total_output_tokens =
                     state.total_output_tokens.saturating_add(a.usage.output);
                 state.total_cost += a.usage.cost.total;
-                if let Some(TranscriptItem::Assistant { text, thinking }) =
-                    trailing_active_assistant_mut(&mut state.items)
-                {
-                    if text.is_empty() {
-                        *text = a.text_content();
+                if let Some(idx) = trailing_active_assistant_idx(&state.items) {
+                    let mut changed = false;
+                    if let TranscriptItem::Assistant { text, thinking } = &mut state.items[idx] {
+                        if text.is_empty() {
+                            *text = a.text_content();
+                            changed = true;
+                        }
+                        if thinking.is_empty() {
+                            *thinking = a
+                                .content
+                                .iter()
+                                .filter_map(|b| match b {
+                                    AssistantContentBlock::Thinking(t) => Some(t.thinking.as_str()),
+                                    _ => None,
+                                })
+                                .collect::<Vec<_>>()
+                                .join("\n");
+                            changed = true;
+                        }
                     }
-                    if thinking.is_empty() {
-                        *thinking = a
-                            .content
-                            .iter()
-                            .filter_map(|b| match b {
-                                AssistantContentBlock::Thinking(t) => Some(t.thinking.as_str()),
-                                _ => None,
-                            })
-                            .collect::<Vec<_>>()
-                            .join("\n");
+                    if changed {
+                        state.bump_item_revision(idx);
                     }
                 }
                 if matches!(
@@ -226,8 +234,7 @@ pub fn apply_agent_event(state: &mut InteractiveState, event: &AgentEvent) {
                     Some(TranscriptItem::Assistant { text, thinking })
                         if text.is_empty() && thinking.is_empty()
                 ) {
-                    state.items.pop();
-                    mehh_ai::lock_recover(&state.transcript_cache).truncate(state.items.len());
+                    state.pop_item();
                 }
                 if a.stop_reason.is_terminal_failure() {
                     let notice = format_assistant_stop_notice(a);
@@ -247,7 +254,7 @@ pub fn apply_agent_event(state: &mut InteractiveState, event: &AgentEvent) {
                     .and_then(|v| v.as_str())
                     .unwrap_or("research")
                     .to_string();
-                state.items.push(TranscriptItem::Subagent {
+                state.push_item(TranscriptItem::Subagent {
                     id: tool_call_id.clone(),
                     mode,
                     status: "running".to_string(),
@@ -257,7 +264,7 @@ pub fn apply_agent_event(state: &mut InteractiveState, event: &AgentEvent) {
                 return;
             }
             let args_summary = format_tool_args_summary(tool_name, args);
-            state.items.push(TranscriptItem::ToolCall {
+            state.push_item(TranscriptItem::ToolCall {
                 id: tool_call_id.clone(),
                 name: tool_name.clone(),
                 status: "running".to_string(),
@@ -289,11 +296,10 @@ pub fn apply_agent_event(state: &mut InteractiveState, event: &AgentEvent) {
                         .and_then(|v| v.as_str())
                         .unwrap_or("")
                         .to_string();
-                    for item in state.items.iter_mut().rev() {
-                        if let TranscriptItem::Subagent { id, children, .. } = item {
-                            if id != tool_call_id {
-                                continue;
-                            }
+                    if let Some(idx) = state.items.iter().rposition(|item| {
+                        matches!(item, TranscriptItem::Subagent { id, .. } if id == tool_call_id)
+                    }) {
+                        if let TranscriptItem::Subagent { children, .. } = &mut state.items[idx] {
                             match event_kind {
                                 "started" => {
                                     if !children.iter().any(|r| r.child_id == child_id) {
@@ -387,37 +393,36 @@ pub fn apply_agent_event(state: &mut InteractiveState, event: &AgentEvent) {
                             while children.len() > 8 {
                                 children.remove(0);
                             }
-                            break;
                         }
+                        state.bump_item_revision(idx);
                     }
                 }
                 // Subagent updates never target a generic tool card; stop here
                 // instead of falling through into the ToolCall scan below.
                 return;
             }
-            for item in state.items.iter_mut().rev() {
+            if let Some(idx) = state.items.iter().rposition(|item| {
+                matches!(item, TranscriptItem::ToolCall { id, .. } if id == tool_call_id)
+            }) {
                 if let TranscriptItem::ToolCall {
-                    id,
                     status,
                     output_preview,
                     ..
-                } = item
+                } = &mut state.items[idx]
                 {
-                    if id == tool_call_id {
-                        *status = "running".to_string();
-                        for block in &partial_result.content {
-                            if let mehh_ai::ToolResultContentBlock::Text(ref tc) = block {
-                                for line in tc.text.lines().filter(|l| !l.trim().is_empty()) {
-                                    output_preview.push(line.to_string());
-                                    if output_preview.len() > 8 {
-                                        output_preview.remove(0);
-                                    }
+                    *status = "running".to_string();
+                    for block in &partial_result.content {
+                        if let mehh_ai::ToolResultContentBlock::Text(ref tc) = block {
+                            for line in tc.text.lines().filter(|l| !l.trim().is_empty()) {
+                                output_preview.push(line.to_string());
+                                if output_preview.len() > 8 {
+                                    output_preview.remove(0);
                                 }
                             }
                         }
-                        break;
                     }
                 }
+                state.bump_item_revision(idx);
             }
         }
         AgentEvent::ToolExecutionEnd {
@@ -430,80 +435,78 @@ pub fn apply_agent_event(state: &mut InteractiveState, event: &AgentEvent) {
         } => {
             state.status = None;
             if tool_name == "subagent" {
-                for item in state.items.iter_mut().rev() {
+                if let Some(idx) = state.items.iter().rposition(|item| {
+                    matches!(item, TranscriptItem::Subagent { id, .. } if id == tool_call_id)
+                }) {
                     if let TranscriptItem::Subagent {
-                        id,
                         status,
                         is_error: err,
                         ..
-                    } = item
+                    } = &mut state.items[idx]
                     {
-                        if id == tool_call_id {
-                            *status = if *is_error {
-                                "failed".to_string()
-                            } else {
-                                "completed".to_string()
-                            };
-                            *err = *is_error;
-                            break;
-                        }
-                    }
-                }
-                return;
-            }
-            for item in state.items.iter_mut().rev() {
-                if let TranscriptItem::ToolCall {
-                    id,
-                    status,
-                    is_error: err,
-                    diff,
-                    output_preview,
-                    duration_ms: stored_duration,
-                    ..
-                } = item
-                {
-                    if id == tool_call_id {
-                        *stored_duration = *duration_ms;
                         *status = if *is_error {
                             "failed".to_string()
                         } else {
                             "completed".to_string()
                         };
                         *err = *is_error;
-                        if let Some(d) = result
-                            .details
-                            .as_ref()
-                            .and_then(|m| m.get("diff"))
-                            .and_then(|v| v.as_str())
-                        {
-                            *diff = Some(d.to_string());
-                        }
-                        if *is_error && output_preview.is_empty() {
-                            *output_preview = extract_tool_error_preview_and_hint(
-                                &result.content,
-                                result.details.as_ref(),
-                                *is_error,
-                            );
-                        } else if let Some(hint) = result
-                            .details
-                            .as_ref()
-                            .and_then(|d| d.get("sandbox"))
-                            .and_then(|s| s.get("violation"))
-                            .and_then(|v| v.get("remediationHint"))
-                            .and_then(|h| h.as_str())
-                            .map(str::trim)
-                            .filter(|h| !h.is_empty())
-                        {
-                            if !output_preview.iter().any(|l| l.contains(hint)) {
-                                if output_preview.len() >= 8 {
-                                    output_preview.remove(0);
-                                }
-                                output_preview.push(hint.to_string());
+                    }
+                    state.bump_item_revision(idx);
+                }
+                return;
+            }
+            if let Some(idx) = state.items.iter().rposition(|item| {
+                matches!(item, TranscriptItem::ToolCall { id, .. } if id == tool_call_id)
+            }) {
+                if let TranscriptItem::ToolCall {
+                    status,
+                    is_error: err,
+                    diff,
+                    output_preview,
+                    duration_ms: stored_duration,
+                    ..
+                } = &mut state.items[idx]
+                {
+                    *stored_duration = *duration_ms;
+                    *status = if *is_error {
+                        "failed".to_string()
+                    } else {
+                        "completed".to_string()
+                    };
+                    *err = *is_error;
+                    if let Some(d) = result
+                        .details
+                        .as_ref()
+                        .and_then(|m| m.get("diff"))
+                        .and_then(|v| v.as_str())
+                    {
+                        *diff = Some(d.to_string());
+                    }
+                    if *is_error && output_preview.is_empty() {
+                        *output_preview = extract_tool_error_preview_and_hint(
+                            &result.content,
+                            result.details.as_ref(),
+                            *is_error,
+                        );
+                    } else if let Some(hint) = result
+                        .details
+                        .as_ref()
+                        .and_then(|d| d.get("sandbox"))
+                        .and_then(|s| s.get("violation"))
+                        .and_then(|v| v.get("remediationHint"))
+                        .and_then(|h| h.as_str())
+                        .map(str::trim)
+                        .filter(|h| !h.is_empty())
+                    {
+                        if !output_preview.iter().any(|l| l.contains(hint)) {
+                            if output_preview.len() >= 8 {
+                                output_preview.remove(0);
                             }
+                            output_preview.push(hint.to_string());
                         }
-                        break;
                     }
                 }
+                state.bump_item_revision(idx);
             }
         }
     }
@@ -934,12 +937,10 @@ pub(in crate::interactive) async fn handle_agent_signal_async(
                                 });
                                 if let Some((retry_text, retry_blocks)) = retry_content {
                                     if let Some(start_idx) = state.turn_start_idx {
-                                        state.items.truncate(start_idx);
-                                        mehh_ai::lock_recover(&state.transcript_cache)
-                                            .truncate(start_idx);
+                                        state.truncate_items(start_idx);
                                     }
                                     state.last_turn_error = None;
-                                    state.items.push(TranscriptItem::System(
+                                    state.push_item(TranscriptItem::System(
                                         "Context overflow detected; truncated oversized tool output and retrying turn..."
                                             .to_string(),
                                     ));
@@ -1057,12 +1058,13 @@ pub(in crate::interactive) async fn handle_agent_signal_async(
                                 state.invalidate_context_tokens();
                                 state.last_turn_error = None;
                                 if let Some(w) = warn {
-                                    state.items.push(TranscriptItem::System(w));
+                                    state.push_item(TranscriptItem::System(w));
                                 }
-                                state.items.push(TranscriptItem::System(
+                                state.push_item(TranscriptItem::System(
                                     "Context overflow detected; auto-compacted history and continuing turn..."
                                         .to_string(),
                                 ));
+                                state.bound_items_after_compaction();
                                 start_continuation_turn(session, state, agent_tx);
                                 return SignalOutcome::RetryStarted;
                             }
@@ -1103,17 +1105,17 @@ pub(in crate::interactive) async fn handle_agent_signal_async(
                                 let _ = session.truncate_oversized_kept_tool_results();
                                 state.invalidate_context_tokens();
                                 if let Some(start_idx) = state.turn_start_idx {
-                                    state.items.truncate(start_idx);
-                                    mehh_ai::lock_recover(&state.transcript_cache).truncate(start_idx);
+                                    state.truncate_items(start_idx);
                                 }
                                 state.last_turn_error = None;
                                 if let Some(w) = warn {
-                                    state.items.push(TranscriptItem::System(w));
+                                    state.push_item(TranscriptItem::System(w));
                                 }
-                                state.items.push(TranscriptItem::System(
+                                state.push_item(TranscriptItem::System(
                                     "Context overflow detected; auto-compacted history and retrying turn..."
                                         .to_string(),
                                 ));
+                                state.bound_items_after_compaction();
                                 start_turn(session, state, &retry_text, retry_blocks.to_vec(), agent_tx);
                                 return SignalOutcome::RetryStarted;
                             }
@@ -1179,11 +1181,12 @@ pub(in crate::interactive) async fn handle_agent_signal_async(
                             Ok(warn) => {
                                 state.invalidate_context_tokens();
                                 if let Some(w) = warn {
-                                    state.items.push(TranscriptItem::System(w));
+                                    state.push_item(TranscriptItem::System(w));
                                 }
-                                state.items.push(TranscriptItem::System(format!(
+                                state.push_item(TranscriptItem::System(format!(
                                     "Compaction complete: {summary}"
                                 )));
+                                state.bound_items_after_compaction();
                             }
                             Err(e) => {
                                 state.items.push(TranscriptItem::System(format!(
@@ -1580,7 +1583,7 @@ pub(in crate::interactive) fn preprocess_prep_signal(
                         .last()
                         .is_some_and(|it| matches!(it, TranscriptItem::User(u) if Some(u.as_str()) == state.last_prompt_text.as_deref()))
                     {
-                        state.items.pop();
+                        state.pop_item();
                     }
                     state.pending_restore_editor_text = Some(orig);
                 }

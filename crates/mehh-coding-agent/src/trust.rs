@@ -9,6 +9,7 @@ use anyhow::{anyhow, Context};
 use serde::{Deserialize, Serialize};
 
 static TRUST_LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+const MAX_TRUST_LOCKS: usize = 128;
 
 fn trust_lock_mutex(path: &Path) -> Arc<Mutex<()>> {
     let locks = TRUST_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
@@ -16,6 +17,9 @@ fn trust_lock_mutex(path: &Path) -> Arc<Mutex<()>> {
     let mut guard = locks
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if guard.len() >= MAX_TRUST_LOCKS && !guard.contains_key(&key) {
+        guard.retain(|_, lock| Arc::strong_count(lock) > 1);
+    }
     guard
         .entry(key)
         .or_insert_with(|| Arc::new(Mutex::new(())))
@@ -624,5 +628,24 @@ mod tests {
                 "symlink under trusted parent pointing to untrusted repo must NOT inherit parent trust"
             );
         }
+    }
+
+    #[test]
+    fn trust_locks_evict_idle_entries_past_128_cap() {
+        let dir = crate::TempTestDir::new("trust_lock_cap");
+        for i in 0..160 {
+            let p = dir.path().join(format!("trust_{i}.json"));
+            let _ = trust_lock_mutex(&p);
+        }
+        let guard = TRUST_LOCKS
+            .get()
+            .unwrap()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(
+            guard.len() <= 128,
+            "TRUST_LOCKS must evict idle entries past cap, got {}",
+            guard.len()
+        );
     }
 }

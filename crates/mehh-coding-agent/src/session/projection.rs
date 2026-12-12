@@ -8,6 +8,12 @@ use super::types::{
 };
 use super::SessionManager;
 
+struct ProjectedTokenSummary {
+    message_count: usize,
+    estimated_tokens: usize,
+    effective_tokens: usize,
+}
+
 impl SessionManager {
     /// Collects active path entry indices from root to `start_id` with cycle protection.
     pub(super) fn collect_path_indices(&self, start_id: Option<&str>) -> Vec<usize> {
@@ -209,6 +215,366 @@ impl SessionManager {
             .into_iter()
             .map(|idx| &self.entries[idx])
             .collect()
+    }
+
+    /// Estimates effective context tokens on the active branch without cloning
+    /// conversation messages or building `Vec<Message>`.
+    pub fn estimate_effective_context_tokens(&self, overhead_tokens: usize) -> usize {
+        self.project_token_summary(Some(overhead_tokens)).effective_tokens
+    }
+
+    /// Returns `(message_count, estimated_tokens)` for the active branch without
+    /// cloning conversation messages.
+    pub fn estimate_context_message_count_and_tokens(&self) -> (usize, usize) {
+        let summary = self.project_token_summary(None);
+        (summary.message_count, summary.estimated_tokens)
+    }
+
+    fn project_token_summary(&self, overhead_tokens: Option<usize>) -> ProjectedTokenSummary {
+        const BRANCH_SUMMARY_OVERHEAD_CHARS: usize =
+            "The following is a summary of a branch that this conversation came back from:\n\n<summary>\n\n</summary>"
+                .len();
+        const COMPACTION_BRIDGE_TEXT: &str =
+            "Continuing from compacted conversation summary above.";
+
+        enum AssistantSlot<'a> {
+            Borrowed(&'a mehh_ai::AssistantMessage),
+            Owned(Box<mehh_ai::AssistantMessage>),
+        }
+
+        impl AssistantSlot<'_> {
+            fn as_ref(&self) -> &mehh_ai::AssistantMessage {
+                match self {
+                    Self::Borrowed(a) => a,
+                    Self::Owned(a) => a,
+                }
+            }
+        }
+
+        enum SlotKind<'a> {
+            System(usize),
+            User(usize),
+            ToolResult {
+                tool_call_id: &'a str,
+                tokens: usize,
+            },
+            Assistant {
+                msg: AssistantSlot<'a>,
+            },
+        }
+
+        fn push_entry_slot<'a>(
+            entry: &'a SessionEntry,
+            edits: &HashMap<&str, &Option<ContextEditReplacement>>,
+            edited_removed_result_ids: &mut HashSet<&'a str>,
+            present_result_ids: &mut HashSet<&'a str>,
+            slots: &mut Vec<SlotKind<'a>>,
+        ) {
+            if let Some(edit) = edits.get(entry.id.as_str()) {
+                if edit.is_none() {
+                    if let SessionEntryKind::Message {
+                        message: Message::ToolResult(tr),
+                    } = &entry.kind
+                    {
+                        edited_removed_result_ids.insert(tr.tool_call_id.as_str());
+                    }
+                    return;
+                }
+            }
+            let replacement = edits.get(entry.id.as_str()).and_then(|r| r.as_ref());
+
+            match &entry.kind {
+                SessionEntryKind::Message { message } => match message {
+                    Message::System(s) => {
+                        let tokens = if let Some(rep) = replacement {
+                            crate::compaction::estimate_chars_tokens(
+                                rep.content.to_text().chars().count(),
+                            )
+                        } else {
+                            crate::compaction::estimate_chars_tokens(s.content.chars().count())
+                        };
+                        slots.push(SlotKind::System(tokens));
+                    }
+                    Message::User(u) => {
+                        let tokens = if let Some(rep) = replacement {
+                            crate::compaction::estimate_user_content_tokens(
+                                &rep.content.to_user_content(),
+                            )
+                        } else {
+                            crate::compaction::estimate_user_content_tokens(&u.content)
+                        };
+                        slots.push(SlotKind::User(tokens));
+                    }
+                    Message::ToolResult(tr) => {
+                        let tokens = if let Some(rep) = replacement {
+                            crate::compaction::estimate_tool_result_content_tokens(
+                                &rep.content.to_tool_result_content(),
+                            )
+                        } else {
+                            crate::compaction::estimate_tool_result_content_tokens(&tr.content)
+                        };
+                        present_result_ids.insert(tr.tool_call_id.as_str());
+                        slots.push(SlotKind::ToolResult {
+                            tool_call_id: tr.tool_call_id.as_str(),
+                            tokens,
+                        });
+                    }
+                    Message::Assistant(a) => {
+                        let msg = if let Some(rep) = replacement {
+                            let mut cloned = a.clone();
+                            cloned.content = rep.content.to_assistant_content();
+                            AssistantSlot::Owned(Box::new(cloned))
+                        } else {
+                            AssistantSlot::Borrowed(a)
+                        };
+                        slots.push(SlotKind::Assistant { msg });
+                    }
+                },
+                SessionEntryKind::CustomMessage { content, .. } => {
+                    let tokens = if let Some(rep) = replacement {
+                        crate::compaction::estimate_user_content_tokens(
+                            &rep.content.to_user_content(),
+                        )
+                    } else {
+                        crate::compaction::estimate_user_content_tokens(content)
+                    };
+                    slots.push(SlotKind::User(tokens));
+                }
+                SessionEntryKind::BranchSummary { summary, .. } => {
+                    let tokens = crate::compaction::estimate_chars_tokens(
+                        BRANCH_SUMMARY_OVERHEAD_CHARS + summary.chars().count(),
+                    );
+                    slots.push(SlotKind::User(tokens));
+                }
+                _ => {}
+            }
+        }
+
+        let path_indices = self.collect_path_indices(self.leaf_id.as_deref());
+        let mut edits: HashMap<&str, &Option<ContextEditReplacement>> = HashMap::new();
+        for &idx in &path_indices {
+            if let SessionEntryKind::ContextEdit {
+                target_id,
+                replacement,
+            } = &self.entries[idx].kind
+            {
+                edits.insert(target_id.as_str(), replacement);
+            }
+        }
+
+        let last_compaction_pos = path_indices.iter().rposition(|&idx| {
+            matches!(&self.entries[idx].kind, SessionEntryKind::Compaction { .. })
+        });
+
+        let mut edited_removed_result_ids: HashSet<&str> = HashSet::new();
+        let mut slots: Vec<SlotKind<'_>> = Vec::new();
+        let mut present_call_ids: HashSet<&str> = HashSet::new();
+        let mut present_result_ids: HashSet<&str> = HashSet::new();
+
+        if let Some(comp_pos) = last_compaction_pos {
+            let comp_idx = path_indices[comp_pos];
+            if let SessionEntryKind::Compaction {
+                summary,
+                first_kept_entry_id,
+                ..
+            } = &self.entries[comp_idx].kind
+            {
+                let first_kept_pos = path_indices[..comp_pos]
+                    .iter()
+                    .position(|&idx| self.entries[idx].id == *first_kept_entry_id)
+                    .unwrap_or(0);
+                let cap = 1 + (comp_pos - first_kept_pos) + (path_indices.len() - comp_pos - 1);
+                slots.reserve(cap);
+                slots.push(SlotKind::System(crate::compaction::estimate_chars_tokens(
+                    summary.chars().count(),
+                )));
+                for &idx in &path_indices[first_kept_pos..comp_pos] {
+                    push_entry_slot(
+                        &self.entries[idx],
+                        &edits,
+                        &mut edited_removed_result_ids,
+                        &mut present_result_ids,
+                        &mut slots,
+                    );
+                }
+                for &idx in &path_indices[comp_pos + 1..] {
+                    push_entry_slot(
+                        &self.entries[idx],
+                        &edits,
+                        &mut edited_removed_result_ids,
+                        &mut present_result_ids,
+                        &mut slots,
+                    );
+                }
+            }
+        } else {
+            slots.reserve(path_indices.len());
+            for &idx in &path_indices {
+                push_entry_slot(
+                    &self.entries[idx],
+                    &edits,
+                    &mut edited_removed_result_ids,
+                    &mut present_result_ids,
+                    &mut slots,
+                );
+            }
+        }
+
+        for slot in &slots {
+            if let SlotKind::Assistant { msg } = slot {
+                for b in &msg.as_ref().content {
+                    if let mehh_ai::AssistantContentBlock::ToolCall(tc) = b {
+                        present_call_ids.insert(tc.id.as_str());
+                    }
+                }
+            }
+        }
+
+        let mut retained_tokens: Vec<usize> = Vec::with_capacity(slots.len() + 1);
+        enum RetainedAssistant<'a> {
+            No,
+            Yes(&'a mehh_ai::AssistantMessage),
+        }
+        let mut retained_assistants: Vec<RetainedAssistant<'_>> =
+            Vec::with_capacity(slots.len() + 1);
+        let mut first_non_sys_is_assistant: Option<(usize, bool)> = None;
+
+        for slot in &slots {
+            let (is_sys, is_assistant, tokens, assistant_ref) = match slot {
+                SlotKind::System(t) => (true, false, *t, None),
+                SlotKind::User(t) => (false, false, *t, None),
+                SlotKind::ToolResult {
+                    tool_call_id,
+                    tokens,
+                } => {
+                    if !present_call_ids.contains(tool_call_id) {
+                        continue;
+                    }
+                    (false, false, *tokens, None)
+                }
+                SlotKind::Assistant { msg } => {
+                    if edited_removed_result_ids.is_empty() {
+                        let t = crate::compaction::estimate_assistant_tokens_filtered(
+                            msg.as_ref(),
+                            |_| true,
+                        )
+                        .0;
+                        (false, true, t, Some(msg.as_ref()))
+                    } else {
+                        let (t, non_empty) =
+                            crate::compaction::estimate_assistant_tokens_filtered(
+                                msg.as_ref(),
+                                |id| {
+                                    !edited_removed_result_ids.contains(id)
+                                        || present_result_ids.contains(id)
+                                },
+                            );
+                        if !non_empty {
+                            continue;
+                        }
+                        (false, true, t, Some(msg.as_ref()))
+                    }
+                }
+            };
+
+            if first_non_sys_is_assistant.is_none() && !is_sys {
+                first_non_sys_is_assistant = Some((retained_tokens.len(), is_assistant));
+            }
+            retained_tokens.push(tokens);
+            retained_assistants.push(match assistant_ref {
+                Some(a) => RetainedAssistant::Yes(a),
+                None => RetainedAssistant::No,
+            });
+        }
+
+        if last_compaction_pos.is_some() {
+            if let Some((insert_idx, true)) = first_non_sys_is_assistant {
+                let bridge_tokens = crate::compaction::estimate_chars_tokens(
+                    COMPACTION_BRIDGE_TEXT.chars().count(),
+                );
+                retained_tokens.insert(insert_idx, bridge_tokens);
+                retained_assistants.insert(insert_idx, RetainedAssistant::No);
+            }
+        }
+
+        let estimated_tokens: usize = retained_tokens.iter().sum();
+        let message_count = retained_tokens.len();
+
+        let effective_tokens = if let Some(overhead) = overhead_tokens {
+            let last_boundary = path_indices.iter().rposition(|&idx| {
+                matches!(
+                    self.entries[idx].kind,
+                    SessionEntryKind::Compaction { .. } | SessionEntryKind::ContextEdit { .. }
+                )
+            });
+            let mut anchor_pos: Option<(usize, u64)> = None;
+            if let Some(boundary_pos) = last_boundary {
+                for &idx in path_indices[boundary_pos + 1..].iter().rev() {
+                    if let SessionEntryKind::Message {
+                        message: Message::Assistant(a),
+                    } = &self.entries[idx].kind
+                    {
+                        if a.stop_reason.is_terminal_failure() {
+                            continue;
+                        }
+                        let prompt_used = a
+                            .usage
+                            .input
+                            .saturating_add(a.usage.cache_read)
+                            .saturating_add(a.usage.cache_write);
+                        if prompt_used > 0 {
+                            if let Some(pos) = retained_assistants.iter().rposition(|ra| {
+                                matches!(
+                                    ra,
+                                    RetainedAssistant::Yes(ca)
+                                        if ca.timestamp == a.timestamp
+                                            && ca.usage == a.usage
+                                            && ca.model == a.model
+                                )
+                            }) {
+                                anchor_pos = Some((pos, prompt_used));
+                                break;
+                            }
+                        }
+                    }
+                }
+            } else {
+                for (pos, ra) in retained_assistants.iter().enumerate().rev() {
+                    if let RetainedAssistant::Yes(a) = ra {
+                        if a.stop_reason.is_terminal_failure() {
+                            continue;
+                        }
+                        let prompt_used = a
+                            .usage
+                            .input
+                            .saturating_add(a.usage.cache_read)
+                            .saturating_add(a.usage.cache_write);
+                        if prompt_used > 0 {
+                            anchor_pos = Some((pos, prompt_used));
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if let Some((pos, prompt_used)) = anchor_pos {
+                let tail_tokens: usize = retained_tokens[pos + 1..].iter().sum();
+                usize::try_from(prompt_used)
+                    .unwrap_or(usize::MAX)
+                    .saturating_add(retained_tokens[pos])
+                    .saturating_add(tail_tokens)
+            } else {
+                estimated_tokens.saturating_add(overhead)
+            }
+        } else {
+            estimated_tokens
+        };
+
+        ProjectedTokenSummary {
+            message_count,
+            estimated_tokens,
+            effective_tokens,
+        }
     }
 
     /// Builds an iterative, cycle-safe DFS tree projection of session entries.

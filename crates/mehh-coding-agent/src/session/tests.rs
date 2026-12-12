@@ -1398,3 +1398,65 @@ fn lazy_session_persists_on_set_session_name_and_skips_disk_on_zero_turn_drop() 
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].name.as_deref(), Some("Named Early"));
 }
+
+#[test]
+fn estimate_effective_context_tokens_matches_build_context_without_cloning() {
+    let dir = crate::TempTestDir::new("session_est_tokens");
+    let mut sm = SessionManager::in_memory(dir.path());
+    let u1 = sm
+        .append_message(Message::User(UserMessage {
+            content: UserContent::Text("hello there world".to_string()),
+            timestamp: 10,
+        }))
+        .unwrap();
+    let mut ast = mehh_ai::faux_tool_call_message(vec![mehh_ai::faux_tool_call(
+        "c1",
+        "read",
+        serde_json::json!({ "path": "a.rs" }),
+    )]);
+    ast.usage.input = 500;
+    ast.usage.cache_read = 100;
+    sm.append_message(Message::Assistant(ast)).unwrap();
+    let tr1 = sm
+        .append_message(Message::ToolResult(mehh_ai::ToolResultMessage {
+            tool_call_id: "c1".to_string(),
+            tool_name: "read".to_string(),
+            content: vec![mehh_ai::ToolResultContentBlock::Text(
+                mehh_ai::TextContent {
+                    text: "file body contents".to_string(),
+                    text_signature: None,
+                },
+            )],
+            details: None,
+            is_error: false,
+            timestamp: 11,
+            duration_ms: None,
+            usage: None,
+        }))
+        .unwrap();
+
+    let check_parity = |mgr: &SessionManager| {
+        let overhead = 420;
+        let built = mgr.build_context_messages();
+        let active = mgr.active_path_entries();
+        let expected = crate::compaction::effective_context_tokens_for_entries(
+            &active, &built, overhead,
+        );
+        assert_eq!(mgr.estimate_effective_context_tokens(overhead), expected);
+    };
+
+    check_parity(&sm);
+
+    // ContextEdit omitting tool result triggers orphaned cleanup parity
+    sm.append_context_edit(&tr1, None).unwrap();
+    check_parity(&sm);
+
+    // Compaction boundary ignores pre-compaction provider usage just like effective_context_tokens_for_entries
+    sm.append_entry(SessionEntryKind::Compaction {
+        summary: "compacted summary".to_string(),
+        first_kept_entry_id: u1,
+        tokens_before: 900,
+    })
+    .unwrap();
+    check_parity(&sm);
+}

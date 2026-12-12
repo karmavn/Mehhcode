@@ -128,6 +128,8 @@ pub(super) struct StreamingMarkdownPrefix {
     pub(super) theme_generation: u64,
 }
 
+pub(crate) const MAX_POST_COMPACTION_ITEMS: usize = 200;
+
 pub(super) struct CachedTranscriptEntry {
     pub(super) width: usize,
     pub(super) flags: u8,
@@ -135,6 +137,7 @@ pub(super) struct CachedTranscriptEntry {
     pub(super) thinking_elapsed: u64,
     pub(super) theme_name_hash: u64,
     pub(super) theme_generation: u64,
+    pub(super) item_rev: Option<u64>,
     pub(super) item_hash: [u8; 16],
     pub(super) thinking_hash: [u8; 16],
     pub(super) thinking_lines: Arc<[String]>,
@@ -434,6 +437,8 @@ pub struct InteractiveState {
         Option<Result<crate::mcp_manager::McpManager, String>>,
     pub(in crate::interactive) cached_custom_provider_ids: Option<Vec<String>>,
     pub(in crate::interactive) cached_available_themes: Option<Vec<String>>,
+    pub(crate) item_revisions: Vec<u64>,
+    pub(in crate::interactive) next_item_revision: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -559,7 +564,101 @@ impl InteractiveState {
             pending_startup_mcp: None,
             cached_custom_provider_ids: None,
             cached_available_themes: None,
+            item_revisions: Vec::new(),
+            next_item_revision: 1,
         }
+    }
+
+    fn alloc_item_revision(&mut self) -> u64 {
+        let rev = self.next_item_revision;
+        self.next_item_revision = self.next_item_revision.wrapping_add(1).max(1);
+        rev
+    }
+
+    fn sync_item_revisions_len(&mut self) {
+        if self.item_revisions.len() > self.items.len() {
+            self.item_revisions.truncate(self.items.len());
+        }
+        while self.item_revisions.len() < self.items.len() {
+            let rev = self.alloc_item_revision();
+            self.item_revisions.push(rev);
+        }
+    }
+
+    pub(crate) fn push_item(&mut self, item: TranscriptItem) -> usize {
+        self.items.push(item);
+        self.sync_item_revisions_len();
+        self.items.len().saturating_sub(1)
+    }
+
+    pub(crate) fn pop_item(&mut self) -> Option<TranscriptItem> {
+        let popped = self.items.pop()?;
+        if self.item_revisions.len() > self.items.len() {
+            self.item_revisions.truncate(self.items.len());
+        }
+        mehh_ai::lock_recover(&self.transcript_cache).truncate(self.items.len());
+        Some(popped)
+    }
+
+    pub(crate) fn truncate_items(&mut self, len: usize) {
+        self.items.truncate(len);
+        if self.item_revisions.len() > len {
+            self.item_revisions.truncate(len);
+        }
+        mehh_ai::lock_recover(&self.transcript_cache).truncate(len);
+    }
+
+    pub(crate) fn clear_items(&mut self) {
+        self.items.clear();
+        self.item_revisions.clear();
+        mehh_ai::lock_recover(&self.transcript_cache).clear();
+    }
+
+    pub(crate) fn replace_items(&mut self, items: Vec<TranscriptItem>) {
+        self.items = items;
+        self.item_revisions.clear();
+        self.sync_item_revisions_len();
+        mehh_ai::lock_recover(&self.transcript_cache).clear();
+    }
+
+    pub(crate) fn bump_item_revision(&mut self, idx: usize) {
+        if idx >= self.items.len() {
+            return;
+        }
+        self.sync_item_revisions_len();
+        self.item_revisions[idx] = self.alloc_item_revision();
+    }
+
+    pub(crate) fn bound_items_after_compaction(&mut self) {
+        if self.items.len() <= MAX_POST_COMPACTION_ITEMS {
+            return;
+        }
+        let excess = self.items.len() - MAX_POST_COMPACTION_ITEMS;
+        self.items.drain(..excess);
+        if self.item_revisions.len() >= excess {
+            self.item_revisions.drain(..excess);
+            if self.item_revisions.len() != self.items.len() {
+                self.sync_item_revisions_len();
+            }
+        } else {
+            self.item_revisions.clear();
+            self.sync_item_revisions_len();
+        }
+        let mut cache = mehh_ai::lock_recover(&self.transcript_cache);
+        if cache.len() >= excess {
+            cache.drain(..excess);
+        } else {
+            cache.clear();
+        }
+        drop(cache);
+        if let Some(ref mut idx) = self.turn_start_idx {
+            *idx = idx.saturating_sub(excess);
+        }
+        let mut te = mehh_ai::lock_recover(&self.thinking_elapsed);
+        *te = te
+            .drain()
+            .filter_map(|(k, v)| k.checked_sub(excess).map(|nk| (nk, v)))
+            .collect();
     }
 
     pub(in crate::interactive) fn set_cached_custom_providers_from_registry(
@@ -696,6 +795,7 @@ impl InteractiveState {
         self.turn_start_idx = None;
         self.last_turn_error = None;
         self.approval_first_rendered_at = None;
+        self.item_revisions.clear();
         mehh_ai::lock_recover(&self.transcript_cache).clear();
         self.invalidate_context_tokens();
     }
@@ -778,7 +878,7 @@ impl InteractiveState {
 /// Rebuilds transcript items and recomputes token/cost totals from the active session branch.
 pub(super) fn sync_state_from_session(state: &mut InteractiveState, session: &AgentSession) {
     state.reset_transcript_metadata();
-    state.items = rebuild_transcript_items(session);
+    state.replace_items(rebuild_transcript_items(session));
     state.recompute_usage_totals(session);
 }
 
