@@ -445,6 +445,7 @@ impl AgentSession {
         let session_cwd_moim = self.cwd.clone();
         let session_trusted = self.trusted;
         let last_moim_file_hash = Arc::new(std::sync::Mutex::new(initial_moim_file_hash));
+        let moim_file_cache = Arc::new(std::sync::Mutex::new(crate::todo::MoimFileCache::new()));
         let checked_post_compaction = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let tracked_user_tail = Arc::new(std::sync::Mutex::new(initial_tracked_tail));
 
@@ -452,15 +453,18 @@ impl AgentSession {
             let todo_state = todo_state.clone();
             let session_cwd = session_cwd_moim.clone();
             let last_moim_file_hash = last_moim_file_hash.clone();
+            let moim_file_cache = moim_file_cache.clone();
             let checked_post_compaction = checked_post_compaction.clone();
             let tracked_user_tail = tracked_user_tail.clone();
 
             Box::pin(async move {
                 let moim_raw = if session_trusted {
-                    tokio::task::spawn_blocking(move || read_bounded_moim(&session_cwd))
-                        .await
-                        .ok()
-                        .flatten()
+                    tokio::task::spawn_blocking(move || {
+                        mehh_ai::lock_recover(&moim_file_cache).read_cached(&session_cwd)
+                    })
+                    .await
+                    .ok()
+                    .flatten()
                 } else {
                     None
                 };
@@ -471,6 +475,7 @@ impl AgentSession {
 
                 let mut ctx = req_ctx.context;
                 let mut changed = false;
+                let mut tail_replacement: Option<Message> = None;
 
                 match ctx.messages.last() {
                     Some(Message::ToolResult(_)) => {
@@ -482,10 +487,10 @@ impl AgentSession {
                             *mehh_ai::lock_recover(&last_moim_file_hash) =
                                 moim_file_opt.as_ref().map(|(_, h)| *h);
                             if let Some(ref block) = block_opt {
-                                let messages = Arc::make_mut(&mut ctx.messages);
-                                if let Some(Message::ToolResult(ref mut tr)) = messages.last_mut() {
-                                    append_text_to_tool_result(tr, block);
-                                    changed = true;
+                                if let Some(Message::ToolResult(mut tr)) = ctx.messages.last().cloned()
+                                {
+                                    append_text_to_tool_result(&mut tr, block);
+                                    tail_replacement = Some(Message::ToolResult(tr));
                                     attached_post_compaction = true;
                                 }
                             }
@@ -497,12 +502,11 @@ impl AgentSession {
                                 if *hash_guard != Some(hash) {
                                     *hash_guard = Some(hash);
                                     drop(hash_guard);
-                                    let messages = Arc::make_mut(&mut ctx.messages);
-                                    if let Some(Message::ToolResult(ref mut tr)) =
-                                        messages.last_mut()
+                                    if let Some(Message::ToolResult(mut tr)) =
+                                        ctx.messages.last().cloned()
                                     {
-                                        append_text_to_tool_result(tr, file_block);
-                                        changed = true;
+                                        append_text_to_tool_result(&mut tr, file_block);
+                                        tail_replacement = Some(Message::ToolResult(tr));
                                     }
                                 }
                             } else {
@@ -536,12 +540,9 @@ impl AgentSession {
                                     let next_content = tracked.build_content(target_injected);
                                     tracked.injected_block = target_injected.map(str::to_string);
                                     drop(tracked_guard);
-                                    let messages = Arc::make_mut(&mut ctx.messages);
-                                    if let Some(Message::User(ref mut u)) = messages.get_mut(len - 1)
-                                    {
-                                        u.content = next_content;
-                                        changed = true;
-                                    }
+                                    let mut updated_user = tail_user.clone();
+                                    updated_user.content = next_content;
+                                    tail_replacement = Some(Message::User(updated_user));
                                 }
                             }
                         } else {
@@ -555,32 +556,26 @@ impl AgentSession {
                             if !already_exact {
                                 if let Some(d) = desired {
                                     if tail_span_count > 0 || prev_block.as_deref() != Some(d) {
-                                        let messages = Arc::make_mut(&mut ctx.messages);
-                                        if let Some(Message::User(ref mut u)) =
-                                            messages.get_mut(len - 1)
-                                        {
-                                            if tail_span_count == 0 {
-                                                let base_content = u.content.clone();
-                                                let timestamp = u.timestamp;
-                                                append_moim_in_user_message(u, d);
-                                                *mehh_ai::lock_recover(&tracked_user_tail) =
-                                                    Some(TrackedUserTail {
-                                                        timestamp,
-                                                        base_content,
-                                                        injected_block: Some(d.to_string()),
-                                                    });
-                                            } else {
-                                                replace_moim_in_user_message(u, d);
-                                            }
-                                            changed = true;
+                                        let mut updated_user = tail_user.clone();
+                                        if tail_span_count == 0 {
+                                            let base_content = updated_user.content.clone();
+                                            let timestamp = updated_user.timestamp;
+                                            append_moim_in_user_message(&mut updated_user, d);
+                                            *mehh_ai::lock_recover(&tracked_user_tail) =
+                                                Some(TrackedUserTail {
+                                                    timestamp,
+                                                    base_content,
+                                                    injected_block: Some(d.to_string()),
+                                                });
+                                        } else {
+                                            replace_moim_in_user_message(&mut updated_user, d);
                                         }
+                                        tail_replacement = Some(Message::User(updated_user));
                                     }
                                 } else if tail_span_count > 0 {
-                                    let messages = Arc::make_mut(&mut ctx.messages);
-                                    if let Some(Message::User(ref mut u)) =
-                                        messages.get_mut(len - 1)
-                                    {
-                                        changed |= strip_generated_moim_from_user_message(u);
+                                    let mut updated_user = tail_user.clone();
+                                    if strip_generated_moim_from_user_message(&mut updated_user) {
+                                        tail_replacement = Some(Message::User(updated_user));
                                     }
                                 }
                             }
@@ -609,7 +604,12 @@ impl AgentSession {
                     }
                 }
 
-                if changed {
+                if let Some(tail) = tail_replacement {
+                    Some(mehh_agent::AgentRequestUpdate {
+                        tail_replacement: Some(tail),
+                        ..Default::default()
+                    })
+                } else if changed {
                     Some(mehh_agent::AgentRequestUpdate {
                         context: Some(ctx),
                         ..Default::default()

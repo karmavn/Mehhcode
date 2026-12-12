@@ -33,6 +33,7 @@ pub struct AgentLoopConfig {
     pub stream_options: StreamOptions,
     pub system_prompt: Option<String>,
     pub tools: Vec<Arc<dyn AgentTool>>,
+    pub cached_tool_defs: Option<Arc<[ToolDefinition]>>,
     pub dynamic_tools: Option<DynamicToolsList>,
     pub max_turns: Option<usize>,
     pub steering_queue: Arc<Mutex<VecDeque<Message>>>,
@@ -56,6 +57,7 @@ impl AgentLoopConfig {
             stream_options: StreamOptions::default(),
             system_prompt: None,
             tools: Vec::new(),
+            cached_tool_defs: None,
             dynamic_tools: None,
             max_turns: Some(DEFAULT_MAX_AGENT_TURNS),
             steering_queue: Arc::new(Mutex::new(VecDeque::new())),
@@ -130,11 +132,14 @@ pub async fn run_agent_loop(
         }
     };
 
-    let static_tool_defs: Vec<ToolDefinition> = config
-        .tools
-        .iter()
-        .map(|t| tool_to_definition(t.as_ref()))
-        .collect();
+    let static_tool_defs: Arc<[ToolDefinition]> = config.cached_tool_defs.clone().unwrap_or_else(|| {
+        config
+            .tools
+            .iter()
+            .map(|t| tool_to_definition(t.as_ref()))
+            .collect::<Vec<_>>()
+            .into()
+    });
 
     let mut current_messages = Arc::new(history);
     let mut new_messages: Vec<Message> = Vec::new();
@@ -304,6 +309,17 @@ pub async fn run_agent_loop(
                             active_tools = tools;
                             tools_overridden = true;
                         }
+                    } else if let Some(tail_msg) = update.tail_replacement {
+                        let messages = Arc::make_mut(&mut current_messages);
+                        if let Some(last_cur) = messages.last_mut() {
+                            let sync_new = new_messages.last().is_some_and(|n| n == last_cur);
+                            *last_cur = tail_msg.clone();
+                            if sync_new {
+                                if let Some(last_new) = new_messages.last_mut() {
+                                    *last_new = tail_msg;
+                                }
+                            }
+                        }
                     }
                     if let Some(m) = update.model {
                         current_model = m;
@@ -327,7 +343,7 @@ pub async fn run_agent_loop(
                 StreamRequest {
                     messages: &current_messages,
                     tools: &active_tools,
-                    static_tool_defs: (!tools_overridden).then_some(static_tool_defs.as_slice()),
+                    static_tool_defs: (!tools_overridden).then_some(&*static_tool_defs),
                     model: &current_model,
                     provider: &current_provider,
                     api_key: current_api_key.as_deref(),
@@ -425,7 +441,7 @@ pub async fn run_agent_loop(
                         &assistant_message,
                         &tool_calls,
                         &active_tools,
-                        (!tools_overridden).then_some(static_tool_defs.as_slice()),
+                        (!tools_overridden).then_some(&*static_tool_defs),
                         &current_messages,
                         &config,
                         &on_event,
@@ -3202,5 +3218,45 @@ mod tests {
             .as_deref()
             .unwrap_or("")
             .contains("pause_turn"));
+    }
+
+    #[tokio::test]
+    async fn prepare_request_tail_replacement_updates_tail_in_place_without_context_clone() {
+        let seen_ctx_messages = Arc::new(Mutex::new(Vec::<Vec<Message>>::new()));
+        let seen_ref = Arc::clone(&seen_ctx_messages);
+
+        let provider = Arc::new(FauxProvider::new());
+        provider.add_response(faux_assistant_message("done"));
+
+        let mut config = AgentLoopConfig::new(faux_model(), provider);
+        config.prepare_request = Some(Arc::new(move |req_ctx, _cancel| {
+            let seen = Arc::clone(&seen_ref);
+            Box::pin(async move {
+                let Some(last) = req_ctx.context.messages.last().cloned() else {
+                    return None;
+                };
+                if let Message::User(mut u) = last {
+                    u.content = UserContent::Text("rewritten tail".to_string());
+                    return Some(crate::types::AgentRequestUpdate {
+                        tail_replacement: Some(Message::User(u)),
+                        ..Default::default()
+                    });
+                }
+                let _ = seen;
+                None
+            })
+        }));
+
+        let prompt = Message::User(UserMessage {
+            content: UserContent::Text("original tail".to_string()),
+            timestamp: 42,
+        });
+        let out = run_agent_loop(vec![prompt], vec![], config, None).await;
+        match &out[0] {
+            Message::User(u) => {
+                assert_eq!(u.content, UserContent::Text("rewritten tail".to_string()));
+            }
+            other => panic!("expected rewritten user message, got {other:?}"),
+        }
     }
 }

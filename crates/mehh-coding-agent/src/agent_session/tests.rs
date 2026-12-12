@@ -502,6 +502,21 @@ fn test_sync_mcp_tools_preserves_codemode_and_catalog_handles() {
     let _ = std::fs::remove_dir_all(temp_dir);
 }
 
+fn apply_test_request_update(
+    mut messages: Vec<Message>,
+    update: mehh_agent::types::AgentRequestUpdate,
+) -> Vec<Message> {
+    if let Some(ctx) = update.context {
+        return Arc::unwrap_or_clone(ctx.messages);
+    }
+    if let Some(tail) = update.tail_replacement {
+        if let Some(last) = messages.last_mut() {
+            *last = tail;
+        }
+    }
+    messages
+}
+
 #[tokio::test]
 async fn prepare_request_replaces_moim_block_instead_of_appending() {
     let dir = std::env::temp_dir().join(format!("agent_session_moim_{}", uuid::Uuid::now_v7()));
@@ -553,7 +568,7 @@ async fn prepare_request_replaces_moim_block_instead_of_appending() {
             thinking_level: None,
         };
         let update = hook(ctx, CancellationToken::new()).await.expect("update");
-        messages = Arc::unwrap_or_clone(update.context.expect("context").messages);
+        messages = apply_test_request_update(messages, update);
     }
     let text = match messages.last().expect("user message") {
         Message::User(u) => match &u.content {
@@ -1115,16 +1130,17 @@ async fn prepare_request_deduplicates_moim_blocks_across_messages() {
         }
         other => other,
     };
+    let init_msgs = vec![stale_msg.clone(), dup_latest];
     let ctx = mehh_agent::types::PrepareRequestContext {
         context: mehh_agent::types::AgentContext {
-            messages: Arc::new(vec![stale_msg.clone(), dup_latest]),
+            messages: Arc::new(init_msgs.clone()),
             tools: None,
         },
         model: faux_model(),
         thinking_level: None,
     };
     let update = hook(ctx, CancellationToken::new()).await.expect("update");
-    let out_msgs = update.context.expect("context").messages;
+    let out_msgs = apply_test_request_update(init_msgs, update);
     assert_eq!(out_msgs.len(), 2);
     assert_eq!(
         out_msgs[0], stale_msg,
@@ -2628,10 +2644,11 @@ async fn prepare_request_appends_moim_file_delta_at_tail_when_disk_changes() {
     std::fs::write(&moim_path, "Goal B").unwrap();
     let ast = Message::Assistant(mehh_ai::faux_assistant_message("a1"));
     let tr1 = mk_tr("t1", "ok");
+    let base2 = vec![msgs_after_user[0].clone(), ast.clone(), tr1];
     let update2 = hook(
         mehh_agent::types::PrepareRequestContext {
             context: mehh_agent::types::AgentContext {
-                messages: Arc::new(vec![msgs_after_user[0].clone(), ast.clone(), tr1]),
+                messages: Arc::new(base2.clone()),
                 tools: None,
             },
             model: faux_model(),
@@ -2641,7 +2658,7 @@ async fn prepare_request_appends_moim_file_delta_at_tail_when_disk_changes() {
     )
     .await
     .expect("disk change must trigger update on tail ToolResult");
-    let out2 = update2.context.expect("context").messages;
+    let out2 = apply_test_request_update(base2, update2);
     assert_eq!(
         out2[0], msgs_after_user[0],
         "historical user message must stay byte-identical on disk MOIM update"
@@ -2691,10 +2708,11 @@ async fn prepare_request_appends_moim_file_delta_at_tail_when_disk_changes() {
     // Recreate MOIM.md with original "Goal A": delivers again because hash was reset.
     std::fs::write(&moim_path, "Goal A").unwrap();
     let tr4 = mk_tr("t4", "ok4");
+    let base5 = vec![out2[0].clone(), ast, tr4];
     let update5 = hook(
         mehh_agent::types::PrepareRequestContext {
             context: mehh_agent::types::AgentContext {
-                messages: Arc::new(vec![out2[0].clone(), ast, tr4]),
+                messages: Arc::new(base5.clone()),
                 tools: None,
             },
             model: faux_model(),
@@ -2704,7 +2722,8 @@ async fn prepare_request_appends_moim_file_delta_at_tail_when_disk_changes() {
     )
     .await
     .expect("recreated MOIM.md must be delivered");
-    let tr4_text = match update5.context.expect("context").messages.last().unwrap() {
+    let out5 = apply_test_request_update(base5, update5);
+    let tr4_text = match out5.last().unwrap() {
         Message::ToolResult(tr) => match &tr.content[0] {
             mehh_ai::ToolResultContentBlock::Text(t) => t.text.clone(),
             _ => panic!("expected text"),
@@ -2786,7 +2805,7 @@ async fn prepare_request_reattaches_checklist_after_mid_turn_compaction() {
     )
     .await
     .expect("post-compaction continuation must re-attach checklist once despite bridge User");
-    let out = update.context.expect("context").messages;
+    let out = apply_test_request_update(retry_history.clone(), update);
     assert_eq!(out.len(), retry_history.len());
     assert_eq!(
         out[..retry_history.len() - 1],
@@ -3940,14 +3959,15 @@ async fn steering_and_post_compaction_user_messages_preserve_closed_literal_work
     );
 
     session.todo_state.write().await.add("Task 2".to_string());
+    let steering_msgs = vec![
+        primary_user,
+        Message::Assistant(mehh_ai::faux_assistant_message("working")),
+        steering_msg,
+    ];
     let updated_steering = hook(
         mehh_agent::types::PrepareRequestContext {
             context: mehh_agent::types::AgentContext {
-                messages: Arc::new(vec![
-                    primary_user,
-                    Message::Assistant(mehh_ai::faux_assistant_message("working")),
-                    steering_msg,
-                ]),
+                messages: Arc::new(steering_msgs.clone()),
                 tools: None,
             },
             model: faux_model(),
@@ -3957,7 +3977,8 @@ async fn steering_and_post_compaction_user_messages_preserve_closed_literal_work
     )
     .await
     .expect("expected update when todo list changed");
-    let steering_wire = match updated_steering.context.unwrap().messages.last().unwrap() {
+    let out_steering = apply_test_request_update(steering_msgs, updated_steering);
+    let steering_wire = match out_steering.last().unwrap() {
         Message::User(u) => u.content.text(),
         other => panic!("expected User, got {other:?}"),
     };

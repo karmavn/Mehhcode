@@ -75,7 +75,7 @@ impl LlmProvider for GoogleProvider {
 
         tokio::spawn(async move {
             let body_bytes = match body_res {
-                Ok(b) => b,
+                Ok(b) => bytes::Bytes::from(b),
                 Err(msg) => {
                     let mut err_msg = AssistantMessage::empty_for_model(&model);
                     err_msg.stop_reason = StopReason::Error;
@@ -635,7 +635,7 @@ pub fn build_google_request(
     context: &Context,
     options: &StreamOptions,
 ) -> serde_json::Value {
-    use crate::transform_messages::transform_messages;
+    use crate::transform_messages::transform_messages_cow;
     use crate::unicode::sanitize_surrogates_cow;
 
     let mut system_text = String::new();
@@ -651,7 +651,7 @@ pub fn build_google_request(
         push_sys(sys);
     }
 
-    let transformed_messages = transform_messages(
+    let transformed_messages = transform_messages_cow(
         &context.messages,
         model,
         Some(|id: &str, m: &Model, _a: &AssistantMessage| normalize_google_tool_call_id(id, m)),

@@ -235,6 +235,8 @@ pub struct PrepareRequestContext {
 #[derive(Clone, Default)]
 pub struct AgentRequestUpdate {
     pub context: Option<AgentContext>,
+    /// Lightweight single-tail replacement avoiding cloning the full message history `Vec`.
+    pub tail_replacement: Option<Message>,
     pub model: Option<mehh_ai::Model>,
     pub provider: Option<Arc<dyn mehh_ai::LlmProvider>>,
     pub api_key: Option<Option<String>>,
@@ -245,6 +247,7 @@ impl std::fmt::Debug for AgentRequestUpdate {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AgentRequestUpdate")
             .field("context", &self.context)
+            .field("tail_replacement", &self.tail_replacement)
             .field("model", &self.model)
             .field("provider", &self.provider.as_ref().map(|_| "<LlmProvider>"))
             .field(

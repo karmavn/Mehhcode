@@ -50,6 +50,7 @@ pub struct Agent {
     provider: Arc<dyn LlmProvider>,
     system_prompt: Option<String>,
     tools: Vec<Arc<dyn AgentTool>>,
+    cached_tool_defs: Option<Arc<[mehh_ai::ToolDefinition]>>,
     stream_options: StreamOptions,
     messages: Vec<Message>,
     steering_queue: Arc<Mutex<VecDeque<Message>>>,
@@ -83,6 +84,7 @@ impl Agent {
             provider,
             system_prompt: None,
             tools: Vec::new(),
+            cached_tool_defs: None,
             stream_options: StreamOptions::default(),
             messages: Vec::new(),
             steering_queue: Arc::new(Mutex::new(VecDeque::new())),
@@ -108,6 +110,13 @@ impl Agent {
 
     pub fn with_tools(mut self, tools: Vec<Arc<dyn AgentTool>>) -> Self {
         mehh_ai::write_recover(&self.state).tools = tools.clone();
+        self.cached_tool_defs = (!tools.is_empty()).then(|| {
+            tools
+                .iter()
+                .map(|t| crate::types::tool_to_definition(t.as_ref()))
+                .collect::<Vec<_>>()
+                .into()
+        });
         self.tools = tools;
         self
     }
@@ -150,6 +159,13 @@ impl Agent {
 
     pub fn set_tools(&mut self, tools: Vec<Arc<dyn AgentTool>>) {
         mehh_ai::write_recover(&self.state).tools = tools.clone();
+        self.cached_tool_defs = (!tools.is_empty()).then(|| {
+            tools
+                .iter()
+                .map(|t| crate::types::tool_to_definition(t.as_ref()))
+                .collect::<Vec<_>>()
+                .into()
+        });
         self.tools = tools;
     }
 
@@ -296,6 +312,7 @@ impl Agent {
             stream_options: self.stream_options.clone(),
             system_prompt: self.system_prompt.clone(),
             tools: self.tools.clone(),
+            cached_tool_defs: self.cached_tool_defs.clone(),
             dynamic_tools: None,
             max_turns: self.max_turns,
             steering_queue: self.steering_queue.clone(),

@@ -65,7 +65,7 @@ impl LlmProvider for AnthropicProvider {
 
         tokio::spawn(async move {
             let body_bytes = match body_res {
-                Ok(b) => b,
+                Ok(b) => bytes::Bytes::from(b),
                 Err(msg) => {
                     let mut err_msg = AssistantMessage::empty_for_model(&model);
                     err_msg.stop_reason = StopReason::Error;
@@ -381,13 +381,15 @@ fn build_oauth_tool_name_maps(
     (forward, reverse)
 }
 
-/// Restores a Claude Code canonical tool name back to the declared tool name.
-pub fn from_claude_code_name(name: &str, declared_tools: &[ToolDefinition]) -> String {
-    if !declared_tools.is_empty() {
-        let (_, reverse) = build_oauth_tool_name_maps(declared_tools);
-        if let Some(orig) = reverse.get(name) {
-            return orig.clone();
-        }
+/// Restores a Claude Code canonical tool name back to the declared tool name
+/// using an already-built reverse OAuth tool map.
+fn from_claude_code_name_with_reverse_map(
+    name: &str,
+    declared_tools: &[ToolDefinition],
+    reverse: &HashMap<String, String>,
+) -> String {
+    if let Some(orig) = reverse.get(name) {
+        return orig.clone();
     }
     for tool in declared_tools {
         if tool.name == name {
@@ -405,6 +407,15 @@ pub fn from_claude_code_name(name: &str, declared_tools: &[ToolDefinition]) -> S
         }
     }
     name.to_string()
+}
+
+/// Restores a Claude Code canonical tool name back to the declared tool name.
+pub fn from_claude_code_name(name: &str, declared_tools: &[ToolDefinition]) -> String {
+    if !declared_tools.is_empty() {
+        let (_, reverse) = build_oauth_tool_name_maps(declared_tools);
+        return from_claude_code_name_with_reverse_map(name, declared_tools, &reverse);
+    }
+    from_claude_code_name_with_reverse_map(name, declared_tools, &HashMap::new())
 }
 
 /// Cap a thinking budget so at least MIN_ANSWER_TOKENS remain under a shared response ceiling.
@@ -708,7 +719,7 @@ pub fn build_anthropic_request(
     options: &StreamOptions,
     is_oauth: bool,
 ) -> serde_json::Value {
-    use crate::transform_messages::{split_error_tool_result_images, transform_messages};
+    use crate::transform_messages::{split_error_tool_result_images, transform_messages_cow};
 
     let trimmed_base = model.base_url.trim();
     let is_official_host = trimmed_base.is_empty()
@@ -759,7 +770,7 @@ pub fn build_anthropic_request(
     }
     let mut extra_system_text = String::new();
 
-    let transformed_messages = transform_messages(
+    let transformed_messages = transform_messages_cow(
         &context.messages,
         model,
         Some(|id: &str, _m: &Model, _a: &AssistantMessage| normalize_anthropic_tool_call_id(id)),
@@ -1388,6 +1399,7 @@ pub struct AnthropicStreamState {
     open_blocks: HashMap<usize, AnthropicOpenBlock>,
     pub is_oauth: bool,
     pub declared_tools: Vec<ToolDefinition>,
+    oauth_reverse_tool_map: HashMap<String, String>,
     secrets: Vec<String>,
     cache_write_1h: u64,
 }
@@ -1404,6 +1416,7 @@ impl AnthropicStreamState {
             open_blocks: HashMap::new(),
             is_oauth: false,
             declared_tools: Vec::new(),
+            oauth_reverse_tool_map: HashMap::new(),
             secrets: Vec::new(),
             cache_write_1h: 0,
         }
@@ -1419,9 +1432,23 @@ impl AnthropicStreamState {
         self.is_oauth = is_oauth;
     }
 
-    /// Sets declared tools for restoring original tool names.
+    /// Sets declared tools for restoring original tool names and caches the OAuth reverse map.
     pub fn set_declared_tools(&mut self, tools: Vec<ToolDefinition>) {
+        self.oauth_reverse_tool_map = if tools.is_empty() {
+            HashMap::new()
+        } else {
+            build_oauth_tool_name_maps(&tools).1
+        };
         self.declared_tools = tools;
+    }
+
+    /// Restores an OAuth tool name using the cached reverse map.
+    pub fn resolve_oauth_tool_name(&self, raw_name: &str) -> String {
+        from_claude_code_name_with_reverse_map(
+            raw_name,
+            &self.declared_tools,
+            &self.oauth_reverse_tool_map,
+        )
     }
 
     fn ensure_started(&mut self, out: &mut Vec<AssistantMessageEvent>) {
@@ -1627,7 +1654,7 @@ impl AnthropicStreamState {
                                 .unwrap_or("")
                                 .to_string();
                             let name = if self.is_oauth {
-                                from_claude_code_name(&raw_name, &self.declared_tools)
+                                self.resolve_oauth_tool_name(&raw_name)
                             } else {
                                 raw_name
                             };
@@ -4176,5 +4203,44 @@ event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,
             false,
         );
         assert!(req_null.get("thinking").is_none());
+    }
+
+    #[test]
+    fn oauth_stream_state_caches_reverse_tool_map_across_tool_calls() {
+        let model = Model {
+            id: "claude-sonnet-4-5".to_string(),
+            name: "Claude Sonnet 4.5".to_string(),
+            api: "anthropic-messages".to_string(),
+            provider: "anthropic".to_string(),
+            base_url: "https://api.anthropic.com".to_string(),
+            ..Default::default()
+        };
+        let declared = vec![
+            ToolDefinition {
+                name: "Read".to_string(),
+                description: "Cap Read".to_string(),
+                parameters: serde_json::json!({"type": "object"}),
+            },
+            ToolDefinition {
+                name: "read".to_string(),
+                description: "Lower read".to_string(),
+                parameters: serde_json::json!({"type": "object"}),
+            },
+            ToolDefinition {
+                name: "web_fetch".to_string(),
+                description: "Fetch".to_string(),
+                parameters: serde_json::json!({"type": "object"}),
+            },
+        ];
+        let mut st = AnthropicStreamState::new(&model);
+        st.set_oauth(true);
+        st.set_declared_tools(declared.clone());
+        assert_eq!(st.resolve_oauth_tool_name("Read"), "Read");
+        assert_eq!(st.resolve_oauth_tool_name("read"), "read");
+        assert_eq!(st.resolve_oauth_tool_name("WebFetch"), "web_fetch");
+        assert_eq!(
+            st.resolve_oauth_tool_name("unknown_tool"),
+            from_claude_code_name("unknown_tool", &declared)
+        );
     }
 }

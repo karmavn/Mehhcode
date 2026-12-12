@@ -112,6 +112,41 @@ pub fn split_error_tool_result_images(msg: &ToolResultMessage) -> Option<SplitEr
     })
 }
 
+/// Cow helper splitting images out of error `ToolResult` messages when any exist.
+pub fn split_error_tool_result_images_cow<'a>(
+    messages: std::borrow::Cow<'a, [Message]>,
+) -> std::borrow::Cow<'a, [Message]> {
+    let any_error_images = messages.iter().any(|m| {
+        matches!(
+            m,
+            Message::ToolResult(tr)
+                if tr.is_error
+                    && tr
+                        .content
+                        .iter()
+                        .any(|b| matches!(b, ToolResultContentBlock::Image(_)))
+        )
+    });
+    if !any_error_images {
+        return messages;
+    }
+    let mut owned = messages.into_owned();
+    for msg in &mut owned {
+        if let Message::ToolResult(ref mut tr) = msg {
+            if tr.is_error
+                && tr
+                    .content
+                    .iter()
+                    .any(|b| matches!(b, ToolResultContentBlock::Image(_)))
+            {
+                tr.content =
+                    replace_images_with_placeholder(&tr.content, ERROR_TOOL_IMAGE_PLACEHOLDER);
+            }
+        }
+    }
+    std::borrow::Cow::Owned(owned)
+}
+
 /// Fast deterministic hash matching TypeScript `shortHash` in `packages/ai/src/utils/hash.ts`.
 pub fn short_hash(s: &str) -> String {
     let mut h1: u32 = 0xdeadbeef;
@@ -168,6 +203,112 @@ pub(crate) fn sanitize_and_cap_tool_call_id(id: &str, max_len: usize) -> String 
     }
     let prefix_len = max_len - hash.len() - 1;
     format!("{}_{}", &sanitized[..prefix_len], hash)
+}
+
+fn needs_transform(messages: &[Message], model: &Model) -> bool {
+    let model_supports_image = model.input.iter().any(|inp| inp == "image");
+    let mut pending_tool_calls: Vec<(&str, &str, bool)> = Vec::new();
+
+    for msg in messages {
+        match msg {
+            Message::System(_) => {
+                if !pending_tool_calls.is_empty() {
+                    return true;
+                }
+            }
+            Message::ToolResult(tr) => {
+                if tr.details.is_some() {
+                    return true;
+                }
+                if !model_supports_image
+                    && tr
+                        .content
+                        .iter()
+                        .any(|b| matches!(b, ToolResultContentBlock::Image(_)))
+                {
+                    return true;
+                }
+                let slot_idx = pending_tool_calls
+                    .iter()
+                    .position(|(id, name, matched)| {
+                        !*matched && *id == tr.tool_call_id && *name == tr.tool_name
+                    })
+                    .or_else(|| {
+                        pending_tool_calls
+                            .iter()
+                            .position(|(id, _, matched)| !*matched && *id == tr.tool_call_id)
+                    });
+                let Some(idx) = slot_idx else {
+                    return true;
+                };
+                pending_tool_calls[idx].2 = true;
+            }
+            Message::Assistant(a) => {
+                if a.stop_reason.is_terminal_failure() {
+                    return true;
+                }
+                if pending_tool_calls.iter().any(|(_, _, matched)| !*matched) {
+                    return true;
+                }
+                pending_tool_calls.clear();
+                let is_same_model = a.provider.eq_ignore_ascii_case(&model.provider)
+                    && a.api.eq_ignore_ascii_case(&model.api)
+                    && a.model == model.id;
+                if !is_same_model || a.content.is_empty() {
+                    return true;
+                }
+                for block in &a.content {
+                    match block {
+                        AssistantContentBlock::Thinking(thinking) => {
+                            if !(thinking.redacted == Some(true)
+                                || thinking.thinking_signature.is_some()
+                                || !thinking.thinking.trim().is_empty())
+                            {
+                                return true;
+                            }
+                        }
+                        AssistantContentBlock::Text(_) => {}
+                        AssistantContentBlock::ToolCall(tc) => {
+                            pending_tool_calls.push((tc.id.as_str(), tc.name.as_str(), false));
+                        }
+                    }
+                }
+            }
+            Message::User(u) => {
+                if pending_tool_calls.iter().any(|(_, _, matched)| !*matched) {
+                    return true;
+                }
+                pending_tool_calls.clear();
+                if !model_supports_image
+                    && matches!(
+                        &u.content,
+                        UserContent::Blocks(blocks)
+                            if blocks.iter().any(|b| matches!(b, UserContentBlock::Image(_)))
+                    )
+                {
+                    return true;
+                }
+            }
+        }
+    }
+
+    pending_tool_calls.iter().any(|(_, _, matched)| !*matched)
+}
+
+/// Zero-clone `Cow` variant of [`transform_messages`]. Borrows `messages` unchanged
+/// whenever no normalization, stripping, or synthetic repair is needed.
+pub fn transform_messages_cow<'a, F>(
+    messages: &'a [Message],
+    model: &Model,
+    normalize_tool_call_id: Option<F>,
+) -> std::borrow::Cow<'a, [Message]>
+where
+    F: FnMut(&str, &Model, &AssistantMessage) -> String,
+{
+    if !needs_transform(messages, model) {
+        return std::borrow::Cow::Borrowed(messages);
+    }
+    std::borrow::Cow::Owned(transform_messages(messages, model, normalize_tool_call_id))
 }
 
 pub fn transform_messages<F>(
@@ -1447,5 +1588,85 @@ mod tests {
             other => panic!("expected Assistant at index 2, got {other:?}"),
         };
         assert!(matches!(same_asst.content[0], AssistantContentBlock::Thinking(_)));
+    }
+
+    #[test]
+    fn transform_messages_cow_borrows_clean_same_model_history_and_clones_when_mutation_needed() {
+        use std::borrow::Cow;
+        let model = make_test_model("claude-sonnet-4-5", "anthropic", "anthropic-messages", false);
+        let clean = vec![
+            Message::User(UserMessage {
+                content: UserContent::Text("hello".to_string()),
+                timestamp: 1,
+            }),
+            Message::Assistant(make_assistant_message(
+                &model,
+                vec![
+                    AssistantContentBlock::Thinking(ThinkingContent {
+                        thinking: "plan".to_string(),
+                        thinking_signature: Some("sig".to_string()),
+                        redacted: None,
+                    }),
+                    AssistantContentBlock::ToolCall(ToolCall {
+                        id: "call_1".to_string(),
+                        name: "read".to_string(),
+                        arguments: serde_json::Map::from_iter([(
+                            "path".to_string(),
+                            serde_json::json!("a.rs"),
+                        )]),
+                        arguments_error: None,
+                        thought_signature: None,
+                    }),
+                ],
+                StopReason::ToolUse,
+            )),
+            Message::ToolResult(ToolResultMessage {
+                tool_call_id: "call_1".to_string(),
+                tool_name: "read".to_string(),
+                content: vec![ToolResultContentBlock::Text(TextContent {
+                    text: "ok".to_string(),
+                    text_signature: None,
+                })],
+                details: None,
+                is_error: false,
+                timestamp: 3,
+                duration_ms: None,
+                usage: None,
+            }),
+        ];
+
+        let borrowed = transform_messages_cow(
+            &clean,
+            &model,
+            None::<fn(&str, &Model, &AssistantMessage) -> String>,
+        );
+        assert!(
+            matches!(borrowed, Cow::Borrowed(_)),
+            "clean same-model history must borrow without cloning"
+        );
+        assert_eq!(borrowed.as_ref(), clean.as_slice());
+
+        let mut dirty = clean.clone();
+        if let Message::ToolResult(ref mut tr) = dirty[2] {
+            tr.details = Some(serde_json::json!({"heavy": true}));
+        }
+        let owned = transform_messages_cow(
+            &dirty,
+            &model,
+            None::<fn(&str, &Model, &AssistantMessage) -> String>,
+        );
+        assert!(
+            matches!(owned, Cow::Owned(_)),
+            "tool result with details must clone and strip details"
+        );
+        assert_eq!(
+            owned.as_ref(),
+            transform_messages(
+                &dirty,
+                &model,
+                None::<fn(&str, &Model, &AssistantMessage) -> String>,
+            )
+            .as_slice()
+        );
     }
 }

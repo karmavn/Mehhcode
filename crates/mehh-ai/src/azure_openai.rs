@@ -302,7 +302,7 @@ impl LlmProvider for AzureOpenAiResponsesProvider {
 
         tokio::spawn(async move {
             let body_bytes = match body_res {
-                Ok(b) => b,
+                Ok(b) => bytes::Bytes::from(b),
                 Err(msg) => {
                     let mut err_msg = AssistantMessage::empty_for_model(&model);
                     err_msg.stop_reason = StopReason::Error;

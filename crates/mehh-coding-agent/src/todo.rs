@@ -212,6 +212,76 @@ fn escape_working_checklist_tags(input: &str) -> std::borrow::Cow<'_, str> {
     std::borrow::Cow::Owned(out)
 }
 
+const MOIM_RACY_CLEAN_WINDOW: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Cached reader for `<cwd>/.mehh/MOIM.md` keyed on `(mtime, len)` with a 2s racy-clean rule.
+#[derive(Debug, Default)]
+pub(crate) struct MoimFileCache {
+    last_meta: Option<(std::time::SystemTime, u64)>,
+    last_content: Option<String>,
+    #[cfg(test)]
+    pub(crate) read_count: usize,
+}
+
+impl MoimFileCache {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn read_cached(&mut self, cwd: &Path) -> Option<String> {
+        self.read_cached_at(cwd, std::time::SystemTime::now())
+    }
+
+    pub(crate) fn read_cached_at(
+        &mut self,
+        cwd: &Path,
+        now: std::time::SystemTime,
+    ) -> Option<String> {
+        let mehh_dir = cwd.join(".mehh");
+        let Ok(mehh_meta) = std::fs::symlink_metadata(&mehh_dir) else {
+            self.last_meta = None;
+            self.last_content = None;
+            return None;
+        };
+        if mehh_meta.file_type().is_symlink() {
+            self.last_meta = None;
+            self.last_content = None;
+            return None;
+        }
+        let moim_path = mehh_dir.join("MOIM.md");
+        let Ok(moim_meta) = std::fs::symlink_metadata(&moim_path) else {
+            self.last_meta = None;
+            self.last_content = None;
+            return None;
+        };
+        if moim_meta.file_type().is_symlink() {
+            self.last_meta = None;
+            self.last_content = None;
+            return None;
+        }
+        let mtime = moim_meta.modified().ok();
+        let len = moim_meta.len();
+        if let (Some(mtime), Some((cached_mtime, cached_len))) = (mtime, self.last_meta) {
+            if cached_mtime == mtime
+                && cached_len == len
+                && now
+                    .duration_since(mtime)
+                    .is_ok_and(|age| age > MOIM_RACY_CLEAN_WINDOW)
+            {
+                return self.last_content.clone();
+            }
+        }
+        #[cfg(test)]
+        {
+            self.read_count += 1;
+        }
+        let fresh = read_bounded_moim(cwd);
+        self.last_meta = mtime.filter(|_| fresh.is_some()).map(|t| (t, len));
+        self.last_content = fresh.clone();
+        fresh
+    }
+}
+
 pub(crate) fn read_bounded_moim(cwd: &Path) -> Option<String> {
     use std::io::Read;
     let mehh_dir = cwd.join(".mehh");
@@ -763,5 +833,46 @@ mod tests {
                 "symlink .mehh directory inside cwd must still be rejected by read_bounded_moim"
             );
         }
+    }
+
+    #[test]
+    fn moim_file_cache_respects_racy_clean_2s_window_and_reuses_old_unchanged_file() {
+        let dir = crate::TempTestDir::new("moim_cache_racy");
+        let mehh_dir = dir.path().join(".mehh");
+        std::fs::create_dir_all(&mehh_dir).unwrap();
+        let moim_path = mehh_dir.join("MOIM.md");
+        std::fs::write(&moim_path, "goal_alpha").unwrap();
+        let mtime = std::fs::metadata(&moim_path).unwrap().modified().unwrap();
+
+        let mut cache = MoimFileCache::new();
+        // Within 2s (racy-clean window): always reads from disk.
+        assert_eq!(
+            cache.read_cached_at(dir.path(), mtime + std::time::Duration::from_millis(500)),
+            Some("goal_alpha".to_string())
+        );
+        assert_eq!(cache.read_count, 1);
+
+        // Same-length rewrite inside 2s window MUST still be observed (never stale).
+        std::fs::write(&moim_path, "goal_bravo").unwrap();
+        assert_eq!(
+            cache.read_cached_at(dir.path(), mtime + std::time::Duration::from_millis(500)),
+            Some("goal_bravo".to_string())
+        );
+        assert_eq!(cache.read_count, 2);
+
+        // Unchanged file strictly past 2s MUST reuse cached content without extra disk read.
+        let mtime2 = std::fs::metadata(&moim_path).unwrap().modified().unwrap();
+        assert_eq!(
+            cache.read_cached_at(dir.path(), mtime2 + std::time::Duration::from_secs(3)),
+            Some("goal_bravo".to_string())
+        );
+        assert_eq!(cache.read_count, 2);
+
+        // If MOIM.md disappears, cache invalidates and returns None.
+        std::fs::remove_file(&moim_path).unwrap();
+        assert_eq!(
+            cache.read_cached_at(dir.path(), mtime2 + std::time::Duration::from_secs(3)),
+            None
+        );
     }
 }

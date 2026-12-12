@@ -175,10 +175,10 @@ pub fn build_mistral_request(
     context: &Context,
     options: &StreamOptions,
 ) -> serde_json::Value {
-    use crate::transform_messages::transform_messages;
+    use crate::transform_messages::transform_messages_cow;
 
     let mut normalizer = MistralToolCallIdNormalizer::new();
-    let transformed_messages = transform_messages(
+    let transformed_messages = transform_messages_cow(
         &context.messages,
         model,
         Some(|id: &str, _m: &Model, _a: &AssistantMessage| normalizer.normalize(id)),
@@ -568,7 +568,7 @@ impl LlmProvider for MistralProvider {
 
         tokio::spawn(async move {
             let body_bytes = match body_res {
-                Ok(b) => b,
+                Ok(b) => bytes::Bytes::from(b),
                 Err(msg) => {
                     let mut err_msg = AssistantMessage::empty_for_model(&model);
                     err_msg.stop_reason = StopReason::Error;

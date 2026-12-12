@@ -75,7 +75,7 @@ impl LlmProvider for OpenAiResponsesProvider {
 
         tokio::spawn(async move {
             let body_bytes = match body_res {
-                Ok(b) => b,
+                Ok(b) => bytes::Bytes::from(b),
                 Err(msg) => {
                     let mut err_msg = AssistantMessage::empty_for_model(&model);
                     err_msg.stop_reason = StopReason::Error;
@@ -354,7 +354,7 @@ pub fn build_openai_responses_request(
     context: &Context,
     options: &StreamOptions,
 ) -> serde_json::Value {
-    use crate::transform_messages::transform_messages;
+    use crate::transform_messages::transform_messages_cow;
     use crate::unicode::sanitize_surrogates_cow;
 
     let mut instructions = String::new();
@@ -370,7 +370,7 @@ pub fn build_openai_responses_request(
         push_inst(sys);
     }
 
-    let transformed_messages = transform_messages(
+    let transformed_messages = transform_messages_cow(
         &context.messages,
         model,
         Some(|id: &str, m: &Model, a: &AssistantMessage| normalize_responses_tool_call_id(id, m, a)),
@@ -379,7 +379,7 @@ pub fn build_openai_responses_request(
     let mut input_items: Vec<serde_json::Value> = Vec::new();
     let mut has_seen_non_system = false;
 
-    for msg in &transformed_messages {
+    for msg in transformed_messages.iter() {
         match msg {
             Message::System(sys) => {
                 if !has_seen_non_system {

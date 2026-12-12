@@ -602,7 +602,7 @@ pub fn build_bedrock_request(
     context: &Context,
     options: &StreamOptions,
 ) -> serde_json::Value {
-    use crate::transform_messages::{split_error_tool_result_images, transform_messages};
+    use crate::transform_messages::{split_error_tool_result_images, transform_messages_cow};
     use crate::unicode::sanitize_surrogates_cow;
 
     let base_system_text = context
@@ -613,7 +613,7 @@ pub fn build_bedrock_request(
         .map(|s| s.into_owned());
     let mut extra_system_texts = Vec::new();
 
-    let transformed_messages = transform_messages(
+    let transformed_messages = transform_messages_cow(
         &context.messages,
         model,
         Some(|id: &str, _m: &Model, _a: &AssistantMessage| normalize_bedrock_tool_call_id(id)),
@@ -1063,7 +1063,7 @@ pub fn build_bedrock_request(
     // Bedrock Converse rejects requests containing toolUse/toolResult in history without toolConfig.
     if tool_specs.is_empty() && options.tool_choice != Some(ToolChoice::None) {
         let mut seen_hist_tools = std::collections::HashSet::new();
-        for msg in &transformed_messages {
+        for msg in transformed_messages.iter() {
             match msg {
                 Message::Assistant(a) => {
                     for b in &a.content {
@@ -1867,7 +1867,7 @@ impl LlmProvider for BedrockProvider {
 
         tokio::spawn(async move {
             let body_bytes = match body_res {
-                Ok(b) => b,
+                Ok(b) => bytes::Bytes::from(b),
                 Err(msg) => {
                     let mut err_msg = AssistantMessage::empty_for_model(&model);
                     err_msg.stop_reason = StopReason::Error;
