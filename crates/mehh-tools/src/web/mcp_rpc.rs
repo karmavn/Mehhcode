@@ -279,7 +279,7 @@ pub fn is_rate_limit_message(message: &str) -> bool {
         b"slow down".as_slice(),
     ]
     .iter()
-    .any(|marker| super::html_markdown::contains_ascii_ci(bytes, marker))
+    .any(|marker| crate::core::text::contains_ascii_ci(bytes, marker))
         || has_word_429(message)
 }
 

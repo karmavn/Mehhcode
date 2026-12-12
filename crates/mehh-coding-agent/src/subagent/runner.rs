@@ -86,16 +86,6 @@ pub(super) fn finalize_wait_budget(remaining: Duration) -> Duration {
     remaining.min(Duration::from_secs(SUBAGENT_FINALIZE_TIMEOUT_SECS))
 }
 
-/// RAII guard: cancels the child token whenever the run scope exits —
-/// timeout, error, or the parent dropping this future mid-run.
-pub(super) struct CancelOnDrop(pub(super) CancellationToken);
-
-impl Drop for CancelOnDrop {
-    fn drop(&mut self) {
-        self.0.cancel();
-    }
-}
-
 /// Removes a child from the registry on every exit path, including a dropped
 /// future that never reaches its explicit unregister call.
 pub(super) struct RegistrationGuard {
@@ -333,7 +323,7 @@ impl SubagentTool {
         events: &Mutex<Vec<SubagentEvent>>,
         outcome: &Result<String, ChildRunError>,
         cancel: &CancellationToken,
-        on_update: Option<AgentToolUpdateCallback>,
+        on_update: Option<&AgentToolUpdateCallback>,
         prefix: &str,
     ) -> Result<(), String> {
         let (status, failure_class, error, result, terminal_kind, terminal_detail) = match outcome {
@@ -388,7 +378,7 @@ impl SubagentTool {
             manifest.events = event_log.clone();
         }
 
-        if let Some(ref cb) = on_update {
+        if let Some(cb) = on_update {
             cb(prefixed_update(
                 &manifest.agent_id,
                 &manifest.mode,
@@ -424,7 +414,7 @@ impl SubagentTool {
         events: &Mutex<Vec<SubagentEvent>>,
         outcome: Result<String, ChildRunError>,
         cancel: &CancellationToken,
-        on_update: Option<AgentToolUpdateCallback>,
+        on_update: Option<&AgentToolUpdateCallback>,
         prefix: &str,
     ) -> Result<String, String> {
         Self::finalize_subagent_manifest(
@@ -453,7 +443,7 @@ impl SubagentTool {
                 &events,
                 outcome,
                 &cancel_copy,
-                on_update,
+                on_update.as_ref(),
                 &prefix_owned,
             );
             (manifest_copy, out)
@@ -488,7 +478,7 @@ impl SubagentTool {
                 &events,
                 &outcome,
                 &cancel_copy,
-                on_update,
+                on_update.as_ref(),
                 &prefix_owned,
             );
             (manifest_copy, out)
@@ -622,6 +612,12 @@ impl SubagentTool {
                 }
             },
         });
+        if let Some(t) = self.temperature {
+            base_config.stream_options.temperature = Some(t);
+        }
+        if let Some(m) = self.max_tokens {
+            base_config.stream_options.max_tokens = Some(m);
+        }
 
         // Per-child Lead/Worker routing state, independent of parent and siblings.
         // Mode policy: research = worker-first, review = lead-only,
@@ -784,7 +780,7 @@ impl SubagentTool {
             }
 
             let child_cancel = cancel.child_token();
-            let _cancel_guard = CancelOnDrop(child_cancel.clone());
+            let _cancel_guard = child_cancel.clone().drop_guard();
             base_config.cancel = child_cancel.clone();
 
             let deadline = tokio::time::Instant::now() + timeout;

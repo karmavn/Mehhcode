@@ -9,7 +9,9 @@ use crate::retry::{
     default_http_client, retry_failure_event, send_with_retry_with_secrets, RetryPolicy,
     DEFAULT_STREAM_CHUNK_TIMEOUT,
 };
-use crate::sse::{SseEvent, SseParser};
+use crate::sse::SseParser;
+#[cfg(test)]
+use crate::sse::SseEvent;
 use crate::stream::{create_event_stream, AssistantEventSender, AssistantEventStream, LlmProvider};
 use crate::streaming_json::ToolCallArgumentsStream;
 use crate::types::*;
@@ -1272,23 +1274,26 @@ impl OpenAiStreamState {
         self.secrets = secrets;
     }
 
-    fn redact_error(&self, msg: &str) -> String {
-        let refs: Vec<&str> = self.secrets.iter().map(String::as_str).collect();
-        redact_error_body_with_limit(msg, &refs, 4096)
-    }
-
     /// Marks the stream state as failed with an error message before finalizing.
     pub fn mark_error(&mut self, msg: impl Into<String>) {
-        self.output.stop_reason = StopReason::Error;
         let raw = msg.into();
-        self.output.error_message = Some(self.redact_error(&raw));
+        crate::stream::mark_stream_status(
+            &mut self.output,
+            &self.secrets,
+            StopReason::Error,
+            &raw,
+        );
     }
 
     /// Marks the stream state as aborted before finalizing.
     pub fn mark_aborted(&mut self, msg: impl Into<String>) {
-        self.output.stop_reason = StopReason::Aborted;
         let raw = msg.into();
-        self.output.error_message = Some(self.redact_error(&raw));
+        crate::stream::mark_stream_status(
+            &mut self.output,
+            &self.secrets,
+            StopReason::Aborted,
+            &raw,
+        );
     }
 
     /// Processes a raw SSE data payload string (e.g. JSON chunk or `[DONE]`).
@@ -1411,7 +1416,7 @@ impl OpenAiStreamState {
                         "content_filter" => {
                             self.output.error_message =
                                 Some("Provider finish_reason: content_filter".to_string());
-                            StopReason::Error
+                            StopReason::Refusal
                         }
                         _ => StopReason::Stop,
                     };
@@ -1890,7 +1895,8 @@ impl OpenAiStreamState {
 }
 
 /// Pure processor converting OpenAI SSE events into an AssistantMessage.
-pub fn process_openai_sse_events(
+#[cfg(test)]
+fn process_openai_sse_events(
     model: &Model,
     events: &[SseEvent],
     sender: &AssistantEventSender,
@@ -2681,7 +2687,7 @@ mod tests {
             Some("Rate limit exceeded")
         );
 
-        // Even before `[DONE]` triggers `done = true`, a subsequent `finish_reason` cannot overwrite `Error`.
+        // Even before `[DONE]` triggers `done = true`, a subsequent `finish_reason` cannot overwrite `Refusal`.
         let mut filter_state = OpenAiStreamState::new(&model);
         let mut filter_events = Vec::new();
         filter_state.process_chunk_into(
@@ -2699,7 +2705,7 @@ mod tests {
             &mut filter_events,
         );
         filter_state.process_chunk_into("[DONE]", &mut filter_events);
-        assert_eq!(filter_state.output.stop_reason, StopReason::Error);
+        assert_eq!(filter_state.output.stop_reason, StopReason::Refusal);
     }
 
     #[test]

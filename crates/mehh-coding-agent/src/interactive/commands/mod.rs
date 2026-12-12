@@ -16,15 +16,16 @@ pub(super) use auth::{
     bounded_copilot_device_ttl, next_copilot_poll_interval, oauth_login_http_client,
 };
 
-pub use settings_ui::{copy_toggle, persist_settings, persist_settings_keys, theme_source_exists, thinking_level_label};
+pub use settings_ui::{copy_toggle, persist_settings, theme_source_exists, thinking_level_label};
 pub(super) use settings_ui::{
     PERMISSION_MODES, apply_setting_cycle_dir, apply_setting_value,
     apply_theme_choice, cycle_session_thinking, discover_available_themes,
     effective_permission_mode, effective_settings_snapshot, parse_thinking_level_str,
     permission_mode_description, permission_mode_label, permission_rule_status_message,
-    refresh_settings_selector_with_status, set_session_thinking_level,
-    settings_selected_id, settings_selector_items_from_list, sync_theme_preview,
-    thinking_level_description, update_selector_filter,
+    persist_settings_keys_async, refresh_settings_selector_with_status,
+    set_session_thinking_level, settings_selected_id, settings_selector_items_from_list,
+    sync_settings_list_selection, sync_theme_preview, thinking_level_description,
+    update_selector_filter,
 };
 #[cfg(test)]
 pub(super) use settings_ui::{
@@ -84,6 +85,15 @@ pub fn builtin_slash_commands() -> Vec<SelectItem> {
         .collect()
 }
 
+pub(in crate::interactive) fn find_builtin_slash_command(input: &str) -> Option<&'static str> {
+    let trimmed = input.trim();
+    let token = trimmed.split_whitespace().next()?;
+    BUILTIN_SLASH_COMMANDS
+        .iter()
+        .map(|&(name, _)| name)
+        .find(|name| name.eq_ignore_ascii_case(token))
+}
+
 pub(super) async fn format_sandbox_status(session: &AgentSession) -> String {
     let cfg = session.sandbox_config_snapshot();
     let status = mehh_sandbox::probe_status_for_sandbox_config(&cfg);
@@ -121,10 +131,11 @@ pub(super) async fn format_sandbox_status(session: &AgentSession) -> String {
         .map(|p| p.display().to_string())
         .unwrap_or_else(|| "(disabled)".to_string());
     format!(
-        "Sandbox Status:\n  Policy: {}\n  Trusted workspace: {}\n  Backend: {} ({})\n  Network: {} (domains: {}{})\n  Writable roots: {}\n  Strict: {} | Secret redaction: {} | Audit log: {}\n  Audit stats: {} events, {} blocked, {} violations, {} redacted ({})",
+        "Sandbox Status:\n  Policy: {}\n  Trusted workspace: {}\n  Backend: {} (pref={}, {})\n  Network: {} (domains: {}{})\n  Writable roots: {}\n  Strict: {} | Secret redaction: {} | Audit log: {}\n  Audit stats: {} events, {} blocked, {} violations, {} redacted ({})",
         cfg.policy,
         session.trusted,
         backend_name,
+        cfg.backend,
         status_detail,
         cfg.network,
         domains,
@@ -690,14 +701,14 @@ Keybindings:
                         Ok(()) => format!("Sandbox policy set to: {policy} (for this session)"),
                         Err(e) => e.to_string(),
                     },
-                    Err(e) => e.to_string(),
+                    Err(e) => e,
                 },
                 (Some("net" | "network"), [val]) => match val.parse::<mehh_sandbox::NetworkMode>() {
                     Ok(net) => match session.set_session_sandbox_network(net) {
                         Ok(()) => format!("Sandbox network mode set to: {net} (for this session)"),
                         Err(e) => e.to_string(),
                     },
-                    Err(e) => e.to_string(),
+                    Err(e) => e,
                 },
                 (Some("allow"), [dom]) => match session.allow_session_domain(dom) {
                     Ok(clean) => {
@@ -724,14 +735,25 @@ Keybindings:
                         &["off", "false", "no", "0"],
                         "on, off",
                     ) {
-                        Ok(strict) => {
-                            session.set_session_sandbox_strict(strict);
-                            format!(
+                        Ok(strict) => match session.set_session_sandbox_strict(strict) {
+                            Ok(()) => format!(
                                 "Sandbox strict mode set to: {} (for this session)",
                                 if strict { "on" } else { "off" }
-                            )
-                        }
+                            ),
+                            Err(e) => e.to_string(),
+                        },
                         Err(e) => e.to_string(),
+                    }
+                }
+                (Some("backend"), [val]) => {
+                    match val.parse::<mehh_sandbox::SandboxBackendPreference>() {
+                        Ok(backend) => match session.set_session_sandbox_backend(backend) {
+                            Ok(()) => format!(
+                                "Sandbox backend set to: {backend} (for this session)"
+                            ),
+                            Err(e) => e.to_string(),
+                        },
+                        Err(e) => e,
                     }
                 }
                 (Some("audit"), []) => {
@@ -768,7 +790,7 @@ Keybindings:
                     }
                     lines.join("\n")
                 }
-                _ => "Usage: /sandbox [status | policy <read-only|workspace-write|full-access> | net <off|allowlist|full> | allow <domain> | deny <domain> | strict <on|off> | audit]".to_string(),
+                _ => "Usage: /sandbox [status | policy <read-only|workspace-write|full-access> | net <off|allowlist|full> | allow <domain> | deny <domain> | strict <on|off> | backend <auto|native|none> | audit]".to_string(),
             };
             if session.sandbox_mcp_state_snapshot() != sb_before
                 && mcp_manager
@@ -945,7 +967,7 @@ Keybindings:
         "/theme" => {
             match full_arg {
                 Some(name) => {
-                    let msg = apply_theme_choice(name, session, state);
+                    let msg = apply_theme_choice(name, session, state).await;
                     state.items.push(TranscriptItem::System(msg));
                 }
                 None => {
@@ -996,6 +1018,12 @@ Keybindings:
             SlashCommandOutcome::Handled
         }
         "/settings" => {
+            if state.is_busy {
+                state.items.push(TranscriptItem::System(
+                    "Cannot change settings while a turn is running.".to_string(),
+                ));
+                return SlashCommandOutcome::Handled;
+            }
             let snapshot = effective_settings_snapshot(session).await;
             let theme_name = snapshot.theme.as_deref().unwrap_or("dark").to_string();
             let themes = available_themes_cached(state, &theme_name);
@@ -1022,11 +1050,13 @@ Keybindings:
                                     },
                                 );
                             }
-                            let msg = match persist_settings(
-                                &session.settings,
-                                &key,
-                                state.settings_file.as_deref(),
-                            ) {
+                            let msg = match persist_settings_keys_async(
+                                session.settings.clone(),
+                                vec![key],
+                                state.settings_file.clone(),
+                            )
+                            .await
+                            {
                                 Ok(()) => format!("Saved: {summary}"),
                                 Err(e) => format!("{summary} (saving settings failed: {e})"),
                             };
@@ -1459,10 +1489,22 @@ Keybindings:
                     "Cannot queue /undo as a follow-up; run /undo directly.".to_string(),
                 ));
             } else {
-                session.follow_up(text.to_string());
-                state
-                    .items
-                    .push(TranscriptItem::System(format!("Queued follow-up: {text}")));
+                let expanded_cmd = session.expand_input(text);
+                match super::events::expand_prompt_with_files_async(&session.cwd, &expanded_cmd)
+                    .await
+                {
+                    Ok((expanded_text, blocks)) => {
+                        session.follow_up_with_blocks(expanded_text, blocks);
+                        state
+                            .items
+                            .push(TranscriptItem::System(format!("Queued follow-up: {text}")));
+                    }
+                    Err(e) => {
+                        state.items.push(TranscriptItem::System(format!(
+                            "Failed to attach @file: {e}"
+                        )));
+                    }
+                }
             }
             SlashCommandOutcome::Handled
         }
@@ -1484,7 +1526,7 @@ Keybindings:
                             ));
                         }
                         Ok(crate::clipboard::ClipboardCopyOutcome::Osc52(seq)) => {
-                            state.pending_terminal_sequences.push(seq);
+                            state.pending_terminal_sequences.push_back(seq);
                             state.items.push(TranscriptItem::System(
                                 "Copied message to clipboard (OSC 52).".to_string(),
                             ));
@@ -1510,7 +1552,7 @@ Keybindings:
                     let trimmed = name.trim().to_string();
                     match session
                         .session_mut()
-                        .set_session_name(Some(trimmed.clone()))
+                        .set_session_name(Some(&trimmed))
                     {
                         Ok(()) => {
                             state.items.push(TranscriptItem::System(format!(
@@ -1796,7 +1838,7 @@ Keybindings:
                         ));
                         return SlashCommandOutcome::Handled;
                     }
-                    match SessionManager::open_existing_file(&path, session.cwd.clone()) {
+                    match SessionManager::open_existing_file(&path, &session.cwd) {
                         Ok(new_session) => {
                             let id = new_session.session_id().to_string();
                             let display_path = new_session

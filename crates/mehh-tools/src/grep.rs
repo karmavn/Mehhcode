@@ -10,6 +10,7 @@ use crate::core::context::{self, PathPolicy};
 pub struct GrepTool {
     pub cwd: PathBuf,
     pub path_policy: PathPolicy,
+    pub sandbox_config: Option<crate::SharedSandboxConfig>,
 }
 
 impl GrepTool {
@@ -17,6 +18,7 @@ impl GrepTool {
         Self {
             cwd,
             path_policy: PathPolicy::Unrestricted,
+            sandbox_config: None,
         }
     }
 
@@ -25,8 +27,13 @@ impl GrepTool {
         self
     }
 
+    pub fn with_sandbox_config(mut self, sandbox_config: crate::SharedSandboxConfig) -> Self {
+        self.sandbox_config = Some(sandbox_config);
+        self
+    }
+
     fn resolve_path(&self, p: &str) -> Result<PathBuf, String> {
-        context::resolve_path(&self.cwd, &self.path_policy, p)
+        context::resolve_read_path(&self.cwd, &self.path_policy, self.sandbox_config.as_ref(), p)
     }
 }
 
@@ -310,6 +317,7 @@ impl AgentTool for GrepTool {
             // case-sensitive unless they spell out their own case.
             let glob = globset::GlobBuilder::new(&pat)
                 .case_insensitive(false)
+                .literal_separator(true)
                 .build()
                 .map_err(|e| format!("Invalid glob pattern '{}': {}", g, e))?;
             Some(glob.compile_matcher())
@@ -318,8 +326,7 @@ impl AgentTool for GrepTool {
         };
 
         let target_path = self.resolve_path(&search_path_str)?;
-        let explicit_protected =
-            context::path_targets_protected_credential(&search_path_str, &target_path);
+        let explicit_protected = context::path_targets_protected_credential(&self.cwd, &target_path);
         let cwd = self.cwd.clone();
         let cancel_clone = cancel.clone();
 
@@ -380,11 +387,7 @@ impl AgentTool for GrepTool {
                 }
                 let content = std::str::from_utf8(&bytes)
                     .map_err(|_| format!("File {} is not valid UTF-8 text", search_path_str))?;
-                let rel_display = target_path
-                    .strip_prefix(&cwd)
-                    .unwrap_or(&target_path)
-                    .to_string_lossy()
-                    .replace('\\', "/");
+                let rel_display = context::display_relative_path(&target_path, &cwd);
                 let (lines, count, _) = search_in_file(&rel_display, content, &re, context, limit);
                 push_lines(lines, &mut output_lines, &mut total_bytes, &mut byte_cap_reached);
                 total_matches += count;
@@ -530,7 +533,6 @@ impl AgentTool for GrepTool {
                         if byte_cap_reached || total_matches >= limit {
                             break;
                         }
-                        let batch_limit = limit.saturating_sub(total_matches);
                         for (file_path, display) in &wave {
                             if cancel_clone.is_cancelled() {
                                 return Err("Tool execution cancelled".to_string());
@@ -538,15 +540,15 @@ impl AgentTool for GrepTool {
                             if byte_cap_reached || total_matches >= limit {
                                 break;
                             }
-                            let Some((mut lines, count, match_cut_ends)) =
-                                scan_one(file_path, display, batch_limit)
-                            else {
-                                continue;
-                            };
                             let remaining = limit.saturating_sub(total_matches);
                             if remaining == 0 {
                                 break;
                             }
+                            let Some((mut lines, count, match_cut_ends)) =
+                                scan_one(file_path, display, remaining)
+                            else {
+                                continue;
+                            };
                             let keep = remaining.min(count);
                             if keep > 0 {
                                 let cut = match_cut_ends
@@ -569,43 +571,116 @@ impl AgentTool for GrepTool {
                         cursor.next_wave(&mut wave)?;
                     }
                 } else {
-                    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-                    use std::sync::{Barrier, Mutex, RwLock};
+                    use std::sync::atomic::{AtomicUsize, Ordering};
+                    use std::sync::{Condvar, Mutex, RwLock};
+
+                    struct WaveCoord {
+                        wave_id: u64,
+                        wave_len: usize,
+                        wave_limit: usize,
+                        stop: bool,
+                        done_in_wave: usize,
+                        panicked: bool,
+                        active_workers: usize,
+                    }
+
+                    struct CoordStopGuard<'a> {
+                        state: &'a (Mutex<WaveCoord>, Condvar),
+                    }
+                    impl Drop for CoordStopGuard<'_> {
+                        fn drop(&mut self) {
+                            let mut guard = self.state.0.lock().unwrap_or_else(|e| e.into_inner());
+                            guard.stop = true;
+                            self.state.1.notify_all();
+                        }
+                    }
+
+                    struct WorkerGuard<'a> {
+                        state: &'a (Mutex<WaveCoord>, Condvar),
+                    }
+                    impl Drop for WorkerGuard<'_> {
+                        fn drop(&mut self) {
+                            let mut guard = self.state.0.lock().unwrap_or_else(|e| e.into_inner());
+                            guard.active_workers = guard.active_workers.saturating_sub(1);
+                            if std::thread::panicking() {
+                                guard.panicked = true;
+                                guard.stop = true;
+                            }
+                            self.state.1.notify_all();
+                        }
+                    }
 
                     let shared_wave: RwLock<Vec<(PathBuf, String)>> = RwLock::new(Vec::new());
-                    let wave_len = AtomicUsize::new(0);
-                    let wave_limit = AtomicUsize::new(0);
-                    let wave_stop = AtomicBool::new(false);
                     let next_idx = AtomicUsize::new(0);
                     let per_file: Vec<Mutex<Option<(Vec<String>, usize, Vec<usize>)>>> =
                         (0..GREP_BATCH_SIZE).map(|_| Mutex::new(None)).collect();
-                    let start_barrier = Barrier::new(num_workers + 1);
-                    let end_barrier = Barrier::new(num_workers + 1);
+                    let coord = (
+                        Mutex::new(WaveCoord {
+                            wave_id: 0,
+                            wave_len: 0,
+                            wave_limit: 0,
+                            stop: false,
+                            done_in_wave: 0,
+                            panicked: false,
+                            active_workers: 0,
+                        }),
+                        Condvar::new(),
+                    );
 
                     let mut cancelled_mid_scan = false;
+                    let mut worker_panicked = false;
                     std::thread::scope(|scope| {
+                        // Declare `handles` before `coord_guard` so on any unwind `coord_guard`
+                        // drops first and wakes/stops workers before scope teardown.
+                        let mut handles = Vec::with_capacity(num_workers);
+                        let coord_guard = CoordStopGuard { state: &coord };
                         for _ in 0..num_workers {
-                            scope.spawn(|| loop {
-                                start_barrier.wait();
-                                if wave_stop.load(Ordering::Acquire) {
-                                    break;
-                                }
-                                let wl = wave_len.load(Ordering::Relaxed);
-                                let blimit = wave_limit.load(Ordering::Relaxed);
-                                let wave_guard =
-                                    shared_wave.read().unwrap_or_else(|e| e.into_inner());
+                            {
+                                let mut guard = coord.0.lock().unwrap_or_else(|e| e.into_inner());
+                                guard.active_workers += 1;
+                            }
+                            let worker_guard = WorkerGuard { state: &coord };
+                            handles.push(scope.spawn(|| {
+                                let _worker_guard = worker_guard;
+                                let mut seen_wave = 0u64;
                                 loop {
-                                    let idx = next_idx.fetch_add(1, Ordering::Relaxed);
-                                    if idx >= wl || cancel_clone.is_cancelled() {
-                                        break;
+                                    let (wl, blimit) = {
+                                        let mut guard =
+                                            coord.0.lock().unwrap_or_else(|e| e.into_inner());
+                                        while !guard.stop && guard.wave_id == seen_wave {
+                                            guard = coord
+                                                .1
+                                                .wait(guard)
+                                                .unwrap_or_else(|e| e.into_inner());
+                                        }
+                                        if guard.stop {
+                                            break;
+                                        }
+                                        seen_wave = guard.wave_id;
+                                        (guard.wave_len, guard.wave_limit)
+                                    };
+                                    let wave_guard =
+                                        shared_wave.read().unwrap_or_else(|e| e.into_inner());
+                                    loop {
+                                        let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                                        if idx >= wl || cancel_clone.is_cancelled() {
+                                            break;
+                                        }
+                                        let (ref file_path, ref display) = wave_guard[idx];
+                                        let res = scan_one(file_path, display, blimit);
+                                        *per_file[idx].lock().unwrap_or_else(|e| e.into_inner()) =
+                                            res;
                                     }
-                                    let (ref file_path, ref display) = wave_guard[idx];
-                                    let res = scan_one(file_path, display, blimit);
-                                    *per_file[idx].lock().unwrap_or_else(|e| e.into_inner()) = res;
+                                    drop(wave_guard);
+                                    let mut guard =
+                                        coord.0.lock().unwrap_or_else(|e| e.into_inner());
+                                    guard.done_in_wave += 1;
+                                    if guard.done_in_wave >= guard.active_workers || guard.panicked
+                                    {
+                                        coord.1.notify_all();
+                                    }
                                 }
-                                drop(wave_guard);
-                                end_barrier.wait();
-                            });
+                            }));
                         }
 
                         while !wave.is_empty() {
@@ -625,12 +700,37 @@ impl AgentTool for GrepTool {
                             for slot in &per_file[..wl] {
                                 *slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
                             }
-                            wave_len.store(wl, Ordering::Relaxed);
-                            wave_limit.store(limit.saturating_sub(total_matches), Ordering::Relaxed);
-                            next_idx.store(0, Ordering::Relaxed);
+                            next_idx.store(0, Ordering::Release);
 
-                            start_barrier.wait();
-                            end_barrier.wait();
+                            let expected_workers = {
+                                let mut guard = coord.0.lock().unwrap_or_else(|e| e.into_inner());
+                                if guard.panicked {
+                                    worker_panicked = true;
+                                    break;
+                                }
+                                guard.wave_len = wl;
+                                guard.wave_limit = limit.saturating_sub(total_matches);
+                                guard.done_in_wave = 0;
+                                guard.wave_id += 1;
+                                coord.1.notify_all();
+                                guard.active_workers
+                            };
+
+                            {
+                                let mut guard = coord.0.lock().unwrap_or_else(|e| e.into_inner());
+                                while !guard.panicked
+                                    && !guard.stop
+                                    && guard.done_in_wave < expected_workers
+                                    && guard.done_in_wave < guard.active_workers
+                                {
+                                    guard =
+                                        coord.1.wait(guard).unwrap_or_else(|e| e.into_inner());
+                                }
+                                if guard.panicked {
+                                    worker_panicked = true;
+                                    break;
+                                }
+                            }
 
                             if cancel_clone.is_cancelled() {
                                 cancelled_mid_scan = true;
@@ -678,10 +778,19 @@ impl AgentTool for GrepTool {
                             }
                         }
 
-                        wave_stop.store(true, Ordering::Release);
-                        start_barrier.wait();
+                        // Stop workers and explicitly join every handle so worker panics are
+                        // converted into `worker_panicked = true` rather than unwinding `scope`.
+                        drop(coord_guard);
+                        for handle in handles {
+                            if handle.join().is_err() {
+                                worker_panicked = true;
+                            }
+                        }
                     });
 
+                    if worker_panicked {
+                        return Err("Grep worker thread panicked".to_string());
+                    }
                     if cancelled_mid_scan {
                         return Err("Tool execution cancelled".to_string());
                     }

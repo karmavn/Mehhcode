@@ -47,11 +47,13 @@ pub fn format_search_results(hits: &[SearchHit]) -> FormattedOutput {
         if idx > 0 {
             full.push_str("\n\n");
         }
-        let title = hit.title.as_deref().unwrap_or(&hit.url);
+        let title_raw = hit.title.as_deref().unwrap_or(&hit.url);
+        let title = sanitize_markdown_link_label(title_raw);
+        let url = sanitize_markdown_link_url(&hit.url);
         full.push_str("## [");
-        full.push_str(title);
+        full.push_str(&title);
         full.push_str("](");
-        full.push_str(&hit.url);
+        full.push_str(&url);
         full.push(')');
         if let Some(ref published) = hit.published {
             full.push_str("\nPublished: ");
@@ -91,6 +93,47 @@ pub fn format_search_results(hits: &[SearchHit]) -> FormattedOutput {
         truncated: true,
         spilled_path: None,
     }
+}
+
+fn sanitize_markdown_link_label(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_ws = false;
+    for ch in raw.chars() {
+        if matches!(ch, '\r' | '\n' | '\t') {
+            if !prev_ws {
+                out.push(' ');
+                prev_ws = true;
+            }
+        } else {
+            prev_ws = ch == ' ';
+            if matches!(ch, '\\' | '[' | ']') {
+                out.push('\\');
+            }
+            out.push(ch);
+        }
+    }
+    out.trim().to_string()
+}
+
+fn sanitize_markdown_link_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if !trimmed
+        .bytes()
+        .any(|b| b == b'(' || b == b')' || b <= b' ')
+    {
+        return trimmed.to_string();
+    }
+    let mut out = String::with_capacity(trimmed.len() + 8);
+    for ch in trimmed.chars() {
+        match ch {
+            '(' => out.push_str("%28"),
+            ')' => out.push_str("%29"),
+            ' ' => out.push_str("%20"),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 fn format_truncated_fetch_output(
@@ -145,7 +188,7 @@ pub fn format_fetch_content(content: &str, extension: &str) -> Result<FormattedO
 }
 
 /// Async version of [`format_fetch_content`] that offloads disk spill I/O to a blocking worker thread.
-pub async fn format_fetch_content_async(
+pub(crate) async fn format_fetch_content_async(
     content: String,
     extension: String,
 ) -> Result<FormattedOutput, String> {
@@ -290,6 +333,9 @@ fn write_spill_file(content: &str, extension: &str) -> Result<PathBuf, String> {
         if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
             return Err("Refusing web fetch spill directory: not a regular directory".to_string());
         }
+        if (dir_meta.mode() & 0o077) != 0 {
+            return Err("Refusing web fetch spill directory with group/world permissions".to_string());
+        }
 
         let path = dir.join(format!("{}.{ext}", Uuid::new_v4()));
         let mut file = std::fs::OpenOptions::new()
@@ -305,11 +351,6 @@ fn write_spill_file(content: &str, extension: &str) -> Result<PathBuf, String> {
             drop(file);
             let _ = std::fs::remove_file(&path);
             return Err("Refusing web fetch spill directory owned by another user".to_string());
-        }
-        if (dir_meta.mode() & 0o077) != 0 {
-            drop(file);
-            let _ = std::fs::remove_file(&path);
-            return Err("Refusing web fetch spill directory with group/world permissions".to_string());
         }
         if let Err(e) = file.write_all(content.as_bytes()) {
             drop(file);
@@ -452,5 +493,11 @@ mod tests {
             remaining <= SPILL_MAX_FILES,
             "expected <= {SPILL_MAX_FILES} total files including preserved, got {remaining}"
         );
+    }
+
+    #[test]
+    fn sanitize_markdown_link_label_escapes_trailing_backslash() {
+        assert_eq!(sanitize_markdown_link_label("foo\\"), "foo\\\\");
+        assert_eq!(sanitize_markdown_link_label("[a]\\"), "\\[a\\]\\\\");
     }
 }

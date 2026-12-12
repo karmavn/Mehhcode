@@ -1,0 +1,11 @@
+{
+  "mehhcode-wiring-and-drift-guard": {
+    "Stop": [
+      {
+        "type": "command",
+        "command": "python -B hooks/stop_wiring_guard.py",
+        "timeout": 10
+      }
+    ]
+  }
+}

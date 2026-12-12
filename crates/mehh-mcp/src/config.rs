@@ -253,7 +253,7 @@ fn read_mcp_config_file(path: &Path) -> anyhow::Result<Option<McpConfigFile>> {
     let content = String::from_utf8(buf)
         .with_context(|| format!("MCP config file '{}' is not valid UTF-8", path.display()))?;
 
-    let stripped = content.strip_prefix('\u{feff}').unwrap_or(&content);
+    let stripped = mehh_ai::strip_utf8_bom(&content);
     let mut parsed: McpConfigFile = serde_json::from_str(stripped)
         .with_context(|| format!("Failed to parse MCP config JSON in '{}'", path.display()))?;
     validate_mcp_config_file(&mut parsed, path)?;
@@ -578,12 +578,6 @@ pub fn load_mcp_configs_with_trust(
 ) -> anyhow::Result<HashMap<String, McpServerConfig>> {
     let global_path = global_mcp_config_path();
     load_mcp_configs_from_paths(global_path.as_deref(), cwd, trusted)
-}
-
-/// Loads MCP configurations in fail-closed mode (global only, project config skipped).
-/// Prefer [`load_mcp_configs_with_trust`] when workspace trust has been evaluated.
-pub fn load_mcp_configs(cwd: &Path) -> anyhow::Result<HashMap<String, McpServerConfig>> {
-    load_mcp_configs_with_trust(cwd, false)
 }
 
 #[cfg(test)]

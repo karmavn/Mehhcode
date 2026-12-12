@@ -65,17 +65,16 @@ pub fn create_coding_tools(cwd: PathBuf) -> Vec<Arc<dyn AgentTool>> {
 }
 
 pub fn create_coding_tools_with_web(cwd: PathBuf, web: WebConfig) -> Vec<Arc<dyn AgentTool>> {
-    select_coding_tools_with_web(cwd, None, &[], web).expect("built-in tool list is valid")
-}
-
-/// Variant of [`create_coding_tools_with_web`] sharing an externally managed [`EditUndoStore`].
-pub fn create_coding_tools_with_web_and_undo(
-    cwd: PathBuf,
-    web: WebConfig,
-    undo_store: Arc<EditUndoStore>,
-) -> Vec<Arc<dyn AgentTool>> {
-    select_coding_tools_with_web_and_undo(cwd, None, &[], web, undo_store)
-        .expect("built-in tool list is valid")
+    select_coding_tools_with_options(
+        cwd,
+        None,
+        &[],
+        ToolRuntimeOptions {
+            web,
+            ..ToolRuntimeOptions::default()
+        },
+    )
+    .expect("built-in tool list is valid")
 }
 
 /// Variant of [`create_coding_tools`] parameterized with [`ToolRuntimeOptions`]
@@ -89,8 +88,7 @@ pub fn create_coding_tools_with_options(
 
 pub fn create_all_tools(cwd: PathBuf) -> Vec<Arc<dyn AgentTool>> {
     let all: Vec<String> = ALL_TOOL_NAMES.iter().map(|s| (*s).to_string()).collect();
-    select_coding_tools_with_web(cwd, Some(&all), &[], WebConfig::default())
-        .expect("built-in tool list is valid")
+    select_coding_tools(cwd, Some(&all), &[]).expect("built-in tool list is valid")
 }
 
 const ALL_TOOL_NAMES: &[&str] = &[
@@ -116,43 +114,7 @@ pub fn select_coding_tools(
     include: Option<&[String]>,
     exclude: &[String],
 ) -> anyhow::Result<Vec<Arc<dyn AgentTool>>> {
-    select_coding_tools_with_web(cwd, include, exclude, WebConfig::default())
-}
-
-/// Variant of [`select_coding_tools`] parameterized with [`WebConfig`].
-pub fn select_coding_tools_with_web(
-    cwd: PathBuf,
-    include: Option<&[String]>,
-    exclude: &[String],
-    web: WebConfig,
-) -> anyhow::Result<Vec<Arc<dyn AgentTool>>> {
-    select_coding_tools_with_web_and_undo(
-        cwd,
-        include,
-        exclude,
-        web,
-        Arc::new(EditUndoStore::new()),
-    )
-}
-
-/// Variant of [`select_coding_tools_with_web`] sharing an externally managed [`EditUndoStore`].
-pub fn select_coding_tools_with_web_and_undo(
-    cwd: PathBuf,
-    include: Option<&[String]>,
-    exclude: &[String],
-    web: WebConfig,
-    undo_store: Arc<EditUndoStore>,
-) -> anyhow::Result<Vec<Arc<dyn AgentTool>>> {
-    select_coding_tools_with_options(
-        cwd,
-        include,
-        exclude,
-        ToolRuntimeOptions {
-            web,
-            undo_store,
-            ..ToolRuntimeOptions::default()
-        },
-    )
+    select_coding_tools_with_options(cwd, include, exclude, ToolRuntimeOptions::default())
 }
 
 /// Variant of [`select_coding_tools`] sharing [`ToolRuntimeOptions`].
@@ -209,7 +171,9 @@ pub fn select_coding_tools_with_options(
 
     if wants("read") {
         selected.push(Arc::new(
-            ReadTool::new(cwd.clone()).with_path_policy(path_policy.clone()),
+            ReadTool::new(cwd.clone())
+                .with_path_policy(path_policy.clone())
+                .with_sandbox_config(sandbox_config.clone()),
         ));
     }
     if wants("write") {
@@ -252,17 +216,23 @@ pub fn select_coding_tools_with_options(
     }
     if wants("grep") {
         selected.push(Arc::new(
-            GrepTool::new(cwd.clone()).with_path_policy(path_policy.clone()),
+            GrepTool::new(cwd.clone())
+                .with_path_policy(path_policy.clone())
+                .with_sandbox_config(sandbox_config.clone()),
         ));
     }
     if wants("find") {
         selected.push(Arc::new(
-            FindTool::new(cwd.clone()).with_path_policy(path_policy.clone()),
+            FindTool::new(cwd.clone())
+                .with_path_policy(path_policy.clone())
+                .with_sandbox_config(sandbox_config.clone()),
         ));
     }
     if wants("ls") {
         selected.push(Arc::new(
-            LsTool::new(cwd.clone()).with_path_policy(path_policy.clone()),
+            LsTool::new(cwd.clone())
+                .with_path_policy(path_policy.clone())
+                .with_sandbox_config(sandbox_config.clone()),
         ));
     }
     if wants("powershell") {
@@ -274,7 +244,9 @@ pub fn select_coding_tools_with_options(
     }
     if wants("analyze") {
         selected.push(Arc::new(
-            AnalyzeTool::new(cwd).with_path_policy(path_policy),
+            AnalyzeTool::new(cwd)
+                .with_path_policy(path_policy)
+                .with_sandbox_config(sandbox_config.clone()),
         ));
     }
 
@@ -309,24 +281,6 @@ pub fn select_coding_tools_with_options(
             .unwrap_or(usize::MAX)
     });
     Ok(selected)
-}
-
-/// Creates only the enabled web tools (`web_search`, `web_fetch`) sharing one [`LazyWebRuntime`].
-pub fn create_web_tools(web: WebConfig) -> Vec<Arc<dyn AgentTool>> {
-    let want_search = web.enabled && web.provider != WebProviderChoice::Disabled;
-    let want_fetch = web.enabled;
-    if !want_search && !want_fetch {
-        return Vec::new();
-    }
-    let runtime = Arc::new(LazyWebRuntime::new(web));
-    let mut out: Vec<Arc<dyn AgentTool>> = Vec::with_capacity(2);
-    if want_search {
-        out.push(Arc::new(WebSearchTool::lazy(runtime.clone())));
-    }
-    if want_fetch {
-        out.push(Arc::new(WebFetchTool::lazy(runtime)));
-    }
-    out
 }
 
 #[cfg(test)]
@@ -762,7 +716,8 @@ mod tests {
         assert_eq!(default_tools.len(), 12);
         assert!(!default_tools.iter().any(|t| t.name() == "powershell"));
 
-        let all_tools = create_all_tools(PathBuf::from("."));
+        let all_names: Vec<String> = ALL_TOOL_NAMES.iter().map(|s| (*s).to_string()).collect();
+        let all_tools = select_coding_tools(PathBuf::from("."), Some(&all_names), &[]).unwrap();
         assert_eq!(all_tools.len(), 13);
         assert!(all_tools.iter().any(|t| t.name() == "powershell"));
 
@@ -811,13 +766,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn select_coding_tools_with_web_and_undo_shares_provided_store() {
+    async fn create_coding_tools_with_options_shares_provided_store() {
         let temp_dir = TempTestDir::new("shared_undo_store");
         let store = Arc::new(EditUndoStore::new());
-        let tools = create_coding_tools_with_web_and_undo(
+        let tools = create_coding_tools_with_options(
             temp_dir.path().to_path_buf(),
-            WebConfig::default(),
-            store.clone(),
+            ToolRuntimeOptions {
+                undo_store: store.clone(),
+                ..ToolRuntimeOptions::default()
+            },
         );
         let patch_tool = tools
             .iter()

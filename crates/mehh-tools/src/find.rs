@@ -10,6 +10,7 @@ use crate::core::context::{self, PathPolicy};
 pub struct FindTool {
     pub cwd: PathBuf,
     pub path_policy: PathPolicy,
+    pub sandbox_config: Option<crate::SharedSandboxConfig>,
 }
 
 impl FindTool {
@@ -17,6 +18,7 @@ impl FindTool {
         Self {
             cwd,
             path_policy: PathPolicy::Unrestricted,
+            sandbox_config: None,
         }
     }
 
@@ -25,8 +27,13 @@ impl FindTool {
         self
     }
 
+    pub fn with_sandbox_config(mut self, sandbox_config: crate::SharedSandboxConfig) -> Self {
+        self.sandbox_config = Some(sandbox_config);
+        self
+    }
+
     fn resolve_path(&self, p: &str) -> Result<PathBuf, String> {
-        context::resolve_path(&self.cwd, &self.path_policy, p)
+        context::resolve_read_path(&self.cwd, &self.path_policy, self.sandbox_config.as_ref(), p)
     }
 }
 
@@ -103,8 +110,7 @@ impl AgentTool for FindTool {
             .max(1) as usize;
 
         let search_path = self.resolve_path(&search_path_str)?;
-        let explicit_protected =
-            context::path_targets_protected_credential(&search_path_str, &search_path);
+        let explicit_protected = context::path_targets_protected_credential(&self.cwd, &search_path);
         let cancel_clone = cancel.clone();
 
         tokio::task::spawn_blocking(move || {
@@ -122,6 +128,7 @@ impl AgentTool for FindTool {
                 };
                 let g = globset::GlobBuilder::new(&pat)
                     .case_insensitive(true)
+                    .literal_separator(true)
                     .build()
                     .map_err(|e| format!("Invalid glob pattern '{}': {}", pattern_str, e))?;
                 Some(g.compile_matcher())
@@ -204,10 +211,10 @@ impl AgentTool for FindTool {
                 if !matched {
                     if let Some(ref pat_lower) = pat_lower {
                         if pat_is_ascii {
-                            if crate::web::html_markdown::contains_ascii_ci(
+                            if crate::core::text::contains_ascii_ci(
                                 file_name.as_bytes(),
                                 pat_lower.as_bytes(),
-                            ) || crate::web::html_markdown::contains_ascii_ci(
+                            ) || crate::core::text::contains_ascii_ci(
                                 rel_str.as_bytes(),
                                 pat_lower.as_bytes(),
                             ) {
@@ -236,7 +243,7 @@ impl AgentTool for FindTool {
 
             // Sort before limiting: OS walk order is not stable, and truncating
             // first would make results differ between runs.
-            results.sort_by_cached_key(|a| a.to_lowercase());
+            crate::core::text::sort_strings_case_insensitive_deterministic(&mut results);
             let limit_reached = results.len() > limit;
             results.truncate(limit);
 
@@ -265,7 +272,8 @@ impl AgentTool for FindTool {
                 ));
             } else if limit_reached {
                 output.push_str(&format!("\n\n[Reached limit of {} results]", limit));
-            } else if result_cap_reached {
+            }
+            if result_cap_reached {
                 output.push_str(&format!(
                     "\n\n[Stopped after {FIND_MAX_RESULTS} results]"
                 ));
@@ -384,5 +392,45 @@ mod tests {
             !txt.contains("[Reached limit"),
             "exact match count == limit must not claim limit was reached: {txt}"
         );
+    }
+
+    #[tokio::test]
+    async fn test_find_glob_respects_literal_separator() {
+        let dir = crate::TempTestDir::new("find_literal_sep");
+        std::fs::create_dir_all(dir.path().join("src/a")).unwrap();
+        std::fs::write(dir.path().join("src/top.rs"), "").unwrap();
+        std::fs::write(dir.path().join("src/a/nested.rs"), "").unwrap();
+
+        let tool = FindTool::new(dir.path().to_path_buf());
+        let res = tool
+            .execute(
+                "tc1",
+                json!({ "pattern": "src/*.rs" }).as_object().unwrap().clone(),
+                CancellationToken::new(),
+                None,
+            )
+            .await
+            .unwrap();
+        let txt = match &res.content[0] {
+            mehh_ai::ToolResultContentBlock::Text(t) => t.text.clone(),
+            _ => panic!("expected text"),
+        };
+        assert!(txt.contains("src/top.rs"), "got: {txt}");
+        assert!(!txt.contains("nested.rs"), "single * must not cross /: {txt}");
+
+        let res2 = tool
+            .execute(
+                "tc2",
+                json!({ "pattern": "src/**/*.rs" }).as_object().unwrap().clone(),
+                CancellationToken::new(),
+                None,
+            )
+            .await
+            .unwrap();
+        let txt2 = match &res2.content[0] {
+            mehh_ai::ToolResultContentBlock::Text(t) => t.text.clone(),
+            _ => panic!("expected text"),
+        };
+        assert!(txt2.contains("src/top.rs") && txt2.contains("src/a/nested.rs"), "got: {txt2}");
     }
 }

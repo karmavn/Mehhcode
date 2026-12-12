@@ -113,7 +113,7 @@ pub fn process_file_arguments(cwd: &Path, args: &[String]) -> Result<ProcessedPr
                         );
                     }
                     let raw = String::from_utf8_lossy(&bytes);
-                    let clean = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+                    let clean = mehh_ai::strip_utf8_bom(&raw);
                     let tag = format!(
                         "<file name=\"{}\">\n{}\n</file>",
                         escape_xml_attribute(path_str),

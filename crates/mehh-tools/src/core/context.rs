@@ -268,16 +268,28 @@ pub(crate) fn is_protected_credential_name(name: &str) -> bool {
         || cleaned.eq_ignore_ascii_case("trust.json")
 }
 
-pub(crate) fn path_targets_protected_credential(raw_path: &str, resolved: &Path) -> bool {
-    Path::new(raw_path).components().any(|c| {
+pub(crate) fn path_targets_protected_credential(cwd: &Path, resolved: &Path) -> bool {
+    let canon_cwd = normalize_path_for_comparison(&canonicalize_lossy(cwd));
+    let canon_target = normalize_path_for_comparison(&canonicalize_lossy(resolved));
+    let cwd_comps: Vec<Component<'_>> = canon_cwd
+        .components()
+        .filter(|c| !matches!(c, Component::CurDir))
+        .collect();
+    let target_comps: Vec<Component<'_>> = canon_target
+        .components()
+        .filter(|c| !matches!(c, Component::CurDir))
+        .collect();
+    let common_len = cwd_comps
+        .iter()
+        .zip(target_comps.iter())
+        .take_while(|(a, b)| a == b)
+        .count();
+    target_comps[common_len..].iter().any(|c| {
         matches!(
             c,
             Component::Normal(s) if s.to_str().is_some_and(is_protected_credential_name)
         )
-    }) || resolved
-        .file_name()
-        .and_then(|s| s.to_str())
-        .is_some_and(is_protected_credential_name)
+    })
 }
 
 impl PathPolicy {
@@ -365,15 +377,69 @@ pub fn effective_write_path_policy(
         mehh_sandbox::SandboxPolicy::DangerFullAccess => Ok(static_policy.clone()),
         mehh_sandbox::SandboxPolicy::WorkspaceWrite => {
             let mut roots = match static_policy {
+                PathPolicy::WorkspaceOnly(existing) if existing.is_empty() => {
+                    return Ok(PathPolicy::WorkspaceOnly(Vec::new()));
+                }
                 PathPolicy::WorkspaceOnly(existing) => existing.clone(),
                 PathPolicy::Unrestricted => vec![cwd.to_path_buf()],
             };
-            for extra in &cfg.extra_writable_roots {
-                if !extra.as_os_str().is_empty() && !roots.contains(extra) {
-                    roots.push(extra.clone());
-                }
-            }
+            append_anchored_extra_roots(cwd, &mut roots, &cfg.extra_writable_roots);
             Ok(PathPolicy::WorkspaceOnly(roots))
+        }
+    }
+}
+
+/// Computes the effective read `PathPolicy` combining a static `PathPolicy` with
+/// live `SharedSandboxConfig`. Under `WorkspaceWrite`, non-empty `WorkspaceOnly`
+/// policies also allow reading `extra_writable_roots` anchored to `cwd`; `Unrestricted`
+/// and `ReadOnly` leave `static_policy` intact.
+pub fn effective_read_path_policy(
+    cwd: &Path,
+    static_policy: &PathPolicy,
+    sandbox_config: Option<&crate::SharedSandboxConfig>,
+) -> PathPolicy {
+    let Some(sb) = sandbox_config else {
+        return static_policy.clone();
+    };
+    let cfg = mehh_ai::read_recover(sb);
+    if cfg.policy != mehh_sandbox::SandboxPolicy::WorkspaceWrite {
+        return static_policy.clone();
+    }
+    let PathPolicy::WorkspaceOnly(existing) = static_policy else {
+        return static_policy.clone();
+    };
+    if existing.is_empty() {
+        return PathPolicy::WorkspaceOnly(Vec::new());
+    }
+    let mut roots = existing.clone();
+    append_anchored_extra_roots(cwd, &mut roots, &cfg.extra_writable_roots);
+    PathPolicy::WorkspaceOnly(roots)
+}
+
+/// Resolves `raw_path` using the tool's effective read-path policy (anchoring
+/// runtime `sandbox_config` `extra_writable_roots` to `cwd`).
+pub(crate) fn resolve_read_path(
+    cwd: &Path,
+    path_policy: &PathPolicy,
+    sandbox_config: Option<&crate::SharedSandboxConfig>,
+    raw_path: &str,
+) -> Result<PathBuf, String> {
+    let policy = effective_read_path_policy(cwd, path_policy, sandbox_config);
+    resolve_path(cwd, &policy, raw_path)
+}
+
+fn append_anchored_extra_roots(cwd: &Path, roots: &mut Vec<PathBuf>, extras: &[PathBuf]) {
+    for extra in extras {
+        if extra.as_os_str().is_empty() {
+            continue;
+        }
+        let anchored = if extra.is_absolute() {
+            extra.clone()
+        } else {
+            cwd.join(extra)
+        };
+        if !roots.contains(&anchored) {
+            roots.push(anchored);
         }
     }
 }
@@ -636,5 +702,85 @@ mod tests {
         assert!(is_protected_credential_name("trust.json. "));
         assert!(is_protected_credential_name(".env.prod."));
         assert!(!is_protected_credential_name("trust.json.bak"));
+    }
+
+    #[test]
+    fn path_targets_protected_credential_resists_dotdot_traversal_and_protected_cwd_ancestors() {
+        let base = crate::TempTestDir::new("cred_traversal");
+        let hidden_parent = base.path().join(".mehh");
+        let work_under_hidden = hidden_parent.join("work");
+        let src = work_under_hidden.join("src");
+        let ws_mehh = work_under_hidden.join(".mehh");
+        let ws_mehh_sub = ws_mehh.join("sub");
+        let outside_mehh = base.path().join("outside").join(".mehh");
+        let outside_sub = outside_mehh.join("sub");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&ws_mehh_sub).unwrap();
+        std::fs::create_dir_all(&outside_sub).unwrap();
+
+        assert!(!path_targets_protected_credential(
+            &work_under_hidden,
+            &work_under_hidden
+        ));
+        assert!(!path_targets_protected_credential(
+            &work_under_hidden,
+            &src
+        ));
+        assert!(!path_targets_protected_credential(
+            &work_under_hidden,
+            &ws_mehh.join("..")
+        ));
+        assert!(path_targets_protected_credential(
+            &work_under_hidden,
+            &ws_mehh
+        ));
+        assert!(path_targets_protected_credential(
+            &work_under_hidden,
+            &ws_mehh_sub
+        ));
+        assert!(path_targets_protected_credential(
+            &work_under_hidden,
+            &outside_sub
+        ));
+        assert!(!path_targets_protected_credential(
+            &work_under_hidden,
+            &outside_mehh.join("..")
+        ));
+    }
+
+    #[test]
+    fn effective_policies_anchor_relative_extras_and_keep_empty_workspace_fail_closed() {
+        let base = crate::TempTestDir::new("eff_policy");
+        let ws = base.path().join("ws");
+        let extra = ws.join("extra");
+        std::fs::create_dir_all(&extra).unwrap();
+
+        let cfg = mehh_sandbox::SandboxConfig {
+            policy: mehh_sandbox::SandboxPolicy::WorkspaceWrite,
+            extra_writable_roots: vec![PathBuf::from("extra")],
+            ..Default::default()
+        };
+        let sb = std::sync::Arc::new(std::sync::RwLock::new(cfg));
+
+        let empty_static = PathPolicy::WorkspaceOnly(Vec::new());
+        let w_empty = effective_write_path_policy(&ws, &empty_static, Some(&sb)).unwrap();
+        assert!(resolve_path(&ws, &w_empty, "extra/f.txt").is_err());
+        let r_empty = effective_read_path_policy(&ws, &empty_static, Some(&sb));
+        assert!(resolve_path(&ws, &r_empty, "extra/f.txt").is_err());
+
+        let ws_only = PathPolicy::WorkspaceOnly(vec![ws.join("src")]);
+        let w_eff = effective_write_path_policy(&ws, &ws_only, Some(&sb)).unwrap();
+        assert!(resolve_path(&ws, &w_eff, "extra/f.txt").is_ok());
+        let r_eff = effective_read_path_policy(&ws, &ws_only, Some(&sb));
+        assert!(resolve_path(&ws, &r_eff, "extra/f.txt").is_ok());
+
+        // ReadOnly still allows reading ws/src, rejects extra, and blocks writes.
+        {
+            let mut guard = sb.write().unwrap();
+            guard.policy = mehh_sandbox::SandboxPolicy::ReadOnly;
+        }
+        assert!(effective_write_path_policy(&ws, &ws_only, Some(&sb)).is_err());
+        let r_ro = effective_read_path_policy(&ws, &ws_only, Some(&sb));
+        assert!(resolve_path(&ws, &r_ro, "extra/f.txt").is_err());
     }
 }

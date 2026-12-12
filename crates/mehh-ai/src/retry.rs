@@ -71,19 +71,17 @@ pub enum RetryFailure {
 
 static DEFAULT_HTTP_CLIENT: std::sync::LazyLock<reqwest::Client> =
     std::sync::LazyLock::new(|| {
-        reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .dns_resolver(std::sync::Arc::new(
-                crate::http_safety::SafeDnsResolver::new(crate::http_safety::DnsPolicy::AllowPrivate),
-            ))
-            .connect_timeout(Duration::from_secs(15))
-            .tcp_nodelay(true)
-            .tcp_keepalive(Some(Duration::from_secs(30)))
-            .pool_idle_timeout(Some(Duration::from_secs(90)))
-            .http2_keep_alive_interval(Some(Duration::from_secs(30)))
-            .http2_keep_alive_while_idle(true)
-            .build()
-            .expect("failed to build default HTTP client")
+        crate::http_safety::hardened_http_client_builder(
+            crate::http_safety::DnsPolicy::AllowPrivate,
+        )
+        .connect_timeout(Duration::from_secs(15))
+        .tcp_nodelay(true)
+        .tcp_keepalive(Some(Duration::from_secs(30)))
+        .pool_idle_timeout(Some(Duration::from_secs(90)))
+        .http2_keep_alive_interval(Some(Duration::from_secs(30)))
+        .http2_keep_alive_while_idle(true)
+        .build()
+        .expect("failed to build default HTTP client")
     });
 
 /// Returns a shared pooled HTTP client configured with redirects disabled,
@@ -400,12 +398,6 @@ pub async fn read_error_body_bytes_capped(resp: reqwest::Response) -> String {
     };
     let _ = tokio::time::timeout(Duration::from_secs(10), read_fut).await;
     String::from_utf8_lossy(&buf).into_owned()
-}
-
-/// Reads at most `MAX_ERROR_BODY_BYTES` from a non-2xx response and truncates text cleanly.
-pub async fn read_error_body_capped(resp: reqwest::Response) -> String {
-    let text = read_error_body_bytes_capped(resp).await;
-    truncate_error_body(&text, MAX_ERROR_BODY_CHARS)
 }
 
 /// Executes an HTTP request built by `build_request` with retry on transient errors.

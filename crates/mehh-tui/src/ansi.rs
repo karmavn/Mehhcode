@@ -1,6 +1,25 @@
 use std::borrow::Cow;
+use std::fmt::Write as _;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
+fn scan_string_terminated_seq(b: &[u8], start: usize) -> usize {
+    let mut j = start + 2;
+    while j < b.len() {
+        match b[j] {
+            0x07 => return j + 1 - start,
+            0x1b => {
+                if b.get(j + 1) == Some(&b'\\') {
+                    return j + 2 - start;
+                }
+                return 0;
+            }
+            0x18 | 0x1a => return 0,
+            _ => j += 1,
+        }
+    }
+    0
+}
 
 /// Return the length of the ANSI, OSC, or APC escape sequence starting at `pos`,
 /// or 0 if none is found.
@@ -14,40 +33,35 @@ pub fn ansi_code_len(s: &str, pos: usize) -> usize {
     }
 
     match b[pos + 1] {
-        // CSI sequence: ESC [ <param/intermediate 0x20..=0x3F>* <FinalByte 0x40..=0x7E>
+        // CSI sequence: ESC [ <param 0x30..=0x3F>* <intermediate 0x20..=0x2F>* <final 0x40..=0x7E>
         b'[' => {
             let mut j = pos + 2;
-            while j < b.len() {
-                if (0x40..=0x7e).contains(&b[j]) {
-                    return j + 1 - pos;
-                }
-                if !(0x20..=0x3f).contains(&b[j]) {
-                    return 0;
-                }
+            while j < b.len() && (0x30..=0x3f).contains(&b[j]) {
                 j += 1;
             }
-            0
-        }
-        // OSC sequence: ESC ] ... BEL (0x07) or ST (ESC \)
-        // APC sequence: ESC _ ... BEL (0x07) or ST (ESC \)
-        // DCS sequence: ESC P ... BEL (0x07) or ST (ESC \)
-        b']' | b'_' | b'P' => {
-            let mut j = pos + 2;
-            while j < b.len() {
-                if b[j] == 0x07 {
-                    return j + 1 - pos;
-                }
-                if b[j] == 0x1b && j + 1 < b.len() && b[j + 1] == b'\\' {
-                    return j + 2 - pos;
-                }
+            while j < b.len() && (0x20..=0x2f).contains(&b[j]) {
                 j += 1;
             }
-            0
+            if j < b.len() && (0x40..=0x7e).contains(&b[j]) {
+                j + 1 - pos
+            } else {
+                0
+            }
         }
+        // OSC (ESC ]), APC (ESC _), DCS (ESC P) terminated by BEL (0x07) or ST (ESC \)
+        b']' | b'_' | b'P' => scan_string_terminated_seq(b, pos),
         // SS3 sequence: ESC O <ASCII final byte>
         b'O' if pos + 2 < b.len() && (0x20..=0x7e).contains(&b[pos + 2]) => 3,
         _ => 0,
     }
+}
+
+#[inline]
+fn is_forbidden_unicode(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{0080}'..='\u{009F}' | '\u{061C}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+    )
 }
 
 pub(crate) fn is_clean_terminal_text(
@@ -72,10 +86,7 @@ pub(crate) fn is_clean_terminal_text(
         let Some(ch) = s[i..].chars().next() else {
             return false;
         };
-        if matches!(
-            ch,
-            '\u{0080}'..='\u{009F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
-        ) {
+        if is_forbidden_unicode(ch) {
             return false;
         }
         i += ch.len_utf8();
@@ -103,34 +114,28 @@ fn sanitize_terminal_text_owned(s: &str, allow_newlines: bool) -> String {
     let b = s.as_bytes();
     let mut out = String::with_capacity(s.len());
     let mut i = 0;
+    let mut run_start = 0;
 
     while i < b.len() {
         let byte = b[i];
         if byte == 0x1b {
+            if run_start < i {
+                out.push_str(&s[run_start..i]);
+            }
             let len = ansi_code_len(s, i);
             if len > 0 {
                 i += len;
+                run_start = i;
                 continue;
             }
             if i + 1 < b.len() {
                 let next = b[i + 1];
                 // PM (ESC ^) or SOS (ESC X) terminated by BEL or ST
                 if next == b'^' || next == b'X' {
-                    let mut j = i + 2;
-                    let mut seq_len = None;
-                    while j < b.len() {
-                        if b[j] == 0x07 {
-                            seq_len = Some(j + 1 - i);
-                            break;
-                        }
-                        if b[j] == 0x1b && j + 1 < b.len() && b[j + 1] == b'\\' {
-                            seq_len = Some(j + 2 - i);
-                            break;
-                        }
-                        j += 1;
-                    }
-                    if let Some(len) = seq_len {
-                        i += len;
+                    let seq_len = scan_string_terminated_seq(b, i);
+                    if seq_len > 0 {
+                        i += seq_len;
+                        run_start = i;
                         continue;
                     }
                 } else if (0x20..=0x2f).contains(&next) {
@@ -141,6 +146,7 @@ fn sanitize_terminal_text_owned(s: &str, allow_newlines: bool) -> String {
                     }
                     if j < b.len() && (0x30..=0x7e).contains(&b[j]) {
                         i = j + 1;
+                        run_start = i;
                         continue;
                     }
                 } else if (0x30..=0x7e).contains(&next)
@@ -148,26 +154,26 @@ fn sanitize_terminal_text_owned(s: &str, allow_newlines: bool) -> String {
                 {
                     // 2-byte ESC sequence (e.g. \x1bc, \x1b7, \x1b8, \x1bM)
                     i += 2;
+                    run_start = i;
                     continue;
                 }
             }
             // Bare ESC or unterminated introducer: strip ESC byte only
             i += 1;
+            run_start = i;
             continue;
         }
 
-        if (0x20..=0x7e).contains(&byte) {
-            out.push(byte as char);
-            i += 1;
-            continue;
-        }
-        if byte == b'\t' || (allow_newlines && byte == b'\n') {
-            out.push(byte as char);
+        if (0x20..=0x7e).contains(&byte) || byte == b'\t' || (allow_newlines && byte == b'\n') {
             i += 1;
             continue;
         }
         if byte < 0x20 || byte == 0x7f {
+            if run_start < i {
+                out.push_str(&s[run_start..i]);
+            }
             i += 1;
+            run_start = i;
             continue;
         }
 
@@ -175,15 +181,20 @@ fn sanitize_terminal_text_owned(s: &str, allow_newlines: bool) -> String {
             break;
         };
         let ch_len = ch.len_utf8();
-        if !matches!(
-            ch,
-            '\u{0080}'..='\u{009F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
-        ) {
-            out.push(ch);
+        if is_forbidden_unicode(ch) {
+            if run_start < i {
+                out.push_str(&s[run_start..i]);
+            }
+            i += ch_len;
+            run_start = i;
+        } else {
+            i += ch_len;
         }
-        i += ch_len;
     }
 
+    if run_start < b.len() {
+        out.push_str(&s[run_start..]);
+    }
     out
 }
 
@@ -333,6 +344,15 @@ pub fn visible_width(s: &str) -> usize {
     width
 }
 
+/// Compact representation of an active SGR foreground or background color.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SgrColor {
+    Basic(u8),
+    Indexed(u8),
+    Rgb(u8, u8, u8),
+    Raw(Box<str>),
+}
+
 /// Track active ANSI SGR and OSC 8 styling attributes across line breaks.
 #[derive(Debug, Clone, Default)]
 pub struct AnsiCodeTracker {
@@ -344,8 +364,8 @@ pub struct AnsiCodeTracker {
     pub inverse: bool,
     pub hidden: bool,
     pub strikethrough: bool,
-    pub fg_color: Option<String>,
-    pub bg_color: Option<String>,
+    pub fg_color: Option<SgrColor>,
+    pub bg_color: Option<SgrColor>,
     pub active_hyperlink: Option<(String, String, String)>, // (params, url, terminator)
 }
 
@@ -374,6 +394,12 @@ impl AnsiCodeTracker {
         // CSI SGR code: \x1b[...m
         if code.starts_with("\x1b[") && code.ends_with('m') {
             let params = &code[2..code.len() - 1];
+            if !params
+                .bytes()
+                .all(|b| b.is_ascii_digit() || b == b';' || b == b':')
+            {
+                return;
+            }
             if params.is_empty() || params == "0" {
                 self.reset();
                 return;
@@ -386,12 +412,18 @@ impl AnsiCodeTracker {
                     // `4:0` underline off, `38:2::R:G:B` / `48:5:N`) without defaulting to `0` reset.
                     let mut sub = part.split(':');
                     if let Ok(primary) = sub.next().unwrap_or("").parse::<u32>() {
+                        let rest_valid = !part.ends_with(':')
+                            && part.bytes().all(|b| b.is_ascii_digit() || b == b':');
                         match primary {
                             4 => {
                                 self.underline = sub.next() != Some("0");
                             }
-                            38 => self.fg_color = Some(part.to_string()),
-                            48 => self.bg_color = Some(part.to_string()),
+                            38 if rest_valid => {
+                                self.fg_color = Some(SgrColor::Raw(part.into()));
+                            }
+                            48 if rest_valid => {
+                                self.bg_color = Some(SgrColor::Raw(part.into()));
+                            }
                             _ => {}
                         }
                     }
@@ -404,34 +436,46 @@ impl AnsiCodeTracker {
                 } else {
                     continue;
                 };
-                if num == 38 || num == 48 {
+                if num == 38 || num == 48 || num == 58 {
                     let mut look = parts.clone();
                     match look.next() {
                         Some("5") => {
-                            if let Some(c) = look.next() {
-                                let color = format!("{part};5;{c}");
-                                if num == 38 {
-                                    self.fg_color = Some(color);
-                                } else {
-                                    self.bg_color = Some(color);
+                            if let Some(c_str) = look.next() {
+                                if let Ok(c) = c_str.parse::<u8>() {
+                                    if num != 58 {
+                                        let color = SgrColor::Indexed(c);
+                                        if num == 38 {
+                                            self.fg_color = Some(color);
+                                        } else {
+                                            self.bg_color = Some(color);
+                                        }
+                                    }
                                 }
-                                parts = look;
-                                continue;
                             }
+                            parts = look;
+                            continue;
                         }
                         Some("2") => {
-                            if let (Some(r), Some(g), Some(b)) =
+                            if let (Some(r_str), Some(g_str), Some(b_str)) =
                                 (look.next(), look.next(), look.next())
                             {
-                                let color = format!("{part};2;{r};{g};{b}");
-                                if num == 38 {
-                                    self.fg_color = Some(color);
-                                } else {
-                                    self.bg_color = Some(color);
+                                if let (Ok(r), Ok(g), Ok(b)) = (
+                                    r_str.parse::<u8>(),
+                                    g_str.parse::<u8>(),
+                                    b_str.parse::<u8>(),
+                                ) {
+                                    if num != 58 {
+                                        let color = SgrColor::Rgb(r, g, b);
+                                        if num == 38 {
+                                            self.fg_color = Some(color);
+                                        } else {
+                                            self.bg_color = Some(color);
+                                        }
+                                    }
                                 }
-                                parts = look;
-                                continue;
                             }
+                            parts = look;
+                            continue;
                         }
                         _ => {}
                     }
@@ -442,12 +486,11 @@ impl AnsiCodeTracker {
                     1 => self.bold = true,
                     2 => self.dim = true,
                     3 => self.italic = true,
-                    4 => self.underline = true,
+                    4 | 21 => self.underline = true,
                     5 => self.blink = true,
                     7 => self.inverse = true,
                     8 => self.hidden = true,
                     9 => self.strikethrough = true,
-                    21 => self.bold = false,
                     22 => {
                         self.bold = false;
                         self.dim = false;
@@ -460,8 +503,8 @@ impl AnsiCodeTracker {
                     29 => self.strikethrough = false,
                     39 => self.fg_color = None,
                     49 => self.bg_color = None,
-                    30..=37 | 90..=97 => self.fg_color = Some(num.to_string()),
-                    40..=47 | 100..=107 => self.bg_color = Some(num.to_string()),
+                    30..=37 | 90..=97 => self.fg_color = Some(SgrColor::Basic(num as u8)),
+                    40..=47 | 100..=107 => self.bg_color = Some(SgrColor::Basic(num as u8)),
                     _ => {}
                 }
             }
@@ -498,42 +541,51 @@ impl AnsiCodeTracker {
         if has_sgr {
             out.push_str("\x1b[");
             let mut first = true;
-            let mut push_code = |code: &str| {
+            let mut push_sep = |out: &mut String| {
                 if !first {
                     out.push(';');
                 }
                 first = false;
-                out.push_str(code);
             };
             if self.bold {
-                push_code("1");
+                push_sep(out);
+                out.push('1');
             }
             if self.dim {
-                push_code("2");
+                push_sep(out);
+                out.push('2');
             }
             if self.italic {
-                push_code("3");
+                push_sep(out);
+                out.push('3');
             }
             if self.underline {
-                push_code("4");
+                push_sep(out);
+                out.push('4');
             }
             if self.blink {
-                push_code("5");
+                push_sep(out);
+                out.push('5');
             }
             if self.inverse {
-                push_code("7");
+                push_sep(out);
+                out.push('7');
             }
             if self.hidden {
-                push_code("8");
+                push_sep(out);
+                out.push('8');
             }
             if self.strikethrough {
-                push_code("9");
+                push_sep(out);
+                out.push('9');
             }
             if let Some(ref fg) = self.fg_color {
-                push_code(fg.as_str());
+                push_sep(out);
+                write_sgr_color(out, fg, 38);
             }
             if let Some(ref bg) = self.bg_color {
-                push_code(bg.as_str());
+                push_sep(out);
+                write_sgr_color(out, bg, 48);
             }
             out.push('m');
         }
@@ -553,6 +605,12 @@ impl AnsiCodeTracker {
         }
         if self.strikethrough {
             out.push_str("\x1b[29m");
+        }
+        if self.inverse {
+            out.push_str("\x1b[27m");
+        }
+        if self.bg_color.is_some() {
+            out.push_str("\x1b[49m");
         }
         if let Some((_, _, ref term)) = self.active_hyperlink {
             out.push_str("\x1b]8;;");
@@ -587,6 +645,29 @@ impl AnsiCodeTracker {
     }
 }
 
+fn write_sgr_color(out: &mut String, color: &SgrColor, ext_prefix: u8) {
+    match color {
+        SgrColor::Basic(n) => {
+            let _ = write!(out, "{n}");
+        }
+        SgrColor::Indexed(c) => {
+            let _ = write!(out, "{ext_prefix};5;{c}");
+        }
+        SgrColor::Rgb(r, g, b) => {
+            let _ = write!(out, "{ext_prefix};2;{r};{g};{b}");
+        }
+        SgrColor::Raw(raw) => out.push_str(raw),
+    }
+}
+
+#[inline]
+fn close_active_hyperlink(out: &mut String, hyperlink: &Option<(String, String, String)>) {
+    if let Some((_, _, ref term)) = hyperlink {
+        out.push_str("\x1b]8;;");
+        out.push_str(term);
+    }
+}
+
 /// Truncate text to fit within `max_width`, preserving active SGR styling,
 /// appending `ellipsis` + `\x1b[0m`, and optionally padding with spaces to `max_width`.
 pub fn truncate_to_width(s: &str, max_width: usize, ellipsis: &str, pad: bool) -> String {
@@ -604,10 +685,22 @@ pub fn truncate_to_width(s: &str, max_width: usize, ellipsis: &str, pad: bool) -
     let s_width = visible_width(s);
 
     if s_width <= max_width {
-        if pad && s_width < max_width {
+        if pad {
             let pad_len = max_width - s_width;
-            let mut padded = String::with_capacity(s.len() + pad_len);
+            let has_esc = s.as_bytes().contains(&0x1b);
+            if pad_len == 0 && !has_esc {
+                return s.to_string();
+            }
+            let mut padded = String::with_capacity(s.len() + pad_len + 8);
             padded.push_str(s);
+            if has_esc {
+                let mut tracker = AnsiCodeTracker::default();
+                process_ansi_in_str(s, &mut tracker);
+                if tracker.has_active_codes() {
+                    close_active_hyperlink(&mut padded, &tracker.active_hyperlink);
+                    padded.push_str("\x1b[0m");
+                }
+            }
             padded.extend(std::iter::repeat_n(' ', pad_len));
             return padded;
         }
@@ -655,10 +748,7 @@ pub fn truncate_to_width(s: &str, max_width: usize, ellipsis: &str, pad: bool) -
             ei = chunk_end;
         }
         let pad_len = if pad { max_width.saturating_sub(cur) } else { 0 };
-        if let Some((_, _, ref term)) = ell_tracker.active_hyperlink {
-            clipped.push_str("\x1b]8;;");
-            clipped.push_str(term);
-        }
+        close_active_hyperlink(&mut clipped, &ell_tracker.active_hyperlink);
         let reset = if ell_tracker.has_active_codes() || s.contains('\x1b') {
             "\x1b[0m"
         } else {
@@ -735,15 +825,24 @@ pub fn truncate_to_width(s: &str, max_width: usize, ellipsis: &str, pad: bool) -
     }
 
     let mut out = result;
+    let ell_has_esc = ellipsis.as_bytes().contains(&0x1b);
+    let mut ell_tracker = AnsiCodeTracker::default();
+    if ell_has_esc {
+        process_ansi_in_str(ellipsis, &mut ell_tracker);
+    }
+
     if tracker.has_active_codes() {
-        if let Some((_, _, ref term)) = tracker.active_hyperlink {
-            out.push_str(&format!("\x1b]8;;{term}"));
-        }
+        close_active_hyperlink(&mut out, &tracker.active_hyperlink);
         out.push_str("\x1b[0m");
         out.push_str(ellipsis);
+        close_active_hyperlink(&mut out, &ell_tracker.active_hyperlink);
         out.push_str("\x1b[0m");
     } else {
         out.push_str(ellipsis);
+        if ell_tracker.has_active_codes() {
+            close_active_hyperlink(&mut out, &ell_tracker.active_hyperlink);
+            out.push_str("\x1b[0m");
+        }
     }
 
     let total_cur_width = kept_width + ell_width;
@@ -809,32 +908,58 @@ fn attach_trailing_resets(pending_ansi: &mut String, owned: &mut String) {
     }
 }
 
-/// Split text into tokens with attached ANSI codes.
-/// CJK characters are split into single-character tokens.
-fn split_tokens_with_ansi(text: &str) -> Vec<Cow<'_, str>> {
-    let mut tokens: Vec<Cow<'_, str>> = Vec::new();
+struct WrapToken<'a> {
+    text: Cow<'a, str>,
+    vis_width: usize,
+    is_space: bool,
+    has_esc: bool,
+}
+
+/// Split text into tokens with attached ANSI codes, precomputing width and space flags in one pass.
+/// CJK grapheme clusters are split into single-grapheme tokens.
+fn split_tokens_with_ansi(text: &str) -> Vec<WrapToken<'_>> {
+    let mut tokens: Vec<WrapToken<'_>> = Vec::new();
     let mut slice_start: Option<usize> = None;
     let mut owned = String::new();
     let mut pending_ansi = String::new();
     let mut current_is_space: Option<bool> = None;
-    let mut i = 0;
+    let mut cur_vis_width = 0usize;
+    let mut cur_has_esc = false;
+    let mut i = 0usize;
 
+    #[allow(clippy::too_many_arguments)]
     fn flush_token<'a>(
-        tokens: &mut Vec<Cow<'a, str>>,
+        tokens: &mut Vec<WrapToken<'a>>,
         text: &'a str,
         end: usize,
         slice_start: &mut Option<usize>,
         owned: &mut String,
         current_is_space: &mut Option<bool>,
+        cur_vis_width: &mut usize,
+        cur_has_esc: &mut bool,
     ) {
         if let Some(start) = slice_start.take() {
             if start < end {
-                tokens.push(Cow::Borrowed(&text[start..end]));
+                tokens.push(WrapToken {
+                    text: Cow::Borrowed(&text[start..end]),
+                    vis_width: *cur_vis_width,
+                    is_space: current_is_space.unwrap_or(false),
+                    has_esc: *cur_has_esc,
+                });
             }
             *current_is_space = None;
+            *cur_vis_width = 0;
+            *cur_has_esc = false;
         } else if !owned.is_empty() {
-            tokens.push(Cow::Owned(std::mem::take(owned)));
+            tokens.push(WrapToken {
+                text: Cow::Owned(std::mem::take(owned)),
+                vis_width: *cur_vis_width,
+                is_space: current_is_space.unwrap_or(true),
+                has_esc: *cur_has_esc,
+            });
             *current_is_space = None;
+            *cur_vis_width = 0;
+            *cur_has_esc = false;
         }
     }
 
@@ -852,79 +977,191 @@ fn split_tokens_with_ansi(text: &str) -> Vec<Cow<'_, str>> {
             }
         }
 
-        let Some(ch) = text[i..].chars().next() else {
-            break;
-        };
-        let ch_len = ch.len_utf8();
-        let seg = &text[i..i + ch_len];
-        let is_space = ch == ' ' || ch == '\t';
+        let chunk_end = next_ansi_pos(text, i);
+        let chunk = &text[i..chunk_end];
+        let ascii_len = safe_ascii_prefix_len(chunk);
+        if ascii_len > 0 {
+            let chunk_bytes = chunk.as_bytes();
+            let mut pos = 0usize;
+            while pos < ascii_len {
+                let is_space = chunk_bytes[pos] == b' ';
+                let mut run_end = pos + 1;
+                while run_end < ascii_len && (chunk_bytes[run_end] == b' ') == is_space {
+                    run_end += 1;
+                }
+                let run = &chunk[pos..run_end];
+                let abs_run_start = i + pos;
 
-        if !is_space && is_cjk(ch) {
-            if current_is_space == Some(false) {
-                attach_trailing_resets(&mut pending_ansi, &mut owned);
+                if current_is_space.is_none() && is_space && !pending_ansi.is_empty() {
+                    if let Some(last) = tokens.last_mut() {
+                        if !last.is_space {
+                            let before_len = pending_ansi.len();
+                            attach_trailing_resets(&mut pending_ansi, last.text.to_mut());
+                            if pending_ansi.len() < before_len {
+                                last.has_esc = true;
+                            }
+                        }
+                    }
+                }
+
+                if let Some(curr_space) = current_is_space {
+                    if curr_space != is_space {
+                        if !curr_space && !pending_ansi.is_empty() && !owned.is_empty() {
+                            let before_len = pending_ansi.len();
+                            attach_trailing_resets(&mut pending_ansi, &mut owned);
+                            if pending_ansi.len() < before_len {
+                                cur_has_esc = true;
+                            }
+                        }
+                        flush_token(
+                            &mut tokens,
+                            text,
+                            abs_run_start,
+                            &mut slice_start,
+                            &mut owned,
+                            &mut current_is_space,
+                            &mut cur_vis_width,
+                            &mut cur_has_esc,
+                        );
+                    }
+                }
+
+                if !pending_ansi.is_empty() {
+                    owned.push_str(&pending_ansi);
+                    pending_ansi.clear();
+                    cur_has_esc = true;
+                    owned.push_str(run);
+                } else if slice_start.is_none() && owned.is_empty() {
+                    slice_start = Some(abs_run_start);
+                    cur_has_esc = false;
+                } else if !owned.is_empty() {
+                    owned.push_str(run);
+                }
+
+                cur_vis_width += run.len();
+                current_is_space = Some(is_space);
+                pos = run_end;
             }
-            flush_token(
-                &mut tokens,
-                text,
-                i,
-                &mut slice_start,
-                &mut owned,
-                &mut current_is_space,
-            );
-            if pending_ansi.is_empty() {
-                tokens.push(Cow::Borrowed(seg));
-            } else {
-                let mut tok = std::mem::take(&mut pending_ansi);
-                tok.push_str(seg);
-                tokens.push(Cow::Owned(tok));
-            }
-            i += ch_len;
-            continue;
         }
+        for (rel_g_start, g) in chunk[ascii_len..].grapheme_indices(true) {
+            let abs_g_start = i + ascii_len + rel_g_start;
+            let w = grapheme_width(g);
+            let is_space = g == " " || g == "\t";
+            let is_cjk_grapheme = !is_space && g.chars().next().is_some_and(is_cjk);
 
-        if let Some(curr_space) = current_is_space {
-            if curr_space != is_space {
-                if !curr_space {
-                    attach_trailing_resets(&mut pending_ansi, &mut owned);
+            if is_cjk_grapheme {
+                if !pending_ansi.is_empty() {
+                    if current_is_space == Some(false) && !owned.is_empty() {
+                        let before_len = pending_ansi.len();
+                        attach_trailing_resets(&mut pending_ansi, &mut owned);
+                        if pending_ansi.len() < before_len {
+                            cur_has_esc = true;
+                        }
+                    } else if current_is_space.is_none() {
+                        if let Some(last) = tokens.last_mut() {
+                            if !last.is_space {
+                                let before_len = pending_ansi.len();
+                                attach_trailing_resets(&mut pending_ansi, last.text.to_mut());
+                                if pending_ansi.len() < before_len {
+                                    last.has_esc = true;
+                                }
+                            }
+                        }
+                    }
                 }
                 flush_token(
                     &mut tokens,
                     text,
-                    i,
+                    abs_g_start,
                     &mut slice_start,
                     &mut owned,
                     &mut current_is_space,
+                    &mut cur_vis_width,
+                    &mut cur_has_esc,
                 );
+                if pending_ansi.is_empty() {
+                    tokens.push(WrapToken {
+                        text: Cow::Borrowed(g),
+                        vis_width: w,
+                        is_space: false,
+                        has_esc: false,
+                    });
+                } else {
+                    let mut tok = std::mem::take(&mut pending_ansi);
+                    tok.push_str(g);
+                    tokens.push(WrapToken {
+                        text: Cow::Owned(tok),
+                        vis_width: w,
+                        is_space: false,
+                        has_esc: true,
+                    });
+                }
+                continue;
             }
-        }
 
-        if !pending_ansi.is_empty() {
-            if let Some(start) = slice_start.take() {
-                owned.push_str(&text[start..i]);
+            if current_is_space.is_none() && is_space && !pending_ansi.is_empty() {
+                if let Some(last) = tokens.last_mut() {
+                    if !last.is_space {
+                        let before_len = pending_ansi.len();
+                        attach_trailing_resets(&mut pending_ansi, last.text.to_mut());
+                        if pending_ansi.len() < before_len {
+                            last.has_esc = true;
+                        }
+                    }
+                }
             }
-            owned.push_str(&pending_ansi);
-            pending_ansi.clear();
-            owned.push_str(seg);
-        } else if slice_start.is_none() && owned.is_empty() {
-            slice_start = Some(i);
-        } else if !owned.is_empty() {
-            owned.push_str(seg);
-        }
 
-        current_is_space = Some(is_space);
-        i += ch_len;
+            if let Some(curr_space) = current_is_space {
+                if curr_space != is_space {
+                    if !curr_space && !pending_ansi.is_empty() && !owned.is_empty() {
+                        let before_len = pending_ansi.len();
+                        attach_trailing_resets(&mut pending_ansi, &mut owned);
+                        if pending_ansi.len() < before_len {
+                            cur_has_esc = true;
+                        }
+                    }
+                    flush_token(
+                        &mut tokens,
+                        text,
+                        abs_g_start,
+                        &mut slice_start,
+                        &mut owned,
+                        &mut current_is_space,
+                        &mut cur_vis_width,
+                        &mut cur_has_esc,
+                    );
+                }
+            }
+
+            if !pending_ansi.is_empty() {
+                owned.push_str(&pending_ansi);
+                pending_ansi.clear();
+                cur_has_esc = true;
+                owned.push_str(g);
+            } else if slice_start.is_none() && owned.is_empty() {
+                slice_start = Some(abs_g_start);
+                cur_has_esc = false;
+            } else if !owned.is_empty() {
+                owned.push_str(g);
+            }
+
+            cur_vis_width += w;
+            current_is_space = Some(is_space);
+        }
+        i = chunk_end;
     }
 
     if !pending_ansi.is_empty() {
-        if let Some(start) = slice_start.take() {
-            owned.push_str(&text[start..]);
-        }
         if !owned.is_empty() {
             owned.push_str(&pending_ansi);
+            cur_has_esc = true;
         } else if let Some(last) = tokens.last_mut() {
-            last.to_mut().push_str(&pending_ansi);
+            last.text.to_mut().push_str(&pending_ansi);
+            last.has_esc = true;
         } else {
             owned.push_str(&pending_ansi);
+            cur_has_esc = true;
+            current_is_space = Some(true);
         }
     }
 
@@ -935,13 +1172,15 @@ fn split_tokens_with_ansi(text: &str) -> Vec<Cow<'_, str>> {
         &mut slice_start,
         &mut owned,
         &mut current_is_space,
+        &mut cur_vis_width,
+        &mut cur_has_esc,
     );
     tokens
 }
 
-fn break_long_word(word: &str, width: usize, tracker: &mut AnsiCodeTracker) -> Vec<String> {
+fn break_long_word(word: &str, width: usize, tracker: &mut AnsiCodeTracker) -> (Vec<String>, usize) {
     if width == 0 {
-        return vec![word.to_string()];
+        return (vec![word.to_string()], visible_width(word));
     }
     let mut lines = Vec::new();
     let mut current_line = tracker.get_active_codes();
@@ -1003,32 +1242,7 @@ fn break_long_word(word: &str, width: usize, tracker: &mut AnsiCodeTracker) -> V
         lines.push(current_line);
     }
 
-    lines
-}
-
-fn is_ansi_whitespace_only(s: &str) -> bool {
-    let b = s.as_bytes();
-    if !b.contains(&0x1b) {
-        return s.chars().all(|c| c == ' ' || c == '\t');
-    }
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == 0x1b {
-            let len = ansi_code_len(s, i);
-            if len > 0 {
-                i += len;
-                continue;
-            }
-        }
-        let Some(ch) = s[i..].chars().next() else {
-            break;
-        };
-        if ch != ' ' && ch != '\t' {
-            return false;
-        }
-        i += ch.len_utf8();
-    }
-    true
+    (lines, current_w)
 }
 
 fn has_non_ansi_content(s: &str) -> bool {
@@ -1084,6 +1298,21 @@ fn extract_apc_sequences(s: &str) -> String {
     out
 }
 
+fn flush_wrapped_line(
+    current_line: &str,
+    tracker: &AnsiCodeTracker,
+    out_lines: &mut Vec<String>,
+) {
+    let trimmed = current_line.trim_end();
+    if has_non_ansi_content(trimmed)
+        || (trimmed.as_bytes().contains(&0x1b) && !extract_apc_sequences(trimmed).is_empty())
+    {
+        let mut out = trimmed.to_string();
+        tracker.write_line_end_reset(&mut out);
+        out_lines.push(out);
+    }
+}
+
 fn wrap_single_line_into(
     line: &str,
     width: usize,
@@ -1119,21 +1348,19 @@ fn wrap_single_line_into(
     let mut current_len = 0;
 
     for token in tokens {
-        let token_ref = token.as_ref();
-        let token_vis_len = visible_width(token_ref);
-        let is_space = is_ansi_whitespace_only(token_ref);
+        let token_ref = token.text.as_ref();
+        let token_vis_len = token.vis_width;
+        let is_space = token.is_space;
+        let token_has_esc = token.has_esc;
 
         if token_vis_len > width {
             if current_len > 0 {
-                let mut out = current_line.trim_end().to_string();
-                tracker.write_line_end_reset(&mut out);
-                out_lines.push(out);
+                flush_wrapped_line(&current_line, tracker, out_lines);
                 current_line = tracker.get_active_codes();
                 current_len = 0;
             }
 
             if is_space {
-                let token_has_esc = token_ref.as_bytes().contains(&0x1b);
                 if token_has_esc {
                     process_ansi_in_str(token_ref, tracker);
                 }
@@ -1145,13 +1372,13 @@ fn wrap_single_line_into(
                 continue;
             }
 
-            let broken = break_long_word(token_ref, width, tracker);
+            let (broken, last_w) = break_long_word(token_ref, width, tracker);
             let broken_len = broken.len();
             for (idx, b_line) in broken.into_iter().enumerate() {
                 if idx + 1 < broken_len {
                     out_lines.push(b_line);
                 } else {
-                    current_len = visible_width(&b_line);
+                    current_len = last_w;
                     current_line = b_line;
                 }
             }
@@ -1159,11 +1386,8 @@ fn wrap_single_line_into(
         }
 
         if current_len + token_vis_len > width && current_len > 0 {
-            let mut out = current_line.trim_end().to_string();
-            tracker.write_line_end_reset(&mut out);
-            out_lines.push(out);
+            flush_wrapped_line(&current_line, tracker, out_lines);
 
-            let token_has_esc = token_ref.as_bytes().contains(&0x1b);
             if is_space {
                 if token_has_esc {
                     process_ansi_in_str(token_ref, tracker);
@@ -1185,20 +1409,13 @@ fn wrap_single_line_into(
         } else {
             current_line.push_str(token_ref);
             current_len += token_vis_len;
-            if token_ref.as_bytes().contains(&0x1b) {
+            if token_has_esc {
                 process_ansi_in_str(token_ref, tracker);
             }
         }
     }
 
-    let trimmed = current_line.trim_end();
-    if has_non_ansi_content(trimmed)
-        || (trimmed.as_bytes().contains(&0x1b) && !extract_apc_sequences(trimmed).is_empty())
-    {
-        let mut out = trimmed.to_string();
-        tracker.write_line_end_reset(&mut out);
-        out_lines.push(out);
-    }
+    flush_wrapped_line(&current_line, tracker, out_lines);
 
     if out_lines.len() == start_idx {
         out_lines.push(String::new());
@@ -1207,6 +1424,36 @@ fn wrap_single_line_into(
             let trimmed_len = l.trim_end().len();
             l.truncate(trimmed_len);
         }
+    }
+}
+
+struct LineSplitIter<'a> {
+    rest: Option<&'a str>,
+}
+
+impl<'a> Iterator for LineSplitIter<'a> {
+    type Item = &'a str;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let s = self.rest?;
+        let bytes = s.as_bytes();
+        for (idx, &b) in bytes.iter().enumerate() {
+            if b == b'\n' {
+                self.rest = Some(&s[idx + 1..]);
+                return Some(&s[..idx]);
+            }
+            if b == b'\r' {
+                let next_start = if bytes.get(idx + 1) == Some(&b'\n') {
+                    idx + 2
+                } else {
+                    idx + 1
+                };
+                self.rest = Some(&s[next_start..]);
+                return Some(&s[..idx]);
+            }
+        }
+        self.rest = None;
+        Some(s)
     }
 }
 
@@ -1235,14 +1482,10 @@ pub fn wrap_text_with_ansi(text: &str, width: usize) -> Vec<String> {
         return result;
     }
 
-    let input_lines = text
-        .split("\r\n")
-        .flat_map(|s| s.split('\n'))
-        .flat_map(|s| s.split('\r'));
     let mut result = Vec::new();
     let mut tracker = AnsiCodeTracker::default();
 
-    for line in input_lines {
+    for line in (LineSplitIter { rest: Some(text) }) {
         wrap_single_line_into(line, width, &mut tracker, &mut result);
     }
 
@@ -1253,18 +1496,26 @@ pub fn wrap_text_with_ansi(text: &str, width: usize) -> Vec<String> {
     }
 }
 
-/// Extract visible column slice `[start_col, end_col)` while preserving SGR styles.
-pub fn slice_by_column(line: &str, start_col: usize, end_col: usize) -> String {
+/// Extract visible column slice `[start_col, end_col)` while preserving SGR styles,
+/// returning `(sliced_string, emitted_visible_width)`.
+pub(crate) fn slice_by_column_with_width(
+    line: &str,
+    start_col: usize,
+    end_col: usize,
+) -> (String, usize) {
     if end_col <= start_col {
-        return String::new();
+        return (String::new(), 0);
     }
 
     let mut result = String::new();
-    let mut current_col = 0;
+    let mut current_col = 0usize;
+    let mut emitted_any = false;
+    let mut emitted_width = 0usize;
+    let mut pending_apc = String::new();
     let mut pending_ansi = String::new();
-    let mut emitted_visible = false;
     let mut tracker = AnsiCodeTracker::default();
-    let mut i = 0;
+    let mut emitted_tracker = AnsiCodeTracker::default();
+    let mut i = 0usize;
 
     let bytes = line.as_bytes();
     while i < bytes.len() {
@@ -1273,10 +1524,12 @@ pub fn slice_by_column(line: &str, start_col: usize, end_col: usize) -> String {
             if code_len > 0 {
                 let code = &line[i..i + code_len];
                 tracker.process(code);
-
-                if !code.starts_with("\x1b_") || (current_col >= start_col && current_col < end_col)
-                {
-                    pending_ansi.push_str(code);
+                if current_col >= start_col && current_col < end_col {
+                    if code.starts_with("\x1b_") {
+                        pending_apc.push_str(code);
+                    } else if emitted_any {
+                        pending_ansi.push_str(code);
+                    }
                 }
                 i += code_len;
                 continue;
@@ -1291,14 +1544,22 @@ pub fn slice_by_column(line: &str, start_col: usize, end_col: usize) -> String {
             let vis_start = start_col.max(current_col).min(run_end_col);
             let vis_end = end_col.max(current_col).min(run_end_col);
             if vis_end > vis_start {
-                if !pending_ansi.is_empty() {
+                if !emitted_any {
+                    tracker.write_active_codes(&mut result);
+                    emitted_any = true;
+                } else if !pending_ansi.is_empty() {
                     result.push_str(&pending_ansi);
                     pending_ansi.clear();
                 }
+                if !pending_apc.is_empty() {
+                    result.push_str(&pending_apc);
+                    pending_apc.clear();
+                }
+                emitted_tracker = tracker.clone();
                 let skip = vis_start - current_col;
                 let take_end = vis_end - current_col;
                 result.push_str(&chunk[skip..take_end]);
-                emitted_visible = true;
+                emitted_width += take_end - skip;
             }
             current_col = run_end_col;
             i += ascii_len;
@@ -1313,12 +1574,20 @@ pub fn slice_by_column(line: &str, start_col: usize, end_col: usize) -> String {
             if w > 0 && current_col < start_col && current_col + w > start_col {
                 let overlap = (current_col + w).min(end_col) - start_col;
                 if overlap > 0 {
-                    if !pending_ansi.is_empty() {
+                    if !emitted_any {
+                        tracker.write_active_codes(&mut result);
+                        emitted_any = true;
+                    } else if !pending_ansi.is_empty() {
                         result.push_str(&pending_ansi);
                         pending_ansi.clear();
                     }
+                    if !pending_apc.is_empty() {
+                        result.push_str(&pending_apc);
+                        pending_apc.clear();
+                    }
+                    emitted_tracker = tracker.clone();
                     result.extend(std::iter::repeat_n(' ', overlap));
-                    emitted_visible = true;
+                    emitted_width += overlap;
                 }
             } else {
                 let in_range = if w == 0 {
@@ -1327,14 +1596,20 @@ pub fn slice_by_column(line: &str, start_col: usize, end_col: usize) -> String {
                     current_col >= start_col && current_col + w <= end_col
                 };
                 if in_range {
-                    if !pending_ansi.is_empty() {
+                    if !emitted_any {
+                        tracker.write_active_codes(&mut result);
+                        emitted_any = true;
+                    } else if !pending_ansi.is_empty() {
                         result.push_str(&pending_ansi);
                         pending_ansi.clear();
                     }
-                    result.push_str(g);
-                    if w > 0 {
-                        emitted_visible = true;
+                    if !pending_apc.is_empty() {
+                        result.push_str(&pending_apc);
+                        pending_apc.clear();
                     }
+                    emitted_tracker = tracker.clone();
+                    result.push_str(g);
+                    emitted_width += w;
                 }
             }
 
@@ -1350,14 +1625,21 @@ pub fn slice_by_column(line: &str, start_col: usize, end_col: usize) -> String {
         }
     }
 
-    if tracker.has_active_codes() && emitted_visible {
-        if let Some((_, _, ref term)) = tracker.active_hyperlink {
-            result.push_str(&format!("\x1b]8;;{term}"));
-        }
+    if !pending_apc.is_empty() {
+        result.push_str(&pending_apc);
+    }
+
+    if emitted_any && emitted_tracker.has_active_codes() {
+        close_active_hyperlink(&mut result, &emitted_tracker.active_hyperlink);
         result.push_str("\x1b[0m");
     }
 
-    result
+    (result, emitted_width)
+}
+
+/// Extract visible column slice `[start_col, end_col)` while preserving SGR styles.
+pub fn slice_by_column(line: &str, start_col: usize, end_col: usize) -> String {
+    slice_by_column_with_width(line, start_col, end_col).0
 }
 
 #[cfg(test)]
@@ -1539,7 +1821,7 @@ mod tests {
         assert_eq!(ansi_code_len("\x1b[123\nhello", 0), 0);
         let mut sub_tracker = AnsiCodeTracker::default();
         sub_tracker.process("\x1b[31;4:3m");
-        assert_eq!(sub_tracker.fg_color.as_deref(), Some("31"));
+        assert_eq!(sub_tracker.fg_color, Some(SgrColor::Basic(31)));
         assert!(sub_tracker.underline);
 
         // 3. Do not emit phantom trailing style-only blank lines
@@ -1611,5 +1893,153 @@ mod tests {
         assert_eq!(slice_by_column("ab\x1b[31m", 2, 5), "");
         let straddle = slice_by_column("\u{4E16}xy", 1, 3);
         assert_eq!(straddle, " x");
+    }
+
+    #[test]
+    fn ecma48_unclosed_osc_and_csi_order_and_alm_sanitization() {
+        // Unclosed repeated ESC ] must abort in O(N) on next ESC (not O(N^2))
+        let unclosed = "\x1b]".repeat(20_000);
+        assert_eq!(ansi_code_len(&unclosed, 0), 0);
+        assert_eq!(sanitize_terminal_text(&unclosed, false), "]".repeat(20_000));
+
+        // ESC or CAN/SUB aborts OSC/APC/DCS/PM/SOS
+        assert_eq!(ansi_code_len("\x1b]0;title\x1b[31mhi", 0), 0);
+        assert_eq!(ansi_code_len("\x1b]0;title\x18rest\x07", 0), 0);
+        assert_eq!(ansi_code_len("\x1b]0;title\x1arest\x07", 0), 0);
+
+        // CSI parameter bytes (0x30..=0x3F) must precede intermediate bytes (0x20..=0x2F)
+        assert_eq!(ansi_code_len("\x1b[ 1m", 0), 0);
+        assert_eq!(ansi_code_len("\x1b[1 m", 0), 5);
+
+        // Arabic Letter Mark U+061C must be stripped
+        assert_eq!(sanitize_terminal_text("a\u{061C}b", false), "ab");
+        assert!(matches!(
+            sanitize_terminal_text_cow("a\u{061C}b", false),
+            Cow::Owned(_)
+        ));
+    }
+
+    #[test]
+    fn sgr_tracker_truncate_slice_and_wrap_regressions() {
+        // Malformed 38;5;m ignored; SGR 21 sets underline (not clears bold)
+        let mut tracker = AnsiCodeTracker::default();
+        tracker.process("\x1b[1;21;38;5;m");
+        assert!(tracker.bold);
+        assert!(tracker.underline);
+        assert_eq!(tracker.fg_color, None);
+
+        // truncate_to_width resets SGR/OSC8 before padding
+        let padded = truncate_to_width("\x1b[41mhi", 5, "...", true);
+        assert_eq!(padded, "\x1b[41mhi\x1b[0m   ");
+
+        // truncate_to_width resets styled ellipsis even if base had no ANSI
+        let ell_styled = truncate_to_width("hello world", 8, "\x1b[90m...", false);
+        assert!(ell_styled.ends_with("\x1b[0m"), "{ell_styled:?}");
+
+        // slice_by_column closes SGR on zero-width grapheme and avoids stale prefix history
+        let zwsp_slice = slice_by_column("\x1b[31m\u{200B}", 0, 1);
+        assert_eq!(zwsp_slice, "\x1b[31m\u{200B}\x1b[0m");
+        let clean_slice = slice_by_column("\x1b[31mhello\x1b[0m world", 6, 11);
+        assert_eq!(clean_slice, "world");
+
+        // Leading spaces before word exceeding width must not emit phantom blank line
+        assert_eq!(wrap_text_with_ansi("   hello", 5), vec!["hello".to_string()]);
+
+        // CJK character with combining mark stays intact as one grapheme cluster
+        let cjk_comb = "a\u{304B}\u{3099}b";
+        let wrapped_cjk = wrap_text_with_ansi(cjk_comb, 2);
+        assert_eq!(
+            wrapped_cjk,
+            vec!["a".to_string(), "\u{304B}\u{3099}".to_string(), "b".to_string()]
+        );
+
+        // Truncated 38;5 / 38;2 sequences must not corrupt active bold/color/blink/dim
+        let mut t2 = AnsiCodeTracker::default();
+        t2.process("\x1b[1;31;38;5m");
+        assert!(t2.bold && !t2.blink && t2.fg_color == Some(SgrColor::Basic(31)));
+        t2.process("\x1b[38;2;0;10m");
+        assert!(t2.bold && !t2.dim && t2.fg_color == Some(SgrColor::Basic(31)));
+
+        // CJK trailing reset attaches to CJK token before space
+        assert_eq!(
+            wrap_text_with_ansi("\x1b[31m\u{4E16}\x1b[0m world", 5),
+            vec!["\x1b[31m\u{4E16}\x1b[0m".to_string(), "world".to_string()]
+        );
+    }
+
+    #[test]
+    fn non_sgr_csi_sgr58_and_slice_trailing_ansi_regressions() {
+        // Non-SGR CSI private/intermediate sequences ending in 'm' must not mutate SGR flags
+        let mut t = AnsiCodeTracker::default();
+        t.process("\x1b[31m");
+        t.process("\x1b[>4;2m");
+        t.process("\x1b[>0;1m");
+        t.process("\x1b[1;31 m");
+        assert!(!t.bold);
+        assert!(!t.dim);
+        assert_eq!(t.fg_color, Some(SgrColor::Basic(31)));
+
+        // SGR 58;5;c and 58;2;r;g;b must consume color params without leaking blink/dim/reset
+        t.process("\x1b[58;5;0m");
+        assert!(!t.blink);
+        assert_eq!(t.fg_color, Some(SgrColor::Basic(31)));
+        t.process("\x1b[58;2;0;1;2m");
+        assert!(!t.dim && !t.bold && !t.italic);
+        assert_eq!(t.fg_color, Some(SgrColor::Basic(31)));
+
+        // slice_by_column must not emit trailing ANSI codes before a dropped wide char,
+        // while preserving trailing APC cursor markers within [start_col, end_col)
+        assert_eq!(slice_by_column("a\x1b[31m\u{4E16}", 0, 2), "a");
+        assert_eq!(slice_by_column("a\x1b_mehh:c\x07", 0, 5), "a\x1b_mehh:c\x07");
+
+        // split_tokens_with_ansi ASCII fast-path parity with non-empty pending_ansi without reset
+        let wrapped = wrap_text_with_ansi("\x1b[31mhello world\x1b[0m", 6);
+        assert_eq!(
+            wrapped,
+            vec!["\x1b[31mhello".to_string(), "\x1b[31mworld\x1b[0m".to_string()]
+        );
+        let toks = split_tokens_with_ansi("foo\x1b[31m bar");
+        assert!(!toks[0].has_esc);
+        assert!(toks[1].has_esc);
+    }
+
+    #[test]
+    fn wrap_and_pad_reset_background_and_inverse_at_line_end() {
+        let code_line = "\x1b[48;2;30;32;40m\x1b[36mThe token '&&' is not a valid statement separator.\x1b[0m";
+        let wrapped = wrap_text_with_ansi(code_line, 32);
+        assert!(wrapped.len() >= 2, "expected wrap: {wrapped:?}");
+        assert!(
+            wrapped[0].ends_with("\x1b[49m"),
+            "wrapped line must reset background at EOL before padding: {:?}",
+            wrapped[0]
+        );
+        assert!(
+            wrapped[1].contains("48;2;30;32;40"),
+            "continuation line must re-apply background color: {:?}",
+            wrapped[1]
+        );
+        assert!(
+            wrapped[1].ends_with("\x1b[0m"),
+            "continuation line must preserve trailing reset: {:?}",
+            wrapped[1]
+        );
+
+        let inv_wrapped = wrap_text_with_ansi("\x1b[7mhello world\x1b[0m", 6);
+        assert_eq!(inv_wrapped.len(), 2, "{inv_wrapped:?}");
+        assert!(
+            inv_wrapped[0].ends_with("\x1b[27m"),
+            "wrapped line must reset inverse at EOL: {:?}",
+            inv_wrapped[0]
+        );
+        assert!(
+            inv_wrapped[1].starts_with("\x1b[7m"),
+            "continuation line must re-apply inverse: {:?}",
+            inv_wrapped[1]
+        );
+
+        assert_eq!(
+            truncate_to_width("\x1b[41mhi", 2, "...", true),
+            "\x1b[41mhi\x1b[0m"
+        );
     }
 }

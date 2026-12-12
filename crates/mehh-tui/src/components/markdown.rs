@@ -1,9 +1,9 @@
 use std::borrow::Cow;
 use std::fmt::Write as _;
 
-use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 
-use crate::ansi::{visible_width, wrap_text_with_ansi};
+use crate::ansi::{visible_width, wrap_text_with_ansi, AnsiCodeTracker};
 use crate::theme::Theme;
 use crate::tui::Component;
 
@@ -41,9 +41,13 @@ fn sanitize_markdown_text(s: &str, allow_newlines: bool) -> Cow<'_, str> {
 }
 
 fn sanitize_osc8_url(raw: &str) -> Option<String> {
-    let clean = sanitize_markdown_text(raw, false);
+    let raw_trimmed = raw.trim();
+    if raw_trimmed.is_empty() || raw_trimmed.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let clean = sanitize_markdown_text(raw_trimmed, false);
     let trimmed = clean.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
         return None;
     }
     let lower = trimmed.to_ascii_lowercase();
@@ -57,8 +61,28 @@ fn sanitize_osc8_url(raw: &str) -> Option<String> {
     }
 }
 
+fn close_cell_ansi(fitted: &str, out: &mut String, force_sgr_reset: bool) {
+    let mut closed_sgr = false;
+    if fitted.as_bytes().contains(&0x1b) {
+        let mut tr = AnsiCodeTracker::default();
+        crate::ansi::process_ansi_in_str(fitted, &mut tr);
+        if tr.has_active_codes() {
+            if let Some((_, _, ref term)) = tr.active_hyperlink {
+                out.push_str("\x1b]8;;");
+                out.push_str(term);
+            }
+            out.push_str("\x1b[0m");
+            closed_sgr = true;
+        }
+    }
+    if force_sgr_reset && !closed_sgr {
+        out.push_str("\x1b[0m");
+    }
+}
+
 fn format_markdown_table(
     rows: &[Vec<String>],
+    alignments: &[Alignment],
     has_header: bool,
     max_width: usize,
     border_color: &str,
@@ -109,14 +133,18 @@ fn format_markdown_table(
         for (r_idx, row) in rows.iter().enumerate() {
             let mut line = edge_border.clone();
             for c in 0..cols {
-                let cell = row.get(c).map(String::as_str).unwrap_or("");
-                let fitted =
-                    crate::ansi::truncate_to_width(&crate::ansi::strip_ansi(cell), 1, "", true);
-                line.push_str(&fitted);
+                if cols < col_count && cols >= 2 && c + 1 == cols {
+                    line.push('…');
+                } else {
+                    let cell = row.get(c).map(String::as_str).unwrap_or("");
+                    let fitted =
+                        crate::ansi::truncate_to_width(&crate::ansi::strip_ansi(cell), 1, "", true);
+                    line.push_str(&fitted);
+                }
                 line.push_str(&edge_border);
             }
             out.push(line);
-            if has_header && r_idx == 0 {
+            if has_header && r_idx == 0 && rows.len() > 1 {
                 out.push(compact_border('├', '┼', '┤'));
             }
         }
@@ -133,18 +161,33 @@ fn format_markdown_table(
 
     if max_width > overhead {
         let avail_cells = max_width - overhead;
-        let mut total_w: usize = col_widths.iter().sum();
-        while total_w > avail_cells {
-            if let Some((idx, _)) = col_widths
-                .iter()
-                .enumerate()
-                .filter(|(_, &w)| w > 1)
-                .max_by_key(|(_, &w)| w)
-            {
-                col_widths[idx] -= 1;
-                total_w -= 1;
+        let total_w: usize = col_widths.iter().sum();
+        if total_w > avail_cells {
+            if avail_cells <= col_count {
+                col_widths.fill(1);
             } else {
-                break;
+                let mut lo = 1usize;
+                let mut hi = *col_widths.iter().max().unwrap_or(&1);
+                while lo < hi {
+                    let mid = lo + (hi - lo).div_ceil(2);
+                    let sum: usize = col_widths.iter().map(|&w| w.min(mid)).sum();
+                    if sum <= avail_cells {
+                        lo = mid;
+                    } else {
+                        hi = mid - 1;
+                    }
+                }
+                let mut rem = avail_cells - col_widths.iter().map(|&w| w.min(lo)).sum::<usize>();
+                for w in &mut col_widths {
+                    if *w > lo {
+                        if rem > 0 {
+                            *w = lo + 1;
+                            rem -= 1;
+                        } else {
+                            *w = lo;
+                        }
+                    }
+                }
             }
         }
     } else {
@@ -174,20 +217,33 @@ fn format_markdown_table(
         let mut line = edge_border.clone();
         for (c_idx, &col_w) in col_widths.iter().enumerate() {
             let cell = row.get(c_idx).map(String::as_str).unwrap_or("");
-            let formatted = crate::ansi::truncate_to_width(cell, col_w, "…", true);
+            let align = alignments.get(c_idx).copied().unwrap_or(Alignment::None);
+            let fitted = crate::ansi::truncate_to_width(cell, col_w, "…", false);
+            let fitted_w = visible_width(&fitted);
+            let pad = col_w.saturating_sub(fitted_w);
+            let (left_pad, right_pad) = match align {
+                Alignment::Right => (pad, 0),
+                Alignment::Center => (pad / 2, pad - pad / 2),
+                Alignment::Left | Alignment::None => (0, pad),
+            };
             line.push(' ');
             if has_header && r_idx == 0 {
                 line.push_str("\x1b[1m");
-                line.push_str(&formatted);
-                line.push_str("\x1b[0m");
+                line.extend(std::iter::repeat_n(' ', left_pad));
+                line.push_str(&fitted);
+                close_cell_ansi(&fitted, &mut line, true);
+                line.extend(std::iter::repeat_n(' ', right_pad));
             } else {
-                line.push_str(&formatted);
+                line.extend(std::iter::repeat_n(' ', left_pad));
+                line.push_str(&fitted);
+                close_cell_ansi(&fitted, &mut line, false);
+                line.extend(std::iter::repeat_n(' ', right_pad));
             }
             line.push_str(&cell_sep);
         }
         lines.push(line);
 
-        if has_header && r_idx == 0 {
+        if has_header && r_idx == 0 && rows.len() > 1 {
             lines.push(border('├', '┼', '┤'));
         }
     }
@@ -225,44 +281,152 @@ impl<'a> BlockquotePrefixCache<'a> {
     }
 }
 
-fn push_blockquote_line(
-    target: &mut Vec<String>,
+fn effective_quote_depth(quote_depth: usize, width: usize) -> usize {
+    if width < 3 {
+        0
+    } else {
+        quote_depth.min((width - 1) / 2)
+    }
+}
+
+fn push_blockquote_line_with_list(
+    target: &mut Vec<(String, bool)>,
     line: String,
     quote_depth: usize,
     quote_cache: &mut BlockquotePrefixCache<'_>,
     width: usize,
+    pre_fitted: bool,
+    pending_list_prefix: &mut Option<(String, usize)>,
 ) {
-    if quote_depth == 0 {
-        target.push(line);
+    let eff_depth = effective_quote_depth(quote_depth, width);
+    let list_entry = pending_list_prefix.take();
+    if eff_depth == 0 && list_entry.is_none() {
+        target.push((line, pre_fitted));
         return;
     }
-    let inner_width = width.saturating_sub(quote_depth * 2).max(1);
-    let wrapped = if !line.as_bytes().iter().any(|&b| b == b'\n' || b == b'\r')
-        && visible_width(&line) <= inner_width
+    let outer_depth = list_entry
+        .as_ref()
+        .map_or(0, |&(_, list_qd)| list_qd.min(eff_depth));
+    let inner_depth = eff_depth.saturating_sub(outer_depth);
+    let list_pfx = list_entry.map(|(s, _)| s);
+    let list_w = list_pfx.as_deref().map_or(0, visible_width);
+    let inner_width = width.saturating_sub(eff_depth * 2 + list_w).max(1);
+    let wrapped = if pre_fitted
+        || (!line.as_bytes().iter().any(|&b| b == b'\n' || b == b'\r')
+            && visible_width(&line) <= inner_width)
     {
         vec![line]
     } else {
         wrap_text_with_ansi(&line, inner_width)
     };
-    let quote_prefix = quote_cache.get(quote_depth);
-    for l in wrapped {
-        target.push(format!("{quote_prefix}{l}"));
+    let outer_quote_prefix = if outer_depth > 0 {
+        quote_cache.get(outer_depth).to_string()
+    } else {
+        String::new()
+    };
+    let inner_quote_prefix = if inner_depth == 0 {
+        ""
+    } else {
+        quote_cache.get(inner_depth)
+    };
+    let out_pre_fitted = width > eff_depth * 2 + list_w;
+    let cont_pad = if list_w > 0 {
+        " ".repeat(list_w)
+    } else {
+        String::new()
+    };
+    for (idx, l) in wrapped.into_iter().enumerate() {
+        let lp = if idx == 0 {
+            list_pfx.as_deref().unwrap_or("")
+        } else {
+            cont_pad.as_str()
+        };
+        target.push((
+            format!("{outer_quote_prefix}{lp}{inner_quote_prefix}{l}"),
+            out_pre_fitted,
+        ));
     }
 }
 
-fn push_blockquote_lines(
-    target: &mut Vec<String>,
+fn push_blockquote_lines_with_list(
+    target: &mut Vec<(String, bool)>,
     lines: Vec<String>,
     quote_depth: usize,
     quote_cache: &mut BlockquotePrefixCache<'_>,
+    width: usize,
+    pending_list_prefix: &mut Option<(String, usize)>,
 ) {
-    if quote_depth == 0 {
-        target.extend(lines);
+    let eff_depth = effective_quote_depth(quote_depth, width);
+    let list_entry = pending_list_prefix.take();
+    if eff_depth == 0 && list_entry.is_none() {
+        target.extend(lines.into_iter().map(|l| (l, true)));
         return;
     }
-    let quote_prefix = quote_cache.get(quote_depth);
-    for l in lines {
-        target.push(format!("{quote_prefix}{l}"));
+    let outer_depth = list_entry
+        .as_ref()
+        .map_or(0, |&(_, list_qd)| list_qd.min(eff_depth));
+    let inner_depth = eff_depth.saturating_sub(outer_depth);
+    let list_pfx = list_entry.map(|(s, _)| s);
+    let list_w = list_pfx.as_deref().map_or(0, visible_width);
+    let outer_quote_prefix = if outer_depth > 0 {
+        quote_cache.get(outer_depth).to_string()
+    } else {
+        String::new()
+    };
+    let inner_quote_prefix = if inner_depth == 0 {
+        ""
+    } else {
+        quote_cache.get(inner_depth)
+    };
+    let pre_fitted = width > eff_depth * 2 + list_w;
+    let cont_pad = if list_w > 0 {
+        " ".repeat(list_w)
+    } else {
+        String::new()
+    };
+    for (idx, l) in lines.into_iter().enumerate() {
+        let lp = if idx == 0 {
+            list_pfx.as_deref().unwrap_or("")
+        } else {
+            cont_pad.as_str()
+        };
+        target.push((
+            format!("{outer_quote_prefix}{lp}{inner_quote_prefix}{l}"),
+            pre_fitted,
+        ));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn reapply_active_styles(
+    out: &mut String,
+    active_heading_style: Option<&str>,
+    in_table_head: bool,
+    strong_depth: usize,
+    italic_depth: usize,
+    strike_depth: usize,
+    link_style_stack: &[(Option<String>, String)],
+    reopen_osc8: bool,
+) {
+    if let Some(h_style) = active_heading_style {
+        out.push_str(h_style);
+    }
+    if in_table_head || strong_depth > 0 {
+        out.push_str("\x1b[1m");
+    }
+    if italic_depth > 0 {
+        out.push_str("\x1b[3m");
+    }
+    if strike_depth > 0 {
+        out.push_str("\x1b[9m");
+    }
+    if let Some((ref outer_url, ref outer_style)) = link_style_stack.last() {
+        if reopen_osc8 {
+            if let Some(url) = outer_url {
+                let _ = write!(out, "\x1b]8;;{url}\x07");
+            }
+        }
+        out.push_str(outer_style);
     }
 }
 
@@ -284,7 +448,7 @@ pub fn render_markdown(source: &str, theme: &Theme, width: usize) -> Vec<String>
     };
     let parser = Parser::new_ext(&clean_source, options);
 
-    let mut output_lines: Vec<String> = Vec::new();
+    let mut output_lines: Vec<(String, bool)> = Vec::new();
     let mut current_line = String::new();
 
     let mut in_code_block = false;
@@ -292,14 +456,18 @@ pub fn render_markdown(source: &str, theme: &Theme, width: usize) -> Vec<String>
     let mut code_block_buf = String::new();
 
     let mut in_table = false;
+    let mut in_table_head = false;
     let mut table_has_header = false;
+    let mut table_alignments: Vec<Alignment> = Vec::new();
     let mut table_rows: Vec<Vec<String>> = Vec::new();
     let mut table_current_row: Vec<String> = Vec::new();
 
     let mut blockquote_depth = 0usize;
     let mut list_stack: Vec<Option<u64>> = Vec::new();
     let mut pending_list_marker = false;
+    let mut pending_list_prefix: Option<(String, usize)> = None;
     let mut link_style_stack: Vec<(Option<String>, String)> = Vec::new();
+    let mut image_start_lens: Vec<(usize, Option<String>)> = Vec::new();
     let mut active_heading_style: Option<String> = None;
     let mut strong_depth = 0usize;
     let mut italic_depth = 0usize;
@@ -325,27 +493,43 @@ pub fn render_markdown(source: &str, theme: &Theme, width: usize) -> Vec<String>
 
     let flush_current_line =
         |current: &mut String,
-         lines: &mut Vec<String>,
+         lines: &mut Vec<(String, bool)>,
          quote_depth: usize,
          quote_cache: &mut BlockquotePrefixCache<'_>,
-         pending_marker: &mut bool| {
+         pending_marker: &mut bool,
+         pending_prefix: &mut Option<(String, usize)>| {
             *pending_marker = false;
             if !current.is_empty() {
                 let line_content = std::mem::take(current);
-                push_blockquote_line(lines, line_content, quote_depth, quote_cache, width);
+                if visible_width(&line_content) == 0 {
+                    return;
+                }
+                push_blockquote_line_with_list(
+                    lines,
+                    line_content,
+                    quote_depth,
+                    quote_cache,
+                    width,
+                    false,
+                    pending_prefix,
+                );
             }
         };
 
     for event in parser {
         match event {
             Event::Start(Tag::Heading { level, .. }) => {
-                flush_current_line(
-                    &mut current_line,
-                    &mut output_lines,
-                    blockquote_depth,
-                    &mut quote_cache,
-                    &mut pending_list_marker,
-                );
+                if !pending_list_marker {
+                    flush_current_line(
+                        &mut current_line,
+                        &mut output_lines,
+                        blockquote_depth,
+                        &mut quote_cache,
+                        &mut pending_list_marker,
+                        &mut pending_list_prefix,
+                    );
+                }
+                pending_list_marker = false;
                 let prefix = match level {
                     HeadingLevel::H1 => "# ",
                     HeadingLevel::H2 => "## ",
@@ -378,23 +562,27 @@ pub fn render_markdown(source: &str, theme: &Theme, width: usize) -> Vec<String>
                     blockquote_depth,
                     &mut quote_cache,
                     &mut pending_list_marker,
+                    &mut pending_list_prefix,
                 );
                 if active_heading_is_h1 {
-                    let hline_w = width.saturating_sub(blockquote_depth * 2).clamp(1, 40);
-                    let mut hline = String::with_capacity(theme.border_muted.len() + hline_w * 3 + 4);
-                    hline.push_str(&theme.border_muted);
+                    let eff_depth = effective_quote_depth(blockquote_depth, width);
+                    let hline_w = width.saturating_sub(eff_depth * 2).clamp(1, 40);
+                    let mut hline = String::with_capacity(border_color.len() + hline_w * 3 + 4);
+                    hline.push_str(border_color);
                     hline.extend(std::iter::repeat_n('─', hline_w));
                     hline.push_str("\x1b[0m");
-                    push_blockquote_line(
+                    push_blockquote_line_with_list(
                         &mut output_lines,
                         hline,
                         blockquote_depth,
                         &mut quote_cache,
                         width,
+                        true,
+                        &mut pending_list_prefix,
                     );
                     active_heading_is_h1 = false;
                 }
-                output_lines.push(String::new());
+                output_lines.push((String::new(), true));
             }
             Event::Start(Tag::Paragraph) => {
                 if !pending_list_marker {
@@ -404,6 +592,7 @@ pub fn render_markdown(source: &str, theme: &Theme, width: usize) -> Vec<String>
                         blockquote_depth,
                         &mut quote_cache,
                         &mut pending_list_marker,
+                        &mut pending_list_prefix,
                     );
                 }
                 pending_list_marker = false;
@@ -415,17 +604,24 @@ pub fn render_markdown(source: &str, theme: &Theme, width: usize) -> Vec<String>
                     blockquote_depth,
                     &mut quote_cache,
                     &mut pending_list_marker,
+                    &mut pending_list_prefix,
                 );
-                output_lines.push(String::new());
+                output_lines.push((String::new(), true));
             }
             Event::Start(Tag::BlockQuote(_)) => {
-                flush_current_line(
-                    &mut current_line,
-                    &mut output_lines,
-                    blockquote_depth,
-                    &mut quote_cache,
-                    &mut pending_list_marker,
-                );
+                if pending_list_marker {
+                    pending_list_prefix = Some((std::mem::take(&mut current_line), blockquote_depth));
+                    pending_list_marker = false;
+                } else {
+                    flush_current_line(
+                        &mut current_line,
+                        &mut output_lines,
+                        blockquote_depth,
+                        &mut quote_cache,
+                        &mut pending_list_marker,
+                        &mut pending_list_prefix,
+                    );
+                }
                 blockquote_depth += 1;
             }
             Event::End(TagEnd::BlockQuote(_)) => {
@@ -435,18 +631,25 @@ pub fn render_markdown(source: &str, theme: &Theme, width: usize) -> Vec<String>
                     blockquote_depth,
                     &mut quote_cache,
                     &mut pending_list_marker,
+                    &mut pending_list_prefix,
                 );
                 blockquote_depth = blockquote_depth.saturating_sub(1);
-                output_lines.push(String::new());
+                output_lines.push((String::new(), true));
             }
             Event::Start(Tag::CodeBlock(kind)) => {
-                flush_current_line(
-                    &mut current_line,
-                    &mut output_lines,
-                    blockquote_depth,
-                    &mut quote_cache,
-                    &mut pending_list_marker,
-                );
+                if pending_list_marker {
+                    pending_list_prefix = Some((std::mem::take(&mut current_line), blockquote_depth));
+                    pending_list_marker = false;
+                } else {
+                    flush_current_line(
+                        &mut current_line,
+                        &mut output_lines,
+                        blockquote_depth,
+                        &mut quote_cache,
+                        &mut pending_list_marker,
+                        &mut pending_list_prefix,
+                    );
+                }
                 in_code_block = true;
                 code_block_lang = match kind {
                     CodeBlockKind::Fenced(lang) => sanitize_markdown_text(&lang, false).into_owned(),
@@ -458,7 +661,11 @@ pub fn render_markdown(source: &str, theme: &Theme, width: usize) -> Vec<String>
                 in_code_block = false;
                 let clean_code = sanitize_markdown_text(&code_block_buf, true);
 
-                let effective_w = width.saturating_sub(blockquote_depth * 2).max(1);
+                let eff_depth = effective_quote_depth(blockquote_depth, width);
+                let list_indent = pending_list_prefix
+                    .as_ref()
+                    .map_or(0, |(s, _)| visible_width(s));
+                let effective_w = width.saturating_sub(eff_depth * 2 + list_indent).max(1);
                 let mut block_lines = Vec::new();
                 let mut raw_iter = clean_code.lines();
                 let mut first_or_empty = raw_iter.next().or(Some(""));
@@ -494,13 +701,30 @@ pub fn render_markdown(source: &str, theme: &Theme, width: usize) -> Vec<String>
                     block_lines.push(top);
 
                     while let Some(line) = first_or_empty {
-                        let wrapped = wrap_text_with_ansi(line, inner_w);
-                        for wline in wrapped {
-                            let fitted =
-                                crate::ansi::truncate_to_width(&wline, inner_w, "", true);
-                            block_lines.push(format!(
-                                "{border_color}│\x1b[0m {code_color}{fitted}\x1b[0m {border_color}│\x1b[0m"
-                            ));
+                        let line_w = visible_width(line);
+                        if line_w <= inner_w && !line.as_bytes().iter().any(|&b| b == b'\n' || b == b'\r') {
+                            let pad = inner_w - line_w;
+                            let mut row = String::with_capacity(
+                                border_color.len() * 2 + code_color.len() + line.len() + pad + 24,
+                            );
+                            row.push_str(border_color);
+                            row.push_str("│\x1b[0m ");
+                            row.push_str(code_color);
+                            row.push_str(line);
+                            row.extend(std::iter::repeat_n(' ', pad));
+                            row.push_str("\x1b[0m ");
+                            row.push_str(border_color);
+                            row.push_str("│\x1b[0m");
+                            block_lines.push(row);
+                        } else {
+                            let wrapped = wrap_text_with_ansi(line, inner_w);
+                            for wline in wrapped {
+                                let fitted =
+                                    crate::ansi::truncate_to_width(&wline, inner_w, "", true);
+                                block_lines.push(format!(
+                                    "{border_color}│\x1b[0m {code_color}{fitted}\x1b[0m {border_color}│\x1b[0m"
+                                ));
+                            }
                         }
                         first_or_empty = raw_iter.next();
                     }
@@ -516,50 +740,71 @@ pub fn render_markdown(source: &str, theme: &Theme, width: usize) -> Vec<String>
                 drop(clean_code);
                 code_block_buf.clear();
 
-                push_blockquote_lines(
+                push_blockquote_lines_with_list(
                     &mut output_lines,
                     block_lines,
                     blockquote_depth,
                     &mut quote_cache,
+                    width,
+                    &mut pending_list_prefix,
                 );
-                output_lines.push(String::new());
+                output_lines.push((String::new(), true));
             }
-            Event::Start(Tag::Table(_)) => {
-                flush_current_line(
-                    &mut current_line,
-                    &mut output_lines,
-                    blockquote_depth,
-                    &mut quote_cache,
-                    &mut pending_list_marker,
-                );
+            Event::Start(Tag::Table(alignments)) => {
+                if pending_list_marker {
+                    pending_list_prefix = Some((std::mem::take(&mut current_line), blockquote_depth));
+                    pending_list_marker = false;
+                } else {
+                    flush_current_line(
+                        &mut current_line,
+                        &mut output_lines,
+                        blockquote_depth,
+                        &mut quote_cache,
+                        &mut pending_list_marker,
+                        &mut pending_list_prefix,
+                    );
+                }
                 in_table = true;
+                in_table_head = false;
                 table_has_header = false;
+                table_alignments = alignments;
                 table_rows.clear();
                 table_current_row.clear();
             }
             Event::End(TagEnd::Table) => {
                 in_table = false;
-                let effective_w = width.saturating_sub(blockquote_depth * 2).max(1);
+                in_table_head = false;
+                let eff_depth = effective_quote_depth(blockquote_depth, width);
+                let list_indent = pending_list_prefix
+                    .as_ref()
+                    .map_or(0, |(s, _)| visible_width(s));
+                let effective_w = width.saturating_sub(eff_depth * 2 + list_indent).max(1);
                 let table_lines = format_markdown_table(
                     &table_rows,
+                    &table_alignments,
                     table_has_header,
                     effective_w,
                     border_color,
                 );
-                push_blockquote_lines(
+                push_blockquote_lines_with_list(
                     &mut output_lines,
                     table_lines,
                     blockquote_depth,
                     &mut quote_cache,
+                    width,
+                    &mut pending_list_prefix,
                 );
-                output_lines.push(String::new());
+                output_lines.push((String::new(), true));
                 table_rows.clear();
                 table_current_row.clear();
+                table_alignments.clear();
             }
             Event::Start(Tag::TableHead) => {
+                in_table_head = true;
                 table_current_row.clear();
             }
             Event::End(TagEnd::TableHead) => {
+                in_table_head = false;
                 table_has_header = true;
                 table_rows.push(std::mem::take(&mut table_current_row));
             }
@@ -576,13 +821,19 @@ pub fn render_markdown(source: &str, theme: &Theme, width: usize) -> Vec<String>
                 table_current_row.push(std::mem::take(&mut current_line).trim().to_string());
             }
             Event::Start(Tag::List(first_num)) => {
-                flush_current_line(
-                    &mut current_line,
-                    &mut output_lines,
-                    blockquote_depth,
-                    &mut quote_cache,
-                    &mut pending_list_marker,
-                );
+                if pending_list_marker {
+                    pending_list_prefix = Some((std::mem::take(&mut current_line), blockquote_depth));
+                    pending_list_marker = false;
+                } else {
+                    flush_current_line(
+                        &mut current_line,
+                        &mut output_lines,
+                        blockquote_depth,
+                        &mut quote_cache,
+                        &mut pending_list_marker,
+                        &mut pending_list_prefix,
+                    );
+                }
                 list_stack.push(first_num);
             }
             Event::End(TagEnd::List(_)) => {
@@ -592,10 +843,11 @@ pub fn render_markdown(source: &str, theme: &Theme, width: usize) -> Vec<String>
                     blockquote_depth,
                     &mut quote_cache,
                     &mut pending_list_marker,
+                    &mut pending_list_prefix,
                 );
                 list_stack.pop();
                 if list_stack.is_empty() {
-                    output_lines.push(String::new());
+                    output_lines.push((String::new(), true));
                 }
             }
             Event::Start(Tag::Item) => {
@@ -605,10 +857,15 @@ pub fn render_markdown(source: &str, theme: &Theme, width: usize) -> Vec<String>
                     blockquote_depth,
                     &mut quote_cache,
                     &mut pending_list_marker,
+                    &mut pending_list_prefix,
                 );
-                let depth = list_stack.len().saturating_sub(1);
-                for _ in 0..depth {
-                    current_line.push_str("  ");
+                if let Some((outer_pfx, _)) = pending_list_prefix.take() {
+                    current_line.push_str(&outer_pfx);
+                } else {
+                    let depth = list_stack.len().saturating_sub(1);
+                    for _ in 0..depth {
+                        current_line.push_str("  ");
+                    }
                 }
                 if let Some(Some(ref mut n)) = list_stack.last_mut() {
                     let _ = write!(current_line, "{n}. ");
@@ -625,7 +882,19 @@ pub fn render_markdown(source: &str, theme: &Theme, width: usize) -> Vec<String>
                     blockquote_depth,
                     &mut quote_cache,
                     &mut pending_list_marker,
+                    &mut pending_list_prefix,
                 );
+                if let Some((pfx, list_qd)) = pending_list_prefix.take() {
+                    push_blockquote_line_with_list(
+                        &mut output_lines,
+                        pfx,
+                        list_qd,
+                        &mut quote_cache,
+                        width,
+                        false,
+                        &mut pending_list_prefix,
+                    );
+                }
             }
             Event::TaskListMarker(checked) => {
                 let (color, marker) = if checked {
@@ -645,18 +914,6 @@ pub fn render_markdown(source: &str, theme: &Theme, width: usize) -> Vec<String>
                 italic_depth = italic_depth.saturating_sub(1);
                 if italic_depth == 0 {
                     current_line.push_str("\x1b[23m");
-                    if let Some(ref h_style) = active_heading_style {
-                        current_line.push_str(h_style);
-                    }
-                    if strong_depth > 0 {
-                        current_line.push_str("\x1b[1m");
-                    }
-                    if strike_depth > 0 {
-                        current_line.push_str("\x1b[9m");
-                    }
-                    if let Some((_, ref l_style)) = link_style_stack.last() {
-                        current_line.push_str(l_style);
-                    }
                 }
             }
             Event::Start(Tag::Strong) => {
@@ -672,14 +929,11 @@ pub fn render_markdown(source: &str, theme: &Theme, width: usize) -> Vec<String>
                     if let Some(ref h_style) = active_heading_style {
                         current_line.push_str(h_style);
                     }
-                    if italic_depth > 0 {
-                        current_line.push_str("\x1b[3m");
+                    if in_table_head {
+                        current_line.push_str("\x1b[1m");
                     }
-                    if strike_depth > 0 {
-                        current_line.push_str("\x1b[9m");
-                    }
-                    if let Some((_, ref l_style)) = link_style_stack.last() {
-                        current_line.push_str(l_style);
+                    if let Some((_, ref link_style)) = link_style_stack.last() {
+                        current_line.push_str(link_style);
                     }
                 }
             }
@@ -693,18 +947,6 @@ pub fn render_markdown(source: &str, theme: &Theme, width: usize) -> Vec<String>
                 strike_depth = strike_depth.saturating_sub(1);
                 if strike_depth == 0 {
                     current_line.push_str("\x1b[29m");
-                    if let Some(ref h_style) = active_heading_style {
-                        current_line.push_str(h_style);
-                    }
-                    if strong_depth > 0 {
-                        current_line.push_str("\x1b[1m");
-                    }
-                    if italic_depth > 0 {
-                        current_line.push_str("\x1b[3m");
-                    }
-                    if let Some((_, ref l_style)) = link_style_stack.last() {
-                        current_line.push_str(l_style);
-                    }
                 }
             }
             Event::Start(Tag::Link { dest_url, .. }) => {
@@ -728,24 +970,56 @@ pub fn render_markdown(source: &str, theme: &Theme, width: usize) -> Vec<String>
                 } else {
                     current_line.push_str("\x1b[0m");
                 }
-                if let Some(ref h_style) = active_heading_style {
-                    current_line.push_str(h_style);
+                reapply_active_styles(
+                    &mut current_line,
+                    active_heading_style.as_deref(),
+                    in_table_head,
+                    strong_depth,
+                    italic_depth,
+                    strike_depth,
+                    &link_style_stack,
+                    true,
+                );
+            }
+            Event::Start(Tag::Image { dest_url, .. }) => {
+                let link_style = if !theme.md_link.is_empty() {
+                    &theme.md_link
+                } else {
+                    "\x1b[4;34m"
+                };
+                let safe_url = sanitize_osc8_url(&dest_url);
+                current_line.push_str("![");
+                if let Some(ref url) = safe_url {
+                    let _ = write!(current_line, "\x1b]8;;{url}\x07{link_style}");
+                } else {
+                    current_line.push_str(link_style);
                 }
-                if strong_depth > 0 {
-                    current_line.push_str("\x1b[1m");
-                }
-                if italic_depth > 0 {
-                    current_line.push_str("\x1b[3m");
-                }
-                if strike_depth > 0 {
-                    current_line.push_str("\x1b[9m");
-                }
-                if let Some((ref outer_url, ref outer_style)) = link_style_stack.last() {
-                    if let Some(url) = outer_url {
-                        let _ = write!(current_line, "\x1b]8;;{url}\x07");
+                image_start_lens.push((current_line.len(), safe_url.clone()));
+                link_style_stack.push((safe_url, link_style.to_string()));
+            }
+            Event::End(TagEnd::Image) => {
+                if let Some((start_len, fallback_url)) = image_start_lens.pop() {
+                    if current_line.len() == start_len {
+                        current_line.push_str(fallback_url.as_deref().unwrap_or("image"));
                     }
-                    current_line.push_str(outer_style);
                 }
+                let popped = link_style_stack.pop();
+                if popped.as_ref().and_then(|(u, _)| u.as_ref()).is_some() {
+                    current_line.push_str("\x1b]8;;\x07\x1b[0m");
+                } else {
+                    current_line.push_str("\x1b[0m");
+                }
+                reapply_active_styles(
+                    &mut current_line,
+                    active_heading_style.as_deref(),
+                    in_table_head,
+                    strong_depth,
+                    italic_depth,
+                    strike_depth,
+                    &link_style_stack,
+                    true,
+                );
+                current_line.push(']');
             }
             Event::Code(text) => {
                 if in_code_block {
@@ -757,21 +1031,16 @@ pub fn render_markdown(source: &str, theme: &Theme, width: usize) -> Vec<String>
                         "{}{}{clean}\x1b[0m",
                         theme.surface_elevated, code_color
                     );
-                    if let Some(ref h_style) = active_heading_style {
-                        current_line.push_str(h_style);
-                    }
-                    if strong_depth > 0 {
-                        current_line.push_str("\x1b[1m");
-                    }
-                    if italic_depth > 0 {
-                        current_line.push_str("\x1b[3m");
-                    }
-                    if strike_depth > 0 {
-                        current_line.push_str("\x1b[9m");
-                    }
-                    if let Some((_, ref l_style)) = link_style_stack.last() {
-                        current_line.push_str(l_style);
-                    }
+                    reapply_active_styles(
+                        &mut current_line,
+                        active_heading_style.as_deref(),
+                        in_table_head,
+                        strong_depth,
+                        italic_depth,
+                        strike_depth,
+                        &link_style_stack,
+                        false,
+                    );
                 }
             }
             Event::Text(text) => {
@@ -785,24 +1054,32 @@ pub fn render_markdown(source: &str, theme: &Theme, width: usize) -> Vec<String>
                 if in_code_block {
                     code_block_buf.push_str(&html);
                 } else {
-                    flush_current_line(
-                        &mut current_line,
-                        &mut output_lines,
-                        blockquote_depth,
-                        &mut quote_cache,
-                        &mut pending_list_marker,
-                    );
+                    if pending_list_marker {
+                        pending_list_prefix = Some((std::mem::take(&mut current_line), blockquote_depth));
+                        pending_list_marker = false;
+                    } else {
+                        flush_current_line(
+                            &mut current_line,
+                            &mut output_lines,
+                            blockquote_depth,
+                            &mut quote_cache,
+                            &mut pending_list_marker,
+                            &mut pending_list_prefix,
+                        );
+                    }
                     let clean = sanitize_markdown_text(&html, true);
                     let trimmed = clean.trim_end_matches(['\r', '\n']);
                     if !trimmed.is_empty() {
                         for line in trimmed.split('\n') {
                             let line = line.trim_end_matches('\r');
-                            push_blockquote_line(
+                            push_blockquote_line_with_list(
                                 &mut output_lines,
                                 line.to_string(),
                                 blockquote_depth,
                                 &mut quote_cache,
                                 width,
+                                false,
+                                &mut pending_list_prefix,
                             );
                         }
                     }
@@ -811,30 +1088,59 @@ pub fn render_markdown(source: &str, theme: &Theme, width: usize) -> Vec<String>
             Event::InlineHtml(html) => {
                 if in_code_block {
                     code_block_buf.push_str(&html);
+                } else if in_table
+                    && matches!(
+                        html.trim().to_ascii_lowercase().as_str(),
+                        "<br>" | "<br/>" | "<br />"
+                    )
+                {
+                    if !current_line.is_empty() && !current_line.ends_with(' ') {
+                        current_line.push(' ');
+                    }
                 } else {
                     current_line.push_str(&sanitize_markdown_text(&html, false));
                 }
             }
             Event::Rule => {
-                flush_current_line(
-                    &mut current_line,
-                    &mut output_lines,
-                    blockquote_depth,
-                    &mut quote_cache,
-                    &mut pending_list_marker,
-                );
-                let rule_w = width.saturating_sub(blockquote_depth * 2).clamp(1, 40);
-                let rule = format!("{border_color}{}\x1b[0m", "─".repeat(rule_w));
-                push_blockquote_line(
+                if pending_list_marker {
+                    pending_list_prefix = Some((std::mem::take(&mut current_line), blockquote_depth));
+                    pending_list_marker = false;
+                } else {
+                    flush_current_line(
+                        &mut current_line,
+                        &mut output_lines,
+                        blockquote_depth,
+                        &mut quote_cache,
+                        &mut pending_list_marker,
+                        &mut pending_list_prefix,
+                    );
+                }
+                let eff_depth = effective_quote_depth(blockquote_depth, width);
+                let list_indent = pending_list_prefix
+                    .as_ref()
+                    .map_or(0, |(s, _)| visible_width(s));
+                let rule_w = width
+                    .saturating_sub(eff_depth * 2 + list_indent)
+                    .clamp(1, 40);
+                let mut rule = String::with_capacity(border_color.len() + rule_w * 3 + 4);
+                rule.push_str(border_color);
+                rule.extend(std::iter::repeat_n('─', rule_w));
+                rule.push_str("\x1b[0m");
+                push_blockquote_line_with_list(
                     &mut output_lines,
                     rule,
                     blockquote_depth,
                     &mut quote_cache,
                     width,
+                    true,
+                    &mut pending_list_prefix,
                 );
-                output_lines.push(String::new());
+                output_lines.push((String::new(), true));
             }
             Event::SoftBreak if !in_code_block => {
+                current_line.push(' ');
+            }
+            Event::HardBreak if !in_code_block && in_table => {
                 current_line.push(' ');
             }
             Event::HardBreak if !in_code_block && !in_table => {
@@ -856,25 +1162,18 @@ pub fn render_markdown(source: &str, theme: &Theme, width: usize) -> Vec<String>
                     blockquote_depth,
                     &mut quote_cache,
                     &mut pending_list_marker,
+                    &mut pending_list_prefix,
                 );
-                if let Some(ref h_style) = active_heading_style {
-                    current_line.push_str(h_style);
-                }
-                if strong_depth > 0 {
-                    current_line.push_str("\x1b[1m");
-                }
-                if italic_depth > 0 {
-                    current_line.push_str("\x1b[3m");
-                }
-                if strike_depth > 0 {
-                    current_line.push_str("\x1b[9m");
-                }
-                if let Some((ref outer_url, ref outer_style)) = link_style_stack.last() {
-                    if let Some(url) = outer_url {
-                        let _ = write!(current_line, "\x1b]8;;{url}\x07");
-                    }
-                    current_line.push_str(outer_style);
-                }
+                reapply_active_styles(
+                    &mut current_line,
+                    active_heading_style.as_deref(),
+                    in_table_head,
+                    strong_depth,
+                    italic_depth,
+                    strike_depth,
+                    &link_style_stack,
+                    true,
+                );
             }
             _ => {}
         }
@@ -886,20 +1185,22 @@ pub fn render_markdown(source: &str, theme: &Theme, width: usize) -> Vec<String>
         blockquote_depth,
         &mut quote_cache,
         &mut pending_list_marker,
+        &mut pending_list_prefix,
     );
 
     // Strip trailing empty lines
-    while output_lines.last().map(|l| l.is_empty()).unwrap_or(false) {
+    while output_lines.last().map(|(l, _)| l.is_empty()).unwrap_or(false) {
         output_lines.pop();
     }
 
     // Clean wrap to target terminal width
     let mut final_lines = Vec::with_capacity(output_lines.len());
-    for line in output_lines {
+    for (line, pre_fitted) in output_lines {
         if line.is_empty() {
             final_lines.push(String::new());
-        } else if !line.as_bytes().iter().any(|&b| b == b'\n' || b == b'\r')
-            && visible_width(&line) <= width
+        } else if pre_fitted
+            || (!line.as_bytes().iter().any(|&b| b == b'\n' || b == b'\r')
+                && visible_width(&line) <= width)
         {
             final_lines.push(line);
         } else {
@@ -1110,7 +1411,7 @@ mod tests {
             vec!["\x1b[1mVal\x1b[0m".to_string(), "\u{4E16}\u{754C}".to_string()],
         ];
         // col_count = 2 => overhead = 7; max_width = 6 triggers narrow fallback
-        let lines = format_markdown_table(&rows, true, 6, "");
+        let lines = format_markdown_table(&rows, &[], true, 6, "");
         for line in &lines {
             // No bare '\x1b' followed by '[' or non-reset remnants from cell slicing
             assert!(!line.contains('\x1b'), "unexpected escape in narrow fallback: {line:?}");
@@ -1164,7 +1465,7 @@ mod tests {
         ];
         // col_count = 3 -> overhead = 10, min normal = 13; test w = 11 and w = 12
         for w in [11usize, 12] {
-            let lines = format_markdown_table(&rows, true, w, "");
+            let lines = format_markdown_table(&rows, &[], true, w, "");
             assert!(!lines.is_empty());
             for l in &lines {
                 assert!(
@@ -1217,5 +1518,99 @@ mod tests {
         assert_eq!(link_lines.len(), 2, "{bq:?}");
         assert!(link_lines[0].contains("\x1b]8;;\x07"), "HardBreak must close OSC8 before prefix: {link_lines:?}");
         assert!(link_lines[1].contains("\x1b]8;;https://example.com\x07"), "HardBreak must reopen OSC8 after prefix: {link_lines:?}");
+    }
+
+    #[test]
+    fn markdown_table_header_only_alignment_hardbreak_image_and_deep_blockquote() {
+        // 1. Header-only table must not emit middle ├─┼─┤ separator
+        let header_only = format_markdown_table(
+            &[vec!["H1".into(), "H2".into()]],
+            &[],
+            true,
+            20,
+            "",
+        );
+        assert!(!header_only.join("\n").contains('├'), "{header_only:?}");
+
+        // 2. Inline code in table header preserves bold for trailing text & HardBreak in cell adds space
+        let md_tbl = "| H `c` tail | B |\n| :---: | ---: |\n| x<br>y | 42 |";
+        let tbl_lines = render_markdown(md_tbl, &Theme::dark(), 50);
+        let hdr = &tbl_lines[1];
+        let tail_idx = hdr.find("tail").unwrap();
+        assert!(hdr[..tail_idx].contains("\x1b[1m"), "header bold lost after code: {hdr:?}");
+        let body_plain = strip_ansi(&tbl_lines[3]);
+        assert!(body_plain.contains("x y"), "table HardBreak joined words: {body_plain:?}");
+        assert!(body_plain.contains("  42 "), "Right alignment failed: {body_plain:?}");
+
+        // 3. Large 50KB cell table water-fills quickly and fits width
+        let big_cell = "x".repeat(50_000);
+        let big_rows = vec![
+            vec!["Short".into(), big_cell],
+            vec!["A".into(), "B".into()],
+        ];
+        let big_lines = format_markdown_table(&big_rows, &[], true, 40, "");
+        assert!(big_lines.iter().all(|l| visible_width(l) <= 40));
+
+        // 4. Deep blockquote at narrow width never exceeds width or splits "│ "
+        let deep = render_markdown("> > > > > hello world", &Theme::dark(), 6);
+        assert!(deep.iter().all(|l| visible_width(l) <= 6), "{deep:?}");
+
+        // 5. Image tag renders alt text (preserving outer bold on `]`); URL with tab/space is rejected
+        assert_eq!(sanitize_osc8_url("https://example.com/a\tb"), None);
+        assert_eq!(sanitize_osc8_url("https://example.com/a b"), None);
+        let img = render_markdown("**![logo](https://example.com/logo.png)**", &Theme::dark(), 60);
+        let img_joined = img.join("\n");
+        assert!(strip_ansi(&img_joined).contains("![logo]"), "{img:?}");
+        assert!(img_joined.contains("\x1b[1m]"), "closing ']' lost outer bold: {img_joined:?}");
+
+        // 6. Bold inside link inside heading keeps link style after **bold**
+        let h_link = render_markdown("# [a **b** c](https://example.com)", &Theme::dark(), 60);
+        let h_joined = h_link.join("\n");
+        let c_pos = h_joined.find(" c").unwrap();
+        let theme = Theme::dark();
+        assert!(
+            h_joined[..c_pos].ends_with(&theme.md_link)
+                || h_joined[h_joined.find("b").unwrap()..c_pos].contains(&theme.md_link),
+            "link style lost after End(Strong): {h_joined:?}"
+        );
+
+        // 7. Compact table puts '…' on body rows as well as header
+        let compact = format_markdown_table(
+            &[
+                vec!["A".into(), "B".into(), "C".into()],
+                vec!["1".into(), "2".into(), "3".into()],
+            ],
+            &[],
+            true,
+            5,
+            "",
+        );
+        assert_eq!(strip_ansi(&compact[1]), "│A│…│");
+        assert_eq!(strip_ansi(&compact[3]), "│1│…│");
+
+        // 8. Empty alt-text image renders fallback text; sanitize_osc8_url trims whitespace
+        assert_eq!(
+            sanitize_osc8_url("  https://example.com  "),
+            Some("https://example.com".to_string())
+        );
+        let empty_alt = render_markdown("![](https://example.com/a.png)", &Theme::dark(), 60);
+        assert!(strip_ansi(&empty_alt.join("\n")).contains("![https://example.com/a.png]"));
+
+        // 9. List items starting with blockquote, codeblock, table, or nested list keep marker inline
+        let list_blocks = render_markdown(
+            "- > quoted\n\n- ```\n  code\n  ```\n\n- | H |\n  | - |\n  | x |\n\n- - sub",
+            &Theme::dark(),
+            30,
+        );
+        let list_plain: Vec<String> = list_blocks.iter().map(|l| strip_ansi(l)).collect();
+        assert!(list_plain.iter().any(|l| l == "- │ quoted"), "{list_plain:?}");
+        assert!(list_plain.iter().any(|l| l.starts_with("- ┌")), "{list_plain:?}");
+        assert!(list_plain.iter().any(|l| l == "- - sub"), "{list_plain:?}");
+        assert!(list_blocks.iter().all(|l| visible_width(l) <= 30), "{list_blocks:?}");
+
+        // 10. Blockquote enclosing a list item starting with a codeblock places outer quote bar before list marker
+        let quoted_list_code = render_markdown("> - ```\n>   code\n>   ```", &Theme::dark(), 30);
+        let qlc_plain: Vec<String> = quoted_list_code.iter().map(|l| strip_ansi(l)).collect();
+        assert!(qlc_plain.iter().any(|l| l.starts_with("│ - ┌")), "{qlc_plain:?}");
     }
 }

@@ -1,8 +1,9 @@
 use std::time::{Duration, Instant};
 
-use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind};
 
 const BURST_INTERVAL: Duration = Duration::from_millis(15);
+const MACHINE_BURST_INTERVAL: Duration = Duration::from_millis(5);
 const PENDING_CHAR_FLUSH: Duration = Duration::from_millis(20);
 const PENDING_ENTER_FLUSH: Duration = Duration::from_millis(25);
 const ACTIVE_IDLE_FLUSH: Duration = Duration::from_millis(50);
@@ -34,6 +35,7 @@ fn classify_paste_key(key: &KeyEvent, in_active: bool) -> Option<PasteKey> {
     let mods = key.modifiers;
     let has_ctrl = mods.contains(KeyModifiers::CONTROL);
     let has_alt = mods.contains(KeyModifiers::ALT);
+    let has_shift = mods.contains(KeyModifiers::SHIFT);
     let has_super = mods.contains(KeyModifiers::SUPER);
 
     match key.code {
@@ -52,12 +54,13 @@ fn classify_paste_key(key: &KeyEvent, in_active: bool) -> Option<PasteKey> {
             }
         }
         KeyCode::Tab if mods.is_empty() => Some(PasteKey::Tab),
+        KeyCode::Char('\t') if mods.is_empty() => Some(PasteKey::Tab),
         KeyCode::Enter if mods.is_empty() => Some(PasteKey::Enter),
         KeyCode::Enter
             if in_active
                 && !has_alt
                 && !has_super
-                && (mods == KeyModifiers::SHIFT || mods == KeyModifiers::CONTROL) =>
+                && (has_shift || has_ctrl) =>
         {
             Some(PasteKey::Enter)
         }
@@ -75,8 +78,8 @@ fn push_paste_key(buf: &mut String, pk: PasteKey) {
 
 fn pending_events_to_string(events: &[KeyEvent]) -> String {
     let mut buf = String::with_capacity(events.len());
-    for ev in events {
-        if let Some(pk) = classify_paste_key(ev, false) {
+    for (idx, ev) in events.iter().enumerate() {
+        if let Some(pk) = classify_paste_key(ev, idx > 0) {
             push_paste_key(&mut buf, pk);
         }
     }
@@ -120,43 +123,59 @@ impl PasteBurst {
         }
     }
 
-    pub fn flush_if_due(&mut self, now: Instant) -> Vec<Event> {
+    pub fn flush_if_due_into(&mut self, now: Instant, out: &mut Vec<Event>) {
         if self.next_flush_deadline().is_some_and(|d| now >= d) {
-            self.flush_now()
-        } else {
-            Vec::new()
+            self.flush_now_into(out);
         }
     }
 
-    pub fn flush_now(&mut self) -> Vec<Event> {
+    pub fn flush_if_due(&mut self, now: Instant) -> Vec<Event> {
+        let mut out = Vec::new();
+        self.flush_if_due_into(now, &mut out);
+        out
+    }
+
+    pub fn flush_now_into(&mut self, out: &mut Vec<Event>) {
         match std::mem::replace(&mut self.state, BurstState::Idle) {
-            BurstState::Idle => Vec::new(),
-            BurstState::Pending { events, .. } => events.into_iter().map(Event::Key).collect(),
+            BurstState::Idle => {}
+            BurstState::Pending { events, .. } => {
+                out.extend(events.into_iter().map(Event::Key));
+            }
             BurstState::Active { buffer, .. } => {
-                if buffer.is_empty() {
-                    Vec::new()
-                } else {
-                    vec![Event::Paste(buffer)]
+                if !buffer.is_empty() {
+                    out.push(Event::Paste(buffer));
                 }
             }
         }
     }
 
-    pub fn on_event(&mut self, event: Event, now: Instant) -> Vec<Event> {
-        let mut out = self.flush_if_due(now);
+    pub fn on_event_into(&mut self, event: Event, now: Instant, out: &mut Vec<Event>) {
+        self.flush_if_due_into(now, out);
 
         if let Event::Key(key) = &event {
             if key.kind == KeyEventKind::Release {
-                return out;
+                return;
+            }
+            if key.kind == KeyEventKind::Repeat {
+                self.flush_now_into(out);
+                out.push(event);
+                return;
             }
         }
 
         let key = match event {
             Event::Key(key) => key,
+            Event::Mouse(m)
+                if m.kind == MouseEventKind::Moved
+                    && matches!(self.state, BurstState::Active { .. }) =>
+            {
+                out.push(Event::Mouse(m));
+                return;
+            }
             other => {
-                out.extend(self.flush_now());
+                self.flush_now_into(out);
                 out.push(other);
-                return out;
+                return;
             }
         };
 
@@ -173,14 +192,11 @@ impl PasteBurst {
                         last_at: now,
                     };
                 } else {
-                    self.state = BurstState::Active {
-                        buffer,
-                        last_at: now,
-                    };
-                    out.extend(self.flush_now());
+                    if !buffer.is_empty() {
+                        out.push(Event::Paste(buffer));
+                    }
                     out.push(Event::Key(key));
                 }
-                out
             }
             BurstState::Pending {
                 mut events,
@@ -196,11 +212,11 @@ impl PasteBurst {
 
                 if !within_burst {
                     out.extend(events.into_iter().map(Event::Key));
-                    self.handle_idle_key(key, now, &mut out);
-                    return out;
+                    self.handle_idle_key(key, now, out);
+                    return;
                 }
 
-                match classify_paste_key(&key, false) {
+                match classify_paste_key(&key, elapsed <= MACHINE_BURST_INTERVAL) {
                     Some(pk) if saw_enter => {
                         let mut buffer = pending_events_to_string(&events);
                         push_paste_key(&mut buffer, pk);
@@ -210,7 +226,9 @@ impl PasteBurst {
                         };
                     }
                     Some(PasteKey::Enter) => {
-                        if events.len() >= TRAILING_ENTER_MIN_CHARS {
+                        if events.len() >= TRAILING_ENTER_MIN_CHARS
+                            && elapsed <= MACHINE_BURST_INTERVAL
+                        {
                             let mut buffer = pending_events_to_string(&events);
                             buffer.push('\n');
                             self.state = BurstState::Active {
@@ -247,13 +265,17 @@ impl PasteBurst {
                         out.push(Event::Key(key));
                     }
                 }
-                out
             }
             BurstState::Idle => {
-                self.handle_idle_key(key, now, &mut out);
-                out
+                self.handle_idle_key(key, now, out);
             }
         }
+    }
+
+    pub fn on_event(&mut self, event: Event, now: Instant) -> Vec<Event> {
+        let mut out = Vec::new();
+        self.on_event_into(event, now, &mut out);
+        out
     }
 
     fn handle_idle_key(&mut self, key: KeyEvent, now: Instant, out: &mut Vec<Event>) {
@@ -756,5 +778,148 @@ mod tests {
             emitted,
             vec![Event::Paste("useremail@example.com".to_string())]
         );
+    }
+
+    #[test]
+    fn paste_burst_edge_cases_ctrl_enter_tab_mouse_move_repeat_and_fast_yes() {
+        let t0 = Instant::now();
+
+        // 1. Short first line with Ctrl+Enter stays a single paste
+        let mut pb = PasteBurst::new();
+        let mut out = Vec::new();
+        out.extend(pb.on_event(char_press('h'), t0));
+        out.extend(pb.on_event(char_press('i'), t0 + Duration::from_millis(1)));
+        out.extend(pb.on_event(
+            key_press(KeyCode::Enter, KeyModifiers::CONTROL),
+            t0 + Duration::from_millis(2),
+        ));
+        let t_end = feed_text_burst(
+            &mut pb,
+            "world",
+            t0 + Duration::from_millis(3),
+            Duration::from_millis(1),
+            false,
+            &mut out,
+        );
+        pb.flush_if_due_into(t_end + Duration::from_millis(60), &mut out);
+        assert_eq!(out, vec![Event::Paste("hi\nworld".to_string())]);
+
+        // 2. Char('\t') stays inside paste and MouseEventKind::Moved during Active does not split paste
+        let mut pb2 = PasteBurst::new();
+        let mut out2 = Vec::new();
+        let t1 = feed_text_burst(
+            &mut pb2,
+            "abcdefgh",
+            t0,
+            Duration::from_millis(1),
+            false,
+            &mut out2,
+        );
+        pb2.on_event_into(key_press(KeyCode::Char('\t'), KeyModifiers::NONE), t1, &mut out2);
+        let mouse_move = Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Moved,
+            column: 4,
+            row: 2,
+            modifiers: KeyModifiers::NONE,
+        });
+        pb2.on_event_into(mouse_move.clone(), t1 + Duration::from_millis(1), &mut out2);
+        let t2 = feed_text_burst(
+            &mut pb2,
+            "ijk",
+            t1 + Duration::from_millis(2),
+            Duration::from_millis(1),
+            false,
+            &mut out2,
+        );
+        pb2.flush_if_due_into(t2 + Duration::from_millis(60), &mut out2);
+        assert_eq!(
+            out2,
+            vec![mouse_move, Event::Paste("abcdefgh\tijk".to_string())]
+        );
+
+        // 3. KeyEventKind::Repeat is never coalesced into Event::Paste
+        let mut pb3 = PasteBurst::new();
+        let mut out3 = Vec::new();
+        for i in 0..12 {
+            pb3.on_event_into(
+                Event::Key(KeyEvent::new_with_kind(
+                    KeyCode::Char('a'),
+                    KeyModifiers::NONE,
+                    KeyEventKind::Repeat,
+                )),
+                t0 + Duration::from_millis(i * 2),
+                &mut out3,
+            );
+        }
+        assert_eq!(out3.len(), 12);
+        assert!(out3.iter().all(|e| matches!(e, Event::Key(_))));
+
+        // 4. Fast human typing "yes" + Enter at 12ms spacing preserves Submit key event
+        let mut pb4 = PasteBurst::new();
+        let mut out4 = Vec::new();
+        let t_yes = feed_text_burst(
+            &mut pb4,
+            "yes\n",
+            t0,
+            Duration::from_millis(12),
+            false,
+            &mut out4,
+        );
+        pb4.flush_if_due_into(t_yes + Duration::from_millis(60), &mut out4);
+        assert_eq!(
+            out4,
+            vec![
+                char_press('y'),
+                char_press('e'),
+                char_press('s'),
+                key_press(KeyCode::Enter, KeyModifiers::NONE),
+            ]
+        );
+
+        // 5. Fast human typing 'a' + Shift+Enter (10ms) + 'b' (20ms) must NOT coalesce into Paste
+        let mut pb5 = PasteBurst::new();
+        let mut out5 = Vec::new();
+        out5.extend(pb5.on_event(char_press('a'), t0));
+        out5.extend(pb5.on_event(
+            key_press(KeyCode::Enter, KeyModifiers::SHIFT),
+            t0 + Duration::from_millis(10),
+        ));
+        out5.extend(pb5.on_event(char_press('b'), t0 + Duration::from_millis(20)));
+        pb5.flush_if_due_into(t0 + Duration::from_millis(80), &mut out5);
+        assert_eq!(
+            out5,
+            vec![
+                char_press('a'),
+                key_press(KeyCode::Enter, KeyModifiers::SHIFT),
+                char_press('b'),
+            ]
+        );
+
+        // 6. Ctrl+Shift+Enter inside Active paste stays inside paste (e.g. Ctrl+Shift+V)
+        let mut pb6 = PasteBurst::new();
+        let mut out6 = Vec::new();
+        let t_active = feed_text_burst(
+            &mut pb6,
+            "line1",
+            t0,
+            Duration::from_millis(1),
+            false,
+            &mut out6,
+        );
+        pb6.on_event_into(
+            key_press(KeyCode::Enter, KeyModifiers::CONTROL | KeyModifiers::SHIFT),
+            t_active,
+            &mut out6,
+        );
+        let t_end6 = feed_text_burst(
+            &mut pb6,
+            "line2",
+            t_active + Duration::from_millis(1),
+            Duration::from_millis(1),
+            false,
+            &mut out6,
+        );
+        pb6.flush_if_due_into(t_end6 + Duration::from_millis(60), &mut out6);
+        assert_eq!(out6, vec![Event::Paste("line1\nline2".to_string())]);
     }
 }

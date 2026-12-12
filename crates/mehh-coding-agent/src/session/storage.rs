@@ -41,12 +41,17 @@ pub fn session_dir_for_cwd(cwd: &Path) -> Result<PathBuf> {
 /// Lists all sessions for the given working directory, sorted newest timestamp first.
 pub fn list_sessions(cwd: &Path) -> Result<Vec<SessionSummary>> {
     let dir = session_dir_for_cwd(cwd)?;
+    list_sessions_in_dir(&dir)
+}
+
+/// Lists all sessions stored directly in `dir`, sorted newest timestamp first.
+pub fn list_sessions_in_dir(dir: &Path) -> Result<Vec<SessionSummary>> {
     if !dir.exists() {
         return Ok(Vec::new());
     }
 
     let mut summaries = Vec::new();
-    let read_dir = std::fs::read_dir(&dir)
+    let read_dir = std::fs::read_dir(dir)
         .with_context(|| format!("Failed to read session directory: {}", dir.display()))?;
 
     for entry_res in read_dir {
@@ -85,7 +90,7 @@ pub fn list_sessions(cwd: &Path) -> Result<Vec<SessionSummary>> {
             let current_idx = line_idx;
             line_idx += 1;
             let clean = if current_idx == 0 {
-                line.strip_prefix('\u{feff}').unwrap_or(&line)
+                mehh_ai::strip_utf8_bom(&line)
             } else {
                 &line
             };
@@ -215,11 +220,17 @@ pub fn list_sessions(cwd: &Path) -> Result<Vec<SessionSummary>> {
 /// by reading only the header line of each `.jsonl` file.
 pub fn latest_session_path(cwd: &Path) -> Result<Option<PathBuf>> {
     let dir = session_dir_for_cwd(cwd)?;
+    latest_session_path_in_dir(&dir)
+}
+
+/// Returns the path of the most recent session file (by header timestamp) inside `dir`
+/// by reading only the header line of each `.jsonl` file.
+pub fn latest_session_path_in_dir(dir: &Path) -> Result<Option<PathBuf>> {
     if !dir.exists() {
         return Ok(None);
     }
 
-    let read_dir = std::fs::read_dir(&dir)
+    let read_dir = std::fs::read_dir(dir)
         .with_context(|| format!("Failed to read session directory: {}", dir.display()))?;
 
     let mut latest: Option<(String, PathBuf)> = None;
@@ -246,7 +257,7 @@ pub fn latest_session_path(cwd: &Path) -> Result<Option<PathBuf>> {
             let current_idx = line_idx;
             line_idx += 1;
             let clean = if current_idx == 0 {
-                line.strip_prefix('\u{feff}').unwrap_or(&line)
+                mehh_ai::strip_utf8_bom(&line)
             } else {
                 &line
             };
@@ -284,8 +295,13 @@ pub fn create_default_file(cwd: impl Into<PathBuf>) -> Result<SessionManager> {
 }
 
 /// Exports a session file to an optional destination file or to stdout.
-pub fn export_session(input_file: &Path, output_file: Option<&Path>, cwd: &Path) -> Result<()> {
-    let sm = SessionManager::open_existing_file(input_file, cwd.to_path_buf())?;
+/// Returns `Ok(Some(resolved_out))` when written to a file, or `Ok(None)` when written to stdout.
+pub fn export_session_to_target(
+    input_file: &Path,
+    output_file: Option<&Path>,
+    cwd: &Path,
+) -> Result<Option<PathBuf>> {
+    let sm = SessionManager::open_existing_file(input_file, cwd)?;
     if let Some(out) = output_file {
         if out != Path::new("-") {
             let resolved_out = if out.is_absolute() {
@@ -294,8 +310,7 @@ pub fn export_session(input_file: &Path, output_file: Option<&Path>, cwd: &Path)
                 cwd.join(out)
             };
             sm.export_jsonl(&resolved_out)?;
-            eprintln!("Exported session to {}", resolved_out.display());
-            return Ok(());
+            return Ok(Some(resolved_out));
         }
     }
 
@@ -305,6 +320,12 @@ pub fn export_session(input_file: &Path, output_file: Option<&Path>, cwd: &Path)
     let mut stdout = std::io::stdout().lock();
     stdout.write_all(&content)?;
     std::io::Write::flush(&mut stdout)?;
+    Ok(None)
+}
+
+/// Exports a session file to an optional destination file or to stdout.
+pub fn export_session(input_file: &Path, output_file: Option<&Path>, cwd: &Path) -> Result<()> {
+    let _ = export_session_to_target(input_file, output_file, cwd)?;
     Ok(())
 }
 
@@ -353,11 +374,6 @@ impl SessionManager {
                 Err(e) => {
                     line_idx += 1;
                     skipped_entries += 1;
-                    eprintln!(
-                        "Warning: failed to read session line {} in '{}': {e}",
-                        line_idx,
-                        file_path.display()
-                    );
                     if e.kind() == std::io::ErrorKind::InvalidData {
                         continue;
                     }
@@ -367,7 +383,7 @@ impl SessionManager {
             let current_idx = line_idx;
             line_idx += 1;
             let clean = if current_idx == 0 {
-                line.strip_prefix('\u{feff}').unwrap_or(&line)
+                mehh_ai::strip_utf8_bom(&line)
             } else {
                 &line
             };
@@ -388,25 +404,14 @@ impl SessionManager {
                     Ok(entry) => {
                         if entry.id.is_empty() || by_id.contains_key(&entry.id) {
                             skipped_entries += 1;
-                            eprintln!(
-                                "Warning: skipping duplicate or empty session entry id '{}' at line {} in '{}'",
-                                entry.id,
-                                line_idx,
-                                file_path.display()
-                            );
                             continue;
                         }
                         persisted_leaf_id = None;
                         by_id.insert(entry.id.clone(), entries.len());
                         entries.push(entry);
                     }
-                    Err(e) => {
+                    Err(_) => {
                         skipped_entries += 1;
-                        eprintln!(
-                            "Warning: skipping malformed session entry at line {} in '{}': {e}",
-                            line_idx,
-                            file_path.display()
-                        );
                     }
                 }
             }
@@ -436,7 +441,7 @@ impl SessionManager {
 
     /// Opens an existing session file on disk (resolving relative paths against `cwd`);
     /// fails if the path does not exist.
-    pub fn open_existing_file(path: &Path, cwd: PathBuf) -> Result<Self> {
+    pub fn open_existing_file(path: &Path, cwd: &Path) -> Result<Self> {
         let resolved = if path.is_absolute() {
             path.to_path_buf()
         } else {
@@ -445,7 +450,7 @@ impl SessionManager {
         Self::load_existing_file(resolved)
     }
 
-    fn init_file_with_id(file_path: PathBuf, cwd_buf: PathBuf, id: String) -> Result<Self> {
+    fn init_file_with_id(file_path: PathBuf, cwd_buf: &Path, id: String) -> Result<Self> {
         let header = SessionHeader {
             kind: "session".to_string(),
             version: 3,
@@ -475,7 +480,7 @@ impl SessionManager {
         cwd: impl Into<PathBuf>,
         id: impl Into<String>,
     ) -> Result<Self> {
-        Self::init_file_with_id(path.into(), cwd.into(), id.into())
+        Self::init_file_with_id(path.into(), &cwd.into(), id.into())
     }
 
     /// Creates a new unique session file under `dir` using a timestamp + UUIDv7 filename.
@@ -487,7 +492,7 @@ impl SessionManager {
         let ts = now_iso8601().replace(':', "-");
         let id = Uuid::now_v7().to_string();
         let path = dir_buf.join(format!("{ts}_{id}.jsonl"));
-        Self::init_file_with_id(path, cwd.into(), id)
+        Self::init_file_with_id(path, &cwd.into(), id)
     }
 
     /// Opens or initializes a session file on disk.
@@ -509,7 +514,7 @@ impl SessionManager {
                     return Err(err);
                 }
 
-                Self::init_file_with_id(file_path, cwd_buf, Uuid::now_v7().to_string())
+                Self::init_file_with_id(file_path, &cwd_buf, Uuid::now_v7().to_string())
             }
         }
     }

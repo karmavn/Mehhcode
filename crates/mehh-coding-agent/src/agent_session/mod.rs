@@ -25,7 +25,6 @@ use crate::prompt_templates::PromptTemplate;
 use crate::session::SessionManager;
 use crate::settings::Settings;
 use crate::skills::Skill;
-use crate::subagent::SubagentTool;
 use crate::subagent_control::{SubagentControl, DEFAULT_MAX_CONCURRENT_SUBAGENTS};
 use crate::tool_search::DeferredToolCatalog;
 
@@ -263,6 +262,7 @@ struct SessionSandboxOverrides {
     policy: Option<mehh_sandbox::SandboxPolicy>,
     network: Option<mehh_sandbox::NetworkMode>,
     strict: Option<bool>,
+    backend: Option<mehh_sandbox::SandboxBackendPreference>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -273,6 +273,7 @@ struct ReloadSandboxRatchet {
     strict: bool,
     redact_secrets: bool,
     audit_log: bool,
+    min_backend: Option<mehh_sandbox::SandboxBackendPreference>,
     max_allowed_domains: Option<Vec<String>>,
     min_denied_domains: Vec<String>,
     max_writable_roots: Option<Vec<PathBuf>>,
@@ -293,6 +294,7 @@ pub struct CliSandboxOverrides {
     pub network: Option<mehh_sandbox::NetworkMode>,
     pub allowed_domains: Vec<String>,
     pub strict: Option<bool>,
+    pub backend: Option<mehh_sandbox::SandboxBackendPreference>,
 }
 
 /// CLI session flag overrides preserved independently from persisted `settings.json`.
@@ -533,7 +535,7 @@ impl AgentSession {
             worker_provider,
             settings.lead_turns.unwrap_or(1),
         );
-        lw_mgr.set_worker_api_key(worker_api_key.clone());
+        lw_mgr.set_worker_api_key(worker_api_key);
         let lead_worker = Arc::new(Mutex::new(lw_mgr));
 
         let subagent_control = Arc::new(SubagentControl::new(DEFAULT_MAX_CONCURRENT_SUBAGENTS));
@@ -560,94 +562,15 @@ impl AgentSession {
             session.session_id().to_string(),
             initial_sb.audit_log,
         ));
-        let path_policy = if trusted {
-            mehh_tools::core::context::PathPolicy::Unrestricted
-        } else {
-            mehh_tools::core::context::PathPolicy::WorkspaceOnly(vec![cwd.clone()])
-        };
 
-        let tools = if options.skip_default_tools {
-            Vec::new()
-        } else {
-            let web_config = settings
-                .to_web_config()
-                .with_url_policy_checker(inspection_manager.clone());
-            let mut base_tools = mehh_tools::create_coding_tools_with_options(
-                cwd.clone(),
-                mehh_tools::ToolRuntimeOptions {
-                    web: web_config,
-                    undo_store: undo_store.clone(),
-                    sandbox_config: sandbox_config.clone(),
-                    sandbox_explicit_network_off: sandbox_explicit_network_off.clone(),
-                    path_policy,
-                },
-            );
-
-            let (subagent_model, subagent_provider) = {
-                let lw = mehh_ai::lock_recover(&lead_worker);
-                (
-                    lw.worker_model()
-                        .cloned()
-                        .unwrap_or_else(|| model.clone()),
-                    lw.worker_provider()
-                        .cloned()
-                        .unwrap_or_else(|| provider.clone()),
-                )
-            };
-            let subagent_key = if subagent_model.provider.eq_ignore_ascii_case(&model.provider) {
-                None
-            } else {
-                worker_api_key
-            };
-            let subagent = Arc::new(
-                SubagentTool::new(
-                    cwd.clone(),
-                    subagent_model,
-                    subagent_provider,
-                    subagent_key,
-                    base_tools.clone(),
-                    0,
-                )
-                .with_inspection_manager(inspection_manager.clone())
-                .with_approval_handler_slot(approval_handler_slot.clone())
-                .with_api_key_cache(subagent_api_key_cache.clone())
-                .with_control(subagent_control.clone())
-                .with_lead_worker(lead_worker.clone())
-                .with_cache_retention(tools::subagent_cache_retention(settings.cache_retention))
-                .with_sandbox_config(sandbox_config.clone())
-                .with_audit_log(audit_log.clone()),
-            );
-            base_tools.push(subagent);
-            let todo_tool = Arc::new(crate::todo::TodoTool::new(todo_state.clone()));
-            base_tools.push(todo_tool);
-            base_tools
-        };
-
-        let cached_context_files = if trusted && !options.no_context_files {
-            Some(crate::system_prompt::discover_context_files(&cwd))
-        } else {
-            None
-        };
-        let tool_names: Vec<&str> = tools.iter().map(|t| t.name()).collect();
-        let system_prompt = crate::system_prompt::build_system_prompt_with_skills_and_preloaded_context(
-            &cwd,
-            options.custom_system_prompt.as_deref(),
-            options.append_system_prompt.as_deref(),
-            &tool_names,
-            &skills,
-            cached_context_files.as_deref().unwrap_or(&[]),
-        );
-        let cached_prompt_and_tools_tokens = system_prompt.chars().count().div_ceil(4)
-            + crate::compaction::estimate_tool_definitions_tokens(&tools);
-
-        Self {
+        let mut agent = Self {
             cwd,
             model,
             provider,
             session,
             settings,
-            tools,
-            system_prompt,
+            tools: Vec::new(),
+            system_prompt: String::new(),
             custom_system_prompt: options.custom_system_prompt,
             append_system_prompt: options.append_system_prompt,
             api_key: None,
@@ -657,8 +580,8 @@ impl AgentSession {
             skills,
             prompt_templates,
             no_context_files: options.no_context_files,
-            cached_context_files,
-            cached_prompt_and_tools_tokens,
+            cached_context_files: None,
+            cached_prompt_and_tools_tokens: 0,
             steering_queue: Arc::new(Mutex::new(VecDeque::new())),
             follow_up_queue: Arc::new(Mutex::new(VecDeque::new())),
             active_cancel: Arc::new(Mutex::new(None)),
@@ -700,7 +623,20 @@ impl AgentSession {
                 ..CliSessionOverrides::default()
             },
             pending_warnings: Vec::new(),
+        };
+
+        if !options.skip_default_tools {
+            let mut base_tools = mehh_tools::create_coding_tools_with_options(
+                agent.cwd.clone(),
+                agent.tool_runtime_options(),
+            );
+            let subagent = agent.build_subagent_tool(base_tools.clone());
+            base_tools.push(subagent);
+            base_tools.push(Arc::new(crate::todo::TodoTool::new(agent.todo_state.clone())));
+            agent.tools = base_tools;
         }
+        agent.rebuild_system_prompt();
+        agent
     }
 
     /// Returns a cloned snapshot of the current runtime sandbox configuration.
@@ -783,6 +719,9 @@ impl AgentSession {
         if self.reload_sandbox_ratchet.audit_log {
             cfg.audit_log = true;
         }
+        if let Some(min_backend) = self.reload_sandbox_ratchet.min_backend {
+            cfg.backend = cfg.backend.stricter(min_backend);
+        }
         if let Some(ref max_domains) = self.reload_sandbox_ratchet.max_allowed_domains {
             if cfg.network == mehh_sandbox::NetworkMode::Allowlist {
                 cfg.allowed_domains =
@@ -833,15 +772,21 @@ impl AgentSession {
             if self.reload_sandbox_ratchet.audit_log {
                 cfg.audit_log = true;
             }
-            if let Some(strict) = self
-                .session_sandbox_overrides
-                .strict
-                .or(self.cli_sandbox_overrides.strict)
+            if self.cli_sandbox_overrides.strict == Some(true)
+                || self.session_sandbox_overrides.strict == Some(true)
             {
-                cfg.strict = strict;
+                cfg.strict = true;
             }
             if apply_ratchet && self.reload_sandbox_ratchet.strict {
                 cfg.strict = true;
+            }
+            if cfg.backend == mehh_sandbox::SandboxBackendPreference::None {
+                cfg.backend = mehh_sandbox::SandboxBackendPreference::Auto;
+            }
+            if apply_ratchet {
+                if let Some(min_backend) = self.reload_sandbox_ratchet.min_backend {
+                    cfg.backend = cfg.backend.stricter(min_backend);
+                }
             }
             return (cfg, true);
         }
@@ -859,6 +804,9 @@ impl AgentSession {
         }
         if let Some(strict) = self.cli_sandbox_overrides.strict {
             cfg.strict = strict;
+        }
+        if let Some(backend) = self.cli_sandbox_overrides.backend {
+            cfg.backend = backend;
         }
 
         if apply_cli_domain_auto_promotion
@@ -896,6 +844,9 @@ impl AgentSession {
         }
         if let Some(strict) = self.session_sandbox_overrides.strict {
             cfg.strict = strict;
+        }
+        if let Some(backend) = self.session_sandbox_overrides.backend {
+            cfg.backend = backend;
         }
 
         cfg.allowed_domains.retain(|d| {
@@ -973,10 +924,14 @@ impl AgentSession {
             cfg.network = mehh_sandbox::NetworkMode::Off;
             cfg.allowed_domains.clear();
             cfg.extra_writable_roots.clear();
+            if cfg.backend == mehh_sandbox::SandboxBackendPreference::None {
+                cfg.backend = mehh_sandbox::SandboxBackendPreference::Auto;
+            }
         }
         self.session_sandbox_overrides.policy = Some(cfg.policy);
         self.session_sandbox_overrides.network = Some(cfg.network);
         self.session_sandbox_overrides.strict = Some(cfg.strict);
+        self.session_sandbox_overrides.backend = Some(cfg.backend);
         let audit_enabled = cfg.audit_log;
         let explicit_net_off = !self.trusted
             || self.cli_session_overrides.no_approve
@@ -1087,15 +1042,23 @@ impl AgentSession {
     }
 
     /// Updates persistent sandbox strict flag and clears CLI/session overrides.
-    pub fn set_sandbox_strict_setting(&mut self, strict: bool) {
+    pub fn set_sandbox_strict_setting(&mut self, strict: bool) -> anyhow::Result<()> {
+        if (!self.trusted || self.cli_session_overrides.no_approve) && !strict {
+            anyhow::bail!(
+                "Untrusted or --no-approve session cannot disable sandbox strict mode."
+            );
+        }
         self.settings
             .sandbox
             .get_or_insert_with(Default::default)
             .strict = Some(strict);
         self.cli_sandbox_overrides.strict = None;
         self.session_sandbox_overrides.strict = None;
-        self.reload_sandbox_ratchet.strict = false;
+        if self.trusted && !self.cli_session_overrides.no_approve {
+            self.reload_sandbox_ratchet.strict = false;
+        }
         self.recompute_effective_sandbox_config();
+        Ok(())
     }
 
     /// Overrides sandbox policy for the active session without mutating `settings` or CLI overrides.
@@ -1134,9 +1097,32 @@ impl AgentSession {
     }
 
     /// Overrides sandbox strict mode for the active session without mutating `settings` or CLI overrides.
-    pub fn set_session_sandbox_strict(&mut self, strict: bool) {
+    pub fn set_session_sandbox_strict(&mut self, strict: bool) -> anyhow::Result<()> {
+        if (!self.trusted || self.cli_session_overrides.no_approve) && !strict {
+            anyhow::bail!(
+                "Untrusted or --no-approve session cannot disable sandbox strict mode."
+            );
+        }
         self.session_sandbox_overrides.strict = Some(strict);
         self.recompute_effective_sandbox_config();
+        Ok(())
+    }
+
+    /// Overrides sandbox backend preference for the active session without mutating `settings` or CLI overrides.
+    pub fn set_session_sandbox_backend(
+        &mut self,
+        backend: mehh_sandbox::SandboxBackendPreference,
+    ) -> anyhow::Result<()> {
+        if (!self.trusted || self.cli_session_overrides.no_approve)
+            && backend == mehh_sandbox::SandboxBackendPreference::None
+        {
+            anyhow::bail!(
+                "Untrusted or --no-approve session clamps sandbox backend away from none."
+            );
+        }
+        self.session_sandbox_overrides.backend = Some(backend);
+        self.recompute_effective_sandbox_config();
+        Ok(())
     }
 
     /// Grants an additional egress domain for the active trusted session.
@@ -1186,7 +1172,12 @@ impl AgentSession {
             .session_allowed_domains
             .iter()
             .any(|d| domain_matches_denied_rule(d, &clean));
-        let allowed_in_live = live_sb.network == mehh_sandbox::NetworkMode::Full
+        let implicit_host_net_open = live_sb.network == mehh_sandbox::NetworkMode::Off
+            && !self
+                .sandbox_explicit_network_off
+                .load(std::sync::atomic::Ordering::Acquire);
+        let allowed_in_live = implicit_host_net_open
+            || live_sb.network == mehh_sandbox::NetworkMode::Full
             || (live_sb.network == mehh_sandbox::NetworkMode::Allowlist
                 && live_sb.allowed_domains.iter().any(|d| {
                     domain_matches_denied_rule(d, &clean)
@@ -1265,7 +1256,11 @@ impl AgentSession {
         &self,
         force: bool,
     ) -> std::result::Result<mehh_tools::TransactionUndoReport, String> {
-        let policy = self.path_policy();
+        let policy = mehh_tools::core::context::effective_write_path_policy(
+            &self.cwd,
+            &self.path_policy(),
+            Some(&self.sandbox_config),
+        )?;
         self.undo_store
             .undo_last_transaction(&policy, force, None)
             .await
@@ -1273,8 +1268,18 @@ impl AgentSession {
 
     /// Queues a steering user message to be processed at the next turn or tool call boundary.
     pub fn steer(&self, text: impl Into<String>) {
+        self.steer_with_blocks(text.into(), Vec::new());
+    }
+
+    /// Queues a steering user message with optional expanded content blocks.
+    pub fn steer_with_blocks(&self, text: String, blocks: Vec<mehh_ai::UserContentBlock>) {
+        let content = if blocks.is_empty() {
+            UserContent::Text(text)
+        } else {
+            UserContent::Blocks(blocks)
+        };
         let msg = Message::User(UserMessage {
-            content: UserContent::Text(text.into()),
+            content,
             timestamp: now_ms(),
         });
         mehh_ai::lock_recover(&self.steering_queue).push_back(msg);
@@ -1282,8 +1287,18 @@ impl AgentSession {
 
     /// Queues a follow-up user message to be processed once the current turn completes.
     pub fn follow_up(&self, text: impl Into<String>) {
+        self.follow_up_with_blocks(text.into(), Vec::new());
+    }
+
+    /// Queues a follow-up user message with optional expanded content blocks.
+    pub fn follow_up_with_blocks(&self, text: String, blocks: Vec<mehh_ai::UserContentBlock>) {
+        let content = if blocks.is_empty() {
+            UserContent::Text(text)
+        } else {
+            UserContent::Blocks(blocks)
+        };
         let msg = Message::User(UserMessage {
-            content: UserContent::Text(text.into()),
+            content,
             timestamp: now_ms(),
         });
         mehh_ai::lock_recover(&self.follow_up_queue).push_back(msg);
@@ -1452,6 +1467,16 @@ impl AgentSession {
         self.refresh_subagent_tool();
     }
 
+    /// Returns the configured custom `auth.json` override, if any.
+    pub fn auth_file(&self) -> Option<&std::path::Path> {
+        self.auth_file.as_deref()
+    }
+
+    /// Returns the configured custom `models.json` override, if any.
+    pub fn models_file(&self) -> Option<&std::path::Path> {
+        self.models_file.as_deref()
+    }
+
     /// Sets or clears the interactive approval handler for tool inspection.
     pub fn set_approval_handler(
         &mut self,
@@ -1600,6 +1625,11 @@ impl AgentSession {
         if self.session_sandbox_overrides.strict == Some(false) && disk_sb.strict {
             self.session_sandbox_overrides.strict = None;
         }
+        if let Some(b) = self.session_sandbox_overrides.backend {
+            if b.strictness_rank() < disk_sb.backend.strictness_rank() {
+                self.session_sandbox_overrides.backend = None;
+            }
+        }
         self.skills = if self.cli_session_overrides.skip_skills {
             Vec::new()
         } else {
@@ -1642,12 +1672,13 @@ impl AgentSession {
             permission_mode = crate::tool_inspection::PermissionMode::Chat;
             self.settings.permission_mode = Some(permission_mode);
         }
+        let persist_epoch = self.inspection_manager.persist_epoch();
         let mut perm_store =
             crate::permissions::PermissionStore::load_fail_closed(&self.cwd, self.trusted);
         perm_store.merge_workspace_denies(&prev_ws_denies);
         perm_store.restore_session_rules(prev_session_rules);
         self.inspection_manager
-            .reload_policy(permission_mode, perm_store);
+            .reload_policy_after_epoch(permission_mode, perm_store, persist_epoch);
         self.clear_subagent_api_key_cache();
 
         if !self.cli_session_overrides.no_approve {
@@ -1681,6 +1712,13 @@ impl AgentSession {
             }
             if prev_base_sb.audit_log {
                 self.reload_sandbox_ratchet.audit_log = true;
+            }
+            if prev_base_sb.backend.strictness_rank() > after_base_sb.backend.strictness_rank() {
+                let min_b = self
+                    .reload_sandbox_ratchet
+                    .min_backend
+                    .map_or(prev_base_sb.backend, |b| b.stricter(prev_base_sb.backend));
+                self.reload_sandbox_ratchet.min_backend = Some(min_b);
             }
             if prev_base_sb.network == mehh_sandbox::NetworkMode::Allowlist {
                 let kept = if after_base_sb.network == mehh_sandbox::NetworkMode::Allowlist {
@@ -1728,7 +1766,7 @@ impl AgentSession {
                         })
                         .collect()
                 } else {
-                    prev_base_sb.extra_writable_roots.clone()
+                    prev_base_sb.extra_writable_roots
                 };
                 self.reload_sandbox_ratchet.max_writable_roots = Some(kept_roots);
             }
@@ -2110,6 +2148,7 @@ impl AgentSession {
         model_api: &str,
         has_explicit_api_key: bool,
         auth_file: Option<&std::path::Path>,
+        models_file: Option<&std::path::Path>,
     ) -> Result<ApiKeyRefreshOutcome> {
         if has_explicit_api_key
             || provider.eq_ignore_ascii_case("faux")
@@ -2120,7 +2159,7 @@ impl AgentSession {
         if let Some(key) = resolve_api_key_async(provider, None, auth_file).await? {
             return Ok(ApiKeyRefreshOutcome::Resolved(Some(key)));
         }
-        match crate::models_config::lookup_provider_api_key(provider, None) {
+        match crate::models_config::lookup_provider_api_key(provider, models_file) {
             Ok(key) => Ok(ApiKeyRefreshOutcome::Resolved(key)),
             Err(err) if crate::user_home_dir().is_none() => {
                 let _ = err;
@@ -2133,12 +2172,15 @@ impl AgentSession {
     /// Resolves and refreshes `api_key` asynchronously for both Lead and Worker models
     /// (refreshing expiring OAuth tokens across turns and clearing stale removed keys).
     pub async fn ensure_api_key(&mut self, auth_file: Option<&std::path::Path>) -> Result<()> {
+        let effective_auth = auth_file.or(self.auth_file.as_deref());
+        let effective_models = self.models_file.as_deref();
         let mut changed = false;
         if let ApiKeyRefreshOutcome::Resolved(next_key) = Self::refresh_resolved_api_key_outcome(
             &self.model.provider,
             &self.model.api,
             self.has_explicit_api_key,
-            auth_file,
+            effective_auth,
+            effective_models,
         )
         .await?
         {
@@ -2162,8 +2204,14 @@ impl AgentSession {
                     changed = true;
                 }
             } else if let ApiKeyRefreshOutcome::Resolved(next_w_key) =
-                Self::refresh_resolved_api_key_outcome(&worker_provider, &worker_api, false, auth_file)
-                    .await?
+                Self::refresh_resolved_api_key_outcome(
+                    &worker_provider,
+                    &worker_api,
+                    false,
+                    effective_auth,
+                    effective_models,
+                )
+                .await?
             {
                 let mut mgr = mehh_ai::lock_recover(&self.lead_worker);
                 if mgr.worker_api_key != next_w_key {

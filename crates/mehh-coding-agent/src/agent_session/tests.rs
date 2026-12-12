@@ -3060,6 +3060,7 @@ async fn sandbox_reload_and_session_switch_lifecycle_respects_trust() {
             target: outside_file.clone(),
             pre_bytes: Arc::from(b"original".as_slice()),
             expected_post_hash: None,
+            permissions: None,
         }],
     ));
     assert!(
@@ -4754,6 +4755,7 @@ async fn session_sandbox_overrides_do_not_leak_across_switch_and_reload_never_lo
         network: Some(mehh_sandbox::NetworkMode::Allowlist),
         allowed_domains: vec!["crates.io".to_string()],
         strict: None,
+        ..Default::default()
     });
     session
         .set_session_sandbox_policy(mehh_sandbox::SandboxPolicy::DangerFullAccess)
@@ -4786,7 +4788,7 @@ async fn session_sandbox_overrides_do_not_leak_across_switch_and_reload_never_lo
     session
         .set_session_sandbox_policy(mehh_sandbox::SandboxPolicy::ReadOnly)
         .unwrap();
-    session.set_session_sandbox_strict(true);
+    session.set_session_sandbox_strict(true).unwrap();
     session.reload().unwrap();
     assert_eq!(
         session.sandbox_config_snapshot().policy,
@@ -4961,7 +4963,7 @@ async fn unit3_review_fixes_session_web_guard_ratchet_no_approve_and_wildcard_de
     )
     .unwrap();
     ratchet_session.reload().unwrap();
-    ratchet_session.set_session_sandbox_strict(true);
+    ratchet_session.set_session_sandbox_strict(true).unwrap();
     let after = ratchet_session.sandbox_config_snapshot();
     assert!(after.redact_secrets, "reload ratchet must survive /sandbox strict");
     assert!(after.audit_log, "reload ratchet must survive /sandbox strict");
@@ -5277,5 +5279,177 @@ async fn default_sandbox_allows_web_search_until_explicit_network_off() {
     assert!(
         err_untrusted.contains("network=off"),
         "untrusted session must block web_search with network=off: {err_untrusted}"
+    );
+}
+
+#[tokio::test]
+async fn unit4_session_deny_default_off_undo_policy_config_paths_backend_ratchet_and_subagent_opts() {
+    let _env_lock = crate::ENV_MUTEX.lock().await;
+    let dir = crate::TempTestDir::new("unit4_session_fixes");
+    let custom_auth = dir.path().join("custom-auth.json");
+    let custom_models = dir.path().join("custom-models.json");
+    std::fs::write(&custom_auth, "{}").unwrap();
+    std::fs::write(
+        &custom_models,
+        r#"{ "providers": { "openai": { "apiKey": "sk-from-custom-models" } } }"#,
+    )
+    .unwrap();
+
+    let mut session = AgentSession::new_with_trust(
+        dir.path().to_path_buf(),
+        faux_model(),
+        Arc::new(FauxProvider::new()),
+        SessionManager::in_memory(dir.path()),
+        Settings {
+            temperature: Some(0.25),
+            max_tokens: Some(1234),
+            ..Default::default()
+        },
+        true,
+    );
+
+    // 1. deny_session_domain works in default NetworkMode::Off (!explicit_network_off)
+    assert!(session.deny_session_domain("evil.example").unwrap());
+    assert!(
+        session
+            .sandbox_config_snapshot()
+            .denied_domains
+            .iter()
+            .any(|d| d == "evil.example")
+    );
+    assert!(
+        session
+            .inspection_manager
+            .check_url_not_denied("https://evil.example/x")
+            .await
+            .is_err()
+    );
+
+    // 2. undo_last_edit enforces effective_write_path_policy (blocks ReadOnly and out-of-root WorkspaceWrite)
+    let tracked = dir.path().join("tracked.txt");
+    std::fs::write(&tracked, "v1").unwrap();
+    let tracked_key = mehh_tools::core::context::normalize_path_for_comparison(&tracked)
+        .display()
+        .to_string();
+    assert!(session.undo_store().push_transaction(
+        "edit".to_string(),
+        vec![mehh_tools::UndoOp::RestoreExisted {
+            queue_key: tracked_key,
+            path: tracked.clone(),
+            target: tracked.clone(),
+            pre_bytes: Arc::from(b"v0".as_slice()),
+            expected_post_hash: None,
+            permissions: None,
+        }],
+    ));
+    session
+        .set_session_sandbox_policy(mehh_sandbox::SandboxPolicy::ReadOnly)
+        .unwrap();
+    let ro_undo_err = session.undo_last_edit(false).await.unwrap_err();
+    assert!(
+        ro_undo_err.to_lowercase().contains("read-only") || ro_undo_err.to_lowercase().contains("policy"),
+        "ReadOnly must block undo_last_edit: {ro_undo_err}"
+    );
+    session
+        .set_session_sandbox_policy(mehh_sandbox::SandboxPolicy::WorkspaceWrite)
+        .unwrap();
+    session.undo_last_edit(true).await.unwrap();
+    assert_eq!(std::fs::read_to_string(&tracked).unwrap(), "v0");
+
+    // 3. set_config_paths + ensure_api_key(None) honors custom auth_file and models_file
+    session.set_config_paths(Some(custom_auth), Some(custom_models));
+    let mut openai_model = faux_model();
+    openai_model.provider = "openai".to_string();
+    openai_model.api = "openai-completions".to_string();
+    openai_model.id = "gpt-4o".to_string();
+    session.set_model(openai_model, Arc::new(FauxProvider::new()));
+    session.ensure_api_key(None).await.unwrap();
+    assert_eq!(session.api_key.as_deref(), Some("sk-from-custom-models"));
+
+    // 4. SubagentTool inherits settings.temperature and settings.max_tokens end-to-end
+    struct CaptureStreamOptsProvider(Arc<std::sync::Mutex<Option<(Option<f64>, Option<u64>)>>>);
+    #[async_trait::async_trait]
+    impl LlmProvider for CaptureStreamOptsProvider {
+        fn stream(
+            &self,
+            _model: &Model,
+            _context: &mehh_ai::Context,
+            options: &mehh_ai::StreamOptions,
+            _cancel: tokio_util::sync::CancellationToken,
+        ) -> mehh_ai::AssistantEventStream {
+            *self.0.lock().unwrap() = Some((options.temperature, options.max_tokens));
+            let (sender, stream) = mehh_ai::create_event_stream();
+            tokio::spawn(async move {
+                let mut msg = mehh_ai::faux_assistant_message("sub ok");
+                msg.stop_reason = StopReason::Stop;
+                let _ = sender
+                    .send(mehh_ai::AssistantMessageEvent::Done {
+                        reason: StopReason::Stop,
+                        message: msg,
+                    })
+                    .await;
+            });
+            stream
+        }
+    }
+    let captured_opts = Arc::new(std::sync::Mutex::new(None));
+    let cap_session = AgentSession::new_with_trust(
+        dir.path().to_path_buf(),
+        faux_model(),
+        Arc::new(CaptureStreamOptsProvider(Arc::clone(&captured_opts))),
+        SessionManager::in_memory(dir.path()),
+        Settings {
+            temperature: Some(0.25),
+            max_tokens: Some(1234),
+            ..Default::default()
+        },
+        true,
+    );
+    let sb_tool = cap_session
+        .tools()
+        .iter()
+        .find(|t| t.name() == "subagent")
+        .expect("subagent tool")
+        .clone();
+    let sb_args = serde_json::json!({ "mode": "research", "prompt": "ping" })
+        .as_object()
+        .unwrap()
+        .clone();
+    sb_tool
+        .execute("sb1", sb_args, tokio_util::sync::CancellationToken::new(), None)
+        .await
+        .unwrap();
+    assert_eq!(*captured_opts.lock().unwrap(), Some((Some(0.25), Some(1234))));
+
+    // 5. SandboxBackendPreference CLI/session/ratchet enforcement
+    session
+        .set_session_sandbox_backend(mehh_sandbox::SandboxBackendPreference::Native)
+        .unwrap();
+    assert_eq!(
+        session.sandbox_config_snapshot().backend,
+        mehh_sandbox::SandboxBackendPreference::Native
+    );
+    session.set_cli_sandbox_overrides(CliSandboxOverrides {
+        backend: Some(mehh_sandbox::SandboxBackendPreference::Native),
+        ..Default::default()
+    });
+    session.reload().unwrap();
+    assert_eq!(
+        session.sandbox_config_snapshot().backend,
+        mehh_sandbox::SandboxBackendPreference::Native
+    );
+
+    let mut untrusted = AgentSession::new_with_trust(
+        dir.path().to_path_buf(),
+        faux_model(),
+        Arc::new(FauxProvider::new()),
+        SessionManager::in_memory(dir.path()),
+        Settings::default(),
+        false,
+    );
+    assert!(
+        untrusted
+            .set_session_sandbox_backend(mehh_sandbox::SandboxBackendPreference::None)
+            .is_err()
     );
 }

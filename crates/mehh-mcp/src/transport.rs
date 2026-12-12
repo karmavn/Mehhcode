@@ -14,6 +14,8 @@ use tokio::sync::{mpsc, Mutex, RwLock};
 
 use crate::jsonrpc::JsonRpcMessage;
 use crate::oauth::McpBearerProvider;
+use mehh_ai::http_safety::sanitize_url_for_error;
+use mehh_sandbox::{is_dangerous_wrapper_env_key, is_proxy_env_key};
 
 pub const DEFAULT_MAX_MESSAGE_BYTES: usize = 16 * 1024 * 1024; // 16MB guard
 pub const DEFAULT_MAX_STDERR_BYTES: usize = 64 * 1024; // 64KB ring buffer
@@ -499,31 +501,6 @@ fn prepare_mcp_sandbox_cwd(
     }
 }
 
-fn is_dangerous_wrapper_env_key(key: &str) -> bool {
-    let upper = key.to_ascii_uppercase();
-    upper.starts_with("LD_")
-        || upper.starts_with("DYLD_")
-        || matches!(
-            upper.as_str(),
-            "GCONV_PATH"
-                | "IFS"
-                | "BASH_ENV"
-                | "ENV"
-                | "ZDOTDIR"
-                | "HOSTALIASES"
-                | "LOCPATH"
-                | "NLSPATH"
-                | "RES_OPTIONS"
-        )
-}
-
-fn is_proxy_env_key(key: &str) -> bool {
-    matches!(
-        key.to_ascii_uppercase().as_str(),
-        "HTTP_PROXY" | "HTTPS_PROXY" | "ALL_PROXY" | "NO_PROXY"
-    )
-}
-
 #[cfg(unix)]
 fn is_bwrap_program(program: &str) -> bool {
     Path::new(program)
@@ -541,6 +518,9 @@ fn inject_bwrap_setenv(
 ) {
     let mut injected = Vec::with_capacity(env.len() * 3);
     for (k, v) in env {
+        if is_dangerous_wrapper_env_key(k) {
+            continue;
+        }
         if strip_proxy_env && is_proxy_env_key(k) {
             continue;
         }
@@ -611,7 +591,6 @@ impl StdioTransport {
         }
 
         if sandbox_config.policy == mehh_sandbox::SandboxPolicy::DangerFullAccess {
-            let strip_proxy_env = sandbox_config.network != mehh_sandbox::NetworkMode::Full;
             return Self::spawn_tokio_inner(
                 command,
                 args,
@@ -623,7 +602,7 @@ impl StdioTransport {
                 )),
                 proxy_guard,
                 false,
-                strip_proxy_env,
+                false,
             );
         }
 
@@ -663,7 +642,7 @@ impl StdioTransport {
                     &os_args,
                     &plan,
                     &prepared,
-                    mehh_sandbox::backend::windows::WindowsSpawnOptions {
+                    &mehh_sandbox::backend::windows::WindowsSpawnOptions {
                         limits: Default::default(),
                         stdin_pipe: true,
                         explicit_env,
@@ -892,6 +871,7 @@ impl StdioTransport {
             let k_str = key.to_string_lossy();
             if mehh_sandbox::is_secret_env_entry(&k_str, &val.to_string_lossy())
                 || (is_wrapper_process && is_dangerous_wrapper_env_key(&k_str))
+                || ((strip_proxy_env || !sandbox_extra_env.is_empty()) && is_proxy_env_key(&k_str))
             {
                 cmd.env_remove(&key);
             }
@@ -1422,31 +1402,6 @@ async fn emit_sse_stream_failure(
     let _ = send_incoming_or_closed(tx, closed, Err(anyhow::anyhow!("{reason}"))).await;
 }
 
-/// Strips query, fragment, and userinfo from a URL before interpolating it into error strings.
-fn sanitize_url_for_error(raw: &str) -> String {
-    if let Ok(mut parsed) = reqwest::Url::parse(raw) {
-        parsed.set_query(None);
-        parsed.set_fragment(None);
-        let _ = parsed.set_username("");
-        let _ = parsed.set_password(None);
-        parsed.to_string()
-    } else {
-        let base = raw.split(['?', '#']).next().unwrap_or(raw);
-        if let Some(scheme_pos) = base.find("://") {
-            let prefix = &base[..scheme_pos + 3];
-            let rest = &base[scheme_pos + 3..];
-            let authority_end = rest.find('/').unwrap_or(rest.len());
-            let authority = &rest[..authority_end];
-            let tail = &rest[authority_end..];
-            if let Some(at_pos) = authority.rfind('@') {
-                return format!("{prefix}{}", &rest[at_pos + 1..]);
-            }
-            let _ = tail;
-        }
-        base.to_string()
-    }
-}
-
 /// Validates a Streamable HTTP MCP endpoint URL against SSRF rules (via `mehh_ai::http_safety`)
 /// and rejects insecure non-loopback `http://` targets.
 pub(crate) fn validate_mcp_http_url(raw: &str) -> anyhow::Result<reqwest::Url> {
@@ -1605,61 +1560,16 @@ impl StreamableHttpTransport {
         self
     }
 
-    /// Enforces a shared live [`mehh_sandbox::SandboxConfig`] network policy on every HTTP request.
-    pub fn with_shared_sandbox_config(
-        mut self,
-        cfg: Arc<std::sync::RwLock<mehh_sandbox::SandboxConfig>>,
-    ) -> Self {
-        self.sandbox_config = Some(cfg);
-        self
-    }
-
     fn check_sandbox_network_policy(&self, target_url: &reqwest::Url) -> anyhow::Result<()> {
         let Some(ref sb) = self.sandbox_config else {
             return Ok(());
         };
         let cfg = mehh_ai::read_recover(sb);
-        if cfg.policy == mehh_sandbox::SandboxPolicy::DangerFullAccess {
-            return Ok(());
-        }
-        match cfg.network {
-            mehh_sandbox::NetworkMode::Off => {
-                anyhow::bail!("MCP HTTP request blocked by sandbox network policy (network=off)");
-            }
-            mehh_sandbox::NetworkMode::Allowlist => {
-                let host = mehh_ai::http_safety::normalized_url_host(target_url).ok_or_else(|| {
-                    anyhow::anyhow!("MCP HTTP URL is missing a host for sandbox allowlist check")
-                })?;
-                if !mehh_sandbox::domain_is_allowed(
-                    &host,
-                    &cfg.allowed_domains,
-                    &cfg.denied_domains,
-                ) {
-                    anyhow::bail!(
-                        "MCP HTTP request to '{host}' blocked by sandbox network allowlist"
-                    );
-                }
-                Ok(())
-            }
-            mehh_sandbox::NetworkMode::Full => {
-                if cfg.denied_domains.is_empty() {
-                    return Ok(());
-                }
-                let host = mehh_ai::http_safety::normalized_url_host(target_url).ok_or_else(|| {
-                    anyhow::anyhow!("MCP HTTP URL is missing a host for sandbox deny check")
-                })?;
-                if cfg
-                    .denied_domains
-                    .iter()
-                    .any(|pat| mehh_sandbox::domain_matches_pattern(&host, pat))
-                {
-                    anyhow::bail!(
-                        "MCP HTTP request to '{host}' blocked by sandbox denied_domains policy"
-                    );
-                }
-                Ok(())
-            }
-        }
+        let host = mehh_ai::http_safety::normalized_url_host(target_url).ok_or_else(|| {
+            anyhow::anyhow!("MCP HTTP URL is missing a host for sandbox policy check")
+        })?;
+        mehh_sandbox::check_host_network_policy(&cfg, true, Some(&host), "MCP HTTP request")
+            .map_err(|e| anyhow::anyhow!(e))
     }
 
     fn build_request_headers(
@@ -3441,6 +3351,8 @@ mod tests {
             let mut env = HashMap::new();
             env.insert("FOO".into(), "bar".into());
             env.insert("no_proxy".into(), "*".into());
+            env.insert("LD_PRELOAD".into(), "/evil/lib.so".into());
+            env.insert("BASH_ENV".into(), "/evil/rc.sh".into());
             env.insert("TMPDIR".into(), "/bad".into());
             inject_bwrap_setenv(
                 &mut bwrap_args,
@@ -3450,6 +3362,8 @@ mod tests {
             );
             assert!(bwrap_args.windows(3).any(|w| w == ["--setenv", "FOO", "bar"]));
             assert!(!bwrap_args.iter().any(|a| a == "no_proxy"));
+            assert!(!bwrap_args.iter().any(|a| a == "LD_PRELOAD"));
+            assert!(!bwrap_args.iter().any(|a| a == "BASH_ENV"));
             assert!(!bwrap_args.iter().any(|a| a == "/bad"));
         }
 

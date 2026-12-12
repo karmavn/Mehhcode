@@ -157,6 +157,55 @@ pub enum SandboxBackendPreference {
     None,
 }
 
+impl SandboxBackendPreference {
+    /// Strictness rank from disabled (`0`) to required native (`2`).
+    pub fn strictness_rank(self) -> u8 {
+        match self {
+            SandboxBackendPreference::None => 0,
+            SandboxBackendPreference::Auto => 1,
+            SandboxBackendPreference::Native => 2,
+        }
+    }
+
+    /// Returns whichever backend preference is strictly more restrictive.
+    pub fn stricter(self, other: Self) -> Self {
+        if self.strictness_rank() >= other.strictness_rank() {
+            self
+        } else {
+            other
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SandboxBackendPreference::Auto => "auto",
+            SandboxBackendPreference::Native => "native",
+            SandboxBackendPreference::None => "none",
+        }
+    }
+}
+
+impl std::fmt::Display for SandboxBackendPreference {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for SandboxBackendPreference {
+    type Err = String;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        match raw.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+            "auto" | "default" => Ok(SandboxBackendPreference::Auto),
+            "native" | "os" | "strict" => Ok(SandboxBackendPreference::Native),
+            "none" | "off" | "disabled" => Ok(SandboxBackendPreference::None),
+            other => Err(format!(
+                "Invalid sandbox backend '{other}'. Choose: auto, native, none"
+            )),
+        }
+    }
+}
+
 /// Complete sandbox configuration shared across runtime tools, MCP stdio servers, and UI.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -250,14 +299,6 @@ impl SandboxStatus {
             self,
             SandboxStatus::Active { .. } | SandboxStatus::Partial { .. }
         )
-    }
-
-    pub fn short_label(&self) -> String {
-        match self {
-            SandboxStatus::Active { backend } => format!("active:{backend}"),
-            SandboxStatus::Partial { backend, .. } => format!("partial:{backend}"),
-            SandboxStatus::Degraded { reason } => format!("degraded:{reason}"),
-        }
     }
 }
 
@@ -384,6 +425,82 @@ pub fn domain_is_allowed(host: &str, allowed: &[String], denied: &[String]) -> b
         return false;
     }
     allowed.iter().any(|pat| domain_matches_pattern(host, pat))
+}
+
+/// Evaluates whether an outbound host request is permitted under `cfg`.
+///
+/// When `explicit_network_off` is `false`, `NetworkMode::Off` applies only to
+/// sandboxed subprocesses while host-side requests remain allowed unless the target
+/// host matches `cfg.denied_domains`.
+pub fn check_host_network_policy(
+    cfg: &SandboxConfig,
+    explicit_network_off: bool,
+    host: Option<&str>,
+    label: &str,
+) -> Result<(), String> {
+    if cfg.policy == SandboxPolicy::DangerFullAccess {
+        return Ok(());
+    }
+    let host_unbracketed = host
+        .map(|h| h.trim().trim_start_matches('[').trim_end_matches(']'))
+        .filter(|h| !h.is_empty());
+    let is_denied = |h: &str| {
+        cfg.denied_domains
+            .iter()
+            .any(|pat| domain_matches_pattern(h, pat))
+    };
+
+    match cfg.network {
+        NetworkMode::Off => {
+            if explicit_network_off {
+                return Err(format!("{label} blocked by sandbox network policy (network=off)"));
+            }
+            if let Some(h) = host_unbracketed {
+                if is_denied(h) {
+                    return Err(format!(
+                        "{label} host '{h}' is blocked by sandbox denied_domains"
+                    ));
+                }
+            }
+            Ok(())
+        }
+        NetworkMode::Full => {
+            if let Some(h) = host_unbracketed {
+                if is_denied(h) {
+                    return Err(format!(
+                        "{label} host '{h}' is blocked by sandbox denied_domains"
+                    ));
+                }
+            }
+            Ok(())
+        }
+        NetworkMode::Allowlist => {
+            let Some(h) = host_unbracketed else {
+                if cfg.allowed_domains.is_empty() {
+                    return Err(format!(
+                        "{label} blocked by empty sandbox domain allowlist"
+                    ));
+                }
+                return Ok(());
+            };
+            if is_denied(h) {
+                return Err(format!(
+                    "{label} host '{h}' is blocked by sandbox denied_domains"
+                ));
+            }
+            if h.parse::<IpAddr>().is_ok() {
+                return Err(format!(
+                    "Direct IP {label} access to '{h}' is blocked by sandbox allowlist"
+                ));
+            }
+            if !domain_is_allowed(h, &cfg.allowed_domains, &cfg.denied_domains) {
+                return Err(format!(
+                    "{label} host '{h}' is not allowed (not in the sandbox domain allowlist)"
+                ));
+            }
+            Ok(())
+        }
+    }
 }
 
 /// Computes the symmetric intersection of two domain pattern lists (`*.github.com` ∩ `api.github.com` -> `api.github.com`).

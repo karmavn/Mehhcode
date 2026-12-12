@@ -17,8 +17,7 @@ pub fn normalize_crossterm_key(event: KeyEvent) -> Option<String> {
     let has_shift = event.modifiers.contains(KeyModifiers::SHIFT);
     let has_super = event.modifiers.contains(KeyModifiers::SUPER);
 
-    let make_mod_str = |base: &str, include_shift: bool| -> String {
-        let emit_shift = has_shift && include_shift;
+    let make_mod_str = |base: &str, emit_shift: bool| -> String {
         if !has_ctrl && !has_alt && !emit_shift && !has_super {
             return base.to_string();
         }
@@ -54,34 +53,36 @@ pub fn normalize_crossterm_key(event: KeyEvent) -> Option<String> {
                 if c == ' ' {
                     Some(make_mod_str("space", has_shift))
                 } else {
-                    let lower = c.to_ascii_lowercase().to_string();
-                    Some(make_mod_str(&lower, has_shift || c.is_ascii_uppercase()))
+                    let mut buf = [0u8; 4];
+                    let lower = c.to_ascii_lowercase().encode_utf8(&mut buf);
+                    Some(make_mod_str(lower, has_shift || c.is_ascii_uppercase()))
                 }
             } else {
                 Some(c.to_string())
             }
         }
-        KeyCode::Enter => Some(make_mod_str("enter", true)),
+        KeyCode::Enter => Some(make_mod_str("enter", has_shift)),
         KeyCode::Tab => Some(if has_shift {
             make_mod_str("backtab", false)
         } else {
             make_mod_str("tab", false)
         }),
         KeyCode::BackTab => Some(make_mod_str("backtab", false)),
-        KeyCode::Esc => Some(make_mod_str("escape", true)),
-        KeyCode::Backspace => Some(make_mod_str("backspace", true)),
-        KeyCode::Delete => Some(make_mod_str("delete", true)),
-        KeyCode::Left => Some(make_mod_str("left", true)),
-        KeyCode::Right => Some(make_mod_str("right", true)),
-        KeyCode::Up => Some(make_mod_str("up", true)),
-        KeyCode::Down => Some(make_mod_str("down", true)),
-        KeyCode::Home => Some(make_mod_str("home", true)),
-        KeyCode::End => Some(make_mod_str("end", true)),
-        KeyCode::PageUp => Some(make_mod_str("pageup", true)),
-        KeyCode::PageDown => Some(make_mod_str("pagedown", true)),
+        KeyCode::Esc => Some(make_mod_str("escape", has_shift)),
+        KeyCode::Backspace => Some(make_mod_str("backspace", has_shift)),
+        KeyCode::Delete => Some(make_mod_str("delete", has_shift)),
+        KeyCode::Insert => Some(make_mod_str("insert", has_shift)),
+        KeyCode::Left => Some(make_mod_str("left", has_shift)),
+        KeyCode::Right => Some(make_mod_str("right", has_shift)),
+        KeyCode::Up => Some(make_mod_str("up", has_shift)),
+        KeyCode::Down => Some(make_mod_str("down", has_shift)),
+        KeyCode::Home => Some(make_mod_str("home", has_shift)),
+        KeyCode::End => Some(make_mod_str("end", has_shift)),
+        KeyCode::PageUp => Some(make_mod_str("pageup", has_shift)),
+        KeyCode::PageDown => Some(make_mod_str("pagedown", has_shift)),
         KeyCode::F(n) => {
             let f = format!("f{n}");
-            Some(make_mod_str(&f, true))
+            Some(make_mod_str(&f, has_shift))
         }
         _ => None,
     }
@@ -108,13 +109,23 @@ fn canonicalize_key_spec(spec: &str) -> (u8, Option<BTreeSet<String>>, Cow<'_, s
 
     let (mod_prefix, raw_base) = if trimmed == "+" {
         ("", "+")
-    } else if let Some(prefix) = trimmed.strip_suffix("++") {
+    } else if let Some(prefix) = trimmed
+        .strip_suffix("++")
+        .filter(|p| !p.is_empty() && !p.ends_with('+'))
+    {
         (prefix, "+")
     } else if let Some(idx) = trimmed.rfind('+') {
         (&trimmed[..idx], &trimmed[idx + 1..])
     } else {
         ("", trimmed)
     };
+
+    let malformed = raw_base.is_empty()
+        || (!mod_prefix.is_empty() && mod_prefix.split('+').any(str::is_empty))
+        || (trimmed.starts_with('+') && trimmed != "+");
+    if malformed {
+        return (0, None, Cow::Borrowed(trimmed));
+    }
 
     let mut mod_mask = 0u8;
     let mut extra_mods: Option<BTreeSet<String>> = None;
@@ -251,42 +262,39 @@ const ALL_TUI_ACTIONS: [TuiAction; 28] = [
     TuiAction::ToggleThinking,
 ];
 
-const _: () = assert!((TuiAction::ToggleThinking as u32) < 32);
+const _: () = assert!((TuiAction::ToggleThinking as u32) < 64);
 
 impl TuiAction {
     #[inline]
-    const fn bit(self) -> u32 {
-        1u32 << (self as u32)
+    pub const fn bit(self) -> u64 {
+        1u64 << (self as u32)
     }
 }
 
 #[derive(Debug, Clone)]
-struct CompiledBinding {
-    raw: String,
+struct CompiledKey {
     mod_mask: u8,
     extra_mods: Option<BTreeSet<String>>,
     base: String,
 }
 
-impl CompiledBinding {
-    fn from_raw(raw: String) -> Self {
-        let (mod_mask, extra_mods, base) = canonicalize_key_spec(&raw);
-        let base = base.into_owned();
+impl CompiledKey {
+    fn from_raw(raw: &str) -> Self {
+        let (mod_mask, extra_mods, base) = canonicalize_key_spec(raw);
         Self {
-            raw,
             mod_mask,
             extra_mods,
-            base,
+            base: base.into_owned(),
         }
     }
 }
 
 #[derive(Debug, Clone)]
 struct KeybindingsInner {
-    bindings: HashMap<TuiAction, Vec<String>>,
-    compiled: HashMap<TuiAction, Vec<CompiledBinding>>,
-    ascii_fast: [u32; 128],
-    exact_fast: HashMap<String, u32>,
+    raw: [Vec<String>; ALL_TUI_ACTIONS.len()],
+    compiled: [Vec<CompiledKey>; ALL_TUI_ACTIONS.len()],
+    ascii_fast: [u64; 128],
+    exact_fast: HashMap<String, u64>,
 }
 
 /// Shareable keybinding table using copy-on-write (`Arc`) so cloning default bindings is O(1).
@@ -307,107 +315,83 @@ impl Default for Keybindings {
 
 impl KeybindingsInner {
     fn build_default() -> Self {
-        let mut map: HashMap<TuiAction, Vec<String>> = HashMap::new();
-        map.insert(
-            TuiAction::CursorLeft,
-            vec!["left".into(), "ctrl+b".into()],
-        );
-        map.insert(
-            TuiAction::CursorRight,
-            vec!["right".into(), "ctrl+f".into()],
-        );
-        map.insert(TuiAction::CursorUp, vec!["up".into()]);
-        map.insert(TuiAction::CursorDown, vec!["down".into()]);
-        map.insert(
+        let mut raw: [Vec<String>; ALL_TUI_ACTIONS.len()] = std::array::from_fn(|_| Vec::new());
+        let mut set = |action: TuiAction, list: Vec<String>| {
+            raw[action as usize] = list;
+        };
+        set(TuiAction::CursorLeft, vec!["left".into(), "ctrl+b".into()]);
+        set(TuiAction::CursorRight, vec!["right".into(), "ctrl+f".into()]);
+        set(TuiAction::CursorUp, vec!["up".into()]);
+        set(TuiAction::CursorDown, vec!["down".into()]);
+        set(
             TuiAction::WordLeft,
             vec!["alt+left".into(), "ctrl+left".into(), "alt+b".into()],
         );
-        map.insert(
+        set(
             TuiAction::WordRight,
             vec!["alt+right".into(), "ctrl+right".into(), "alt+f".into()],
         );
-        map.insert(
-            TuiAction::LineStart,
-            vec!["home".into(), "ctrl+a".into()],
-        );
-        map.insert(
-            TuiAction::LineEnd,
-            vec!["end".into(), "ctrl+e".into()],
-        );
-        map.insert(TuiAction::Submit, vec!["enter".into()]);
-        map.insert(
+        set(TuiAction::LineStart, vec!["home".into(), "ctrl+a".into()]);
+        set(TuiAction::LineEnd, vec!["end".into(), "ctrl+e".into()]);
+        set(TuiAction::Submit, vec!["enter".into()]);
+        set(
             TuiAction::Newline,
             vec!["shift+enter".into(), "ctrl+j".into(), "alt+enter".into()],
         );
-        map.insert(TuiAction::Backspace, vec!["backspace".into()]);
-        map.insert(
-            TuiAction::Delete,
-            vec!["delete".into(), "ctrl+d".into()],
-        );
-        map.insert(
+        set(TuiAction::Backspace, vec!["backspace".into()]);
+        set(TuiAction::Delete, vec!["delete".into(), "ctrl+d".into()]);
+        set(
             TuiAction::DeleteWordBackward,
             vec!["ctrl+w".into(), "alt+backspace".into()],
         );
-        map.insert(
+        set(
             TuiAction::DeleteWordForward,
             vec!["alt+d".into(), "alt+delete".into()],
         );
-        map.insert(TuiAction::KillToEnd, vec!["ctrl+k".into()]);
-        map.insert(TuiAction::KillToStart, vec!["ctrl+u".into()]);
-        map.insert(TuiAction::Yank, vec!["ctrl+y".into()]);
-        map.insert(TuiAction::YankPop, vec!["alt+y".into()]);
-        map.insert(
-            TuiAction::Undo,
-            vec!["ctrl+z".into(), "ctrl+-".into()],
-        );
-        map.insert(
+        set(TuiAction::KillToEnd, vec!["ctrl+k".into()]);
+        set(TuiAction::KillToStart, vec!["ctrl+u".into()]);
+        set(TuiAction::Yank, vec!["ctrl+y".into()]);
+        set(TuiAction::YankPop, vec!["alt+y".into()]);
+        set(TuiAction::Undo, vec!["ctrl+z".into(), "ctrl+-".into()]);
+        set(
             TuiAction::HistoryPrev,
             vec!["up".into(), "alt+p".into(), "ctrl+p".into()],
         );
-        map.insert(
+        set(
             TuiAction::HistoryNext,
             vec!["down".into(), "alt+n".into(), "ctrl+n".into()],
         );
-        map.insert(TuiAction::TabComplete, vec!["tab".into()]);
-        map.insert(
+        set(TuiAction::TabComplete, vec!["tab".into()]);
+        set(
             TuiAction::Interrupt,
             vec!["escape".into(), "ctrl+c".into()],
         );
-        map.insert(
+        set(
             TuiAction::ClearOrExit,
             vec!["ctrl+c".into(), "ctrl+d".into()],
         );
-        map.insert(
+        set(
             TuiAction::ScrollUp,
             vec!["pageup".into(), "shift+up".into()],
         );
-        map.insert(
+        set(
             TuiAction::ScrollDown,
             vec!["pagedown".into(), "shift+down".into()],
         );
-        map.insert(
+        set(
             TuiAction::ScrollBottom,
             vec!["ctrl+end".into(), "shift+end".into()],
         );
-        map.insert(TuiAction::ToggleThinking, vec!["ctrl+t".into()]);
+        set(TuiAction::ToggleThinking, vec!["ctrl+t".into()]);
 
-        let compiled = map
-            .iter()
-            .map(|(&action, patterns)| {
-                (
-                    action,
-                    patterns
-                        .iter()
-                        .map(|p| CompiledBinding::from_raw(p.clone()))
-                        .collect(),
-                )
-            })
-            .collect();
+        let compiled = std::array::from_fn(|idx| {
+            raw[idx].iter().map(|p| CompiledKey::from_raw(p)).collect()
+        });
 
         let mut kb = Self {
-            bindings: map,
+            raw,
             compiled,
-            ascii_fast: [0u32; 128],
+            ascii_fast: [0u64; 128],
             exact_fast: HashMap::new(),
         };
         kb.rebuild_fast_cache();
@@ -415,28 +399,25 @@ impl KeybindingsInner {
     }
 
     fn matches_slow(&self, key: &str, action: TuiAction) -> bool {
-        let Some(entries) = self.compiled.get(&action) else {
-            return false;
-        };
-        if entries.iter().any(|b| key == b.raw) {
+        let idx = action as usize;
+        if self.raw[idx].iter().any(|r| key == r) {
             return true;
         }
         let (k_mask, k_extra, k_base) = canonicalize_key_spec(key);
-        entries
+        self.compiled[idx]
             .iter()
             .any(|b| k_mask == b.mod_mask && k_extra == b.extra_mods && k_base == b.base)
     }
 
-    fn compute_mask_slow(&self, key: &str) -> u32 {
+    fn compute_mask_slow(&self, key: &str) -> u64 {
         let (k_mask, k_extra, k_base) = canonicalize_key_spec(key);
-        let mut mask = 0u32;
+        let mut mask = 0u64;
         for action in ALL_TUI_ACTIONS {
-            let Some(entries) = self.compiled.get(&action) else {
-                continue;
-            };
-            let hit = entries.iter().any(|b| {
-                key == b.raw || (k_mask == b.mod_mask && k_extra == b.extra_mods && k_base == b.base)
-            });
+            let idx = action as usize;
+            let hit = self.raw[idx].iter().any(|r| key == r)
+                || self.compiled[idx]
+                    .iter()
+                    .any(|b| k_mask == b.mod_mask && k_extra == b.extra_mods && k_base == b.base);
             if hit {
                 mask |= action.bit();
             }
@@ -454,8 +435,8 @@ impl KeybindingsInner {
 
         let mut keys_to_index: Vec<String> = Vec::with_capacity(128);
         for spec in [
-            "enter", "tab", "backtab", "escape", "backspace", "delete", "left", "right", "up",
-            "down", "home", "end", "pageup", "pagedown",
+            "enter", "tab", "backtab", "escape", "backspace", "delete", "insert", "left", "right",
+            "up", "down", "home", "end", "pageup", "pagedown",
         ] {
             keys_to_index.push(spec.to_string());
         }
@@ -463,10 +444,10 @@ impl KeybindingsInner {
             keys_to_index.push(format!("ctrl+{ch}"));
             keys_to_index.push(format!("alt+{ch}"));
         }
-        for entries in self.compiled.values() {
-            for b in entries {
-                keys_to_index.push(b.raw.clone());
-                keys_to_index.push(b.raw.to_ascii_lowercase());
+        for (raw_list, comp_list) in self.raw.iter().zip(self.compiled.iter()) {
+            for (raw_pat, b) in raw_list.iter().zip(comp_list.iter()) {
+                keys_to_index.push(raw_pat.clone());
+                keys_to_index.push(raw_pat.to_ascii_lowercase());
                 if b.extra_mods.is_none() {
                     let mut canon = String::new();
                     if (b.mod_mask & MOD_CTRL) != 0 {
@@ -511,6 +492,21 @@ impl Keybindings {
         self.inner.matches_slow(key, action)
     }
 
+    /// Return the bitmask of all `TuiAction`s matching `key` in a single lookup.
+    #[inline]
+    pub fn action_mask(&self, key: &str) -> u64 {
+        if key.len() == 1 {
+            let b = key.as_bytes()[0];
+            if b < 128 {
+                return self.inner.ascii_fast[b as usize];
+            }
+        }
+        if let Some(&mask) = self.inner.exact_fast.get(key) {
+            return mask;
+        }
+        self.inner.compute_mask_slow(key)
+    }
+
     #[inline]
     pub fn matches(&self, key: &str, action: TuiAction) -> bool {
         if key.len() == 1 {
@@ -528,28 +524,42 @@ impl Keybindings {
     pub fn bind(&mut self, action: TuiAction, pattern: impl Into<String>) {
         let p = pattern.into();
         let inner = Arc::make_mut(&mut self.inner);
-        inner
-            .compiled
-            .entry(action)
-            .or_default()
-            .push(CompiledBinding::from_raw(p.clone()));
-        inner.bindings.entry(action).or_default().push(p);
+        let idx = action as usize;
+        inner.compiled[idx].push(CompiledKey::from_raw(&p));
+        inner.raw[idx].push(p);
         inner.rebuild_fast_cache();
     }
 
     pub fn set_bindings(&mut self, action: TuiAction, patterns: Vec<String>) {
-        let compiled = patterns
-            .iter()
-            .map(|p| CompiledBinding::from_raw(p.clone()))
-            .collect();
+        let compiled = patterns.iter().map(|p| CompiledKey::from_raw(p)).collect();
         let inner = Arc::make_mut(&mut self.inner);
-        inner.compiled.insert(action, compiled);
-        inner.bindings.insert(action, patterns);
+        let idx = action as usize;
+        inner.compiled[idx] = compiled;
+        inner.raw[idx] = patterns;
         inner.rebuild_fast_cache();
     }
 
+    /// Apply multiple action binding overrides and rebuild the fast lookup cache once.
+    pub fn apply_overrides<I>(&mut self, overrides: I)
+    where
+        I: IntoIterator<Item = (TuiAction, Vec<String>)>,
+    {
+        let inner = Arc::make_mut(&mut self.inner);
+        let mut changed = false;
+        for (action, patterns) in overrides {
+            let idx = action as usize;
+            inner.compiled[idx] = patterns.iter().map(|p| CompiledKey::from_raw(p)).collect();
+            inner.raw[idx] = patterns;
+            changed = true;
+        }
+        if changed {
+            inner.rebuild_fast_cache();
+        }
+    }
+
     pub fn get_bindings(&self, action: TuiAction) -> Option<&[String]> {
-        self.inner.bindings.get(&action).map(|v| v.as_slice())
+        let v = &self.inner.raw[action as usize];
+        (!v.is_empty()).then_some(v.as_slice())
     }
 }
 
@@ -740,6 +750,48 @@ mod tests {
         kb2.bind(TuiAction::Submit, "ctrl+x");
         assert!(!snapshot.matches("ctrl+x", TuiAction::Submit));
         assert!(!Keybindings::default_bindings().matches("alt+t", TuiAction::ToggleThinking));
+    }
+
+    #[test]
+    fn uppercase_ctrl_char_insert_key_and_plus_canonicalize_regressions() {
+        // Uppercase Char('P') with CONTROL (without SHIFT flag) must emit ctrl+shift+p
+        let ev_ctrl_upper = KeyEvent::new(KeyCode::Char('P'), KeyModifiers::CONTROL);
+        assert_eq!(
+            normalize_crossterm_key(ev_ctrl_upper),
+            Some("ctrl+shift+p".to_string())
+        );
+
+        // KeyCode::Insert and Shift+Insert
+        assert_eq!(
+            normalize_crossterm_key(KeyEvent::new(KeyCode::Insert, KeyModifiers::NONE)),
+            Some("insert".to_string())
+        );
+        assert_eq!(
+            normalize_crossterm_key(KeyEvent::new(KeyCode::Insert, KeyModifiers::SHIFT)),
+            Some("shift+insert".to_string())
+        );
+
+        // "++" and "ctrl+++" must not alias "+" and "ctrl++", nor match empty or valid keys
+        assert!(!matches_key("++", "+"));
+        assert!(!matches_key("ctrl+++", "ctrl++"));
+        assert!(!matches_key("++", ""));
+        assert!(!matches_key("+++", ""));
+        assert!(!matches_key("++", "+++"));
+        assert!(!matches_key("+a", "a"));
+        assert!(!matches_key("ctrl++a", "ctrl+a"));
+        assert!(!matches_key("ctrl+++", "ctrl+"));
+        assert!(matches_key("ctrl++", "ctrl+plus"));
+
+        // action_mask and apply_overrides parity
+        let mut kb = Keybindings::default_bindings();
+        kb.apply_overrides([
+            (TuiAction::Submit, vec!["ctrl+enter".into()]),
+            (TuiAction::Undo, vec!["u".into()]),
+        ]);
+        let mask = kb.action_mask("ctrl+enter");
+        assert_ne!(mask & TuiAction::Submit.bit(), 0);
+        assert_eq!(mask & TuiAction::Undo.bit(), 0);
+        assert!(kb.matches("u", TuiAction::Undo));
     }
 }
 

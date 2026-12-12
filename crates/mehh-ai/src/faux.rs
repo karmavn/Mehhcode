@@ -236,7 +236,7 @@ impl LlmProvider for FauxProvider {
                     let mut rest = Vec::with_capacity(iter.len() + 1);
                     rest.push(unsent);
                     rest.extend(iter);
-                    let cancel_bg = cancel.clone();
+                    let cancel_bg = cancel;
                     if let Ok(handle) = tokio::runtime::Handle::try_current() {
                         handle.spawn(async move {
                             for pending in rest {

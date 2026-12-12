@@ -10,6 +10,7 @@ use crate::core::context::{self, PathPolicy};
 pub struct LsTool {
     pub cwd: PathBuf,
     pub path_policy: PathPolicy,
+    pub sandbox_config: Option<crate::SharedSandboxConfig>,
 }
 
 impl LsTool {
@@ -17,6 +18,7 @@ impl LsTool {
         Self {
             cwd,
             path_policy: PathPolicy::Unrestricted,
+            sandbox_config: None,
         }
     }
 
@@ -25,8 +27,13 @@ impl LsTool {
         self
     }
 
+    pub fn with_sandbox_config(mut self, sandbox_config: crate::SharedSandboxConfig) -> Self {
+        self.sandbox_config = Some(sandbox_config);
+        self
+    }
+
     fn resolve_path(&self, p: &str) -> Result<PathBuf, String> {
-        context::resolve_path(&self.cwd, &self.path_policy, p)
+        context::resolve_read_path(&self.cwd, &self.path_policy, self.sandbox_config.as_ref(), p)
     }
 }
 
@@ -92,8 +99,7 @@ impl AgentTool for LsTool {
             .max(1) as usize;
 
         let dir_path = self.resolve_path(&path_str)?;
-        let explicit_protected =
-            context::path_targets_protected_credential(&path_str, &dir_path);
+        let explicit_protected = context::path_targets_protected_credential(&self.cwd, &dir_path);
         let cancel_clone = cancel.clone();
 
         tokio::task::spawn_blocking(move || {
@@ -151,7 +157,7 @@ impl AgentTool for LsTool {
                 return Ok(AgentToolResult::text("(empty directory)"));
             }
 
-            sort_entries(&mut entries);
+            crate::core::text::sort_strings_case_insensitive_deterministic(&mut entries);
 
             let limit_reached = entries.len() > limit;
             if limit_reached {
@@ -190,22 +196,6 @@ impl AgentTool for LsTool {
         })
         .await
         .map_err(|e| format!("Ls task failed: {e}"))?
-    }
-}
-
-fn sort_entries(entries: &mut [String]) {
-    if entries.iter().all(|s| s.is_ascii()) {
-        entries.sort_by(|a, b| {
-            for (&ba, &bb) in a.as_bytes().iter().zip(b.as_bytes()) {
-                let cmp = ba.to_ascii_lowercase().cmp(&bb.to_ascii_lowercase());
-                if cmp != std::cmp::Ordering::Equal {
-                    return cmp;
-                }
-            }
-            a.len().cmp(&b.len()).then_with(|| a.cmp(b))
-        });
-    } else {
-        entries.sort_by_cached_key(|s| (s.to_lowercase(), s.clone()));
     }
 }
 
@@ -317,10 +307,10 @@ mod tests {
     #[test]
     fn ls_sort_breaks_case_ties_deterministically_and_notices_dual_caps() {
         let mut names = vec!["foo.txt".to_string(), "Foo.txt".to_string()];
-        sort_entries(&mut names);
+        crate::core::text::sort_strings_case_insensitive_deterministic(&mut names);
         let first = names.clone();
         names.reverse();
-        sort_entries(&mut names);
+        crate::core::text::sort_strings_case_insensitive_deterministic(&mut names);
         assert_eq!(names, first, "case-collision sort order must be deterministic");
 
         let mut output = String::from("a");

@@ -2,6 +2,13 @@ use std::sync::Arc;
 use mehh_tools::{EditTool, EditUndoStore, UndoEditTool};
 use mehh_agent::AgentTool;
 
+struct TempDirGuard(std::path::PathBuf);
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 #[tokio::test]
 async fn test_undo_edit_preserves_bom_and_crlf() {
     let temp_dir = std::env::temp_dir().join(format!(
@@ -13,6 +20,7 @@ async fn test_undo_edit_preserves_bom_and_crlf() {
             .as_nanos()
     ));
     std::fs::create_dir_all(&temp_dir).unwrap();
+    let _cleanup = TempDirGuard(temp_dir.clone());
     let file_path = temp_dir.join("crlf_bom.txt");
 
     // Original file with UTF-8 BOM and CRLF
@@ -56,8 +64,6 @@ async fn test_undo_edit_preserves_bom_and_crlf() {
         restored_bytes, original_bytes,
         "exact BOM and CRLF must be restored"
     );
-
-    let _ = std::fs::remove_dir_all(&temp_dir);
 }
 
 #[tokio::test]
@@ -71,6 +77,7 @@ async fn test_undo_edit_reverts_newly_created_file() {
             .as_nanos()
     ));
     std::fs::create_dir_all(&temp_dir).unwrap();
+    let _cleanup = TempDirGuard(temp_dir.clone());
     let file_path = temp_dir.join("created.txt");
 
     let undo_store = Arc::new(EditUndoStore::new());
@@ -109,8 +116,6 @@ async fn test_undo_edit_reverts_newly_created_file() {
         .unwrap();
 
     assert!(!file_path.exists(), "newly created file should be deleted on rollback");
-
-    let _ = std::fs::remove_dir_all(&temp_dir);
 }
 
 #[tokio::test]
@@ -126,6 +131,7 @@ async fn test_undo_edit_order_sync_and_cleanup() {
             bytes: b"v1".to_vec(),
             timestamp_ms: 1000,
             target: path.to_path_buf(),
+            permissions: None,
         },
     );
     assert!(store.has_snapshot(path));
@@ -138,13 +144,6 @@ async fn test_undo_edit_order_sync_and_cleanup() {
 #[tokio::test]
 async fn undo_edit_tool_supports_last_tx_rejects_conflicting_args_and_enforces_inspected_targets()
 {
-    struct Guard(std::path::PathBuf);
-    impl Drop for Guard {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
     let temp_dir = std::env::temp_dir().join(format!(
         "mehh_test_undo_last_tx_{}_{}",
         std::process::id(),
@@ -154,7 +153,7 @@ async fn undo_edit_tool_supports_last_tx_rejects_conflicting_args_and_enforces_i
             .as_nanos()
     ));
     std::fs::create_dir_all(&temp_dir).unwrap();
-    let _cleanup = Guard(temp_dir.clone());
+    let _cleanup = TempDirGuard(temp_dir.clone());
 
     let undo_store = Arc::new(EditUndoStore::new());
     let write_tool = mehh_tools::WriteTool::new(temp_dir.clone()).with_undo_store(undo_store.clone());
@@ -363,13 +362,6 @@ async fn undo_edit_tool_supports_last_tx_rejects_conflicting_args_and_enforces_i
 
 #[tokio::test]
 async fn single_file_undo_refuses_move_without_deleting_file_and_preserves_last_tx() {
-    struct Guard(std::path::PathBuf);
-    impl Drop for Guard {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
     let temp_dir = std::env::temp_dir().join(format!(
         "mehh_test_undo_move_guard_{}_{}",
         std::process::id(),
@@ -379,7 +371,7 @@ async fn single_file_undo_refuses_move_without_deleting_file_and_preserves_last_
             .as_nanos()
     ));
     std::fs::create_dir_all(temp_dir.join("sub")).unwrap();
-    let _cleanup = Guard(temp_dir.clone());
+    let _cleanup = TempDirGuard(temp_dir.clone());
     std::fs::write(temp_dir.join("sub/old.rs"), "fn moved() {}\n").unwrap();
 
     let undo_store = Arc::new(EditUndoStore::new());
@@ -509,13 +501,6 @@ async fn single_file_undo_refuses_move_without_deleting_file_and_preserves_last_
 
 #[tokio::test]
 async fn single_file_undo_after_evicted_move_tx_reports_evicted_and_guards_boundary() {
-    struct Guard(std::path::PathBuf);
-    impl Drop for Guard {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
     let temp_dir = std::env::temp_dir().join(format!(
         "mehh_test_undo_evicted_move_{}_{}",
         std::process::id(),
@@ -525,7 +510,7 @@ async fn single_file_undo_after_evicted_move_tx_reports_evicted_and_guards_bound
             .as_nanos()
     ));
     std::fs::create_dir_all(temp_dir.join("sub")).unwrap();
-    let _cleanup = Guard(temp_dir.clone());
+    let _cleanup = TempDirGuard(temp_dir.clone());
 
     let undo_store = Arc::new(EditUndoStore::new());
     let write_tool = mehh_tools::WriteTool::new(temp_dir.clone()).with_undo_store(undo_store.clone());
@@ -684,6 +669,7 @@ async fn undo_transaction_handles_overlapping_move_create_and_chained_moves() {
             .as_nanos()
     ));
     std::fs::create_dir_all(&temp_dir).unwrap();
+    let _cleanup = TempDirGuard(temp_dir.clone());
     let store = EditUndoStore::new();
 
     // Case 1: rename old.rs -> old_impl.rs AND create new old.rs in the same transaction.
@@ -703,6 +689,7 @@ async fn undo_transaction_handles_overlapping_move_create_and_chained_moves() {
                 to_target: impl_path.clone(),
                 pre_bytes: Arc::from(b"orig old body".as_slice()),
                 post_hash: mehh_ai::sha256_bytes(b"orig old body"),
+                permissions: None,
             },
             UndoOp::DeleteCreated {
                 queue_key: get_mutation_queue_key(&old_path),
@@ -738,6 +725,7 @@ async fn undo_transaction_handles_overlapping_move_create_and_chained_moves() {
                 to_target: c.clone(),
                 pre_bytes: Arc::from(b"orig_b".as_slice()),
                 post_hash: mehh_ai::sha256_bytes(b"orig_b"),
+                permissions: None,
             },
             UndoOp::RevertMove {
                 from_key: get_mutation_queue_key(&a),
@@ -748,6 +736,7 @@ async fn undo_transaction_handles_overlapping_move_create_and_chained_moves() {
                 to_target: b.clone(),
                 pre_bytes: Arc::from(b"orig_a".as_slice()),
                 post_hash: mehh_ai::sha256_bytes(b"orig_a"),
+                permissions: None,
             },
         ],
     ));
@@ -758,6 +747,4 @@ async fn undo_transaction_handles_overlapping_move_create_and_chained_moves() {
     assert_eq!(std::fs::read(&a).unwrap(), b"orig_a");
     assert_eq!(std::fs::read(&b).unwrap(), b"orig_b");
     assert!(!c.exists(), "chained move destination c.rs must be removed");
-
-    let _ = std::fs::remove_dir_all(&temp_dir);
 }

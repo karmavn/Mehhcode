@@ -126,20 +126,6 @@ pub fn format_osc52(text: &str) -> Option<String> {
     Some(format!("\x1b]52;c;{encoded}\x07"))
 }
 
-/// Emits an OSC 52 clipboard escape sequence to stdout (for non-TUI synchronous callers).
-pub fn emit_osc52(text: &str) -> bool {
-    use std::io::IsTerminal;
-    if !std::io::stdout().is_terminal() {
-        return false;
-    }
-    let Some(seq) = format_osc52(text) else {
-        return false;
-    };
-    use std::io::Write;
-    let mut stdout = std::io::stdout();
-    stdout.write_all(seq.as_bytes()).is_ok() && stdout.flush().is_ok()
-}
-
 fn copy_to_platform_clipboard(text: &str) -> Result<()> {
     if cfg!(target_os = "windows") {
         let mut utf16_bytes = vec![0xFF, 0xFE];
@@ -189,21 +175,6 @@ where
     }
 }
 
-/// Copies `text` to the system clipboard using platform tools with OSC 52 fallback.
-pub fn copy_to_clipboard(text: &str) -> Result<()> {
-    let err = match copy_to_platform_clipboard(text) {
-        Ok(()) => return Ok(()),
-        Err(err) => err,
-    };
-
-    if !emit_osc52(text) {
-        return Err(err).context(
-            "Platform clipboard write failed and OSC 52 fallback unavailable (stdout is not a terminal or payload too large)",
-        );
-    }
-    Ok(())
-}
-
 /// Non-blocking async clipboard copy for Tokio/TUI callers.
 /// Never writes directly to `std::io::stdout()` from the blocking thread; returns
 /// [`ClipboardCopyOutcome::Osc52`] when platform tools fail so the TUI writes it safely
@@ -250,11 +221,6 @@ mod tests {
         );
         let err = copy_with_osc52_fallback(&huge, |_| anyhow::bail!("no display")).unwrap_err();
         assert!(err.to_string().contains("OSC 52"));
-    }
-
-    #[test]
-    fn test_copy_to_clipboard_does_not_panic() {
-        let _ = copy_to_clipboard("test clipboard text");
     }
 
     #[test]

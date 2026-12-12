@@ -1,6 +1,10 @@
+use std::borrow::Cow;
 use std::fmt::Write as _;
 
-use crate::ansi::{ansi_code_len, slice_by_column, visible_width};
+use crate::ansi::{
+    ansi_code_len, process_ansi_in_str, slice_by_column_with_width, truncate_to_width,
+    visible_width, AnsiCodeTracker,
+};
 use unicode_segmentation::UnicodeSegmentation;
 
 pub const CURSOR_MARKER: &str = "\x1b_mehh:c\x07";
@@ -29,27 +33,28 @@ pub struct CrosstermTerminal {
 impl CrosstermTerminal {
     pub fn new() -> std::io::Result<Self> {
         crossterm::terminal::enable_raw_mode()?;
+        let term = Self {
+            raw_mode_enabled: true,
+        };
         // crossterm 0.28 reads Win32 ReadConsoleInput on Windows and never emits Event::Paste;
         // sending ?2004h causes Windows terminal modifier interference (crossterm #962),
         // so Windows relies on PasteBurst coalescing instead.
         #[cfg(not(windows))]
-        let _ = crossterm::execute!(
+        crossterm::execute!(
             std::io::stdout(),
             crossterm::terminal::EnterAlternateScreen,
             crossterm::cursor::Hide,
             crossterm::event::EnableBracketedPaste,
             crossterm::event::EnableMouseCapture
-        );
+        )?;
         #[cfg(windows)]
-        let _ = crossterm::execute!(
+        crossterm::execute!(
             std::io::stdout(),
             crossterm::terminal::EnterAlternateScreen,
             crossterm::cursor::Hide,
             crossterm::event::EnableMouseCapture
-        );
-        Ok(Self {
-            raw_mode_enabled: true,
-        })
+        )?;
+        Ok(term)
     }
 }
 
@@ -133,15 +138,6 @@ impl Terminal for MockTerminal {
     }
 }
 
-/// Layout options for compositing overlays (such as autocomplete popups).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct OverlayOptions {
-    pub col: usize,
-    pub row: usize,
-    pub width: usize,
-    pub max_height: Option<usize>,
-}
-
 /// Composite an overlay line onto a base line at column `col`, preserving styling.
 pub fn composite_tui_line(
     base_line: &str,
@@ -151,25 +147,26 @@ pub fn composite_tui_line(
 ) -> String {
     let overlay_width = visible_width(overlay_line);
     let start_col = col.min(total_width);
-    let after_start = (start_col + overlay_width).min(total_width);
+    let after_start = start_col.saturating_add(overlay_width).min(total_width);
 
-    let before = slice_by_column(base_line, 0, start_col);
-    let before_w = visible_width(&before);
+    let (before, before_w) = slice_by_column_with_width(base_line, 0, start_col);
     let before_pad = start_col.saturating_sub(before_w);
 
-    let overlay_slice = if start_col + overlay_width > total_width {
-        slice_by_column(overlay_line, 0, total_width.saturating_sub(start_col))
-    } else {
-        overlay_line.to_string()
-    };
-    let overlay_w = visible_width(&overlay_slice);
+    let (overlay_slice, overlay_w): (Cow<'_, str>, usize) =
+        if start_col.saturating_add(overlay_width) > total_width {
+            let (s, w) =
+                slice_by_column_with_width(overlay_line, 0, total_width.saturating_sub(start_col));
+            (Cow::Owned(s), w)
+        } else {
+            (Cow::Borrowed(overlay_line), overlay_width)
+        };
     let overlay_pad = total_width
         .saturating_sub(start_col)
         .min(overlay_width)
         .saturating_sub(overlay_w);
 
     let after = if after_start < total_width {
-        slice_by_column(base_line, after_start, total_width)
+        slice_by_column_with_width(base_line, after_start, total_width).0
     } else {
         String::new()
     };
@@ -185,12 +182,75 @@ pub fn composite_tui_line(
     res.push_str("\x1b[0m");
     res.push_str(&after);
 
-    let current_w = visible_width(&res);
-    if current_w > total_width {
-        slice_by_column(&res, 0, total_width)
-    } else {
-        res
+    res
+}
+
+fn find_last_visible_grapheme(prefix: &str) -> Option<(usize, usize, bool)> {
+    let bytes = prefix.as_bytes();
+    let mut tracker = AnsiCodeTracker::default();
+    let mut i = 0;
+    let mut last: Option<(usize, usize, bool)> = None;
+    while i < bytes.len() {
+        if bytes[i] == 0x1b {
+            let len = ansi_code_len(prefix, i);
+            if len > 0 {
+                tracker.process(&prefix[i..i + len]);
+                i += len;
+                continue;
+            }
+        }
+        let mut chunk_end = i;
+        while chunk_end < bytes.len() {
+            if bytes[chunk_end] == 0x1b && ansi_code_len(prefix, chunk_end) > 0 {
+                break;
+            }
+            chunk_end += 1;
+        }
+        for (rel_s, g) in prefix[i..chunk_end].grapheme_indices(true) {
+            if visible_width(g) > 0 {
+                last = Some((i + rel_s, i + rel_s + g.len(), tracker.inverse));
+            }
+        }
+        i = chunk_end;
     }
+    last
+}
+
+fn byte_pos_for_col(line: &str, target_col: usize) -> usize {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    let mut col = 0;
+    while i < bytes.len() {
+        if col >= target_col {
+            return i;
+        }
+        if bytes[i] == 0x1b {
+            let len = ansi_code_len(line, i);
+            if len > 0 {
+                i += len;
+                continue;
+            }
+        }
+        let mut chunk_end = i;
+        while chunk_end < bytes.len() {
+            if bytes[chunk_end] == 0x1b && ansi_code_len(line, chunk_end) > 0 {
+                break;
+            }
+            chunk_end += 1;
+        }
+        for (rel_s, g) in line[i..chunk_end].grapheme_indices(true) {
+            let w = visible_width(g);
+            if w > 0 && col + w > target_col {
+                return i + rel_s;
+            }
+            col += w;
+            if col >= target_col {
+                return i + rel_s + g.len();
+            }
+        }
+        i = chunk_end;
+    }
+    line.len()
 }
 
 /// Differential terminal renderer.
@@ -200,6 +260,7 @@ pub struct TuiRenderer {
     pub previous_width: usize,
     pub previous_height: usize,
     frame_buf: String,
+    initialized: bool,
     hardware_cursor_visible: bool,
     previous_cursor_pos: Option<(usize, usize)>,
 }
@@ -211,6 +272,7 @@ impl TuiRenderer {
             previous_width: 0,
             previous_height: 0,
             frame_buf: String::new(),
+            initialized: false,
             hardware_cursor_visible: false,
             previous_cursor_pos: None,
         }
@@ -220,6 +282,7 @@ impl TuiRenderer {
         self.previous_lines.clear();
         self.previous_width = 0;
         self.previous_height = 0;
+        self.initialized = false;
         self.hardware_cursor_visible = false;
         self.previous_cursor_pos = None;
     }
@@ -233,20 +296,50 @@ impl TuiRenderer {
         let (cols, rows) = terminal.size();
         let width = cols as usize;
         let height = rows as usize;
+        if width == 0 || height == 0 {
+            return Ok(());
+        }
         lines.truncate(height);
         let width_changed = self.previous_width != 0 && self.previous_width != width;
         let height_changed = self.previous_height != 0 && self.previous_height != height;
 
-        // Extract CURSOR_MARKER position
+        // Extract first CURSOR_MARKER position and strip ALL CURSOR_MARKER occurrences across all lines.
         let mut cursor_pos: Option<(usize, usize)> = None;
         let mut cursor_byte: Option<(usize, usize)> = None;
         for (row_idx, line) in lines.iter_mut().enumerate() {
-            if let Some(pos) = line.find(CURSOR_MARKER) {
-                let col = visible_width(&line[..pos]);
-                cursor_pos = Some((row_idx, col));
-                cursor_byte = Some((row_idx, pos));
+            while let Some(pos) = line.find(CURSOR_MARKER) {
+                if cursor_pos.is_none() {
+                    let col = visible_width(&line[..pos]);
+                    cursor_pos = Some((row_idx, col));
+                    cursor_byte = Some((row_idx, pos));
+                }
                 line.replace_range(pos..pos + CURSOR_MARKER.len(), "");
-                break;
+            }
+        }
+
+        // Clamp every line to terminal width to prevent soft-wrap desync.
+        let can_skip_unchanged = self.initialized && !width_changed;
+        let cursor_row = cursor_byte.map(|(r, _)| r);
+        for (row_idx, line) in lines.iter_mut().enumerate() {
+            if can_skip_unchanged
+                && cursor_row != Some(row_idx)
+                && self
+                    .previous_lines
+                    .get(row_idx)
+                    .map(String::as_str)
+                    == Some(line.as_str())
+            {
+                continue;
+            }
+            if visible_width(line) > width {
+                *line = truncate_to_width(line, width, "", false);
+                if let Some((c_row, c_col)) = cursor_pos {
+                    if c_row == row_idx {
+                        let clamped_col = c_col.min(width);
+                        cursor_pos = Some((row_idx, clamped_col));
+                        cursor_byte = Some((row_idx, byte_pos_for_col(line, clamped_col)));
+                    }
+                }
             }
         }
 
@@ -267,29 +360,41 @@ impl TuiRenderer {
                     let style = &line[byte_pos..style_end];
                     let rest = &line[style_end..];
                     let grapheme = rest.graphemes(true).next().unwrap_or("");
-                    if grapheme.is_empty() && width > 0 && visible_width(line) >= width {
+                    if grapheme.is_empty() && visible_width(line) >= width {
                         // Line is already full-width with cursor at EOL: invert the last visible grapheme
                         // instead of appending an extra space that would overflow `width`.
-                        if let Some((last_idx, last_g)) = line[..byte_pos].grapheme_indices(true).next_back() {
-                            if ansi_code_len(line, last_idx) == 0 && !last_g.is_empty() {
-                                let mut rebuilt = String::with_capacity(line.len() + 12);
-                                rebuilt.push_str(&line[..last_idx]);
-                                rebuilt.push_str("\x1b[7m");
-                                rebuilt.push_str(last_g);
-                                rebuilt.push_str("\x1b[27m");
-                                rebuilt.push_str(&line[last_idx + last_g.len()..]);
-                                *line = rebuilt;
-                            }
+                        if let Some((last_idx, last_end, is_inverse)) =
+                            find_last_visible_grapheme(&line[..byte_pos])
+                        {
+                            let (on_inv, off_inv) = if is_inverse {
+                                ("\x1b[27m", "\x1b[7m")
+                            } else {
+                                ("\x1b[7m", "\x1b[27m")
+                            };
+                            let mut rebuilt = String::with_capacity(line.len() + 12);
+                            rebuilt.push_str(&line[..last_idx]);
+                            rebuilt.push_str(on_inv);
+                            rebuilt.push_str(&line[last_idx..last_end]);
+                            rebuilt.push_str(off_inv);
+                            rebuilt.push_str(&line[last_end..]);
+                            *line = rebuilt;
                         }
                     } else {
+                        let mut tracker = AnsiCodeTracker::default();
+                        process_ansi_in_str(&line[..style_end], &mut tracker);
+                        let (on_inv, off_inv) = if tracker.inverse {
+                            ("\x1b[27m", "\x1b[7m")
+                        } else {
+                            ("\x1b[7m", "\x1b[27m")
+                        };
                         let after = &rest[grapheme.len()..];
                         let cursor_char = if grapheme.is_empty() { " " } else { grapheme };
                         let mut rebuilt = String::with_capacity(line.len() + 12);
                         rebuilt.push_str(&line[..byte_pos]);
                         rebuilt.push_str(style);
-                        rebuilt.push_str("\x1b[7m");
+                        rebuilt.push_str(on_inv);
                         rebuilt.push_str(cursor_char);
-                        rebuilt.push_str("\x1b[27m");
+                        rebuilt.push_str(off_inv);
                         rebuilt.push_str(after);
                         *line = rebuilt;
                     }
@@ -297,7 +402,7 @@ impl TuiRenderer {
             }
         }
 
-        let is_first = self.previous_lines.is_empty();
+        let is_first = !self.initialized;
         let full_redraw = is_first || width_changed || height_changed;
         let has_shrunk = self.previous_lines.len() > lines.len();
 
@@ -308,21 +413,24 @@ impl TuiRenderer {
         } else {
             512
         };
-        if out.capacity() < needed {
-            out.reserve(needed - out.capacity());
-        }
+        out.reserve(needed);
         out.push_str("\x1b[?2026h"); // Synchronized output begin
+        let mut hid_cursor_during_frame = false;
         let mut wrote_diff = full_redraw || has_shrunk;
 
         if full_redraw {
+            if self.hardware_cursor_visible {
+                out.push_str("\x1b[?25l");
+                hid_cursor_during_frame = true;
+            }
             out.push_str("\x1b[H\r");
             for (i, line) in lines.iter().enumerate() {
+                if i > 0 {
+                    let _ = write!(out, "\x1b[{};1H", i + 1);
+                }
                 out.push_str("\x1b[0m\x1b[2K");
                 out.push_str(line);
                 out.push_str("\x1b[0m");
-                if i + 1 < lines.len() {
-                    out.push_str("\r\n");
-                }
             }
             if lines.len() < rows as usize {
                 let _ = write!(out, "\x1b[0m\x1b[{};1H\x1b[J", lines.len() + 1);
@@ -334,12 +442,22 @@ impl TuiRenderer {
                 let new_l = lines.get(i).map(|s| s.as_str()).unwrap_or("");
                 if old_l != new_l {
                     if let Some(line) = lines.get(i) {
-                        let _ = write!(out, "\x1b[0m\x1b[{};1H\x1b[2K{line}\x1b[0m", i + 1);
+                        if self.hardware_cursor_visible && !hid_cursor_during_frame {
+                            out.push_str("\x1b[?25l");
+                            hid_cursor_during_frame = true;
+                        }
+                        let _ = write!(out, "\x1b[0m\x1b[{};1H\x1b[2K", i + 1);
+                        out.push_str(line);
+                        out.push_str("\x1b[0m");
                         wrote_diff = true;
                     }
                 }
             }
             if has_shrunk && lines.len() < rows as usize {
+                if self.hardware_cursor_visible && !hid_cursor_during_frame {
+                    out.push_str("\x1b[?25l");
+                    hid_cursor_during_frame = true;
+                }
                 let _ = write!(out, "\x1b[0m\x1b[{};1H\x1b[J", lines.len() + 1);
             }
         }
@@ -357,6 +475,7 @@ impl TuiRenderer {
                 next_cursor_pos = Some((target_row, target_col));
                 if full_redraw
                     || wrote_diff
+                    || hid_cursor_during_frame
                     || !self.hardware_cursor_visible
                     || self.previous_cursor_pos != next_cursor_pos
                 {
@@ -367,7 +486,9 @@ impl TuiRenderer {
             } else {
                 next_cursor_pos = None;
                 if self.hardware_cursor_visible {
-                    out.push_str("\x1b[?25l");
+                    if !hid_cursor_during_frame {
+                        out.push_str("\x1b[?25l");
+                    }
                     next_cursor_visible = false;
                     wrote_diff = true;
                 }
@@ -375,7 +496,9 @@ impl TuiRenderer {
         } else {
             next_cursor_pos = None;
             if self.hardware_cursor_visible {
-                out.push_str("\x1b[?25l");
+                if !hid_cursor_during_frame {
+                    out.push_str("\x1b[?25l");
+                }
                 next_cursor_visible = false;
                 wrote_diff = true;
             }
@@ -386,6 +509,7 @@ impl TuiRenderer {
             self.previous_lines = lines;
             self.previous_width = width;
             self.previous_height = height;
+            self.initialized = true;
             self.hardware_cursor_visible = next_cursor_visible;
             self.previous_cursor_pos = next_cursor_pos;
             return Ok(());
@@ -400,6 +524,7 @@ impl TuiRenderer {
         self.previous_lines = lines;
         self.previous_width = width;
         self.previous_height = height;
+        self.initialized = true;
         self.hardware_cursor_visible = next_cursor_visible;
         self.previous_cursor_pos = next_cursor_pos;
 
@@ -679,6 +804,78 @@ mod tests {
             "identical hardware-cursor frame must skip redundant I/O: {:?}",
             term.full_output()
         );
+    }
+
+    #[test]
+    fn fake_eol_cursor_preserves_trailing_ansi_and_handles_inverse_text() {
+        let mut term = MockTerminal::new(5, 2);
+        let mut renderer = TuiRenderer::new();
+        let line = format!("\x1b[32m12345\x1b[0m{CURSOR_MARKER}");
+        renderer.render_frame(&mut term, vec![line], false).unwrap();
+        let out = term.full_output();
+        assert!(
+            out.contains("\x1b[32m1234\x1b[7m5\x1b[27m\x1b[0m"),
+            "fake EOL cursor corrupted trailing ANSI sequence: {out:?}"
+        );
+
+        let mut term2 = MockTerminal::new(10, 2);
+        let mut renderer2 = TuiRenderer::new();
+        renderer2
+            .render_frame(&mut term2, vec![format!("\x1b[7mh{CURSOR_MARKER}i\x1b[0m")], false)
+            .unwrap();
+        let out2 = term2.full_output();
+        assert!(
+            out2.contains("\x1b[7mh\x1b[27mi\x1b[7m\x1b[0m"),
+            "fake cursor on inverse text must toggle off then back on: {out2:?}"
+        );
+    }
+
+    #[test]
+    fn strips_all_cursor_markers_clamps_width_skips_zero_size_and_hides_hw_cursor_during_diff() {
+        let mut term = MockTerminal::new(6, 3);
+        let mut renderer = TuiRenderer::new();
+        renderer
+            .render_frame(
+                &mut term,
+                vec![
+                    format!("1234567890{CURSOR_MARKER}"),
+                    format!("ab{CURSOR_MARKER}cd{CURSOR_MARKER}"),
+                ],
+                true,
+            )
+            .unwrap();
+        let out1 = term.full_output();
+        assert!(!out1.contains(CURSOR_MARKER), "extra CURSOR_MARKER leaked: {out1:?}");
+        assert!(
+            renderer.previous_lines.iter().all(|l| visible_width(l) <= 6),
+            "line overflowed terminal width: {:?}",
+            renderer.previous_lines
+        );
+
+        // Zero-sized terminal must be a no-op without wiping previous_lines
+        term.cols = 0;
+        term.rows = 0;
+        term.clear_output();
+        renderer.render_frame(&mut term, vec!["ignored".into()], true).unwrap();
+        assert!(term.output.is_empty());
+        assert_eq!(renderer.previous_lines.len(), 2);
+
+        // Differential frame when hardware cursor is visible must hide ?25l before writing diff, then show ?25h
+        term.cols = 6;
+        term.rows = 3;
+        term.clear_output();
+        renderer
+            .render_frame(
+                &mut term,
+                vec!["123456".to_string(), format!("xy{CURSOR_MARKER}")],
+                true,
+            )
+            .unwrap();
+        let diff_out = term.full_output();
+        let hide_pos = diff_out.find("\x1b[?25l").expect("must hide cursor before diff");
+        let row_pos = diff_out.find("\x1b[2;1H").expect("diff row write expected");
+        let show_pos = diff_out.rfind("\x1b[?25h").expect("must re-show cursor after diff");
+        assert!(hide_pos < row_pos && row_pos < show_pos, "{diff_out:?}");
     }
 }
 

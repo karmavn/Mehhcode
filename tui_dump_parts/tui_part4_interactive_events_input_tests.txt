@@ -1,0 +1,3874 @@
+# DUMP PART 4/4: INTERACTIVE TUI EVENTS, INPUT ROUTING & HEADLESS E2E TESTS
+# Files: 3 | Source Lines: 3851 | Encoding: UTF-8 (no BOM) | Verbatim (unmodified)
+
+## TABLE OF CONTENTS
+   1. crates/mehh-coding-agent/src/interactive/events/mod.rs (1748 lines)
+   2. crates/mehh-coding-agent/src/interactive/events/input.rs (1381 lines)
+   3. crates/mehh-coding-agent/tests/test_tui_headless_e2e.rs (722 lines)
+
+================================================================================
+FILE: crates/mehh-coding-agent/src/interactive/events/mod.rs (1748 lines)
+================================================================================
+
+use super::*;
+
+mod input;
+mod signals;
+mod tasks;
+
+pub use signals::apply_agent_event;
+pub(crate) use signals::AgentSignal;
+#[cfg(test)]
+pub(crate) use signals::{
+    ManualCompactedPayload, ModelsDiscoveredPayload, OverflowCompactedPayload, ReadyForTurnPayload,
+};
+pub(super) use signals::{
+    apply_signal_outcome, drain_agent_signals_report_async, extract_tool_error_preview_and_hint,
+    format_tool_args_summary, handle_agent_signal_async, preprocess_prep_signal, SignalOutcome,
+};
+#[cfg(test)]
+pub(super) use signals::{apply_agent_signal, drain_agent_signals, drain_agent_signals_async};
+
+#[cfg(test)]
+pub(super) use tasks::expand_prompt_with_files;
+pub(super) use tasks::{expand_prompt_with_files_async, trigger_model_refresh};
+#[cfg(test)]
+pub(in crate::interactive) use tasks::{
+    cycle_active_setting_and_refresh, finish_mcp_auth_signal, finish_mcp_reconnect_panicked_signal,
+    finish_mcp_reconnect_signal, finish_mcp_sandbox_reconnect_panicked_signal,
+    finish_mcp_sandbox_reconnect_signal, spawn_mcp_reconnect, spawn_mcp_resources,
+    spawn_pending_mcp_reconnect, start_tree_navigation, start_turn,
+    trigger_providers_model_refresh_with_registry,
+};
+#[cfg(not(test))]
+pub(super) use tasks::trigger_providers_model_refresh_with_registry;
+#[cfg(not(test))]
+use tasks::{
+    finish_mcp_auth_signal, finish_mcp_reconnect_panicked_signal, finish_mcp_reconnect_signal,
+    finish_mcp_sandbox_reconnect_panicked_signal, finish_mcp_sandbox_reconnect_signal,
+    spawn_mcp_reconnect, spawn_mcp_resources, spawn_pending_mcp_reconnect, start_tree_navigation,
+};
+use tasks::{spawn_mcp_auth, spawn_oauth_login, start_manual_compaction, start_turn_preparation};
+
+pub(super) use input::{
+    handle_interactive_paste_with_tx, handle_mouse_event_with_mcp,
+    handle_non_approval_selector_key_with_mcp, handle_tool_approval_key, is_login_slash_command,
+    is_undo_slash_command, queue_busy_submission, scrub_sensitive_submission,
+};
+#[cfg(test)]
+pub(super) use input::{
+    APPROVAL_MIN_DISPLAY_MS, handle_connect_input_paste, handle_interactive_paste,
+    handle_mouse_event, handle_mouse_event_inner, handle_non_approval_selector_key,
+};
+
+pub(in crate::interactive) fn restore_pending_editor_text(
+    state: &mut InteractiveState,
+    editor: &mut Editor,
+) -> bool {
+    if let Some(orig) = state.pending_restore_editor_text.take() {
+        if editor.is_empty() {
+            editor.set_text(&orig);
+            return true;
+        }
+    }
+    false
+}
+
+fn render_and_mark_approval(
+    state: &mut InteractiveState,
+    editor: &mut Editor,
+    last_editor_theme_gen: &mut u64,
+    session: &AgentSession,
+    terminal: &mut dyn Terminal,
+    renderer: &mut TuiRenderer,
+) {
+    let _ = restore_pending_editor_text(state, editor);
+    sync_editor_theme(editor, state, last_editor_theme_gen);
+    state.prune_stale_tool_approval();
+    let _ = flush_pending_terminal_sequences(state, terminal);
+    render_now(state, editor, session, terminal, renderer);
+    if state.selector.is_none()
+        && state.scroll_offset > 0
+        && state.last_max_scroll.load(Ordering::Relaxed) == 0
+    {
+        reset_scroll_to_bottom(state);
+    }
+    if state.has_tool_approval() && state.approval_first_rendered_at.is_none() {
+        state.approval_first_rendered_at = Some(std::time::Instant::now());
+    }
+}
+
+fn sync_editor_theme(editor: &mut Editor, state: &InteractiveState, last_gen: &mut u64) {
+    if *last_gen != state.theme_generation {
+        editor.theme = state.theme.clone();
+        *last_gen = state.theme_generation;
+    }
+}
+
+pub(super) fn provider_supports_ambient_auth(provider: &str) -> bool {
+    matches!(
+        provider.trim().to_ascii_lowercase().as_str(),
+        "amazon-bedrock" | "bedrock" | "google-vertex"
+    )
+}
+
+fn restore_terminal_best_effort() {
+    #[cfg(not(windows))]
+    let _ = crossterm::execute!(
+        std::io::stdout(),
+        crossterm::event::DisableMouseCapture,
+        crossterm::event::DisableBracketedPaste,
+        crossterm::cursor::Show,
+        crossterm::terminal::LeaveAlternateScreen
+    );
+    #[cfg(windows)]
+    let _ = crossterm::execute!(
+        std::io::stdout(),
+        crossterm::event::DisableMouseCapture,
+        crossterm::cursor::Show,
+        crossterm::terminal::LeaveAlternateScreen
+    );
+    let _ = crossterm::terminal::disable_raw_mode();
+}
+
+static ACTIVE_INTERACTIVE_TERMINALS: AtomicUsize = AtomicUsize::new(0);
+static PANIC_HOOK_ONCE: std::sync::Once = std::sync::Once::new();
+
+pub(super) fn should_restore_terminal_on_panic_active() -> bool {
+    ACTIVE_INTERACTIVE_TERMINALS.load(Ordering::Acquire) > 0
+}
+
+pub(in crate::interactive) fn reset_scroll_to_bottom(state: &mut InteractiveState) {
+    state.scroll_offset = 0;
+    state.scroll_anchor.store(0, Ordering::Relaxed);
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::interactive) enum BusySubmitOutcome {
+    NotBusy,
+    Queued,
+    Rejected,
+}
+
+pub(in crate::interactive) async fn handle_busy_submit_or_notice(
+    trimmed: &str,
+    force_follow_up: bool,
+    turn_running: bool,
+    background_busy: bool,
+    session: &AgentSession,
+    state: &mut InteractiveState,
+) -> BusySubmitOutcome {
+    if turn_running {
+        return if queue_busy_submission(trimmed, force_follow_up, session, state).await {
+            BusySubmitOutcome::Queued
+        } else {
+            BusySubmitOutcome::Rejected
+        };
+    }
+    if background_busy {
+        state.items.push(TranscriptItem::System(
+            "Wait for the current background operation to finish before submitting.".to_string(),
+        ));
+        return BusySubmitOutcome::Rejected;
+    }
+    BusySubmitOutcome::NotBusy
+}
+
+fn apply_running_transition(
+    running_opt: Option<bool>,
+    turn_running: &mut bool,
+    background_busy: &mut bool,
+) {
+    if let Some(running) = running_opt {
+        *turn_running = running;
+        if !running {
+            *background_busy = false;
+        }
+    }
+}
+
+pub(super) struct ScopedPanicHook {
+    registered_terminal: bool,
+    #[cfg(test)]
+    restore: Option<Box<dyn FnOnce() + Send>>,
+}
+
+impl ScopedPanicHook {
+    fn install() -> Self {
+        PANIC_HOOK_ONCE.call_once(|| {
+            let prev = std::panic::take_hook();
+            std::panic::set_hook(Box::new(move |info| {
+                if should_restore_terminal_on_panic_active() {
+                    restore_terminal_best_effort();
+                }
+                prev(info);
+            }));
+        });
+        ACTIVE_INTERACTIVE_TERMINALS.fetch_add(1, Ordering::AcqRel);
+        Self {
+            registered_terminal: true,
+            #[cfg(test)]
+            restore: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_restore<F: FnOnce() + Send + 'static>(restore: F) -> Self {
+        Self {
+            registered_terminal: false,
+            restore: Some(Box::new(restore)),
+        }
+    }
+}
+
+impl Drop for ScopedPanicHook {
+    fn drop(&mut self) {
+        if self.registered_terminal {
+            ACTIVE_INTERACTIVE_TERMINALS.fetch_sub(1, Ordering::AcqRel);
+        }
+        #[cfg(test)]
+        if !std::thread::panicking() {
+            if let Some(restore) = self.restore.take() {
+                restore();
+            }
+        }
+    }
+}
+
+struct InputReaderGuard {
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    rx: Option<tokio::sync::mpsc::Receiver<crossterm::event::Event>>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl InputReaderGuard {
+    fn rx_mut(&mut self) -> Option<&mut tokio::sync::mpsc::Receiver<crossterm::event::Event>> {
+        self.rx.as_mut()
+    }
+}
+
+impl Drop for InputReaderGuard {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        self.rx.take();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+struct TaskAbortGuard {
+    handles: Vec<tokio::task::AbortHandle>,
+}
+
+impl TaskAbortGuard {
+    fn new() -> Self {
+        Self {
+            handles: Vec::new(),
+        }
+    }
+
+    fn has_pending(&self) -> bool {
+        self.handles.iter().any(|h| !h.is_finished())
+    }
+
+    fn push(&mut self, handle: tokio::task::AbortHandle) {
+        self.handles.retain(|h| !h.is_finished());
+        self.handles.push(handle);
+    }
+
+    fn abort_all(&mut self) {
+        for handle in self.handles.drain(..) {
+            handle.abort();
+        }
+    }
+}
+
+impl Drop for TaskAbortGuard {
+    fn drop(&mut self) {
+        self.abort_all();
+    }
+}
+
+pub(super) fn apply_mcp_refresh_report(
+    report: crate::mcp_manager::McpRefreshReport,
+    tools: Vec<Arc<dyn AgentTool>>,
+    session: &mut AgentSession,
+    state: &mut InteractiveState,
+    codemode_enabled: bool,
+) {
+    if report.changed {
+        sync_mcp_tools(session, tools, codemode_enabled);
+        state.items.push(TranscriptItem::System(
+            "MCP tools updated via tools/list_changed.".to_string(),
+        ));
+    }
+    for err in report.errors {
+        state.items.push(TranscriptItem::System(format!(
+            "Warning: MCP tool refresh failed: {err}"
+        )));
+    }
+}
+
+pub(super) fn should_handle_transcript_scroll(editor: &Editor, key_str: &str) -> bool {
+    !(editor.autocomplete.is_some() && matches!(key_str, "pageup" | "pagedown"))
+}
+
+#[cfg(test)]
+pub(super) fn sync_autocomplete_on_editor_none(
+    editor: &mut Editor,
+    key_str: &str,
+    session: &AgentSession,
+    state: &InteractiveState,
+) {
+    if editor.autocomplete.is_some()
+        && !matches!(key_str, "up" | "down" | "pageup" | "pagedown")
+    {
+        let current_text = editor.text();
+        update_autocomplete_with_context(
+            editor,
+            &current_text,
+            &session.cwd,
+            Some(session),
+            session
+                .settings
+                .theme
+                .as_deref()
+                .or(Some(state.theme.name.as_str())),
+        );
+    }
+}
+
+pub(super) fn sync_autocomplete_on_editor_none_with_tx(
+    editor: &mut Editor,
+    key_str: &str,
+    session: &AgentSession,
+    state: &mut InteractiveState,
+    agent_tx: Option<&tokio::sync::mpsc::UnboundedSender<AgentSignal>>,
+) {
+    if editor.autocomplete.is_some()
+        && !matches!(key_str, "up" | "down" | "pageup" | "pagedown")
+    {
+        update_autocomplete_for_state(editor, session, state, agent_tx);
+    }
+}
+
+/// Runs the full interactive TUI mode loop.
+pub async fn run_interactive_mode(
+    session: &mut AgentSession,
+    mcp_summaries: &[McpConnectionSummary],
+    mcp_manager: Option<&mut McpManager>,
+    codemode_enabled: bool,
+) -> anyhow::Result<()> {
+    run_interactive_mode_with_registry(
+        session,
+        mcp_summaries,
+        mcp_manager,
+        codemode_enabled,
+        None,
+    )
+    .await
+}
+
+/// Runs interactive TUI mode, reusing a preloaded `ModelRegistry` from CLI startup when available.
+pub async fn run_interactive_mode_with_registry(
+    session: &mut AgentSession,
+    mcp_summaries: &[McpConnectionSummary],
+    mut mcp_manager: Option<&mut McpManager>,
+    codemode_enabled: bool,
+    startup_registry: Option<crate::models_config::ModelRegistry>,
+) -> anyhow::Result<()> {
+    let _panic_hook = ScopedPanicHook::install();
+    let mut terminal = CrosstermTerminal::new()?;
+    // CrosstermTerminal hides the hardware cursor and enters the alternate screen.
+    let mut renderer = TuiRenderer::new();
+    let mut state = Box::new(InteractiveState::new(mcp_summaries.to_vec(), &session.settings));
+    super::state::sync_state_from_session(&mut state, session);
+    let mut editor = Editor::new()
+        .with_prefix("> ")
+        .with_placeholder("Type a message or /help...")
+        .with_theme(state.theme.clone());
+    let mut last_editor_theme_gen = state.theme_generation;
+    if state.auth_file.is_some() || state.models_file.is_some() {
+        session.set_config_paths(state.auth_file.clone(), state.models_file.clone());
+    }
+    let mut keybindings = state.keybindings.clone();
+
+    // Background input reader thread with cooperative stop flag so exiting
+    // interactive mode never leaks a permanently blocked read thread.
+    let (event_tx, event_rx) = tokio::sync::mpsc::channel::<crossterm::event::Event>(128);
+    let reader_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let reader_stop_bg = reader_stop.clone();
+    let reader_handle = std::thread::spawn(move || {
+        let mut paste_burst = PasteBurst::new();
+        let mut burst_out = Vec::with_capacity(8);
+        while !reader_stop_bg.load(Ordering::Relaxed) {
+            let now = std::time::Instant::now();
+            let poll_timeout = match paste_burst.next_flush_deadline() {
+                Some(deadline) => {
+                    if now >= deadline {
+                        burst_out.clear();
+                        paste_burst.flush_if_due_into(now, &mut burst_out);
+                        for emitted in burst_out.drain(..) {
+                            if event_tx.blocking_send(emitted).is_err() {
+                                return;
+                            }
+                        }
+                        paste_burst
+                            .next_flush_deadline()
+                            .map(|d| d.saturating_duration_since(now))
+                            .unwrap_or_else(|| Duration::from_millis(25))
+                            .min(Duration::from_millis(25))
+                    } else {
+                        deadline
+                            .saturating_duration_since(now)
+                            .min(Duration::from_millis(25))
+                    }
+                }
+                None => Duration::from_millis(25),
+            };
+            match crossterm::event::poll(poll_timeout) {
+                Ok(true) => match crossterm::event::read() {
+                    Ok(evt) => {
+                        burst_out.clear();
+                        paste_burst.on_event_into(evt, std::time::Instant::now(), &mut burst_out);
+                        for emitted in burst_out.drain(..) {
+                            if event_tx.blocking_send(emitted).is_err() {
+                                return;
+                            }
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                },
+                Ok(false) => {
+                    if paste_burst.next_flush_deadline().is_some() {
+                        burst_out.clear();
+                        paste_burst.flush_if_due_into(std::time::Instant::now(), &mut burst_out);
+                        for emitted in burst_out.drain(..) {
+                            if event_tx.blocking_send(emitted).is_err() {
+                                return;
+                            }
+                        }
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+    });
+    let mut reader_guard = InputReaderGuard {
+        stop: reader_stop,
+        rx: Some(event_rx),
+        handle: Some(reader_handle),
+    };
+    let mut background_tasks = TaskAbortGuard::new();
+
+    // Agent event channel. The extra sender keeps the channel open between turns.
+    let (agent_tx, mut agent_rx) = tokio::sync::mpsc::unbounded_channel::<AgentSignal>();
+    let _agent_keepalive = agent_tx.clone();
+
+    let approval_broker = Arc::new(
+        InteractiveApprovalBroker::new(agent_tx.clone())
+            .with_active_cancel(session.active_cancel_slot()),
+    );
+    session.set_approval_handler(Some(approval_broker));
+
+    let mut tick_interval = tokio::time::interval(Duration::from_millis(80));
+    tick_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut turn_running = false;
+    let mut background_busy = false;
+    let mut wheel_accelerator = WheelScrollAccelerator::default();
+    let mut deferred_event: Option<crossterm::event::Event> = None;
+
+    // Sync thinking and provider onboarding before the first frame
+    let startup_reg = match startup_registry {
+        Some(reg) => reg,
+        None => {
+            let (reg, warn) = load_interactive_registry(&state);
+            if let Some(w) = warn {
+                state.items.push(TranscriptItem::System(w));
+            }
+            reg
+        }
+    };
+    state.set_cached_custom_providers_from_registry(&startup_reg);
+    let (startup_connected, startup_auth_err) =
+        connected_providers_with_session(session, &state, &startup_reg);
+    state.connected_provider_count = startup_connected
+        .iter()
+        .filter(|p| !p.provider_id.eq_ignore_ascii_case("faux"))
+        .count();
+    session.sync_thinking_for_model(false);
+    if state.connected_provider_count == 0
+        && !session.model.provider.eq_ignore_ascii_case("faux")
+        && !provider_supports_ambient_auth(&session.model.provider)
+        && session.api_key.is_none()
+    {
+        super::commands::open_connect_provider_selector_with(
+            session,
+            &mut state,
+            &startup_reg,
+            &startup_connected,
+            startup_auth_err,
+        );
+    } else {
+        let now_ms = mehh_ai::now_ms();
+        let mut stale_providers: Vec<String> = Vec::new();
+        let mut push_if_stale = |prov: &str| {
+            let clean = prov.trim().to_ascii_lowercase();
+            if !clean.is_empty()
+                && startup_reg.provider_needs_discovery_refresh(&clean, now_ms)
+                && !stale_providers
+                    .iter()
+                    .any(|p| p.eq_ignore_ascii_case(&clean))
+            {
+                stale_providers.push(clean);
+            }
+        };
+        push_if_stale(&session.model.provider);
+        for cp in &startup_connected {
+            push_if_stale(&cp.provider_id);
+        }
+        if !stale_providers.is_empty() {
+            trigger_providers_model_refresh_with_registry(
+                stale_providers,
+                &startup_reg,
+                session,
+                &mut state,
+                false,
+                &agent_tx,
+            );
+            state.discovery_is_background_auto = state.discovery_status.is_some();
+        }
+    }
+
+    // Warm the @file autocomplete cache off the UI thread so first '@' keystroke hits RAM.
+    {
+        let warm_tx = agent_tx.clone();
+        crate::file_complete::spawn_warm_file_paths_cache(session.cwd.clone(), move || {
+            let _ = warm_tx.send(AgentSignal::FileCompletionWarmed);
+        });
+    }
+
+    // Render initial screen
+    render_and_mark_approval(
+        &mut state,
+        &mut editor,
+        &mut last_editor_theme_gen,
+        session,
+        &mut terminal,
+        &mut renderer,
+    );
+
+    'outer: loop {
+        sync_editor_theme(&mut editor, &state, &mut last_editor_theme_gen);
+        enum LoopInput {
+            Term(crossterm::event::Event),
+            Signal(AgentSignal),
+            Tick,
+        }
+
+        let input = if let Some(evt) = deferred_event.take() {
+            LoopInput::Term(evt)
+        } else {
+            let Some(event_rx) = reader_guard.rx_mut() else {
+                break 'outer;
+            };
+            let ticker_active = (!state.has_tool_approval()
+                && (turn_running || background_busy || state.is_busy))
+                || state.discovery_status.is_some();
+            tokio::select! {
+                evt = event_rx.recv() => {
+                    let Some(evt) = evt else { break 'outer; };
+                    LoopInput::Term(evt)
+                }
+                Some(sig) = agent_rx.recv() => LoopInput::Signal(sig),
+                _ = tick_interval.tick(), if ticker_active => LoopInput::Tick,
+            }
+        };
+
+        match input {
+            LoopInput::Term(evt) => {
+                match evt {
+                    Event::Resize(_new_cols, _new_rows) => {
+                        for _ in 0..32 {
+                            let next = match reader_guard.rx_mut() {
+                                Some(rx) => rx.try_recv(),
+                                None => break,
+                            };
+                            match next {
+                                Ok(Event::Resize(_, _)) => {}
+                                Ok(other) => {
+                                    deferred_event = Some(other);
+                                    break;
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        renderer.reset();
+                        render_and_mark_approval(
+                            &mut state,
+                            &mut editor,
+                            &mut last_editor_theme_gen,
+                            session,
+                            &mut terminal,
+                            &mut renderer,
+                        );
+                    }
+                    Event::Mouse(mouse) => {
+                        let (running_opt, drained_any) = drain_agent_signals_report_async(
+                            &mut agent_rx,
+                            session,
+                            &mut state,
+                            &agent_tx,
+                            mcp_manager.as_deref_mut(),
+                            codemode_enabled,
+                        )
+                        .await;
+                        for handle in state.pending_bg_handles.drain(..) {
+                            background_tasks.push(handle);
+                        }
+                        apply_running_transition(running_opt, &mut turn_running, &mut background_busy);
+                        let restored_draft = restore_pending_editor_text(&mut state, &mut editor);
+                        let mut warmed_ac = false;
+                        if std::mem::take(&mut state.file_completion_warmed)
+                            && state.selector.is_none()
+                            && !state.has_tool_approval()
+                        {
+                            update_autocomplete_for_state(
+                                &mut editor,
+                                session,
+                                &mut state,
+                                Some(&agent_tx),
+                            );
+                            warmed_ac = true;
+                        }
+                        if state.has_tool_approval() && state.approval_first_rendered_at.is_none() {
+                            render_and_mark_approval(
+                                &mut state,
+                                &mut editor,
+                                &mut last_editor_theme_gen,
+                                session,
+                                &mut terminal,
+                                &mut renderer,
+                            );
+                            continue 'outer;
+                        }
+                        let (mut dirty, spawned) = handle_mouse_event_with_mcp(
+                            mouse,
+                            session,
+                            &mut state,
+                            &mut editor,
+                            &mut wheel_accelerator,
+                            &keybindings,
+                            &agent_tx,
+                            mcp_manager.as_deref_mut(),
+                            codemode_enabled,
+                        )
+                        .await;
+                        keybindings = state.keybindings.clone();
+                        dirty |= drained_any || restored_draft || warmed_ac;
+                        if let Some(handle) = spawned {
+                            background_tasks.push(handle);
+                        }
+                        dirty |= drain_pending_mcp_reconnect(
+                            &mut state,
+                            mcp_manager.as_deref_mut(),
+                            session,
+                            codemode_enabled,
+                            &agent_tx,
+                            &mut background_tasks,
+                        )
+                        .await;
+                        if matches!(
+                            mouse.kind,
+                            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+                        ) {
+                            for _ in 0..32 {
+                                let next = match reader_guard.rx_mut() {
+                                    Some(rx) => rx.try_recv(),
+                                    None => break,
+                                };
+                                match next {
+                                    Ok(Event::Mouse(m2))
+                                        if matches!(
+                                            m2.kind,
+                                            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+                                        ) =>
+                                    {
+                                        let (d2, spawned2) = handle_mouse_event_with_mcp(
+                                            m2,
+                                            session,
+                                            &mut state,
+                                            &mut editor,
+                                            &mut wheel_accelerator,
+                                            &keybindings,
+                                            &agent_tx,
+                                            mcp_manager.as_deref_mut(),
+                                            codemode_enabled,
+                                        )
+                                        .await;
+                                        dirty |= d2;
+                                        if let Some(handle) = spawned2 {
+                                            background_tasks.push(handle);
+                                        }
+                                    }
+                                    Ok(other) => {
+                                        deferred_event = Some(other);
+                                        break;
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+                        }
+                        if dirty {
+                            render_and_mark_approval(
+                                &mut state,
+                                &mut editor,
+                                &mut last_editor_theme_gen,
+                                session,
+                                &mut terminal,
+                                &mut renderer,
+                            );
+                        }
+                    }
+                    Event::Paste(pasted) => {
+                        let (running_opt, drained_any) = drain_agent_signals_report_async(
+                            &mut agent_rx,
+                            session,
+                            &mut state,
+                            &agent_tx,
+                            mcp_manager.as_deref_mut(),
+                            codemode_enabled,
+                        )
+                        .await;
+                        for handle in state.pending_bg_handles.drain(..) {
+                            background_tasks.push(handle);
+                        }
+                        let reconnected = drain_pending_mcp_reconnect(
+                            &mut state,
+                            mcp_manager.as_deref_mut(),
+                            session,
+                            codemode_enabled,
+                            &agent_tx,
+                            &mut background_tasks,
+                        )
+                        .await;
+                        apply_running_transition(running_opt, &mut turn_running, &mut background_busy);
+                        let restored_draft = restore_pending_editor_text(&mut state, &mut editor);
+                        if std::mem::take(&mut state.file_completion_warmed)
+                            && state.selector.is_none()
+                            && !state.has_tool_approval()
+                        {
+                            update_autocomplete_for_state(
+                                &mut editor,
+                                session,
+                                &mut state,
+                                Some(&agent_tx),
+                            );
+                        }
+                        if state.has_tool_approval() && state.approval_first_rendered_at.is_none() {
+                            render_and_mark_approval(
+                                &mut state,
+                                &mut editor,
+                                &mut last_editor_theme_gen,
+                                session,
+                                &mut terminal,
+                                &mut renderer,
+                            );
+                            continue 'outer;
+                        }
+                        if handle_interactive_paste_with_tx(
+                            &pasted,
+                            session,
+                            &mut state,
+                            &mut editor,
+                            Some(&agent_tx),
+                        ) || drained_any
+                            || restored_draft
+                            || reconnected
+                        {
+                            render_and_mark_approval(
+                                &mut state,
+                                &mut editor,
+                                &mut last_editor_theme_gen,
+                                session,
+                                &mut terminal,
+                                &mut renderer,
+                            );
+                        }
+                    }
+                    Event::Key(key_event) => {
+                        // Apply agent signals that are already queued so a key press
+                        // cannot start a new turn before the previous one was persisted.
+                        let (running_opt, drained_any) = drain_agent_signals_report_async(
+                            &mut agent_rx,
+                            session,
+                            &mut state,
+                            &agent_tx,
+                            mcp_manager.as_deref_mut(),
+                            codemode_enabled,
+                        )
+                        .await;
+                        for handle in state.pending_bg_handles.drain(..) {
+                            background_tasks.push(handle);
+                        }
+                        let reconnected = drain_pending_mcp_reconnect(
+                            &mut state,
+                            mcp_manager.as_deref_mut(),
+                            session,
+                            codemode_enabled,
+                            &agent_tx,
+                            &mut background_tasks,
+                        )
+                        .await;
+                        apply_running_transition(running_opt, &mut turn_running, &mut background_busy);
+                        let restored_draft = restore_pending_editor_text(&mut state, &mut editor);
+                        let mut warmed_ac = false;
+                        if std::mem::take(&mut state.file_completion_warmed)
+                            && state.selector.is_none()
+                            && !state.has_tool_approval()
+                        {
+                            update_autocomplete_for_state(
+                                &mut editor,
+                                session,
+                                &mut state,
+                                Some(&agent_tx),
+                            );
+                            warmed_ac = true;
+                        }
+                        // Zero-frame approval guard: if a new approval request arrived during signal
+                        // drain (including back-to-back approvals), render it first and drop this keypress.
+                        if state.has_tool_approval() && state.approval_first_rendered_at.is_none() {
+                            render_and_mark_approval(
+                                &mut state,
+                                &mut editor,
+                                &mut last_editor_theme_gen,
+                                session,
+                                &mut terminal,
+                                &mut renderer,
+                            );
+                            continue 'outer;
+                        }
+                        let Some(key_str) = normalize_crossterm_key(key_event) else {
+                            if drained_any || restored_draft || reconnected || warmed_ac {
+                                render_and_mark_approval(
+                                    &mut state,
+                                    &mut editor,
+                                    &mut last_editor_theme_gen,
+                                    session,
+                                    &mut terminal,
+                                    &mut renderer,
+                                );
+                            }
+                            continue 'outer;
+                        };
+                        {
+                            // 1. Selector overlay handling
+                            if state.selector.is_some() {
+                                if state.selector.as_ref().map(|s| s.kind)
+                                    == Some(SelectorKind::ToolApproval)
+                                {
+                                    handle_tool_approval_key(
+                                        &key_str,
+                                        &keybindings,
+                                        session,
+                                        &mut state,
+                                    )
+                                    .await;
+                                    render_and_mark_approval(
+                                        &mut state,
+                                        &mut editor,
+                                        &mut last_editor_theme_gen,
+                                        session,
+                                        &mut terminal,
+                                        &mut renderer,
+                                    );
+                                    continue 'outer;
+                                }
+
+                                if let Some(handle) = handle_non_approval_selector_key_with_mcp(
+                                    &key_str,
+                                    &keybindings,
+                                    session,
+                                    &mut state,
+                                    &agent_tx,
+                                    mcp_manager.as_deref_mut(),
+                                    codemode_enabled,
+                                )
+                                .await
+                                {
+                                    background_tasks.push(handle);
+                                }
+                                keybindings = state.keybindings.clone();
+                                drain_pending_mcp_reconnect(
+                                    &mut state,
+                                    mcp_manager.as_deref_mut(),
+                                    session,
+                                    codemode_enabled,
+                                    &agent_tx,
+                                    &mut background_tasks,
+                                )
+                                .await;
+                                render_and_mark_approval(
+                                    &mut state,
+                                    &mut editor,
+                                    &mut last_editor_theme_gen,
+                                    session,
+                                    &mut terminal,
+                                    &mut renderer,
+                                );
+                                continue 'outer;
+                            }
+
+                            if keybindings.matches(&key_str, TuiAction::ToggleThinking) {
+                                state.thinking_expanded = !state.thinking_expanded;
+                                render_and_mark_approval(
+                                    &mut state,
+                                    &mut editor,
+                                    &mut last_editor_theme_gen,
+                                    session,
+                                    &mut terminal,
+                                    &mut renderer,
+                                );
+                                continue 'outer;
+                            }
+
+                            // 2. Interrupt handling depends on whether a turn or background operation is running
+                            if turn_running || background_busy {
+                                if keybindings.matches(&key_str, TuiAction::Interrupt) {
+                                    let aborted = session.abort();
+                                    let fg_aborted = state.fg_op_handle.take().is_some_and(|h| {
+                                        let running = !h.is_finished();
+                                        h.abort();
+                                        running
+                                    });
+                                    let was_bg_busy = background_busy;
+                                    if fg_aborted || was_bg_busy {
+                                        state.active_fg_op_gen = state.active_fg_op_gen.wrapping_add(1);
+                                        *mehh_ai::lock_recover(&session.active_cancel_slot()) = None;
+                                        if std::mem::take(&mut state.fg_prep_had_mcp_refresh) {
+                                            if let Some(ref mut mgr) = mcp_manager {
+                                                mgr.mark_tools_dirty();
+                                            }
+                                        }
+                                        if fg_aborted {
+                                            turn_running = false;
+                                            background_busy = false;
+                                            state.is_busy = false;
+                                            state.status = None;
+                                            *mehh_ai::lock_recover(&state.turn_completed_at) =
+                                                Some(std::time::Instant::now());
+                                        } else if !turn_running {
+                                            background_busy = false;
+                                            state.is_busy = false;
+                                            state.status = None;
+                                            *mehh_ai::lock_recover(&state.turn_completed_at) =
+                                                Some(std::time::Instant::now());
+                                        }
+                                    }
+                                    state.items.push(TranscriptItem::System(
+                                        if aborted || fg_aborted || was_bg_busy {
+                                            if fg_aborted || was_bg_busy {
+                                                "Cancelled current operation.".to_string()
+                                            } else {
+                                                "Cancelling current turn...".to_string()
+                                            }
+                                        } else {
+                                            "No running turn to cancel.".to_string()
+                                        },
+                                    ));
+                                    render_and_mark_approval(
+                                        &mut state,
+                                        &mut editor,
+                                        &mut last_editor_theme_gen,
+                                        session,
+                                        &mut terminal,
+                                        &mut renderer,
+                                    );
+                                    continue 'outer;
+                                }
+
+                                if key_str == "alt+enter" {
+                                    if editor.autocomplete.is_some() {
+                                        editor.clear_autocomplete();
+                                    }
+                                    let text = editor.text();
+                                    let trimmed = text.trim().to_string();
+                                    if !trimmed.is_empty() {
+                                        if turn_running {
+                                            if queue_busy_submission(
+                                                &trimmed,
+                                                true,
+                                                session,
+                                                &mut state,
+                                            )
+                                            .await
+                                            {
+                                                if editor.history.last().map(String::as_str)
+                                                    != Some(trimmed.as_str())
+                                                {
+                                                    editor.history.push(trimmed.clone());
+                                                }
+                                                editor.clear();
+                                            }
+                                        } else {
+                                            let _ = handle_busy_submit_or_notice(
+                                                &trimmed,
+                                                true,
+                                                turn_running,
+                                                background_busy,
+                                                session,
+                                                &mut state,
+                                            )
+                                            .await;
+                                        }
+                                    }
+                                    render_and_mark_approval(
+                                        &mut state,
+                                        &mut editor,
+                                        &mut last_editor_theme_gen,
+                                        session,
+                                        &mut terminal,
+                                        &mut renderer,
+                                    );
+                                    continue 'outer;
+                                }
+                            } else if (keybindings.matches(&key_str, TuiAction::Interrupt)
+                                || keybindings.matches(&key_str, TuiAction::ClearOrExit))
+                                && ((state.discovery_status.is_some()
+                                    && (!state.discovery_is_background_auto
+                                        || (editor.is_empty() && editor.autocomplete.is_none())))
+                                    || state.mcp_reconnect_handle.is_some()
+                                    || background_tasks.has_pending())
+                            {
+                                session.abort();
+                                if let Some(h) = state.fg_op_handle.take() {
+                                    h.abort();
+                                    state.active_fg_op_gen = state.active_fg_op_gen.wrapping_add(1);
+                                }
+                                if std::mem::take(&mut state.fg_prep_had_mcp_refresh) {
+                                    if let Some(ref mut mgr) = mcp_manager {
+                                        mgr.mark_tools_dirty();
+                                    }
+                                }
+                                state.cancel_active_discovery();
+                                state.cancel_active_mcp_reconnect();
+                                background_tasks.abort_all();
+                                background_busy = false;
+                                state.is_busy = false;
+                                state.status = None;
+                                state.discovery_status = None;
+                                state.items.push(TranscriptItem::System(
+                                    "Cancelled background operation.".to_string(),
+                                ));
+                                render_and_mark_approval(
+                                    &mut state,
+                                    &mut editor,
+                                    &mut last_editor_theme_gen,
+                                    session,
+                                    &mut terminal,
+                                    &mut renderer,
+                                );
+                                continue 'outer;
+                            } else if keybindings.matches(&key_str, TuiAction::ClearOrExit)
+                                && editor.is_empty()
+                            {
+                                break 'outer;
+                            }
+
+                            // Scroll keybindings operate regardless of turn state when selector is closed
+                            if should_handle_transcript_scroll(&editor, &key_str)
+                                && keybindings.matches(&key_str, TuiAction::ScrollUp)
+                            {
+                                let max_scroll = state.last_max_scroll.load(Ordering::Relaxed);
+                                scroll_up_anchored(&mut state, 5, max_scroll);
+                                render_and_mark_approval(
+                                    &mut state,
+                                    &mut editor,
+                                    &mut last_editor_theme_gen,
+                                    session,
+                                    &mut terminal,
+                                    &mut renderer,
+                                );
+                                continue 'outer;
+                            }
+                            if should_handle_transcript_scroll(&editor, &key_str)
+                                && keybindings.matches(&key_str, TuiAction::ScrollDown)
+                            {
+                                let max_scroll = state.last_max_scroll.load(Ordering::Relaxed);
+                                scroll_down_anchored(&mut state, 5, max_scroll);
+                                render_and_mark_approval(
+                                    &mut state,
+                                    &mut editor,
+                                    &mut last_editor_theme_gen,
+                                    session,
+                                    &mut terminal,
+                                    &mut renderer,
+                                );
+                                continue 'outer;
+                            }
+                            if keybindings.matches(&key_str, TuiAction::ScrollBottom) {
+                                reset_scroll_to_bottom(&mut state);
+                                render_and_mark_approval(
+                                    &mut state,
+                                    &mut editor,
+                                    &mut last_editor_theme_gen,
+                                    session,
+                                    &mut terminal,
+                                    &mut renderer,
+                                );
+                                continue 'outer;
+                            }
+
+                            // 3. Normal editor input handling
+                            let before_cursor = (
+                                editor.cursor_row,
+                                editor.cursor_col,
+                                editor
+                                    .autocomplete
+                                    .as_ref()
+                                    .map(|a| (a.selected, a.items.len())),
+                            );
+                            let had_approval = state.has_tool_approval();
+                            let output = editor.handle_editor_key_action(&key_str, &keybindings);
+                            match output {
+                                EditorKeyAction::Submit(submitted) => {
+                                    scrub_sensitive_submission(&mut editor);
+                                    let trimmed = submitted.trim();
+                                    if trimmed.is_empty() {
+                                        render_and_mark_approval(
+                                            &mut state,
+                                            &mut editor,
+                                            &mut last_editor_theme_gen,
+                                            session,
+                                            &mut terminal,
+                                            &mut renderer,
+                                        );
+                                        continue 'outer;
+                                    }
+
+                                    match handle_busy_submit_or_notice(
+                                        trimmed,
+                                        false,
+                                        turn_running,
+                                        background_busy,
+                                        session,
+                                        &mut state,
+                                    )
+                                    .await
+                                    {
+                                        BusySubmitOutcome::Queued => {
+                                            render_and_mark_approval(
+                                                &mut state,
+                                                &mut editor,
+                                                &mut last_editor_theme_gen,
+                                                session,
+                                                &mut terminal,
+                                                &mut renderer,
+                                            );
+                                            continue 'outer;
+                                        }
+                                        BusySubmitOutcome::Rejected => {
+                                            editor.set_text(&submitted);
+                                            render_and_mark_approval(
+                                                &mut state,
+                                                &mut editor,
+                                                &mut last_editor_theme_gen,
+                                                session,
+                                                &mut terminal,
+                                                &mut renderer,
+                                            );
+                                            continue 'outer;
+                                        }
+                                        BusySubmitOutcome::NotBusy => {}
+                                    }
+
+                                    match handle_slash_command(
+                                        trimmed,
+                                        session,
+                                        &mut state,
+                                        mcp_manager.as_deref_mut(),
+                                        codemode_enabled,
+                                    )
+                                    .await
+                                    {
+                                        SlashCommandOutcome::Quit => {
+                                            break 'outer;
+                                        }
+                                        SlashCommandOutcome::Handled => {
+                                            keybindings = state.keybindings.clone();
+                                            if let Some(refresh_target) =
+                                                state.pending_model_refresh.take()
+                                            {
+                                                let open_picker = std::mem::take(
+                                                    &mut state.pending_open_model_picker,
+                                                );
+                                                trigger_model_refresh(
+                                                    &refresh_target,
+                                                    session,
+                                                    &mut state,
+                                                    open_picker,
+                                                    &agent_tx,
+                                                )
+                                                .await;
+                                            }
+                                            drain_pending_mcp_reconnect(
+                                                &mut state,
+                                                mcp_manager.as_deref_mut(),
+                                                session,
+                                                codemode_enabled,
+                                                &agent_tx,
+                                                &mut background_tasks,
+                                            )
+                                            .await;
+                                            render_and_mark_approval(
+                                                &mut state,
+                                                &mut editor,
+                                                &mut last_editor_theme_gen,
+                                                session,
+                                                &mut terminal,
+                                                &mut renderer,
+                                            );
+                                        }
+                                        SlashCommandOutcome::StartOAuthLogin(provider) => {
+                                            let auth_file = state.auth_file.clone();
+                                            background_tasks.push(spawn_oauth_login(
+                                                &provider,
+                                                auth_file,
+                                                &mut state,
+                                                &agent_tx,
+                                            ));
+                                            render_and_mark_approval(
+                                                &mut state,
+                                                &mut editor,
+                                                &mut last_editor_theme_gen,
+                                                session,
+                                                &mut terminal,
+                                                &mut renderer,
+                                            );
+                                        }
+                                        SlashCommandOutcome::StartMcpAuth(name) => {
+                                            if let Some(handle) = spawn_mcp_auth(
+                                                &name,
+                                                mcp_manager.as_deref(),
+                                                &mut state,
+                                                &agent_tx,
+                                            ) {
+                                                background_tasks.push(handle);
+                                            }
+                                            render_and_mark_approval(
+                                                &mut state,
+                                                &mut editor,
+                                                &mut last_editor_theme_gen,
+                                                session,
+                                                &mut terminal,
+                                                &mut renderer,
+                                            );
+                                        }
+                                        SlashCommandOutcome::StartMcpReconnect(target) => {
+                                            if state.mcp_reconnect_fail_closed
+                                                || state.pending_mcp_reconnect.is_some()
+                                            {
+                                                state.queue_mcp_reconnect(
+                                                    super::state::PendingMcpReconnect::FullReload,
+                                                );
+                                                drain_pending_mcp_reconnect(
+                                                    &mut state,
+                                                    mcp_manager.as_deref_mut(),
+                                                    session,
+                                                    codemode_enabled,
+                                                    &agent_tx,
+                                                    &mut background_tasks,
+                                                )
+                                                .await;
+                                            } else if let Some(handle) = spawn_mcp_reconnect(
+                                                target.as_deref(),
+                                                mcp_manager.as_deref(),
+                                                &mut state,
+                                                &agent_tx,
+                                            ) {
+                                                background_tasks.push(handle);
+                                            }
+                                            render_and_mark_approval(
+                                                &mut state,
+                                                &mut editor,
+                                                &mut last_editor_theme_gen,
+                                                session,
+                                                &mut terminal,
+                                                &mut renderer,
+                                            );
+                                        }
+                                        SlashCommandOutcome::StartMcpResources => {
+                                            if let Some(handle) = spawn_mcp_resources(
+                                                mcp_manager.as_deref(),
+                                                &mut state,
+                                                &agent_tx,
+                                            ) {
+                                                background_tasks.push(handle);
+                                            }
+                                            render_and_mark_approval(
+                                                &mut state,
+                                                &mut editor,
+                                                &mut last_editor_theme_gen,
+                                                session,
+                                                &mut terminal,
+                                                &mut renderer,
+                                            );
+                                        }
+                                        SlashCommandOutcome::Compact(custom_instructions) => {
+                                            let keep = crate::compaction::CompactionSettings::for_context_window(
+                                                session.active_context_window(),
+                                                true,
+                                            )
+                                            .keep_recent_tokens;
+                                            let active_entries =
+                                                session.session().active_path_entries();
+                                            if let Some(prep) =
+                                                crate::compaction::prepare_compaction_refs(
+                                                    &active_entries,
+                                                    keep,
+                                                )
+                                            {
+                                                if let Some(old) = state.fg_op_handle.take() {
+                                                    old.abort();
+                                                }
+                                                state.active_fg_op_gen =
+                                                    state.active_fg_op_gen.wrapping_add(1);
+                                                state.begin_busy_operation(
+                                                    "Compacting session history...",
+                                                );
+                                                state.fg_op_handle = Some(start_manual_compaction(
+                                                    session,
+                                                    state.active_fg_op_gen,
+                                                    prep,
+                                                    custom_instructions,
+                                                    state.auth_file.as_deref(),
+                                                    &agent_tx,
+                                                ));
+                                                background_busy = true;
+                                            } else {
+                                                state.invalidate_context_tokens();
+                                                state.items.push(TranscriptItem::System(
+                                                    "History below compaction threshold; no compaction performed.".to_string(),
+                                                ));
+                                            }
+                                            render_and_mark_approval(
+                                                &mut state,
+                                                &mut editor,
+                                                &mut last_editor_theme_gen,
+                                                session,
+                                                &mut terminal,
+                                                &mut renderer,
+                                            );
+                                        }
+                                        SlashCommandOutcome::StartTreeNavigate {
+                                            entry_id,
+                                            summarize,
+                                        } => {
+                                            if summarize {
+                                                match session.prepare_tree_navigation_summary(&entry_id) {
+                                                    Err(e) => state.items.push(TranscriptItem::System(format!(
+                                                        "Failed to switch branch: {e}"
+                                                    ))),
+                                                    Ok(None) => {
+                                                        match session.apply_tree_navigation(&entry_id, None, None) {
+                                                            Ok(()) => {
+                                                                super::commands::finish_interactive_session_switch(session, &mut state).await;
+                                                                super::state::sync_state_from_session(&mut state, session);
+                                                                state.items.push(TranscriptItem::System(format!(
+                                                                    "Switched to branch at {entry_id}"
+                                                                )));
+                                                            }
+                                                            Err(e) => state.items.push(TranscriptItem::System(format!(
+                                                                "Failed to switch branch: {e}"
+                                                            ))),
+                                                        }
+                                                    }
+                                                    Ok(Some((old_leaf_id, entries))) => {
+                                                        if let Some(old) = state.fg_op_handle.take() {
+                                                            old.abort();
+                                                        }
+                                                        state.active_fg_op_gen =
+                                                            state.active_fg_op_gen.wrapping_add(1);
+                                                        state.begin_busy_operation(
+                                                            "Summarizing abandoned branch...",
+                                                        );
+                                                        state.fg_op_handle = Some(start_tree_navigation(
+                                                            session,
+                                                            state.active_fg_op_gen,
+                                                            entry_id,
+                                                            old_leaf_id,
+                                                            entries,
+                                                            state.auth_file.as_deref(),
+                                                            &agent_tx,
+                                                        ));
+                                                        background_busy = true;
+                                                    }
+                                                }
+                                            } else {
+                                                match session.apply_tree_navigation(&entry_id, None, None) {
+                                                    Ok(()) => {
+                                                        super::commands::finish_interactive_session_switch(session, &mut state).await;
+                                                        super::state::sync_state_from_session(&mut state, session);
+                                                        state.items.push(TranscriptItem::System(format!(
+                                                            "Switched to branch at {entry_id}"
+                                                        )));
+                                                    }
+                                                    Err(e) => state.items.push(TranscriptItem::System(format!(
+                                                        "Failed to switch branch: {e}"
+                                                    ))),
+                                                }
+                                            }
+                                            render_and_mark_approval(
+                                                &mut state,
+                                                &mut editor,
+                                                &mut last_editor_theme_gen,
+                                                session,
+                                                &mut terminal,
+                                                &mut renderer,
+                                            );
+                                        }
+                                        SlashCommandOutcome::NotACommand => {
+                                            if !session.model.provider.eq_ignore_ascii_case("faux")
+                                                && !provider_supports_ambient_auth(&session.model.provider)
+                                                && session.api_key.is_none()
+                                                && state.connected_provider_count == 0
+                                            {
+                                                editor.set_text(&submitted);
+                                                state.items.push(TranscriptItem::System(
+                                                    "No provider connected yet. Connect a provider first:"
+                                                        .to_string(),
+                                                ));
+                                                open_connect_provider_selector(
+                                                    session,
+                                                    &mut state,
+                                                );
+                                                render_and_mark_approval(
+                                                    &mut state,
+                                                    &mut editor,
+                                                    &mut last_editor_theme_gen,
+                                                    session,
+                                                    &mut terminal,
+                                                    &mut renderer,
+                                                );
+                                                continue 'outer;
+                                            }
+                                            let mcp_refresh_targets = mcp_manager
+                                                .as_deref_mut()
+                                                .filter(|mgr| mgr.take_tools_dirty())
+                                                .map(|mgr| mgr.snapshot_tool_refresh_targets());
+                                            let expanded_cmd = session.expand_input(trimmed);
+                                            reset_scroll_to_bottom(&mut state);
+                                            state.items.push(TranscriptItem::User(trimmed.to_string()));
+                                            state.last_prompt_text = Some(trimmed.to_string());
+                                            state.last_prompt_content = None;
+                                            state.overflow_retried = false;
+                                            state.begin_busy_operation("Preparing turn...");
+                                            if let Some(old) = state.fg_op_handle.take() {
+                                                old.abort();
+                                            }
+                                            state.active_fg_op_gen =
+                                                state.active_fg_op_gen.wrapping_add(1);
+                                            state.fg_prep_had_mcp_refresh = mcp_refresh_targets.is_some();
+                                            render_and_mark_approval(
+                                                &mut state,
+                                                &mut editor,
+                                                &mut last_editor_theme_gen,
+                                                session,
+                                                &mut terminal,
+                                                &mut renderer,
+                                            );
+                                            state.fg_op_handle = Some(start_turn_preparation(
+                                                session,
+                                                state.active_fg_op_gen,
+                                                expanded_cmd,
+                                                submitted,
+                                                session.cwd.clone(),
+                                                mcp_refresh_targets,
+                                                state.auth_file.as_deref(),
+                                                &agent_tx,
+                                            ));
+                                            turn_running = true;
+                                        }
+                                    }
+                                }
+                                EditorKeyAction::Changed => {
+                                    update_autocomplete_for_state(
+                                        &mut editor,
+                                        session,
+                                        &mut state,
+                                        Some(&agent_tx),
+                                    );
+                                    render_and_mark_approval(
+                                        &mut state,
+                                        &mut editor,
+                                        &mut last_editor_theme_gen,
+                                        session,
+                                        &mut terminal,
+                                        &mut renderer,
+                                    );
+                                }
+                                EditorKeyAction::Unhandled | EditorKeyAction::Handled => {
+                                    sync_autocomplete_on_editor_none_with_tx(
+                                        &mut editor,
+                                        &key_str,
+                                        session,
+                                        &mut state,
+                                        Some(&agent_tx),
+                                    );
+                                    let after_cursor = (
+                                        editor.cursor_row,
+                                        editor.cursor_col,
+                                        editor
+                                            .autocomplete
+                                            .as_ref()
+                                            .map(|a| (a.selected, a.items.len())),
+                                    );
+                                    if drained_any
+                                        || restored_draft
+                                        || reconnected
+                                        || warmed_ac
+                                        || after_cursor != before_cursor
+                                        || state.has_tool_approval() != had_approval
+                                    {
+                                        render_and_mark_approval(
+                                            &mut state,
+                                            &mut editor,
+                                            &mut last_editor_theme_gen,
+                                            session,
+                                            &mut terminal,
+                                            &mut renderer,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            LoopInput::Signal(first_sig) => {
+                let mut should_render = false;
+                let mut first_opt = Some(first_sig);
+                for idx in 0..64 {
+                    let mut sig = if idx == 0 {
+                        first_opt.take().expect("first signal present")
+                    } else {
+                        match agent_rx.try_recv() {
+                            Ok(s) => s,
+                            Err(_) => break,
+                        }
+                    };
+                    if let AgentSignal::McpAuthCompleted { server, result } = sig {
+                        if let Some(handle) = finish_mcp_auth_signal(
+                            server,
+                            result,
+                            mcp_manager.as_deref(),
+                            &mut state,
+                            &agent_tx,
+                        ) {
+                            background_tasks.push(handle);
+                        }
+                        should_render = true;
+                    } else if let AgentSignal::McpReconnected {
+                        generation,
+                        outcomes,
+                    } = sig
+                    {
+                        finish_mcp_reconnect_signal(
+                            generation,
+                            outcomes,
+                            mcp_manager.as_deref_mut(),
+                            session,
+                            &mut state,
+                            codemode_enabled,
+                        )
+                        .await;
+                        should_render = true;
+                    } else if let AgentSignal::McpReconnectPanicked { generation } = sig {
+                        finish_mcp_reconnect_panicked_signal(generation, &mut state);
+                        should_render = true;
+                    } else if let AgentSignal::McpSandboxReconnected {
+                        generation,
+                        outcomes,
+                    } = sig
+                    {
+                        finish_mcp_sandbox_reconnect_signal(
+                            generation,
+                            outcomes,
+                            mcp_manager.as_deref_mut(),
+                            session,
+                            &mut state,
+                            codemode_enabled,
+                        )
+                        .await;
+                        should_render = true;
+                    } else if let AgentSignal::McpSandboxReconnectPanicked {
+                        generation,
+                        servers,
+                    } = sig
+                    {
+                        finish_mcp_sandbox_reconnect_panicked_signal(
+                            generation,
+                            servers,
+                            mcp_manager.as_deref_mut(),
+                            session,
+                            &mut state,
+                            codemode_enabled,
+                        )
+                        .await;
+                        should_render = true;
+                    } else if matches!(sig, AgentSignal::FileCompletionWarmed) {
+                        if state.selector.is_none() && !state.has_tool_approval() {
+                            update_autocomplete_for_state(
+                                &mut editor,
+                                session,
+                                &mut state,
+                                Some(&agent_tx),
+                            );
+                            should_render = true;
+                        }
+                    } else {
+                        let is_prep_signal = matches!(
+                            sig,
+                            AgentSignal::ReadyForTurn(_)
+                                | AgentSignal::PrepFailed { .. }
+                                | AgentSignal::PrepAborted { .. }
+                        );
+                        if is_prep_signal {
+                            preprocess_prep_signal(
+                                &mut sig,
+                                mcp_manager.as_deref_mut(),
+                                session,
+                                &mut state,
+                                codemode_enabled,
+                            );
+                        }
+                        let render_immediately = matches!(
+                            sig,
+                            AgentSignal::ToolApprovalRequest(_)
+                                | AgentSignal::SystemMessage(_)
+                                | AgentSignal::LoginCompleted { .. }
+                                | AgentSignal::ModelsDiscovered { .. }
+                                | AgentSignal::PrepFailed { .. }
+                                | AgentSignal::PrepAborted { .. }
+                        );
+                        let outcome =
+                            handle_agent_signal_async(sig, session, &mut state, &agent_tx).await;
+                        let is_end = matches!(
+                            outcome,
+                            SignalOutcome::TurnEnded | SignalOutcome::BackgroundEnded
+                        );
+                        let changed = apply_signal_outcome(outcome, &mut state, &mut turn_running);
+                        if is_end {
+                            background_busy = false;
+                        }
+                        if changed || render_immediately {
+                            should_render = true;
+                        }
+                    }
+                }
+                if state.pending_mcp_reconnect.is_some() {
+                    should_render |= drain_pending_mcp_reconnect(
+                        &mut state,
+                        mcp_manager.as_deref_mut(),
+                        session,
+                        codemode_enabled,
+                        &agent_tx,
+                        &mut background_tasks,
+                    )
+                    .await;
+                }
+                if should_render {
+                    render_and_mark_approval(
+                        &mut state,
+                        &mut editor,
+                        &mut last_editor_theme_gen,
+                        session,
+                        &mut terminal,
+                        &mut renderer,
+                    );
+                }
+                // Streaming updates are painted by the 80 ms tick, so a burst of
+                // token deltas does not rebuild the frame for every delta.
+            }
+            LoopInput::Tick => {
+                state.loader.tick();
+                render_and_mark_approval(
+                    &mut state,
+                    &mut editor,
+                    &mut last_editor_theme_gen,
+                    session,
+                    &mut terminal,
+                    &mut renderer,
+                );
+            }
+        }
+    }
+
+    session.abort();
+    session.set_approval_handler(None);
+    state.cancel_active_discovery();
+    state.cancel_active_mcp_reconnect();
+    state.abort_turn_tasks();
+    background_tasks.abort_all();
+    if let Some(pending) = state.pending_approval.take() {
+        let _ = pending.reply_tx.send(false);
+    }
+    state.approval_first_rendered_at = None;
+    drop(reader_guard);
+    Ok(())
+}
+
+async fn drain_pending_mcp_reconnect(
+    state: &mut InteractiveState,
+    mcp_manager: Option<&mut McpManager>,
+    session: &mut AgentSession,
+    codemode_enabled: bool,
+    agent_tx: &tokio::sync::mpsc::UnboundedSender<AgentSignal>,
+    background_tasks: &mut TaskAbortGuard,
+) -> bool {
+    if state.mcp_reconnect_handle.is_some()
+        && matches!(
+            state.pending_mcp_reconnect,
+            Some(super::state::PendingMcpReconnect::Servers(_))
+        )
+    {
+        return false;
+    }
+    if let Some(kind) = state.pending_mcp_reconnect.take() {
+        let items_before = state.items.len();
+        if let Some(handle) = spawn_pending_mcp_reconnect(
+            kind,
+            mcp_manager,
+            session,
+            codemode_enabled,
+            state,
+            agent_tx,
+        )
+        .await
+        {
+            background_tasks.push(handle);
+            return true;
+        }
+        return state.items.len() != items_before;
+    }
+    false
+}
+
+
+================================================================================
+FILE: crates/mehh-coding-agent/src/interactive/events/input.rs (1381 lines)
+================================================================================
+
+use super::*;
+use super::tasks::{cycle_active_setting_and_refresh, spawn_oauth_login, trigger_model_refresh};
+
+fn build_scoped_approval_rule(
+    tool_name: &str,
+    args: &serde_json::Map<String, serde_json::Value>,
+    cwd: &std::path::Path,
+    persist: bool,
+) -> Result<crate::permissions::PermissionRule, String> {
+    if mehh_execpolicy::is_shell_tool(tool_name) {
+        let Some(cmd) = args.get("command").and_then(|v| v.as_str()) else {
+            return Err("No rule saved: missing shell command".to_string());
+        };
+        if let Some(egress_kind) = crate::tool_inspection::detect_outbound_egress_for_tool(tool_name, cmd) {
+            return Err(format!(
+                "No rule saved: outbound egress command ({egress_kind}) always requires approval"
+            ));
+        }
+        let Some(prefix) = mehh_execpolicy::safe_rule_prefix_with_dialect(
+            cmd,
+            mehh_execpolicy::ShellDialect::for_tool(tool_name),
+        ) else {
+            return Err(
+                "No rule saved: command is compound or too broad to allow safely".to_string(),
+            );
+        };
+        return Ok(crate::permissions::PermissionRule {
+            tool_name: tool_name.to_ascii_lowercase(),
+            arg_prefix: Some(prefix),
+            path_glob: None,
+            action: crate::permissions::PermissionAction::AlwaysAllow,
+        });
+    }
+
+    if tool_name.eq_ignore_ascii_case("web_fetch") {
+        let Some(raw_url) = args.get("url").and_then(|v| v.as_str()) else {
+            return Err("No rule saved: web_fetch requires a valid URL to scope the rule".to_string());
+        };
+        let parsed = mehh_ai::http_safety::normalize_and_validate_http_url(raw_url)
+            .map_err(|e| format!("No rule saved: invalid URL for web_fetch rule: {e}"))?;
+        let host = mehh_ai::http_safety::normalized_url_host(&parsed)
+            .ok_or_else(|| "No rule saved: web_fetch URL has no host".to_string())?;
+        let host_fmt = if host.contains(':') {
+            format!("[{host}]")
+        } else {
+            host
+        };
+        let port = parsed.port().map(|p| format!(":{p}")).unwrap_or_default();
+        let origin = format!("{}://{}{}", parsed.scheme(), host_fmt, port);
+        return Ok(crate::permissions::PermissionRule {
+            tool_name: tool_name.to_ascii_lowercase(),
+            arg_prefix: Some(origin),
+            path_glob: None,
+            action: crate::permissions::PermissionAction::AlwaysAllow,
+        });
+    }
+
+    if tool_name.eq_ignore_ascii_case("web_search") {
+        return Err(
+            "No rule saved: web_search queries cannot be safely auto-scoped to Always Allow"
+                .to_string(),
+        );
+    }
+
+    let lower = tool_name.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "read" | "write" | "edit" | "ls" | "find" | "grep" | "analyze" | "undo_edit"
+    ) {
+        let raw_path = args
+            .get("path")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .or_else(|| matches!(lower.as_str(), "ls" | "find" | "grep").then_some("."));
+        let Some(raw_path) = raw_path else {
+            return Err(format!(
+                "No rule saved: multi-file or omitted-path '{tool_name}' cannot be scoped to a single rule"
+            ));
+        };
+        let resolved = crate::tool_inspection::resolve_existing_path(cwd, raw_path)
+            .ok_or_else(|| format!("No rule saved: cannot resolve target path '{raw_path}'"))?;
+        let resolved_text = resolved.to_string_lossy();
+        let stripped_resolved = crate::settings::strip_windows_verbatim_prefix(&resolved_text);
+        let target_str = if persist {
+            stripped_resolved.replace('\\', "/")
+        } else {
+            let cwd_resolved = crate::tool_inspection::resolve_existing_path(cwd, "")
+                .ok_or_else(|| "No rule saved: cannot resolve current working directory".to_string())?;
+            let cwd_text = cwd_resolved.to_string_lossy();
+            let stripped_cwd = crate::settings::strip_windows_verbatim_prefix(&cwd_text);
+            std::path::Path::new(stripped_resolved.as_ref())
+                .strip_prefix(std::path::Path::new(stripped_cwd.as_ref()))
+                .ok()
+                .map(|rel| {
+                    if rel.as_os_str().is_empty() {
+                        ".".to_string()
+                    } else {
+                        rel.to_string_lossy().replace('\\', "/")
+                    }
+                })
+                .unwrap_or_else(|| stripped_resolved.replace('\\', "/"))
+        };
+        let escaped_glob = crate::permissions::escape_glob_literal(&target_str);
+        return Ok(crate::permissions::PermissionRule {
+            tool_name: lower,
+            arg_prefix: None,
+            path_glob: Some(escaped_glob),
+            action: crate::permissions::PermissionAction::AlwaysAllow,
+        });
+    }
+
+    Err(format!(
+        "No rule saved: tool '{tool_name}' cannot be auto-scoped to a blanket Always Allow rule"
+    ))
+}
+
+pub(super) async fn apply_tool_approval_decision(
+    decision: ToolApprovalDecision,
+    session: &mut AgentSession,
+    state: &mut InteractiveState,
+) {
+    if state.selector.take().is_some() {
+        state.bump_modal_generation();
+    }
+    state.approval_first_rendered_at = None;
+    if let Some(pending) = state.pending_approval.take() {
+        if pending.reply_tx.is_closed() {
+            return;
+        }
+        if decision.allow && (decision.persist_rule || decision.session_rule) {
+            match build_scoped_approval_rule(
+                &pending.tool_name,
+                &pending.args,
+                &session.cwd,
+                decision.persist_rule,
+            ) {
+                Err(msg) => {
+                    state.items.push(TranscriptItem::System(msg));
+                }
+                Ok(rule) => {
+                    let save_result = if decision.persist_rule {
+                        session.inspection_manager.add_permission_rule(rule).await
+                    } else {
+                        session
+                            .inspection_manager
+                            .try_add_session_permission_rule(rule)
+                            .await
+                    };
+                    state.items.push(TranscriptItem::System(
+                        permission_rule_status_message(
+                            decision.persist_rule,
+                            &pending.tool_name,
+                            Some(&save_result),
+                        ),
+                    ));
+                }
+            }
+        }
+        let _ = pending.reply_tx.send(decision.allow);
+    }
+}
+
+fn is_invisible_format_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{061C}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{FEFF}'
+    )
+}
+
+/// Routes pasted text safely: into active `ConnectInput`, dropped when another modal/approval
+/// blocks editor input, or inserted into `editor` otherwise. Returns true when a re-render is needed.
+#[cfg(test)]
+pub(in crate::interactive) fn handle_interactive_paste(
+    pasted: &str,
+    session: &AgentSession,
+    state: &mut InteractiveState,
+    editor: &mut Editor,
+) -> bool {
+    handle_interactive_paste_with_tx(pasted, session, state, editor, None)
+}
+
+pub(in crate::interactive) fn handle_interactive_paste_with_tx(
+    pasted: &str,
+    session: &AgentSession,
+    state: &mut InteractiveState,
+    editor: &mut Editor,
+    agent_tx: Option<&tokio::sync::mpsc::UnboundedSender<AgentSignal>>,
+) -> bool {
+    if state.has_tool_approval() {
+        return false;
+    }
+    if state.selector.as_ref().map(|s| s.kind) == Some(SelectorKind::ConnectInput) {
+        return handle_connect_input_paste(pasted, state);
+    }
+    if state.selector.is_some() {
+        return false;
+    }
+    if pasted.is_empty() {
+        return false;
+    }
+    editor.insert_text(pasted);
+    super::super::commands::update_autocomplete_for_state(
+        editor,
+        session,
+        state,
+        agent_tx,
+    );
+    true
+}
+
+/// Applies pasted text into the active `ConnectInput` modal without leaking secrets into `editor`.
+pub(in crate::interactive) fn handle_connect_input_paste(pasted: &str, state: &mut InteractiveState) -> bool {
+    let Some(ref mut inp) = state.connect_input else {
+        return false;
+    };
+    let clean: String = pasted
+        .chars()
+        .filter(|c| !c.is_control() && !c.is_whitespace() && !is_invisible_format_char(*c))
+        .collect();
+    if clean.is_empty() {
+        return false;
+    }
+    inp.value.push_str(&clean);
+    inp.error = None;
+    true
+}
+
+/// Handles keyboard input inside `SelectorKind::ConnectInput`.
+pub(in crate::interactive) async fn handle_connect_input_key(
+    key_str: &str,
+    session: &mut AgentSession,
+    state: &mut InteractiveState,
+    agent_tx: &tokio::sync::mpsc::UnboundedSender<AgentSignal>,
+) {
+    match key_str {
+        "escape" => {
+            state.connect_input = None;
+            open_connect_provider_selector(session, state);
+        }
+        "backspace" => {
+            if let Some(ref mut inp) = state.connect_input {
+                inp.value.pop();
+                inp.error = None;
+            }
+        }
+        "ctrl+u" => {
+            if let Some(ref mut inp) = state.connect_input {
+                inp.value.clear();
+                inp.error = None;
+            }
+        }
+        "enter" => {
+            if state.is_busy {
+                let msg = "Cannot modify provider credentials while a turn is running.";
+                if let Some(ref mut inp) = state.connect_input {
+                    inp.error = Some(msg.to_string());
+                }
+                state.items.push(TranscriptItem::System(msg.to_string()));
+                return;
+            }
+            let Some(inp) = state.connect_input.clone() else {
+                if state.selector.take().is_some() {
+                    state.bump_modal_generation();
+                }
+                return;
+            };
+            let val = inp.value.trim().to_string();
+            match inp.kind {
+                ConnectInputKind::ApiKey { provider, .. } => {
+                    if val.is_empty() {
+                        if let Some(ref mut cur) = state.connect_input {
+                            cur.error = Some("API key must not be empty".to_string());
+                        }
+                        return;
+                    }
+                    match perform_login(&provider, Some(&val), state.auth_file.as_deref()).await {
+                        Ok(msg) => {
+                            let final_msg = match refresh_session_api_key(
+                                session,
+                                &provider,
+                                state.auth_file.as_deref(),
+                            )
+                            .await
+                            {
+                                Ok(()) => msg,
+                                Err(e) => {
+                                    format!("{msg} (could not refresh the session key: {e})")
+                                }
+                            };
+                            refresh_connected_state(session, state);
+                            state.close_modal();
+                            state.items.push(TranscriptItem::System(final_msg));
+                            trigger_model_refresh(&provider, session, state, true, agent_tx).await;
+                        }
+                        Err(e) => {
+                            if let Some(ref mut cur) = state.connect_input {
+                                cur.error = Some(e.to_string());
+                            }
+                        }
+                    }
+                }
+                ConnectInputKind::CustomProviderId => {
+                    let id = val.to_ascii_lowercase();
+                    if !crate::models_config::is_valid_custom_provider_id(&id) {
+                        if let Some(ref mut cur) = state.connect_input {
+                            cur.error = Some(
+                                "Use letters, digits, '-', '_', or '.' without leading/trailing '.' or '..' (e.g. ollama)".to_string(),
+                            );
+                        }
+                        return;
+                    }
+                    state.connect_input = Some(ConnectInputState {
+                        kind: ConnectInputKind::CustomBaseUrl { provider_id: id },
+                        value: String::new(),
+                        masked: false,
+                        error: None,
+                    });
+                }
+                ConnectInputKind::CustomBaseUrl { provider_id } => {
+                    let parsed = match mehh_ai::normalize_and_validate_http_url(&val) {
+                        Ok(u) => u,
+                        Err(e) => {
+                            if let Some(ref mut cur) = state.connect_input {
+                                cur.error = Some(e);
+                            }
+                            return;
+                        }
+                    };
+                    if let Err(e) =
+                        mehh_ai::check_url_host_policy(mehh_ai::DnsPolicy::AllowPrivate, &parsed)
+                    {
+                        if let Some(ref mut cur) = state.connect_input {
+                            cur.error = Some(e);
+                        }
+                        return;
+                    }
+                    let base_url = parsed.as_str().trim_end_matches('/').to_string();
+                    state.connect_input = Some(ConnectInputState {
+                        kind: ConnectInputKind::CustomApiKey {
+                            provider_id,
+                            base_url,
+                        },
+                        value: String::new(),
+                        masked: true,
+                        error: None,
+                    });
+                }
+                ConnectInputKind::CustomApiKey {
+                    provider_id,
+                    base_url,
+                } => {
+                    let prev_cred = if !val.is_empty() {
+                        let auth_path = state.auth_file.clone();
+                        let pid = provider_id.clone();
+                        tokio::task::spawn_blocking(move || {
+                            crate::auth::load_auth_entries(auth_path.as_deref())
+                                .ok()
+                                .and_then(|entries| {
+                                    entries
+                                        .into_iter()
+                                        .find(|(k, _)| k.eq_ignore_ascii_case(&pid))
+                                        .map(|(_, v)| v)
+                                })
+                        })
+                        .await
+                        .ok()
+                        .flatten()
+                    } else {
+                        None
+                    };
+                    if !val.is_empty() {
+                        if let Err(e) =
+                            perform_login(&provider_id, Some(&val), state.auth_file.as_deref()).await
+                        {
+                            if let Some(ref mut cur) = state.connect_input {
+                                cur.error = Some(format!("Failed to store API key: {e}"));
+                            }
+                            return;
+                        }
+                    }
+                    if let Err(e) = crate::models_config::upsert_custom_provider_async(
+                        &provider_id,
+                        &base_url,
+                        None,
+                        state.models_file.as_deref(),
+                    )
+                    .await
+                    {
+                        if !val.is_empty() {
+                            if let Some(prev) = prev_cred {
+                                let _ = crate::auth::save_credential_async(
+                                    &provider_id,
+                                    &prev,
+                                    state.auth_file.as_deref(),
+                                )
+                                .await;
+                            } else {
+                                let _ = crate::auth::remove_credential_async(
+                                    &provider_id,
+                                    state.auth_file.as_deref(),
+                                )
+                                .await;
+                            }
+                        }
+                        if let Some(ref mut cur) = state.connect_input {
+                            cur.error = Some(format!("Failed to save provider config: {e}"));
+                        }
+                        return;
+                    }
+                    let mut warning = None;
+                    if !val.is_empty() {
+                        if let Err(e) = refresh_session_api_key(
+                            session,
+                            &provider_id,
+                            state.auth_file.as_deref(),
+                        )
+                        .await
+                        {
+                            warning = Some(format!(
+                                "Saved key for {provider_id}, but could not refresh session key: {e}"
+                            ));
+                        }
+                    }
+                    refresh_connected_state(session, state);
+                    state.close_modal();
+                    state.items.push(TranscriptItem::System(format!(
+                        "Connected custom provider '{provider_id}' ({base_url})."
+                    )));
+                    if let Some(w) = warning {
+                        state.items.push(TranscriptItem::System(w));
+                    }
+                    trigger_model_refresh(&provider_id, session, state, true, agent_tx).await;
+                }
+            }
+        }
+        other => {
+            let mut chars = other.chars();
+            if let (Some(ch), None) = (chars.next(), chars.next()) {
+                if !ch.is_control() && !ch.is_whitespace() && !is_invisible_format_char(ch) {
+                    if let Some(ref mut inp) = state.connect_input {
+                        inp.value.push(ch);
+                        inp.error = None;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Handles keyboard input while any non-approval selector modal is open.
+#[cfg(test)]
+pub(in crate::interactive) async fn handle_non_approval_selector_key(
+    key_str: &str,
+    keybindings: &Keybindings,
+    session: &mut AgentSession,
+    state: &mut InteractiveState,
+    agent_tx: &tokio::sync::mpsc::UnboundedSender<AgentSignal>,
+) -> Option<tokio::task::AbortHandle> {
+    handle_non_approval_selector_key_with_mcp(
+        key_str,
+        keybindings,
+        session,
+        state,
+        agent_tx,
+        None,
+        false,
+    )
+    .await
+}
+
+pub(in crate::interactive) async fn handle_non_approval_selector_key_with_mcp(
+    key_str: &str,
+    keybindings: &Keybindings,
+    session: &mut AgentSession,
+    state: &mut InteractiveState,
+    agent_tx: &tokio::sync::mpsc::UnboundedSender<AgentSignal>,
+    mcp_manager: Option<&mut McpManager>,
+    codemode_enabled: bool,
+) -> Option<tokio::task::AbortHandle> {
+    if key_str != "escape" && keybindings.matches(key_str, TuiAction::Interrupt) {
+        state.close_modal();
+        return None;
+    }
+
+    if state.selector.as_ref().map(|s| s.kind) == Some(SelectorKind::ConnectInput) {
+        handle_connect_input_key(key_str, session, state, agent_tx).await;
+        return None;
+    }
+
+    if let Some(sel) = state.selector.as_mut() {
+        if sel.kind != SelectorKind::ConnectMethod && update_selector_filter(sel, key_str) {
+            sync_theme_preview(state);
+            return None;
+        }
+    }
+
+    let mut spawned = None;
+    let is_settings = state.selector.as_ref().map(|s| s.kind) == Some(SelectorKind::Settings);
+    match key_str {
+        "left" | "right" if is_settings => {
+            if state.is_busy {
+                if let Some(ref mut sl) = state.selector.as_mut().and_then(|s| s.settings_list.as_mut()) {
+                    sl.set_status("Cannot change settings while a turn is running.", true);
+                } else {
+                    state.close_modal();
+                    state.items.push(TranscriptItem::System(
+                        "Cannot change settings while a turn is running.".to_string(),
+                    ));
+                }
+                return None;
+            }
+            if let Some(id) = state.selector.as_ref().and_then(settings_selected_id) {
+                cycle_active_setting_and_refresh(&id, key_str == "right", session, state).await;
+            }
+        }
+        "enter" | " " | "space" if key_str == "enter" || is_settings => {
+            if is_settings {
+                if state.is_busy {
+                    if let Some(ref mut sl) = state.selector.as_mut().and_then(|s| s.settings_list.as_mut()) {
+                        sl.set_status("Cannot change settings while a turn is running.", true);
+                    } else {
+                        state.close_modal();
+                        state.items.push(TranscriptItem::System(
+                            "Cannot change settings while a turn is running.".to_string(),
+                        ));
+                    }
+                    return None;
+                }
+                if let Some(id) = state.selector.as_ref().and_then(settings_selected_id) {
+                    cycle_active_setting_and_refresh(&id, true, session, state).await;
+                }
+                return None;
+            }
+            let item = state
+                .selector
+                .as_ref()
+                .and_then(|s| s.list.selected_item())
+                .cloned()?;
+            let kind = state.selector.as_ref().map(|s| s.kind);
+            if state.is_busy {
+                let busy_msg = match kind {
+                    Some(SelectorKind::Model) => {
+                        Some("Cannot switch models while a turn is running.")
+                    }
+                    Some(SelectorKind::Tree) => {
+                        Some("Cannot switch branches while a turn is running.")
+                    }
+                    Some(SelectorKind::Resume) if item.id == "__action:new_session" => {
+                        Some("Cannot start a new session while a turn is running.")
+                    }
+                    Some(SelectorKind::Resume) if item.id != "__action:current_session" => {
+                        Some("Cannot switch sessions while a turn is running.")
+                    }
+                    Some(SelectorKind::Login) | Some(SelectorKind::ConnectMethod) => {
+                        Some("Cannot modify provider credentials while a turn is running.")
+                    }
+                    _ => None,
+                };
+                if let Some(msg) = busy_msg {
+                    state.status = Some(msg.to_string());
+                    state.items.push(TranscriptItem::System(msg.to_string()));
+                    return None;
+                }
+            }
+            state.selector = None;
+            state.bump_modal_generation();
+            if kind != Some(SelectorKind::Theme) {
+                if let Some(orig) = state.theme_preview_restore.take() {
+                    state.set_theme(orig);
+                }
+            }
+            match kind {
+                Some(SelectorKind::Model) => {
+                    if item.id == "__action:connect_provider" {
+                        open_connect_provider_selector(session, state);
+                    } else if item.id == "__action:refresh_models" {
+                        trigger_model_refresh("__all__", session, state, true, agent_tx).await;
+                    } else {
+                        apply_interactive_model_switch(&item.id, session, state).await;
+                    }
+                }
+                Some(SelectorKind::Mode) => {
+                    match item.id.parse::<crate::tool_inspection::PermissionMode>() {
+                        Ok(mode) => {
+                            if mode == crate::tool_inspection::PermissionMode::Auto
+                                && (!session.trusted || session.no_approve())
+                            {
+                                state.items.push(TranscriptItem::System(
+                                    "Cannot enable 'auto' permission mode in an untrusted or --no-approve session."
+                                        .to_string(),
+                                ));
+                            } else {
+                                session.set_permission_mode(mode).await;
+                                state.items.push(TranscriptItem::System(format!(
+                                    "Permission mode set to: {} — {} (this session; use /settings to save default)",
+                                    super::super::commands::permission_mode_label(mode),
+                                    permission_mode_description(mode)
+                                )));
+                            }
+                        }
+                        Err(e) => state.items.push(TranscriptItem::System(e)),
+                    }
+                }
+                Some(SelectorKind::Thinking) => {
+                    let level = parse_thinking_level_str(&item.id).unwrap_or(ThinkingLevel::Off);
+                    set_session_thinking_level(session, level);
+                    state.items.push(TranscriptItem::System(format!(
+                        "Thinking effort set to {} — {} (this session; use /settings to save default)",
+                        thinking_level_label(level),
+                        thinking_level_description(level)
+                    )));
+                }
+                Some(SelectorKind::Theme) => {
+                    let prev = state.theme_preview_restore.take();
+                    let msg = apply_theme_choice(&item.id, session, state).await;
+                    if !msg.starts_with("Theme set to") {
+                        if let Some(orig) = prev {
+                            state.set_theme(orig);
+                        }
+                    }
+                    state.items.push(TranscriptItem::System(msg));
+                }
+                Some(SelectorKind::Tree) => {
+                    match session.navigate_tree(&item.id, false, None).await {
+                        Ok(_) => {
+                            super::super::commands::finish_interactive_session_switch(
+                                session, state,
+                            )
+                            .await;
+                            crate::interactive::state::sync_state_from_session(state, session);
+                            state.items.push(TranscriptItem::System(format!(
+                                "Switched to branch at {}",
+                                item.id
+                            )));
+                        }
+                        Err(e) => state.items.push(TranscriptItem::System(format!(
+                            "Failed to switch branch: {e}"
+                        ))),
+                    }
+                }
+                Some(SelectorKind::Resume) => {
+                    if item.id == "__action:new_session" {
+                        let _ = handle_slash_command(
+                            "/new",
+                            session,
+                            state,
+                            mcp_manager,
+                            codemode_enabled,
+                        )
+                        .await;
+                    } else if item.id == "__action:current_session" {
+                        // Already active; nothing to switch.
+                    } else {
+                        match SessionManager::open_existing_file(
+                            std::path::Path::new(&item.id),
+                            session.cwd.clone(),
+                        )
+                        {
+                            Ok(mgr) => {
+                                session.session = mgr;
+                                super::super::commands::finish_interactive_session_switch(
+                                    session, state,
+                                )
+                                .await;
+                                crate::interactive::state::sync_state_from_session(state, session);
+                                state.items.push(TranscriptItem::System(format!(
+                                    "Resumed session {}",
+                                    session.session.session_id()
+                                )));
+                            }
+                            Err(e) => state.items.push(TranscriptItem::System(format!(
+                                "Failed to resume session: {e}"
+                            ))),
+                        }
+                    }
+                }
+                Some(SelectorKind::Login) => {
+                    open_connect_for_provider(&item.id, session, state);
+                }
+                Some(SelectorKind::ConnectMethod) => {
+                    let target = state
+                        .connect_provider_target
+                        .take()
+                        .unwrap_or_default();
+                    if !target.is_empty() {
+                        match item.id.as_str() {
+                            "oauth" => {
+                                let auth_file = state.auth_file.clone();
+                                spawned = Some(spawn_oauth_login(
+                                    &target,
+                                    auth_file,
+                                    state,
+                                    agent_tx,
+                                ));
+                            }
+                            "api_key" => {
+                                if !state.has_tool_approval() {
+                                    let display = mehh_ai::find_provider_spec(&target)
+                                        .map(|s| s.display_name.to_string())
+                                        .unwrap_or_else(|| target.clone());
+                                    state.connect_input = Some(ConnectInputState {
+                                        kind: ConnectInputKind::ApiKey {
+                                            provider: target,
+                                            display_name: display,
+                                        },
+                                        value: String::new(),
+                                        masked: true,
+                                        error: None,
+                                    });
+                                    state.open_modal(Selector {
+                                        kind: SelectorKind::ConnectInput,
+                                        list: SelectList::new(Vec::new(), 1),
+                                        settings_list: None,
+                                    });
+                                }
+                            }
+                            "refresh_models" => {
+                                trigger_model_refresh(&target, session, state, true, agent_tx)
+                                    .await;
+                            }
+                            "disconnect" => {
+                                disconnect_provider(&target, session, state).await;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        "escape" => {
+            let had_filter = state.selector.as_ref().is_some_and(|s| {
+                !s.list.filter.is_empty()
+                    || s.settings_list
+                        .as_ref()
+                        .is_some_and(|sl| !sl.filter.is_empty())
+            });
+            if had_filter {
+                if let Some(sel) = state.selector.as_mut() {
+                    sel.list.set_filter("");
+                    if let Some(ref mut sl) = sel.settings_list {
+                        sl.set_filter("");
+                        sl.clear_status();
+                    }
+                }
+                sync_theme_preview(state);
+            } else {
+                state.close_modal();
+            }
+        }
+        "up" | "down" | "pageup" | "pagedown" => {
+            if let Some(sel) = state.selector.as_mut() {
+                if sel.kind == SelectorKind::Settings {
+                    if let Some(ref mut sl) = sel.settings_list {
+                        match key_str {
+                            "up" => sl.move_up(),
+                            "down" => sl.move_down(),
+                            "pageup" => sl.page_up(),
+                            "pagedown" => sl.page_down(),
+                            _ => {}
+                        }
+                        sl.clear_status();
+                        sync_settings_list_selection(sel);
+                    } else {
+                        match key_str {
+                            "up" => sel.list.move_up(),
+                            "down" => sel.list.move_down(),
+                            "pageup" => sel.list.page_up(),
+                            "pagedown" => sel.list.page_down(),
+                            _ => {}
+                        }
+                    }
+                } else {
+                    match key_str {
+                        "up" => sel.list.move_up(),
+                        "down" => sel.list.move_down(),
+                        "pageup" => sel.list.page_up(),
+                        "pagedown" => sel.list.page_down(),
+                        _ => {}
+                    }
+                }
+            }
+            sync_theme_preview(state);
+        }
+        _ => {}
+    }
+    spawned
+}
+
+/// Handles direct mouse wheel and click interactions across the TUI frame.
+#[cfg(test)]
+pub(in crate::interactive) async fn handle_mouse_event(
+    mouse: crossterm::event::MouseEvent,
+    session: &mut AgentSession,
+    state: &mut InteractiveState,
+    editor: &mut Editor,
+    wheel_accelerator: &mut WheelScrollAccelerator,
+    keybindings: &Keybindings,
+    agent_tx: &tokio::sync::mpsc::UnboundedSender<AgentSignal>,
+) -> bool {
+    handle_mouse_event_inner(
+        mouse,
+        session,
+        state,
+        editor,
+        wheel_accelerator,
+        keybindings,
+        agent_tx,
+    )
+    .await
+    .0
+}
+
+#[cfg(test)]
+pub(in crate::interactive) async fn handle_mouse_event_inner(
+    mouse: crossterm::event::MouseEvent,
+    session: &mut AgentSession,
+    state: &mut InteractiveState,
+    editor: &mut Editor,
+    wheel_accelerator: &mut WheelScrollAccelerator,
+    keybindings: &Keybindings,
+    agent_tx: &tokio::sync::mpsc::UnboundedSender<AgentSignal>,
+) -> (bool, Option<tokio::task::AbortHandle>) {
+    handle_mouse_event_with_mcp(
+        mouse,
+        session,
+        state,
+        editor,
+        wheel_accelerator,
+        keybindings,
+        agent_tx,
+        None,
+        false,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(in crate::interactive) async fn handle_mouse_event_with_mcp(
+    mouse: crossterm::event::MouseEvent,
+    session: &mut AgentSession,
+    state: &mut InteractiveState,
+    editor: &mut Editor,
+    wheel_accelerator: &mut WheelScrollAccelerator,
+    keybindings: &Keybindings,
+    agent_tx: &tokio::sync::mpsc::UnboundedSender<AgentSignal>,
+    mcp_manager: Option<&mut McpManager>,
+    codemode_enabled: bool,
+) -> (bool, Option<tokio::task::AbortHandle>) {
+    match mouse.kind {
+        MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+            let up = matches!(mouse.kind, MouseEventKind::ScrollUp);
+            if state.selector.as_ref().is_some_and(|s| s.kind == SelectorKind::ToolApproval) {
+                if state.prune_stale_tool_approval() {
+                    return (true, None);
+                }
+                if !approval_guard_allows(
+                    state.approval_first_rendered_at,
+                    std::time::Instant::now(),
+                ) {
+                    return (false, None);
+                }
+            }
+            if let Some(ref mut sel) = state.selector {
+                if sel.kind == SelectorKind::ConnectInput {
+                    return (false, None);
+                }
+                if sel.kind == SelectorKind::Settings {
+                    if let Some(ref mut sl) = sel.settings_list {
+                        if up {
+                            sl.move_up();
+                        } else {
+                            sl.move_down();
+                        }
+                        sl.clear_status();
+                        sync_settings_list_selection(sel);
+                    } else if up {
+                        sel.list.move_up();
+                    } else {
+                        sel.list.move_down();
+                    }
+                } else if up {
+                    sel.list.move_up();
+                } else {
+                    sel.list.move_down();
+                }
+                sync_theme_preview(state);
+                return (true, None);
+            }
+            if let Some(ref mut ac) = editor.autocomplete {
+                if up {
+                    ac.move_up();
+                } else {
+                    ac.move_down();
+                }
+                return (true, None);
+            }
+            static SCROLL_EPOCH: std::sync::OnceLock<std::time::Instant> =
+                std::sync::OnceLock::new();
+            let now_ms = SCROLL_EPOCH
+                .get_or_init(std::time::Instant::now)
+                .elapsed()
+                .as_secs_f64()
+                * 1000.0;
+            let lines = wheel_accelerator.next(if up { -1 } else { 1 }, now_ms);
+            let max_scroll = state.last_max_scroll.load(Ordering::Relaxed);
+            if up {
+                scroll_up_anchored(state, lines, max_scroll);
+            } else {
+                scroll_down_anchored(state, lines, max_scroll);
+            }
+            (true, None)
+        }
+        MouseEventKind::Down(crossterm::event::MouseButton::Left) => {
+            let row = mouse.row as usize;
+            let col = mouse.column as usize;
+            let action = state
+                .click_regions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .rfind(|r| r.row == row && col >= r.col_start && col < r.col_end)
+                .map(|r| r.action.clone());
+
+            let Some(action) = action else {
+                return (false, None);
+            };
+
+            if state.has_tool_approval() && !matches!(action, ClickAction::ApproveToolChoice(_)) {
+                return (false, None);
+            }
+            if state.selector.is_some()
+                && !matches!(
+                    action,
+                    ClickAction::SelectModalRow(_)
+                        | ClickAction::ClickSettingsRow { .. }
+                        | ClickAction::ApproveToolChoice(_)
+                        | ClickAction::CloseModal
+                )
+            {
+                return (false, None);
+            }
+
+            let mut spawned_task = None;
+            match action {
+                ClickAction::OpenModelPicker => {
+                    if state.is_busy {
+                        state.items.push(TranscriptItem::System(
+                            "Cannot switch models while a turn is running.".to_string(),
+                        ));
+                    } else {
+                        open_model_selector(session, state);
+                    }
+                }
+                ClickAction::OpenConnectProvider => {
+                    if state.is_busy {
+                        state.items.push(TranscriptItem::System(
+                            "Cannot connect a provider while a turn is running.".to_string(),
+                        ));
+                    } else {
+                        open_connect_provider_selector(session, state);
+                    }
+                }
+                ClickAction::CycleThinking => {
+                    cycle_session_thinking(session, state);
+                }
+                ClickAction::OpenThinkingPicker => {
+                    let _ = handle_slash_command("/thinking", session, state, None, false).await;
+                }
+                ClickAction::OpenModePicker => {
+                    let _ = handle_slash_command("/mode", session, state, None, false).await;
+                }
+                ClickAction::OpenSandboxStatus => {
+                    state.items.push(TranscriptItem::System(
+                        crate::interactive::commands::format_sandbox_status(session).await,
+                    ));
+                }
+                ClickAction::OpenSessionSwitcher => {
+                    open_session_switcher(session, state);
+                }
+                ClickAction::NewSession => {
+                    if state.is_busy {
+                        state.items.push(TranscriptItem::System(
+                            "Cannot start a new session while a turn is running.".to_string(),
+                        ));
+                    } else {
+                        let _ = handle_slash_command(
+                            "/new",
+                            session,
+                            state,
+                            mcp_manager,
+                            codemode_enabled,
+                        )
+                        .await;
+                    }
+                }
+                ClickAction::OpenSettings => {
+                    if state.is_busy {
+                        state.items.push(TranscriptItem::System(
+                            "Cannot change settings while a turn is running.".to_string(),
+                        ));
+                    } else {
+                        let _ = handle_slash_command("/settings", session, state, None, false).await;
+                    }
+                }
+                ClickAction::OpenHelp => {
+                    let _ = handle_slash_command("/help", session, state, None, false).await;
+                }
+                ClickAction::ScrollToBottom => {
+                    state.scroll_offset = 0;
+                    state.scroll_anchor.store(0, Ordering::Relaxed);
+                }
+                ClickAction::SelectModalRow(idx) => {
+                    if state.rendered_modal_generation.load(Ordering::Relaxed)
+                        != state.modal_generation
+                    {
+                        return (false, None);
+                    }
+                    let Some(ref mut sel) = state.selector else {
+                        return (false, None);
+                    };
+                    if matches!(
+                        sel.kind,
+                        SelectorKind::Settings
+                            | SelectorKind::ConnectInput
+                            | SelectorKind::ToolApproval
+                    ) {
+                        return (false, None);
+                    }
+                    if idx >= sel.list.filtered_indices().len() {
+                        return (false, None);
+                    }
+                    sel.list.selected = idx;
+                    spawned_task = handle_non_approval_selector_key_with_mcp(
+                        "enter",
+                        keybindings,
+                        session,
+                        state,
+                        agent_tx,
+                        mcp_manager,
+                        codemode_enabled,
+                    )
+                    .await;
+                }
+                ClickAction::ClickSettingsRow {
+                    filtered_idx,
+                    setting_id,
+                } => {
+                    if state.rendered_modal_generation.load(Ordering::Relaxed)
+                        != state.modal_generation
+                    {
+                        return (false, None);
+                    }
+                    if state.is_busy {
+                        if let Some(ref mut sl) =
+                            state.selector.as_mut().and_then(|s| s.settings_list.as_mut())
+                        {
+                            sl.set_status("Cannot change settings while a turn is running.", true);
+                        } else {
+                            state.close_modal();
+                            state.items.push(TranscriptItem::System(
+                                "Cannot change settings while a turn is running.".to_string(),
+                            ));
+                        }
+                        return (true, None);
+                    }
+                    let Some(ref mut sel) = state.selector else {
+                        return (false, None);
+                    };
+                    if sel.kind != SelectorKind::Settings {
+                        return (false, None);
+                    }
+                    if let Some(ref mut sl) = sel.settings_list {
+                        let sl_filtered = sl.filtered_indices();
+                        let Some(&raw_idx) = sl_filtered.get(filtered_idx) else {
+                            return (false, None);
+                        };
+                        if sl.items.get(raw_idx).is_none_or(|it| it.id != setting_id) {
+                            return (false, None);
+                        }
+                        sl.selected = filtered_idx;
+                        sync_settings_list_selection(sel);
+                    } else {
+                        let list_filtered = sel.list.filtered_indices();
+                        let Some(&raw_idx) = list_filtered.get(filtered_idx) else {
+                            return (false, None);
+                        };
+                        if sel.list.items.get(raw_idx).is_none_or(|it| it.id != setting_id) {
+                            return (false, None);
+                        }
+                        sel.list.selected = filtered_idx;
+                    }
+                    cycle_active_setting_and_refresh(&setting_id, true, session, state).await;
+                }
+                ClickAction::ApproveToolChoice(choice_id) => {
+                    if state.prune_stale_tool_approval() {
+                        return (true, None);
+                    }
+                    if !approval_guard_allows(
+                        state.approval_first_rendered_at,
+                        std::time::Instant::now(),
+                    ) {
+                        return (false, None);
+                    }
+                    if let Some(decision) =
+                        tool_approval_decision("enter", keybindings, Some(&choice_id))
+                    {
+                        apply_tool_approval_decision(decision, session, state).await;
+                    }
+                }
+                ClickAction::SelectAutocompleteRow(idx) => {
+                    if state.rendered_autocomplete_generation.load(Ordering::Relaxed)
+                        != state.autocomplete_generation
+                    {
+                        return (false, None);
+                    }
+                    let Some(ref mut ac) = editor.autocomplete else {
+                        return (false, None);
+                    };
+                    if idx >= ac.filtered_indices().len() {
+                        return (false, None);
+                    }
+                    ac.selected = idx;
+                    if editor.accept_autocomplete() {
+                        super::super::commands::update_autocomplete_for_state(
+                            editor,
+                            session,
+                            state,
+                            Some(agent_tx),
+                        );
+                    }
+                }
+                ClickAction::CloseModal => {
+                    if state.rendered_modal_generation.load(Ordering::Relaxed)
+                        != state.modal_generation
+                    {
+                        return (false, None);
+                    }
+                    if !state.has_tool_approval() && state.selector.is_some() {
+                        state.close_modal();
+                    }
+                }
+            }
+            (true, spawned_task)
+        }
+        MouseEventKind::Down(crossterm::event::MouseButton::Right) => {
+            if state.has_tool_approval() {
+                return (false, None);
+            }
+            let row = mouse.row as usize;
+            let col = mouse.column as usize;
+            let action = state
+                .click_regions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .rfind(|r| r.row == row && col >= r.col_start && col < r.col_end)
+                .map(|r| r.action.clone());
+
+            match action {
+                Some(ClickAction::CycleThinking) if state.selector.is_none() => {
+                    let _ = handle_slash_command("/thinking", session, state, None, false).await;
+                    (true, None)
+                }
+                Some(ClickAction::SelectModalRow(idx)) => {
+                    if state.rendered_modal_generation.load(Ordering::Relaxed)
+                        != state.modal_generation
+                    {
+                        return (false, None);
+                    }
+                    if let Some(ref mut sel) = state.selector {
+                        if matches!(
+                            sel.kind,
+                            SelectorKind::Settings
+                                | SelectorKind::ConnectInput
+                                | SelectorKind::ToolApproval
+                        ) {
+                            return (false, None);
+                        }
+                        if idx >= sel.list.filtered_indices().len() {
+                            return (false, None);
+                        }
+                        sel.list.selected = idx;
+                        sync_theme_preview(state);
+                        return (true, None);
+                    }
+                    (false, None)
+                }
+                _ => (false, None),
+            }
+        }
+        _ => (false, None),
+    }
+}
+
+pub(in crate::interactive) const APPROVAL_MIN_DISPLAY_MS: u64 = 250;
+
+pub(in crate::interactive) fn approval_guard_allows(
+    first_rendered_at: Option<std::time::Instant>,
+    now: std::time::Instant,
+) -> bool {
+    first_rendered_at.is_some_and(|t| {
+        now.saturating_duration_since(t) >= Duration::from_millis(APPROVAL_MIN_DISPLAY_MS)
+    })
+}
+
+pub(in crate::interactive) async fn handle_tool_approval_key(
+    key_str: &str,
+    keybindings: &Keybindings,
+    session: &mut AgentSession,
+    state: &mut InteractiveState,
+) -> bool {
+    if state.prune_stale_tool_approval() {
+        return false;
+    }
+    let Some(rendered_at) = state.approval_first_rendered_at else {
+        // Zero-frame guard: prompt has not rendered yet, reject all approval keypresses.
+        return false;
+    };
+    if !approval_guard_allows(Some(rendered_at), std::time::Instant::now()) {
+        return false;
+    }
+    let selected_id = state
+        .selector
+        .as_ref()
+        .and_then(|s| s.list.selected_item())
+        .map(|i| i.id.clone());
+    match key_str {
+        "up" => {
+            if let Some(sel) = state.selector.as_mut() {
+                sel.list.move_up();
+            }
+            return false;
+        }
+        "down" => {
+            if let Some(sel) = state.selector.as_mut() {
+                sel.list.move_down();
+            }
+            return false;
+        }
+        "pageup" => {
+            if let Some(sel) = state.selector.as_mut() {
+                sel.list.page_up();
+            }
+            return false;
+        }
+        "pagedown" => {
+            if let Some(sel) = state.selector.as_mut() {
+                sel.list.page_down();
+            }
+            return false;
+        }
+        _ => {}
+    }
+
+    if let Some(decision) = tool_approval_decision(key_str, keybindings, selected_id.as_deref()) {
+        apply_tool_approval_decision(decision, session, state).await;
+        return true;
+    }
+    false
+}
+
+fn matches_slash_command(input: &str, cmd: &str) -> bool {
+    let trimmed = input.trim();
+    let Some(prefix) = trimmed.get(..cmd.len()) else {
+        return false;
+    };
+    if !prefix.eq_ignore_ascii_case(cmd) {
+        return false;
+    }
+    let rest = &trimmed[cmd.len()..];
+    rest.is_empty() || rest.starts_with(char::is_whitespace)
+}
+
+pub(in crate::interactive) fn is_login_slash_command(input: &str) -> bool {
+    matches_slash_command(input, "/login")
+}
+
+pub(in crate::interactive) fn is_undo_slash_command(input: &str) -> bool {
+    matches_slash_command(input, "/undo")
+}
+
+pub(in crate::interactive) fn scrub_sensitive_submission(editor: &mut Editor) {
+    editor.scrub_last_history_if(|entry| {
+        let candidate = crate::interactive::state::peel_follow_up_prefixes(entry.trim_start())
+            .trim_start();
+        candidate
+            .get(..6)
+            .is_some_and(|p| p.eq_ignore_ascii_case("/login"))
+            && candidate[6..].starts_with(char::is_whitespace)
+    });
+}
+
+pub(in crate::interactive) async fn queue_busy_submission(
+    trimmed: &str,
+    force_follow_up: bool,
+    session: &AgentSession,
+    state: &mut InteractiveState,
+) -> bool {
+    let trimmed = trimmed.trim();
+    let inner = crate::interactive::state::peel_follow_up_prefixes(trimmed);
+    if is_login_slash_command(trimmed) || is_login_slash_command(inner) {
+        state.items.push(TranscriptItem::System(
+            "Cannot run /login while a turn is running; wait for the turn to finish and retry."
+                .to_string(),
+        ));
+        return false;
+    }
+    if is_undo_slash_command(trimmed) || is_undo_slash_command(inner) {
+        state.items.push(TranscriptItem::System(
+            "Cannot run /undo while a turn is running; wait for the turn to finish and retry."
+                .to_string(),
+        ));
+        return false;
+    }
+    let blocked_cmd = super::super::commands::find_builtin_slash_command(trimmed)
+        .filter(|cmd| !cmd.eq_ignore_ascii_case("/follow-up"))
+        .or_else(|| {
+            super::super::commands::find_builtin_slash_command(inner)
+                .filter(|cmd| !cmd.eq_ignore_ascii_case("/follow-up"))
+        });
+    if let Some(cmd) = blocked_cmd {
+        state.items.push(TranscriptItem::System(format!(
+            "Cannot run {cmd} while a turn is running; wait for the turn to finish and retry."
+        )));
+        return false;
+    }
+    let has_follow_up_prefix = crate::interactive::state::strip_follow_up_prefix(trimmed).is_some()
+        || trimmed.eq_ignore_ascii_case("/follow-up");
+    if has_follow_up_prefix && inner.is_empty() {
+        state.items.push(TranscriptItem::System(
+            "Usage: /follow-up <message>".to_string(),
+        ));
+        return false;
+    }
+    let (is_follow_up, raw_msg) = if force_follow_up {
+        let msg = if has_follow_up_prefix { inner } else { trimmed };
+        if msg.is_empty() {
+            state.items.push(TranscriptItem::System(
+                "Usage: /follow-up <message>".to_string(),
+            ));
+            return false;
+        }
+        (true, msg.to_string())
+    } else {
+        match route_busy_input(trimmed) {
+            BusyInput::Steer(text) => (false, text),
+            BusyInput::FollowUp(text) => (true, text),
+        }
+    };
+    let expanded_cmd = session.expand_input(&raw_msg);
+    let (expanded_text, blocks) =
+        match super::tasks::expand_prompt_with_files_async(&session.cwd, &expanded_cmd).await {
+            Ok(v) => v,
+            Err(e) => {
+                state.items.push(TranscriptItem::System(format!(
+                    "Failed to attach @file: {e}"
+                )));
+                return false;
+            }
+        };
+    if is_follow_up {
+        session.follow_up_with_blocks(expanded_text, blocks);
+        state.items.push(TranscriptItem::System(format!(
+            "Queued follow-up: {raw_msg}"
+        )));
+    } else {
+        session.steer_with_blocks(expanded_text, blocks);
+        state.items.push(TranscriptItem::System(format!(
+            "Queued steering message: {raw_msg}"
+        )));
+    }
+    true
+}
+
+================================================================================
+FILE: crates/mehh-coding-agent/tests/test_tui_headless_e2e.rs (722 lines)
+================================================================================
+
+use std::ffi::OsString;
+use std::fs;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use mehh_agent::AgentEvent;
+use mehh_ai::{FauxProvider, KNOWN_PROVIDERS, faux_assistant_message, faux_model};
+use mehh_coding_agent::{
+    AgentSession, InteractiveState, SelectorKind, SessionManager, Settings, SlashCommandOutcome,
+    apply_agent_event, handle_slash_command, render_interactive_frame,
+};
+use mehh_tui::{Editor, MockTerminal, TuiRenderer, strip_ansi, visible_width};
+
+static TUI_SEQ: AtomicU64 = AtomicU64::new(0);
+static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+struct TempWorkspace {
+    root: PathBuf,
+    home: PathBuf,
+    ws: PathBuf,
+}
+
+impl TempWorkspace {
+    fn new(prefix: &str) -> Self {
+        let seq = TUI_SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "mehh_tui_e2e_{prefix}_{}_{}",
+            std::process::id(),
+            seq
+        ));
+        let home = root.join("home");
+        let ws = home.join("ws");
+        fs::create_dir_all(ws.join(".git")).expect("create temp tui workspace");
+        Self { root, home, ws }
+    }
+}
+
+impl Drop for TempWorkspace {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+struct IsolatedEnvGuard {
+    saved: Vec<(String, Option<OsString>)>,
+}
+
+impl IsolatedEnvGuard {
+    fn isolate(home: &PathBuf) -> Self {
+        fs::create_dir_all(home).expect("create isolated home dir");
+        let mut keys: Vec<String> = vec![
+            "HOME".to_string(),
+            "USERPROFILE".to_string(),
+            "HOMEDRIVE".to_string(),
+            "HOMEPATH".to_string(),
+            "XDG_CONFIG_HOME".to_string(),
+            "XDG_DATA_HOME".to_string(),
+            "XDG_STATE_HOME".to_string(),
+            "APPDATA".to_string(),
+            "LOCALAPPDATA".to_string(),
+            "GOOGLE_API_KEY".to_string(),
+            "AWS_BEARER_TOKEN_BEDROCK".to_string(),
+            "API_KEY".to_string(),
+        ];
+        for spec in KNOWN_PROVIDERS {
+            let trimmed = spec.env_var.trim();
+            if !trimmed.is_empty() && !keys.iter().any(|k| k == trimmed) {
+                keys.push(trimmed.to_string());
+            }
+        }
+
+        let mut seen = std::collections::HashSet::with_capacity(keys.len());
+        keys.retain(|k| !k.is_empty() && seen.insert(k.clone()));
+
+        let mut saved = Vec::with_capacity(keys.len());
+        for key in keys {
+            saved.push((key.clone(), std::env::var_os(&key)));
+            unsafe {
+                if key == "HOME" || key == "USERPROFILE" {
+                    std::env::set_var(&key, home);
+                } else {
+                    std::env::remove_var(&key);
+                }
+            }
+        }
+        Self { saved }
+    }
+}
+
+impl Drop for IsolatedEnvGuard {
+    fn drop(&mut self) {
+        for (key, val) in self.saved.drain(..).rev() {
+            unsafe {
+                match val {
+                    Some(v) => std::env::set_var(&key, v),
+                    None => std::env::remove_var(&key),
+                }
+            }
+        }
+    }
+}
+
+fn new_test_session(dir: &PathBuf) -> AgentSession {
+    AgentSession::new(
+        dir.clone(),
+        faux_model(),
+        Arc::new(FauxProvider::new()),
+        SessionManager::in_memory(dir),
+        Settings::default(),
+    )
+}
+
+fn has_unterminated_escape(line: &str) -> bool {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == 0x1b {
+            if i + 1 >= bytes.len() {
+                return true;
+            }
+            match bytes[i + 1] {
+                b'[' => {
+                    let mut j = i + 2;
+                    while j < bytes.len() && !(0x40..=0x7e).contains(&bytes[j]) {
+                        j += 1;
+                    }
+                    if j >= bytes.len() {
+                        return true;
+                    }
+                    i = j + 1;
+                    continue;
+                }
+                b']' => {
+                    let mut j = i + 2;
+                    let mut closed = false;
+                    while j < bytes.len() {
+                        if bytes[j] == 0x07 {
+                            closed = true;
+                            j += 1;
+                            break;
+                        }
+                        if bytes[j] == 0x1b && j + 1 < bytes.len() && bytes[j + 1] == b'\\' {
+                            closed = true;
+                            j += 2;
+                            break;
+                        }
+                        j += 1;
+                    }
+                    if !closed {
+                        return true;
+                    }
+                    i = j;
+                    continue;
+                }
+                b'P' | b'X' | b'^' | b'_' => {
+                    let mut j = i + 2;
+                    let mut closed = false;
+                    while j < bytes.len() {
+                        if bytes[j] == 0x07 {
+                            closed = true;
+                            j += 1;
+                            break;
+                        }
+                        if bytes[j] == 0x1b && j + 1 < bytes.len() && bytes[j + 1] == b'\\' {
+                            closed = true;
+                            j += 2;
+                            break;
+                        }
+                        j += 1;
+                    }
+                    if !closed {
+                        return true;
+                    }
+                    i = j;
+                    continue;
+                }
+                _ => {
+                    i += 2;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn assert_frame_invariants(lines: &[String], width: usize, height: usize) {
+    assert_eq!(
+        lines.len(),
+        height,
+        "frame line count {} must equal terminal height {height}",
+        lines.len()
+    );
+    for (idx, line) in lines.iter().enumerate() {
+        assert!(
+            !line.contains('\r') && !line.contains('\n'),
+            "row {idx} contains embedded CR/LF: {line:?}"
+        );
+        assert!(
+            !has_unterminated_escape(line),
+            "row {idx} contains unterminated escape sequence: {line:?}"
+        );
+        let raw_w = visible_width(line);
+        assert!(
+            raw_w <= width,
+            "row {idx} ANSI visible_width exceeds viewport width {width} (got {raw_w}): {line:?}"
+        );
+        let clean = strip_ansi(line);
+        let w = visible_width(&clean);
+        assert!(
+            w <= width,
+            "row {idx} exceeds viewport width {width} (got {w}): '{clean}'"
+        );
+    }
+}
+
+fn render_to_mock(
+    state: &InteractiveState,
+    editor: &Editor,
+    session: &AgentSession,
+    renderer: &mut TuiRenderer,
+    term: &mut MockTerminal,
+) -> String {
+    let (cols, rows) = (term.cols as usize, term.rows as usize);
+    let lines = render_interactive_frame(state, editor, session, cols, rows);
+    assert_frame_invariants(&lines, cols, rows);
+    renderer
+        .render_frame(term, lines.clone(), false)
+        .expect("MockTerminal render_frame must succeed");
+    lines
+        .iter()
+        .map(|l| strip_ansi(l))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[tokio::test]
+async fn tui_renders_startup_and_conversation_turn_within_bounds() {
+    let _env_lock = ENV_LOCK.lock().await;
+    let ws = TempWorkspace::new("startup_turn");
+    let _env = IsolatedEnvGuard::isolate(&ws.home);
+    let session = new_test_session(&ws.ws);
+    let mut state = InteractiveState::new(Vec::new(), &Settings::default());
+    let editor = Editor::new().with_prefix("> ");
+    let mut renderer = TuiRenderer::new();
+    let mut term = MockTerminal::new(90, 28);
+
+    let welcome = render_to_mock(&state, &editor, &session, &mut renderer, &mut term);
+    assert!(welcome.contains("mehh"));
+    assert!(welcome.contains("Faux Model"));
+
+    let reply = faux_assistant_message("Đây là phản hồi tiếng Việt từ faux model.");
+    apply_agent_event(&mut state, &AgentEvent::AgentStart);
+    apply_agent_event(
+        &mut state,
+        &AgentEvent::MessageStart {
+            message: mehh_ai::Message::Assistant(reply.clone()),
+        },
+    );
+    apply_agent_event(
+        &mut state,
+        &AgentEvent::MessageEnd {
+            message: mehh_ai::Message::Assistant(reply),
+        },
+    );
+    apply_agent_event(
+        &mut state,
+        &AgentEvent::AgentEnd {
+            messages: Vec::new(),
+        },
+    );
+
+    let after = render_to_mock(&state, &editor, &session, &mut renderer, &mut term);
+    assert!(after.contains("phản hồi tiếng Việt"));
+    assert!(!term.full_output().is_empty());
+}
+
+#[tokio::test]
+async fn tui_slash_commands_update_state_and_render_cleanly() {
+    let _env_lock = ENV_LOCK.lock().await;
+    let ws = TempWorkspace::new("slash_cmds");
+    let _env = IsolatedEnvGuard::isolate(&ws.home);
+
+    let mut session = new_test_session(&ws.ws);
+    let mut state = InteractiveState::new(Vec::new(), &Settings::default());
+    let editor = Editor::new().with_prefix("> ");
+    let mut renderer = TuiRenderer::new();
+    let mut term = MockTerminal::new(100, 32);
+
+    let help_out = handle_slash_command("/help", &mut session, &mut state, None, false).await;
+    assert!(matches!(help_out, SlashCommandOutcome::Handled));
+    let help_frame = render_to_mock(&state, &editor, &session, &mut renderer, &mut term);
+    assert!(
+        help_frame.contains("/help") && help_frame.contains("Keybindings:"),
+        "expected /help output in frame:\n{help_frame}"
+    );
+
+    let tools_out = handle_slash_command("/tools", &mut session, &mut state, None, false).await;
+    assert!(matches!(tools_out, SlashCommandOutcome::Handled));
+    let tools_frame = render_to_mock(&state, &editor, &session, &mut renderer, &mut term);
+    assert!(
+        tools_frame.contains("Active tools") && tools_frame.contains("read"),
+        "expected /tools output in frame:\n{tools_frame}"
+    );
+
+    let settings_out =
+        handle_slash_command("/settings", &mut session, &mut state, None, false).await;
+    assert!(matches!(settings_out, SlashCommandOutcome::Handled));
+    assert_eq!(
+        state.selector.as_ref().map(|s| s.kind),
+        Some(SelectorKind::Settings)
+    );
+    let settings_frame = render_to_mock(&state, &editor, &session, &mut renderer, &mut term);
+    assert!(
+        settings_frame.contains("Settings"),
+        "expected Settings modal in frame:\n{settings_frame}"
+    );
+    state.close_modal();
+
+    let mode_out = handle_slash_command("/mode", &mut session, &mut state, None, false).await;
+    assert!(matches!(mode_out, SlashCommandOutcome::Handled));
+    assert_eq!(
+        state.selector.as_ref().map(|s| s.kind),
+        Some(SelectorKind::Mode)
+    );
+    let mode_frame = render_to_mock(&state, &editor, &session, &mut renderer, &mut term);
+    assert!(
+        mode_frame.contains("smart_approve") || mode_frame.contains("auto"),
+        "expected mode picker options in frame:\n{mode_frame}"
+    );
+    state.close_modal();
+
+    // With isolated empty HOME and cleared provider env vars, /model must not leak host credentials.
+    let model_out = handle_slash_command("/model", &mut session, &mut state, None, false).await;
+    assert!(matches!(model_out, SlashCommandOutcome::Handled));
+    assert!(
+        state.selector.is_some(),
+        "/model should open a selector (Model or Connect redirect)"
+    );
+    assert!(
+        state.items.iter().any(|item| matches!(
+            item,
+            mehh_coding_agent::TranscriptItem::System(msg)
+                if msg.contains("No models available yet") || msg.contains("No provider connected yet")
+        )),
+        "expected disconnected-provider isolation on /model"
+    );
+    let model_frame = render_to_mock(&state, &editor, &session, &mut renderer, &mut term);
+    assert!(
+        !model_frame.contains("✓ connected")
+            && (model_frame.contains("Connect") || model_frame.contains("Anthropic")),
+        "expected clean connect selector modal without host credentials on /model:\n{model_frame}"
+    );
+    state.close_modal();
+
+    let clear_outcome =
+        handle_slash_command("/clear", &mut session, &mut state, None, false).await;
+    assert!(matches!(clear_outcome, SlashCommandOutcome::Handled));
+    assert!(state.items.is_empty(), "/clear must empty transcript items");
+    let cleared = render_to_mock(&state, &editor, &session, &mut renderer, &mut term);
+    assert!(cleared.contains("mehh"));
+}
+
+#[tokio::test]
+async fn tui_handles_resize_with_unicode_and_code_blocks() {
+    let _env_lock = ENV_LOCK.lock().await;
+    let ws = TempWorkspace::new("resize_unicode");
+    let _env = IsolatedEnvGuard::isolate(&ws.home);
+    let session = new_test_session(&ws.ws);
+    let mut state = InteractiveState::new(Vec::new(), &Settings::default());
+    let editor = Editor::new().with_prefix("> ");
+    let mut renderer = TuiRenderer::new();
+    let mut term = MockTerminal::new(120, 40);
+
+    state.items.push(mehh_coding_agent::TranscriptItem::User(
+        "Kiểm tra xuống dòng với tiếng Việt có dấu và ký tự rộng: 你好世界 🦀".to_string(),
+    ));
+    state
+        .items
+        .push(mehh_coding_agent::TranscriptItem::Assistant {
+            thinking: "Phân tích bố cục...".to_string(),
+            text: "Đoạn mã mẫu:\n```rust\nfn very_long_function_name_for_wrapping_check(param_one: usize, param_two: &str) -> usize { param_one + param_two.len() }\n```".to_string(),
+        });
+
+    for (cols, rows) in [(120u16, 40u16), (80, 24), (50, 16), (30, 10)] {
+        term.cols = cols;
+        term.rows = rows;
+        renderer.reset();
+        let frame = render_to_mock(&state, &editor, &session, &mut renderer, &mut term);
+        assert!(!frame.is_empty(), "frame empty at {cols}x{rows}");
+    }
+}
+
+#[tokio::test]
+async fn tui_renders_tool_execution_lifecycle_without_overflow() {
+    let _env_lock = ENV_LOCK.lock().await;
+    let ws = TempWorkspace::new("tool_lifecycle");
+    let _env = IsolatedEnvGuard::isolate(&ws.home);
+    let session = new_test_session(&ws.ws);
+    let mut state = InteractiveState::new(Vec::new(), &Settings::default());
+    let editor = Editor::new().with_prefix("> ");
+    let mut renderer = TuiRenderer::new();
+    let mut term = MockTerminal::new(84, 24);
+
+    let mut args = serde_json::Map::new();
+    args.insert(
+        "path".to_string(),
+        serde_json::Value::String("crates/mehh-cli/src/main.rs".to_string()),
+    );
+
+    apply_agent_event(
+        &mut state,
+        &AgentEvent::ToolExecutionStart {
+            tool_call_id: "call_e2e_1".to_string(),
+            tool_name: "read".to_string(),
+            args: args.clone(),
+        },
+    );
+    let running = render_to_mock(&state, &editor, &session, &mut renderer, &mut term);
+    assert!(running.contains("read"));
+
+    apply_agent_event(
+        &mut state,
+        &AgentEvent::ToolExecutionUpdate {
+            tool_call_id: "call_e2e_1".to_string(),
+            tool_name: "read".to_string(),
+            args,
+            partial_result: mehh_agent::AgentToolResult::text("line 1\nline 2\nline 3"),
+        },
+    );
+    let mid = render_to_mock(&state, &editor, &session, &mut renderer, &mut term);
+    assert!(
+        mid.contains("read") && mid.contains("line 1"),
+        "mid frame missing tool output: {mid}"
+    );
+
+    apply_agent_event(
+        &mut state,
+        &AgentEvent::ToolExecutionEnd {
+            tool_call_id: "call_e2e_1".to_string(),
+            tool_name: "read".to_string(),
+            result: mehh_agent::AgentToolResult::text("line 1\nline 2\nline 3\nline 4"),
+            is_error: false,
+            duration_ms: Some(12),
+        },
+    );
+    let done = render_to_mock(&state, &editor, &session, &mut renderer, &mut term);
+    assert!(
+        done.contains("read") && done.contains("12ms"),
+        "done frame missing tool duration: {done}"
+    );
+}
+
+#[tokio::test]
+async fn cache_opt_available_skills_precedes_current_date_and_cwd() {
+    let skills = vec![mehh_coding_agent::Skill {
+        name: "my-skill".to_string(),
+        description: "Deterministic skill description".to_string(),
+        file_path: PathBuf::from(".mehh/skills/my-skill/SKILL.md"),
+        base_dir: PathBuf::from(".mehh/skills/my-skill"),
+        disable_model_invocation: false,
+        root_dir: None,
+    }];
+    let prompt = mehh_coding_agent::build_system_prompt_with_skills_and_preloaded_context(
+        std::path::Path::new("/tmp/ws"),
+        None,
+        None,
+        &["read"],
+        &skills,
+        &[],
+    );
+    let skills_idx = prompt.find("<available_skills>").expect("skills section");
+    let date_idx = prompt.find("<current_date>").expect("current_date section");
+    let cwd_idx = prompt.find("<cwd>").expect("cwd section");
+    assert!(
+        skills_idx < date_idx && date_idx < cwd_idx,
+        "static <available_skills> must precede dynamic <current_date> and <cwd>: {prompt}"
+    );
+}
+
+#[tokio::test]
+async fn cache_opt_proactive_compaction_anchors_on_provider_usage() {
+    let entry = |id: &str, parent_id: Option<&str>, message: mehh_ai::Message| {
+        mehh_coding_agent::SessionEntry {
+            id: id.to_string(),
+            parent_id: parent_id.map(str::to_string),
+            timestamp: "2026-11-29T00:00:00Z".to_string(),
+            kind: mehh_coding_agent::SessionEntryKind::Message { message },
+        }
+    };
+    let u1 = mehh_ai::Message::User(mehh_ai::UserMessage {
+        content: mehh_ai::UserContent::Text("short".to_string()),
+        timestamp: mehh_ai::now_ms(),
+    });
+    let a1 = mehh_ai::Message::Assistant(mehh_ai::AssistantMessage {
+        content: vec![mehh_ai::AssistantContentBlock::Text(
+            mehh_ai::TextContent {
+                text: "ok".to_string(),
+                text_signature: None,
+            },
+        )],
+        api: "anthropic-messages".to_string(),
+        provider: "anthropic".to_string(),
+        model: "claude-sonnet-4-5".to_string(),
+        response_id: None,
+        usage: mehh_ai::Usage {
+            input: 5_000,
+            output: 100,
+            cache_read: 185_000,
+            cache_write: 0,
+            total_tokens: 190_100,
+            cost: mehh_ai::UsageCost::default(),
+        },
+        stop_reason: mehh_ai::StopReason::Stop,
+        error_message: None,
+        timestamp: mehh_ai::now_ms(),
+    });
+    let u2 = mehh_ai::Message::User(mehh_ai::UserMessage {
+        content: mehh_ai::UserContent::Text("follow-up".to_string()),
+        timestamp: mehh_ai::now_ms(),
+    });
+    let e1 = entry("e1", None, u1.clone());
+    let e2 = entry("e2", Some("e1"), a1.clone());
+    let e3 = entry("e3", Some("e2"), u2.clone());
+    let entries = vec![&e1, &e2, &e3];
+    let msgs = vec![u1, a1, u2];
+
+    let prep = mehh_coding_agent::prepare_proactive_compaction_for_budget(
+        &entries,
+        &msgs,
+        mehh_coding_agent::ContextBudget {
+            context_window: 200_000,
+            overhead_tokens: 1_000,
+            auto_compact_enabled: true,
+        },
+    );
+    assert!(
+        prep.is_some(),
+        "provider-reported cache_read+input (190k) exceeds 200k-16k reserve even though chars/4 is tiny"
+    );
+}
+
+struct DummyDeferredMcpTool(String);
+
+#[async_trait::async_trait]
+impl mehh_agent::AgentTool for DummyDeferredMcpTool {
+    fn name(&self) -> &str {
+        &self.0
+    }
+    fn description(&self) -> &str {
+        "Dummy deferred MCP tool"
+    }
+    fn parameters(&self) -> serde_json::Value {
+        serde_json::json!({ "type": "object" })
+    }
+    async fn execute(
+        &self,
+        _tool_call_id: &str,
+        _params: serde_json::Map<String, serde_json::Value>,
+        _cancel: tokio_util::sync::CancellationToken,
+        _on_update: Option<mehh_agent::AgentToolUpdateCallback>,
+    ) -> Result<mehh_agent::AgentToolResult, String> {
+        Ok(mehh_agent::AgentToolResult::text("ok"))
+    }
+}
+
+#[tokio::test]
+async fn cache_opt_on_session_switched_clears_dynamic_tools() {
+    let _env_lock = ENV_LOCK.lock().await;
+    let ws = TempWorkspace::new("session_switch_dyn_tools");
+    let _env = IsolatedEnvGuard::isolate(&ws.home);
+
+    let mut session = AgentSession::new_with_trust(
+        ws.ws.clone(),
+        faux_model(),
+        Arc::new(FauxProvider::new()),
+        SessionManager::in_memory(&ws.ws),
+        Settings::default(),
+        true,
+    );
+    let tools_25: Vec<Arc<dyn mehh_agent::AgentTool>> = (0..25)
+        .map(|i| Arc::new(DummyDeferredMcpTool(format!("mcp__srv__tool_{i}"))) as Arc<dyn mehh_agent::AgentTool>)
+        .collect();
+    session.enable_mcp_and_codemode(tools_25, false);
+
+    let catalog = session.deferred_catalog().expect("deferred catalog active");
+    let (activated, missing) = catalog.activate_by_names(&["mcp__srv__tool_0".to_string()]);
+    assert_eq!(activated, vec!["mcp__srv__tool_0".to_string()]);
+    assert!(missing.is_empty());
+
+    let (_u, _h, cfg_before) = session.prepare_prompt("turn 1");
+    let dyn_before = cfg_before.dynamic_tools.expect("dynamic_tools wired");
+    assert_eq!(mehh_ai::read_recover(&dyn_before).len(), 1);
+
+    session.session.new_session().unwrap();
+    session.on_session_switched();
+
+    let (_u2, _h2, cfg_after) = session.prepare_prompt("new session turn");
+    let dyn_after = cfg_after.dynamic_tools.expect("dynamic_tools wired");
+    assert!(
+        mehh_ai::read_recover(&dyn_after).is_empty(),
+        "on_session_switched must clear activated dynamic_tools across sessions"
+    );
+    assert!(!catalog.search("tool_0", 5).is_empty());
+}
+
+#[tokio::test]
+async fn cache_opt_worker_context_window_triggers_proactive_compaction() {
+    let _env_lock = ENV_LOCK.lock().await;
+    let ws = TempWorkspace::new("worker_ctx_window_compact");
+    let _env = IsolatedEnvGuard::isolate(&ws.home);
+
+    let mut lead = faux_model();
+    lead.id = "lead-big".to_string();
+    lead.context_window = 200_000;
+
+    let mut worker = faux_model();
+    worker.id = "worker-small".to_string();
+    worker.context_window = 10_000;
+
+    let mut session = AgentSession::new_with_trust(
+        ws.ws.clone(),
+        lead,
+        Arc::new(FauxProvider::new()),
+        SessionManager::in_memory(&ws.ws),
+        Settings::default(),
+        false,
+    );
+    {
+        let mut lw = mehh_ai::lock_recover(&session.lead_worker);
+        lw.worker_model = Some(worker);
+        lw.worker_provider = Some(Arc::new(FauxProvider::new()));
+        lw.lead_turns = 1;
+        lw.current_turn_in_prompt = 1;
+        assert!(lw.should_use_worker());
+    }
+
+    session
+        .session
+        .append_message(mehh_ai::Message::User(mehh_ai::UserMessage {
+            content: mehh_ai::UserContent::Text("x".repeat(36_000)),
+            timestamp: mehh_ai::now_ms(),
+        }))
+        .unwrap();
+    session
+        .session
+        .append_message(mehh_ai::Message::User(mehh_ai::UserMessage {
+            content: mehh_ai::UserContent::Text("keep recent".to_string()),
+            timestamp: mehh_ai::now_ms(),
+        }))
+        .unwrap();
+
+    assert!(
+        session.prepare_proactive_compaction().is_some(),
+        "proactive compaction must use active Worker's 10k context window instead of Lead's 200k"
+    );
+}
+
+#[tokio::test]
+async fn cache_opt_tui_footer_counts_cached_tokens_and_renders_hit_rate() {
+    let _env_lock = ENV_LOCK.lock().await;
+    let ws = TempWorkspace::new("tui_footer_cache_hit");
+    let _env = IsolatedEnvGuard::isolate(&ws.home);
+
+    let session = new_test_session(&ws.ws);
+    let mut state = InteractiveState::new(Vec::new(), &Settings::default());
+    let mut ast = faux_assistant_message("cached reply");
+    ast.usage = mehh_ai::Usage {
+        input: 100,
+        output: 50,
+        cache_read: 800,
+        cache_write: 100,
+        total_tokens: 1050,
+        cost: mehh_ai::UsageCost {
+            input: 0.001,
+            output: 0.002,
+            cache_read: 0.0008,
+            cache_write: 0.0012,
+            total: 0.005,
+        },
+    };
+    apply_agent_event(
+        &mut state,
+        &AgentEvent::MessageEnd {
+            message: mehh_ai::Message::Assistant(ast),
+        },
+    );
+    assert_eq!(state.total_input_tokens, 1000);
+    assert_eq!(state.total_output_tokens, 50);
+
+    let editor = Editor::new().with_prefix("> ");
+    let mut renderer = TuiRenderer::new();
+    let mut term = MockTerminal::new(100, 24);
+    let plain = render_to_mock(&state, &editor, &session, &mut renderer, &mut term);
+    assert!(
+        plain.contains("1.0k in (80% cache) / 50 out"),
+        "expected cached hit percentage in footer: {plain}"
+    );
+}
+
+#[tokio::test]
+async fn tui_flushes_pending_osc52_sequences_through_terminal_between_frames() {
+    let mut state = InteractiveState::new(Vec::new(), &Settings::default());
+    let osc52 = mehh_coding_agent::clipboard::format_osc52("hello").expect("osc52 sequence");
+    state.pending_terminal_sequences.push_back(osc52.clone());
+
+    let mut term = MockTerminal::new(80, 24);
+    mehh_coding_agent::interactive::flush_pending_terminal_sequences(&mut state, &mut term)
+        .expect("flush pending terminal sequences");
+
+    assert!(
+        state.pending_terminal_sequences.is_empty(),
+        "queued sequences must be drained after flushing"
+    );
+    assert_eq!(
+        term.full_output(),
+        osc52,
+        "OSC 52 sequence must be written directly through Terminal::write"
+    );
+}
+

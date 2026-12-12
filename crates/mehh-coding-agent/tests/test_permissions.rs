@@ -20,7 +20,7 @@ fn test_permission_store_evaluates_exact_and_prefix_rules() {
         PermissionRule {
             tool_name: "edit".to_string(),
             arg_prefix: None,
-            path_glob: Some("*.rs".to_string()),
+            path_glob: Some("**/*.rs".to_string()),
             action: PermissionAction::AskBefore,
         },
     ];

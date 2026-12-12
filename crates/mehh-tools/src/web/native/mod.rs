@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant as StdInstant};
 
-use mehh_ai::http_safety::DnsPolicy;
+use mehh_ai::http_safety::{normalize_and_validate_http_url, DnsPolicy};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -19,8 +19,11 @@ pub use sources::NativeEndpoints;
 use crate::web::types::{ProviderError, SearchHit};
 use crate::web::UrlPolicyChecker;
 use enrich::enrich_top_hits;
-use rank::{canonicalize_url, classify_query, fuse_and_rank, RawHit, SourceId};
-use sources::{fetch_source_url, SourceFetchOpts, SourceOutcome};
+use rank::{classify_query, fuse_and_rank, is_tracking_param, RawHit, SourceId};
+use sources::{
+    fetch_source_url, SourceFetchOpts, SourceOutcome, MAX_RETRY_AFTER_COOLDOWN,
+    TRANSIENT_SOURCE_COOLDOWN,
+};
 
 const STAGE1_BUDGET: Duration = Duration::from_millis(3500);
 const STAGE1_STRAGGLER_GRACE: Duration = Duration::from_millis(700);
@@ -31,6 +34,31 @@ const MAX_RETURNED_HITS: usize = 10;
 const ENRICH_CACHE_MAX_ENTRIES: usize = 64;
 const ENRICH_CACHE_TTL: Duration = Duration::from_secs(10 * 60);
 const ENRICH_CACHE_MAX_TOTAL_BYTES: usize = 4 * 1024 * 1024;
+const STRAGGLER_COOLDOWN_THRESHOLD: u8 = 3;
+
+/// Builds an HTTP cache key for enriched pages: rejects credentials, preserves scheme, exact
+/// lowercase host (never collapsing `www.`), port, and exact path, while stripping `#fragment`
+/// and sorting non-tracking query parameters.
+fn enrich_cache_key(raw_url: &str) -> Option<String> {
+    let mut url = normalize_and_validate_http_url(raw_url.trim()).ok()?;
+    url.set_fragment(None);
+    let mut kept_pairs: Vec<(String, String)> = url
+        .query_pairs()
+        .filter(|(k, _)| !is_tracking_param(k))
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    if kept_pairs.is_empty() {
+        url.set_query(None);
+    } else {
+        kept_pairs.sort();
+        let mut qp = url.query_pairs_mut();
+        qp.clear();
+        for (k, v) in &kept_pairs {
+            qp.append_pair(k, v);
+        }
+    }
+    Some(url.into())
+}
 
 #[derive(Clone)]
 pub(crate) struct CachedEnrichPage {
@@ -60,7 +88,7 @@ impl EnrichPageCache {
     }
 
     fn get(&mut self, raw_url: &str) -> Option<(Arc<[String]>, Arc<str>)> {
-        let key = canonicalize_url(raw_url)?;
+        let key = enrich_cache_key(raw_url)?;
         let now = StdInstant::now();
         if let Some(entry) = self.entries.get_mut(&key) {
             if now.duration_since(entry.inserted_at) < ENRICH_CACHE_TTL {
@@ -74,11 +102,20 @@ impl EnrichPageCache {
         None
     }
 
+    fn evict(&mut self, raw_url: &str) {
+        let Some(key) = enrich_cache_key(raw_url) else {
+            return;
+        };
+        if let Some(prev) = self.entries.remove(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(prev.markdown.len());
+        }
+    }
+
     fn insert(&mut self, raw_url: &str, checked_urls: Arc<[String]>, markdown: Arc<str>) {
         if markdown.len() > ENRICH_CACHE_MAX_TOTAL_BYTES {
             return;
         }
-        let Some(key) = canonicalize_url(raw_url) else {
+        let Some(key) = enrich_cache_key(raw_url) else {
             return;
         };
         let now = StdInstant::now();
@@ -118,6 +155,7 @@ impl EnrichPageCache {
 #[derive(Default)]
 struct NativeSearchStateInner {
     source_cooldowns: Mutex<HashMap<SourceId, StdInstant>>,
+    consecutive_straggler_aborts: Mutex<HashMap<SourceId, u8>>,
     page_cache: Mutex<EnrichPageCache>,
 }
 
@@ -138,26 +176,51 @@ impl NativeSearchState {
             return selected;
         }
         selected.retain(|s| !guard.contains_key(s));
-        if !selected.iter().any(|s| s.is_general_web()) {
-            // If both general web sources are cooling down, probe the earliest-expiring one
-            // so recovery or Router failover still happens deterministically.
-            let probe = [SourceId::DuckDuckGo, SourceId::Bing]
-                .into_iter()
-                .min_by_key(|s| guard.get(s).copied())
-                .unwrap_or(SourceId::DuckDuckGo);
-            selected.insert(0, probe);
-        }
         selected
     }
 
     fn record_source_success(&self, source: SourceId) {
-        let mut guard = mehh_ai::lock_recover(&self.0.source_cooldowns);
-        guard.remove(&source);
+        {
+            let mut guard = mehh_ai::lock_recover(&self.0.source_cooldowns);
+            guard.remove(&source);
+        }
+        let mut stragglers = mehh_ai::lock_recover(&self.0.consecutive_straggler_aborts);
+        stragglers.remove(&source);
     }
 
     fn record_source_cooldown(&self, source: SourceId, dur: Duration) {
-        let mut guard = mehh_ai::lock_recover(&self.0.source_cooldowns);
-        guard.insert(source, StdInstant::now() + dur);
+        let clamped = dur.min(MAX_RETRY_AFTER_COOLDOWN);
+        let until = StdInstant::now()
+            .checked_add(clamped)
+            .unwrap_or_else(StdInstant::now);
+        {
+            let mut guard = mehh_ai::lock_recover(&self.0.source_cooldowns);
+            guard.insert(source, until);
+        }
+        let mut stragglers = mehh_ai::lock_recover(&self.0.consecutive_straggler_aborts);
+        stragglers.remove(&source);
+    }
+
+    fn record_straggler_abort(&self, source: SourceId) {
+        let should_cooldown = {
+            let mut stragglers = mehh_ai::lock_recover(&self.0.consecutive_straggler_aborts);
+            let count = stragglers.entry(source).or_insert(0);
+            *count = count.saturating_add(1);
+            if *count >= STRAGGLER_COOLDOWN_THRESHOLD {
+                *count = 0;
+                true
+            } else {
+                false
+            }
+        };
+        if should_cooldown {
+            self.record_source_cooldown(source, TRANSIENT_SOURCE_COOLDOWN);
+        }
+    }
+
+    pub(crate) fn evict_cached_page(&self, raw_url: &str) {
+        let mut cache = mehh_ai::lock_recover(&self.0.page_cache);
+        cache.evict(raw_url);
     }
 
     pub(crate) fn get_cached_page(&self, raw_url: &str) -> Option<(Arc<[String]>, Arc<str>)> {
@@ -181,6 +244,15 @@ pub struct NativeSearchContext<'a> {
     pub state: Option<&'a NativeSearchState>,
 }
 
+/// Result of `search_mehh_with_meta`, including policy-validated upstream endpoints and
+/// Stage 1 / Stage 2 redirect hops for downstream memo revalidation.
+#[derive(Debug)]
+pub(crate) struct NativeSearchOutcome {
+    pub hits: Vec<SearchHit>,
+    pub checked_endpoints: Vec<String>,
+    pub checked_redirect_urls: Vec<String>,
+}
+
 /// Executes a full `MehhNative` search: Stage 1 parallel metasearch + RRF fusion,
 /// followed by Stage 2 bounded parallel Auto-Enrich on top hits.
 pub async fn search_mehh(
@@ -189,9 +261,21 @@ pub async fn search_mehh(
     timeout: Duration,
     cancel: &CancellationToken,
 ) -> Result<Vec<SearchHit>, ProviderError> {
-    search_mehh_with_stage1_budget(ctx, query, timeout, STAGE1_BUDGET, cancel).await
+    search_mehh_with_meta(ctx, query, timeout, cancel)
+        .await
+        .map(|outcome| outcome.hits)
 }
 
+pub(crate) async fn search_mehh_with_meta(
+    ctx: &NativeSearchContext<'_>,
+    query: &str,
+    timeout: Duration,
+    cancel: &CancellationToken,
+) -> Result<NativeSearchOutcome, ProviderError> {
+    search_mehh_with_stage1_budget_meta(ctx, query, timeout, STAGE1_BUDGET, cancel).await
+}
+
+#[cfg(test)]
 async fn search_mehh_with_stage1_budget(
     ctx: &NativeSearchContext<'_>,
     query: &str,
@@ -199,17 +283,40 @@ async fn search_mehh_with_stage1_budget(
     stage1_budget: Duration,
     cancel: &CancellationToken,
 ) -> Result<Vec<SearchHit>, ProviderError> {
+    search_mehh_with_stage1_budget_meta(ctx, query, timeout, stage1_budget, cancel)
+        .await
+        .map(|outcome| outcome.hits)
+}
+
+async fn search_mehh_with_stage1_budget_meta(
+    ctx: &NativeSearchContext<'_>,
+    query: &str,
+    timeout: Duration,
+    stage1_budget: Duration,
+    cancel: &CancellationToken,
+) -> Result<NativeSearchOutcome, ProviderError> {
     if cancel.is_cancelled() {
         return Err(ProviderError::Cancelled);
     }
 
     let now = Instant::now();
-    let total_deadline = now + timeout;
-    let stage1_deadline = total_deadline.min(now + stage1_budget);
+    let total_deadline = now.checked_add(timeout).unwrap_or(now);
+    let caller_budget_shorter = timeout < stage1_budget;
+    let stage1_deadline = match now.checked_add(stage1_budget) {
+        Some(budget_dl) => total_deadline.min(budget_dl),
+        None => total_deadline,
+    };
     let mut selected_sources = classify_query(query);
     if let Some(state) = ctx.state {
         selected_sources = state.filter_sources(selected_sources);
     }
+    if selected_sources.is_empty() {
+        return Err(ProviderError::VendorUnavailable {
+            status: None,
+            detail: "All native search sources are temporarily cooling down".to_string(),
+        });
+    }
+    let mut checked_endpoints: Vec<String> = Vec::new();
 
     let query_arc: Arc<str> = Arc::from(query);
     let source_dns_policy = ctx.enrich_dns_policy;
@@ -240,8 +347,10 @@ async fn search_mehh_with_stage1_budget(
     }
 
     let mut raw_hits: Vec<RawHit> = Vec::new();
+    let mut stage1_redirect_urls: Vec<String> = Vec::new();
     let mut general_ok_count = 0usize;
     let mut failures: Vec<String> = Vec::new();
+    let mut policy_blocked_failures: Vec<String> = Vec::new();
     let mut cancelled = false;
     let mut straggler_tightened = false;
 
@@ -258,13 +367,19 @@ async fn search_mehh_with_stage1_budget(
         _ = &mut stage1_sleep => {
             set.abort_all();
             if !straggler_tightened {
-                if let Some(state) = ctx.state {
-                    for src in &pending_sources {
-                        state.record_source_cooldown(*src, sources::TRANSIENT_SOURCE_COOLDOWN);
+                if !caller_budget_shorter {
+                    if let Some(state) = ctx.state {
+                        for src in &pending_sources {
+                            state.record_source_cooldown(*src, TRANSIENT_SOURCE_COOLDOWN);
+                        }
                     }
                 }
                 if raw_hits.is_empty() {
                     failures.push("stage 1 metasearch timed out".to_string());
+                }
+            } else if let Some(state) = ctx.state {
+                for src in &pending_sources {
+                    state.record_straggler_abort(*src);
                 }
             }
             None
@@ -274,13 +389,25 @@ async fn search_mehh_with_stage1_budget(
         if let Ok((source, outcome)) = res {
             pending_sources.retain(|s| *s != source);
             match outcome {
-                SourceOutcome::Hits(hits) => {
+                SourceOutcome::Hits {
+                    hits,
+                    redirect_urls,
+                } => {
                     if source.is_general_web() {
                         general_ok_count += 1;
                     }
                     if !hits.is_empty() {
                         if let Some(state) = ctx.state {
                             state.record_source_success(source);
+                        }
+                        let ep = ctx.endpoints.endpoint_for(source);
+                        if !checked_endpoints.iter().any(|existing| existing == ep) {
+                            checked_endpoints.push(ep.to_string());
+                        }
+                        for redir in redirect_urls {
+                            if !stage1_redirect_urls.iter().any(|existing| existing == &redir) {
+                                stage1_redirect_urls.push(redir);
+                            }
                         }
                     }
                     raw_hits.extend(hits);
@@ -297,9 +424,20 @@ async fn search_mehh_with_stage1_budget(
                         }
                     }
                 }
+                SourceOutcome::PolicyBlocked { reason } => {
+                    policy_blocked_failures.push(reason);
+                }
                 SourceOutcome::Failed { reason, cooldown } => {
                     if let (Some(state), Some(dur)) = (ctx.state, cooldown) {
                         state.record_source_cooldown(source, dur);
+                    }
+                    failures.push(reason);
+                }
+                SourceOutcome::TimedOut { reason } => {
+                    if !caller_budget_shorter {
+                        if let Some(state) = ctx.state {
+                            state.record_source_cooldown(source, TRANSIENT_SOURCE_COOLDOWN);
+                        }
                     }
                     failures.push(reason);
                 }
@@ -317,11 +455,23 @@ async fn search_mehh_with_stage1_budget(
     }
 
     let mut hits = fuse_and_rank(raw_hits, MAX_RETURNED_HITS);
-    if hits.is_empty() && (general_ok_count == 0 || !failures.is_empty()) {
-        let detail = if failures.is_empty() {
+    if hits.is_empty()
+        && (general_ok_count == 0
+            || !failures.is_empty()
+            || !policy_blocked_failures.is_empty())
+    {
+        if failures.is_empty() && !policy_blocked_failures.is_empty() {
+            return Err(ProviderError::PolicyBlocked(format!(
+                "Mehh Search blocked by URL policy: {}",
+                policy_blocked_failures.join("; ")
+            )));
+        }
+        let mut all_failures = failures;
+        all_failures.extend(policy_blocked_failures);
+        let detail = if all_failures.is_empty() {
             "Mehh Search received no results from web sources".to_string()
         } else {
-            format!("Mehh Search sources unavailable: {}", failures.join("; "))
+            format!("Mehh Search sources unavailable: {}", all_failures.join("; "))
         };
         return Err(ProviderError::VendorUnavailable {
             status: None,
@@ -329,10 +479,11 @@ async fn search_mehh_with_stage1_budget(
         });
     }
 
+    let mut checked_redirect_urls = stage1_redirect_urls;
     if !hits.is_empty()
         && total_deadline.saturating_duration_since(Instant::now()) >= MIN_REMAINING_FOR_ENRICH
     {
-        enrich_top_hits(
+        let enrich_urls = enrich_top_hits(
             ctx.enrich_client,
             ctx.enrich_dns_policy,
             ctx.url_policy_checker,
@@ -343,12 +494,21 @@ async fn search_mehh_with_stage1_budget(
             cancel,
         )
         .await;
+        for url in enrich_urls {
+            if !checked_redirect_urls.iter().any(|existing| existing == &url) {
+                checked_redirect_urls.push(url);
+            }
+        }
         if cancel.is_cancelled() {
             return Err(ProviderError::Cancelled);
         }
     }
 
-    Ok(hits)
+    Ok(NativeSearchOutcome {
+        hits,
+        checked_endpoints,
+        checked_redirect_urls,
+    })
 }
 
 #[cfg(test)]
@@ -441,47 +601,14 @@ mod tests {
 
     #[tokio::test]
     async fn test_search_mehh_end_to_end_fanout_rrf_and_enrich() {
-        let b64_guide =
-            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode("PLACEHOLDER_URL/guide");
-        let base = serve_routes(vec![
-            (
-                "/ddg",
-                200,
-                "text/html",
-                "<html><body><div class=\"result web-result\"><a class=\"result__a\" href=\"http://other.invalid/only-ddg\">Only DDG</a><div class=\"result__snippet\">Short ddg</div></div><div class=\"result web-result\"><a class=\"result__a\" href=\"PLACEHOLDER_URL/guide\">Guide</a><div class=\"result__snippet\">Brief snippet</div></div></body></html>".to_string(),
-            ),
-            (
-                "/bing",
-                200,
-                "text/html",
-                format!(
-                    "<ol><li class=\"b_algo\"><h2><a href=\"https://www.bing.com/ck/a?!&amp;u=a1{b64_guide}\">Rust Cargo Guide</a></h2><p>Bing snippet</p></li></ol>"
-                ),
-            ),
-            (
-                "/crates",
-                200,
-                "application/json",
-                serde_json::json!({
-                    "crates": [{
-                        "name": "serde",
-                        "description": "Serialization framework",
-                        "newest_version": "1.0.220",
-                        "downloads": 999
-                    }]
-                })
-                .to_string(),
-            ),
-            (
-                "/guide",
-                200,
-                "text/html",
-                "<html><body><h2>Cargo Workspace</h2><p>In Rust cargo workspaces, shared dependencies live under [workspace.dependencies] for consistent builds.</p></body></html>".to_string(),
-            ),
-        ])
+        let base = serve_routes(vec![(
+            "/guide",
+            200,
+            "text/html",
+            "<html><body><h2>Cargo Workspace</h2><p>In Rust cargo workspaces, shared dependencies live under [workspace.dependencies] for consistent builds.</p></body></html>".to_string(),
+        )])
         .await;
 
-        // Re-serve with concrete base URL inside HTML/ck redirect since mock routes contain URLs.
         let guide_url = format!("{base}/guide");
         let only_ddg_url = format!("{base}/only-ddg");
         let b64_real = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&guide_url);
@@ -926,5 +1053,320 @@ mod tests {
             .await
             .expect_err("cancellation during Stage 2 enrich must propagate Cancelled");
         assert!(matches!(err, ProviderError::Cancelled), "got: {err:?}");
+    }
+
+    #[tokio::test]
+    async fn test_all_general_sources_cooled_down_does_not_hammer() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_bg = calls.clone();
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                calls_bg.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut buf = [0u8; 512];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await;
+            }
+        });
+
+        let client = build_safe_http_client(DnsPolicy::AllowPrivate, Duration::from_secs(5), None)
+            .unwrap();
+        let mut endpoints = NativeEndpoints::production();
+        endpoints.ddg_html = format!("http://{addr}/ddg");
+        endpoints.bing_html = format!("http://{addr}/bing");
+        endpoints.wikipedia_api = format!("http://{addr}/wiki");
+
+        let state = NativeSearchState::new();
+        let ctx = NativeSearchContext {
+            client: &client,
+            enrich_client: &client,
+            enrich_dns_policy: DnsPolicy::AllowPrivate,
+            url_policy_checker: None,
+            endpoints: &endpoints,
+            state: Some(&state),
+        };
+
+        // First call puts DDG, Bing, and Wikipedia on cooldown after 503.
+        let _ = search_mehh(&ctx, "what is photosynthesis", Duration::from_secs(5), &CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 3);
+
+        // Subsequent call while all selected sources are cooling down must fail fast without hammering any source.
+        let err2 = search_mehh(&ctx, "what is photosynthesis", Duration::from_secs(5), &CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert!(err2.should_failover());
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn test_short_caller_timeout_does_not_poison_source_cooldowns() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 512];
+                    let _ = sock.read(&mut buf).await;
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await;
+                });
+            }
+        });
+
+        let client = build_safe_http_client(DnsPolicy::AllowPrivate, Duration::from_secs(5), None)
+            .unwrap();
+        let mut endpoints = NativeEndpoints::production();
+        endpoints.ddg_html = format!("http://{addr}/ddg");
+        endpoints.bing_html = format!("http://{addr}/bing");
+
+        let state = NativeSearchState::new();
+        let ctx = NativeSearchContext {
+            client: &client,
+            enrich_client: &client,
+            enrich_dns_policy: DnsPolicy::AllowPrivate,
+            url_policy_checker: None,
+            endpoints: &endpoints,
+            state: Some(&state),
+        };
+
+        let err = search_mehh_with_stage1_budget(
+            &ctx,
+            "what is short timeout",
+            Duration::from_millis(120),
+            Duration::from_millis(3500),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, ProviderError::VendorUnavailable { .. }));
+        assert!(
+            state.0.source_cooldowns.lock().unwrap().is_empty(),
+            "caller timeout shorter than stage1_budget must not poison shared cooldown state"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_consecutive_stragglers_under_quorum_enter_cooldown() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let bing_calls = Arc::new(AtomicUsize::new(0));
+        let bing_calls_bg = bing_calls.clone();
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let bing_calls_req = bing_calls_bg.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    if path.starts_with("/ddg") {
+                        let mut body = String::from("<html><body>");
+                        for i in 0..7 {
+                            body.push_str(&format!(
+                                "<div class=\"result web-result\"><a class=\"result__a\" href=\"https://example.org/{i}\">Hit {i}</a><div class=\"result__snippet\">Snippet {i}</div></div>"
+                            ));
+                        }
+                        body.push_str("</body></html>");
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    } else {
+                        bing_calls_req.fetch_add(1, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_secs(3)).await;
+                    }
+                });
+            }
+        });
+
+        let client = build_safe_http_client(DnsPolicy::AllowPrivate, Duration::from_secs(5), None)
+            .unwrap();
+        let mut endpoints = NativeEndpoints::production();
+        endpoints.ddg_html = format!("http://{addr}/ddg");
+        endpoints.bing_html = format!("http://{addr}/bing");
+
+        let state = NativeSearchState::new();
+        let ctx = NativeSearchContext {
+            client: &client,
+            enrich_client: &client,
+            enrich_dns_policy: DnsPolicy::AllowPrivate,
+            url_policy_checker: None,
+            endpoints: &endpoints,
+            state: Some(&state),
+        };
+
+        for _ in 0..STRAGGLER_COOLDOWN_THRESHOLD {
+            let hits = search_mehh_with_stage1_budget(
+                &ctx,
+                "what is straggler",
+                Duration::from_secs(5),
+                Duration::from_secs(2),
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+            assert!(!hits.is_empty());
+        }
+        assert_eq!(
+            bing_calls.load(Ordering::SeqCst),
+            STRAGGLER_COOLDOWN_THRESHOLD as usize
+        );
+        assert!(
+            state
+                .0
+                .source_cooldowns
+                .lock()
+                .unwrap()
+                .contains_key(&SourceId::Bing),
+            "persistently hanging straggler must enter cooldown after threshold aborts"
+        );
+
+        let _ = search_mehh_with_stage1_budget(
+            &ctx,
+            "what is straggler after cooldown",
+            Duration::from_secs(5),
+            Duration::from_secs(2),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            bing_calls.load(Ordering::SeqCst),
+            STRAGGLER_COOLDOWN_THRESHOLD as usize
+        );
+    }
+
+    #[tokio::test]
+    async fn test_policy_blocked_stage1_returns_policy_blocked_without_cooldown_and_tracks_stage1_redirects() {
+        struct DenyAllChecker;
+        #[async_trait::async_trait]
+        impl UrlPolicyChecker for DenyAllChecker {
+            async fn check_url(&self, _url: &str) -> Result<(), String> {
+                Err("blocked by test policy".to_string())
+            }
+            async fn check_redirect_url(&self, _url: &str) -> Result<(), String> {
+                Err("blocked redirect by test policy".to_string())
+            }
+        }
+
+        let client = build_safe_http_client(DnsPolicy::AllowPrivate, Duration::from_secs(5), None)
+            .unwrap();
+        let state = NativeSearchState::new();
+        let checker: Arc<dyn UrlPolicyChecker> = Arc::new(DenyAllChecker);
+        let endpoints = NativeEndpoints::production();
+        let blocked_ctx = NativeSearchContext {
+            client: &client,
+            enrich_client: &client,
+            enrich_dns_policy: DnsPolicy::AllowPrivate,
+            url_policy_checker: Some(&checker),
+            endpoints: &endpoints,
+            state: Some(&state),
+        };
+        let err = search_mehh_with_meta(
+            &blocked_ctx,
+            "rust ownership",
+            Duration::from_secs(5),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, ProviderError::PolicyBlocked(_)),
+            "all-policy-blocked native search must return PolicyBlocked, got: {err:?}"
+        );
+        assert!(
+            state.0.source_cooldowns.lock().unwrap().is_empty(),
+            "local policy blocks must never put native sources on cooldown"
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/")
+                        .split('?')
+                        .next()
+                        .unwrap_or("/");
+                    let resp = match path {
+                        "/ddg" => format!(
+                            "HTTP/1.1 302 Found\r\nLocation: http://{addr}/ddg-hop\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        ),
+                        "/ddg-hop" => {
+                            let body = "<div class=\"result web-result\"><a class=\"result__a\" href=\"https://example.org/doc\">Doc</a><div class=\"result__snippet\">Doc snippet</div></div>";
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                        }
+                        _ => "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+                    };
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let mut redir_endpoints = NativeEndpoints::production();
+        redir_endpoints.ddg_html = format!("http://{addr}/ddg");
+        redir_endpoints.bing_html = format!("http://{addr}/bing");
+        let redir_ctx = NativeSearchContext {
+            client: &client,
+            enrich_client: &client,
+            enrich_dns_policy: DnsPolicy::AllowPrivate,
+            url_policy_checker: None,
+            endpoints: &redir_endpoints,
+            state: None,
+        };
+        let outcome = search_mehh_with_stage1_budget_meta(
+            &redir_ctx,
+            "plain query",
+            Duration::from_secs(5),
+            Duration::from_secs(2),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert!(
+            outcome
+                .checked_redirect_urls
+                .contains(&format!("http://{addr}/ddg-hop")),
+            "Stage 1 redirect target must be recorded for memo revalidation: {:?}",
+            outcome.checked_redirect_urls
+        );
     }
 }

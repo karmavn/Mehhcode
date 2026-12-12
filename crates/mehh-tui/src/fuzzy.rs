@@ -8,6 +8,125 @@ pub struct FuzzyMatch {
     pub score: f64,
 }
 
+#[inline]
+fn is_word_sep_byte(b: u8) -> bool {
+    matches!(
+        b,
+        b' ' | b'\t' | b'\n' | b'\r' | b'-' | b'_' | b'.' | b'/' | b':'
+    )
+}
+
+#[inline]
+fn is_word_sep_char(c: char) -> bool {
+    matches!(
+        c,
+        ' ' | '\t' | '\n' | '\r' | '-' | '_' | '.' | '/' | ':'
+    )
+}
+
+fn score_positions_ascii(text: &[u8], positions: &[usize]) -> f64 {
+    let mut score = 0.0;
+    let mut last_match_index: isize = -1;
+    let mut consecutive_matches: usize = 0;
+
+    for &i in positions {
+        if last_match_index == i as isize - 1 {
+            consecutive_matches += 1;
+            score -= (consecutive_matches as f64) * 5.0;
+        } else {
+            consecutive_matches = 0;
+            if last_match_index >= 0 {
+                score += ((i as isize - last_match_index - 1) as f64) * 2.0;
+            }
+        }
+
+        if i == 0 || is_word_sep_byte(text[i - 1]) {
+            score -= 10.0;
+        }
+
+        score += (i as f64) * 0.1;
+        last_match_index = i as isize;
+    }
+
+    score
+}
+
+#[inline]
+fn score_contiguous_ascii(text: &[u8], start: usize, q_len: usize) -> f64 {
+    let q = q_len as f64;
+    let s = start as f64;
+    let consec_sum = if start == 0 {
+        q * (q + 1.0) * 0.5
+    } else {
+        (q - 1.0) * q * 0.5
+    };
+    let mut score = -5.0 * consec_sum + 0.1 * (q * s + (q - 1.0) * q * 0.5);
+    for i in start..start + q_len {
+        if i == 0 || is_word_sep_byte(text[i - 1]) {
+            score -= 10.0;
+        }
+    }
+    score
+}
+
+fn match_prepared_ascii(
+    query: &[u8],
+    text: &[u8],
+    positions: &mut Vec<usize>,
+) -> FuzzyMatch {
+    if query.is_empty() {
+        return FuzzyMatch {
+            matches: true,
+            score: 0.0,
+        };
+    }
+
+    if query.len() > text.len() {
+        return FuzzyMatch {
+            matches: false,
+            score: 0.0,
+        };
+    }
+
+    positions.clear();
+    let mut start_idx = 0usize;
+    for &qb in query {
+        let Some(offset) = text[start_idx..].iter().position(|&tb| tb == qb) else {
+            return FuzzyMatch {
+                matches: false,
+                score: 0.0,
+            };
+        };
+        let idx = start_idx + offset;
+        positions.push(idx);
+        start_idx = idx + 1;
+    }
+
+    let mut score = score_positions_ascii(text, positions);
+
+    let q_len = query.len();
+    let first_pos = positions[0];
+    if !(first_pos == 0 && positions[q_len - 1] == q_len - 1) {
+        for (rel_start, window) in text[first_pos..].windows(q_len).enumerate() {
+            if window == query {
+                let contig_score = score_contiguous_ascii(text, first_pos + rel_start, q_len);
+                if contig_score < score {
+                    score = contig_score;
+                }
+            }
+        }
+    }
+
+    if query == text {
+        score -= 100.0;
+    }
+
+    FuzzyMatch {
+        matches: true,
+        score,
+    }
+}
+
 fn score_positions(text_chars: &[char], positions: &[usize]) -> f64 {
     let mut score = 0.0;
     let mut last_match_index: isize = -1;
@@ -27,13 +146,7 @@ fn score_positions(text_chars: &[char], positions: &[usize]) -> f64 {
         }
 
         // Reward word boundary matches
-        if i == 0
-            || (i > 0
-                && matches!(
-                    text_chars[i - 1],
-                    ' ' | '\t' | '\n' | '\r' | '-' | '_' | '.' | '/' | ':'
-                ))
-        {
+        if i == 0 || is_word_sep_char(text_chars[i - 1]) {
             score -= 10.0;
         }
 
@@ -46,33 +159,21 @@ fn score_positions(text_chars: &[char], positions: &[usize]) -> f64 {
     score
 }
 
+#[inline]
 fn score_contiguous(text_chars: &[char], start: usize, q_len: usize) -> f64 {
-    let mut score = 0.0;
-    let mut last_match_index: isize = -1;
-    let mut consecutive_matches: usize = 0;
-
-    for k in 0..q_len {
-        let i = start + k;
-        if last_match_index == i as isize - 1 {
-            consecutive_matches += 1;
-            score -= (consecutive_matches as f64) * 5.0;
-        } else {
-            consecutive_matches = 0;
-        }
-
-        if i == 0
-            || matches!(
-                text_chars[i - 1],
-                ' ' | '\t' | '\n' | '\r' | '-' | '_' | '.' | '/' | ':'
-            )
-        {
+    let q = q_len as f64;
+    let s = start as f64;
+    let consec_sum = if start == 0 {
+        q * (q + 1.0) * 0.5
+    } else {
+        (q - 1.0) * q * 0.5
+    };
+    let mut score = -5.0 * consec_sum + 0.1 * (q * s + (q - 1.0) * q * 0.5);
+    for i in start..start + q_len {
+        if i == 0 || is_word_sep_char(text_chars[i - 1]) {
             score -= 10.0;
         }
-
-        score += (i as f64) * 0.1;
-        last_match_index = i as isize;
     }
-
     score
 }
 
@@ -127,11 +228,14 @@ fn match_prepared_chars(
     // The greedy alignment can scatter the query over an earlier, unrelated part of the text.
     // Also score every contiguous occurrence and keep the best alignment.
     let q_len = query_chars.len();
-    for (start, window) in text_chars.windows(q_len).enumerate() {
-        if window == query_chars {
-            let contig_score = score_contiguous(text_chars, start, q_len);
-            if contig_score < score {
-                score = contig_score;
+    let first_pos = positions[0];
+    if !(first_pos == 0 && positions[q_len - 1] == q_len - 1) {
+        for (rel_start, window) in text_chars[first_pos..].windows(q_len).enumerate() {
+            if window == query_chars {
+                let contig_score = score_contiguous(text_chars, first_pos + rel_start, q_len);
+                if contig_score < score {
+                    score = contig_score;
+                }
             }
         }
     }
@@ -149,20 +253,34 @@ fn match_prepared_chars(
 struct PreparedToken {
     lower: String,
     chars: Vec<char>,
+    is_ascii: bool,
     swapped: Option<(String, Vec<char>)>,
 }
 
 impl PreparedToken {
     fn new(token: &str) -> Self {
         let lower = token.to_lowercase();
-        let chars: Vec<char> = lower.chars().collect();
+        let is_ascii = lower.is_ascii();
+        let chars: Vec<char> = if is_ascii {
+            Vec::new()
+        } else {
+            lower.chars().collect()
+        };
         let swapped = if let Some((letters, digits)) = split_letters_digits(&lower) {
             let s = format!("{digits}{letters}");
-            let sc: Vec<char> = s.chars().collect();
+            let sc: Vec<char> = if is_ascii {
+                Vec::new()
+            } else {
+                s.chars().collect()
+            };
             Some((s, sc))
         } else if let Some((digits, letters)) = split_digits_letters(&lower) {
             let s = format!("{letters}{digits}");
-            let sc: Vec<char> = s.chars().collect();
+            let sc: Vec<char> = if is_ascii {
+                Vec::new()
+            } else {
+                s.chars().collect()
+            };
             Some((s, sc))
         } else {
             None
@@ -170,7 +288,35 @@ impl PreparedToken {
         Self {
             lower,
             chars,
+            is_ascii,
             swapped,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.lower.is_empty()
+    }
+
+    fn match_ascii(
+        &self,
+        text_lower_bytes: &[u8],
+        positions: &mut Vec<usize>,
+    ) -> FuzzyMatch {
+        let primary = match_prepared_ascii(self.lower.as_bytes(), text_lower_bytes, positions);
+        if primary.matches {
+            return primary;
+        }
+        let Some((ref swapped_lower, _)) = self.swapped else {
+            return primary;
+        };
+        let swapped_match =
+            match_prepared_ascii(swapped_lower.as_bytes(), text_lower_bytes, positions);
+        if !swapped_match.matches {
+            return primary;
+        }
+        FuzzyMatch {
+            matches: true,
+            score: swapped_match.score + 5.0,
         }
     }
 
@@ -180,9 +326,19 @@ impl PreparedToken {
         text_chars: &[char],
         positions: &mut Vec<usize>,
     ) -> FuzzyMatch {
+        if self.is_ascii && text_lower.is_ascii() {
+            return self.match_ascii(text_lower.as_bytes(), positions);
+        }
+        let owned_chars;
+        let query_chars = if self.chars.is_empty() && !self.lower.is_empty() {
+            owned_chars = self.lower.chars().collect::<Vec<char>>();
+            &owned_chars
+        } else {
+            &self.chars
+        };
         let primary = match_prepared_chars(
             &self.lower,
-            &self.chars,
+            query_chars,
             text_lower,
             text_chars,
             positions,
@@ -193,9 +349,16 @@ impl PreparedToken {
         let Some((ref swapped_lower, ref swapped_chars)) = self.swapped else {
             return primary;
         };
+        let owned_swapped;
+        let swapped_q_chars = if swapped_chars.is_empty() && !swapped_lower.is_empty() {
+            owned_swapped = swapped_lower.chars().collect::<Vec<char>>();
+            &owned_swapped
+        } else {
+            swapped_chars
+        };
         let swapped_match = match_prepared_chars(
             swapped_lower,
-            swapped_chars,
+            swapped_q_chars,
             text_lower,
             text_chars,
             positions,
@@ -254,15 +417,19 @@ fn split_digits_letters(s: &str) -> Option<(&str, &str)> {
 /// Lower score = better match.
 pub fn fuzzy_match(query: &str, text: &str) -> FuzzyMatch {
     let token = PreparedToken::new(query);
-    if token.chars.is_empty() {
+    if token.is_empty() {
         return FuzzyMatch {
             matches: true,
             score: 0.0,
         };
     }
+    let mut positions = Vec::with_capacity(token.lower.len());
+    if token.is_ascii && text.is_ascii() {
+        let text_lower_bytes: Vec<u8> = text.bytes().map(|b| b.to_ascii_lowercase()).collect();
+        return token.match_ascii(&text_lower_bytes, &mut positions);
+    }
     let text_lower = text.to_lowercase();
     let text_chars: Vec<char> = text_lower.chars().collect();
-    let mut positions = Vec::with_capacity(token.chars.len());
     token.match_prepared(&text_lower, &text_chars, &mut positions)
 }
 
@@ -288,26 +455,52 @@ pub fn fuzzy_filter_indexed<'a, T, S: AsRef<str>>(
         return items.iter().enumerate().collect();
     }
 
+    let all_tokens_ascii = prepared_tokens.iter().all(|t| t.is_ascii);
+    let min_ascii_len = prepared_tokens
+        .iter()
+        .map(|t| t.lower.len())
+        .max()
+        .unwrap_or(0);
     let mut results: Vec<(usize, &'a T, f64)> = Vec::new();
+    let mut text_lower_bytes: Vec<u8> = Vec::new();
     let mut text_chars: Vec<char> = Vec::new();
     let mut positions: Vec<usize> = Vec::new();
 
     for (idx, item) in items.iter().enumerate() {
-        let text = get_text(item);
-        let text_lower = text.as_ref().to_lowercase();
-        text_chars.clear();
-        text_chars.extend(text_lower.chars());
+        let text_ref = get_text(item);
+        let text_s = text_ref.as_ref();
 
         let mut total_score = 0.0;
         let mut all_match = true;
 
-        for token in &prepared_tokens {
-            let m = token.match_prepared(&text_lower, &text_chars, &mut positions);
-            if m.matches {
-                total_score += m.score;
-            } else {
-                all_match = false;
-                break;
+        if all_tokens_ascii && text_s.is_ascii() {
+            if text_s.len() < min_ascii_len {
+                continue;
+            }
+            text_lower_bytes.clear();
+            text_lower_bytes.extend(text_s.bytes().map(|b| b.to_ascii_lowercase()));
+            for token in &prepared_tokens {
+                let m = token.match_ascii(&text_lower_bytes, &mut positions);
+                if m.matches {
+                    total_score += m.score;
+                } else {
+                    all_match = false;
+                    break;
+                }
+            }
+        } else {
+            let text_lower = text_s.to_lowercase();
+            text_chars.clear();
+            text_chars.extend(text_lower.chars());
+
+            for token in &prepared_tokens {
+                let m = token.match_prepared(&text_lower, &text_chars, &mut positions);
+                if m.matches {
+                    total_score += m.score;
+                } else {
+                    all_match = false;
+                    break;
+                }
             }
         }
 
@@ -316,10 +509,7 @@ pub fn fuzzy_filter_indexed<'a, T, S: AsRef<str>>(
         }
     }
 
-    results.sort_by(|a, b| {
-        a.2.partial_cmp(&b.2)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
+    results.sort_by(|a, b| a.2.total_cmp(&b.2));
 
     results.into_iter().map(|(idx, item, _)| (idx, item)).collect()
 }
@@ -480,5 +670,31 @@ mod tests {
         });
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].id, "gpt-5.5");
+    }
+
+    #[test]
+    fn test_ascii_fast_path_and_unicode_parity() {
+        // Verify start==0 and start>0 contiguous scoring match reference score_positions
+        let exact = fuzzy_match("abc", "abc");
+        let prefix = fuzzy_match("abc", "abcdef");
+        assert!(exact.score < prefix.score);
+        assert!((prefix.score - (-5.0 * 6.0 + 0.1 * 3.0 - 10.0)).abs() < 1e-9);
+
+        // Unicode query and Unicode text still match and rank cleanly
+        let items = vec!["tệp-cấu-hình", "tệp mẫu", "other"];
+        let res = fuzzy_filter(&items, "tệp", |s| *s);
+        assert_eq!(res.len(), 2);
+
+        // Greek Final_Sigma parity between fuzzy_match and fuzzy_filter_indexed
+        assert!(fuzzy_match("ΟΣ", "ΟΣ").matches);
+        assert_eq!(fuzzy_filter_indexed(&["ΟΣ"], "ΟΣ", |s| *s).len(), 1);
+
+        // Short-text early skip & mixed ASCII-query/Unicode-text parity
+        let short_items = vec!["ab", "abcd", "ab_tệp"];
+        let short_res = fuzzy_filter_indexed(&short_items, "abcd", |s| *s);
+        assert_eq!(short_res.len(), 1);
+        let mixed = fuzzy_filter_indexed(&short_items, "tệp", |s| *s);
+        assert_eq!(mixed.len(), 1);
+        assert!(fuzzy_match("ab", "ab_tệp").matches);
     }
 }

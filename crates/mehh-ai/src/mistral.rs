@@ -9,7 +9,9 @@ use crate::retry::{
     default_http_client, retry_failure_event, send_with_retry_with_secrets, RetryPolicy,
     DEFAULT_STREAM_CHUNK_TIMEOUT,
 };
-use crate::sse::{SseEvent, SseParser};
+use crate::sse::SseParser;
+#[cfg(test)]
+use crate::sse::SseEvent;
 use crate::stream::{create_event_stream, AssistantEventSender, AssistantEventStream, LlmProvider};
 use crate::streaming_json::ToolCallArgumentsStream;
 use crate::types::*;
@@ -810,22 +812,25 @@ impl MistralStreamState {
         self.secrets = secrets;
     }
 
-    fn redact_error(&self, msg: &str) -> String {
-        let refs: Vec<&str> = self.secrets.iter().map(String::as_str).collect();
-        redact_error_body_with_limit(msg, &refs, 4096)
-    }
-
     /// Marks the stream as aborted so `finish_into` emits an aborted terminal event.
     pub fn mark_aborted(&mut self, msg: &str) {
-        self.output.stop_reason = StopReason::Aborted;
-        self.output.error_message = Some(self.redact_error(msg));
+        crate::stream::mark_stream_status(
+            &mut self.output,
+            &self.secrets,
+            StopReason::Aborted,
+            msg,
+        );
     }
 
     /// Marks the stream as failed so `finish_into` emits an error terminal event.
     pub fn mark_error(&mut self, msg: impl Into<String>) {
-        self.output.stop_reason = StopReason::Error;
         let raw = msg.into();
-        self.output.error_message = Some(self.redact_error(&raw));
+        crate::stream::mark_stream_status(
+            &mut self.output,
+            &self.secrets,
+            StopReason::Error,
+            &raw,
+        );
     }
 
     /// Processes a raw SSE data payload string and sends produced events.
@@ -947,7 +952,16 @@ impl MistralStreamState {
                         "stop" => StopReason::Stop,
                         "tool_calls" => StopReason::ToolUse,
                         "length" | "model_length" => StopReason::Length,
-                        "error" | "content_filter" => {
+                        "content_filter" => {
+                            if self.output.error_message.is_none() {
+                                self.output.error_message = Some(
+                                    "Mistral stream finished with reason: content_filter"
+                                        .to_string(),
+                                );
+                            }
+                            StopReason::Refusal
+                        }
+                        "error" => {
                             if self.output.error_message.is_none() {
                                 self.output.error_message = Some(format!(
                                     "Mistral stream finished with reason: {finish_reason}"
@@ -1376,7 +1390,8 @@ impl MistralStreamState {
 }
 
 /// Pure processor converting Mistral SSE events into an AssistantMessage.
-pub fn process_mistral_sse_events(
+#[cfg(test)]
+fn process_mistral_sse_events(
     model: &Model,
     events: &[SseEvent],
     sender: &AssistantEventSender,
@@ -2342,5 +2357,22 @@ mod tests {
         assert_eq!(st_u.output.usage.input, 60);
         assert_eq!(st_u.output.usage.output, 25);
         assert_eq!(st_u.output.usage.total_tokens, 125);
+
+        // content_filter maps to StopReason::Refusal while error stays StopReason::Error
+        let mut st_cf = MistralStreamState::new(&model);
+        let mut ev_cf = Vec::new();
+        st_cf.process_chunk_into(
+            &serde_json::json!({"choices":[{"delta":{},"finish_reason":"content_filter"}]}).to_string(),
+            &mut ev_cf,
+        );
+        assert_eq!(st_cf.finish_into(&mut ev_cf).stop_reason, StopReason::Refusal);
+
+        let mut st_err = MistralStreamState::new(&model);
+        let mut ev_err = Vec::new();
+        st_err.process_chunk_into(
+            &serde_json::json!({"choices":[{"delta":{},"finish_reason":"error"}]}).to_string(),
+            &mut ev_err,
+        );
+        assert_eq!(st_err.finish_into(&mut ev_err).stop_reason, StopReason::Error);
     }
 }

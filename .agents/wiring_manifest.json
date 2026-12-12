@@ -1,0 +1,178 @@
+{
+  "version": 1,
+  "legacy_verbatim_strip_files": [
+    "crates/mehh-ai/src/oauth.rs",
+    "crates/mehh-coding-agent/src/settings.rs",
+    "crates/mehh-mcp/src/config.rs",
+    "crates/mehh-sandbox/src/prepare.rs"
+  ],
+  "sibling_families": {
+    "ai_providers": {
+      "search_scope": "crates/mehh-ai/src",
+      "members": [
+        "crates/mehh-ai/src/anthropic.rs",
+        "crates/mehh-ai/src/azure_openai.rs",
+        "crates/mehh-ai/src/bedrock.rs",
+        "crates/mehh-ai/src/google.rs",
+        "crates/mehh-ai/src/mistral.rs",
+        "crates/mehh-ai/src/openai.rs",
+        "crates/mehh-ai/src/openai_responses.rs"
+      ]
+    },
+    "sandbox_backends": {
+      "search_scope": "crates/mehh-sandbox/src/backend",
+      "members": [
+        "crates/mehh-sandbox/src/backend/bwrap.rs",
+        "crates/mehh-sandbox/src/backend/seatbelt.rs",
+        "crates/mehh-sandbox/src/backend/windows.rs"
+      ]
+    },
+    "execpolicy_pipeline": {
+      "search_scope": "",
+      "members": [
+        "crates/mehh-execpolicy/src/lib.rs",
+        "crates/mehh-coding-agent/src/permissions.rs",
+        "crates/mehh-coding-agent/src/tool_inspection.rs",
+        "crates/mehh-coding-agent/src/interactive/events/input.rs"
+      ]
+    },
+    "shell_tools": {
+      "search_scope": "crates/mehh-tools/src",
+      "members": [
+        "crates/mehh-tools/src/bash.rs",
+        "crates/mehh-tools/src/powershell.rs",
+        "crates/mehh-tools/src/core/shell.rs"
+      ]
+    },
+    "file_mutation_tools": {
+      "search_scope": "crates/mehh-tools/src",
+      "members": [
+        "crates/mehh-tools/src/write.rs",
+        "crates/mehh-tools/src/edit.rs",
+        "crates/mehh-tools/src/apply_patch/tool.rs",
+        "crates/mehh-tools/src/undo_edit.rs"
+      ]
+    },
+    "interactive_settings": {
+      "search_scope": "crates/mehh-coding-agent/src/interactive/commands",
+      "members": [
+        "crates/mehh-coding-agent/src/interactive/commands/settings_ui.rs",
+        "crates/mehh-coding-agent/src/interactive/commands/autocomplete.rs",
+        "crates/mehh-coding-agent/src/interactive/commands/mod.rs"
+      ]
+    },
+    "rpc_protocol": {
+      "search_scope": "crates/mehh-coding-agent/src/rpc",
+      "members": [
+        "crates/mehh-coding-agent/src/rpc/mod.rs",
+        "crates/mehh-coding-agent/src/rpc/protocol.rs"
+      ]
+    },
+    "subagent_pipeline": {
+      "search_scope": "",
+      "members": [
+        "crates/mehh-coding-agent/src/subagent/mod.rs",
+        "crates/mehh-coding-agent/src/subagent/runner.rs",
+        "crates/mehh-coding-agent/src/agent_session/tools.rs",
+        "crates/mehh-coding-agent/src/agent_session/mod.rs"
+      ]
+    },
+    "mcp_tool_pipeline": {
+      "search_scope": "",
+      "members": [
+        "crates/mehh-mcp/src/tool_adapter.rs",
+        "crates/mehh-coding-agent/src/mcp_manager.rs",
+        "crates/mehh-coding-agent/src/agent_session/tools.rs",
+        "crates/mehh-coding-agent/src/tool_search.rs"
+      ]
+    },
+    "web_providers": {
+      "search_scope": "crates/mehh-tools/src/web",
+      "members": [
+        "crates/mehh-tools/src/web/types.rs",
+        "crates/mehh-tools/src/web/providers.rs",
+        "crates/mehh-tools/src/web/router.rs",
+        "crates/mehh-tools/src/web/search_tool.rs",
+        "crates/mehh-tools/src/web/fetch_tool.rs"
+      ]
+    }
+  },
+  "tracked_registries": {
+    "builtin_tools": [
+      "crates/mehh-tools/src/analyze.rs",
+      "crates/mehh-tools/src/apply_patch/tool.rs",
+      "crates/mehh-tools/src/bash.rs",
+      "crates/mehh-tools/src/edit.rs",
+      "crates/mehh-tools/src/find.rs",
+      "crates/mehh-tools/src/grep.rs",
+      "crates/mehh-tools/src/ls.rs",
+      "crates/mehh-tools/src/powershell.rs",
+      "crates/mehh-tools/src/read.rs",
+      "crates/mehh-tools/src/undo_edit.rs",
+      "crates/mehh-tools/src/web/fetch_tool.rs",
+      "crates/mehh-tools/src/web/search_tool.rs",
+      "crates/mehh-tools/src/write.rs"
+    ],
+    "workspace_meta_tools": [
+      "crates/mehh-codemode/src/tool.rs",
+      "crates/mehh-coding-agent/src/subagent/mod.rs",
+      "crates/mehh-coding-agent/src/subagent/scratchpad.rs",
+      "crates/mehh-coding-agent/src/todo.rs",
+      "crates/mehh-coding-agent/src/tool_search.rs",
+      "crates/mehh-mcp/src/tool_adapter.rs"
+    ]
+  },
+  "registry_consumers": {
+    "builtin_tools": [
+      "crates/mehh-tools/src/lib.rs",
+      "crates/mehh-coding-agent/src/tool_inspection.rs"
+    ],
+    "workspace_meta_tools": [
+      "crates/mehh-coding-agent/src/agent_session/tools.rs",
+      "crates/mehh-coding-agent/src/tool_inspection.rs"
+    ]
+  },
+  "directional_wiring": {
+    "crates/mehh-coding-agent/src/settings.rs": [
+      "crates/mehh-cli/src/bootstrap.rs",
+      "crates/mehh-coding-agent/src/rpc/mod.rs",
+      "crates/mehh-coding-agent/src/subagent/runner.rs",
+      "crates/mehh-coding-agent/src/agent_session/mod.rs",
+      "crates/mehh-coding-agent/src/interactive/commands/settings_ui.rs"
+    ],
+    "crates/mehh-sandbox/src/policy.rs": [
+      "crates/mehh-cli/src/bootstrap.rs",
+      "crates/mehh-coding-agent/src/settings.rs",
+      "crates/mehh-coding-agent/src/rpc/mod.rs",
+      "crates/mehh-coding-agent/src/subagent/runner.rs",
+      "crates/mehh-coding-agent/src/tool_inspection.rs"
+    ],
+    "crates/mehh-coding-agent/src/trust.rs": [
+      "crates/mehh-cli/src/bootstrap.rs",
+      "crates/mehh-coding-agent/src/settings.rs",
+      "crates/mehh-coding-agent/src/permissions.rs",
+      "crates/mehh-coding-agent/src/rpc/mod.rs"
+    ],
+    "crates/mehh-cli/src/lib.rs": [
+      "crates/mehh-cli/src/main.rs",
+      "crates/mehh-cli/src/bootstrap.rs"
+    ],
+    "crates/mehh-tools/src/lib.rs": [
+      "crates/mehh-cli/src/main.rs",
+      "crates/mehh-coding-agent/src/agent_session/mod.rs",
+      "crates/mehh-coding-agent/src/tool_inspection.rs"
+    ],
+    "crates/mehh-mcp/src/config.rs": [
+      "crates/mehh-coding-agent/src/mcp_manager.rs",
+      "crates/mehh-cli/src/bootstrap.rs"
+    ],
+    "crates/mehh-coding-agent/src/interactive/commands/settings_ui.rs": [
+      "crates/mehh-coding-agent/src/interactive/commands/autocomplete.rs",
+      "crates/mehh-coding-agent/src/interactive/commands/mod.rs"
+    ],
+    "crates/mehh-codemode/src/tool.rs": [
+      "crates/mehh-coding-agent/src/agent_session/tools.rs",
+      "crates/mehh-coding-agent/src/tool_inspection.rs"
+    ]
+  }
+}

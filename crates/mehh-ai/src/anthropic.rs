@@ -539,14 +539,15 @@ fn resolve_anthropic_thinking_plan(
         && options.reasoning.is_none()
         && uses_adaptive
         && !profile.can_disable;
+    let mapped_reasoning = options
+        .reasoning
+        .and_then(|r| crate::types::resolve_mapped_thinking_level(model, r));
     let enabled_reasoning = if forces_tool_use {
         None
     } else if adaptive_only_default {
         Some(profile.default_level)
     } else {
-        options
-            .reasoning
-            .filter(|r| model.reasoning && *r != ThinkingLevel::Off)
+        mapped_reasoning.filter(|r| model.reasoning && *r != ThinkingLevel::Off)
     };
     let non_adaptive_budget = if !uses_adaptive {
         enabled_reasoning.as_ref().map(|reasoning_level| {
@@ -594,9 +595,11 @@ pub fn resolve_anthropic_beta_headers_for_context(
         push_unique("oauth-2025-04-20");
     }
     let plan = resolve_anthropic_thinking_plan(model, has_tools, options);
+    let supports_interleaved = crate::model_discovery::claude_version_for_model(model)
+        .is_none_or(|v| v.major >= 4);
     if plan.thinking_emitted
         && !plan.uses_adaptive
-        && options.interleaved_thinking.unwrap_or(true)
+        && options.interleaved_thinking.unwrap_or(supports_interleaved)
     {
         push_unique("interleaved-thinking-2025-05-14");
     }
@@ -613,7 +616,9 @@ pub fn resolve_anthropic_beta_headers_for_context(
     // User-supplied beta headers are additive across both model defaults and
     // per-request options: they must never drop required features or each other.
     for header_map in [&model.headers, &options.headers].into_iter().flatten() {
-        for (k, v) in header_map {
+        let mut sorted: Vec<(&String, &String)> = header_map.iter().collect();
+        sorted.sort_unstable_by(|a, b| a.0.cmp(b.0));
+        for (k, v) in sorted {
             if k.eq_ignore_ascii_case("anthropic-beta") {
                 for p in v.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()) {
                     push_unique(p);
@@ -666,14 +671,18 @@ fn build_anthropic_headers_for_context(
     }
 
     if let Some(m_headers) = &model.headers {
-        for (k, v) in m_headers {
+        let mut sorted: Vec<(&String, &String)> = m_headers.iter().collect();
+        sorted.sort_unstable_by(|a, b| a.0.cmp(b.0));
+        for (k, v) in sorted {
             if !k.eq_ignore_ascii_case("anthropic-beta") {
                 headers.push((k.clone(), v.clone()));
             }
         }
     }
     if let Some(o_headers) = &options.headers {
-        for (k, v) in o_headers {
+        let mut sorted: Vec<(&String, &String)> = o_headers.iter().collect();
+        sorted.sort_unstable_by(|a, b| a.0.cmp(b.0));
+        for (k, v) in sorted {
             if !k.eq_ignore_ascii_case("anthropic-beta") {
                 headers.push((k.clone(), v.clone()));
             }
@@ -1128,7 +1137,7 @@ pub fn build_anthropic_request(
         .and_then(|c| c.supports_cache_control_on_tools)
         .unwrap_or(true)
     {
-        cache_control.clone()
+        cache_control
     } else {
         None
     };
@@ -1208,7 +1217,10 @@ pub fn build_anthropic_request(
     let has_tools = context.tools.as_ref().is_some_and(|t| !t.is_empty());
     let thinking_plan = resolve_anthropic_thinking_plan(model, has_tools, options);
     let forces_tool_use = thinking_plan.forces_tool_use;
-    let is_reasoning_off = options.reasoning.as_ref() == Some(&ThinkingLevel::Off);
+    let is_reasoning_off = options.reasoning == Some(ThinkingLevel::Off)
+        || options
+            .reasoning
+            .is_some_and(|r| crate::types::resolve_mapped_thinking_level(model, r) == Some(ThinkingLevel::Off));
 
     if is_reasoning_off && model.reasoning {
         let is_off_mapped_to_null = model
@@ -1402,11 +1414,6 @@ impl AnthropicStreamState {
         self.secrets = secrets;
     }
 
-    fn redact_error(&self, msg: &str) -> String {
-        let refs: Vec<&str> = self.secrets.iter().map(String::as_str).collect();
-        redact_error_body_with_limit(msg, &refs, 4096)
-    }
-
     /// Configures whether the stream should mimic Claude Code OAuth tool name mapping.
     pub fn set_oauth(&mut self, is_oauth: bool) {
         self.is_oauth = is_oauth;
@@ -1417,18 +1424,30 @@ impl AnthropicStreamState {
         self.declared_tools = tools;
     }
 
+    fn ensure_started(&mut self, out: &mut Vec<AssistantMessageEvent>) {
+        if !self.started {
+            self.started = true;
+            out.push(AssistantMessageEvent::Start {
+                partial: self.output.clone(),
+            });
+        }
+    }
+
     /// Marks the stream state as failed with an error message before finalizing.
     pub fn mark_error(&mut self, msg: impl Into<String>) {
-        self.output.stop_reason = StopReason::Error;
         let raw = msg.into();
-        self.output.error_message = Some(self.redact_error(&raw));
+        crate::stream::mark_stream_status(&mut self.output, &self.secrets, StopReason::Error, &raw);
     }
 
     /// Marks the stream state as aborted before finalizing.
     pub fn mark_aborted(&mut self, msg: impl Into<String>) {
-        self.output.stop_reason = StopReason::Aborted;
         let raw = msg.into();
-        self.output.error_message = Some(self.redact_error(&raw));
+        crate::stream::mark_stream_status(
+            &mut self.output,
+            &self.secrets,
+            StopReason::Aborted,
+            &raw,
+        );
     }
 
     /// Processes a slice of SSE events and emits corresponding AssistantMessageEvents.
@@ -1501,6 +1520,7 @@ impl AnthropicStreamState {
                 }
             }
             "content_block_start" => {
+                self.ensure_started(out);
                 let index = json.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
                 if let Some(block) = json.get("content_block") {
                     let block_type = block.get("type").and_then(|v| v.as_str()).unwrap_or("");
@@ -1643,6 +1663,7 @@ impl AnthropicStreamState {
                 }
             }
             "content_block_delta" => {
+                self.ensure_started(out);
                 let index = json.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
                 if let Some(delta) = json.get("delta") {
                     let delta_type = delta.get("type").and_then(|v| v.as_str()).unwrap_or("");
@@ -1741,12 +1762,14 @@ impl AnthropicStreamState {
                 }
             }
             "content_block_stop" => {
+                self.ensure_started(out);
                 let index = json.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
                 if let Some(open) = self.open_blocks.remove(&index) {
                     self.close_open_block(open, out);
                 }
             }
             "message_delta" => {
+                self.ensure_started(out);
                 if let Some(delta) = json.get("delta") {
                     if let Some(stop_reason_str) =
                         delta.get("stop_reason").and_then(|v| v.as_str())
@@ -1864,7 +1887,7 @@ impl AnthropicStreamState {
                 let tool_call = if let Some(AssistantContentBlock::ToolCall(tc)) =
                     self.output.content.get_mut(content_index)
                 {
-                    if has_deltas {
+                    if has_deltas || err.is_some() {
                         tc.arguments = args;
                         tc.arguments_error = err;
                     }
@@ -1997,7 +2020,8 @@ impl AnthropicStreamState {
 }
 
 /// Pure state-machine processor converting Anthropic SSE events into an AssistantMessage.
-pub fn process_anthropic_sse_events(
+#[cfg(test)]
+fn process_anthropic_sse_events(
     model: &Model,
     events: &[SseEvent],
     sender: &AssistantEventSender,
@@ -3003,8 +3027,12 @@ event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,
         };
         let mut batch = Vec::new();
         state.process_event_into(&sse_event, &mut batch);
-        assert_eq!(batch.len(), 1);
-        match &batch[0] {
+        assert!(matches!(batch.first(), Some(AssistantMessageEvent::Start { .. })));
+        let tool_call_start = batch
+            .iter()
+            .find(|ev| matches!(ev, AssistantMessageEvent::ToolCallStart { .. }))
+            .expect("expected ToolCallStart event");
+        match tool_call_start {
             AssistantMessageEvent::ToolCallStart { partial, .. } => {
                 match &partial.content[0] {
                     AssistantContentBlock::ToolCall(tc) => {
@@ -3013,7 +3041,7 @@ event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,
                     _ => panic!("expected ToolCall block"),
                 }
             }
-            _ => panic!("expected ToolCallStart event"),
+            _ => unreachable!(),
         }
     }
 
@@ -4034,5 +4062,119 @@ event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,
         assert!(req_toolless.get("thinking").is_some());
         let betas_toolless = resolve_anthropic_beta_headers_for_context(&opus, false, &opts_req, false);
         assert!(betas_toolless.contains("thinking-display-updates-2026-08-18"));
+    }
+
+    #[test]
+    fn unit3_anthropic_overflow_interleaved_gate_ensure_started_and_thinking_map() {
+        // 1. First-delta MAX_TOOL_ARGS_BYTES overflow must propagate arguments_error
+        let mut model = Model {
+            id: "claude-sonnet-4-5".to_string(),
+            name: "Claude Sonnet 4.5".to_string(),
+            api: "anthropic-messages".to_string(),
+            provider: "anthropic".to_string(),
+            reasoning: true,
+            max_tokens: 16384,
+            ..Default::default()
+        };
+        let mut state = AnthropicStreamState::new(&model);
+        let mut events = Vec::new();
+        // Omit message_start to verify ensure_started emits Start on content_block_start
+        state.process_event_into(
+            &SseEvent {
+                event: Some("content_block_start".to_string()),
+                data: serde_json::json!({
+                    "index": 0,
+                    "content_block": { "type": "tool_use", "id": "tu_1", "name": "write", "input": {} }
+                })
+                .to_string(),
+            },
+            &mut events,
+        );
+        assert!(
+            matches!(events.first(), Some(AssistantMessageEvent::Start { .. })),
+            "ensure_started must emit Start when message_start is omitted: {events:?}"
+        );
+        let oversized = "a".repeat(16 * 1024 * 1024 + 1);
+        state.process_event_into(
+            &SseEvent {
+                event: Some("content_block_delta".to_string()),
+                data: serde_json::json!({
+                    "index": 0,
+                    "delta": { "type": "input_json_delta", "partial_json": oversized }
+                })
+                .to_string(),
+            },
+            &mut events,
+        );
+        state.process_event_into(
+            &SseEvent {
+                event: Some("content_block_stop".to_string()),
+                data: serde_json::json!({ "index": 0 }).to_string(),
+            },
+            &mut events,
+        );
+        let final_msg = state.finish_into(&mut events);
+        let tc = &final_msg.tool_calls()[0];
+        assert!(
+            tc.arguments_error
+                .as_deref()
+                .is_some_and(|e| e.contains("exceeded maximum size")),
+            "first-delta overflow must set arguments_error: {tc:?}"
+        );
+
+        // 2. Claude 3.7 must not receive interleaved-thinking-2025-05-14 unless explicitly requested
+        let mut c37 = model.clone();
+        c37.id = "claude-3-7-sonnet-20250219".to_string();
+        let beta_37 = resolve_anthropic_beta_headers(
+            &c37,
+            &StreamOptions {
+                reasoning: Some(ThinkingLevel::Low),
+                max_tokens: Some(8192),
+                ..Default::default()
+            },
+            false,
+        );
+        assert!(
+            !beta_37.contains("interleaved-thinking-2025-05-14"),
+            "Claude 3.7 must omit Claude-4+ interleaved beta by default: {beta_37}"
+        );
+
+        // 3. thinking_level_map remaps levels and null suppresses thinking
+        model.thinking_level_map = Some(HashMap::from([
+            ("minimal".to_string(), Some("low".to_string())),
+            ("high".to_string(), None),
+        ]));
+        let ctx = Context {
+            system_prompt: None,
+            messages: vec![Message::User(UserMessage {
+                content: UserContent::Text("hi".to_string()),
+                timestamp: 1,
+            })],
+            tools: None,
+        };
+        let req_mapped = build_anthropic_request(
+            &model,
+            &ctx,
+            &StreamOptions {
+                reasoning: Some(ThinkingLevel::Minimal),
+                max_tokens: Some(16384),
+                ..Default::default()
+            },
+            false,
+        );
+        assert_eq!(req_mapped["thinking"]["type"], "enabled");
+        assert_eq!(req_mapped["thinking"]["budget_tokens"], 2048);
+
+        let req_null = build_anthropic_request(
+            &model,
+            &ctx,
+            &StreamOptions {
+                reasoning: Some(ThinkingLevel::High),
+                max_tokens: Some(16384),
+                ..Default::default()
+            },
+            false,
+        );
+        assert!(req_null.get("thinking").is_none());
     }
 }

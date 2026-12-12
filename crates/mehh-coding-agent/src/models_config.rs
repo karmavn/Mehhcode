@@ -163,7 +163,7 @@ pub fn load_discovered_models(
             });
         }
     };
-    let clean = content.strip_prefix('\u{feff}').unwrap_or(&content);
+    let clean = mehh_ai::strip_utf8_bom(&content);
     if clean.trim().is_empty() {
         return Ok(HashMap::new());
     }
@@ -191,7 +191,7 @@ pub fn load_discovered_models(
 fn read_models_file(resolved: &Path) -> Result<ModelsFile> {
     match std::fs::read_to_string(resolved) {
         Ok(content) => {
-            let clean = content.strip_prefix('\u{feff}').unwrap_or(&content);
+            let clean = mehh_ai::strip_utf8_bom(&content);
             serde_json::from_str(clean)
                 .with_context(|| format!("Failed to parse models JSON: {}", resolved.display()))
         }
@@ -318,6 +318,23 @@ pub async fn remove_discovered_provider_models_async(
 }
 
 /// Adds or updates a custom OpenAI-compatible provider (e.g., Ollama / vLLM / proxy) in `models.json`.
+/// Validates custom provider IDs against empty values, reserved selector IDs,
+/// and path-traversal segments (`.`, `..`, leading/trailing `.`).
+pub(crate) fn is_valid_custom_provider_id(id: &str) -> bool {
+    !id.is_empty()
+        && id != "__custom__"
+        && !id.starts_with("__action:")
+        && id != "."
+        && id != ".."
+        && !id.contains("..")
+        && !id.starts_with('.')
+        && !id.ends_with('.')
+        && id.chars().any(|c| c.is_ascii_alphanumeric())
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
 pub fn upsert_custom_provider(
     provider: &str,
     base_url: &str,
@@ -325,8 +342,11 @@ pub fn upsert_custom_provider(
     path: Option<&Path>,
 ) -> Result<()> {
     let provider_key = provider.trim().to_ascii_lowercase();
-    if provider_key.is_empty() {
-        bail!("Custom provider ID must not be empty");
+    if !is_valid_custom_provider_id(&provider_key) {
+        bail!(
+            "Invalid custom provider ID '{}': use letters, digits, '-', '_', or '.' (without leading/trailing '.' or '..')",
+            provider.trim()
+        );
     }
     let parsed_url =
         mehh_ai::normalize_and_validate_http_url(base_url).map_err(|e| anyhow::anyhow!(e))?;
@@ -402,41 +422,6 @@ pub async fn upsert_custom_provider_async(
     })
     .await
     .context("Upsert custom provider task panicked")?
-}
-
-/// Removes a custom provider entry (case-insensitive) from `models.json` under file lock.
-/// Returns `Ok(true)` if an entry was removed, `Ok(false)` if absent or no file exists.
-pub fn remove_custom_provider(provider: &str, path: Option<&Path>) -> Result<bool> {
-    let provider_key = provider.trim().to_ascii_lowercase();
-    if provider_key.is_empty() {
-        return Ok(false);
-    }
-    let resolved = match path {
-        Some(p) => p.to_path_buf(),
-        None => default_models_path()?,
-    };
-    with_config_file_lock(&resolved, || {
-        if !resolved.exists() {
-            return Ok(false);
-        }
-        let mut file_data = read_models_file(&resolved)?;
-        let keys_to_remove: Vec<String> = file_data
-            .providers
-            .keys()
-            .filter(|k| k.trim().eq_ignore_ascii_case(&provider_key))
-            .cloned()
-            .collect();
-        if keys_to_remove.is_empty() {
-            return Ok(false);
-        }
-        for k in keys_to_remove {
-            file_data.providers.remove(&k);
-        }
-        let json = serde_json::to_string_pretty(&file_data)
-            .context("Failed to serialize models configuration")?;
-        crate::settings::write_file_atomic(&resolved, json.as_bytes(), true)?;
-        Ok(true)
-    })
 }
 
 /// Disconnects `provider` in `models.json` safely under file lock:
@@ -603,7 +588,7 @@ pub fn lookup_provider_api_key(provider: &str, models_file: Option<&Path>) -> Re
                 .with_context(|| format!("Failed to read models config '{}'", resolved.display()));
         }
     };
-    let clean = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+    let clean = mehh_ai::strip_utf8_bom(&raw);
     let parsed: ModelsFile = serde_json::from_str(clean)
         .with_context(|| format!("Failed to parse models config '{}'", resolved.display()))?;
     for (provider_name, cfg) in parsed.providers {
@@ -639,6 +624,14 @@ impl ModelRegistry {
         Self::load_with_path(&path)
     }
 
+    /// Loads models from an optional explicit `models.json` path, falling back to the default path only when `None`.
+    pub fn load_or_default(models_path: Option<&Path>) -> Result<Self> {
+        match models_path {
+            Some(path) => Self::load_with_path(path),
+            None => Self::load_default(),
+        }
+    }
+
     /// Loads models from `path` merged onto the built-in catalog. Missing file yields built-ins only.
     pub fn load_with_path(path: &Path) -> Result<Self> {
         let raw = match std::fs::read_to_string(path) {
@@ -650,7 +643,7 @@ impl ModelRegistry {
             }
         };
 
-        let clean = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+        let clean = mehh_ai::strip_utf8_bom(&raw);
         let parsed: ModelsFile = serde_json::from_str(clean)
             .with_context(|| format!("Failed to parse models config '{}'", path.display()))?;
 
@@ -1000,16 +993,11 @@ impl ModelRegistry {
         &self.provider_configs
     }
 
-    pub fn discovered_models_for(&self, provider: &str) -> Option<&[Model]> {
-        self.discovered_by_provider
-            .get(&provider.trim().to_ascii_lowercase())
-            .map(Vec::as_slice)
-    }
-
     /// Returns true when `provider` supports live `/models` HTTP discovery.
     pub fn provider_supports_live_discovery(&self, provider: &str) -> bool {
         let key = provider.trim().to_ascii_lowercase();
-        if key.is_empty() || key == "faux" {
+        let api_override = self.provider_config(&key).and_then(|c| c.api.as_deref());
+        if !mehh_ai::provider_supports_live_models_api(&key, api_override) {
             return false;
         }
         mehh_ai::find_provider_spec(&key).is_some_and(|s| s.supports_live_models)
@@ -1033,10 +1021,7 @@ impl ModelRegistry {
         models_path: Option<&Path>,
         discovered_path: Option<&Path>,
     ) -> Result<Self> {
-        let mut reg = match models_path {
-            Some(path) => Self::load_with_path(path)?,
-            None => Self::load_default()?,
-        };
+        let mut reg = Self::load_or_default(models_path)?;
         let discovered = load_discovered_models(discovered_path)?;
         reg.merge_discovered_models(discovered);
         Ok(reg)
@@ -1051,10 +1036,7 @@ impl ModelRegistry {
         models_path: Option<&Path>,
         discovered_path: Option<&Path>,
     ) -> Result<(Self, Option<String>)> {
-        let mut reg = match models_path {
-            Some(path) => Self::load_with_path(path)?,
-            None => Self::load_default()?,
-        };
+        let mut reg = Self::load_or_default(models_path)?;
         match load_discovered_models(discovered_path) {
             Ok(discovered) => {
                 reg.merge_discovered_models(discovered);
@@ -1644,12 +1626,12 @@ mod tests {
     }
 
     #[test]
-    fn test_remove_custom_provider_removes_entry_and_fails_closed_on_corrupt_json() {
-        let dir = crate::TempTestDir::new("remove_custom_prov");
+    fn test_disconnect_provider_removes_custom_entry_and_fails_closed_on_corrupt_json() {
+        let dir = crate::TempTestDir::new("disconnect_custom_prov");
         let models_path = dir.path().join("models.json");
 
         assert!(
-            !remove_custom_provider("ollama", Some(&models_path)).unwrap(),
+            !disconnect_provider_in_models_file("ollama", Some(&models_path)).unwrap(),
             "missing models.json should return false without creating file"
         );
         assert!(!models_path.exists());
@@ -1664,15 +1646,15 @@ mod tests {
         )
         .unwrap();
 
-        assert!(remove_custom_provider("OLLAMA", Some(&models_path)).unwrap());
-        assert!(!remove_custom_provider("ollama", Some(&models_path)).unwrap());
+        assert!(disconnect_provider_in_models_file("OLLAMA", Some(&models_path)).unwrap());
+        assert!(!disconnect_provider_in_models_file("ollama", Some(&models_path)).unwrap());
 
         let reg = ModelRegistry::load_with_path(&models_path).unwrap();
         assert!(!reg.provider_has_explicit_endpoint("ollama"));
         assert!(reg.provider_has_explicit_endpoint("lmstudio"));
 
         std::fs::write(&models_path, "{ not valid json").unwrap();
-        let err = remove_custom_provider("lmstudio", Some(&models_path)).unwrap_err();
+        let err = disconnect_provider_in_models_file("lmstudio", Some(&models_path)).unwrap_err();
         assert!(
             err.to_string().contains("parse"),
             "corrupt JSON must fail closed, got: {err}"
@@ -2183,5 +2165,30 @@ mod tests {
         std::fs::write(&corrupt_disc, b"{not-valid-json").unwrap();
         remove_discovered_provider_models("openai", Some(&corrupt_disc)).unwrap();
         assert!(load_discovered_models(Some(&corrupt_disc)).unwrap().is_empty());
+    }
+
+    #[test]
+    fn unit4_provider_supports_live_discovery_rejects_cloud_control_planes_with_explicit_base_url() {
+        let dir = crate::TempTestDir::new("unit4_live_disc_cloud");
+        let models_path = dir.path().join("models.json");
+        std::fs::write(
+            &models_path,
+            r#"{
+                "providers": {
+                    "amazon-bedrock": { "baseUrl": "https://bedrock-proxy.example.com" },
+                    "google-vertex": { "baseUrl": "https://vertex-proxy.example.com" },
+                    "azure-openai-responses": { "baseUrl": "https://azure-proxy.example.com" },
+                    "custom-azure": { "baseUrl": "https://gw.example.com", "api": "azure-openai-responses" },
+                    "custom-openai": { "baseUrl": "https://oai-proxy.example.com/v1" }
+                }
+            }"#,
+        )
+        .unwrap();
+        let reg = ModelRegistry::load_with_path(&models_path).unwrap();
+        assert!(!reg.provider_supports_live_discovery("amazon-bedrock"));
+        assert!(!reg.provider_supports_live_discovery("google-vertex"));
+        assert!(!reg.provider_supports_live_discovery("azure-openai-responses"));
+        assert!(!reg.provider_supports_live_discovery("custom-azure"));
+        assert!(reg.provider_supports_live_discovery("custom-openai"));
     }
 }

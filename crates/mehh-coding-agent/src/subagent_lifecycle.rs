@@ -213,11 +213,6 @@ pub fn validate_agent_id(agent_id: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Prunes older manifest files in `dir` so at most `max_keep` remain.
-pub fn prune_old_manifests(dir: &Path, max_keep: usize) -> usize {
-    prune_old_manifests_preserving(dir, max_keep, None)
-}
-
 fn ensure_safe_store_dir(dir: &Path) -> Result<(), String> {
     match std::fs::symlink_metadata(dir) {
         Ok(meta) => {
@@ -522,7 +517,7 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(15));
         }
 
-        let removed = prune_old_manifests(&dir, 2);
+        let removed = prune_old_manifests_preserving(&dir, 2, None);
         assert_eq!(removed, 3);
         assert!(dir.join("notes.txt").exists());
         assert!(dir.join(".hidden.json").exists());
@@ -544,7 +539,7 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
 
-        let removed = prune_old_manifests(&dir, 2);
+        let removed = prune_old_manifests_preserving(&dir, 2, None);
         assert_eq!(removed, 2);
         assert!(
             dir.join("notes.json").exists(),

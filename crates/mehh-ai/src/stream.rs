@@ -1,8 +1,23 @@
 use crate::types::{
-    AssistantMessage, AssistantMessageEvent, Context, Model, StreamOptions,
+    AssistantMessage, AssistantMessageEvent, Context, Model, StopReason, StreamOptions,
 };
 use anyhow::{anyhow, Result};
 use tokio::sync::mpsc::{channel, Receiver, Sender};
+
+pub(crate) fn redact_stream_error(secrets: &[String], msg: &str) -> String {
+    let refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
+    crate::oauth::redact_error_body_with_limit(msg, &refs, 4096)
+}
+
+pub(crate) fn mark_stream_status(
+    output: &mut AssistantMessage,
+    secrets: &[String],
+    reason: StopReason,
+    msg: &str,
+) {
+    output.stop_reason = reason;
+    output.error_message = Some(redact_stream_error(secrets, msg));
+}
 
 const EVENT_CHANNEL_CAPACITY: usize = 1024;
 

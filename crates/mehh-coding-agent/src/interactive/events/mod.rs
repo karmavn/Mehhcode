@@ -7,10 +7,12 @@ mod tasks;
 pub use signals::apply_agent_event;
 pub(crate) use signals::AgentSignal;
 #[cfg(test)]
-pub(crate) use signals::{ModelsDiscoveredPayload, OverflowCompactedPayload, ReadyForTurnPayload};
+pub(crate) use signals::{
+    ManualCompactedPayload, ModelsDiscoveredPayload, OverflowCompactedPayload, ReadyForTurnPayload,
+};
 pub(super) use signals::{
-    extract_tool_error_preview_and_hint, format_tool_args_summary, handle_agent_signal_async,
-    SignalOutcome, apply_signal_outcome, drain_agent_signals_report_async,
+    apply_signal_outcome, drain_agent_signals_report_async, extract_tool_error_preview_and_hint,
+    format_tool_args_summary, handle_agent_signal_async, preprocess_prep_signal, SignalOutcome,
 };
 #[cfg(test)]
 pub(super) use signals::{apply_agent_signal, drain_agent_signals, drain_agent_signals_async};
@@ -37,28 +39,48 @@ use tasks::{
 use tasks::{spawn_mcp_auth, spawn_oauth_login, start_manual_compaction, start_turn_preparation};
 
 pub(super) use input::{
-    handle_interactive_paste_with_tx, handle_non_approval_selector_key, handle_tool_approval_key,
-    is_login_slash_command, is_undo_slash_command, queue_busy_submission,
-    scrub_sensitive_submission,
+    handle_interactive_paste_with_tx, handle_mouse_event_with_mcp,
+    handle_non_approval_selector_key_with_mcp, handle_tool_approval_key, is_login_slash_command,
+    is_undo_slash_command, queue_busy_submission, scrub_sensitive_submission,
 };
 #[cfg(test)]
 pub(super) use input::{
     APPROVAL_MIN_DISPLAY_MS, handle_connect_input_paste, handle_interactive_paste,
-    handle_mouse_event, handle_mouse_event_inner,
+    handle_mouse_event, handle_mouse_event_inner, handle_non_approval_selector_key,
 };
-#[cfg(not(test))]
-use input::handle_mouse_event_inner;
+
+pub(in crate::interactive) fn restore_pending_editor_text(
+    state: &mut InteractiveState,
+    editor: &mut Editor,
+) -> bool {
+    if let Some(orig) = state.pending_restore_editor_text.take() {
+        if editor.is_empty() {
+            editor.set_text(&orig);
+            return true;
+        }
+    }
+    false
+}
 
 fn render_and_mark_approval(
     state: &mut InteractiveState,
-    editor: &Editor,
+    editor: &mut Editor,
+    last_editor_theme_gen: &mut u64,
     session: &AgentSession,
     terminal: &mut dyn Terminal,
     renderer: &mut TuiRenderer,
 ) {
+    let _ = restore_pending_editor_text(state, editor);
+    sync_editor_theme(editor, state, last_editor_theme_gen);
     state.prune_stale_tool_approval();
     let _ = flush_pending_terminal_sequences(state, terminal);
     render_now(state, editor, session, terminal, renderer);
+    if state.selector.is_none()
+        && state.scroll_offset > 0
+        && state.last_max_scroll.load(Ordering::Relaxed) == 0
+    {
+        reset_scroll_to_bottom(state);
+    }
     if state.has_tool_approval() && state.approval_first_rendered_at.is_none() {
         state.approval_first_rendered_at = Some(std::time::Instant::now());
     }
@@ -109,25 +131,35 @@ pub(in crate::interactive) fn reset_scroll_to_bottom(state: &mut InteractiveStat
     state.scroll_anchor.store(0, Ordering::Relaxed);
 }
 
-pub(in crate::interactive) fn handle_busy_submit_or_notice(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::interactive) enum BusySubmitOutcome {
+    NotBusy,
+    Queued,
+    Rejected,
+}
+
+pub(in crate::interactive) async fn handle_busy_submit_or_notice(
     trimmed: &str,
     force_follow_up: bool,
     turn_running: bool,
     background_busy: bool,
     session: &AgentSession,
     state: &mut InteractiveState,
-) -> bool {
+) -> BusySubmitOutcome {
     if turn_running {
-        queue_busy_submission(trimmed, force_follow_up, session, state);
-        return true;
+        return if queue_busy_submission(trimmed, force_follow_up, session, state).await {
+            BusySubmitOutcome::Queued
+        } else {
+            BusySubmitOutcome::Rejected
+        };
     }
     if background_busy {
         state.items.push(TranscriptItem::System(
             "Wait for the current background operation to finish before submitting.".to_string(),
         ));
-        return true;
+        return BusySubmitOutcome::Rejected;
     }
-    false
+    BusySubmitOutcome::NotBusy
 }
 
 fn apply_running_transition(
@@ -208,11 +240,7 @@ impl Drop for InputReaderGuard {
         self.stop.store(true, Ordering::Relaxed);
         self.rx.take();
         if let Some(handle) = self.handle.take() {
-            let _ = std::thread::Builder::new()
-                .name("mehh-input-reaper".to_string())
-                .spawn(move || {
-                    let _ = handle.join();
-                });
+            let _ = handle.join();
         }
     }
 }
@@ -270,23 +298,6 @@ pub(super) fn apply_mcp_refresh_report(
     }
 }
 
-async fn refresh_dirty_mcp_tools(
-    mgr: &mut McpManager,
-    session: &mut AgentSession,
-    state: &mut InteractiveState,
-    codemode_enabled: bool,
-) {
-    if mgr.take_tools_dirty() {
-        let report = mgr.refresh_server_tools_report().await;
-        let changed = report.changed;
-        let tools = mgr.tools().to_vec();
-        apply_mcp_refresh_report(report, tools, session, state, codemode_enabled);
-        if changed {
-            state.mcp_summaries = mgr.summaries().to_vec();
-        }
-    }
-}
-
 pub(super) fn should_handle_transcript_scroll(editor: &Editor, key_str: &str) -> bool {
     !(editor.autocomplete.is_some() && matches!(key_str, "pageup" | "pagedown"))
 }
@@ -326,8 +337,7 @@ pub(super) fn sync_autocomplete_on_editor_none_with_tx(
     if editor.autocomplete.is_some()
         && !matches!(key_str, "up" | "down" | "pageup" | "pagedown")
     {
-        let current_text = editor.text();
-        update_autocomplete_for_state(editor, &current_text, session, state, agent_tx);
+        update_autocomplete_for_state(editor, session, state, agent_tx);
     }
 }
 
@@ -379,36 +389,58 @@ pub async fn run_interactive_mode_with_registry(
     let reader_stop_bg = reader_stop.clone();
     let reader_handle = std::thread::spawn(move || {
         let mut paste_burst = PasteBurst::new();
+        let mut burst_out = Vec::with_capacity(8);
         while !reader_stop_bg.load(Ordering::Relaxed) {
             let now = std::time::Instant::now();
-            for emitted in paste_burst.flush_if_due(now) {
-                if event_tx.blocking_send(emitted).is_err() {
-                    return;
+            let poll_timeout = match paste_burst.next_flush_deadline() {
+                Some(deadline) => {
+                    if now >= deadline {
+                        burst_out.clear();
+                        paste_burst.flush_if_due_into(now, &mut burst_out);
+                        for emitted in burst_out.drain(..) {
+                            if event_tx.blocking_send(emitted).is_err() {
+                                return;
+                            }
+                        }
+                        paste_burst
+                            .next_flush_deadline()
+                            .map(|d| d.saturating_duration_since(now))
+                            .unwrap_or_else(|| Duration::from_millis(25))
+                            .min(Duration::from_millis(25))
+                    } else {
+                        deadline
+                            .saturating_duration_since(now)
+                            .min(Duration::from_millis(25))
+                    }
                 }
-            }
-            let poll_timeout = paste_burst
-                .next_flush_deadline()
-                .map(|deadline| deadline.saturating_duration_since(now))
-                .unwrap_or_else(|| Duration::from_millis(100))
-                .min(Duration::from_millis(100));
+                None => Duration::from_millis(25),
+            };
             match crossterm::event::poll(poll_timeout) {
                 Ok(true) => match crossterm::event::read() {
                     Ok(evt) => {
-                        for emitted in paste_burst.on_event(evt, std::time::Instant::now()) {
+                        burst_out.clear();
+                        paste_burst.on_event_into(evt, std::time::Instant::now(), &mut burst_out);
+                        for emitted in burst_out.drain(..) {
                             if event_tx.blocking_send(emitted).is_err() {
                                 return;
                             }
                         }
                     }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                     Err(_) => break,
                 },
                 Ok(false) => {
-                    for emitted in paste_burst.flush_if_due(std::time::Instant::now()) {
-                        if event_tx.blocking_send(emitted).is_err() {
-                            return;
+                    if paste_burst.next_flush_deadline().is_some() {
+                        burst_out.clear();
+                        paste_burst.flush_if_due_into(std::time::Instant::now(), &mut burst_out);
+                        for emitted in burst_out.drain(..) {
+                            if event_tx.blocking_send(emitted).is_err() {
+                                return;
+                            }
                         }
                     }
                 }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(_) => break,
             }
         }
@@ -455,6 +487,7 @@ pub async fn run_interactive_mode_with_registry(
         .iter()
         .filter(|p| !p.provider_id.eq_ignore_ascii_case("faux"))
         .count();
+    session.sync_thinking_for_model(false);
     if state.connected_provider_count == 0
         && !session.model.provider.eq_ignore_ascii_case("faux")
         && !provider_supports_ambient_auth(&session.model.provider)
@@ -468,7 +501,6 @@ pub async fn run_interactive_mode_with_registry(
             startup_auth_err,
         );
     } else {
-        session.sync_thinking_for_model(false);
         let now_ms = mehh_ai::now_ms();
         let mut stale_providers: Vec<String> = Vec::new();
         let mut push_if_stale = |prov: &str| {
@@ -495,6 +527,7 @@ pub async fn run_interactive_mode_with_registry(
                 false,
                 &agent_tx,
             );
+            state.discovery_is_background_auto = state.discovery_status.is_some();
         }
     }
 
@@ -507,8 +540,14 @@ pub async fn run_interactive_mode_with_registry(
     }
 
     // Render initial screen
-    sync_editor_theme(&mut editor, &state, &mut last_editor_theme_gen);
-    render_and_mark_approval(&mut state, &editor, session, &mut terminal, &mut renderer);
+    render_and_mark_approval(
+        &mut state,
+        &mut editor,
+        &mut last_editor_theme_gen,
+        session,
+        &mut terminal,
+        &mut renderer,
+    );
 
     'outer: loop {
         sync_editor_theme(&mut editor, &state, &mut last_editor_theme_gen);
@@ -524,11 +563,9 @@ pub async fn run_interactive_mode_with_registry(
             let Some(event_rx) = reader_guard.rx_mut() else {
                 break 'outer;
             };
-            let ticker_active = turn_running
-                || background_busy
-                || state.discovery_pending > 0
-                || state.mcp_reconnect_handle.is_some()
-                || background_tasks.has_pending();
+            let ticker_active = (!state.has_tool_approval()
+                && (turn_running || background_busy || state.is_busy))
+                || state.discovery_status.is_some();
             tokio::select! {
                 evt = event_rx.recv() => {
                     let Some(evt) = evt else { break 'outer; };
@@ -560,7 +597,8 @@ pub async fn run_interactive_mode_with_registry(
                         renderer.reset();
                         render_and_mark_approval(
                             &mut state,
-                            &editor,
+                            &mut editor,
+                            &mut last_editor_theme_gen,
                             session,
                             &mut terminal,
                             &mut renderer,
@@ -576,8 +614,36 @@ pub async fn run_interactive_mode_with_registry(
                             codemode_enabled,
                         )
                         .await;
+                        for handle in state.pending_bg_handles.drain(..) {
+                            background_tasks.push(handle);
+                        }
                         apply_running_transition(running_opt, &mut turn_running, &mut background_busy);
-                        let (mut dirty, spawned) = handle_mouse_event_inner(
+                        let restored_draft = restore_pending_editor_text(&mut state, &mut editor);
+                        let mut warmed_ac = false;
+                        if std::mem::take(&mut state.file_completion_warmed)
+                            && state.selector.is_none()
+                            && !state.has_tool_approval()
+                        {
+                            update_autocomplete_for_state(
+                                &mut editor,
+                                session,
+                                &mut state,
+                                Some(&agent_tx),
+                            );
+                            warmed_ac = true;
+                        }
+                        if state.has_tool_approval() && state.approval_first_rendered_at.is_none() {
+                            render_and_mark_approval(
+                                &mut state,
+                                &mut editor,
+                                &mut last_editor_theme_gen,
+                                session,
+                                &mut terminal,
+                                &mut renderer,
+                            );
+                            continue 'outer;
+                        }
+                        let (mut dirty, spawned) = handle_mouse_event_with_mcp(
                             mouse,
                             session,
                             &mut state,
@@ -585,14 +651,16 @@ pub async fn run_interactive_mode_with_registry(
                             &mut wheel_accelerator,
                             &keybindings,
                             &agent_tx,
+                            mcp_manager.as_deref_mut(),
+                            codemode_enabled,
                         )
                         .await;
-                        dirty |= drained_any;
-                        sync_editor_theme(&mut editor, &state, &mut last_editor_theme_gen);
+                        keybindings = state.keybindings.clone();
+                        dirty |= drained_any || restored_draft || warmed_ac;
                         if let Some(handle) = spawned {
                             background_tasks.push(handle);
                         }
-                        drain_pending_mcp_reconnect(
+                        dirty |= drain_pending_mcp_reconnect(
                             &mut state,
                             mcp_manager.as_deref_mut(),
                             session,
@@ -617,7 +685,7 @@ pub async fn run_interactive_mode_with_registry(
                                             MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
                                         ) =>
                                     {
-                                        let (d2, spawned2) = handle_mouse_event_inner(
+                                        let (d2, spawned2) = handle_mouse_event_with_mcp(
                                             m2,
                                             session,
                                             &mut state,
@@ -625,6 +693,8 @@ pub async fn run_interactive_mode_with_registry(
                                             &mut wheel_accelerator,
                                             &keybindings,
                                             &agent_tx,
+                                            mcp_manager.as_deref_mut(),
+                                            codemode_enabled,
                                         )
                                         .await;
                                         dirty |= d2;
@@ -643,7 +713,8 @@ pub async fn run_interactive_mode_with_registry(
                         if dirty {
                             render_and_mark_approval(
                                 &mut state,
-                                &editor,
+                                &mut editor,
+                                &mut last_editor_theme_gen,
                                 session,
                                 &mut terminal,
                                 &mut renderer,
@@ -651,16 +722,65 @@ pub async fn run_interactive_mode_with_registry(
                         }
                     }
                     Event::Paste(pasted) => {
+                        let (running_opt, drained_any) = drain_agent_signals_report_async(
+                            &mut agent_rx,
+                            session,
+                            &mut state,
+                            &agent_tx,
+                            mcp_manager.as_deref_mut(),
+                            codemode_enabled,
+                        )
+                        .await;
+                        for handle in state.pending_bg_handles.drain(..) {
+                            background_tasks.push(handle);
+                        }
+                        let reconnected = drain_pending_mcp_reconnect(
+                            &mut state,
+                            mcp_manager.as_deref_mut(),
+                            session,
+                            codemode_enabled,
+                            &agent_tx,
+                            &mut background_tasks,
+                        )
+                        .await;
+                        apply_running_transition(running_opt, &mut turn_running, &mut background_busy);
+                        let restored_draft = restore_pending_editor_text(&mut state, &mut editor);
+                        if std::mem::take(&mut state.file_completion_warmed)
+                            && state.selector.is_none()
+                            && !state.has_tool_approval()
+                        {
+                            update_autocomplete_for_state(
+                                &mut editor,
+                                session,
+                                &mut state,
+                                Some(&agent_tx),
+                            );
+                        }
+                        if state.has_tool_approval() && state.approval_first_rendered_at.is_none() {
+                            render_and_mark_approval(
+                                &mut state,
+                                &mut editor,
+                                &mut last_editor_theme_gen,
+                                session,
+                                &mut terminal,
+                                &mut renderer,
+                            );
+                            continue 'outer;
+                        }
                         if handle_interactive_paste_with_tx(
                             &pasted,
                             session,
                             &mut state,
                             &mut editor,
                             Some(&agent_tx),
-                        ) {
+                        ) || drained_any
+                            || restored_draft
+                            || reconnected
+                        {
                             render_and_mark_approval(
                                 &mut state,
-                                &editor,
+                                &mut editor,
+                                &mut last_editor_theme_gen,
                                 session,
                                 &mut terminal,
                                 &mut renderer,
@@ -668,7 +788,6 @@ pub async fn run_interactive_mode_with_registry(
                         }
                     }
                     Event::Key(key_event) => {
-                        let had_tool_approval = state.has_tool_approval();
                         // Apply agent signals that are already queued so a key press
                         // cannot start a new turn before the previous one was persisted.
                         let (running_opt, drained_any) = drain_agent_signals_report_async(
@@ -680,7 +799,10 @@ pub async fn run_interactive_mode_with_registry(
                             codemode_enabled,
                         )
                         .await;
-                        drain_pending_mcp_reconnect(
+                        for handle in state.pending_bg_handles.drain(..) {
+                            background_tasks.push(handle);
+                        }
+                        let reconnected = drain_pending_mcp_reconnect(
                             &mut state,
                             mcp_manager.as_deref_mut(),
                             session,
@@ -690,25 +812,27 @@ pub async fn run_interactive_mode_with_registry(
                         )
                         .await;
                         apply_running_transition(running_opt, &mut turn_running, &mut background_busy);
+                        let restored_draft = restore_pending_editor_text(&mut state, &mut editor);
+                        let mut warmed_ac = false;
                         if std::mem::take(&mut state.file_completion_warmed)
                             && state.selector.is_none()
                             && !state.has_tool_approval()
                         {
-                            let current_text = editor.text();
                             update_autocomplete_for_state(
                                 &mut editor,
-                                &current_text,
                                 session,
                                 &mut state,
                                 Some(&agent_tx),
                             );
+                            warmed_ac = true;
                         }
-                        // Zero-frame approval guard: if an approval request arrived during signal
-                        // drain, render it first and drop this keypress rather than confirming blindly.
-                        if !had_tool_approval && state.has_tool_approval() {
+                        // Zero-frame approval guard: if a new approval request arrived during signal
+                        // drain (including back-to-back approvals), render it first and drop this keypress.
+                        if state.has_tool_approval() && state.approval_first_rendered_at.is_none() {
                             render_and_mark_approval(
                                 &mut state,
-                                &editor,
+                                &mut editor,
+                                &mut last_editor_theme_gen,
                                 session,
                                 &mut terminal,
                                 &mut renderer,
@@ -716,10 +840,11 @@ pub async fn run_interactive_mode_with_registry(
                             continue 'outer;
                         }
                         let Some(key_str) = normalize_crossterm_key(key_event) else {
-                            if drained_any {
+                            if drained_any || restored_draft || reconnected || warmed_ac {
                                 render_and_mark_approval(
                                     &mut state,
-                                    &editor,
+                                    &mut editor,
+                                    &mut last_editor_theme_gen,
                                     session,
                                     &mut terminal,
                                     &mut renderer,
@@ -742,7 +867,8 @@ pub async fn run_interactive_mode_with_registry(
                                     .await;
                                     render_and_mark_approval(
                                         &mut state,
-                                        &editor,
+                                        &mut editor,
+                                        &mut last_editor_theme_gen,
                                         session,
                                         &mut terminal,
                                         &mut renderer,
@@ -750,17 +876,20 @@ pub async fn run_interactive_mode_with_registry(
                                     continue 'outer;
                                 }
 
-                                if let Some(handle) = handle_non_approval_selector_key(
+                                if let Some(handle) = handle_non_approval_selector_key_with_mcp(
                                     &key_str,
                                     &keybindings,
                                     session,
                                     &mut state,
                                     &agent_tx,
+                                    mcp_manager.as_deref_mut(),
+                                    codemode_enabled,
                                 )
                                 .await
                                 {
                                     background_tasks.push(handle);
                                 }
+                                keybindings = state.keybindings.clone();
                                 drain_pending_mcp_reconnect(
                                     &mut state,
                                     mcp_manager.as_deref_mut(),
@@ -772,7 +901,8 @@ pub async fn run_interactive_mode_with_registry(
                                 .await;
                                 render_and_mark_approval(
                                     &mut state,
-                                    &editor,
+                                    &mut editor,
+                                    &mut last_editor_theme_gen,
                                     session,
                                     &mut terminal,
                                     &mut renderer,
@@ -784,7 +914,8 @@ pub async fn run_interactive_mode_with_registry(
                                 state.thinking_expanded = !state.thinking_expanded;
                                 render_and_mark_approval(
                                     &mut state,
-                                    &editor,
+                                    &mut editor,
+                                    &mut last_editor_theme_gen,
                                     session,
                                     &mut terminal,
                                     &mut renderer,
@@ -796,10 +927,39 @@ pub async fn run_interactive_mode_with_registry(
                             if turn_running || background_busy {
                                 if keybindings.matches(&key_str, TuiAction::Interrupt) {
                                     let aborted = session.abort();
+                                    let fg_aborted = state.fg_op_handle.take().is_some_and(|h| {
+                                        let running = !h.is_finished();
+                                        h.abort();
+                                        running
+                                    });
+                                    let was_bg_busy = background_busy;
+                                    if fg_aborted || was_bg_busy {
+                                        state.active_fg_op_gen = state.active_fg_op_gen.wrapping_add(1);
+                                        *mehh_ai::lock_recover(&session.active_cancel_slot()) = None;
+                                        if std::mem::take(&mut state.fg_prep_had_mcp_refresh) {
+                                            if let Some(ref mut mgr) = mcp_manager {
+                                                mgr.mark_tools_dirty();
+                                            }
+                                        }
+                                        if fg_aborted {
+                                            turn_running = false;
+                                            background_busy = false;
+                                            state.is_busy = false;
+                                            state.status = None;
+                                            *mehh_ai::lock_recover(&state.turn_completed_at) =
+                                                Some(std::time::Instant::now());
+                                        } else if !turn_running {
+                                            background_busy = false;
+                                            state.is_busy = false;
+                                            state.status = None;
+                                            *mehh_ai::lock_recover(&state.turn_completed_at) =
+                                                Some(std::time::Instant::now());
+                                        }
+                                    }
                                     state.items.push(TranscriptItem::System(
-                                        if aborted {
-                                            if background_busy {
-                                                "Cancelling current operation...".to_string()
+                                        if aborted || fg_aborted || was_bg_busy {
+                                            if fg_aborted || was_bg_busy {
+                                                "Cancelled current operation.".to_string()
                                             } else {
                                                 "Cancelling current turn...".to_string()
                                             }
@@ -809,7 +969,8 @@ pub async fn run_interactive_mode_with_registry(
                                     ));
                                     render_and_mark_approval(
                                         &mut state,
-                                        &editor,
+                                        &mut editor,
+                                        &mut last_editor_theme_gen,
                                         session,
                                         &mut terminal,
                                         &mut renderer,
@@ -818,24 +979,44 @@ pub async fn run_interactive_mode_with_registry(
                                 }
 
                                 if key_str == "alt+enter" {
+                                    if editor.autocomplete.is_some() {
+                                        editor.clear_autocomplete();
+                                    }
                                     let text = editor.text();
                                     let trimmed = text.trim().to_string();
                                     if !trimmed.is_empty() {
-                                        let _ = handle_busy_submit_or_notice(
-                                            &trimmed,
-                                            true,
-                                            turn_running,
-                                            background_busy,
-                                            session,
-                                            &mut state,
-                                        );
                                         if turn_running {
-                                            editor.clear();
+                                            if queue_busy_submission(
+                                                &trimmed,
+                                                true,
+                                                session,
+                                                &mut state,
+                                            )
+                                            .await
+                                            {
+                                                if editor.history.last().map(String::as_str)
+                                                    != Some(trimmed.as_str())
+                                                {
+                                                    editor.history.push(trimmed.clone());
+                                                }
+                                                editor.clear();
+                                            }
+                                        } else {
+                                            let _ = handle_busy_submit_or_notice(
+                                                &trimmed,
+                                                true,
+                                                turn_running,
+                                                background_busy,
+                                                session,
+                                                &mut state,
+                                            )
+                                            .await;
                                         }
                                     }
                                     render_and_mark_approval(
                                         &mut state,
-                                        &editor,
+                                        &mut editor,
+                                        &mut last_editor_theme_gen,
                                         session,
                                         &mut terminal,
                                         &mut renderer,
@@ -844,15 +1025,27 @@ pub async fn run_interactive_mode_with_registry(
                                 }
                             } else if (keybindings.matches(&key_str, TuiAction::Interrupt)
                                 || keybindings.matches(&key_str, TuiAction::ClearOrExit))
-                                && (state.discovery_pending > 0
+                                && ((state.discovery_status.is_some()
+                                    && (!state.discovery_is_background_auto
+                                        || (editor.is_empty() && editor.autocomplete.is_none())))
                                     || state.mcp_reconnect_handle.is_some()
                                     || background_tasks.has_pending())
                             {
                                 session.abort();
+                                if let Some(h) = state.fg_op_handle.take() {
+                                    h.abort();
+                                    state.active_fg_op_gen = state.active_fg_op_gen.wrapping_add(1);
+                                }
+                                if std::mem::take(&mut state.fg_prep_had_mcp_refresh) {
+                                    if let Some(ref mut mgr) = mcp_manager {
+                                        mgr.mark_tools_dirty();
+                                    }
+                                }
                                 state.cancel_active_discovery();
                                 state.cancel_active_mcp_reconnect();
                                 background_tasks.abort_all();
                                 background_busy = false;
+                                state.is_busy = false;
                                 state.status = None;
                                 state.discovery_status = None;
                                 state.items.push(TranscriptItem::System(
@@ -860,7 +1053,8 @@ pub async fn run_interactive_mode_with_registry(
                                 ));
                                 render_and_mark_approval(
                                     &mut state,
-                                    &editor,
+                                    &mut editor,
+                                    &mut last_editor_theme_gen,
                                     session,
                                     &mut terminal,
                                     &mut renderer,
@@ -880,7 +1074,8 @@ pub async fn run_interactive_mode_with_registry(
                                 scroll_up_anchored(&mut state, 5, max_scroll);
                                 render_and_mark_approval(
                                     &mut state,
-                                    &editor,
+                                    &mut editor,
+                                    &mut last_editor_theme_gen,
                                     session,
                                     &mut terminal,
                                     &mut renderer,
@@ -894,7 +1089,8 @@ pub async fn run_interactive_mode_with_registry(
                                 scroll_down_anchored(&mut state, 5, max_scroll);
                                 render_and_mark_approval(
                                     &mut state,
-                                    &editor,
+                                    &mut editor,
+                                    &mut last_editor_theme_gen,
                                     session,
                                     &mut terminal,
                                     &mut renderer,
@@ -905,7 +1101,8 @@ pub async fn run_interactive_mode_with_registry(
                                 reset_scroll_to_bottom(&mut state);
                                 render_and_mark_approval(
                                     &mut state,
-                                    &editor,
+                                    &mut editor,
+                                    &mut last_editor_theme_gen,
                                     session,
                                     &mut terminal,
                                     &mut renderer,
@@ -923,15 +1120,16 @@ pub async fn run_interactive_mode_with_registry(
                                     .map(|a| (a.selected, a.items.len())),
                             );
                             let had_approval = state.has_tool_approval();
-                            let output = editor.handle_editor_key(&key_str, &keybindings);
+                            let output = editor.handle_editor_key_action(&key_str, &keybindings);
                             match output {
-                                EditorOutput::Submit(submitted) => {
+                                EditorKeyAction::Submit(submitted) => {
                                     scrub_sensitive_submission(&mut editor);
                                     let trimmed = submitted.trim();
                                     if trimmed.is_empty() {
                                         render_and_mark_approval(
                                             &mut state,
-                                            &editor,
+                                            &mut editor,
+                                            &mut last_editor_theme_gen,
                                             session,
                                             &mut terminal,
                                             &mut renderer,
@@ -939,26 +1137,40 @@ pub async fn run_interactive_mode_with_registry(
                                         continue 'outer;
                                     }
 
-                                    let was_bg_only = background_busy && !turn_running;
-                                    if handle_busy_submit_or_notice(
+                                    match handle_busy_submit_or_notice(
                                         trimmed,
                                         false,
                                         turn_running,
                                         background_busy,
                                         session,
                                         &mut state,
-                                    ) {
-                                        if was_bg_only {
-                                            editor.set_text(&submitted);
+                                    )
+                                    .await
+                                    {
+                                        BusySubmitOutcome::Queued => {
+                                            render_and_mark_approval(
+                                                &mut state,
+                                                &mut editor,
+                                                &mut last_editor_theme_gen,
+                                                session,
+                                                &mut terminal,
+                                                &mut renderer,
+                                            );
+                                            continue 'outer;
                                         }
-                                        render_and_mark_approval(
-                                            &mut state,
-                                            &editor,
-                                            session,
-                                            &mut terminal,
-                                            &mut renderer,
-                                        );
-                                        continue 'outer;
+                                        BusySubmitOutcome::Rejected => {
+                                            editor.set_text(&submitted);
+                                            render_and_mark_approval(
+                                                &mut state,
+                                                &mut editor,
+                                                &mut last_editor_theme_gen,
+                                                session,
+                                                &mut terminal,
+                                                &mut renderer,
+                                            );
+                                            continue 'outer;
+                                        }
+                                        BusySubmitOutcome::NotBusy => {}
                                     }
 
                                     match handle_slash_command(
@@ -999,14 +1211,10 @@ pub async fn run_interactive_mode_with_registry(
                                                 &mut background_tasks,
                                             )
                                             .await;
-                                            sync_editor_theme(
-                                                &mut editor,
-                                                &state,
-                                                &mut last_editor_theme_gen,
-                                            );
                                             render_and_mark_approval(
                                                 &mut state,
-                                                &editor,
+                                                &mut editor,
+                                                &mut last_editor_theme_gen,
                                                 session,
                                                 &mut terminal,
                                                 &mut renderer,
@@ -1022,7 +1230,8 @@ pub async fn run_interactive_mode_with_registry(
                                             ));
                                             render_and_mark_approval(
                                                 &mut state,
-                                                &editor,
+                                                &mut editor,
+                                                &mut last_editor_theme_gen,
                                                 session,
                                                 &mut terminal,
                                                 &mut renderer,
@@ -1039,7 +1248,8 @@ pub async fn run_interactive_mode_with_registry(
                                             }
                                             render_and_mark_approval(
                                                 &mut state,
-                                                &editor,
+                                                &mut editor,
+                                                &mut last_editor_theme_gen,
                                                 session,
                                                 &mut terminal,
                                                 &mut renderer,
@@ -1071,7 +1281,8 @@ pub async fn run_interactive_mode_with_registry(
                                             }
                                             render_and_mark_approval(
                                                 &mut state,
-                                                &editor,
+                                                &mut editor,
+                                                &mut last_editor_theme_gen,
                                                 session,
                                                 &mut terminal,
                                                 &mut renderer,
@@ -1087,7 +1298,8 @@ pub async fn run_interactive_mode_with_registry(
                                             }
                                             render_and_mark_approval(
                                                 &mut state,
-                                                &editor,
+                                                &mut editor,
+                                                &mut last_editor_theme_gen,
                                                 session,
                                                 &mut terminal,
                                                 &mut renderer,
@@ -1095,7 +1307,7 @@ pub async fn run_interactive_mode_with_registry(
                                         }
                                         SlashCommandOutcome::Compact(custom_instructions) => {
                                             let keep = crate::compaction::CompactionSettings::for_context_window(
-                                                session.model.context_window,
+                                                session.active_context_window(),
                                                 true,
                                             )
                                             .keep_recent_tokens;
@@ -1107,21 +1319,17 @@ pub async fn run_interactive_mode_with_registry(
                                                     keep,
                                                 )
                                             {
-                                                state.is_busy = true;
-                                                state.status = Some(
-                                                    "Compacting session history...".to_string(),
+                                                if let Some(old) = state.fg_op_handle.take() {
+                                                    old.abort();
+                                                }
+                                                state.active_fg_op_gen =
+                                                    state.active_fg_op_gen.wrapping_add(1);
+                                                state.begin_busy_operation(
+                                                    "Compacting session history...",
                                                 );
-                                                *state
-                                                    .turn_started_at
-                                                    .lock()
-                                                    .unwrap_or_else(|e| e.into_inner()) =
-                                                    Some(std::time::Instant::now());
-                                                *state
-                                                    .turn_completed_at
-                                                    .lock()
-                                                    .unwrap_or_else(|e| e.into_inner()) = None;
-                                                background_tasks.push(start_manual_compaction(
+                                                state.fg_op_handle = Some(start_manual_compaction(
                                                     session,
+                                                    state.active_fg_op_gen,
                                                     prep,
                                                     custom_instructions,
                                                     state.auth_file.as_deref(),
@@ -1136,7 +1344,8 @@ pub async fn run_interactive_mode_with_registry(
                                             }
                                             render_and_mark_approval(
                                                 &mut state,
-                                                &editor,
+                                                &mut editor,
+                                                &mut last_editor_theme_gen,
                                                 session,
                                                 &mut terminal,
                                                 &mut renderer,
@@ -1166,21 +1375,17 @@ pub async fn run_interactive_mode_with_registry(
                                                         }
                                                     }
                                                     Ok(Some((old_leaf_id, entries))) => {
-                                                        state.is_busy = true;
-                                                        state.status = Some(
-                                                            "Summarizing abandoned branch...".to_string(),
+                                                        if let Some(old) = state.fg_op_handle.take() {
+                                                            old.abort();
+                                                        }
+                                                        state.active_fg_op_gen =
+                                                            state.active_fg_op_gen.wrapping_add(1);
+                                                        state.begin_busy_operation(
+                                                            "Summarizing abandoned branch...",
                                                         );
-                                                        *state
-                                                            .turn_started_at
-                                                            .lock()
-                                                            .unwrap_or_else(|e| e.into_inner()) =
-                                                            Some(std::time::Instant::now());
-                                                        *state
-                                                            .turn_completed_at
-                                                            .lock()
-                                                            .unwrap_or_else(|e| e.into_inner()) = None;
-                                                        background_tasks.push(start_tree_navigation(
+                                                        state.fg_op_handle = Some(start_tree_navigation(
                                                             session,
+                                                            state.active_fg_op_gen,
                                                             entry_id,
                                                             old_leaf_id,
                                                             entries,
@@ -1206,7 +1411,8 @@ pub async fn run_interactive_mode_with_registry(
                                             }
                                             render_and_mark_approval(
                                                 &mut state,
-                                                &editor,
+                                                &mut editor,
+                                                &mut last_editor_theme_gen,
                                                 session,
                                                 &mut terminal,
                                                 &mut renderer,
@@ -1218,6 +1424,7 @@ pub async fn run_interactive_mode_with_registry(
                                                 && session.api_key.is_none()
                                                 && state.connected_provider_count == 0
                                             {
+                                                editor.set_text(&submitted);
                                                 state.items.push(TranscriptItem::System(
                                                     "No provider connected yet. Connect a provider first:"
                                                         .to_string(),
@@ -1228,69 +1435,46 @@ pub async fn run_interactive_mode_with_registry(
                                                 );
                                                 render_and_mark_approval(
                                                     &mut state,
-                                                    &editor,
+                                                    &mut editor,
+                                                    &mut last_editor_theme_gen,
                                                     session,
                                                     &mut terminal,
                                                     &mut renderer,
                                                 );
                                                 continue 'outer;
                                             }
-                                            if let Some(ref mut mgr) = mcp_manager {
-                                                refresh_dirty_mcp_tools(
-                                                    mgr,
-                                                    session,
-                                                    &mut state,
-                                                    codemode_enabled,
-                                                )
-                                                .await;
-                                            }
+                                            let mcp_refresh_targets = mcp_manager
+                                                .as_deref_mut()
+                                                .filter(|mgr| mgr.take_tools_dirty())
+                                                .map(|mgr| mgr.snapshot_tool_refresh_targets());
                                             let expanded_cmd = session.expand_input(trimmed);
-                                            let (expanded_text, prompt_blocks) = match expand_prompt_with_files_async(
-                                                &session.cwd,
-                                                &expanded_cmd,
-                                            )
-                                            .await
-                                            {
-                                                    Ok(v) => v,
-                                                    Err(e) => {
-                                                        state.items.push(TranscriptItem::System(
-                                                            format!("Failed to attach @file: {e}"),
-                                                        ));
-                                                        render_and_mark_approval(
-                                                            &mut state,
-                                                            &editor,
-                                                            session,
-                                                            &mut terminal,
-                                                            &mut renderer,
-                                                        );
-                                                        continue 'outer;
-                                                    }
-                                                };
                                             reset_scroll_to_bottom(&mut state);
                                             state.items.push(TranscriptItem::User(trimmed.to_string()));
                                             state.last_prompt_text = Some(trimmed.to_string());
-                                            // Keep the fully expanded prompt so the overflow
-                                            // retry does not drop attached @file content.
-                                            state.last_prompt_content = Some((
-                                                expanded_text.clone(),
-                                                prompt_blocks.clone(),
-                                            ));
+                                            state.last_prompt_content = None;
                                             state.overflow_retried = false;
-                                            state.is_busy = true;
-                                            state.status = Some("Preparing turn...".to_string());
-                                            *state.turn_started_at.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
-                                            *state.turn_completed_at.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                                            state.begin_busy_operation("Preparing turn...");
+                                            if let Some(old) = state.fg_op_handle.take() {
+                                                old.abort();
+                                            }
+                                            state.active_fg_op_gen =
+                                                state.active_fg_op_gen.wrapping_add(1);
+                                            state.fg_prep_had_mcp_refresh = mcp_refresh_targets.is_some();
                                             render_and_mark_approval(
                                                 &mut state,
-                                                &editor,
+                                                &mut editor,
+                                                &mut last_editor_theme_gen,
                                                 session,
                                                 &mut terminal,
                                                 &mut renderer,
                                             );
-                                            background_tasks.push(start_turn_preparation(
+                                            state.fg_op_handle = Some(start_turn_preparation(
                                                 session,
-                                                &expanded_text,
-                                                prompt_blocks,
+                                                state.active_fg_op_gen,
+                                                expanded_cmd,
+                                                submitted,
+                                                session.cwd.clone(),
+                                                mcp_refresh_targets,
                                                 state.auth_file.as_deref(),
                                                 &agent_tx,
                                             ));
@@ -1298,23 +1482,23 @@ pub async fn run_interactive_mode_with_registry(
                                         }
                                     }
                                 }
-                                EditorOutput::Changed(current_text) => {
+                                EditorKeyAction::Changed => {
                                     update_autocomplete_for_state(
                                         &mut editor,
-                                        &current_text,
                                         session,
                                         &mut state,
                                         Some(&agent_tx),
                                     );
                                     render_and_mark_approval(
                                         &mut state,
-                                        &editor,
+                                        &mut editor,
+                                        &mut last_editor_theme_gen,
                                         session,
                                         &mut terminal,
                                         &mut renderer,
                                     );
                                 }
-                                EditorOutput::None => {
+                                EditorKeyAction::Unhandled | EditorKeyAction::Handled => {
                                     sync_autocomplete_on_editor_none_with_tx(
                                         &mut editor,
                                         &key_str,
@@ -1331,12 +1515,16 @@ pub async fn run_interactive_mode_with_registry(
                                             .map(|a| (a.selected, a.items.len())),
                                     );
                                     if drained_any
+                                        || restored_draft
+                                        || reconnected
+                                        || warmed_ac
                                         || after_cursor != before_cursor
                                         || state.has_tool_approval() != had_approval
                                     {
                                         render_and_mark_approval(
                                             &mut state,
-                                            &editor,
+                                            &mut editor,
+                                            &mut last_editor_theme_gen,
                                             session,
                                             &mut terminal,
                                             &mut renderer,
@@ -1351,10 +1539,15 @@ pub async fn run_interactive_mode_with_registry(
             }
             LoopInput::Signal(first_sig) => {
                 let mut should_render = false;
-                let mut next_opt = Some(first_sig);
-                for _ in 0..64 {
-                    let Some(sig) = next_opt.take() else {
-                        break;
+                let mut first_opt = Some(first_sig);
+                for idx in 0..64 {
+                    let mut sig = if idx == 0 {
+                        first_opt.take().expect("first signal present")
+                    } else {
+                        match agent_rx.try_recv() {
+                            Ok(s) => s,
+                            Err(_) => break,
+                        }
                     };
                     if let AgentSignal::McpAuthCompleted { server, result } = sig {
                         if let Some(handle) = finish_mcp_auth_signal(
@@ -1417,10 +1610,8 @@ pub async fn run_interactive_mode_with_registry(
                         should_render = true;
                     } else if matches!(sig, AgentSignal::FileCompletionWarmed) {
                         if state.selector.is_none() && !state.has_tool_approval() {
-                            let current_text = editor.text();
                             update_autocomplete_for_state(
                                 &mut editor,
-                                &current_text,
                                 session,
                                 &mut state,
                                 Some(&agent_tx),
@@ -1428,12 +1619,29 @@ pub async fn run_interactive_mode_with_registry(
                             should_render = true;
                         }
                     } else {
+                        let is_prep_signal = matches!(
+                            sig,
+                            AgentSignal::ReadyForTurn(_)
+                                | AgentSignal::PrepFailed { .. }
+                                | AgentSignal::PrepAborted { .. }
+                        );
+                        if is_prep_signal {
+                            preprocess_prep_signal(
+                                &mut sig,
+                                mcp_manager.as_deref_mut(),
+                                session,
+                                &mut state,
+                                codemode_enabled,
+                            );
+                        }
                         let render_immediately = matches!(
                             sig,
                             AgentSignal::ToolApprovalRequest(_)
                                 | AgentSignal::SystemMessage(_)
                                 | AgentSignal::LoginCompleted { .. }
                                 | AgentSignal::ModelsDiscovered { .. }
+                                | AgentSignal::PrepFailed { .. }
+                                | AgentSignal::PrepAborted { .. }
                         );
                         let outcome =
                             handle_agent_signal_async(sig, session, &mut state, &agent_tx).await;
@@ -1442,17 +1650,16 @@ pub async fn run_interactive_mode_with_registry(
                             SignalOutcome::TurnEnded | SignalOutcome::BackgroundEnded
                         );
                         let changed = apply_signal_outcome(outcome, &mut state, &mut turn_running);
-                        if is_end || !turn_running {
+                        if is_end {
                             background_busy = false;
                         }
                         if changed || render_immediately {
                             should_render = true;
                         }
                     }
-                    next_opt = agent_rx.try_recv().ok();
                 }
                 if state.pending_mcp_reconnect.is_some() {
-                    drain_pending_mcp_reconnect(
+                    should_render |= drain_pending_mcp_reconnect(
                         &mut state,
                         mcp_manager.as_deref_mut(),
                         session,
@@ -1461,13 +1668,12 @@ pub async fn run_interactive_mode_with_registry(
                         &mut background_tasks,
                     )
                     .await;
-                    should_render = true;
                 }
                 if should_render {
-                    sync_editor_theme(&mut editor, &state, &mut last_editor_theme_gen);
                     render_and_mark_approval(
                         &mut state,
-                        &editor,
+                        &mut editor,
+                        &mut last_editor_theme_gen,
                         session,
                         &mut terminal,
                         &mut renderer,
@@ -1480,7 +1686,8 @@ pub async fn run_interactive_mode_with_registry(
                 state.loader.tick();
                 render_and_mark_approval(
                     &mut state,
-                    &editor,
+                    &mut editor,
+                    &mut last_editor_theme_gen,
                     session,
                     &mut terminal,
                     &mut renderer,
@@ -1500,8 +1707,6 @@ pub async fn run_interactive_mode_with_registry(
     }
     state.approval_first_rendered_at = None;
     drop(reader_guard);
-    let _ = terminal.write("\n");
-    let _ = terminal.flush();
     Ok(())
 }
 
@@ -1512,16 +1717,17 @@ async fn drain_pending_mcp_reconnect(
     codemode_enabled: bool,
     agent_tx: &tokio::sync::mpsc::UnboundedSender<AgentSignal>,
     background_tasks: &mut TaskAbortGuard,
-) {
+) -> bool {
     if state.mcp_reconnect_handle.is_some()
         && matches!(
             state.pending_mcp_reconnect,
             Some(super::state::PendingMcpReconnect::Servers(_))
         )
     {
-        return;
+        return false;
     }
     if let Some(kind) = state.pending_mcp_reconnect.take() {
+        let items_before = state.items.len();
         if let Some(handle) = spawn_pending_mcp_reconnect(
             kind,
             mcp_manager,
@@ -1533,7 +1739,10 @@ async fn drain_pending_mcp_reconnect(
         .await
         {
             background_tasks.push(handle);
+            return true;
         }
+        return state.items.len() != items_before;
     }
+    false
 }
 

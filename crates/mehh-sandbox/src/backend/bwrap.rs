@@ -82,6 +82,27 @@ pub(crate) fn linux_wrapper_with_bwrap(
 
 #[cfg(any(target_os = "linux", test))]
 pub(crate) fn linux_wrapper_args(plan: &SandboxPlan, prepared: &PreparedSandbox) -> Vec<String> {
+    let is_wsl = Path::new("/run/WSL").exists()
+        || Path::new("/mnt/wslg/distro").exists()
+        || Path::new("/proc/sys/fs/binfmt_misc/WSLInterop").exists();
+    let mut wsl_drives = Vec::new();
+    if is_wsl {
+        for letter in b'a'..=b'z' {
+            let mnt_path = format!("/mnt/{}", letter as char);
+            if Path::new(&mnt_path).exists() {
+                wsl_drives.push(mnt_path);
+            }
+        }
+    }
+    linux_wrapper_args_with_wsl_drives(plan, prepared, &wsl_drives)
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn linux_wrapper_args_with_wsl_drives(
+    plan: &SandboxPlan,
+    prepared: &PreparedSandbox,
+    wsl_drives: &[String],
+) -> Vec<String> {
     let writable_cwd = cwd_access(plan.policy) == CwdAccess::Writable;
     let net_mode = plan.effective_network_mode();
     let host_binds_tmp = prepared.cwd() == Path::new("/tmp")
@@ -134,23 +155,18 @@ pub(crate) fn linux_wrapper_args(plan: &SandboxPlan, prepared: &PreparedSandbox)
         args.push("--tmpfs".to_string());
         args.push("/run".to_string());
     }
-    let is_wsl = Path::new("/run/WSL").exists()
-        || Path::new("/mnt/wslg/distro").exists()
-        || Path::new("/proc/sys/fs/binfmt_misc/WSLInterop").exists();
-    if is_wsl {
-        for letter in b'a'..=b'z' {
-            let mnt_path = format!("/mnt/{}", letter as char);
-            let p = Path::new(&mnt_path);
-            if p.exists()
-                && prepared.cwd() != p
-                && !(writable_cwd
-                    && prepared.extra_writable_roots().iter().any(|r| r == p))
-            {
-                args.push("--tmpfs".to_string());
-                args.push(mnt_path.clone());
-                args.push("--remount-ro".to_string());
-                args.push(mnt_path);
-            }
+    // Mount empty tmpfs over WSL Windows drive roots first; defer `--remount-ro` until
+    // after child workspace/bridge binds so bwrap can create mountpoints under `/mnt/<drive>`.
+    let mut masked_wsl_drives: Vec<String> = Vec::new();
+    for mnt_path in wsl_drives {
+        let p = Path::new(mnt_path);
+        if prepared.cwd() != p
+            && !(writable_cwd
+                && prepared.extra_writable_roots().iter().any(|r| r == p))
+        {
+            args.push("--tmpfs".to_string());
+            args.push(mnt_path.clone());
+            masked_wsl_drives.push(mnt_path.clone());
         }
     }
     let cwd = prepared.cwd().to_string_lossy().into_owned();
@@ -265,6 +281,10 @@ pub(crate) fn linux_wrapper_args(plan: &SandboxPlan, prepared: &PreparedSandbox)
                 args.push(bridge_str.clone());
                 args.push(bridge_str.clone());
             }
+            for mnt_path in &masked_wsl_drives {
+                args.push("--remount-ro".to_string());
+                args.push(mnt_path.clone());
+            }
             args.push("--".to_string());
             args.push(bridge_str);
             args.push(crate::bridge::SANDBOX_BRIDGE_FLAG.to_string());
@@ -276,6 +296,10 @@ pub(crate) fn linux_wrapper_args(plan: &SandboxPlan, prepared: &PreparedSandbox)
     if !writable_cwd && !host_binds_tmp {
         args.push("--remount-ro".to_string());
         args.push("/tmp".to_string());
+    }
+    for mnt_path in &masked_wsl_drives {
+        args.push("--remount-ro".to_string());
+        args.push(mnt_path.clone());
     }
     args.push("--".to_string());
     args

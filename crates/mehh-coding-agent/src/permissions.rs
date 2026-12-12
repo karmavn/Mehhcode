@@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
 static PERMISSION_LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+const MAX_PERMISSION_LOCKS: usize = 128;
+const MAX_GLOB_CACHE_ENTRIES: usize = 512;
 
 fn permission_lock_mutex(path: &Path) -> Arc<Mutex<()>> {
     let locks = PERMISSION_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
@@ -16,6 +18,9 @@ fn permission_lock_mutex(path: &Path) -> Arc<Mutex<()>> {
     let mut guard = locks
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if guard.len() >= MAX_PERMISSION_LOCKS && !guard.contains_key(&key) {
+        guard.retain(|_, lock| Arc::strong_count(lock) > 1);
+    }
     guard
         .entry(key)
         .or_insert_with(|| Arc::new(Mutex::new(())))
@@ -109,6 +114,60 @@ pub fn default_permissions_path() -> Result<PathBuf> {
     Ok(home.join(".mehh").join("agent").join("permissions.json"))
 }
 
+fn glob_specificity_len(pattern: &str) -> usize {
+    let raw_norm = if cfg!(windows) {
+        pattern.trim().replace('\\', "/")
+    } else {
+        pattern.trim().to_string()
+    };
+    let leading_slash = raw_norm.starts_with('/');
+    let mut cleaned_segs = Vec::new();
+    for seg in raw_norm.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        cleaned_segs.push(seg);
+    }
+    let norm = if leading_slash {
+        format!("/{}", cleaned_segs.join("/"))
+    } else {
+        cleaned_segs.join("/")
+    };
+    let mut len = 0usize;
+    let mut chars = norm.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '*' | '?' => {}
+            '[' => {
+                let mut first = true;
+                for inner in chars.by_ref() {
+                    if first && matches!(inner, '!' | '^') {
+                        continue;
+                    }
+                    if inner == ']' && !first {
+                        break;
+                    }
+                    first = false;
+                }
+            }
+            '{' => {
+                for inner in chars.by_ref() {
+                    if inner == '}' {
+                        break;
+                    }
+                }
+            }
+            '\\' if !cfg!(windows) => {
+                if chars.next().is_some() {
+                    len += 1;
+                }
+            }
+            _ => len += 1,
+        }
+    }
+    len
+}
+
 type RuleSpecificity = (bool, bool, bool, usize, u8);
 
 fn is_path_bearing_tool(tool_name: &str) -> bool {
@@ -116,6 +175,29 @@ fn is_path_bearing_tool(tool_name: &str) -> bool {
         tool_name.to_ascii_lowercase().as_str(),
         "read" | "write" | "edit" | "undo_edit" | "apply_patch" | "ls" | "find" | "grep" | "analyze"
     )
+}
+
+fn contains_shell_operator(s: &str) -> bool {
+    s.chars().any(|c| {
+        matches!(
+            c,
+            ';' | '&'
+                | '|'
+                | '\n'
+                | '\r'
+                | '`'
+                | '$'
+                | '<'
+                | '>'
+                | '('
+                | ')'
+                | '{'
+                | '}'
+                | '\''
+                | '"'
+                | '#'
+        )
+    })
 }
 
 fn is_non_compound_path_prefix(prefix: &str) -> bool {
@@ -132,101 +214,198 @@ fn is_non_compound_path_prefix(prefix: &str) -> bool {
             && trimmed.as_bytes()[0].is_ascii_alphabetic()
             && trimmed.as_bytes()[1] == b':'
             && matches!(trimmed.as_bytes()[2], b'/' | b'\\'));
-    let has_shell_operator = trimmed.chars().any(|c| {
-        matches!(
-            c,
-            ';' | '&' | '|' | '\n' | '\r' | '`' | '$' | '<' | '>' | '{' | '}' | '\'' | '"' | '#'
-        )
-    });
-    looks_like_path && !has_shell_operator
+    looks_like_path && !contains_shell_operator(trimmed)
 }
 
-fn expand_absolute_rule_path(trimmed: &str) -> String {
-    let stripped_input = crate::settings::strip_windows_verbatim_prefix(trimmed);
-    let input = stripped_input.as_ref();
+/// Escapes glob metacharacters in a resolved static path prefix so directory names
+/// containing `[`, `]`, `*`, `?`, `{`, `}` stay literal when joined with a glob suffix.
+pub(crate) fn escape_glob_literal(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '*' => out.push_str("[*]"),
+            '?' => out.push_str("[?]"),
+            '[' => out.push_str("[[]"),
+            ']' => out.push_str("[]]"),
+            '{' => out.push_str("[{]"),
+            '}' => out.push_str("[}]"),
+            #[cfg(not(windows))]
+            '\\' => out.push_str("\\\\"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn contains_parent_dir(raw: &str) -> bool {
+    Path::new(raw)
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+}
+
+fn split_static_and_glob_suffix(input: &str) -> (&str, &str) {
     let glob_idx = input.char_indices().find_map(|(idx, ch)| {
-        (matches!(ch, '*' | '?' | '[' | '{') || (cfg!(not(windows)) && ch == '\\')).then_some(idx)
+        (matches!(ch, '*' | '?' | '[' | ']' | '{' | '}') || (cfg!(not(windows)) && ch == '\\'))
+            .then_some(idx)
     });
-    let (prefix, suffix) = match glob_idx {
+    match glob_idx {
         Some(idx) => {
-            let static_part = &input[..idx];
-            match static_part.rfind(|ch| ch == '/' || (cfg!(windows) && ch == '\\')) {
+            let before = &input[..idx];
+            match before.rfind(|ch| ch == '/' || (cfg!(windows) && ch == '\\')) {
                 Some(sep_idx) => (&input[..sep_idx], &input[sep_idx..]),
                 None => ("", input),
             }
         }
         None => (input, ""),
-    };
-
-    if !prefix.is_empty() && Path::new(prefix).is_absolute() {
-        let canon = mehh_tools::core::context::canonicalize_lossy(Path::new(prefix));
-        let canon_str = crate::settings::strip_windows_verbatim_prefix(&canon.to_string_lossy())
-            .into_owned();
-        let canon_norm = if cfg!(windows) {
-            canon_str.replace('\\', "/")
-        } else {
-            canon_str
-        };
-        let suffix_norm = if cfg!(windows) {
-            suffix.replace('\\', "/")
-        } else {
-            suffix.to_string()
-        };
-        if canon_norm.ends_with('/') && suffix_norm.starts_with('/') {
-            return format!("{}{}", canon_norm.trim_end_matches('/'), suffix_norm);
-        }
-        return format!("{canon_norm}{suffix_norm}");
-    }
-
-    if cfg!(windows) {
-        input.replace('\\', "/")
-    } else {
-        input.to_string()
     }
 }
 
-fn expand_rule_path_for_eval(raw: &str, cwd: &Path) -> Option<String> {
+fn join_expanded_prefix_and_suffix(
+    resolved_prefix: &Path,
+    suffix: &str,
+    escape_prefix: bool,
+) -> String {
+    let prefix_str =
+        crate::settings::strip_windows_verbatim_prefix(&resolved_prefix.to_string_lossy())
+            .into_owned();
+    let prefix_norm = if cfg!(windows) {
+        prefix_str.replace('\\', "/")
+    } else {
+        prefix_str
+    };
+    let prefix_final = if escape_prefix {
+        escape_glob_literal(&prefix_norm)
+    } else {
+        prefix_norm
+    };
+    let suffix_norm = if cfg!(windows) {
+        suffix.replace('\\', "/")
+    } else {
+        suffix.to_string()
+    };
+    if prefix_final.ends_with('/') && suffix_norm.starts_with('/') {
+        format!("{}{}", prefix_final.trim_end_matches('/'), suffix_norm)
+    } else {
+        format!("{prefix_final}{suffix_norm}")
+    }
+}
+
+fn expand_rule_path_with_mode(raw: &str, cwd: &Path, escape_for_glob: bool) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
     }
-    if trimmed == "~" || trimmed.starts_with("~/") || trimmed.starts_with("~\\") {
+    let stripped_input = crate::settings::strip_windows_verbatim_prefix(trimmed);
+    let input = stripped_input.as_ref();
+
+    if input == "~" || input.starts_with("~/") || input.starts_with("~\\") {
         let home = crate::user_home_dir()?;
         let base_home =
             crate::tool_inspection::resolve_existing_path(&home, "").unwrap_or(home);
-        let rel = trimmed
+        let (static_part, suffix) = if escape_for_glob {
+            split_static_and_glob_suffix(input)
+        } else {
+            (input, "")
+        };
+        let rel = static_part
             .strip_prefix('~')
             .unwrap_or("")
             .trim_start_matches(['/', '\\']);
         let joined = if rel.is_empty() {
             base_home
         } else {
-            mehh_tools::core::context::canonicalize_lossy(&base_home.join(rel))
+            crate::tool_inspection::resolve_existing_path(&base_home, rel)
+                .unwrap_or_else(|| mehh_tools::core::context::canonicalize_lossy(&base_home.join(rel)))
         };
-        return Some(
-            crate::settings::strip_windows_verbatim_prefix(&joined.to_string_lossy())
-                .replace('\\', "/"),
-        );
+        return Some(join_expanded_prefix_and_suffix(
+            &joined,
+            suffix,
+            escape_for_glob,
+        ));
     }
-    if trimmed == "."
-        || trimmed == ".."
-        || trimmed.starts_with("./")
-        || trimmed.starts_with(".\\")
-        || trimmed.starts_with("../")
-        || trimmed.starts_with("..\\")
+
+    if input == "."
+        || input == ".."
+        || input.starts_with("./")
+        || input.starts_with(".\\")
+        || input.starts_with("../")
+        || input.starts_with("..\\")
+        || contains_parent_dir(input)
     {
         let base_cwd = crate::tool_inspection::resolve_existing_path(cwd, "")?;
-        let joined = mehh_tools::core::context::canonicalize_lossy(&base_cwd.join(trimmed));
-        return Some(
-            crate::settings::strip_windows_verbatim_prefix(&joined.to_string_lossy())
-                .replace('\\', "/"),
-        );
+        let (static_part, suffix) = if escape_for_glob {
+            split_static_and_glob_suffix(input)
+        } else {
+            (input, "")
+        };
+        if !static_part.is_empty() {
+            let joined = crate::tool_inspection::resolve_existing_path(&base_cwd, static_part)
+                .unwrap_or_else(|| {
+                    mehh_tools::core::context::canonicalize_lossy(&base_cwd.join(static_part))
+                });
+            return Some(join_expanded_prefix_and_suffix(
+                &joined,
+                suffix,
+                escape_for_glob,
+            ));
+        }
+        return Some(join_expanded_prefix_and_suffix(
+            &base_cwd,
+            if suffix.starts_with('/') || (cfg!(windows) && suffix.starts_with('\\')) {
+                suffix.to_string()
+            } else {
+                format!("/{suffix}")
+            }
+            .as_str(),
+            escape_for_glob,
+        ));
     }
-    let stripped = crate::settings::strip_windows_verbatim_prefix(trimmed);
-    if Path::new(trimmed).is_absolute() || Path::new(stripped.as_ref()).is_absolute() {
-        return Some(expand_absolute_rule_path(trimmed));
+
+    if Path::new(trimmed).is_absolute() || Path::new(input).is_absolute() {
+        let (static_part, suffix) = if escape_for_glob {
+            split_static_and_glob_suffix(input)
+        } else {
+            (input, "")
+        };
+        let effective_static = if cfg!(windows)
+            && static_part.len() == 2
+            && static_part.as_bytes()[1] == b':'
+            && static_part.as_bytes()[0].is_ascii_alphabetic()
+        {
+            format!("{static_part}/")
+        } else {
+            static_part.to_string()
+        };
+        if !effective_static.is_empty() && Path::new(&effective_static).is_absolute() {
+            let static_path = Path::new(&effective_static);
+            let canon = crate::tool_inspection::resolve_existing_path(static_path, "")
+                .unwrap_or_else(|| mehh_tools::core::context::canonicalize_lossy(static_path));
+            return Some(join_expanded_prefix_and_suffix(
+                &canon,
+                suffix,
+                escape_for_glob,
+            ));
+        }
+        return Some(if cfg!(windows) {
+            input.replace('\\', "/")
+        } else {
+            input.to_string()
+        });
     }
-    Some(trimmed.to_string())
+
+    Some(if cfg!(windows) {
+        input.replace('\\', "/")
+    } else {
+        input.to_string()
+    })
+}
+
+fn expand_rule_path_for_eval(raw: &str, cwd: &Path) -> Option<String> {
+    expand_rule_path_with_mode(raw, cwd, false)
+}
+
+fn expand_rule_glob_for_eval(raw: &str, cwd: &Path) -> Option<String> {
+    expand_rule_path_with_mode(raw, cwd, true)
 }
 
 fn normalize_path_prefix_for_match(raw: &str, cwd: &Path) -> Option<String> {
@@ -351,23 +530,139 @@ fn normalize_url_path_for_prefix(path: &str) -> String {
     }
 }
 
-fn canonical_url_prefix_len(raw: &str) -> usize {
-    let Ok(u) = mehh_ai::http_safety::normalize_and_validate_http_url(raw) else {
-        return raw.len();
-    };
-    let host = mehh_ai::http_safety::normalized_url_host(&u).unwrap_or_default();
-    let path = normalize_url_path_for_prefix(u.path());
-    let canonical_path = if path == "/" {
-        "/"
-    } else {
-        path.trim_end_matches('/')
-    };
-    let port = u.port().map(|p| format!(":{p}")).unwrap_or_default();
-    let query = u.query().map(|q| format!("?{q}")).unwrap_or_default();
-    format!("{}://{}{}{}{}", u.scheme(), host, port, canonical_path, query).len()
+fn normalize_shell_whitespace_preserving_quotes(
+    s: &str,
+    dialect: mehh_execpolicy::ShellDialect,
+) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut quote: Option<char> = None;
+    let mut pending_space = false;
+    let mut chars = s.trim().chars().peekable();
+    while let Some(c) = chars.next() {
+        match quote {
+            Some(q) => {
+                if pending_space && !out.is_empty() {
+                    out.push(' ');
+                    pending_space = false;
+                }
+                out.push(c);
+                if (c == '\\' && q == '"' && dialect == mehh_execpolicy::ShellDialect::Posix)
+                    || (c == '`'
+                        && q == '"'
+                        && dialect == mehh_execpolicy::ShellDialect::PowerShell)
+                {
+                    if let Some(next) = chars.next() {
+                        out.push(next);
+                    }
+                } else if c == q {
+                    if dialect == mehh_execpolicy::ShellDialect::PowerShell
+                        && chars.peek() == Some(&q)
+                    {
+                        if let Some(next) = chars.next() {
+                            out.push(next);
+                        }
+                    } else {
+                        quote = None;
+                    }
+                }
+            }
+            None => {
+                if c.is_whitespace() {
+                    if !out.is_empty() {
+                        pending_space = true;
+                    }
+                } else {
+                    if pending_space {
+                        out.push(' ');
+                        pending_space = false;
+                    }
+                    if c == '\'' || c == '"' {
+                        quote = Some(c);
+                    }
+                    out.push(c);
+                }
+            }
+        }
+    }
+    out
 }
 
-fn url_matches_prefix(raw_url: &str, raw_prefix: &str) -> bool {
+fn normalize_rule_arg_prefix(tool_name: &str, pfx: &str) -> String {
+    let trimmed = pfx.trim();
+    if mehh_execpolicy::is_shell_tool(tool_name) {
+        let dialect = mehh_execpolicy::ShellDialect::for_tool(tool_name);
+        let norm = normalize_shell_whitespace_preserving_quotes(trimmed, dialect);
+        return if dialect.is_case_insensitive_tokens() {
+            norm.to_ascii_lowercase()
+        } else {
+            norm
+        };
+    }
+    if tool_name.eq_ignore_ascii_case("web_fetch") {
+        if let Ok(u) = mehh_ai::http_safety::normalize_and_validate_http_url(trimmed) {
+            let host = mehh_ai::http_safety::normalized_url_host(&u).unwrap_or_default();
+            let path = normalize_url_path_for_prefix(u.path());
+            let canonical_path = if path == "/" {
+                "/"
+            } else {
+                path.trim_end_matches('/')
+            };
+            let port = u.port().map(|p| format!(":{p}")).unwrap_or_default();
+            let mut pairs: Vec<(String, String)> = u
+                .query_pairs()
+                .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                .collect();
+            pairs.sort();
+            let query = if pairs.is_empty() {
+                String::new()
+            } else {
+                let joined = pairs
+                    .into_iter()
+                    .map(|(k, v)| format!("{k}={v}"))
+                    .collect::<Vec<_>>()
+                    .join("&");
+                format!("?{joined}")
+            };
+            return format!("{}://{}{}{}{}", u.scheme(), host, port, canonical_path, query);
+        }
+    }
+    trimmed.to_string()
+}
+
+fn normalize_rule_path_glob(glob: &str) -> String {
+    let trimmed = glob.trim();
+    if cfg!(windows) {
+        trimmed.replace('\\', "/").to_ascii_lowercase()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn rules_have_same_scope(a: &PermissionRule, b: &PermissionRule) -> bool {
+    if !a.tool_name.eq_ignore_ascii_case(&b.tool_name) {
+        return false;
+    }
+    let arg_eq = match (a.arg_prefix.as_deref(), b.arg_prefix.as_deref()) {
+        (Some(pa), Some(pb)) => {
+            normalize_rule_arg_prefix(&a.tool_name, pa)
+                == normalize_rule_arg_prefix(&b.tool_name, pb)
+        }
+        (None, None) => true,
+        _ => false,
+    };
+    let glob_eq = match (a.path_glob.as_deref(), b.path_glob.as_deref()) {
+        (Some(ga), Some(gb)) => normalize_rule_path_glob(ga) == normalize_rule_path_glob(gb),
+        (None, None) => true,
+        _ => false,
+    };
+    arg_eq && glob_eq
+}
+
+fn canonical_url_prefix_len(raw: &str) -> usize {
+    normalize_rule_arg_prefix("web_fetch", raw).len()
+}
+
+fn url_matches_prefix(raw_url: &str, raw_prefix: &str, strict_allow_query: bool) -> bool {
     let Ok(target) = mehh_ai::http_safety::normalize_and_validate_http_url(raw_url) else {
         return false;
     };
@@ -385,30 +680,48 @@ fn url_matches_prefix(raw_url: &str, raw_prefix: &str) -> bool {
     let p_path = normalize_url_path_for_prefix(prefix.path());
     let t_path = normalize_url_path_for_prefix(target.path());
     if p_path != "/" || prefix.query().is_some() {
-        if let Some(pq) = prefix.query() {
-            if t_path != p_path {
+        let p_trimmed = p_path.trim_end_matches('/');
+        let t_trimmed = t_path.trim_end_matches('/');
+        if prefix.query().is_some() {
+            if t_trimmed != p_trimmed {
                 return false;
             }
-            let tq = target.query().unwrap_or("");
-            if !pq.is_empty()
-                && tq != pq
-                && !tq.strip_prefix(pq).is_some_and(|rest| rest.starts_with('&'))
+            let prefix_pairs: Vec<(String, String)> = prefix
+                .query_pairs()
+                .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                .collect();
+            let target_pairs: Vec<(String, String)> = target
+                .query_pairs()
+                .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                .collect();
+            if strict_allow_query {
+                if !prefix_pairs.iter().all(|pp| target_pairs.contains(pp))
+                    || !target_pairs.iter().all(|tp| prefix_pairs.contains(tp))
+                {
+                    return false;
+                }
+            } else if !prefix_pairs.is_empty()
+                && !prefix_pairs.iter().all(|pp| target_pairs.contains(pp))
             {
                 return false;
             }
-        } else if p_path.ends_with('/') {
-            if !t_path.starts_with(&p_path) {
-                return false;
-            }
-        } else if t_path != p_path
-            && !t_path
-                .strip_prefix(&p_path)
+        } else if t_trimmed != p_trimmed
+            && !t_trimmed
+                .strip_prefix(p_trimmed)
                 .is_some_and(|rest| rest.starts_with('/'))
         {
             return false;
         }
     }
     true
+}
+
+struct RuleEvalShared<'a> {
+    is_shell: bool,
+    parsed_shell: Option<&'a mehh_execpolicy::ParsedCommand>,
+    dialect: mehh_execpolicy::ShellDialect,
+    allow_empty_targets: bool,
+    trimmed_extra_candidates: Option<&'a [String]>,
 }
 
 struct RuleEvalPass<'a> {
@@ -418,27 +731,123 @@ struct RuleEvalPass<'a> {
     matched_shell_never_allow: bool,
 }
 
+fn is_path_like_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "path"
+            | "paths"
+            | "file_path"
+            | "filepath"
+            | "file"
+            | "files"
+            | "filename"
+            | "filenames"
+            | "target"
+            | "targets"
+            | "target_path"
+            | "dir"
+            | "dirs"
+            | "directory"
+            | "directories"
+            | "src"
+            | "dest"
+            | "source"
+            | "sources"
+            | "destination"
+            | "destinations"
+            | "cwd"
+            | "root"
+    ) || lower.ends_with("_path")
+        || lower.ends_with("_paths")
+        || lower.ends_with("_file")
+        || lower.ends_with("_files")
+        || lower.ends_with("_dir")
+        || lower.ends_with("_dirs")
+}
+
+fn is_url_like_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "url"
+            | "urls"
+            | "uri"
+            | "uris"
+            | "endpoint"
+            | "endpoints"
+            | "href"
+            | "hrefs"
+            | "link"
+            | "links"
+            | "target_url"
+            | "base_url"
+    ) || lower.ends_with("_url")
+        || lower.ends_with("_urls")
+        || lower.ends_with("_uri")
+        || lower.ends_with("_uris")
+}
+
+fn looks_like_explicit_path_arg(s: &str) -> bool {
+    let t = s.trim();
+    t.starts_with("./")
+        || t.starts_with(".\\")
+        || t.starts_with("../")
+        || t.starts_with("..\\")
+        || t.starts_with("~/")
+        || t.starts_with("~\\")
+        || t.starts_with('/')
+        || t.starts_with('\\')
+        || (t.len() >= 3
+            && t.as_bytes()[0].is_ascii_alphabetic()
+            && t.as_bytes()[1] == b':'
+            && matches!(t.as_bytes()[2], b'/' | b'\\'))
+}
+
+fn looks_like_relative_path_arg(s: &str) -> bool {
+    let t = s.trim();
+    looks_like_explicit_path_arg(t) || t.contains('/') || t.contains('\\')
+}
+
 fn match_generic_arg_value(
     ctx: &ToolInspectionContext,
     key: Option<&str>,
     val: &serde_json::Value,
     pfx: &str,
+    fail_closed: bool,
 ) -> (bool, bool) {
+    let strict_allow_query = !fail_closed;
     match val {
         serde_json::Value::String(s) => {
-            if key.is_some_and(|k| k.eq_ignore_ascii_case("url")) {
-                let ok = url_matches_prefix(s, pfx);
+            let pfx_trimmed = pfx.trim();
+            let pfx_could_be_rel_path = is_non_compound_path_prefix(pfx_trimmed)
+                || (!pfx_trimmed.is_empty()
+                    && !pfx_trimmed.chars().any(char::is_whitespace)
+                    && !contains_shell_operator(pfx_trimmed));
+            if key.is_some_and(is_url_like_key)
+                && (mehh_ai::http_safety::normalize_and_validate_http_url(s).is_ok()
+                    || mehh_ai::http_safety::normalize_and_validate_http_url(pfx).is_ok())
+            {
+                let ok = url_matches_prefix(s, pfx, strict_allow_query);
                 return (ok, ok);
             }
-            if key.is_some_and(|k| k.eq_ignore_ascii_case("path")) {
-                let ok = canonical_rule_paths(ctx, s.trim()).is_some_and(|candidates| {
-                    candidates
-                        .iter()
-                        .any(|c| path_matches_prefix(c, pfx, &ctx.cwd))
-                });
-                return (ok, false);
+            if key.is_some_and(is_path_like_key)
+                || (key.is_none()
+                    && (is_non_compound_path_prefix(pfx) || pfx.trim().starts_with("~/")))
+            {
+                let path_ok = canonical_rule_paths(ctx, s.trim()).map_or(
+                    fail_closed && pfx_could_be_rel_path,
+                    |candidates| {
+                        candidates
+                            .iter()
+                            .any(|c| path_matches_prefix(c, pfx, &ctx.cwd))
+                    },
+                );
+                if path_ok || !fail_closed {
+                    return (path_ok, false);
+                }
             }
-            if url_matches_prefix(s, pfx) {
+            if url_matches_prefix(s, pfx, strict_allow_query) {
                 return (true, true);
             }
             if mehh_ai::http_safety::normalize_and_validate_http_url(s).is_ok()
@@ -446,15 +855,36 @@ fn match_generic_arg_value(
             {
                 return (false, false);
             }
+            if fail_closed && looks_like_relative_path_arg(s) && pfx_could_be_rel_path {
+                let explicit_path = looks_like_explicit_path_arg(s);
+                let path_ok = canonical_rule_paths(ctx, s.trim()).map_or(explicit_path, |candidates| {
+                    candidates
+                        .iter()
+                        .any(|c| path_matches_prefix(c, pfx, &ctx.cwd))
+                });
+                if path_ok {
+                    return (true, false);
+                }
+            }
             let trimmed_pfx = pfx.trim();
-            if !trimmed_pfx.is_empty() && s.trim().starts_with(trimmed_pfx) {
-                return (true, false);
+            if !trimmed_pfx.is_empty() {
+                if fail_closed {
+                    if s.trim()
+                        .to_lowercase()
+                        .starts_with(&trimmed_pfx.to_lowercase())
+                    {
+                        return (true, false);
+                    }
+                } else if s.trim().starts_with(trimmed_pfx) {
+                    return (true, false);
+                }
             }
             (false, false)
         }
         serde_json::Value::Array(items) => {
             for item in items {
-                let (matched, matched_url) = match_generic_arg_value(ctx, None, item, pfx);
+                let (matched, matched_url) =
+                    match_generic_arg_value(ctx, key, item, pfx, fail_closed);
                 if matched {
                     return (true, matched_url);
                 }
@@ -463,7 +893,8 @@ fn match_generic_arg_value(
         }
         serde_json::Value::Object(map) => {
             for (k, v) in map {
-                let (matched, matched_url) = match_generic_arg_value(ctx, Some(k), v, pfx);
+                let (matched, matched_url) =
+                    match_generic_arg_value(ctx, Some(k), v, pfx, fail_closed);
                 if matched {
                     return (true, matched_url);
                 }
@@ -474,44 +905,84 @@ fn match_generic_arg_value(
     }
 }
 
-/// For `AlwaysAllow` on generic/MCP tools, require every string leaf (including
-/// sibling keys and array elements) to satisfy `pfx` so benign decoy fields
-/// cannot whitelist an unallowed URL, path, or argument.
+/// For `AlwaysAllow` on generic/MCP tools, require every relevant string leaf
+/// (and when `pfx` is a URL, require at least one matching URL while allowing
+/// non-URL metadata fields like `"method": "GET"` and rejecting unallowed URLs).
 fn match_generic_args_all_strings(
     ctx: &ToolInspectionContext,
     args: &serde_json::Map<String, serde_json::Value>,
     pfx: &str,
 ) -> (bool, bool) {
+    let pfx_is_url = mehh_ai::http_safety::normalize_and_validate_http_url(pfx).is_ok();
+
+    fn is_url_leaf(key: Option<&str>, s: &str) -> bool {
+        let trimmed = s.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        key.is_some_and(is_url_like_key)
+            || key.is_some_and(is_path_like_key)
+            || key.is_some_and(|k| {
+                matches!(
+                    k.to_ascii_lowercase().as_str(),
+                    "proxy"
+                        | "host"
+                        | "hostname"
+                        | "redirect"
+                        | "redirect_url"
+                        | "next"
+                        | "origin"
+                        | "referer"
+                        | "referrer"
+                        | "callback"
+                )
+            })
+            || lower.contains("://")
+            || trimmed.starts_with("//")
+            || looks_like_explicit_path_arg(trimmed)
+            || mehh_ai::http_safety::normalize_and_validate_http_url(trimmed).is_ok()
+    }
+
     fn walk_all(
         ctx: &ToolInspectionContext,
         key: Option<&str>,
         val: &serde_json::Value,
         pfx: &str,
+        pfx_is_url: bool,
         saw_string: &mut bool,
         any_url: &mut bool,
     ) -> bool {
         match val {
-            serde_json::Value::String(_) => {
+            serde_json::Value::String(s) => {
                 *saw_string = true;
-                let (ok, is_url) = match_generic_arg_value(ctx, key, val, pfx);
+                if pfx_is_url && !is_url_leaf(key, s) {
+                    return true;
+                }
+                let (ok, is_url) = match_generic_arg_value(ctx, key, val, pfx, false);
                 *any_url |= is_url;
                 ok
             }
             serde_json::Value::Array(items) => items
                 .iter()
-                .all(|item| walk_all(ctx, None, item, pfx, saw_string, any_url)),
+                .all(|item| walk_all(ctx, key, item, pfx, pfx_is_url, saw_string, any_url)),
             serde_json::Value::Object(map) => map
                 .iter()
-                .all(|(k, v)| walk_all(ctx, Some(k), v, pfx, saw_string, any_url)),
+                .all(|(k, v)| walk_all(ctx, Some(k), v, pfx, pfx_is_url, saw_string, any_url)),
             _ => true,
         }
     }
     let mut saw_string = false;
     let mut any_url = false;
-    let all_ok = args
-        .iter()
-        .all(|(k, v)| walk_all(ctx, Some(k), v, pfx, &mut saw_string, &mut any_url));
-    if saw_string && all_ok {
+    let all_ok = args.iter().all(|(k, v)| {
+        walk_all(
+            ctx,
+            Some(k),
+            v,
+            pfx,
+            pfx_is_url,
+            &mut saw_string,
+            &mut any_url,
+        )
+    });
+    if saw_string && all_ok && (!pfx_is_url || any_url) {
         (true, any_url)
     } else {
         (false, false)
@@ -580,7 +1051,7 @@ impl PermissionStore {
             }
         };
 
-        let clean = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+        let clean = mehh_ai::strip_utf8_bom(&raw);
         let file: PermissionsFile = serde_json::from_str(clean)
             .with_context(|| format!("Failed to parse permissions JSON in '{}'", path.display()))?;
 
@@ -623,6 +1094,7 @@ impl PermissionStore {
             }
             GlobBuilder::new(pattern)
                 .case_insensitive(cfg!(windows))
+                .literal_separator(true)
                 .build()
                 .with_context(|| format!("Invalid path_glob '{}' in {}", pattern, source))?;
         }
@@ -635,7 +1107,8 @@ impl PermissionStore {
         }
         if mehh_execpolicy::is_shell_tool(&rule.tool_name) {
             if let Some(ref prefix) = rule.arg_prefix {
-                let eval = mehh_execpolicy::check_prefix(prefix, prefix);
+                let dialect = mehh_execpolicy::ShellDialect::for_tool(&rule.tool_name);
+                let eval = mehh_execpolicy::check_prefix_for_dialect(prefix, prefix, dialect);
                 if !eval.safe_parse || !eval.all_covered {
                     anyhow::bail!(
                         "Invalid or compound shell arg_prefix '{}' in {}",
@@ -648,8 +1121,16 @@ impl PermissionStore {
             if let Some(ref prefix) = rule.arg_prefix {
                 let valid_url =
                     mehh_ai::http_safety::normalize_and_validate_http_url(prefix).is_ok();
-                let eval = mehh_execpolicy::check_prefix(prefix, prefix);
-                let valid_shell = eval.safe_parse && eval.all_covered;
+                let valid_shell = [
+                    mehh_execpolicy::ShellDialect::Posix,
+                    mehh_execpolicy::ShellDialect::PowerShell,
+                    mehh_execpolicy::ShellDialect::Cmd,
+                ]
+                .into_iter()
+                .all(|dialect| {
+                    let eval = mehh_execpolicy::check_prefix_for_dialect(prefix, prefix, dialect);
+                    eval.safe_parse && eval.all_covered
+                });
                 if !valid_url && !valid_shell && !is_non_compound_path_prefix(prefix) {
                     anyhow::bail!(
                         "Invalid or compound arg_prefix '{}' for wildcard rule in {}",
@@ -669,11 +1150,7 @@ impl PermissionStore {
     pub(crate) fn persist_rule_to_file(path: &Path, rule: &PermissionRule) -> Result<()> {
         with_permissions_file_lock(path, || {
             let mut file_rules = Self::read_rules_from_file(path)?.unwrap_or_default();
-            file_rules.retain(|r| {
-                !(r.tool_name.eq_ignore_ascii_case(&rule.tool_name)
-                    && r.arg_prefix == rule.arg_prefix
-                    && r.path_glob == rule.path_glob)
-            });
+            file_rules.retain(|r| !rules_have_same_scope(r, rule));
             file_rules.push(rule.clone());
             let file = PermissionsFile { rules: file_rules };
             let serialized = serde_json::to_string_pretty(&file)?;
@@ -682,11 +1159,7 @@ impl PermissionStore {
     }
 
     pub(crate) fn insert_in_memory_rule(&mut self, rule: PermissionRule) {
-        self.rules.retain(|r| {
-            !(r.tool_name.eq_ignore_ascii_case(&rule.tool_name)
-                && r.arg_prefix == rule.arg_prefix
-                && r.path_glob == rule.path_glob)
-        });
+        self.rules.retain(|r| !rules_have_same_scope(r, &rule));
         self.rules.push(rule);
     }
 
@@ -711,12 +1184,10 @@ impl PermissionStore {
             if rule.action != PermissionAction::NeverAllow {
                 continue;
             }
-            let already = self.workspace_deny_rules.iter().any(|r| {
-                r.tool_name.eq_ignore_ascii_case(&rule.tool_name)
-                    && r.arg_prefix == rule.arg_prefix
-                    && r.path_glob == rule.path_glob
-                    && r.action == rule.action
-            });
+            let already = self
+                .workspace_deny_rules
+                .iter()
+                .any(|r| rules_have_same_scope(r, rule) && r.action == rule.action);
             if !already {
                 self.workspace_deny_rules.push(rule.clone());
             }
@@ -743,11 +1214,8 @@ impl PermissionStore {
     /// Kept isolated from global and workspace `NeverAllow` rules.
     pub fn add_session_rule(&mut self, rule: PermissionRule) -> Result<()> {
         Self::validate_permission_rule(&rule, "PermissionStore::add_session_rule")?;
-        self.session_rules.retain(|r| {
-            !(r.tool_name.eq_ignore_ascii_case(&rule.tool_name)
-                && r.arg_prefix == rule.arg_prefix
-                && r.path_glob == rule.path_glob)
-        });
+        self.session_rules
+            .retain(|r| !rules_have_same_scope(r, &rule));
         self.session_rules.push(rule);
         Ok(())
     }
@@ -765,6 +1233,7 @@ impl PermissionStore {
         let matcher = Arc::new(
             GlobBuilder::new(pattern)
                 .case_insensitive(cfg!(windows))
+                .literal_separator(true)
                 .build()
                 .ok()?
                 .compile_matcher(),
@@ -773,6 +1242,9 @@ impl PermissionStore {
             .glob_cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if cache.len() >= MAX_GLOB_CACHE_ENTRIES && !cache.contains_key(pattern) {
+            cache.clear();
+        }
         cache.insert(pattern.to_string(), Arc::clone(&matcher));
         Some(matcher)
     }
@@ -784,7 +1256,7 @@ impl PermissionStore {
         cache
             .get_or_insert_with(|| {
                 crate::tool_inspection::effective_path_arg(ctx)
-                    .and_then(|path| canonical_rule_paths(ctx, path.trim()))
+                    .and_then(|path| canonical_rule_paths(ctx, path))
             })
             .as_deref()
     }
@@ -793,15 +1265,16 @@ impl PermissionStore {
         &self,
         rules: &'a [PermissionRule],
         ctx: &ToolInspectionContext,
-        is_shell: bool,
-        parsed_shell: Option<&mehh_execpolicy::ParsedCommand>,
+        shared: &RuleEvalShared<'_>,
         canon_paths_cache: &mut Option<Option<Vec<String>>>,
-        allow_empty_targets: bool,
     ) -> RuleEvalPass<'a> {
         let mut best_match: Option<(RuleSpecificity, &'a PermissionRule)> = None;
         let mut matched_never_allow = false;
         let mut matched_non_wildcard_never_allow = false;
         let mut matched_shell_never_allow = false;
+        let is_shell = shared.is_shell;
+        let parsed_shell = shared.parsed_shell;
+        let allow_empty_targets = shared.allow_empty_targets;
         let is_path_tool = is_path_bearing_tool(&ctx.tool_name);
         let unresolved_path_fail_closed = is_path_tool
             && !allow_empty_targets
@@ -825,7 +1298,7 @@ impl PermissionStore {
                         .args
                         .get("url")
                         .and_then(|v| v.as_str())
-                        .is_some_and(|url| url_matches_prefix(url, pfx));
+                        .is_some_and(|url| url_matches_prefix(url, pfx, !fail_closed_rule));
                     (ok, ok)
                 } else if ctx.tool_name.eq_ignore_ascii_case("web_search") {
                     let trimmed_pfx = pfx.trim();
@@ -833,13 +1306,21 @@ impl PermissionStore {
                         .args
                         .get("query")
                         .and_then(|v| v.as_str())
-                        .is_some_and(|q| q.trim().starts_with(trimmed_pfx));
+                        .is_some_and(|q| {
+                            if fail_closed_rule {
+                                q.trim()
+                                    .to_lowercase()
+                                    .starts_with(&trimmed_pfx.to_lowercase())
+                            } else {
+                                q.trim().starts_with(trimmed_pfx)
+                            }
+                        });
                     (ok, false)
                 } else if is_shell {
                     let ok = parsed_shell.is_some_and(|cmd| cmd.check_prefix(pfx).matched);
                     (ok, false)
                 } else if is_path_tool {
-                    let ok = Self::resolve_canon_paths_cached(canon_paths_cache, ctx).map_or(
+                    let raw_ok = Self::resolve_canon_paths_cached(canon_paths_cache, ctx).map_or(
                         fail_closed_rule && !allow_empty_targets,
                         |candidates| {
                             candidates
@@ -847,13 +1328,19 @@ impl PermissionStore {
                                 .any(|candidate| path_matches_prefix(candidate, pfx, &ctx.cwd))
                         },
                     );
-                    (ok, false)
+                    let trimmed_ok = fail_closed_rule
+                        && shared.trimmed_extra_candidates.is_some_and(|cands| {
+                            cands
+                                .iter()
+                                .any(|candidate| path_matches_prefix(candidate, pfx, &ctx.cwd))
+                        });
+                    (raw_ok || trimmed_ok, false)
                 } else if rule.action == PermissionAction::AlwaysAllow {
                     match_generic_args_all_strings(ctx, &ctx.args, pfx)
                 } else {
                     let mut found = (false, false);
                     for (k, v) in &ctx.args {
-                        let m = match_generic_arg_value(ctx, Some(k), v, pfx);
+                        let m = match_generic_arg_value(ctx, Some(k), v, pfx, fail_closed_rule);
                         if m.0 {
                             found = m;
                             break;
@@ -870,17 +1357,25 @@ impl PermissionStore {
 
             if let Some(ref glob_pattern) = rule.path_glob {
                 let matches_glob = if is_path_tool {
-                    if let Some(expanded_glob) = expand_rule_path_for_eval(glob_pattern, &ctx.cwd)
+                    if let Some(expanded_glob) = expand_rule_glob_for_eval(glob_pattern, &ctx.cwd)
                     {
                         if let Some(matcher) = self.compiled_glob(&expanded_glob) {
                             if unresolved_path_fail_closed {
                                 fail_closed_rule
                             } else {
-                                Self::resolve_canon_paths_cached(canon_paths_cache, ctx)
-                                    .is_some_and(|paths| paths.iter().any(|p| matcher.is_match(p)))
+                                let raw_hit =
+                                    Self::resolve_canon_paths_cached(canon_paths_cache, ctx)
+                                        .is_some_and(|paths| {
+                                            paths.iter().any(|p| matcher.is_match(p))
+                                        });
+                                let trimmed_hit = fail_closed_rule
+                                    && shared.trimmed_extra_candidates.is_some_and(|paths| {
+                                        paths.iter().any(|p| matcher.is_match(p))
+                                    });
+                                raw_hit || trimmed_hit
                             }
                         } else {
-                            false
+                            fail_closed_rule && !allow_empty_targets
                         }
                     } else {
                         fail_closed_rule && !allow_empty_targets
@@ -909,13 +1404,23 @@ impl PermissionStore {
             let is_filtered = rule.arg_prefix.is_some() || rule.path_glob.is_some();
             let both_filtered = rule.arg_prefix.is_some() && rule.path_glob.is_some();
             let exact_tool = !rule.tool_name.eq_ignore_ascii_case("*");
-            let prefix_len = rule.arg_prefix.as_ref().map_or(0, |s| {
+            let arg_len = rule.arg_prefix.as_ref().map_or(0, |s| {
                 if matched_url {
                     canonical_url_prefix_len(s)
+                } else if is_shell {
+                    normalize_shell_whitespace_preserving_quotes(s, shared.dialect).len()
+                } else if is_path_tool {
+                    normalize_path_prefix_for_match(s, &ctx.cwd)
+                        .map_or_else(|| s.trim().len(), |n| n.len())
                 } else {
-                    s.len()
+                    s.trim().len()
                 }
             });
+            let glob_len = rule
+                .path_glob
+                .as_deref()
+                .map_or(0, glob_specificity_len);
+            let prefix_len = arg_len.saturating_add(glob_len);
             // Strictest action wins at equal specificity.
             let action_rank = match rule.action {
                 PermissionAction::NeverAllow => 2,
@@ -1069,20 +1574,35 @@ impl PermissionStore {
         } else {
             None
         };
-        let parsed_shell = shell_cmd.map(mehh_execpolicy::ParsedCommand::parse);
+        let dialect = mehh_execpolicy::ShellDialect::for_tool(&ctx.tool_name);
+        let parsed_shell =
+            shell_cmd.map(|cmd| mehh_execpolicy::ParsedCommand::parse_with_dialect(cmd, dialect));
         let shell_safe_parse = parsed_shell
             .as_ref()
             .is_none_or(mehh_execpolicy::ParsedCommand::is_safe_parse);
 
         let allow_empty_targets = matches!(pre_resolved_paths, Some(None));
         let mut canon_paths_cache: Option<Option<Vec<String>>> = pre_resolved_paths;
+        let trimmed_extra_candidates =
+            if is_path_bearing_tool(&ctx.tool_name) && !allow_empty_targets {
+                crate::tool_inspection::effective_path_arg(ctx)
+                    .filter(|p| p.trim() != *p)
+                    .and_then(|p| canonical_rule_paths(ctx, p.trim()))
+            } else {
+                None
+            };
+        let shared = RuleEvalShared {
+            is_shell,
+            parsed_shell: parsed_shell.as_ref(),
+            dialect,
+            allow_empty_targets,
+            trimmed_extra_candidates: trimmed_extra_candidates.as_deref(),
+        };
         let ws_pass = self.evaluate_rule_slice(
             &self.workspace_deny_rules,
             ctx,
-            is_shell,
-            parsed_shell.as_ref(),
+            &shared,
             &mut canon_paths_cache,
-            allow_empty_targets,
         );
         if ws_pass.matched_never_allow {
             return Some(InspectionVerdict::Deny {
@@ -1090,21 +1610,13 @@ impl PermissionStore {
             });
         }
 
-        let global_pass = self.evaluate_rule_slice(
-            &self.rules,
-            ctx,
-            is_shell,
-            parsed_shell.as_ref(),
-            &mut canon_paths_cache,
-            allow_empty_targets,
-        );
+        let global_pass =
+            self.evaluate_rule_slice(&self.rules, ctx, &shared, &mut canon_paths_cache);
         let session_pass = self.evaluate_rule_slice(
             &self.session_rules,
             ctx,
-            is_shell,
-            parsed_shell.as_ref(),
+            &shared,
             &mut canon_paths_cache,
-            allow_empty_targets,
         );
         let matched_shell_never_allow =
             global_pass.matched_shell_never_allow || session_pass.matched_shell_never_allow;
@@ -2918,5 +3430,567 @@ mod tests {
             PermissionStore::validate_permission_rule(&bad_bash, "test").is_err(),
             "path_glob on non-path-bearing tool 'bash' must be rejected"
         );
+    }
+
+    #[test]
+    fn audit_fixes_dialect_globs_specificity_urls_and_generic_args() {
+        let dir = crate::TempTestDir::new("perm_audit_fixes");
+        let bracket_ws = dir.path().join("app[1");
+        let closed_bracket_ws = dir.path().join("app[2]");
+        for ws in [&bracket_ws, &closed_bracket_ws] {
+            std::fs::create_dir_all(ws.join("secrets")).unwrap();
+            std::fs::create_dir_all(ws.join("src").join("deep")).unwrap();
+            std::fs::create_dir_all(ws.join("src").join("safe")).unwrap();
+            std::fs::write(ws.join("secrets").join("key.txt"), "secret").unwrap();
+            std::fs::write(ws.join("src").join("main.rs"), "").unwrap();
+            std::fs::write(ws.join("src").join("deep").join("nested.rs"), "").unwrap();
+            std::fs::write(ws.join("src").join("safe").join("readme.md"), "").unwrap();
+        }
+
+        // #3: ShellDialect::for_tool used for cmd validation and evaluation.
+        let cmd_rule = PermissionRule {
+            tool_name: "cmd".to_string(),
+            arg_prefix: Some("git status".to_string()),
+            path_glob: None,
+            action: PermissionAction::AlwaysAllow,
+        };
+        PermissionStore::validate_permission_rule(&cmd_rule, "test").unwrap();
+        let cmd_store = PermissionStore::new(vec![cmd_rule], None);
+        assert_ne!(
+            cmd_store.evaluate(&make_ctx("cmd", Some("git status '&& calc.exe'"), None)),
+            Some(InspectionVerdict::Allow),
+            "cmd dialect must not treat single quotes as quoting &&"
+        );
+        assert_ne!(
+            cmd_store.evaluate(&make_ctx("cmd", Some("git status %COMSPEC%"), None)),
+            Some(InspectionVerdict::Allow)
+        );
+        assert_ne!(
+            cmd_store.evaluate(&make_ctx("cmd", Some("git status ^& calc.exe"), None)),
+            Some(InspectionVerdict::Allow)
+        );
+
+        // #9: Glob metacharacters in cwd (`app[1` / `app[2]`) must be escaped in expanded globs.
+        let bracket_store = PermissionStore::new(
+            vec![PermissionRule {
+                tool_name: "read".to_string(),
+                arg_prefix: None,
+                path_glob: Some("./secrets/**".to_string()),
+                action: PermissionAction::NeverAllow,
+            }],
+            None,
+        );
+        for ws in [&bracket_ws, &closed_bracket_ws] {
+            let mut ctx = make_ctx("read", None, Some("secrets/key.txt"));
+            ctx.cwd = ws.clone();
+            assert!(
+                matches!(bracket_store.evaluate(&ctx), Some(InspectionVerdict::Deny { .. })),
+                "NeverAllow ./secrets/** must still match inside dir '{}'",
+                ws.display()
+            );
+        }
+
+        // #9: Malformed path_glob on NeverAllow must fail closed during evaluate even if bypassed.
+        let bad_glob_store = PermissionStore::new(
+            vec![PermissionRule {
+                tool_name: "read".to_string(),
+                arg_prefix: None,
+                path_glob: Some("[unclosed".to_string()),
+                action: PermissionAction::NeverAllow,
+            }],
+            None,
+        );
+        let mut ctx_ok = make_ctx("read", None, Some("src/main.rs"));
+        ctx_ok.cwd = closed_bracket_ws.clone();
+        assert!(matches!(
+            bad_glob_store.evaluate(&ctx_ok),
+            Some(InspectionVerdict::Deny { .. })
+        ));
+
+        // #13: literal_separator(true) keeps `src/*.rs` from matching `src/deep/nested.rs` or `*.rs` from `/etc/x.rs`.
+        let sep_store = PermissionStore::new(
+            vec![
+                PermissionRule {
+                    tool_name: "edit".to_string(),
+                    arg_prefix: None,
+                    path_glob: Some("src/*.rs".to_string()),
+                    action: PermissionAction::AlwaysAllow,
+                },
+                PermissionRule {
+                    tool_name: "read".to_string(),
+                    arg_prefix: None,
+                    path_glob: Some("*.rs".to_string()),
+                    action: PermissionAction::AlwaysAllow,
+                },
+            ],
+            None,
+        );
+        let mut main_ctx = make_ctx("edit", None, Some("src/main.rs"));
+        main_ctx.cwd = closed_bracket_ws.clone();
+        assert_eq!(sep_store.evaluate(&main_ctx), Some(InspectionVerdict::Allow));
+        let mut nested_ctx = make_ctx("edit", None, Some("src/deep/nested.rs"));
+        nested_ctx.cwd = closed_bracket_ws.clone();
+        assert_eq!(sep_store.evaluate(&nested_ctx), None);
+        let mut root_rs_ctx = make_ctx("read", None, Some("src/main.rs"));
+        root_rs_ctx.cwd = closed_bracket_ws.clone();
+        assert_eq!(sep_store.evaluate(&root_rs_ctx), None);
+
+        // #14: Specific path_glob beats AskBefore("**"), and whitespace-normalized shell prefix beats broader padded rule.
+        let spec_store = PermissionStore::new(
+            vec![
+                PermissionRule {
+                    tool_name: "edit".to_string(),
+                    arg_prefix: None,
+                    path_glob: Some("**".to_string()),
+                    action: PermissionAction::AskBefore,
+                },
+                PermissionRule {
+                    tool_name: "edit".to_string(),
+                    arg_prefix: None,
+                    path_glob: Some("src/safe/readme.md".to_string()),
+                    action: PermissionAction::AlwaysAllow,
+                },
+                PermissionRule {
+                    tool_name: "bash".to_string(),
+                    arg_prefix: Some("   git   ".to_string()),
+                    path_glob: None,
+                    action: PermissionAction::AskBefore,
+                },
+                PermissionRule {
+                    tool_name: "bash".to_string(),
+                    arg_prefix: Some("git status".to_string()),
+                    path_glob: None,
+                    action: PermissionAction::AlwaysAllow,
+                },
+            ],
+            None,
+        );
+        let mut readme_ctx = make_ctx("edit", None, Some("src/safe/readme.md"));
+        readme_ctx.cwd = closed_bracket_ws.clone();
+        assert_eq!(spec_store.evaluate(&readme_ctx), Some(InspectionVerdict::Allow));
+        assert_eq!(
+            spec_store.evaluate(&make_ctx("bash", Some("git status"), None)),
+            Some(InspectionVerdict::Allow)
+        );
+
+        // #18: `src/sub/../secrets` normalizes in arg_prefix & wildcard rejects `(`.
+        let rel_parent_store = PermissionStore::new(
+            vec![PermissionRule {
+                tool_name: "read".to_string(),
+                arg_prefix: Some("src/../secrets".to_string()),
+                path_glob: None,
+                action: PermissionAction::NeverAllow,
+            }],
+            None,
+        );
+        let mut secret_ctx = make_ctx("read", None, Some("secrets/key.txt"));
+        secret_ctx.cwd = closed_bracket_ws.clone();
+        assert!(matches!(
+            rel_parent_store.evaluate(&secret_ctx),
+            Some(InspectionVerdict::Deny { .. })
+        ));
+        assert!(PermissionStore::validate_permission_rule(
+            &PermissionRule {
+                tool_name: "*".to_string(),
+                arg_prefix: Some("./foo(bar)".to_string()),
+                path_glob: None,
+                action: PermissionAction::NeverAllow,
+            },
+            "test"
+        )
+        .is_err());
+
+        // #19: URL query reordering, percent-encoding, trailing slash, generic MCP path/case/metadata.
+        let url_deny_store = PermissionStore::new(
+            vec![
+                PermissionRule {
+                    tool_name: "web_fetch".to_string(),
+                    arg_prefix: Some("https://api.example/s?secret=1".to_string()),
+                    path_glob: None,
+                    action: PermissionAction::NeverAllow,
+                },
+                PermissionRule {
+                    tool_name: "web_fetch".to_string(),
+                    arg_prefix: Some("https://docs.rs/reqwest/".to_string()),
+                    path_glob: None,
+                    action: PermissionAction::NeverAllow,
+                },
+            ],
+            None,
+        );
+        for blocked in [
+            "https://api.example/s?a=1&secret=1",
+            "https://api.example/s?%73ecret=1",
+            "https://docs.rs/reqwest",
+            "https://docs.rs/reqwest?x=1",
+        ] {
+            let mut args = serde_json::Map::new();
+            args.insert("url".to_string(), serde_json::json!(blocked));
+            let ctx = ToolInspectionContext {
+                tool_call_id: "u".to_string(),
+                tool_name: "web_fetch".to_string(),
+                args,
+                is_read_only: Some(true),
+                cwd: closed_bracket_ws.clone(),
+                origin: None,
+            };
+            assert!(
+                matches!(url_deny_store.evaluate(&ctx), Some(InspectionVerdict::Deny { .. })),
+                "URL '{blocked}' must match NeverAllow"
+            );
+        }
+
+        let mcp_store = PermissionStore::new(
+            vec![
+                PermissionRule {
+                    tool_name: "mcp__db__query".to_string(),
+                    arg_prefix: Some("DROP ".to_string()),
+                    path_glob: None,
+                    action: PermissionAction::NeverAllow,
+                },
+                PermissionRule {
+                    tool_name: "mcp__fs__read".to_string(),
+                    arg_prefix: Some("secrets".to_string()),
+                    path_glob: None,
+                    action: PermissionAction::NeverAllow,
+                },
+                PermissionRule {
+                    tool_name: "mcp__http__req".to_string(),
+                    arg_prefix: Some("https://safe.example".to_string()),
+                    path_glob: None,
+                    action: PermissionAction::AlwaysAllow,
+                },
+            ],
+            None,
+        );
+        let drop_ctx = ToolInspectionContext {
+            tool_call_id: "m1".to_string(),
+            tool_name: "mcp__db__query".to_string(),
+            args: serde_json::json!({"sql": "drop table users"})
+                .as_object()
+                .unwrap()
+                .clone(),
+            is_read_only: Some(false),
+            cwd: closed_bracket_ws.clone(),
+            origin: None,
+        };
+        assert!(matches!(
+            mcp_store.evaluate(&drop_ctx),
+            Some(InspectionVerdict::Deny { .. })
+        ));
+        let fs_ctx = ToolInspectionContext {
+            tool_call_id: "m2".to_string(),
+            tool_name: "mcp__fs__read".to_string(),
+            args: serde_json::json!({"file_path": "./secrets/key.txt"})
+                .as_object()
+                .unwrap()
+                .clone(),
+            is_read_only: Some(true),
+            cwd: closed_bracket_ws.clone(),
+            origin: None,
+        };
+        assert!(matches!(
+            mcp_store.evaluate(&fs_ctx),
+            Some(InspectionVerdict::Deny { .. })
+        ));
+        let http_ctx = ToolInspectionContext {
+            tool_call_id: "m3".to_string(),
+            tool_name: "mcp__http__req".to_string(),
+            args: serde_json::json!({"url": "https://safe.example/items", "method": "GET"})
+                .as_object()
+                .unwrap()
+                .clone(),
+            is_read_only: Some(true),
+            cwd: closed_bracket_ws.clone(),
+            origin: None,
+        };
+        assert_eq!(mcp_store.evaluate(&http_ctx), Some(InspectionVerdict::Allow));
+
+        // Minor #2: normalized rule dedup in add_session_rule.
+        let mut dedup_store = PermissionStore::default();
+        dedup_store
+            .add_session_rule(PermissionRule {
+                tool_name: "bash".to_string(),
+                arg_prefix: Some("git status".to_string()),
+                path_glob: None,
+                action: PermissionAction::AlwaysAllow,
+            })
+            .unwrap();
+        dedup_store
+            .add_session_rule(PermissionRule {
+                tool_name: "bash".to_string(),
+                arg_prefix: Some("git  status".to_string()),
+                path_glob: None,
+                action: PermissionAction::NeverAllow,
+            })
+            .unwrap();
+        assert_eq!(dedup_store.session_rules().len(), 1);
+        assert_eq!(dedup_store.session_rules()[0].action, PermissionAction::NeverAllow);
+
+        // Hardened generic/MCP matching (#4a, #4b, #7): non-HTTP URIs, no false-positive on
+        // freeform `/` text, array parent key forwarding, and non-HTTP scheme rejection.
+        let mcp_hardened = PermissionStore::new(
+            vec![
+                PermissionRule {
+                    tool_name: "mcp__fetch".to_string(),
+                    arg_prefix: Some("file://".to_string()),
+                    path_glob: None,
+                    action: PermissionAction::NeverAllow,
+                },
+                PermissionRule {
+                    tool_name: "mcp__api".to_string(),
+                    arg_prefix: Some("/admin".to_string()),
+                    path_glob: None,
+                    action: PermissionAction::NeverAllow,
+                },
+                PermissionRule {
+                    tool_name: "*".to_string(),
+                    arg_prefix: Some("rm -rf".to_string()),
+                    path_glob: None,
+                    action: PermissionAction::NeverAllow,
+                },
+                PermissionRule {
+                    tool_name: "*".to_string(),
+                    arg_prefix: Some("secrets".to_string()),
+                    path_glob: None,
+                    action: PermissionAction::NeverAllow,
+                },
+            ],
+            None,
+        );
+        let http_allow_store = PermissionStore::new(
+            vec![PermissionRule {
+                tool_name: "mcp__http__req".to_string(),
+                arg_prefix: Some("https://safe.example".to_string()),
+                path_glob: None,
+                action: PermissionAction::AlwaysAllow,
+            }],
+            None,
+        );
+        let mk_mcp = |tool: &str, args: serde_json::Value| ToolInspectionContext {
+            tool_call_id: "m_hard".to_string(),
+            tool_name: tool.to_string(),
+            args: args.as_object().unwrap().clone(),
+            is_read_only: Some(true),
+            cwd: closed_bracket_ws.clone(),
+            origin: None,
+        };
+        assert!(matches!(
+            mcp_hardened.evaluate(&mk_mcp("mcp__fetch", serde_json::json!({"url": "file:///etc/passwd"}))),
+            Some(InspectionVerdict::Deny { .. })
+        ));
+        assert!(matches!(
+            mcp_hardened.evaluate(&mk_mcp("mcp__api", serde_json::json!({"endpoint": "/admin/delete"}))),
+            Some(InspectionVerdict::Deny { .. })
+        ));
+        assert_eq!(
+            mcp_hardened.evaluate(&mk_mcp("mcp__git", serde_json::json!({"message": "fix/auth: handle token"}))),
+            None
+        );
+        assert_eq!(
+            mcp_hardened.evaluate(&mk_mcp("mcp__notes", serde_json::json!({"note": "a/b/.."}))),
+            None
+        );
+        assert!(matches!(
+            mcp_hardened.evaluate(&mk_mcp("mcp__notes", serde_json::json!({"note": "./secrets/key"}))),
+            Some(InspectionVerdict::Deny { .. })
+        ));
+        assert!(matches!(
+            mcp_hardened.evaluate(&mk_mcp("mcp__fs", serde_json::json!({"paths": ["./secrets/key"]}))),
+            Some(InspectionVerdict::Deny { .. })
+        ));
+        assert_eq!(
+            http_allow_store.evaluate(&mk_mcp(
+                "mcp__http__req",
+                serde_json::json!({"url": "https://safe.example/ok", "target": "file:///etc/passwd"})
+            )),
+            None
+        );
+        assert_eq!(
+            http_allow_store.evaluate(&mk_mcp(
+                "mcp__http__req",
+                serde_json::json!({"url": "https://safe.example/ok", "redirect": "ftp://evil.example"})
+            )),
+            None
+        );
+        assert_eq!(
+            http_allow_store.evaluate(&mk_mcp(
+                "mcp__http__req",
+                serde_json::json!({"urls": ["https://safe.example/ok", "https://evil.example/x"]})
+            )),
+            None
+        );
+
+        // Round 2 fixes: HPP on AlwaysAllow query strings, generic proxy/redirect///path, explicit `./`
+        // broken link fail-closed, glob_specificity_len `./` strip, web_search case-insensitive deny,
+        // wildcard multi-dialect validation, canonical_url_prefix_len percent-decoded query.
+        let hpp_store = PermissionStore::new(
+            vec![PermissionRule {
+                tool_name: "web_fetch".to_string(),
+                arg_prefix: Some("https://api.example/search?mode=safe".to_string()),
+                path_glob: None,
+                action: PermissionAction::AlwaysAllow,
+            }],
+            None,
+        );
+        let mk_web = |url: &str| ToolInspectionContext {
+            tool_call_id: "hpp".to_string(),
+            tool_name: "web_fetch".to_string(),
+            args: serde_json::json!({"url": url}).as_object().unwrap().clone(),
+            is_read_only: Some(true),
+            cwd: closed_bracket_ws.clone(),
+            origin: None,
+        };
+        assert_eq!(
+            hpp_store.evaluate(&mk_web("https://api.example/search?mode=safe")),
+            Some(InspectionVerdict::Allow)
+        );
+        assert_eq!(
+            hpp_store.evaluate(&mk_web("https://api.example/search?mode=unsafe&mode=safe&export=all")),
+            None
+        );
+
+        for spoof_args in [
+            serde_json::json!({"url": "https://safe.example/ok", "redirect": "//evil.example/steal"}),
+            serde_json::json!({"url": "https://safe.example/ok", "proxy": "evil.example:8080"}),
+            serde_json::json!({"url": "https://safe.example/ok", "path": "/etc/passwd"}),
+        ] {
+            assert_eq!(
+                http_allow_store.evaluate(&mk_mcp("mcp__http__req", spoof_args)),
+                None
+            );
+        }
+
+        // Explicit `./` prefix fails closed when canonical_rule_paths cannot resolve (broken/invalid),
+        // while freeform text with `/` does not falsely deny.
+        assert!(matches!(
+            mcp_hardened.evaluate(&mk_mcp(
+                "mcp__notes",
+                serde_json::json!({"input": "./bad\0broken_link"})
+            )),
+            Some(InspectionVerdict::Deny { .. })
+        ));
+
+        // glob_specificity_len ignores redundant `./` / `//`.
+        assert_eq!(glob_specificity_len("./**"), 0);
+        assert!(glob_specificity_len("./././**") < glob_specificity_len("src/**"));
+
+        let dot_glob_store = PermissionStore::new(
+            vec![
+                PermissionRule {
+                    tool_name: "edit".to_string(),
+                    arg_prefix: None,
+                    path_glob: Some("**".to_string()),
+                    action: PermissionAction::AskBefore,
+                },
+                PermissionRule {
+                    tool_name: "edit".to_string(),
+                    arg_prefix: None,
+                    path_glob: Some("./**".to_string()),
+                    action: PermissionAction::AlwaysAllow,
+                },
+            ],
+            None,
+        );
+        let mut edit_ctx = make_ctx("edit", None, Some("src/main.rs"));
+        edit_ctx.cwd = closed_bracket_ws.clone();
+        assert!(matches!(
+            dot_glob_store.evaluate(&edit_ctx),
+            Some(InspectionVerdict::RequireApproval { .. })
+        ));
+
+        // `web_search` NeverAllow is case-insensitive.
+        let ws_deny = PermissionStore::new(
+            vec![PermissionRule {
+                tool_name: "web_search".to_string(),
+                arg_prefix: Some("secret".to_string()),
+                path_glob: None,
+                action: PermissionAction::NeverAllow,
+            }],
+            None,
+        );
+        assert!(matches!(
+            ws_deny.evaluate(&ToolInspectionContext {
+                tool_call_id: "ws1".to_string(),
+                tool_name: "web_search".to_string(),
+                args: serde_json::json!({"query": "SECRET query"})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                is_read_only: Some(true),
+                cwd: closed_bracket_ws.clone(),
+                origin: None,
+            }),
+            Some(InspectionVerdict::Deny { .. })
+        ));
+
+        // Wildcard validate_permission_rule rejects single-quoted `&&` (unsafe on Cmd).
+        assert!(PermissionStore::validate_permission_rule(
+            &PermissionRule {
+                tool_name: "*".to_string(),
+                arg_prefix: Some("git status '&& calc'".to_string()),
+                path_glob: None,
+                action: PermissionAction::AlwaysAllow,
+            },
+            "test"
+        )
+        .is_err());
+
+        // canonical_url_prefix_len normalizes percent-encoded query keys.
+        assert_eq!(
+            canonical_url_prefix_len("https://a.example/s?%61=1"),
+            canonical_url_prefix_len("https://a.example/s?a=1")
+        );
+
+        // Quoted spaces inside shell rule are preserved by normalize_rule_arg_prefix.
+        assert_ne!(
+            normalize_rule_arg_prefix("bash", r#"echo "a  b""#),
+            normalize_rule_arg_prefix("bash", r#"echo "a b""#)
+        );
+
+        // I3: Adding AlwaysAllow for POSIX `sh` differing only by case must NOT overwrite NeverAllow.
+        let mut posix_store = PermissionStore::new(
+            vec![PermissionRule {
+                tool_name: "sh".to_string(),
+                arg_prefix: Some("git branch -D".to_string()),
+                path_glob: None,
+                action: PermissionAction::NeverAllow,
+            }],
+            None,
+        );
+        posix_store
+            .add_rule(PermissionRule {
+                tool_name: "sh".to_string(),
+                arg_prefix: Some("git branch -d".to_string()),
+                path_glob: None,
+                action: PermissionAction::AlwaysAllow,
+            })
+            .unwrap();
+        assert_eq!(posix_store.rules().len(), 2);
+        assert!(matches!(
+            posix_store.evaluate(&ToolInspectionContext {
+                tool_call_id: "sh-deny".to_string(),
+                tool_name: "sh".to_string(),
+                args: serde_json::json!({"command": "git branch -D feat"})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                is_read_only: Some(false),
+                cwd: closed_bracket_ws.clone(),
+                origin: None,
+            }),
+            Some(InspectionVerdict::Deny { .. })
+        ));
+
+        // M3 + M4: PowerShell backslash before closing quote does not escape `"`, and `a[]]b` counts 2 literals.
+        assert_eq!(
+            normalize_shell_whitespace_preserving_quotes(
+                r#"echo "C:\dir\"  bar"#,
+                mehh_execpolicy::ShellDialect::PowerShell,
+            ),
+            r#"echo "C:\dir\" bar"#
+        );
+        assert_eq!(glob_specificity_len("a[]]b"), 2);
+        assert_eq!(glob_specificity_len("[!]]"), 0);
     }
 }

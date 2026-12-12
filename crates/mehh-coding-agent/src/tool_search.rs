@@ -8,14 +8,6 @@ use tokio_util::sync::CancellationToken;
 
 use mehh_agent::{AgentTool, AgentToolResult, AgentToolUpdateCallback};
 
-/// Summary entry returned by [`DeferredToolCatalog::search`].
-#[derive(Debug, Clone)]
-pub struct DeferredToolMatch {
-    pub name: String,
-    pub description: String,
-    pub parameters: Value,
-}
-
 fn tokenize_terms(text: &str) -> Vec<String> {
     let mut tokens = Vec::new();
     for chunk in text.split(|c: char| !c.is_alphanumeric()) {
@@ -221,6 +213,9 @@ impl DeferredToolCatalog {
             fn parameters(&self) -> Value {
                 self.params.clone()
             }
+            fn is_read_only(&self) -> Option<bool> {
+                None
+            }
             async fn execute(
                 &self,
                 _id: &str,
@@ -405,6 +400,10 @@ impl AgentTool for ToolSearchTool {
                 }
             }
         })
+    }
+
+    fn is_read_only(&self) -> Option<bool> {
+        Some(true)
     }
 
     async fn execute(

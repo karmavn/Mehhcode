@@ -7,7 +7,8 @@ use mehh_ai::{
 };
 use mehh_coding_agent::models_config::ModelRegistry;
 use mehh_coding_agent::{
-    process_file_arguments, ProcessedPromptArgs, list_sessions, perform_login, perform_logout, rpc, run_interactive_mode_with_registry, run_print_mode_content,
+    process_file_arguments, ProcessedPromptArgs, list_sessions, perform_login_with_prompt,
+    perform_logout, rpc, run_interactive_mode_with_registry, run_print_mode_content,
     AgentSession, OutputMode, SessionManager, SessionSummary, Settings,
 };
 pub use mehh_cli::{parse_cli_mode, should_run_interactive, CliArgs, CliMode};
@@ -138,7 +139,12 @@ pub fn handle_export(
     output_file: Option<&Path>,
     cwd: &Path,
 ) -> anyhow::Result<()> {
-    mehh_coding_agent::session::export_session(input_file, output_file, cwd)
+    if let Some(resolved_out) =
+        mehh_coding_agent::session::export_session_to_target(input_file, output_file, cwd)?
+    {
+        eprintln!("Exported session to {}", resolved_out.display());
+    }
+    Ok(())
 }
 
 pub fn parse_thinking_level(s: &str) -> anyhow::Result<ThinkingLevel> {
@@ -517,12 +523,20 @@ pub fn resolve_session_manager(args: &CliArgs, cwd: &Path) -> anyhow::Result<Ses
     } else if let Some(path) = args.session.as_deref() {
         create_session_manager(false, Some(path), cwd)?
     } else if args.continue_session {
-        let latest = mehh_coding_agent::latest_session_path(cwd)?.ok_or_else(|| {
-            anyhow::anyhow!("No previous session found for {}", cwd.display())
-        })?;
+        let latest = match args.session_dir.as_deref() {
+            Some(dir) => mehh_coding_agent::latest_session_path_in_dir(dir)?.ok_or_else(|| {
+                anyhow::anyhow!("No previous session found in {}", dir.display())
+            })?,
+            None => mehh_coding_agent::latest_session_path(cwd)?.ok_or_else(|| {
+                anyhow::anyhow!("No previous session found for {}", cwd.display())
+            })?,
+        };
         create_session_manager(false, Some(&latest), cwd)?
     } else if let Some(spec) = args.resume.as_ref() {
-        let sessions = list_sessions(cwd)?;
+        let sessions = match args.session_dir.as_deref() {
+            Some(dir) => mehh_coding_agent::list_sessions_in_dir(dir)?,
+            None => list_sessions(cwd)?,
+        };
         let path = match spec {
             Some(target) => resolve_resume_path(&sessions, target)?,
             None => prompt_session_selection(&sessions)?,
@@ -560,7 +574,7 @@ pub fn resolve_session_manager(args: &CliArgs, cwd: &Path) -> anyhow::Result<Ses
         sm = sm.fork_at(Some(fork_entry_id.as_str()))?;
     }
     if let Some(ref name) = args.name {
-        sm.set_session_name(Some(name.clone()))?;
+        sm.set_session_name(Some(name.as_str()))?;
     }
     Ok(sm)
 }
@@ -603,7 +617,12 @@ fn main() -> anyhow::Result<()> {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()?;
-        let message = rt.block_on(perform_login(provider, args.api_key.as_deref(), None))?;
+        let message = rt.block_on(perform_login_with_prompt(
+            provider,
+            args.api_key.as_deref(),
+            None,
+            |msg| println!("{msg}"),
+        ))?;
         println!("{message}");
         return Ok(());
     }
@@ -1943,6 +1962,36 @@ mod tests {
             sm2.file_path(),
             "M10.3: --session-dir invocations must create distinct session files"
         );
+
+        // --session-dir works with -c/--continue and -r/--resume.
+        let seeded = SessionManager::create_file_with_id(
+            sess_dir.join("9999999999999_target.jsonl"),
+            &env.cwd,
+            "custom-resume-id",
+        )
+        .unwrap();
+        let seeded_path = seeded.file_path().unwrap().to_path_buf();
+        let cont_args = CliArgs::try_parse_from([
+            "mehh",
+            "-c",
+            "--session-dir",
+            sess_dir.to_str().unwrap(),
+        ])
+        .unwrap();
+        cont_args.validate().unwrap();
+        let cont_sm = resolve_session_manager(&cont_args, &env.cwd).unwrap();
+        assert_eq!(cont_sm.file_path(), Some(seeded_path.as_path()));
+
+        let res_args = CliArgs::try_parse_from([
+            "mehh",
+            "-r=custom-resume-id",
+            "--session-dir",
+            sess_dir.to_str().unwrap(),
+        ])
+        .unwrap();
+        res_args.validate().unwrap();
+        let res_sm = resolve_session_manager(&res_args, &env.cwd).unwrap();
+        assert_eq!(res_sm.session_id(), "custom-resume-id");
     }
 
     #[test]

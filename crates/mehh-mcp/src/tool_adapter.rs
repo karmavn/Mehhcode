@@ -141,10 +141,6 @@ fn save_mcp_output_file_in_dir(
     Ok(file_path)
 }
 
-pub fn save_mcp_output_file(data: &[u8], ext: &str) -> anyhow::Result<PathBuf> {
-    save_mcp_output_file_in_dir(&mcp_output_base_dir(), data, ext)
-}
-
 async fn decode_base64_maybe_blocking(blob: &str) -> anyhow::Result<Vec<u8>> {
     const BLOCKING_THRESHOLD_BYTES: usize = 64 * 1024;
     if blob.len() > BLOCKING_THRESHOLD_BYTES {
@@ -490,29 +486,11 @@ pub fn resolve_unique_mcp_tool_name(
     }
 }
 
-/// Builds collision-free `McpAgentTool` adapters, sharing `used_names` across
-/// all servers registered through this function so sanitized names cannot shadow
-/// one another (for example `svc-a` and `svc_a` both map to `mcp__svc_a__*`).
-pub fn create_mcp_agent_tools_with_shared_names(
-    server_name: &str,
-    tools: Vec<McpToolInfo>,
-    client: Arc<McpClient>,
-    used_names: &mut HashSet<String>,
-) -> Vec<Arc<dyn AgentTool>> {
-    create_mcp_agent_tools_with_shared_names_and_timeout(
-        server_name,
-        tools,
-        client,
-        used_names,
-        None,
-    )
-}
-
 /// Builds collision-free `McpAgentTool` adapters with an explicit tool invocation timeout.
 pub fn create_mcp_agent_tools_with_shared_names_and_timeout(
     server_name: &str,
     tools: Vec<McpToolInfo>,
-    client: Arc<McpClient>,
+    client: &Arc<McpClient>,
     used_names: &mut HashSet<String>,
     timeout: Option<Duration>,
 ) -> Vec<Arc<dyn AgentTool>> {
@@ -526,25 +504,6 @@ pub fn create_mcp_agent_tools_with_shared_names_and_timeout(
             ) as Arc<dyn AgentTool>
         })
         .collect()
-}
-
-/// Builds collision-free `McpAgentTool` adapters for a list of tools from one server.
-pub fn create_mcp_agent_tools(
-    server_name: &str,
-    tools: Vec<McpToolInfo>,
-    client: Arc<McpClient>,
-) -> Vec<Arc<dyn AgentTool>> {
-    let mut used = HashSet::new();
-    create_mcp_agent_tools_with_shared_names(server_name, tools, client, &mut used)
-}
-
-/// Computes the server namespace `mcp__<server>` with hyphens replaced by underscores.
-pub fn mcp_namespace(server: &str) -> String {
-    let sanitized: String = server
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
-        .collect();
-    format!("mcp__{sanitized}")
 }
 
 /// Truncates large text in the middle, preserving the head and tail with a marker and token counts.
@@ -1907,17 +1866,19 @@ mod tests {
             annotations: None,
         };
         let mut used = HashSet::new();
-        let from_dash = create_mcp_agent_tools_with_shared_names(
+        let from_dash = create_mcp_agent_tools_with_shared_names_and_timeout(
             "svc-a",
             vec![tool()],
-            client.clone(),
+            &client,
             &mut used,
+            None,
         );
-        let from_underscore = create_mcp_agent_tools_with_shared_names(
+        let from_underscore = create_mcp_agent_tools_with_shared_names_and_timeout(
             "svc_a",
             vec![tool()],
-            client.clone(),
+            &client,
             &mut used,
+            None,
         );
 
         let name_a = from_dash[0].name().to_string();
@@ -2400,7 +2361,7 @@ mod tests {
         let tools = create_mcp_agent_tools_with_shared_names_and_timeout(
             "srv",
             vec![tool_info],
-            client.clone(),
+            &client,
             &mut used,
             Some(Duration::from_millis(60)),
         );

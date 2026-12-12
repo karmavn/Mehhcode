@@ -8,7 +8,7 @@ use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
 use crate::core::context::{self, PathPolicy};
-use crate::core::fs::{atomic_write_checked, read_file_bounded};
+use crate::core::fs::{atomic_write_checked, read_file_bounded, MAX_DIFF_INPUT_BYTES};
 use crate::core::output::truncate_head;
 use crate::core::text::{
     apply_replacements_to_original, closest_line_hint, normalize_crlf_cow, split_bom,
@@ -82,15 +82,33 @@ fn required_string<'a>(
         .ok_or_else(|| format!("{label} must be a string"))
 }
 
+fn optional_string_alias<'a>(
+    value: &'a serde_json::Map<String, serde_json::Value>,
+    aliases: &[&str],
+    label: &str,
+) -> Result<Option<&'a str>, String> {
+    for key in aliases {
+        if let Some(v) = value.get(*key).filter(|v| !v.is_null()) {
+            let s = v
+                .as_str()
+                .ok_or_else(|| format!("{label} must be a string"))?;
+            return Ok(Some(s));
+        }
+    }
+    Ok(None)
+}
+
 fn parse_edits(params: &serde_json::Map<String, serde_json::Value>) -> Result<Vec<SingleEdit>, String> {
     let mut edits = Vec::new();
 
     if let Some(edits_val) = params.get("edits").filter(|v| !v.is_null()) {
-        let items: Vec<serde_json::Value> = if let Some(arr) = edits_val.as_array() {
-            arr.clone()
+        let owned_items: Vec<serde_json::Value>;
+        let items: &[serde_json::Value] = if let Some(arr) = edits_val.as_array() {
+            arr.as_slice()
         } else if let Some(s) = edits_val.as_str() {
-            serde_json::from_str(s)
-                .map_err(|e| format!("Failed to parse 'edits' JSON string: {e}"))?
+            owned_items = serde_json::from_str(s)
+                .map_err(|e| format!("Failed to parse 'edits' JSON string: {e}"))?;
+            &owned_items
         } else {
             return Err("Parameter 'edits' must be an array or a JSON string".to_string());
         };
@@ -116,28 +134,23 @@ fn parse_edits(params: &serde_json::Map<String, serde_json::Value>) -> Result<Ve
         }
     }
 
-    if edits.is_empty() {
-        let old = params
-            .get("oldText")
-            .filter(|v| !v.is_null())
-            .or_else(|| params.get("old_text").filter(|v| !v.is_null()))
-            .or_else(|| params.get("old_string").filter(|v| !v.is_null()))
-            .and_then(|v| v.as_str());
-        let new = params
-            .get("newText")
-            .filter(|v| !v.is_null())
-            .or_else(|| params.get("new_text").filter(|v| !v.is_null()))
-            .or_else(|| params.get("new_string").filter(|v| !v.is_null()))
-            .and_then(|v| v.as_str());
+    let old = optional_string_alias(params, &["oldText", "old_text", "old_string"], "oldText")?;
+    let new = optional_string_alias(params, &["newText", "new_text", "new_string"], "newText")?;
 
-        if let (Some(old), Some(new)) = (old, new) {
-            edits.push(SingleEdit {
-                old_text: old.to_string(),
-                new_text: new.to_string(),
-            });
-        } else if old.is_some() || new.is_some() {
-            return Err("Both 'oldText' and 'newText' are required for a single edit".to_string());
+    if !edits.is_empty() {
+        if old.is_some() || new.is_some() {
+            return Err(
+                "Cannot combine non-empty 'edits' array with top-level 'oldText'/'newText'"
+                    .to_string(),
+            );
         }
+    } else if let (Some(old), Some(new)) = (old, new) {
+        edits.push(SingleEdit {
+            old_text: old.to_string(),
+            new_text: new.to_string(),
+        });
+    } else if old.is_some() || new.is_some() {
+        return Err("Both 'oldText' and 'newText' are required for a single edit".to_string());
     }
 
     if edits.is_empty() {
@@ -155,13 +168,32 @@ fn parse_edits(params: &serde_json::Map<String, serde_json::Value>) -> Result<Ve
 
 use crate::file_mutation_queue::with_file_mutation_queue_key;
 
-fn split_lines_with_offsets(s: &str) -> Vec<(usize, usize, &str)> {
+struct LineSpan<'a> {
+    start: usize,
+    end_excl_nl: usize,
+    end_incl_nl: usize,
+    has_nl: bool,
+    text: &'a str,
+}
+
+fn split_lines_with_offsets(s: &str) -> Vec<LineSpan<'_>> {
     let mut lines = Vec::new();
-    let mut start = 0usize;
-    for part in s.split('\n') {
-        let end = start + part.len();
-        lines.push((start, end, part));
-        start = end + 1;
+    let mut offset = 0usize;
+    for part in s.split_inclusive('\n') {
+        let end_incl_nl = offset + part.len();
+        let (has_nl, text) = match part.strip_suffix('\n') {
+            Some(stripped) => (true, stripped),
+            None => (false, part),
+        };
+        let end_excl_nl = offset + text.len();
+        lines.push(LineSpan {
+            start: offset,
+            end_excl_nl,
+            end_incl_nl,
+            has_nl,
+            text,
+        });
+        offset = end_incl_nl;
     }
     lines
 }
@@ -190,16 +222,16 @@ fn find_fuzzy_matches(content: &str, old_norm: &str) -> Vec<(usize, usize)> {
             return matches;
         }
         let pat_trimmed_ws = pat.len() < pat_body.len();
-        for &(l_start, l_end, l_text) in &content_lines {
-            let trimmed = l_text.trim_end_matches([' ', '\t']);
+        for span in &content_lines {
+            let trimmed = span.text.trim_end_matches([' ', '\t']);
             for (rel_idx, _) in trimmed.match_indices(pat) {
                 if pat_trimmed_ws && rel_idx + pat.len() != trimmed.len() {
                     continue;
                 }
-                let abs_start = l_start + rel_idx;
+                let abs_start = span.start + rel_idx;
                 let abs_end = if rel_idx + pat.len() == trimmed.len() {
                     // Consume trailing whitespace on that line when matching up to line end
-                    l_end
+                    span.end_excl_nl
                 } else {
                     abs_start + pat.len()
                 };
@@ -214,17 +246,20 @@ fn find_fuzzy_matches(content: &str, old_norm: &str) -> Vec<(usize, usize)> {
     }
 
     for r in 0..=content_lines.len() - pat_lines.len() {
+        let last_span = &content_lines[r + pat_lines.len() - 1];
+        if had_trailing_nl && !last_span.has_nl {
+            continue;
+        }
         let all_match = pat_lines.iter().enumerate().all(|(k, pat_line)| {
-            let trimmed = content_lines[r + k].2.trim_end_matches([' ', '\t']);
+            let trimmed = content_lines[r + k].text.trim_end_matches([' ', '\t']);
             trimmed == *pat_line
         });
         if all_match {
-            let start = content_lines[r].0;
-            let last_line_end = content_lines[r + pat_lines.len() - 1].1;
-            let end = if had_trailing_nl && last_line_end < content.len() {
-                last_line_end + 1
+            let start = content_lines[r].start;
+            let end = if had_trailing_nl {
+                last_span.end_incl_nl
             } else {
-                last_line_end
+                last_span.end_excl_nl
             };
             matches.push((start, end));
         }
@@ -451,16 +486,10 @@ impl AgentTool for EditTool {
             let replacements: Vec<MatchedReplacement> =
                 matched_edits.into_iter().map(|m| m.span).collect();
 
-            let mut new_normalized = String::with_capacity(normalized_content.len());
-            let mut last_idx = 0;
-            for m in &replacements {
-                new_normalized.push_str(&normalized_content[last_idx..m.start]);
-                new_normalized.push_str(&m.new_text);
-                last_idx = m.end;
-            }
-            new_normalized.push_str(&normalized_content[last_idx..]);
-
-            if new_normalized == normalized_content.as_ref() {
+            if replacements
+                .iter()
+                .all(|m| &normalized_content[m.start..m.end] == m.new_text.as_str())
+            {
                 return Err(format!(
                     "No changes made to {}. Replacement produced identical content.",
                     path_str
@@ -468,10 +497,24 @@ impl AgentTool for EditTool {
             }
 
             let final_body = if content_is_lf {
+                let mut new_normalized = String::with_capacity(normalized_content.len());
+                let mut last_idx = 0;
+                for m in &replacements {
+                    new_normalized.push_str(&normalized_content[last_idx..m.start]);
+                    new_normalized.push_str(&m.new_text);
+                    last_idx = m.end;
+                }
+                new_normalized.push_str(&normalized_content[last_idx..]);
                 new_normalized
             } else {
                 apply_replacements_to_original(content, &replacements)?
             };
+            if final_body == content {
+                return Err(format!(
+                    "No changes made to {}. Replacement produced identical content.",
+                    path_str
+                ));
+            }
             let final_content = if bom.is_empty() {
                 final_body
             } else {
@@ -481,6 +524,10 @@ impl AgentTool for EditTool {
                 s
             };
 
+            if cancel_inner.is_cancelled() {
+                return Err("Tool execution cancelled".to_string());
+            }
+
             atomic_write_checked(&full_path, &inspected_target, final_content.as_bytes()).await?;
 
             // Record undo history only after the write actually succeeded;
@@ -489,13 +536,14 @@ impl AgentTool for EditTool {
             if let Some(ref store) = undo_store {
                 if let Some(bytes) = undo_bytes {
                     let post_hash = mehh_ai::sha256_bytes(final_content.as_bytes());
-                    if !store.push_single_file_tx(
+                    if !store.push_single_file_tx_with_permissions(
                         queue_key.clone(),
                         full_path.clone(),
                         inspected_target.clone(),
                         Some(bytes),
                         post_hash,
                         format!("edit {path_str}"),
+                        Some(meta.permissions()),
                     ) {
                         undo_unavailable = true;
                     }
@@ -508,16 +556,22 @@ impl AgentTool for EditTool {
             }
 
             let path_header = path_str.to_string();
-            let diff = tokio::task::spawn_blocking(move || {
-                let raw_diff = similar::TextDiff::from_lines(&raw_content, &final_content)
-                    .unified_diff()
-                    .context_radius(3)
-                    .header(&path_header, &path_header)
-                    .to_string();
-                truncate_head(&raw_diff, MAX_DIFF_BYTES, "\n... [diff truncated]")
-            })
-            .await
-            .map_err(|e| format!("Edit diff task failed: {e}"))?;
+            let diff = if raw_content.len() > MAX_DIFF_INPUT_BYTES
+                || final_content.len() > MAX_DIFF_INPUT_BYTES
+            {
+                "(diff omitted: file exceeds 4 MiB diff limit)".to_string()
+            } else {
+                tokio::task::spawn_blocking(move || {
+                    let raw_diff = similar::TextDiff::from_lines(&raw_content, &final_content)
+                        .unified_diff()
+                        .context_radius(3)
+                        .header(&path_header, &path_header)
+                        .to_string();
+                    truncate_head(&raw_diff, MAX_DIFF_BYTES, "\n... [diff truncated]")
+                })
+                .await
+                .map_err(|e| format!("Edit diff task failed: {e}"))?
+            };
 
             let warning = if undo_unavailable {
                 format!("\n\n{}", UNDO_UNAVAILABLE_WARNING)
@@ -881,5 +935,44 @@ mod tests {
         let matches = find_fuzzy_matches("let foobar = 1;\nlet x = foo   \n", "foo ");
         assert_eq!(matches.len(), 1, "must only match end-of-line foo: {matches:?}");
         assert_eq!(&"let foobar = 1;\nlet x = foo   \n"[matches[0].0..matches[0].1], "foo   ");
+    }
+
+    #[test]
+    fn fuzzy_match_avoids_phantom_eof_blank_line_and_requires_real_trailing_newline() {
+        assert!(find_fuzzy_matches("foo\n", "   \n").is_empty());
+        assert!(find_fuzzy_matches("a   \n", "a\n\n").is_empty());
+        assert!(find_fuzzy_matches("foo\nbar", "bar\n").is_empty());
+        assert!(find_fuzzy_matches("foo  \n", "foo\n   ").is_empty());
+
+        let blank_matches = find_fuzzy_matches("foo\n\n", "  \n");
+        assert_eq!(blank_matches, vec![(4, 5)]);
+    }
+
+    #[tokio::test]
+    async fn canceling_multi_edit_batch_is_rejected_as_noop() {
+        let dir = crate::TempTestDir::new("edit_cancel_noop");
+        let file = dir.path().join("sample.txt");
+        std::fs::write(&file, "foo\nbar\n").unwrap();
+
+        let store = std::sync::Arc::new(crate::EditUndoStore::new());
+        let tool = EditTool::new(dir.path().to_path_buf()).with_undo_store(store.clone());
+        let params = json!({
+            "path": "sample.txt",
+            "edits": [
+                { "oldText": "foo", "newText": "foo\n" },
+                { "oldText": "\nbar", "newText": "bar" }
+            ]
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+
+        let err = tool
+            .execute("tc", params, CancellationToken::new(), None)
+            .await
+            .unwrap_err();
+        assert!(err.contains("No changes made"), "got: {err}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "foo\nbar\n");
+        assert!(!store.has_snapshot(&file), "no-op edit must not record undo snapshot");
     }
 }

@@ -94,6 +94,7 @@ pub(crate) fn resolve_trust_and_settings(
         || args.sandbox_net.is_some()
         || !args.sandbox_allow_domain.is_empty()
         || args.sandbox_strict
+        || args.sandbox_backend.is_some()
     {
         let cli_policy = if let Some(ref p) = args.sandbox {
             Some(
@@ -111,6 +112,14 @@ pub(crate) fn resolve_trust_and_settings(
         } else {
             None
         };
+        let cli_backend = if let Some(ref b) = args.sandbox_backend {
+            Some(
+                b.parse::<mehh_coding_agent::SandboxBackendPreference>()
+                    .map_err(|e| anyhow::anyhow!(e))?,
+            )
+        } else {
+            None
+        };
         let mut cli_domains = Vec::with_capacity(args.sandbox_allow_domain.len());
         for raw in &args.sandbox_allow_domain {
             let clean = mehh_coding_agent::normalize_domain_pattern(raw)
@@ -122,10 +131,11 @@ pub(crate) fn resolve_trust_and_settings(
         if !trusted
             && (cli_policy.is_some_and(|p| p != mehh_coding_agent::SandboxPolicy::ReadOnly)
                 || cli_net.is_some_and(|n| n != mehh_coding_agent::NetworkMode::Off)
-                || !cli_domains.is_empty())
+                || !cli_domains.is_empty()
+                || cli_backend == Some(mehh_coding_agent::SandboxBackendPreference::None))
         {
             anyhow::bail!(
-                "Cannot relax sandbox write/network permissions on an untrusted workspace (pass --trust after reviewing workspace files, or omit write/network flags)"
+                "Cannot relax sandbox write/network/backend permissions on an untrusted workspace (pass --trust after reviewing workspace files, or omit write/network/backend flags)"
             );
         }
 
@@ -156,6 +166,10 @@ pub(crate) fn resolve_trust_and_settings(
             sb.strict = Some(true);
             cli_overrides.strict = Some(true);
         }
+        if let Some(backend) = cli_backend {
+            sb.backend = Some(backend);
+            cli_overrides.backend = Some(backend);
+        }
         if trusted && !args.no_approve && sb.policy == Some(mehh_coding_agent::SandboxPolicy::DangerFullAccess) {
             if args.sandbox_strict {
                 anyhow::bail!(
@@ -178,6 +192,9 @@ pub(crate) fn resolve_trust_and_settings(
         sb.network = Some(mehh_coding_agent::NetworkMode::Off);
         sb.allowed_domains = Some(Vec::new());
         sb.writable_roots = Some(Vec::new());
+        if sb.backend == Some(mehh_coding_agent::SandboxBackendPreference::None) {
+            sb.backend = Some(mehh_coding_agent::SandboxBackendPreference::Auto);
+        }
         if args.sandbox_strict {
             sb.strict = Some(true);
             cli_overrides.strict = Some(true);

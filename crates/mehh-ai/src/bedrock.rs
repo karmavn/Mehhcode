@@ -129,7 +129,7 @@ struct SigV4Request<'a> {
     amz_date: &'a str,
 }
 
-fn sign_aws_sigv4_with_hash(req: SigV4Request<'_>) -> Vec<(String, String)> {
+fn sign_aws_sigv4_with_hash(req: &SigV4Request<'_>) -> Vec<(String, String)> {
     let (host, path, canonical_query) = parse_url_parts(req.url);
     let date_stamp = if req.amz_date.is_ascii() {
         req.amz_date.get(..8).unwrap_or(req.amz_date)
@@ -221,7 +221,7 @@ pub fn sign_aws_sigv4(
     amz_date: &str,
 ) -> Vec<(String, String)> {
     let payload_hash = sha256_hex(payload);
-    sign_aws_sigv4_with_hash(SigV4Request {
+    sign_aws_sigv4_with_hash(&SigV4Request {
         method,
         url,
         region,
@@ -336,7 +336,8 @@ fn decode_eventstream_headers(mut bytes: &[u8]) -> Result<HashMap<String, String
 }
 
 /// Encodes an EventStream message into a binary frame with CRC32 checksums, failing closed on oversized headers or payloads.
-pub fn try_encode_eventstream_frame(
+#[cfg(test)]
+fn try_encode_eventstream_frame(
     headers: &[(&str, &str)],
     payload: &[u8],
 ) -> anyhow::Result<Vec<u8>> {
@@ -379,7 +380,8 @@ pub fn try_encode_eventstream_frame(
 }
 
 /// Helper encoding an EventStream message into a binary frame with CRC32 checksums.
-pub fn encode_eventstream_frame(headers: &[(&str, &str)], payload: &[u8]) -> Vec<u8> {
+#[cfg(test)]
+fn encode_eventstream_frame(headers: &[(&str, &str)], payload: &[u8]) -> Vec<u8> {
     try_encode_eventstream_frame(headers, payload).unwrap_or_default()
 }
 
@@ -938,17 +940,27 @@ pub fn build_bedrock_request(
         && options.reasoning.is_none()
         && crate::anthropic::uses_adaptive_thinking(model)
         && !profile.can_disable;
+    let is_off_mapped_to_null = model
+        .thinking_level_map
+        .as_ref()
+        .and_then(|m| m.get("off"))
+        == Some(&None);
+    let mapped_reasoning = options
+        .reasoning
+        .and_then(|r| crate::types::resolve_mapped_thinking_level(model, r));
     let effective_reasoning = if forces_tool_use {
         None
     } else if adaptive_only_default {
         Some(profile.default_level)
     } else if is_claude && model.reasoning {
-        options.reasoning.filter(|r| *r != ThinkingLevel::Off)
+        mapped_reasoning.filter(|r| *r != ThinkingLevel::Off)
     } else {
         None
     };
+    let is_reasoning_off = options.reasoning == Some(ThinkingLevel::Off)
+        || (options.reasoning.is_some() && mapped_reasoning == Some(ThinkingLevel::Off));
     let emit_sonnet_between_tools =
-        is_sonnet_55 && options.reasoning == Some(ThinkingLevel::Off) && !forces_tool_use;
+        is_sonnet_55 && is_reasoning_off && !forces_tool_use && !is_off_mapped_to_null;
     let mut effective_max_tokens = options.max_tokens.unwrap_or(model.max_tokens);
     let mut non_adaptive_budget: Option<u64> = None;
     let thinking_emitted = if let Some(ref reasoning_level) = effective_reasoning {
@@ -1275,22 +1287,25 @@ impl BedrockStreamState {
         self.used_1h_cache = used;
     }
 
-    fn redact_error(&self, msg: &str) -> String {
-        let refs: Vec<&str> = self.secrets.iter().map(String::as_str).collect();
-        redact_error_body_with_limit(msg, &refs, 4096)
-    }
-
     /// Marks the stream as aborted so `finish_into` emits an aborted terminal event.
     pub fn mark_aborted(&mut self, msg: &str) {
-        self.output.stop_reason = StopReason::Aborted;
-        self.output.error_message = Some(self.redact_error(msg));
+        crate::stream::mark_stream_status(
+            &mut self.output,
+            &self.secrets,
+            StopReason::Aborted,
+            msg,
+        );
     }
 
     /// Marks the stream as failed so `finish_into` emits an error terminal event.
     pub fn mark_error(&mut self, msg: impl Into<String>) {
-        self.output.stop_reason = StopReason::Error;
         let raw = msg.into();
-        self.output.error_message = Some(self.redact_error(&raw));
+        crate::stream::mark_stream_status(
+            &mut self.output,
+            &self.secrets,
+            StopReason::Error,
+            &raw,
+        );
     }
 
     /// Processes a single decoded JSON payload from an EventStream frame and sends events.
@@ -1486,16 +1501,19 @@ impl BedrockStreamState {
                         "end_turn" | "stop_sequence" => StopReason::Stop,
                         "tool_use" => StopReason::ToolUse,
                         "max_tokens" => StopReason::Length,
+                        "pause_turn" => StopReason::PauseTurn,
                         "model_context_window_exceeded" => StopReason::ContextExceeded,
-                        "content_filtered" | "guardrail_intervened" => {
+                        "content_filtered" | "guardrail_intervened" | "refusal" => {
                             if self.output.error_message.is_none() {
-                                self.output.error_message = Some(if reason == "guardrail_intervened" {
-                                    "Response blocked by Bedrock guardrail".to_string()
-                                } else {
-                                    "Response blocked by Bedrock content filter".to_string()
+                                self.output.error_message = Some(match reason {
+                                    "guardrail_intervened" => {
+                                        "Response blocked by Bedrock guardrail".to_string()
+                                    }
+                                    "refusal" => "The model refused to complete the request".to_string(),
+                                    _ => "Response blocked by Bedrock content filter".to_string(),
                                 });
                             }
-                            StopReason::Error
+                            StopReason::Refusal
                         }
                         _ => StopReason::Stop,
                     };
@@ -1760,9 +1778,9 @@ struct SigV4HeaderParams<'a> {
 }
 
 fn build_sigv4_headers_with_hash(
-    p: SigV4HeaderParams<'_>,
+    p: &SigV4HeaderParams<'_>,
 ) -> Result<Vec<(reqwest::header::HeaderName, reqwest::header::HeaderValue)>, String> {
-    let sig_headers = sign_aws_sigv4_with_hash(SigV4Request {
+    let sig_headers = sign_aws_sigv4_with_hash(&SigV4Request {
         method: "POST",
         url: p.url,
         region: p.region,
@@ -1796,7 +1814,7 @@ fn build_sigv4_headers(
     amz_date: &str,
 ) -> Result<Vec<(reqwest::header::HeaderName, reqwest::header::HeaderValue)>, String> {
     let payload_hash = sha256_hex(body_bytes);
-    build_sigv4_headers_with_hash(SigV4HeaderParams {
+    build_sigv4_headers_with_hash(&SigV4HeaderParams {
         url,
         region,
         access_key,
@@ -1925,12 +1943,21 @@ impl LlmProvider for BedrockProvider {
 
             let explicit_key = crate::http_safety::non_empty_trimmed(options.api_key.as_deref());
             let env_secret_key = crate::http_safety::non_empty_env("AWS_SECRET_ACCESS_KEY");
-            let is_bearer_fmt = |k: &str| k.starts_with("ABSK") || k.starts_with("bedrock-api-key-");
-            let explicit_is_iam = explicit_key.as_deref().is_some_and(|k| {
-                k.starts_with("AKIA")
-                    || k.starts_with("ASIA")
-                    || (!is_bearer_fmt(k) && env_secret_key.is_some())
-            });
+            let looks_like_iam_access_key_id = |k: &str| {
+                let k = k.trim();
+                k.len() >= 16
+                    && k.len() <= 128
+                    && (k.starts_with("AKIA")
+                        || k.starts_with("ASIA")
+                        || k.starts_with("AIDA")
+                        || k.starts_with("AROA")
+                        || k.starts_with("AIPA")
+                        || k.starts_with("ANPA")
+                        || k.starts_with("ANVA")
+                        || k.starts_with("APKA"))
+                    && k.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+            };
+            let explicit_is_iam = explicit_key.as_deref().is_some_and(looks_like_iam_access_key_id);
             let (bearer, sigv4_creds) = if let Some(ref key) = explicit_key {
                 if explicit_is_iam {
                     let Some(sk) = env_secret_key else {
@@ -1958,7 +1985,9 @@ impl LlmProvider for BedrockProvider {
                 } else {
                     (Some(key.clone()), None)
                 }
-            } else if let Some(b) = crate::http_safety::non_empty_env("AWS_BEARER_TOKEN_BEDROCK") {
+            } else if let Some(b) = crate::http_safety::non_empty_env("AWS_BEARER_TOKEN_BEDROCK")
+                .or_else(|| crate::http_safety::non_empty_env("BEDROCK_API_KEY"))
+            {
                 (Some(b), None)
             } else {
                 let ak = crate::http_safety::non_empty_env("AWS_ACCESS_KEY_ID");
@@ -1972,7 +2001,7 @@ impl LlmProvider for BedrockProvider {
                         let mut err_msg = AssistantMessage::empty_for_model(&model);
                         err_msg.stop_reason = StopReason::Error;
                         err_msg.error_message = Some(
-                            "AWS Bedrock credentials missing: set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY (or AWS_BEARER_TOKEN_BEDROCK)"
+                            "AWS Bedrock credentials missing: set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY (or AWS_BEARER_TOKEN_BEDROCK / BEDROCK_API_KEY)"
                                 .to_string(),
                         );
                         let _ = sender
@@ -2057,7 +2086,7 @@ impl LlmProvider for BedrockProvider {
                         .unwrap_or_default()
                         .as_secs();
                     let amz_date = format_iso8601_basic(now);
-                    match build_sigv4_headers_with_hash(SigV4HeaderParams {
+                    match build_sigv4_headers_with_hash(&SigV4HeaderParams {
                         url: &url,
                         region: &region,
                         access_key,
@@ -2104,7 +2133,7 @@ impl LlmProvider for BedrockProvider {
                                 .unwrap_or_default()
                                 .as_secs();
                             let amz_date = format_iso8601_basic(now);
-                            build_sigv4_headers_with_hash(SigV4HeaderParams {
+                            build_sigv4_headers_with_hash(&SigV4HeaderParams {
                                 url: &url,
                                 region: &region,
                                 access_key,
@@ -3102,7 +3131,7 @@ mod tests {
         }
         let final_msg = state.finish_into(&mut batch);
 
-        assert_eq!(final_msg.stop_reason, StopReason::Error);
+        assert_eq!(final_msg.stop_reason, StopReason::Refusal);
         // Bedrock inputTokens is already exclusive of cacheReadInputTokens.
         assert_eq!(final_msg.usage.input, 120);
         assert_eq!(final_msg.usage.output, 30);
@@ -4152,5 +4181,173 @@ mod tests {
             e,
             AssistantMessageEvent::TextEnd { content_index: 0, partial, .. } if partial.content.len() == 1
         )));
+    }
+
+    #[tokio::test]
+    async fn unit3_bedrock_api_key_iam_classification_refusal_pause_turn_and_thinking_map() {
+        static UNIT3_BEDROCK_ENV_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
+            std::sync::LazyLock::new(|| tokio::sync::Mutex::const_new(()));
+        struct EnvRestore(&'static str, Option<std::ffi::OsString>);
+        impl Drop for EnvRestore {
+            fn drop(&mut self) {
+                unsafe {
+                    match &self.1 {
+                        Some(v) => std::env::set_var(self.0, v),
+                        None => std::env::remove_var(self.0),
+                    }
+                }
+            }
+        }
+
+        // 1. BEDROCK_API_KEY env fallback & non-AKIA bearer token with ambient AWS_SECRET_ACCESS_KEY
+        let (addr_tx, addr_rx) = tokio::sync::oneshot::channel::<String>();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            for _ in 0..2 {
+                if let Ok((mut sock, _)) = listener.accept().await {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    if req.to_ascii_lowercase().contains("authorization: bearer gw-token-123") {
+                        // First check uses explicit non-ABSK bearer token
+                    }
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                        .await;
+                }
+            }
+        });
+        drop(addr_tx);
+        drop(addr_rx);
+
+        let mut model = Model {
+            id: "anthropic.claude-sonnet-4-5-v1:0".to_string(),
+            name: "Claude Sonnet 4.5".to_string(),
+            api: "bedrock-converse-stream".to_string(),
+            provider: "amazon-bedrock".to_string(),
+            base_url: format!("http://127.0.0.1:{port}"),
+            reasoning: true,
+            max_tokens: 8192,
+            ..Default::default()
+        };
+        let ctx = Context {
+            system_prompt: None,
+            messages: vec![Message::User(UserMessage {
+                content: UserContent::Text("hi".to_string()),
+                timestamp: 1,
+            })],
+            tools: None,
+        };
+
+        // Hold env lock across stream execution so the spawned task observes BEDROCK_API_KEY.
+        let (msg_explicit, msg_env) = {
+            let _lock = UNIT3_BEDROCK_ENV_LOCK.lock().await;
+            let prev_sk = std::env::var_os("AWS_SECRET_ACCESS_KEY");
+            let prev_br = std::env::var_os("AWS_BEARER_TOKEN_BEDROCK");
+            let prev_ak = std::env::var_os("AWS_ACCESS_KEY_ID");
+            let prev_bk = std::env::var_os("BEDROCK_API_KEY");
+            unsafe {
+                std::env::set_var("AWS_SECRET_ACCESS_KEY", "dummy-secret");
+                std::env::remove_var("AWS_BEARER_TOKEN_BEDROCK");
+                std::env::remove_var("AWS_ACCESS_KEY_ID");
+                std::env::set_var("BEDROCK_API_KEY", "bedrock-env-bearer");
+            }
+            let _g1 = EnvRestore("AWS_SECRET_ACCESS_KEY", prev_sk);
+            let _g2 = EnvRestore("AWS_BEARER_TOKEN_BEDROCK", prev_br);
+            let _g3 = EnvRestore("AWS_ACCESS_KEY_ID", prev_ak);
+            let _g4 = EnvRestore("BEDROCK_API_KEY", prev_bk);
+
+            let prov = BedrockProvider::new();
+            let mut s_explicit = prov.stream(
+                &model,
+                &ctx,
+                &StreamOptions {
+                    api_key: Some("gw-token-123".to_string()),
+                    ..Default::default()
+                },
+                tokio_util::sync::CancellationToken::new(),
+            );
+            let mut s_env = prov.stream(
+                &model,
+                &ctx,
+                &StreamOptions::default(),
+                tokio_util::sync::CancellationToken::new(),
+            );
+            (
+                s_explicit.collect_final_message().await.unwrap(),
+                s_env.collect_final_message().await.unwrap(),
+            )
+        };
+        assert!(
+            !msg_explicit
+                .error_message
+                .as_deref()
+                .unwrap_or("")
+                .contains("AWS_SECRET_ACCESS_KEY"),
+            "non-ABSK bearer key must not be misclassified as IAM SigV4: {:?}",
+            msg_explicit.error_message
+        );
+        let msg_env_msg = msg_env;
+        assert!(
+            !msg_env_msg
+                .error_message
+                .as_deref()
+                .unwrap_or("")
+                .contains("credentials missing"),
+            "BEDROCK_API_KEY must be accepted as env fallback: {:?}",
+            msg_env_msg.error_message
+        );
+        srv.abort();
+
+        // 2. guardrail_intervened / refusal -> Refusal, pause_turn -> PauseTurn
+        let mut st_ref = BedrockStreamState::new(&model);
+        let mut ev_ref = Vec::new();
+        st_ref.process_event_into(
+            &serde_json::json!({"messageStop":{"stopReason":"guardrail_intervened"}}),
+            &mut ev_ref,
+        );
+        assert_eq!(st_ref.finish_into(&mut ev_ref).stop_reason, StopReason::Refusal);
+
+        let mut st_pause = BedrockStreamState::new(&model);
+        let mut ev_pause = Vec::new();
+        st_pause.process_event_into(
+            &serde_json::json!({"messageStop":{"stopReason":"pause_turn"}}),
+            &mut ev_pause,
+        );
+        assert_eq!(st_pause.finish_into(&mut ev_pause).stop_reason, StopReason::PauseTurn);
+
+        // 3. Sonnet 5.5 is_off_mapped_to_null suppresses between_tools, and thinking_level_map remaps
+        let mut sonnet55 = model.clone();
+        sonnet55.id = "anthropic.claude-sonnet-5-5-v1:0".to_string();
+        sonnet55.thinking_level_map = Some(HashMap::from([("off".to_string(), None)]));
+        let req_off_null = build_bedrock_request(
+            &sonnet55,
+            &ctx,
+            &StreamOptions {
+                reasoning: Some(ThinkingLevel::Off),
+                ..Default::default()
+            },
+        );
+        assert!(
+            req_off_null.get("additionalModelRequestFields").is_none(),
+            "off=null must suppress between_tools: {req_off_null}"
+        );
+
+        model.thinking_level_map = Some(HashMap::from([("minimal".to_string(), Some("low".to_string()))]));
+        let req_mapped = build_bedrock_request(
+            &model,
+            &ctx,
+            &StreamOptions {
+                reasoning: Some(ThinkingLevel::Minimal),
+                max_tokens: Some(8192),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            req_mapped["additionalModelRequestFields"]["thinking"]["budget_tokens"],
+            2048
+        );
     }
 }

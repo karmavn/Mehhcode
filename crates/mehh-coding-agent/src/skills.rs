@@ -21,7 +21,7 @@ pub struct Skill {
 /// Returns a map of key-value pairs and the remaining body text.
 pub fn parse_frontmatter(content: &str) -> (HashMap<String, String>, &str) {
     let mut map = HashMap::new();
-    let clean = content.strip_prefix('\u{feff}').unwrap_or(content);
+    let clean = mehh_ai::strip_utf8_bom(content);
     let trimmed = clean.trim_start();
 
     if !trimmed.starts_with("---") {
@@ -88,7 +88,7 @@ pub(crate) fn read_bounded_utf8_file(path: &Path, max_bytes: usize) -> Option<St
         return None;
     }
     let text = String::from_utf8(buf).ok()?;
-    Some(text.strip_prefix('\u{feff}').unwrap_or(&text).to_string())
+    Some(mehh_ai::strip_utf8_bom(&text).to_string())
 }
 
 /// Returns true for symlinks and other reparse points (e.g. Windows junctions).
@@ -243,11 +243,6 @@ pub fn load_skills_with_trust(cwd: &Path, trusted: bool) -> Vec<Skill> {
     let mut result: Vec<Skill> = skill_map.into_values().collect();
     result.sort_by(|a, b| a.name.cmp(&b.name));
     result
-}
-
-/// Loads global skills only (untrusted default). Call `load_skills_with_trust` for trusted projects.
-pub fn load_skills(cwd: &Path) -> Vec<Skill> {
-    load_skills_with_trust(cwd, false)
 }
 
 pub(crate) fn escape_xml(s: &str) -> String {

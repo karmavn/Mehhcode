@@ -487,12 +487,6 @@ pub(crate) fn claude_version_for_model(model: &Model) -> Option<ClaudeVersion> {
     parse_claude_version(&model.id).or_else(|| parse_claude_version(&model.name))
 }
 
-/// Returns true for Claude 4.6+ models that support/require Adaptive Thinking (`output_config.effort`).
-pub fn is_claude_adaptive_model(model_id: &str) -> bool {
-    parse_claude_version(model_id)
-        .is_some_and(|v| v.major >= 5 || (v.major == 4 && v.minor.unwrap_or(0) >= 6))
-}
-
 pub(crate) fn bare_gemini_id(model_id: &str) -> String {
     let lower = model_id.trim().to_ascii_lowercase();
     lower.rsplit('/').next().unwrap_or(&lower).to_string()
@@ -1676,6 +1670,36 @@ pub async fn fetch_provider_models(
 }
 
 /// Fetches and enriches the live model list from a provider API endpoint, including validated custom headers.
+/// Returns true when `provider` (and optional `api_override`) uses a `/models`-style
+/// HTTP discovery endpoint rather than cloud-specific control planes (Bedrock, Vertex, Azure)
+/// or synthetic test providers (`faux`).
+pub fn provider_supports_live_models_api(provider: &str, api_override: Option<&str>) -> bool {
+    let p = provider.trim().to_ascii_lowercase();
+    if p.is_empty()
+        || matches!(
+            p.as_str(),
+            "faux" | "google-vertex" | "amazon-bedrock" | "bedrock"
+        )
+        || crate::azure_openai::is_azure_openai_provider(&p)
+    {
+        return false;
+    }
+    let api = api_override
+        .map(str::trim)
+        .filter(|a| !a.is_empty())
+        .map(str::to_ascii_lowercase);
+    !matches!(
+        api.as_deref(),
+        Some(
+            "faux"
+                | "google-vertex"
+                | "bedrock-converse-stream"
+                | "azure-openai-responses"
+                | "azure-openai"
+        )
+    )
+}
+
 pub async fn fetch_provider_models_with_headers(
     client: &reqwest::Client,
     provider: &str,
@@ -1711,15 +1735,40 @@ pub async fn fetch_provider_models_with_headers(
         .map(str::trim)
         .filter(|a| !a.is_empty())
         .or_else(|| find_provider_spec(&provider_norm).map(|s| s.api))
-        .or_else(|| (provider_norm == "google-vertex").then_some("google-vertex"))
+        .or_else(|| match provider_norm.as_str() {
+            "google-vertex" => Some("google-vertex"),
+            "amazon-bedrock" | "bedrock" => Some("bedrock-converse-stream"),
+            p if crate::azure_openai::is_azure_openai_provider(p) => Some("azure-openai-responses"),
+            _ => None,
+        })
         .unwrap_or("openai-completions")
         .to_ascii_lowercase();
 
-    if provider_norm == "google-vertex" || canonical_api == "google-vertex" {
-        return Err(
-            "Google Vertex AI does not support /v1/models live discovery; configure Vertex models in models.json or use the built-in catalog"
-                .to_string(),
-        );
+    match canonical_api.as_str() {
+        "google-vertex" => {
+            return Err(
+                "Google Vertex AI does not support /v1/models live discovery; configure Vertex models in models.json or use the built-in catalog"
+                    .to_string(),
+            );
+        }
+        "bedrock-converse-stream" => {
+            return Err(
+                "AWS Bedrock does not support /v1/models live discovery; configure Bedrock models in models.json or use the built-in catalog"
+                    .to_string(),
+            );
+        }
+        "azure-openai-responses" | "azure-openai" => {
+            return Err(
+                "Azure OpenAI does not support OpenAI /v1/models live discovery; configure deployment models in models.json or use the built-in catalog"
+                    .to_string(),
+            );
+        }
+        _ => {}
+    }
+    if !provider_supports_live_models_api(&provider_norm, Some(&canonical_api)) {
+        return Err(format!(
+            "Provider '{provider_norm}' does not support /v1/models live discovery"
+        ));
     }
 
     let mut raw_models: Vec<RawDiscoveredModel> = Vec::new();
@@ -2968,5 +3017,51 @@ mod tests {
             .expect("custom proxy claude-opus-4-6 must infer compat");
         assert_eq!(opus_compat.force_adaptive_thinking, Some(true));
         assert_eq!(opus_compat.supports_long_cache_retention, Some(true));
+    }
+
+    #[tokio::test]
+    async fn live_discovery_rejects_bedrock_azure_and_vertex_without_http_request() {
+        assert!(!provider_supports_live_models_api("google-vertex", None));
+        assert!(!provider_supports_live_models_api("amazon-bedrock", None));
+        assert!(!provider_supports_live_models_api("bedrock", None));
+        assert!(!provider_supports_live_models_api("azure-openai-responses", None));
+        assert!(!provider_supports_live_models_api("azure-openai", None));
+        assert!(!provider_supports_live_models_api("custom", Some("bedrock-converse-stream")));
+        assert!(!provider_supports_live_models_api("custom", Some("azure-openai-responses")));
+        assert!(provider_supports_live_models_api("openai", None));
+
+        // Bind a real listener and verify zero TCP connections are attempted.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_bg = hits.clone();
+        let srv = tokio::spawn(async move {
+            while let Ok((_s, _)) = listener.accept().await {
+                hits_bg.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+        let base_url = format!("http://{addr}/v1");
+        let client = reqwest::Client::new();
+        for (prov, api_ov) in [
+            ("amazon-bedrock", None),
+            ("azure-openai-responses", None),
+            ("google-vertex", None),
+            ("custom-gw", Some("bedrock-converse-stream")),
+            ("custom-gw", Some("azure-openai-responses")),
+        ] {
+            let err = fetch_provider_models_with_headers(
+                &client,
+                prov,
+                &base_url,
+                Some("AKIASECRETKEYEXAMPLE"),
+                api_ov,
+                None,
+            )
+            .await
+            .expect_err("non-/models cloud provider must fail before HTTP request");
+            assert!(err.contains("live discovery"), "{prov}: {err}");
+        }
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+        srv.abort();
     }
 }

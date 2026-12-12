@@ -245,7 +245,7 @@ impl SseParser {
     fn strip_initial_bom<'a>(&mut self, line: &'a str) -> &'a str {
         if self.at_stream_start {
             self.at_stream_start = false;
-            line.strip_prefix('\u{FEFF}').unwrap_or(line)
+            crate::strip_utf8_bom(line)
         } else {
             line
         }

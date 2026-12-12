@@ -46,9 +46,42 @@ fn strip_toml_comment(line: &str) -> &str {
     line
 }
 
+fn extract_quoted_value(s: &str) -> Option<&str> {
+    let trimmed = s.trim_start();
+    let quote = trimmed.as_bytes().first().copied()?;
+    if quote != b'"' && quote != b'\'' {
+        return None;
+    }
+    let rest = &trimmed[1..];
+    let end = rest.find(quote as char)?;
+    Some(&rest[..end])
+}
+
+fn extract_inline_package_name(rhs: &str) -> Option<&str> {
+    let bytes = rhs.as_bytes();
+    let mut search_from = 0usize;
+    while let Some(rel) = rhs[search_from..].find("package") {
+        let start = search_from + rel;
+        let left_ok = start == 0 || !is_ident_byte(bytes[start - 1]);
+        let after_kw = start + "package".len();
+        let right_ok = after_kw < bytes.len() && !is_ident_byte(bytes[after_kw]);
+        if left_ok && right_ok {
+            let after_ws = rhs[after_kw..].trim_start();
+            if let Some(after_eq) = after_ws.strip_prefix('=') {
+                if let Some(pkg) = extract_quoted_value(after_eq) {
+                    return Some(pkg);
+                }
+            }
+        }
+        search_from = start + 1;
+    }
+    None
+}
+
 fn parse_internal_deps(cargo_toml: &str) -> BTreeSet<String> {
     let mut deps = BTreeSet::new();
     let mut in_prod_deps = false;
+    let mut in_named_dep_section = false;
 
     for raw_line in cargo_toml.lines() {
         let line = strip_toml_comment(raw_line).trim();
@@ -58,20 +91,41 @@ fn parse_internal_deps(cargo_toml: &str) -> BTreeSet<String> {
 
         if line.starts_with('[') && line.ends_with(']') {
             in_prod_deps = line == "[dependencies]"
-                || (line.starts_with("[target.") && line.ends_with(".dependencies]"));
-            if let Some(rest) = line.strip_prefix("[dependencies.") {
+                || line == "[build-dependencies]"
+                || (line.starts_with("[target.")
+                    && (line.ends_with(".dependencies]") || line.ends_with(".build-dependencies]")));
+            in_named_dep_section = false;
+
+            let named_section = line
+                .strip_prefix("[dependencies.")
+                .or_else(|| line.strip_prefix("[build-dependencies."))
+                .or_else(|| {
+                    if line.starts_with("[target.") {
+                        line.split_once(".dependencies.")
+                            .or_else(|| line.split_once(".build-dependencies."))
+                            .map(|(_, rest)| rest)
+                    } else {
+                        None
+                    }
+                });
+            if let Some(rest) = named_section {
                 if let Some(name) = rest.strip_suffix(']') {
+                    in_named_dep_section = true;
                     let name = name.trim().trim_matches('"').trim_matches('\'');
                     if name.starts_with("mehh-") {
                         deps.insert(name.to_string());
                     }
                 }
-            } else if line.starts_with("[target.") {
-                if let Some((_, rest)) = line.split_once(".dependencies.") {
-                    if let Some(name) = rest.strip_suffix(']') {
-                        let name = name.trim().trim_matches('"').trim_matches('\'');
-                        if name.starts_with("mehh-") {
-                            deps.insert(name.to_string());
+            }
+            continue;
+        }
+
+        if in_named_dep_section {
+            if let Some((lhs, rhs)) = line.split_once('=') {
+                if lhs.trim() == "package" {
+                    if let Some(pkg) = extract_quoted_value(rhs) {
+                        if pkg.starts_with("mehh-") {
+                            deps.insert(pkg.to_string());
                         }
                     }
                 }
@@ -83,16 +137,70 @@ fn parse_internal_deps(cargo_toml: &str) -> BTreeSet<String> {
             continue;
         }
 
-        if let Some((lhs, _)) = line.split_once('=') {
+        if let Some((lhs, rhs)) = line.split_once('=') {
             let key = lhs.split('.').next().unwrap_or("").trim();
             let key = key.trim_matches('"').trim_matches('\'');
             if key.starts_with("mehh-") {
                 deps.insert(key.to_string());
+            } else if let Some(pkg) = extract_inline_package_name(rhs) {
+                if pkg.starts_with("mehh-") {
+                    deps.insert(pkg.to_string());
+                }
             }
         }
     }
 
     deps
+}
+
+fn parse_workspace_members(root_cargo_toml: &str) -> BTreeSet<String> {
+    let mut members = BTreeSet::new();
+    let mut in_workspace = false;
+    let mut in_members_array = false;
+
+    for raw_line in root_cargo_toml.lines() {
+        let line = strip_toml_comment(raw_line).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            in_workspace = line == "[workspace]";
+            in_members_array = false;
+            continue;
+        }
+        if !in_workspace {
+            continue;
+        }
+        let scan = if in_members_array {
+            line
+        } else if let Some((lhs, rhs)) = line.split_once('=') {
+            if lhs.trim() == "members" {
+                in_members_array = true;
+                rhs.trim()
+            } else {
+                continue;
+            }
+        } else {
+            continue;
+        };
+
+        let mut rest = scan;
+        while let Some(q1) = rest.find('"') {
+            rest = &rest[q1 + 1..];
+            let Some(q2) = rest.find('"') else {
+                break;
+            };
+            let entry = &rest[..q2];
+            let crate_name = entry.strip_prefix("crates/").unwrap_or(entry);
+            members.insert(crate_name.to_string());
+            rest = &rest[q2 + 1..];
+        }
+        if scan.contains(']') {
+            in_members_array = false;
+        }
+    }
+
+    members
 }
 
 fn has_lints_configured(cargo_toml: &str) -> bool {
@@ -152,6 +260,7 @@ fn extract_repo_paths_from_markdown(md: &str) -> Vec<String> {
             .unwrap_or(token);
         let is_repo_path = cleaned.starts_with("crates/")
             || cleaned.starts_with(".github/")
+            || cleaned.starts_with(".agents/")
             || matches!(
                 cleaned,
                 "Cargo.toml" | "clippy.toml" | "deny.toml" | "AGENTS.md"
@@ -222,11 +331,7 @@ fn collect_files_with_extensions(dir: &Path, exts: &[&str], out: &mut Vec<PathBu
     }
 }
 
-const ALLOWED_HTTP_CLIENT_CONSTRUCTOR_FILES: &[&str] = &[
-    "crates/mehh-ai/src/http_safety.rs",
-    "crates/mehh-ai/src/oauth.rs",
-    "crates/mehh-ai/src/retry.rs",
-];
+const ALLOWED_HTTP_CLIENT_CONSTRUCTOR_FILES: &[&str] = &["crates/mehh-ai/src/http_safety.rs"];
 
 const ALLOWED_RAW_KEYCODE_FILES: &[&str] = &[
     "crates/mehh-tui/src/keys.rs",
@@ -583,7 +688,8 @@ fn find_annotated_node_end(buf: &[u8], cursor: usize) -> usize {
         return n;
     }
 
-    // Bucket 3: struct fields, enum variants, and expression statements
+    // Bucket 3: brace-delimited macros (`thread_local! { ... }`), struct fields, enum variants, and statements
+    let mut entered_brace = false;
     let mut k = cursor;
     while k < n {
         match buf[k] {
@@ -593,9 +699,19 @@ fn find_annotated_node_end(buf: &[u8], cursor: usize) -> usize {
             b'[' => b += 1,
             b']' if p == 0 && b == 0 && c == 0 => return k,
             b']' => b -= 1,
-            b'{' => c += 1,
+            b'{' => {
+                if p == 0 && b == 0 && c == 0 {
+                    entered_brace = true;
+                }
+                c += 1;
+            }
             b'}' if p == 0 && b == 0 && c == 0 => return k,
-            b'}' => c -= 1,
+            b'}' => {
+                c -= 1;
+                if entered_brace && p == 0 && b == 0 && c == 0 {
+                    return k + 1;
+                }
+            }
             b',' | b';' if p == 0 && b == 0 && c == 0 => return k + 1,
             _ => {}
         }
@@ -704,12 +820,21 @@ fn find_unhardened_http_client_violations(rel_path: &str, raw_src: &str) -> Vec<
     }
 
     let prod_src = strip_non_code_and_cfg_test(raw_src);
+    let compact: String = prod_src.chars().filter(|c| !c.is_ascii_whitespace()).collect();
     let mut violations = Vec::new();
 
     if ALLOWED_HTTP_CLIENT_CONSTRUCTOR_FILES.contains(&norm_path.as_str()) {
-        if !prod_src.contains("redirect::Policy::none") || !prod_src.contains("SafeDnsResolver") {
+        if !compact.contains("redirect::Policy::none()")
+            || !compact.contains("SafeDnsResolver")
+            || !compact.contains(".no_proxy()")
+        {
             violations.push(format!(
-                "{norm_path}: centralized HTTP client builder must enforce both `redirect::Policy::none()` and `SafeDnsResolver`"
+                "{norm_path}: centralized HTTP client builder must enforce `redirect::Policy::none()`, `SafeDnsResolver`, and `.no_proxy()`"
+            ));
+        }
+        if compact.matches("reqwest::Client::builder(").count() > 1 {
+            violations.push(format!(
+                "{norm_path}: expected at most one `reqwest::Client::builder(` inside centralized HTTP safety module"
             ));
         }
         for (idx, line) in prod_src.lines().enumerate() {
@@ -721,18 +846,40 @@ fn find_unhardened_http_client_violations(rel_path: &str, raw_src: &str) -> Vec<
                     ));
                 }
             }
+            for forbidden_unqualified in [
+                "Client::new",
+                "Client::default",
+                "ClientBuilder::new",
+                "ClientBuilder::default",
+            ] {
+                if contains_token_bounded(line, forbidden_unqualified, true) {
+                    violations.push(format!(
+                        "{norm_path}:{} disallowed unhardened `{forbidden_unqualified}` in centralized HTTP module",
+                        idx + 1
+                    ));
+                }
+            }
         }
         return violations;
     }
 
+    const QUALIFIED_HTTP: &[&str] = &[
+        "reqwest::Client::new",
+        "reqwest::Client::builder",
+        "reqwest::Client::default",
+        "reqwest::ClientBuilder",
+        "reqwest::get",
+    ];
+    const UNQUALIFIED_HTTP: &[&str] = &[
+        "Client::new",
+        "Client::builder",
+        "Client::default",
+        "ClientBuilder::new",
+        "ClientBuilder::default",
+    ];
+
     for (idx, line) in prod_src.lines().enumerate() {
-        for qualified in [
-            "reqwest::Client::new",
-            "reqwest::Client::builder",
-            "reqwest::Client::default",
-            "reqwest::ClientBuilder",
-            "reqwest::get",
-        ] {
+        for qualified in QUALIFIED_HTTP {
             if contains_token_bounded(line, qualified, false) {
                 violations.push(format!(
                     "{norm_path}:{} disallowed `{qualified}` outside centralized HTTP safety constructors (use `mehh_ai::http_safety::build_safe_http_client` or `default_http_client`)",
@@ -740,17 +887,29 @@ fn find_unhardened_http_client_violations(rel_path: &str, raw_src: &str) -> Vec<
                 ));
             }
         }
-        for unqualified in [
-            "Client::new",
-            "Client::builder",
-            "Client::default",
-            "ClientBuilder::new",
-            "ClientBuilder::default",
-        ] {
+        for unqualified in UNQUALIFIED_HTTP {
             if contains_token_bounded(line, unqualified, true) {
                 violations.push(format!(
                     "{norm_path}:{} disallowed `{unqualified}` outside centralized HTTP safety constructors (use `mehh_ai::http_safety::build_safe_http_client` or `default_http_client`)",
                     idx + 1
+                ));
+            }
+        }
+    }
+
+    // Catch multiline calls (e.g., `reqwest::Client\n    ::builder()`).
+    if violations.is_empty() {
+        for qualified in QUALIFIED_HTTP {
+            if contains_token_bounded(&compact, qualified, false) {
+                violations.push(format!(
+                    "{norm_path}: disallowed multiline `{qualified}` outside centralized HTTP safety constructors (use `mehh_ai::http_safety::build_safe_http_client` or `default_http_client`)"
+                ));
+            }
+        }
+        for unqualified in UNQUALIFIED_HTTP {
+            if contains_token_bounded(&compact, unqualified, true) {
+                violations.push(format!(
+                    "{norm_path}: disallowed multiline `{unqualified}` outside centralized HTTP safety constructors (use `mehh_ai::http_safety::build_safe_http_client` or `default_http_client`)"
                 ));
             }
         }
@@ -807,8 +966,17 @@ fn has_multiline_cargo_run_block(workflow_yml: &str) -> bool {
             if indent <= base_indent {
                 break;
             }
-            if body_line.trim_start().starts_with("cargo ") {
-                return true;
+            let bytes = body_line.as_bytes();
+            let mut from = 0usize;
+            while let Some(rel) = body_line[from..].find("cargo") {
+                let start = from + rel;
+                let end = start + "cargo".len();
+                let left_ok = start == 0 || !is_ident_byte(bytes[start - 1]);
+                let right_ok = end < bytes.len() && matches!(bytes[end], b' ' | b'\t');
+                if left_ok && right_ok {
+                    return true;
+                }
+                from = start + 1;
             }
         }
     }
@@ -840,17 +1008,18 @@ fn find_unsafe_violations(rel_path: &str, raw_src: &str) -> Vec<String> {
             ));
             continue;
         }
-        if is_sandbox {
-            let start = idx.saturating_sub(3);
-            let has_safety = raw_lines[start..=idx.min(raw_lines.len().saturating_sub(1))]
-                .iter()
-                .any(|l| l.contains("SAFETY:"));
-            if !has_safety {
-                violations.push(format!(
-                    "{norm_path}:{} production `unsafe` in mehh-sandbox must have a `// SAFETY:` comment",
-                    idx + 1
-                ));
-            }
+        let start = idx.saturating_sub(3);
+        let has_safety = raw_lines[start..=idx.min(raw_lines.len().saturating_sub(1))]
+            .iter()
+            .any(|l| {
+                let trimmed = l.trim_start();
+                trimmed.starts_with("//") && trimmed.contains("SAFETY:")
+            });
+        if !has_safety {
+            violations.push(format!(
+                "{norm_path}:{} production `unsafe` in allowed FFI code must have a `// SAFETY:` comment",
+                idx + 1
+            ));
         }
     }
     violations
@@ -860,9 +1029,6 @@ const ALLOWED_STDOUT_PRINT_FILES: &[&str] = &[
     "crates/mehh-sandbox/src/bridge.rs",
     "crates/mehh-coding-agent/src/modes.rs",
     "crates/mehh-coding-agent/src/trust.rs",
-    "crates/mehh-coding-agent/src/session/storage.rs",
-    "crates/mehh-coding-agent/src/tool_inspection.rs",
-    "crates/mehh-coding-agent/src/interactive/commands/auth.rs",
 ];
 
 fn find_stdout_print_violations(rel_path: &str, raw_src: &str) -> Vec<String> {
@@ -876,15 +1042,26 @@ fn find_stdout_print_violations(rel_path: &str, raw_src: &str) -> Vec<String> {
     let prod_src = strip_non_code_and_cfg_test(raw_src);
     let mut violations = Vec::new();
     for (idx, line) in prod_src.lines().enumerate() {
-        for mac in ["println!", "eprintln!", "print!", "eprint!"] {
-            if let Some(pos) = line.find(mac) {
-                let left_ok = pos == 0 || !is_ident_byte(line.as_bytes()[pos - 1]);
+        let bytes = line.as_bytes();
+        for stem in ["println", "eprintln", "print", "eprint"] {
+            let mut from = 0usize;
+            while let Some(rel) = line[from..].find(stem) {
+                let start = from + rel;
+                let left_ok = start == 0 || !is_ident_byte(bytes[start - 1]);
                 if left_ok {
-                    violations.push(format!(
-                        "{norm_path}:{} disallowed `{mac}` in TUI-reachable/core production code",
-                        idx + 1
-                    ));
+                    let mut after = start + stem.len();
+                    while after < bytes.len() && matches!(bytes[after], b' ' | b'\t') {
+                        after += 1;
+                    }
+                    if after < bytes.len() && bytes[after] == b'!' {
+                        violations.push(format!(
+                            "{norm_path}:{} disallowed `{stem}!` in TUI-reachable/core production code",
+                            idx + 1
+                        ));
+                        break;
+                    }
                 }
+                from = start + stem.len();
             }
         }
     }
@@ -892,22 +1069,7 @@ fn find_stdout_print_violations(rel_path: &str, raw_src: &str) -> Vec<String> {
 }
 
 const ALLOWED_MANUAL_BOM_STRIP_FILES: &[&str] = &[
-    "crates/mehh-ai/src/sse.rs",
-    "crates/mehh-cli/src/lib.rs",
-    "crates/mehh-coding-agent/src/auth.rs",
-    "crates/mehh-coding-agent/src/file_args.rs",
-    "crates/mehh-coding-agent/src/models_config.rs",
-    "crates/mehh-coding-agent/src/permissions.rs",
-    "crates/mehh-coding-agent/src/session/storage.rs",
-    "crates/mehh-coding-agent/src/settings.rs",
-    "crates/mehh-coding-agent/src/skills.rs",
-    "crates/mehh-coding-agent/src/todo.rs",
-    "crates/mehh-coding-agent/src/trust.rs",
-    "crates/mehh-mcp/src/config.rs",
-    "crates/mehh-mcp/src/oauth.rs",
-    "crates/mehh-tools/src/apply_patch/parser.rs",
-    "crates/mehh-tools/src/core/text.rs",
-    "crates/mehh-tools/src/read.rs",
+    "crates/mehh-ai/src/unicode.rs",
     "crates/mehh-tui/src/theme.rs",
 ];
 
@@ -928,7 +1090,7 @@ fn find_duplicate_bom_strip_violations(rel_path: &str, raw_src: &str) -> Vec<Str
         let has_strip_call = raw_line.contains("strip_prefix") || raw_line.contains("trim_start_matches");
         if has_bom_literal && has_strip_call {
             violations.push(format!(
-                "{norm_path}:{} manual UTF-8 BOM stripping outside allowlist (reuse `mehh_tools::core::text::split_bom`)",
+                "{norm_path}:{} manual UTF-8 BOM stripping outside allowlist (reuse `mehh_ai::strip_utf8_bom` or `mehh_ai::split_utf8_bom`)",
                 idx + 1
             ));
         }
@@ -947,6 +1109,8 @@ fn find_lint_silencing_violations(rel_path: &str, raw_src: &str) -> Vec<String> 
     const FORBIDDEN_LINTS: &[&str] = &[
         "warnings",
         "clippy::all",
+        "clippy::restriction",
+        "clippy::suspicious",
         "clippy::unwrap_used",
         "clippy::panic",
         "clippy::dbg_macro",
@@ -1038,9 +1202,14 @@ fn collect_crate_production_rs_files(root: &Path) -> Vec<(String, PathBuf)> {
     let crates_dir = root.join("crates");
     for entry in fs::read_dir(&crates_dir).expect("crates/ directory must exist") {
         let entry = entry.expect("crate dir entry must be readable");
-        let src_dir = entry.path().join("src");
+        let crate_path = entry.path();
+        let src_dir = crate_path.join("src");
         if src_dir.is_dir() {
             collect_files_with_extensions(&src_dir, &["rs"], &mut rs_files);
+        }
+        let build_rs = crate_path.join("build.rs");
+        if build_rs.is_file() {
+            rs_files.push(build_rs);
         }
     }
     let mut out: Vec<(String, PathBuf)> = rs_files
@@ -1097,11 +1266,39 @@ fn crate_dependency_layers_are_strictly_bounded() {
 
     let expected_crates: BTreeSet<String> = allowed.keys().map(|s| (*s).to_string()).collect();
     assert_eq!(discovered, expected_crates, "workspace crates mismatch");
+
+    let root_cargo = fs::read_to_string(root.join("Cargo.toml"))
+        .expect("root Cargo.toml must exist");
+    let workspace_members = parse_workspace_members(&root_cargo);
+    assert_eq!(
+        workspace_members, discovered,
+        "root Cargo.toml [workspace] members must match crates/"
+    );
 }
 
 #[test]
 fn all_workspace_crates_enable_guardrail_lints() {
     let root = workspace_root();
+    let root_cargo = fs::read_to_string(root.join("Cargo.toml"))
+        .expect("root Cargo.toml must exist");
+    for required_deny in [
+        "dbg_macro",
+        "todo",
+        "unimplemented",
+        "await_holding_lock",
+    ] {
+        let has_deny = root_cargo.lines().any(|raw| {
+            let line = strip_toml_comment(raw).trim();
+            line.split_once('=').is_some_and(|(lhs, rhs)| {
+                lhs.trim() == required_deny && rhs.trim().trim_matches('"') == "deny"
+            })
+        });
+        assert!(
+            has_deny,
+            "root Cargo.toml [workspace.lints.clippy] must deny `{required_deny}`"
+        );
+    }
+
     let crates_dir = root.join("crates");
 
     for entry in fs::read_dir(&crates_dir).expect("crates/ directory must exist") {
@@ -1127,6 +1324,7 @@ fn workspace_source_files_have_no_utf8_bom() {
     let mut files = Vec::new();
     for rel in [
         "Cargo.toml",
+        "Cargo.lock",
         "clippy.toml",
         "deny.toml",
         "AGENTS.md",
@@ -1233,6 +1431,14 @@ fn assert_workflow_enforces_guard(workflow_rel_path: &str, workflow_yml: &str, r
         "{workflow_rel_path} workspace unwrap/panic guard must be a single-line step denying unwrap_used/panic with --workspace --no-deps --lib --bins: {guard_line}"
     );
     assert!(
+        workflow_yml.contains("cargo test --locked --workspace"),
+        "{workflow_rel_path} must run `cargo test --locked --workspace`"
+    );
+    assert!(
+        workflow_yml.contains("cargo clippy --locked --workspace --all-targets -- -D warnings"),
+        "{workflow_rel_path} must run `cargo clippy --locked --workspace --all-targets -- -D warnings`"
+    );
+    assert!(
         !has_multiline_cargo_run_block(workflow_yml),
         "{workflow_rel_path} must not run cargo commands inside multi-line `run: |` blocks (Windows pwsh masks earlier failures)"
     );
@@ -1252,6 +1458,12 @@ fn ci_enforces_production_unwrap_and_panic_guard() {
 #[test]
 fn production_bom_stripping_uses_shared_helper() {
     let root = workspace_root();
+    for allowed in ALLOWED_MANUAL_BOM_STRIP_FILES {
+        assert!(
+            root.join(allowed).is_file(),
+            "allowlisted BOM module does not exist: {allowed}"
+        );
+    }
     let mut violations = Vec::new();
     for (rel, abs) in collect_crate_production_rs_files(&root) {
         let src = fs::read_to_string(&abs)
@@ -1314,6 +1526,12 @@ fn production_raw_keycode_checks_stay_inside_tui_input_boundary() {
 #[test]
 fn production_unsafe_is_confined_to_sandbox_with_safety_comments() {
     let root = workspace_root();
+    for allowed in ALLOWED_UNSAFE_FFI_FILES {
+        assert!(
+            root.join(allowed).is_file(),
+            "allowlisted FFI module does not exist: {allowed}"
+        );
+    }
     let mut violations = Vec::new();
     for (rel, abs) in collect_crate_production_rs_files(&root) {
         let src = fs::read_to_string(&abs)
@@ -1330,6 +1548,12 @@ fn production_unsafe_is_confined_to_sandbox_with_safety_comments() {
 #[test]
 fn production_tui_and_core_crates_avoid_stdout_and_stderr_prints() {
     let root = workspace_root();
+    for allowed in ALLOWED_STDOUT_PRINT_FILES {
+        assert!(
+            root.join(allowed).is_file(),
+            "allowlisted stdout module does not exist: {allowed}"
+        );
+    }
     let mut violations = Vec::new();
     for (rel, abs) in collect_crate_production_rs_files(&root) {
         let src = fs::read_to_string(&abs)
@@ -1340,6 +1564,43 @@ fn production_tui_and_core_crates_avoid_stdout_and_stderr_prints() {
         violations.is_empty(),
         "Stdout/stderr prints detected in TUI-reachable/core production code:\n{}",
         violations.join("\n")
+    );
+}
+
+#[test]
+fn pure_test_module_files_are_gated_by_cfg_test() {
+    let root = workspace_root();
+    let mut ungated = Vec::new();
+    for (rel, abs) in collect_crate_production_rs_files(&root) {
+        if !rel.ends_with("/tests.rs") {
+            continue;
+        }
+        let Some(parent_dir) = abs.parent() else {
+            continue;
+        };
+        let parent_mod = ["mod.rs", "lib.rs"]
+            .into_iter()
+            .map(|name| parent_dir.join(name))
+            .find(|p| p.is_file());
+        let Some(parent_path) = parent_mod else {
+            ungated.push(format!("{rel}: missing parent mod.rs or lib.rs"));
+            continue;
+        };
+        let parent_src = fs::read_to_string(&parent_path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", parent_path.display()));
+        let stripped = strip_non_code_and_cfg_test(&parent_src);
+        let compact: String = stripped.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+        if compact.contains("modtests;") {
+            ungated.push(format!(
+                "{rel}: parent `{}` declares `mod tests;` without `#[cfg(test)]`",
+                parent_path.display()
+            ));
+        }
+    }
+    assert!(
+        ungated.is_empty(),
+        "Pure test module files must be declared behind `#[cfg(test)]`:\n{}",
+        ungated.join("\n")
     );
 }
 
@@ -1645,7 +1906,122 @@ fn helper_enforces_new_workspace_guardrails() {
         1
     );
     assert!(
-        find_duplicate_bom_strip_violations("crates/mehh-tools/src/core/text.rs", dup_bom)
-            .is_empty()
+        find_duplicate_bom_strip_violations("crates/mehh-ai/src/unicode.rs", dup_bom).is_empty()
     );
+}
+
+#[test]
+fn guardrails_block_bypasses_found_in_area1_audit() {
+    // 1. #[cfg(test)] brace-delimited macro must NOT blind remaining production code.
+    let cfg_macro_followed_by_prod = r#"
+#[cfg(test)]
+thread_local! {
+    static TEST_ONLY: usize = 0;
+}
+
+pub fn prod_after_macro() {
+    unsafe { std::ptr::null::<u8>().read(); }
+}
+"#;
+    assert_eq!(
+        find_unsafe_violations("crates/mehh-tools/src/foo.rs", cfg_macro_followed_by_prod).len(),
+        1,
+        "brace macro under #[cfg(test)] must stop stripping at closing brace"
+    );
+
+    // 2. Non-sandbox FFI allowlist file must still have `// SAFETY:` comments, not bare string literals.
+    let undocumented_ffi = "pub fn f() { unsafe { std::ptr::null::<u8>().read(); } }";
+    assert_eq!(
+        find_unsafe_violations("crates/mehh-coding-agent/src/settings.rs", undocumented_ffi).len(),
+        1
+    );
+    let fake_safety_string = "const S: &str = \"SAFETY: ignored\";\npub fn f() { unsafe { } }";
+    assert_eq!(
+        find_unsafe_violations("crates/mehh-coding-agent/src/settings.rs", fake_safety_string).len(),
+        1
+    );
+
+    // 3. Multiline HTTP client calls and secondary builders inside http_safety.rs must be caught.
+    let multiline_client = "pub fn f() {\n    let _ = reqwest::Client\n        ::builder().build();\n}";
+    assert_eq!(
+        find_unhardened_http_client_violations("crates/mehh-tools/src/foo.rs", multiline_client).len(),
+        1
+    );
+    let two_builders = r#"
+pub fn a() {
+    let _ = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .dns_resolver(Arc::new(SafeDnsResolver::new(DnsPolicy::PublicOnly)))
+        .no_proxy();
+}
+pub fn b() {
+    let _ = reqwest::Client::builder().build();
+}
+"#;
+    assert_eq!(
+        find_unhardened_http_client_violations("crates/mehh-ai/src/http_safety.rs", two_builders).len(),
+        1
+    );
+
+    // 4. Lint group suppressions (`clippy::restriction`, `clippy::suspicious`) must be blocked.
+    assert_eq!(
+        find_lint_silencing_violations(
+            "crates/mehh-ai/src/x.rs",
+            "#[allow(clippy::restriction)]\npub fn f() {}"
+        )
+        .len(),
+        1
+    );
+    assert_eq!(
+        find_lint_silencing_violations(
+            "crates/mehh-ai/src/x.rs",
+            "#[allow(clippy::suspicious)]\npub fn f() {}"
+        )
+        .len(),
+        1
+    );
+
+    // 5. Same-line stdout macro after helper macro and whitespace before `!` must be caught.
+    assert_eq!(
+        find_stdout_print_violations(
+            "crates/mehh-tools/src/foo.rs",
+            "pub fn f() { my_println!(); println!(\"leak\"); }"
+        )
+        .len(),
+        1
+    );
+    assert_eq!(
+        find_stdout_print_violations("crates/mehh-tools/src/foo.rs", "pub fn f() { println !(\"x\"); }")
+            .len(),
+        1
+    );
+
+    // 6. Renamed package dependencies and build-dependencies must be caught in layer parsing.
+    let renamed_manifest = r#"
+[package]
+name = "mehh-tools"
+
+[dependencies]
+alias = { package = "mehh-tui", version = "0.1.0" }
+
+[build-dependencies]
+mehh-coding-agent = { workspace = true }
+
+[dependencies.other_alias]
+package = "mehh-cli"
+path = "../mehh-cli"
+"#;
+    assert_eq!(
+        parse_internal_deps(renamed_manifest),
+        BTreeSet::from([
+            "mehh-tui".to_string(),
+            "mehh-coding-agent".to_string(),
+            "mehh-cli".to_string(),
+        ])
+    );
+
+    // 7. Multiline `run: |` cargo invocations with env prefixes must still be rejected.
+    assert!(has_multiline_cargo_run_block(
+        "      - run: |\n          RUSTFLAGS=-Dwarnings cargo test\n"
+    ));
 }

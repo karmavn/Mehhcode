@@ -263,7 +263,7 @@ impl SandboxNetworkProxy {
     ) -> Result<Self, SandboxError> {
         #[cfg(target_os = "linux")]
         {
-            let has_bwrap = crate::backend::bwrap::find_in_path("bwrap").is_some();
+            let has_bwrap = crate::backend::bwrap::find_usable_bwrap().is_ok();
             let has_bridge = crate::bridge::resolved_bridge_exe().is_some();
             match select_allowlist_proxy_transport_for_os(cfg, true, has_bwrap, has_bridge) {
                 AllowlistProxyTransport::LinuxUdsBridge => {
@@ -358,6 +358,22 @@ impl SandboxNetworkProxy {
         };
         let pid = std::process::id();
         let temp_root = std::env::temp_dir();
+        let guard_state = Arc::new(std::sync::Mutex::new((false, None::<PathBuf>)));
+        struct DirGuard(Arc<std::sync::Mutex<(bool, Option<PathBuf>)>>);
+        impl Drop for DirGuard {
+            fn drop(&mut self) {
+                let dir_to_remove = {
+                    let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.0 = true;
+                    guard.1.take()
+                };
+                if let Some(dir) = dir_to_remove {
+                    let _ = std::fs::remove_dir_all(&dir);
+                }
+            }
+        }
+        let dir_guard = DirGuard(guard_state.clone());
+        let state_for_blocking = guard_state.clone();
         let dir = tokio::task::spawn_blocking(move || -> Result<(PathBuf, PathBuf), SandboxError> {
             let roots = if temp_root != Path::new("/tmp") {
                 vec![temp_root, PathBuf::from("/tmp")]
@@ -386,7 +402,25 @@ impl SandboxNetworkProxy {
                     ));
                 }
                 match std::fs::DirBuilder::new().mode(0o700).create(&candidate) {
-                    Ok(()) => return Ok((candidate, sock)),
+                    Ok(()) => {
+                        let cancelled = {
+                            let mut guard =
+                                state_for_blocking.lock().unwrap_or_else(|e| e.into_inner());
+                            if guard.0 {
+                                true
+                            } else {
+                                guard.1 = Some(candidate.clone());
+                                false
+                            }
+                        };
+                        if cancelled {
+                            let _ = std::fs::remove_dir_all(&candidate);
+                            return Err(SandboxError::proxy_failed(
+                                "proxy dir setup cancelled",
+                            ));
+                        }
+                        return Ok((candidate, sock));
+                    }
                     Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                     Err(e) => {
                         return Err(SandboxError::proxy_failed(format!(
@@ -402,13 +436,23 @@ impl SandboxNetworkProxy {
         .await
         .map_err(|e| SandboxError::proxy_failed(format!("proxy dir setup task failed: {e}")))??;
         let (dir, socket_path) = dir;
-        match Self::start_unix_with_owned_dir(policy, socket_path, Some(dir.clone())).await {
-            Ok(proxy) => Ok(proxy),
+        match Self::start_unix_with_owned_dir(policy, socket_path, Some(dir)).await {
+            Ok(proxy) => {
+                let mut guard = dir_guard.0.lock().unwrap_or_else(|e| e.into_inner());
+                guard.1 = None;
+                Ok(proxy)
+            }
             Err(err) => {
-                let _ = tokio::task::spawn_blocking(move || {
-                    let _ = std::fs::remove_dir_all(&dir);
-                })
-                .await;
+                let dir_to_remove = {
+                    let mut guard = dir_guard.0.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.1.take()
+                };
+                if let Some(dir) = dir_to_remove {
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ = std::fs::remove_dir_all(&dir);
+                    })
+                    .await;
+                }
                 Err(err)
             }
         }

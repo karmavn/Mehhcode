@@ -234,18 +234,22 @@ impl AgentTool for WebFetchTool {
             },
         };
 
-        let url = normalize_and_validate_http_url(raw_url)?;
-        if let Some(ref sb) = self.sandbox_config {
-            let explicit_off = self
+        let sandbox_ctx = SandboxCheckCtx {
+            sandbox_config: self.sandbox_config.as_ref(),
+            explicit_network_off: self
                 .sandbox_explicit_network_off
                 .as_ref()
-                .is_some_and(|f| f.load(std::sync::atomic::Ordering::Acquire));
-            super::check_sandbox_network_for_url(sb, explicit_off, Some(&url))?;
+                .is_some_and(|f| f.load(std::sync::atomic::Ordering::Acquire)),
+        };
+        let url = normalize_and_validate_http_url(raw_url)?;
+        if let Some(sb) = sandbox_ctx.sandbox_config {
+            super::check_sandbox_network_for_url(sb, sandbox_ctx.explicit_network_off, Some(&url))?;
         }
         let deadline = Instant::now() + Duration::from_secs(timeout_secs);
 
         let (source, content_type, content) = match run_stage1_local(
             runtime,
+            &sandbox_ctx,
             &url,
             format,
             deadline,
@@ -263,6 +267,7 @@ impl AgentTool for WebFetchTool {
                 if remote_extract_allowed && can_use_remote_fallback(runtime, &url, format) {
                     match run_stage2_extract(
                         runtime,
+                        &sandbox_ctx,
                         &url,
                         format,
                         deadline,
@@ -296,6 +301,7 @@ impl AgentTool for WebFetchTool {
                 if remote_extract_allowed && can_use_remote_fallback(runtime, &url, format) {
                     match run_stage2_extract(
                         runtime,
+                        &sandbox_ctx,
                         &url,
                         format,
                         deadline,
@@ -366,10 +372,28 @@ fn can_use_remote_fallback(runtime: &WebRuntime, url: &Url, format: FetchFormat)
     is_hop_remote_extract_eligible(runtime, url)
 }
 
-async fn check_local_hop_policy(runtime: &WebRuntime, target: &Url) -> Result<(), String> {
+#[derive(Clone, Copy, Default)]
+struct SandboxCheckCtx<'a> {
+    sandbox_config: Option<&'a crate::SharedSandboxConfig>,
+    explicit_network_off: bool,
+}
+
+async fn check_local_hop_policy(
+    runtime: &WebRuntime,
+    sandbox_ctx: &SandboxCheckCtx<'_>,
+    target: &Url,
+    is_redirect: bool,
+) -> Result<(), String> {
     check_url_host_policy(runtime.config.local_dns_policy(), target)?;
+    if let Some(sb) = sandbox_ctx.sandbox_config {
+        super::check_sandbox_network_for_url(sb, sandbox_ctx.explicit_network_off, Some(target))?;
+    }
     if let Some(ref checker) = runtime.config.url_policy_checker {
-        checker.check_url(target.as_str()).await?;
+        if is_redirect {
+            checker.check_redirect_url(target.as_str()).await?;
+        } else {
+            checker.check_url(target.as_str()).await?;
+        }
     }
     Ok(())
 }
@@ -379,17 +403,25 @@ enum RedirectError {
     Transient(String),
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn execute_with_manual_redirects(
     runtime: &WebRuntime,
+    sandbox_ctx: &SandboxCheckCtx<'_>,
     start_url: &Url,
     format: FetchFormat,
     user_agent: &str,
     deadline: Instant,
     cancel: &CancellationToken,
+    initial_is_redirect: bool,
+    skip_initial_policy_check: bool,
 ) -> Result<(Url, reqwest::Response, bool), RedirectError> {
     let mut current = start_url.clone();
-    if let Err(err) = check_local_hop_policy(runtime, &current).await {
-        return Err(RedirectError::Terminal(Stage1Outcome::TerminalError(err)));
+    if !skip_initial_policy_check {
+        if let Err(err) =
+            check_local_hop_policy(runtime, sandbox_ctx, &current, initial_is_redirect).await
+        {
+            return Err(RedirectError::Terminal(Stage1Outcome::TerminalError(err)));
+        }
     }
     let mut remote_extract_allowed = is_hop_remote_extract_eligible(runtime, &current);
 
@@ -457,7 +489,7 @@ async fn execute_with_manual_redirects(
             })?;
             let next = normalize_and_validate_http_url(joined.as_str())
                 .map_err(|e| RedirectError::Terminal(Stage1Outcome::TerminalError(e)))?;
-            if let Err(err) = check_local_hop_policy(runtime, &next).await {
+            if let Err(err) = check_local_hop_policy(runtime, sandbox_ctx, &next, true).await {
                 return Err(RedirectError::Terminal(Stage1Outcome::TerminalError(err)));
             }
             remote_extract_allowed &= is_hop_remote_extract_eligible(runtime, &next);
@@ -475,6 +507,7 @@ async fn execute_with_manual_redirects(
 
 async fn run_stage1_local(
     runtime: &WebRuntime,
+    sandbox_ctx: &SandboxCheckCtx<'_>,
     url: &Url,
     format: FetchFormat,
     deadline: Instant,
@@ -483,11 +516,14 @@ async fn run_stage1_local(
     let (mut final_url, mut response, mut remote_extract_allowed) =
         match execute_with_manual_redirects(
             runtime,
+            sandbox_ctx,
             url,
             format,
             DEFAULT_BROWSER_UA,
             deadline,
             cancel,
+            false,
+            false,
         )
         .await
         {
@@ -505,13 +541,17 @@ async fn run_stage1_local(
             .is_some_and(|v| v.trim().eq_ignore_ascii_case("challenge"));
 
     if is_cf_challenge {
+        let same_url = final_url == *url;
         match execute_with_manual_redirects(
             runtime,
+            sandbox_ctx,
             &final_url,
             format,
             "mehh-code",
             deadline,
             cancel,
+            !same_url,
+            same_url,
         )
         .await
         {
@@ -594,6 +634,18 @@ async fn run_stage1_local(
         || (mime.is_empty() && looks_like_html_document(&raw_text));
 
     if !is_html || format == FetchFormat::Html {
+        if format == FetchFormat::Text && matches!(mime.as_str(), "text/markdown" | "text/x-markdown") {
+            let stripped = tokio::task::spawn_blocking(move || strip_markdown_to_text(&raw_text))
+                .await
+                .map_err(|e| format!("Markdown conversion task failed: {e}"));
+            return match stripped {
+                Ok(body) => Stage1Outcome::Ready {
+                    content_type: "text/plain".to_string(),
+                    body,
+                },
+                Err(msg) => Stage1Outcome::TerminalError(msg),
+            };
+        }
         return Stage1Outcome::Ready {
             content_type,
             body: raw_text,
@@ -619,10 +671,10 @@ async fn run_stage1_local(
         }
     };
 
-    let effective_content_type = if format == FetchFormat::Text {
-        "text/plain".to_string()
-    } else {
-        content_type
+    let effective_content_type = match format {
+        FetchFormat::Text => "text/plain".to_string(),
+        FetchFormat::Markdown => "text/markdown".to_string(),
+        FetchFormat::Html => content_type,
     };
     if is_empty_spa {
         return Stage1Outcome::EmptySpaShell {
@@ -640,6 +692,7 @@ async fn run_stage1_local(
 
 async fn run_stage2_extract(
     runtime: &WebRuntime,
+    sandbox_ctx: &SandboxCheckCtx<'_>,
     url: &Url,
     format: FetchFormat,
     deadline: Instant,
@@ -682,16 +735,31 @@ async fn run_stage2_extract(
             .map_err(|e| Stage2Error::PolicyBlocked(format!("Invalid post-redirect URL from extractor: {e}")))?;
         check_url_host_policy(DnsPolicy::PublicOnly, &parsed_final)
             .map_err(Stage2Error::PolicyBlocked)?;
-        if let Some(ref checker) = runtime.config.url_policy_checker {
-            checker
-                .check_url(parsed_final.as_str())
-                .await
-                .map_err(Stage2Error::PolicyBlocked)?;
+        if let Some(sb) = sandbox_ctx.sandbox_config {
+            super::check_sandbox_network_for_url(
+                sb,
+                sandbox_ctx.explicit_network_off,
+                Some(&parsed_final),
+            )
+            .map_err(Stage2Error::PolicyBlocked)?;
+        }
+        if parsed_final.as_str() != url.as_str() {
+            if let Some(ref checker) = runtime.config.url_policy_checker {
+                checker
+                    .check_redirect_url(parsed_final.as_str())
+                    .await
+                    .map_err(Stage2Error::PolicyBlocked)?;
+            }
         }
     }
 
     let body = match format {
-        FetchFormat::Text => strip_markdown_to_text(&extracted.page.content),
+        FetchFormat::Text => {
+            let md = extracted.page.content;
+            tokio::task::spawn_blocking(move || strip_markdown_to_text(&md))
+                .await
+                .map_err(|e| Stage2Error::Failed(format!("Markdown stripping task failed: {e}")))?
+        }
         FetchFormat::Markdown | FetchFormat::Html => extracted.page.content,
     };
     Ok((extracted.provider.as_str().to_string(), body))
@@ -952,7 +1020,16 @@ mod tests {
             .unwrap()
             .join("//127.0.0.1:9/admin")
             .unwrap();
-        assert!(check_local_hop_policy(&public_rt, &joined_loopback).await.is_err());
+        assert!(
+            check_local_hop_policy(
+                &public_rt,
+                &SandboxCheckCtx::default(),
+                &joined_loopback,
+                true
+            )
+            .await
+            .is_err()
+        );
 
         // 3. Policy checker blocks redirect hop without invoking Stage 2
         let (addr3, _) = spawn_one_shot_server(vec![http_resp(
@@ -1342,5 +1419,47 @@ mod tests {
             _ => panic!(),
         };
         assert!(txt.contains("Extracted ok"), "got: {txt}");
+    }
+
+    #[tokio::test]
+    async fn direct_with_sandbox_config_blocks_3xx_redirect_to_denied_domain() {
+        let (addr_dest, _) = spawn_one_shot_server(vec![http_resp(
+            "200 OK",
+            "Content-Type: text/plain\r\n",
+            b"secret",
+        )])
+        .await;
+        let loc_hdr = format!("Location: http://evil.test:{}/secret\r\n", addr_dest.port());
+        let (addr_src, _) = spawn_one_shot_server(vec![http_resp(
+            "302 Found",
+            &loc_hdr,
+            b"",
+        )])
+        .await;
+
+        let sb = mehh_sandbox::SandboxConfig {
+            policy: mehh_sandbox::SandboxPolicy::WorkspaceWrite,
+            network: mehh_sandbox::NetworkMode::Full,
+            denied_domains: vec!["evil.test".to_string()],
+            ..Default::default()
+        };
+        let sb_shared = Arc::new(std::sync::RwLock::new(sb));
+
+        let tool = WebFetchTool::from_runtime(Arc::new(WebRuntime::for_tests(WebConfig {
+            allow_private_urls: true,
+            ..Default::default()
+        })))
+        .with_sandbox_config(sb_shared);
+
+        let mut p = Map::new();
+        p.insert("url".into(), json!(format!("http://{addr_src}/start")));
+        let err = tool
+            .execute("redir_sb", p, CancellationToken::new(), None)
+            .await
+            .expect_err("3xx redirect to denied domain must be blocked by sandbox_config");
+        assert!(
+            err.to_lowercase().contains("denied") || err.to_lowercase().contains("not allowed"),
+            "got: {err}"
+        );
     }
 }

@@ -1137,6 +1137,7 @@ async fn undo_edit_and_apply_patch_chat_approve_lock_refresh_move_and_preview_ed
             target: ws.join("secrets/hidden.txt"),
             pre_bytes: Arc::from(b"orig".as_slice()),
             expected_post_hash: None,
+            permissions: None,
         }],
     );
     let diff_slot: mehh_coding_agent::tool_inspection::UndoStoreSlot =
@@ -1259,7 +1260,10 @@ async fn undo_edit_and_apply_patch_chat_approve_lock_refresh_move_and_preview_ed
         .unwrap();
     h1.release.notify_one();
     let (r1, r2) = tokio::join!(t1, t2);
-    assert!(!r1.unwrap().block);
+    assert!(
+        r1.unwrap().block,
+        "Call 1 must fail closed when a newer undo transaction was pushed during approval"
+    );
     let res2 = r2.unwrap();
     assert!(
         res2.block,
@@ -1331,7 +1335,10 @@ async fn undo_edit_and_apply_patch_chat_approve_lock_refresh_move_and_preview_ed
         .unwrap();
     h2.release.notify_one();
     let (ra, rb) = tokio::join!(t_a, t_b);
-    assert!(!ra.unwrap().block);
+    assert!(
+        ra.unwrap().block,
+        "Call 1 must fail closed when a newer undo transaction was pushed during approval"
+    );
     let rb = rb.unwrap();
     assert!(!rb.block);
     assert_eq!(h2.calls.load(Ordering::SeqCst), 1);

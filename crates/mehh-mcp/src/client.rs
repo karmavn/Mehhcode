@@ -214,8 +214,8 @@ const CANCEL_NOTIFY_TIMEOUT: Duration = Duration::from_millis(100);
 
 fn spawn_cancel_notification(
     transport: Arc<dyn McpTransport>,
-    request_id: serde_json::Value,
-    reason: String,
+    request_id: &serde_json::Value,
+    reason: &str,
 ) {
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
         let notif = JsonRpcNotification::new(
@@ -268,8 +268,8 @@ impl Drop for PendingRequestGuard {
         if self.notify_cancel {
             spawn_cancel_notification(
                 self.transport.clone(),
-                self.request_id.clone(),
-                "cancelled".to_string(),
+                &self.request_id,
+                "cancelled",
             );
         }
     }
@@ -856,7 +856,7 @@ impl McpClient {
                     } else {
                         format!("timeout after {}ms", timeout_dur.as_millis())
                     };
-                    spawn_cancel_notification(self.transport.clone(), id, reason);
+                    spawn_cancel_notification(self.transport.clone(), &id, &reason);
                 }
                 Err(err)
             }

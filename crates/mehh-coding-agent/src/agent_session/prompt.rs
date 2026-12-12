@@ -623,52 +623,108 @@ impl AgentSession {
         let lead_worker_turn = self.lead_worker.clone();
         let requested_thinking = self.thinking_level;
         let thinking_explicitly_off = self.thinking_explicitly_off;
+        let has_explicit_api_key = self.has_explicit_api_key;
+        let turn_auth_file = self.auth_file.clone();
+        let turn_models_file = self.models_file.clone();
+        let turn_key_cache: crate::subagent::ApiKeyCache =
+            Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+        let turn_key_inflight: crate::subagent::ApiKeyInflightLocks =
+            Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
         config.prepare_next_turn = Some(Arc::new(move |turn_ctx, _cancel| {
             let lead_worker = lead_worker_turn.clone();
+            let turn_auth_file = turn_auth_file.clone();
+            let turn_models_file = turn_models_file.clone();
+            let turn_key_cache = turn_key_cache.clone();
+            let turn_key_inflight = turn_key_inflight.clone();
             Box::pin(async move {
                 let stop_reason = turn_ctx.assistant_message.stop_reason;
                 if stop_reason == mehh_ai::StopReason::PauseTurn {
                     return None;
                 }
-                let mut mgr = mehh_ai::lock_recover(&lead_worker);
-                let is_empty_assistant = turn_ctx.assistant_message.content.is_empty();
-                let repetition_detected = turn_ctx
-                    .tool_results
-                    .iter()
-                    .any(crate::tool_inspection::is_repetition_block_result);
-                let is_repetition_break = is_empty_assistant || repetition_detected;
-                mgr.record_turn_outcome(stop_reason, is_repetition_break);
+                let (
+                    is_active,
+                    next_model,
+                    next_provider,
+                    current_key,
+                    using_worker,
+                    switched,
+                ) = {
+                    let mut mgr = mehh_ai::lock_recover(&lead_worker);
+                    let is_empty_assistant = turn_ctx.assistant_message.content.is_empty();
+                    let repetition_detected = turn_ctx
+                        .tool_results
+                        .iter()
+                        .any(crate::tool_inspection::is_repetition_block_result);
+                    let is_repetition_break = is_empty_assistant || repetition_detected;
+                    mgr.record_turn_outcome(stop_reason, is_repetition_break);
 
-                if mgr.is_active() {
-                    let next_model = mgr.active_model();
-                    let next_provider = mgr.active_provider();
+                    let active_model = mgr.active_model();
+                    let active_provider = mgr.active_provider();
+                    let current_key = mgr.active_api_key();
+                    let switched = active_model.id != turn_ctx.assistant_message.model
+                        || active_model.provider != turn_ctx.assistant_message.provider;
+                    (
+                        mgr.is_active(),
+                        active_model,
+                        active_provider,
+                        current_key,
+                        mgr.should_use_worker(),
+                        switched,
+                    )
+                };
 
-                    if next_model.id != turn_ctx.assistant_message.model
-                        || next_model.provider != turn_ctx.assistant_message.provider
+                let refreshed_key: Option<Option<String>> = if !has_explicit_api_key
+                    && !next_model.provider.eq_ignore_ascii_case("faux")
+                    && !next_model.api.eq_ignore_ascii_case("faux")
+                {
+                    match crate::subagent::SubagentTool::resolve_cached_api_key(
+                        &turn_key_cache,
+                        &turn_key_inflight,
+                        &next_model.provider,
+                        turn_auth_file.as_deref(),
+                        turn_models_file.as_deref(),
+                    )
+                    .await
                     {
-                        let next_api_key = mgr.active_api_key();
-                        let (eff, send_off) = normalize_thinking_for_model(
-                            &next_model,
-                            requested_thinking,
-                            thinking_explicitly_off,
-                        );
-                        let next_thinking = match eff {
-                            Some(lvl) => Some(lvl),
-                            None if send_off => Some(ThinkingLevel::Off),
-                            None => None,
-                        };
-                        Some(mehh_agent::AgentLoopTurnUpdate {
-                            model: Some(next_model),
-                            provider: Some(next_provider),
-                            api_key: Some(next_api_key),
-                            thinking_level: Some(next_thinking),
-                            ..Default::default()
-                        })
-                    } else {
-                        None
+                        Ok(Some(k)) if current_key.as_deref() != Some(k.as_str()) => {
+                            let mut mgr = mehh_ai::lock_recover(&lead_worker);
+                            if using_worker {
+                                mgr.set_worker_api_key(Some(k.clone()));
+                            } else {
+                                mgr.set_lead_api_key(Some(k.clone()));
+                            }
+                            Some(Some(k))
+                        }
+                        _ => None,
                     }
                 } else {
                     None
+                };
+
+                if is_active && switched {
+                    let next_api_key = refreshed_key.unwrap_or(current_key);
+                    let (eff, send_off) = normalize_thinking_for_model(
+                        &next_model,
+                        requested_thinking,
+                        thinking_explicitly_off,
+                    );
+                    let next_thinking = match eff {
+                        Some(lvl) => Some(lvl),
+                        None if send_off => Some(ThinkingLevel::Off),
+                        None => None,
+                    };
+                    Some(mehh_agent::AgentLoopTurnUpdate {
+                        model: Some(next_model),
+                        provider: Some(next_provider),
+                        api_key: Some(next_api_key),
+                        thinking_level: Some(next_thinking),
+                        ..Default::default()
+                    })
+                } else {
+                    refreshed_key.map(|next_api_key| mehh_agent::AgentLoopTurnUpdate {
+                        api_key: Some(next_api_key),
+                        ..Default::default()
+                    })
                 }
             })
         }));

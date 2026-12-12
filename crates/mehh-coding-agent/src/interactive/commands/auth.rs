@@ -59,16 +59,17 @@ where
     Ok(format!("Logged in to {provider}"))
 }
 
-/// Logs into a provider and stores the resulting credential.
+/// Logs into a provider and stores the resulting credential without writing to stdout.
 ///
 /// An explicit API key is stored verbatim; otherwise the provider's OAuth flow is
 /// used (PKCE for Anthropic and ChatGPT, device code for GitHub Copilot).
+/// CLI callers that want OAuth URLs/device codes printed to stdout should use [`perform_login_with_prompt`].
 pub async fn perform_login(
     provider: &str,
     api_key: Option<&str>,
     auth_file: Option<&Path>,
 ) -> anyhow::Result<String> {
-    perform_login_with_prompt(provider, api_key, auth_file, |msg| println!("{msg}")).await
+    perform_login_with_prompt(provider, api_key, auth_file, |_| {}).await
 }
 
 /// Removes the stored credential for a provider. Returns true when one was removed.
@@ -677,11 +678,16 @@ pub(in crate::interactive) async fn apply_interactive_resolved_model(
     if !m.provider.eq_ignore_ascii_case("faux") {
         session.settings.default_provider = Some(m.provider.clone());
         session.settings.default_model = Some(m.id.clone());
-        if let Err(e) = persist_settings_keys(
-            &session.settings,
-            &["default_provider", "default_model"],
-            state.settings_file.as_deref(),
-        ) {
+        if let Err(e) = persist_settings_keys_async(
+            session.settings.clone(),
+            vec![
+                "default_provider".to_string(),
+                "default_model".to_string(),
+            ],
+            state.settings_file.clone(),
+        )
+        .await
+        {
             state.items.push(TranscriptItem::System(format!(
                 "Warning: could not persist default provider/model: {e}"
             )));

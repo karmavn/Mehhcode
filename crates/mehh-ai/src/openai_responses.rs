@@ -9,7 +9,9 @@ use crate::retry::{
     default_http_client, retry_failure_event, send_with_retry_with_secrets, RetryPolicy,
     DEFAULT_STREAM_CHUNK_TIMEOUT,
 };
-use crate::sse::{SseEvent, SseParser};
+use crate::sse::SseParser;
+#[cfg(test)]
+use crate::sse::SseEvent;
 use crate::stream::{create_event_stream, AssistantEventSender, AssistantEventStream, LlmProvider};
 use crate::streaming_json::ToolCallArgumentsStream;
 use crate::types::*;
@@ -799,22 +801,25 @@ impl OpenAiResponsesStreamState {
         self.secrets = secrets;
     }
 
-    fn redact_error(&self, msg: &str) -> String {
-        let refs: Vec<&str> = self.secrets.iter().map(String::as_str).collect();
-        redact_error_body_with_limit(msg, &refs, 4096)
-    }
-
     /// Marks the stream as aborted so `finish_into` emits an aborted terminal event.
     pub fn mark_aborted(&mut self, msg: &str) {
-        self.output.stop_reason = StopReason::Aborted;
-        self.output.error_message = Some(self.redact_error(msg));
+        crate::stream::mark_stream_status(
+            &mut self.output,
+            &self.secrets,
+            StopReason::Aborted,
+            msg,
+        );
     }
 
     /// Marks the stream as failed so `finish_into` emits an error terminal event.
     pub fn mark_error(&mut self, msg: impl Into<String>) {
-        self.output.stop_reason = StopReason::Error;
         let raw = msg.into();
-        self.output.error_message = Some(self.redact_error(&raw));
+        crate::stream::mark_stream_status(
+            &mut self.output,
+            &self.secrets,
+            StopReason::Error,
+            &raw,
+        );
     }
 
     fn update_usage(&mut self, usage: &serde_json::Value) {
@@ -998,8 +1003,8 @@ impl OpenAiResponsesStreamState {
                                 item_id
                             };
                             let tc = ToolCall {
-                                id: id.clone(),
-                                name: name.clone(),
+                                id,
+                                name,
                                 arguments: serde_json::Map::new(),
                                 arguments_error: None,
                                 thought_signature: None,
@@ -1218,7 +1223,12 @@ impl OpenAiResponsesStreamState {
                 }
                 if !self.output.stop_reason.is_terminal_failure() {
                     if incomplete_reason == Some("content_filter") {
-                        self.mark_error("Response incomplete due to content_filter");
+                        crate::stream::mark_stream_status(
+                            &mut self.output,
+                            &self.secrets,
+                            StopReason::Refusal,
+                            "Response incomplete due to content_filter",
+                        );
                     } else {
                         self.output.stop_reason = StopReason::Length;
                     }
@@ -1491,7 +1501,8 @@ impl OpenAiResponsesStreamState {
 }
 
 /// Pure processor converting OpenAI Responses SSE events into an AssistantMessage.
-pub fn process_openai_responses_sse_events(
+#[cfg(test)]
+fn process_openai_responses_sse_events(
     model: &Model,
     events: &[SseEvent],
     sender: &AssistantEventSender,
@@ -2302,7 +2313,7 @@ mod tests {
             .to_string(),
         }];
         let filter_res = process_openai_responses_sse_events(&model, &filter_events, &sender);
-        assert_eq!(filter_res.stop_reason, StopReason::Error);
+        assert_eq!(filter_res.stop_reason, StopReason::Refusal);
         assert!(filter_res
             .error_message
             .as_deref()

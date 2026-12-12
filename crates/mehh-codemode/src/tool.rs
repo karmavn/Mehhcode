@@ -136,14 +136,6 @@ impl CodemodeTool {
         self
     }
 
-    pub fn with_kv_store(
-        mut self,
-        kv_store: Arc<Mutex<HashMap<String, serde_json::Value>>>,
-    ) -> Self {
-        self.kv_store = kv_store;
-        self
-    }
-
     pub fn with_interceptor(mut self, interceptor: ToolCallInterceptor) -> Self {
         self.interceptor = Some(interceptor);
         self
@@ -244,6 +236,10 @@ impl AgentTool for CodemodeTool {
 
     fn execution_mode(&self) -> ToolExecutionMode {
         ToolExecutionMode::Sequential
+    }
+
+    fn is_read_only(&self) -> Option<bool> {
+        None
     }
 
     async fn execute(

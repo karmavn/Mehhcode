@@ -178,16 +178,6 @@ fn is_clean_exit(exited: &AtomicBool, err: &str) -> bool {
     exited.load(Ordering::SeqCst) && err.contains("interrupted")
 }
 
-/// Cancels a child token when a tool call leaves scope, so a codemode timeout
-/// cannot leave the underlying tool (bash, subagent, ...) running on the host.
-struct CancelOnDrop(CancellationToken);
-
-impl Drop for CancelOnDrop {
-    fn drop(&mut self) {
-        self.0.cancel();
-    }
-}
-
 pub type SandboxToolExecutor = Arc<
     dyn Fn(&str, serde_json::Value, CancellationToken) -> BoxFuture<'static, Result<serde_json::Value, String>>
         + Send
@@ -604,7 +594,7 @@ const PRELUDE_JS: &str = r#"function(__TOOLS_META__) {
 fn format_js_error<'js>(
     ctx: &rquickjs::Ctx<'js>,
     exc: rquickjs::Value<'js>,
-    fallback: rquickjs::Error,
+    fallback: &rquickjs::Error,
 ) -> String {
     if let Some(obj) = exc.as_object() {
         let name: Option<String> = obj.get("name").ok();
@@ -683,17 +673,17 @@ pub(crate) async fn run_codemode_with_meta(
     let config = config.clone();
     let handle = tokio::runtime::Handle::current();
     let run_cancel = cancel.child_token();
-    let _cancel_guard = CancelOnDrop(run_cancel.clone());
+    let _cancel_guard = run_cancel.clone().drop_guard();
 
     tokio::task::spawn_blocking(move || {
         run_codemode_blocking(
             &code,
-            prepared,
-            executor,
-            kv_store,
+            &prepared,
+            &executor,
+            &kv_store,
             &config,
-            run_cancel,
-            handle,
+            &run_cancel,
+            &handle,
         )
     })
     .await
@@ -707,12 +697,12 @@ pub(crate) async fn run_codemode_with_meta(
 
 fn run_codemode_blocking(
     code: &str,
-    prepared: PreparedToolMeta,
-    executor: SandboxToolExecutor,
-    kv_store: Arc<Mutex<HashMap<String, serde_json::Value>>>,
+    prepared: &PreparedToolMeta,
+    executor: &SandboxToolExecutor,
+    kv_store: &Arc<Mutex<HashMap<String, serde_json::Value>>>,
     config: &CodemodeConfig,
-    cancel: CancellationToken,
-    handle: tokio::runtime::Handle,
+    cancel: &CancellationToken,
+    handle: &tokio::runtime::Handle,
 ) -> CodemodeResult {
     let tool_defs = Arc::clone(&prepared.defs);
     let rt = match rquickjs::Runtime::new() {
@@ -778,7 +768,7 @@ fn run_codemode_blocking(
                         return Some("Execution was cancelled".to_string());
                     }
                     let exc = ctx.catch();
-                    Some(format_js_error(&ctx, exc, err))
+                    Some(format_js_error(&ctx, exc, &err))
                 }
             }
         });
@@ -851,7 +841,7 @@ fn run_codemode_blocking(
                 // sleep/timeout branch) so nested bash/subagent tools cannot
                 // outlive the codemode call that started them.
                 let call_cancel = cancel_tool.child_token();
-                let _cancel_on_drop = CancelOnDrop(call_cancel.clone());
+                let _cancel_on_drop = call_cancel.clone().drop_guard();
                 let res = handle_tool.block_on(async {
                     tokio::select! {
                         _ = call_cancel.cancelled() => Err("Execution was cancelled".to_string()),
@@ -1456,7 +1446,7 @@ fn run_codemode_blocking(
         let prelude_code = format!("(({PRELUDE_JS}))({tools_meta_json});");
         if let Err(e) = ctx.eval::<(), _>(prelude_code.as_str()) {
             let exc = ctx.catch();
-            let err_msg = format_js_error(&ctx, exc, e);
+            let err_msg = format_js_error(&ctx, exc, &e);
             return CodemodeResult {
                 ok: false,
                 value: None,
@@ -1495,7 +1485,7 @@ fn run_codemode_blocking(
                     };
                 }
                 let exc = ctx.catch();
-                let err_msg = format_js_error(&ctx, exc, err);
+                let err_msg = format_js_error(&ctx, exc, &err);
                 if is_clean_exit(&exited, &err_msg) {
                     return CodemodeResult {
                         ok: true,
@@ -1548,7 +1538,7 @@ fn run_codemode_blocking(
                         Some(Ok(v)) => v,
                         Some(Err(e)) => {
                             let exc = ctx.catch();
-                            let err_msg = format_js_error(&ctx, exc, e);
+                            let err_msg = format_js_error(&ctx, exc, &e);
                             return CodemodeResult {
                                 ok: false,
                                 value: None,
@@ -1563,7 +1553,7 @@ fn run_codemode_blocking(
                         &ctx,
                         &val,
                         deadline,
-                        &cancel,
+                        cancel,
                         &exited,
                         config.max_output_chars,
                         &items,
@@ -1572,7 +1562,7 @@ fn run_codemode_blocking(
                 rquickjs::promise::PromiseState::Rejected => {
                     let _ = promise.result::<rquickjs::Value>();
                     let exc = ctx.catch();
-                    let err_msg = format_js_error(&ctx, exc, rquickjs::Error::Exception);
+                    let err_msg = format_js_error(&ctx, exc, &rquickjs::Error::Exception);
                     if is_clean_exit(&exited, &err_msg) {
                         return CodemodeResult {
                             ok: true,
@@ -1594,7 +1584,7 @@ fn run_codemode_blocking(
                     // with a pending exception on the context.
                     let exc = ctx.catch();
                     if !exc.is_null() && !exc.is_undefined() {
-                        let err_msg = format_js_error(&ctx, exc, rquickjs::Error::Exception);
+                        let err_msg = format_js_error(&ctx, exc, &rquickjs::Error::Exception);
                         if is_clean_exit(&exited, &err_msg) {
                             return CodemodeResult {
                                 ok: true,
@@ -1636,7 +1626,7 @@ fn run_codemode_blocking(
                 &ctx,
                 &eval_val,
                 deadline,
-                &cancel,
+                cancel,
                 &exited,
                 config.max_output_chars,
                 &items,
@@ -1754,7 +1744,7 @@ fn finalize_codemode_value<'js>(
                 }
                 let exc = ctx.catch();
                 let detail = if !exc.is_null() && !exc.is_undefined() {
-                    format_js_error(ctx, exc, e)
+                    format_js_error(ctx, exc, &e)
                 } else {
                     e.to_string()
                 };

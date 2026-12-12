@@ -87,6 +87,7 @@ pub(crate) fn classify_query(query: &str) -> Vec<SourceId> {
     let lower = query.to_ascii_lowercase();
     let words: Vec<&str> = lower
         .split(|c: char| !c.is_ascii_alphanumeric() && c != '.' && c != '+' && c != '#')
+        .map(|w| w.trim_matches('.'))
         .filter(|w| !w.is_empty())
         .collect();
 
@@ -166,7 +167,7 @@ pub(crate) fn classify_query(query: &str) -> Vec<SourceId> {
     sources
 }
 
-fn is_tracking_param(key: &str) -> bool {
+pub(crate) fn is_tracking_param(key: &str) -> bool {
     (key.len() >= 4 && key.as_bytes()[..4].eq_ignore_ascii_case(b"utm_"))
         || key.eq_ignore_ascii_case("fbclid")
         || key.eq_ignore_ascii_case("gclid")
@@ -184,6 +185,10 @@ pub(crate) fn canonicalize_url(raw: &str) -> Option<String> {
     let mut url = Url::parse(raw.trim()).ok()?;
     if !matches!(url.scheme(), "http" | "https") {
         return None;
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        let _ = url.set_username("");
+        let _ = url.set_password(None);
     }
     let raw_host = url.host_str()?;
     let trimmed_host = raw_host.trim_end_matches('.');
@@ -249,6 +254,10 @@ struct MergedEntry {
     published: Option<String>,
     best_per_source: [usize; 7],
     best_rank: usize,
+}
+
+fn has_https_scheme(url: &str) -> bool {
+    url.len() >= 8 && url.as_bytes()[..8].eq_ignore_ascii_case(b"https://")
 }
 
 fn is_clean_single_spaced(s: &str) -> bool {
@@ -321,7 +330,7 @@ pub(crate) fn fuse_and_rank(hits: Vec<RawHit>, max_results: usize) -> Vec<Search
 
         // Prefer https:// display URL when deduplicating http vs https hits.
         let trimmed_url = raw.url.trim();
-        if !entry.display_url.starts_with("https://") && trimmed_url.starts_with("https://") {
+        if !has_https_scheme(&entry.display_url) && has_https_scheme(trimmed_url) {
             entry.display_url.clear();
             entry.display_url.push_str(trimmed_url);
         }
@@ -370,9 +379,87 @@ pub(crate) fn fuse_and_rank(hits: Vec<RawHit>, max_results: usize) -> Vec<Search
 fn is_stopword(tok: &str) -> bool {
     matches!(
         tok,
-        "the" | "and" | "for" | "with" | "from" | "that" | "this" | "what" | "how" | "why"
-            | "are" | "was" | "were" | "into" | "onto" | "about" | "your" | "can" | "not"
+        "in" | "to"
+            | "of"
+            | "is"
+            | "it"
+            | "on"
+            | "or"
+            | "as"
+            | "at"
+            | "an"
+            | "by"
+            | "be"
+            | "if"
+            | "do"
+            | "no"
+            | "so"
+            | "up"
+            | "we"
+            | "he"
+            | "my"
+            | "us"
+            | "am"
+            | "me"
+            | "the"
+            | "and"
+            | "for"
+            | "with"
+            | "from"
+            | "that"
+            | "this"
+            | "what"
+            | "how"
+            | "why"
+            | "are"
+            | "was"
+            | "were"
+            | "into"
+            | "onto"
+            | "about"
+            | "your"
+            | "can"
+            | "not"
     )
+}
+
+fn is_cjk_or_kana_hangul(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x3040..=0x30FF | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xAC00..=0xD7AF | 0xF900..=0xFAFF
+    )
+}
+
+fn count_term_matches(haystack_lower: &str, term: &str) -> usize {
+    if term.is_empty() {
+        return 0;
+    }
+    let enforce_left = term
+        .chars()
+        .next()
+        .is_some_and(|c| !is_cjk_or_kana_hangul(c));
+    let enforce_right = term
+        .chars()
+        .last()
+        .is_some_and(|c| !is_cjk_or_kana_hangul(c));
+    let mut count = 0usize;
+    for (start, _) in haystack_lower.match_indices(term) {
+        let end = start + term.len();
+        let left_ok = !enforce_left
+            || haystack_lower[..start]
+                .chars()
+                .next_back()
+                .is_none_or(|c| !c.is_alphanumeric());
+        let right_ok = !enforce_right
+            || haystack_lower[end..]
+                .chars()
+                .next()
+                .is_none_or(|c| !c.is_alphanumeric());
+        if left_ok && right_ok {
+            count += 1;
+        }
+    }
+    count
 }
 
 pub(crate) fn tokenize_query_terms(text: &str) -> Vec<String> {
@@ -427,7 +514,7 @@ fn score_block(query_terms: &[String], block: &str, heading: Option<&str>) -> f6
     let mut total_hits = 0usize;
 
     for term in query_terms {
-        let count = block_lower.matches(term.as_str()).count();
+        let count = count_term_matches(&block_lower, term.as_str());
         if count > 0 {
             unique_hits += 1;
             total_hits += count;
@@ -443,7 +530,7 @@ fn score_block(query_terms: &[String], block: &str, heading: Option<&str>) -> f6
             let hl = h.to_lowercase();
             query_terms
                 .iter()
-                .filter(|t| hl.contains(t.as_str()))
+                .filter(|t| count_term_matches(&hl, t.as_str()) > 0)
                 .count() as f64
                 * 1.5
         })
@@ -505,6 +592,99 @@ pub(crate) fn extract_relevant_passages_with_terms(
     extract_relevant_passages_scored(query_terms, markdown, max_chars).map(|p| p.text)
 }
 
+fn parse_fence_open(line: &str) -> Option<(char, usize)> {
+    let trimmed = line.trim_start();
+    let ch = trimmed.chars().next()?;
+    if ch != '`' && ch != '~' {
+        return None;
+    }
+    let count = trimmed.bytes().take_while(|&b| b == ch as u8).count();
+    if count < 3 {
+        return None;
+    }
+    let rest = &trimmed[count..];
+    if ch == '`' && rest.contains('`') {
+        return None;
+    }
+    Some((ch, count))
+}
+
+fn is_fence_close(line: &str, fch: char, flen: usize) -> bool {
+    let trimmed = line.trim();
+    trimmed.len() >= flen && trimmed.bytes().all(|b| b == fch as u8)
+}
+
+fn split_markdown_blocks(trimmed_md: &str) -> Vec<&str> {
+    let mut blocks = Vec::new();
+    let mut block_start: Option<usize> = None;
+    let mut last_content_end = 0usize;
+    let mut in_fence: Option<(char, usize)> = None;
+    let mut offset = 0usize;
+
+    for raw_line in trimmed_md.split('\n') {
+        let line_start = offset;
+        let line_no_cr = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let line_content_end = line_start + line_no_cr.len();
+        offset = line_start + raw_line.len() + 1;
+
+        if let Some((fch, flen)) = in_fence {
+            if block_start.is_none() {
+                block_start = Some(line_start);
+            }
+            last_content_end = line_content_end;
+            if is_fence_close(line_no_cr, fch, flen) {
+                in_fence = None;
+            }
+            continue;
+        }
+
+        if let Some(fence) = parse_fence_open(line_no_cr) {
+            if block_start.is_none() {
+                block_start = Some(line_start);
+            }
+            last_content_end = line_content_end;
+            in_fence = Some(fence);
+            continue;
+        }
+
+        if line_no_cr.trim().is_empty() {
+            if let Some(start) = block_start.take() {
+                let block = trimmed_md[start..last_content_end].trim();
+                if !block.is_empty() {
+                    blocks.push(block);
+                }
+            }
+        } else {
+            if block_start.is_none() {
+                block_start = Some(line_start);
+            }
+            last_content_end = line_content_end;
+        }
+    }
+
+    if let Some(start) = block_start {
+        let block = trimmed_md[start..last_content_end.min(trimmed_md.len())].trim();
+        if !block.is_empty() {
+            blocks.push(block);
+        }
+    }
+    blocks
+}
+
+fn truncate_with_ellipsis(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        return s.to_string();
+    }
+    if max_chars <= 3 {
+        let cut = byte_cut_chars(s, max_chars);
+        return s[..cut].to_string();
+    }
+    let cut = byte_cut_chars(s, max_chars - 3);
+    let mut truncated = s[..cut].trim_end().to_string();
+    truncated.push_str("...");
+    truncated
+}
+
 pub(crate) fn extract_relevant_passages_scored(
     query_terms: &[String],
     markdown: &str,
@@ -526,8 +706,7 @@ pub(crate) fn extract_relevant_passages_scored(
     let mut current_heading: Option<&str> = None;
     let mut has_scored_match = false;
 
-    for (idx, raw_block) in trimmed_md.split("\n\n").enumerate() {
-        let block = raw_block.trim();
+    for (idx, block) in split_markdown_blocks(trimmed_md).into_iter().enumerate() {
         if block.is_empty() {
             continue;
         }
@@ -542,7 +721,7 @@ pub(crate) fn extract_relevant_passages_scored(
         let s = score_block(query_terms, block, current_heading);
         let heading_for_block = if s > 0.0 {
             has_scored_match = true;
-            current_heading.take()
+            current_heading
         } else {
             None
         };
@@ -571,9 +750,7 @@ pub(crate) fn extract_relevant_passages_scored(
             let next_chars = fallback_chars + sep_chars + b_chars;
             if next_chars > max_chars {
                 if fallback_chars == 0 {
-                    let cut = byte_cut_chars(cand.block, max_chars.saturating_sub(3));
-                    fallback.push_str(&cand.block[..cut]);
-                    fallback.push_str("...");
+                    fallback.push_str(&truncate_with_ellipsis(cand.block, max_chars));
                 }
                 break;
             }
@@ -603,9 +780,7 @@ pub(crate) fn extract_relevant_passages_scored(
         } else if picked.is_empty() {
             let mut single = String::with_capacity(cand.block.len() + 32);
             push_formatted_block(&mut single, cand.heading, cand.block);
-            let cut = byte_cut_chars(&single, max_chars.saturating_sub(3));
-            let mut truncated = single[..cut].trim_end().to_string();
-            truncated.push_str("...");
+            let truncated = truncate_with_ellipsis(&single, max_chars);
             picked.push((cand.idx, None, "", Some(truncated)));
             break;
         }
@@ -613,6 +788,7 @@ pub(crate) fn extract_relevant_passages_scored(
 
     picked.sort_by_key(|(idx, _, _, _)| *idx);
     let mut out = String::with_capacity(max_chars.min(trimmed_md.len()) + 16);
+    let mut last_heading: Option<&str> = None;
     for (pos, (_, heading, block, owned_trunc)) in picked.into_iter().enumerate() {
         if pos > 0 {
             out.push_str("\n\n...\n\n");
@@ -620,7 +796,14 @@ pub(crate) fn extract_relevant_passages_scored(
         if let Some(t) = owned_trunc {
             out.push_str(&t);
         } else {
-            push_formatted_block(&mut out, heading, block);
+            let render_heading = match heading {
+                Some(h) if last_heading != Some(h) => {
+                    last_heading = Some(h);
+                    Some(h)
+                }
+                _ => None,
+            };
+            push_formatted_block(&mut out, render_heading, block);
         }
     }
     (!out.is_empty()).then_some(ExtractedPassage {
@@ -774,5 +957,85 @@ Unrelated trailing paragraph.";
             passage.contains("### Memory Safety Details"),
             "heading was lost across non-matching gap paragraph: {passage}"
         );
+    }
+
+    #[test]
+    fn stopword_word_boundary_boilerplate_guard_and_punctuation_and_fence_edges() {
+        // 1. 2-letter stopwords & word boundaries prevent "in"/"to" matching inside login/continue boilerplate
+        let terms = tokenize_query_terms("tokio runtime in rust");
+        assert!(!terms.contains(&"in".to_string()));
+        let boilerplate = "Please login to continue browsing our website and click the button.";
+        let res = extract_relevant_passages_scored(&terms, boilerplate, 300).unwrap();
+        assert!(!res.matched_query);
+
+        // Technical 2-letter tokens are preserved and matched only at word boundaries
+        let go_terms = tokenize_query_terms("go channels");
+        assert!(go_terms.contains(&"go".to_string()));
+        let false_go = extract_relevant_passages_scored(
+            &["go".to_string()],
+            "Good algorithms optimize cargo builds.",
+            300,
+        )
+        .unwrap();
+        assert!(!false_go.matched_query);
+
+        // 2. Trailing dot does not break classify_query
+        assert!(classify_query("explain serde.").contains(&SourceId::CratesIo));
+        assert!(classify_query("fix E0382.").contains(&SourceId::StackOverflow));
+
+        // 3. canonicalize_url strips credentials & fuse_and_rank handles uppercase HTTPS://
+        assert_eq!(
+            canonicalize_url("http://user:secret@Example.COM/path").as_deref(),
+            Some("https://example.com/path")
+        );
+        let ranked = fuse_and_rank(
+            vec![
+                RawHit {
+                    source: SourceId::DuckDuckGo,
+                    rank: 1,
+                    url: "http://example.com/a".into(),
+                    title: None,
+                    snippet: None,
+                    published: None,
+                },
+                RawHit {
+                    source: SourceId::Bing,
+                    rank: 2,
+                    url: "HTTPS://example.com/a".into(),
+                    title: None,
+                    snippet: None,
+                    published: None,
+                },
+            ],
+            5,
+        );
+        assert_eq!(ranked[0].url, "HTTPS://example.com/a");
+
+        // 4. Heading preserved onto stronger second paragraph & deduplicated when both picked
+        let multi = "\
+# Memory Safety Details
+
+Minor mention of invariants.
+
+Alignment invariants and safety invariants and pointer invariants in unsafe Rust.";
+        let out = extract_relevant_passages("alignment invariants", multi, 600).unwrap();
+        assert_eq!(out.matches("### Memory Safety Details").count(), 1);
+        assert!(out.contains("Minor mention"));
+
+        // 5. Fenced code block containing blank line is kept intact
+        let fenced = "\
+Intro text.
+
+```rust
+fn first_tokio() {}
+
+fn second_tokio() {}
+```";
+        let fenced_out = extract_relevant_passages("first_tokio", fenced, 400).unwrap();
+        assert!(fenced_out.contains("fn second_tokio()"));
+
+        // 6. Tiny max_chars <= 3 never exceeds max_chars
+        let tiny = extract_relevant_passages("tokio", "tokio runtime guide", 2).unwrap();
+        assert!(tiny.chars().count() <= 2, "got {tiny:?}");
     }
 }

@@ -1,6 +1,11 @@
 use std::path::{Path, PathBuf};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+/// Shared cap (4 MiB) on per-file text inputs passed into `similar::TextDiff`.
+/// Above this size, mutation and undo tools omit full line-by-line diffs to keep
+/// latency and memory bounded.
+pub(crate) const MAX_DIFF_INPUT_BYTES: usize = 4 * 1024 * 1024;
+
 /// Read up to `max_bytes` from `path`. Returns `Ok(None)` if the file exceeds `max_bytes`.
 pub async fn read_file_bounded(path: &Path, max_bytes: u64) -> std::io::Result<Option<Vec<u8>>> {
     let file = tokio::fs::File::open(path).await?;
@@ -27,12 +32,25 @@ fn resolve_link_target(link_path: &Path, target: &Path) -> PathBuf {
     }
 }
 
+fn normalize_trailing_curdir_and_sep(path: &Path) -> PathBuf {
+    if path.as_os_str().is_empty() {
+        return path.to_path_buf();
+    }
+    let collected: PathBuf = path.components().collect();
+    if collected.as_os_str().is_empty() {
+        path.to_path_buf()
+    } else {
+        collected
+    }
+}
+
 /// Resolve the final component of `path` so writing through a symlink updates
 /// its target instead of replacing the link. Errors if resolution exceeds 40 hops
 /// (e.g., symlink cycle).
 pub async fn resolve_write_target_checked(path: &Path) -> Result<PathBuf, String> {
     let mut current = path.to_path_buf();
     for _ in 0..40 {
+        current = normalize_trailing_curdir_and_sep(&current);
         let is_symlink = tokio::fs::symlink_metadata(&current)
             .await
             .map(|meta| meta.file_type().is_symlink())
@@ -153,31 +171,37 @@ async fn write_temp_exclusive(temp_path: &Path, bytes: &[u8]) -> Result<(), Stri
 }
 
 fn temp_artifact_path(target: &Path, kind: &str) -> Result<PathBuf, String> {
-    let parent = target.parent().unwrap_or_else(|| Path::new("."));
-    let file_name = target
+    let parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let _file_name = target
         .file_name()
         .ok_or_else(|| format!("Invalid file path: {}", target.display()))?;
     Ok(parent.join(format!(
-        ".{}.{}-{}-{}",
-        file_name.to_string_lossy(),
+        ".{}-{}-{}",
         kind,
         std::process::id(),
-        uuid::Uuid::new_v4()
+        uuid::Uuid::new_v4().simple()
     )))
 }
 
-async fn remove_file_clearing_readonly(path: &Path) {
+pub(crate) async fn remove_file_clearing_readonly_checked(path: &Path) -> std::io::Result<()> {
     #[cfg(windows)]
     if let Ok(meta) = tokio::fs::metadata(path).await {
         let mut perms = meta.permissions();
         if perms.readonly() {
-            // Windows-only cleanup of DOS readonly bit on temporary/hop files.
+            // Windows-only cleanup of DOS readonly bit on temporary/hop/rollback files.
             #[allow(clippy::permissions_set_readonly_false)]
             perms.set_readonly(false);
             let _ = tokio::fs::set_permissions(path, perms).await;
         }
     }
-    let _ = tokio::fs::remove_file(path).await;
+    tokio::fs::remove_file(path).await
+}
+
+async fn remove_file_clearing_readonly(path: &Path) {
+    let _ = remove_file_clearing_readonly_checked(path).await;
 }
 
 async fn atomic_write_inner(
@@ -396,7 +420,18 @@ async fn create_parent_dirs_tracked(
     for dir in missing.into_iter().rev() {
         match tokio::fs::create_dir(&dir).await {
             Ok(()) => created_dirs.push(dir),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                if !tokio::fs::metadata(&dir)
+                    .await
+                    .is_ok_and(|m| m.is_dir())
+                {
+                    return Err(format!(
+                        "Cannot create parent directory {}: non-directory exists at {}",
+                        parent.display(),
+                        dir.display()
+                    ));
+                }
+            }
             Err(e) => {
                 return Err(format!(
                     "Failed to create parent directory {}: {e}",
@@ -439,9 +474,11 @@ pub(crate) async fn run_rollback(steps: Vec<RollbackStep>) -> Option<String> {
             } => {
                 match resolve_write_target_checked(&req).await {
                     Ok(current) if targets_match(&current, &expected_target) => {
-                        tokio::fs::remove_file(&current)
-                            .await
-                            .map_err(|e| format!("Failed to remove {}: {e}", current.display()))
+                        match remove_file_clearing_readonly_checked(&current).await {
+                            Ok(()) => Ok(()),
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                            Err(e) => Err(format!("Failed to remove {}: {e}", current.display())),
+                        }
                     }
                     Ok(_) => Err(format!(
                         "Refusing to remove {} during rollback: target changed",
@@ -855,5 +892,61 @@ mod tests {
             clear.set_readonly(false);
             std::fs::set_permissions(p, clear).unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn resolve_write_target_checked_follows_dangling_symlink_with_trailing_dot_or_slash() {
+        let dir = crate::TempTestDir::new("fs_dangling_dot");
+        let target = dir.path().join("nonexistent_secret.txt");
+        let link = dir.path().join("notes");
+        #[cfg(unix)]
+        let r = std::os::unix::fs::symlink(&target, &link);
+        #[cfg(windows)]
+        let r = std::os::windows::fs::symlink_file(&target, &link);
+        #[cfg(not(any(unix, windows)))]
+        let r: std::io::Result<()> = Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "u"));
+        if r.is_err() {
+            return;
+        }
+        let via_dot = resolve_write_target_checked(&link.join(".")).await.unwrap();
+        assert_eq!(via_dot, target);
+        let with_slash = PathBuf::from(format!("{}/", link.display()));
+        let via_slash = resolve_write_target_checked(&with_slash).await.unwrap();
+        assert_eq!(via_slash, target);
+    }
+
+    #[test]
+    fn temp_artifact_path_stays_under_name_max_for_long_filenames() {
+        let dir = PathBuf::from("/tmp/work");
+        let long_name = "a".repeat(240);
+        let tmp = temp_artifact_path(&dir.join(&long_name), "mehh-case-hop").unwrap();
+        let component_len = tmp.file_name().unwrap().to_string_lossy().len();
+        assert!(
+            component_len <= 255,
+            "temp filename exceeded NAME_MAX: {component_len}"
+        );
+        assert!(tmp.file_name().unwrap().to_string_lossy().starts_with(".mehh-case-hop-"));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn run_rollback_removes_readonly_created_file_on_windows() {
+        let dir = crate::TempTestDir::new("fs_win_rollback_ro");
+        let created = dir.path().join("readonly_created.txt");
+        let expected = resolve_write_target_checked(&created).await.unwrap();
+        let mut ro_perms = std::fs::metadata(dir.path()).unwrap().permissions();
+        ro_perms.set_readonly(true);
+        atomic_write_checked_with_permissions(&created, &expected, b"created", Some(ro_perms))
+            .await
+            .unwrap();
+        assert!(std::fs::metadata(&created).unwrap().permissions().readonly());
+
+        let err = run_rollback(vec![RollbackStep::RemoveCreatedFile {
+            req: created.clone(),
+            expected_target: expected,
+        }])
+        .await;
+        assert!(err.is_none(), "expected rollback to succeed, got: {err:?}");
+        assert!(!created.exists(), "readonly created file should be removed");
     }
 }

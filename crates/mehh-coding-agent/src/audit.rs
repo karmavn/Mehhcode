@@ -191,11 +191,6 @@ impl SecurityAuditLog {
             recent: VecDeque::with_capacity(MAX_RECENT_ENTRIES),
         };
         inner.update_log_path();
-        if enabled && inner.log_path.is_none() {
-            eprintln!(
-                "Warning: Security audit log enabled without a resolvable home directory; entries will only be kept in memory"
-            );
-        }
         Self {
             inner: Arc::new(Mutex::new(inner)),
             pending: Arc::new(Mutex::new(PendingWrites::default())),
@@ -294,9 +289,6 @@ impl SecurityAuditLog {
                 }
             };
             if dropped_overflow {
-                eprintln!(
-                    "Warning: Security audit write queue reached {MAX_PENDING_WRITES} entries; dropping audit entry persistence"
-                );
                 let mut guard = mehh_ai::lock_recover(&self.inner);
                 if guard.log_path.as_deref() == Some(log_path.as_path()) {
                     guard.written_bytes = guard.written_bytes.saturating_sub(line_len);
@@ -333,13 +325,6 @@ impl SecurityAuditLog {
     pub async fn stats_async(&self) -> AuditStats {
         self.flush_async().await;
         mehh_ai::lock_recover(&self.inner).snapshot()
-    }
-
-    /// Returns up to `limit` most recent audit entries (oldest-to-newest within window).
-    pub fn recent_entries(&self, limit: usize) -> Vec<AuditEntry> {
-        let guard = mehh_ai::lock_recover(&self.inner);
-        let skip = guard.recent.len().saturating_sub(limit);
-        guard.recent.iter().skip(skip).cloned().collect()
     }
 
     pub fn set_session_id(&self, session_id: String) {

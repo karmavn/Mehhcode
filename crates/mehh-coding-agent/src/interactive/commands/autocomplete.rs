@@ -1,5 +1,8 @@
 use super::*;
-use super::settings_ui::{canonical_setting_key, theme_description, thinking_levels_for_model};
+use super::settings_ui::{
+    canonical_setting_key, theme_description, thinking_levels_for_current,
+    thinking_levels_for_model,
+};
 
 pub(super) fn mode_autocomplete_items(session: Option<&AgentSession>) -> Vec<SelectItem> {
     let current = session.map(effective_permission_mode);
@@ -11,6 +14,24 @@ pub(super) fn mode_autocomplete_items(session: Option<&AgentSession>) -> Vec<Sel
                 format!("{} (current)", permission_mode_description(mode))
             } else {
                 permission_mode_description(mode).to_string()
+            };
+            SelectItem::new(key, key).with_description(desc)
+        })
+        .collect()
+}
+
+pub(super) fn default_thinking_level_autocomplete_items(
+    session: Option<&AgentSession>,
+) -> Vec<SelectItem> {
+    let current = session.and_then(|s| s.settings.default_thinking_level);
+    thinking_levels_for_current()
+        .into_iter()
+        .map(|lvl| {
+            let key = thinking_level_label(lvl);
+            let desc = if current == Some(lvl) {
+                format!("{} (current)", thinking_level_description(lvl))
+            } else {
+                thinking_level_description(lvl).to_string()
             };
             SelectItem::new(key, key).with_description(desc)
         })
@@ -80,6 +101,7 @@ fn theme_autocomplete_items_from_list(
 
 fn provider_autocomplete_items_from_custom(
     cached_custom_ids: Option<&[String]>,
+    models_file: Option<&Path>,
     desc_override: Option<&str>,
 ) -> Vec<SelectItem> {
     let mut items: Vec<SelectItem> = mehh_ai::KNOWN_PROVIDERS
@@ -96,7 +118,7 @@ fn provider_autocomplete_items_from_custom(
                     .with_description(desc_override.unwrap_or("Custom provider")),
             );
         }
-    } else if let Ok(reg) = crate::models_config::ModelRegistry::load_default() {
+    } else if let Ok(reg) = crate::models_config::ModelRegistry::load_or_default(models_file) {
         let mut custom_ids: Vec<String> = reg
             .provider_configs()
             .keys()
@@ -145,7 +167,7 @@ fn settings_value_autocomplete_items_cached(
 ) -> Vec<SelectItem> {
     match canonical_setting_key(key) {
         Some("permission_mode") => mode_autocomplete_items(session),
-        Some("default_thinking_level") => thinking_autocomplete_items(session),
+        Some("default_thinking_level") => default_thinking_level_autocomplete_items(session),
         Some("theme") => {
             let cached = cached_themes.map(|slot| {
                 slot.get_or_insert_with(discover_available_themes).as_slice()
@@ -537,31 +559,36 @@ fn slash_argument_candidates_cached(
                     } else {
                         None
                     };
-                    let cached = caches.custom_provider_ids.take().and_then(|slot| {
+                    let effective_models_file = caches
+                        .models_file
+                        .or_else(|| session.and_then(|s| s.models_file()));
+                    let cached = caches.custom_provider_ids.take().map(|slot| {
                         if let Some(ref existing) = *slot {
-                            return Some(existing.as_slice());
+                            return existing.as_slice();
                         }
-                        let loaded = match caches.models_file {
-                            Some(path) => crate::models_config::ModelRegistry::load_with_path(path),
-                            None => crate::models_config::ModelRegistry::load_default(),
-                        };
-                        if let Ok(reg) = loaded {
-                            let mut custom_ids: Vec<String> = reg
-                                .provider_configs()
-                                .keys()
-                                .filter(|id| {
-                                    !mehh_ai::KNOWN_PROVIDERS
-                                        .iter()
-                                        .any(|spec| spec.id.eq_ignore_ascii_case(id))
-                                })
-                                .cloned()
-                                .collect();
-                            custom_ids.sort();
-                            return Some(slot.insert(custom_ids).as_slice());
+                        match crate::models_config::ModelRegistry::load_or_default(effective_models_file) {
+                            Ok(reg) => {
+                                let mut custom_ids: Vec<String> = reg
+                                    .provider_configs()
+                                    .keys()
+                                    .filter(|id| {
+                                        !mehh_ai::KNOWN_PROVIDERS
+                                            .iter()
+                                            .any(|spec| spec.id.eq_ignore_ascii_case(id))
+                                    })
+                                    .cloned()
+                                    .collect();
+                                custom_ids.sort();
+                                slot.insert(custom_ids).as_slice()
+                            }
+                            Err(_) => slot.insert(Vec::new()).as_slice(),
                         }
-                        None
                     });
-                    provider_autocomplete_items_from_custom(cached, desc_override)
+                    provider_autocomplete_items_from_custom(
+                        cached,
+                        effective_models_file,
+                        desc_override,
+                    )
                 }
                 _ => Vec::new(),
             };
@@ -576,6 +603,12 @@ fn slash_argument_candidates_cached(
     }
 }
 
+fn starts_with_ignore_ascii_case(haystack: &str, prefix: &str) -> bool {
+    haystack.len() >= prefix.len()
+        && haystack.is_char_boundary(prefix.len())
+        && haystack[..prefix.len()].eq_ignore_ascii_case(prefix)
+}
+
 pub(super) fn filter_command_or_arg_candidates(
     candidates: Vec<SelectItem>,
     prefix: &str,
@@ -584,16 +617,25 @@ pub(super) fn filter_command_or_arg_candidates(
     if prefix.is_empty() {
         return candidates;
     }
-    let lower_prefix = prefix.to_ascii_lowercase();
-    let mut matched: Vec<SelectItem> = candidates
-        .iter()
-        .filter(|it| {
-            it.id.trim().to_ascii_lowercase().starts_with(&lower_prefix)
-                || it.label.to_ascii_lowercase().starts_with(&lower_prefix)
-        })
-        .cloned()
-        .collect();
-    for (_, item) in mehh_tui::fuzzy_filter_indexed(&candidates, prefix, |it| {
+    let mut slots: Vec<Option<SelectItem>> = candidates.into_iter().map(Some).collect();
+    let mut seen = vec![false; slots.len()];
+    let mut matched = Vec::new();
+    for (idx, slot) in slots.iter_mut().enumerate() {
+        let hit = slot.as_ref().is_some_and(|it| {
+            starts_with_ignore_ascii_case(it.id.trim(), prefix)
+                || starts_with_ignore_ascii_case(&it.label, prefix)
+        });
+        if hit {
+            seen[idx] = true;
+            if let Some(item) = slot.take() {
+                matched.push(item);
+            }
+        }
+    }
+    let fuzzy_indices: Vec<usize> = mehh_tui::fuzzy_filter_indexed(&slots, prefix, |slot| {
+        let Some(it) = slot.as_ref() else {
+            return String::new();
+        };
         if match_description {
             format!(
                 "{} {} {}",
@@ -604,37 +646,23 @@ pub(super) fn filter_command_or_arg_candidates(
         } else {
             it.label.clone()
         }
-    }) {
-        if !matched.iter().any(|existing| existing.id == item.id) {
-            matched.push(item.clone());
+    })
+    .into_iter()
+    .map(|(idx, _)| idx)
+    .collect();
+    for idx in fuzzy_indices {
+        if !seen[idx] {
+            seen[idx] = true;
+            if let Some(item) = slots[idx].take() {
+                matched.push(item);
+            }
         }
     }
     matched
 }
 
-/// Refreshes the slash command and `@file` autocomplete popup for the current editor text.
-#[cfg(test)]
-pub(in crate::interactive) fn update_autocomplete_with_context(
-    editor: &mut Editor,
-    current_text: &str,
-    cwd: &Path,
-    session: Option<&AgentSession>,
-    current_theme: Option<&str>,
-) {
-    update_autocomplete_core(
-        editor,
-        current_text,
-        cwd,
-        session,
-        current_theme,
-        None,
-        AutocompleteCaches::default(),
-    );
-}
-
 pub(in crate::interactive) fn update_autocomplete_for_state(
     editor: &mut Editor,
-    current_text: &str,
     session: &AgentSession,
     state: &mut InteractiveState,
     agent_tx: Option<&tokio::sync::mpsc::UnboundedSender<super::super::AgentSignal>>,
@@ -646,7 +674,6 @@ pub(in crate::interactive) fn update_autocomplete_for_state(
         .or(Some(state.theme.name.as_str()));
     update_autocomplete_core(
         editor,
-        current_text,
         &session.cwd,
         Some(session),
         current_theme,
@@ -654,56 +681,77 @@ pub(in crate::interactive) fn update_autocomplete_for_state(
         AutocompleteCaches {
             available_themes: Some(&mut state.cached_available_themes),
             custom_provider_ids: Some(&mut state.cached_custom_provider_ids),
-            models_file: state.models_file.as_deref(),
+            models_file: state.models_file.as_deref().or_else(|| session.models_file()),
         },
+    );
+    state.bump_autocomplete_generation();
+}
+
+#[cfg(test)]
+pub(in crate::interactive) fn update_autocomplete_with_context(
+    editor: &mut Editor,
+    _current_text: &str,
+    cwd: &Path,
+    session: Option<&AgentSession>,
+    current_theme: Option<&str>,
+) {
+    update_autocomplete_core(
+        editor,
+        cwd,
+        session,
+        current_theme,
+        None,
+        AutocompleteCaches::default(),
     );
 }
 
 fn update_autocomplete_core(
     editor: &mut Editor,
-    current_text: &str,
     cwd: &Path,
     session: Option<&AgentSession>,
     current_theme: Option<&str>,
     agent_tx: Option<&tokio::sync::mpsc::UnboundedSender<super::super::AgentSignal>>,
     caches: AutocompleteCaches<'_>,
 ) {
-    // Prose typing without leading `/` or `@` on the cursor line never opens
-    // autocomplete; exit before scanning the full buffer for `chars().count()`.
-    if !current_text.starts_with('/') {
-        let active_line = editor
-            .lines
-            .get(editor.cursor_row)
-            .map(String::as_str)
-            .unwrap_or("");
-        if !active_line.contains('@') {
-            editor.clear_autocomplete();
-            return;
-        }
-    }
-    let total_chars = current_text.chars().count();
-    if current_text.starts_with('/')
-        && !current_text.chars().any(char::is_whitespace)
+    let active_line = editor
+        .lines
+        .get(editor.cursor_row)
+        .map(String::as_str)
+        .unwrap_or("");
+    let single_line_slash = editor.lines.len() == 1
         && editor.cursor_row == 0
-        && editor.cursor_col == total_chars
+        && active_line.starts_with('/');
+    // Prose typing without leading `/` or `@` on the cursor line never opens
+    // autocomplete; exit before scanning the full line.
+    if !single_line_slash && !active_line.contains('@') {
+        editor.clear_autocomplete();
+        return;
+    }
+    let line0_chars = if single_line_slash {
+        active_line.chars().count()
+    } else {
+        0
+    };
+    if single_line_slash
+        && !active_line.chars().any(char::is_whitespace)
+        && editor.cursor_col == line0_chars
     {
         if BUILTIN_SLASH_COMMANDS
             .iter()
-            .any(|&(id, _)| id.eq_ignore_ascii_case(current_text))
+            .any(|&(id, _)| id.eq_ignore_ascii_case(active_line))
         {
             editor.clear_autocomplete();
             return;
         }
 
-        let current_lower = current_text.to_ascii_lowercase();
         let mut matches: Vec<SelectItem> = BUILTIN_SLASH_COMMANDS
             .iter()
-            .filter(|&&(id, _)| id.to_ascii_lowercase().starts_with(&current_lower))
+            .filter(|&&(id, _)| starts_with_ignore_ascii_case(id, active_line))
             .map(|&(id, desc)| SelectItem::new(id, id).with_description(desc))
             .collect();
 
-        if total_chars >= 2 {
-            let query = current_text.trim_start_matches('/');
+        if line0_chars >= 2 {
+            let query = active_line.trim_start_matches('/');
             for (_, &(id, desc)) in mehh_tui::fuzzy_filter_indexed(
                 BUILTIN_SLASH_COMMANDS,
                 query,
@@ -726,33 +774,31 @@ fn update_autocomplete_core(
         return;
     }
 
-    if current_text.starts_with('/')
-        && current_text.chars().any(char::is_whitespace)
-        && editor.cursor_row == 0
-        && editor.cursor_col == total_chars
+    if single_line_slash
+        && active_line.chars().any(char::is_whitespace)
+        && editor.cursor_col == line0_chars
     {
-        if let Some(ws_pos) = current_text.find(char::is_whitespace) {
-            let cmd = &current_text[..ws_pos];
-            let after_cmd = &current_text[ws_pos..];
+        if let Some(ws_pos) = active_line.find(char::is_whitespace) {
+            let cmd = &active_line[..ws_pos];
+            let after_cmd = &active_line[ws_pos..];
             if let Some(plan) = slash_argument_candidates_cached(
                 cmd,
                 after_cmd,
-                total_chars,
+                line0_chars,
                 session,
                 current_theme,
                 caches,
             ) {
                 let settings_alias_match =
                     plan.is_settings_key && canonical_setting_key(&plan.prefix).is_some();
-                let lower_prefix = plan.prefix.to_ascii_lowercase();
                 let prefix_match_count = if plan.prefix.is_empty() {
                     0
                 } else {
                     plan.candidates
                         .iter()
                         .filter(|c| {
-                            c.id.trim().to_ascii_lowercase().starts_with(&lower_prefix)
-                                || c.label.to_ascii_lowercase().starts_with(&lower_prefix)
+                            starts_with_ignore_ascii_case(c.id.trim(), &plan.prefix)
+                                || starts_with_ignore_ascii_case(&c.label, &plan.prefix)
                         })
                         .count()
                 };
@@ -767,7 +813,7 @@ fn update_autocomplete_core(
                     !plan.is_settings_key,
                 );
                 if matches.is_empty()
-                    || settings_alias_match
+                    || (settings_alias_match && prefix_match_count <= 1)
                     || (exact_match && prefix_match_count <= 1)
                 {
                     editor.clear_autocomplete();
@@ -819,10 +865,17 @@ fn update_autocomplete_core(
             }
             None => crate::file_complete::complete_file_paths(cwd, &normalized_query, 15),
         };
-        if matches
-            .iter()
-            .any(|rel| rel.eq_ignore_ascii_case(&normalized_query))
-        {
+        let exact_at_match = matches.iter().any(|rel| {
+            #[cfg(any(windows, target_os = "macos"))]
+            {
+                rel.eq_ignore_ascii_case(&normalized_query)
+            }
+            #[cfg(not(any(windows, target_os = "macos")))]
+            {
+                rel == &normalized_query
+            }
+        });
+        if exact_at_match && matches.len() <= 1 {
             editor.clear_autocomplete();
         } else {
             let items: Vec<SelectItem> = matches

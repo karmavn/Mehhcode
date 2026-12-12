@@ -362,7 +362,7 @@ fn finalize_terminal_event_keeps_the_batch_task_prefix() {
         &events,
         Ok("done".into()),
         &CancellationToken::new(),
-        Some(on_update),
+        Some(&on_update),
         "#2:",
     )
     .unwrap();

@@ -86,7 +86,9 @@ async fn check_hop_allowed(
         return Err(());
     }
     if let Some(checker) = url_policy_checker {
-        if checker.check_url(url.as_str()).await.is_err() {
+        // Stage 2 enrichment runs autonomously on SERP results without interactive approval on
+        // hop 0, so every hop (including hop 0 and cached hits) must fail closed via check_redirect_url.
+        if checker.check_redirect_url(url.as_str()).await.is_err() {
             return Err(());
         }
     }
@@ -109,7 +111,7 @@ async fn fetch_and_extract_passage(
     env: EnrichEnv,
     raw_url: String,
     query_terms: Arc<[String]>,
-) -> Option<ExtractedPassage> {
+) -> Option<(ExtractedPassage, Vec<String>)> {
     let client = &env.client;
     let dns_policy = env.dns_policy;
     let url_policy_checker = env.url_policy_checker;
@@ -117,12 +119,13 @@ async fn fetch_and_extract_passage(
     let deadline = env.deadline;
     let cancel = env.cancel;
     let mut current = normalize_and_validate_http_url(raw_url.trim()).ok()?;
+    let initial_url = current.clone();
     check_hop_allowed(dns_policy, url_policy_checker.as_ref(), &current)
         .await
         .ok()?;
 
     if let Some(ref state) = native_state {
-        if let Some((checked_urls, cached_md)) = state.get_cached_page(current.as_str()) {
+        if let Some((checked_urls, cached_md)) = state.get_cached_page(initial_url.as_str()) {
             let mut all_hops_allowed = !checked_urls.is_empty();
             for hop_url in checked_urls.iter() {
                 let Ok(parsed_hop) = normalize_and_validate_http_url(hop_url) else {
@@ -138,13 +141,16 @@ async fn fetch_and_extract_passage(
                 }
             }
             if all_hops_allowed {
+                let urls_for_caller = checked_urls.to_vec();
                 return tokio::task::spawn_blocking(move || {
                     extract_relevant_passages_scored(&query_terms, &cached_md, ENRICH_MAX_CHARS)
                 })
                 .await
                 .ok()
-                .flatten();
+                .flatten()
+                .map(|p| (p, urls_for_caller));
             }
+            state.evict_cached_page(initial_url.as_str());
         }
     }
 
@@ -237,15 +243,17 @@ async fn fetch_and_extract_passage(
     .await
     .ok()?;
 
+    let urls_for_caller = checked_urls.clone();
     if let (Some(state), Some(md_arc)) = (native_state, cacheable_md) {
-        state.cache_page(&raw_url, Arc::from(checked_urls), md_arc);
+        state.cache_page(initial_url.as_str(), Arc::from(checked_urls), md_arc);
     }
 
-    passage
+    passage.map(|p| (p, urls_for_caller))
 }
 
 /// Fetches up to `MAX_ENRICH_HITS` top candidates concurrently within `deadline` and `ENRICH_BUDGET`,
-/// upgrading `hit.content` when richer query-matched passages are extracted.
+/// upgrading `hit.content` when richer query-matched passages are extracted, and returns the
+/// validated URLs (including redirect hops) whose extracted content is reflected in the hits.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn enrich_top_hits(
     client: &reqwest::Client,
@@ -256,7 +264,7 @@ pub(crate) async fn enrich_top_hits(
     hits: &mut [SearchHit],
     deadline: Instant,
     cancel: &CancellationToken,
-) {
+) -> Vec<String> {
     let candidates: Vec<(usize, String)> = hits
         .iter()
         .enumerate()
@@ -266,7 +274,7 @@ pub(crate) async fn enrich_top_hits(
         .collect();
 
     if candidates.is_empty() || cancel.is_cancelled() {
-        return;
+        return Vec::new();
     }
 
     let query_terms: Arc<[String]> = Arc::from(tokenize_query_terms(query));
@@ -291,6 +299,7 @@ pub(crate) async fn enrich_top_hits(
 
     let enrich_sleep = tokio::time::sleep_until(enrich_deadline);
     tokio::pin!(enrich_sleep);
+    let mut all_checked_urls = Vec::new();
 
     while let Some(joined) = tokio::select! {
         biased;
@@ -304,7 +313,7 @@ pub(crate) async fn enrich_top_hits(
         }
         res = set.join_next() => res,
     } {
-        if let Ok((idx, Some(passage))) = joined {
+        if let Ok((idx, Some((passage, urls)))) = joined {
             let existing_chars = hits[idx]
                 .content
                 .as_deref()
@@ -317,9 +326,15 @@ pub(crate) async fn enrich_top_hits(
                 || (passage.matched_query && passage_chars > existing_chars)
             {
                 hits[idx].content = Some(passage.text);
+                for url in urls {
+                    if !all_checked_urls.contains(&url) {
+                        all_checked_urls.push(url);
+                    }
+                }
             }
         }
     }
+    all_checked_urls
 }
 
 #[cfg(test)]
@@ -863,7 +878,7 @@ mod tests {
         assert!(hits1[0].content.as_deref().unwrap().contains("Tokio futures"));
 
         // Now block only the redirect hop `/blocked-hop`; a canonicalized lookup (`/start?utm_source=b`)
-        // must re-check all cached hops and fail closed.
+        // must re-check all cached hops, fail closed, and evict the stale cache entry.
         block_hop.store(true, Ordering::SeqCst);
         let mut hits2 = vec![SearchHit {
             url: format!("http://{addr}/start?utm_source=b"),
@@ -871,7 +886,7 @@ mod tests {
             published: None,
             content: Some("short".into()),
         }];
-        enrich_top_hits(
+        let checked2 = enrich_top_hits(
             &client,
             DnsPolicy::AllowPrivate,
             Some(&checker),
@@ -882,6 +897,71 @@ mod tests {
             &CancellationToken::new(),
         )
         .await;
+        assert!(checked2.is_empty());
         assert_eq!(hits2[0].content.as_deref(), Some("short"));
+        assert!(
+            state.get_cached_page(&format!("http://{addr}/start?utm_source=b")).is_none(),
+            "stale cache entry must be evicted when cached hop revalidation fails"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_enrich_cache_separates_scheme_and_www_and_returns_checked_urls() {
+        let base = spawn_page_server(vec![(
+            "/page",
+            200,
+            "text/html",
+            "<html><body><h1>Tokio Guide</h1><p>Tokio tasks and channels guide.</p></body></html>",
+            Duration::ZERO,
+        )])
+        .await;
+        let state = NativeSearchState::new();
+        let page_url = format!("{base}/page");
+        let client = build_safe_http_client(DnsPolicy::AllowPrivate, Duration::from_secs(5), None)
+            .unwrap();
+        let mut hits = vec![SearchHit {
+            url: page_url.clone(),
+            title: None,
+            published: None,
+            content: Some("short".into()),
+        }];
+        let checked = enrich_top_hits(
+            &client,
+            DnsPolicy::AllowPrivate,
+            None,
+            Some(&state),
+            "tokio",
+            &mut hits,
+            Instant::now() + Duration::from_secs(3),
+            &CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(checked, vec![page_url.clone()]);
+        assert!(state.get_cached_page(&page_url).is_some());
+
+        // Seed distinct scheme & www host directly to verify key isolation.
+        state.cache_page(
+            "https://example.com/a",
+            Arc::from(vec!["https://example.com/a".to_string()]),
+            Arc::from("https body"),
+        );
+        state.cache_page(
+            "http://www.example.com/a",
+            Arc::from(vec!["http://www.example.com/a".to_string()]),
+            Arc::from("www body"),
+        );
+        assert_eq!(
+            state
+                .get_cached_page("https://example.com/a")
+                .map(|(_, m)| m.to_string()),
+            Some("https body".to_string())
+        );
+        assert!(state.get_cached_page("http://example.com/a").is_none());
+        assert_eq!(
+            state
+                .get_cached_page("http://www.example.com/a")
+                .map(|(_, m)| m.to_string()),
+            Some("www body".to_string())
+        );
     }
 }

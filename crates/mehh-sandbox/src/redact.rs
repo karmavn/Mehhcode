@@ -1,4 +1,46 @@
+use crate::policy::{NetworkMode, SandboxConfig, SandboxPolicy};
 use crate::prepare::{is_non_secret_aws_config_key, is_secret_env_key};
+
+/// Returns true if `key` is an ambient HTTP/SOCKS proxy environment variable name.
+pub fn is_proxy_env_key(key: &str) -> bool {
+    matches!(
+        key.to_ascii_uppercase().as_str(),
+        "HTTP_PROXY"
+            | "HTTPS_PROXY"
+            | "ALL_PROXY"
+            | "NO_PROXY"
+            | "FTP_PROXY"
+            | "CGI_HTTP_PROXY"
+    )
+}
+
+/// Returns true if `key` can hijack a sandbox wrapper process (dynamic linker,
+/// glibc locale/resolver paths, or shell startup files).
+pub fn is_dangerous_wrapper_env_key(key: &str) -> bool {
+    let upper = key.to_ascii_uppercase();
+    upper.starts_with("LD_")
+        || upper.starts_with("DYLD_")
+        || matches!(
+            upper.as_str(),
+            "GCONV_PATH"
+                | "IFS"
+                | "BASH_ENV"
+                | "ENV"
+                | "ZDOTDIR"
+                | "HOSTALIASES"
+                | "LOCPATH"
+                | "NLSPATH"
+                | "RES_OPTIONS"
+                | "LOCALDOMAIN"
+                | "GETCONF_DIR"
+        )
+}
+
+/// Returns true when inherited host proxy environment variables should be stripped
+/// from a child process (any policy other than `DangerFullAccess` when network is not `Full`).
+pub fn should_strip_inherited_proxy_env(cfg: &SandboxConfig) -> bool {
+    cfg.policy != SandboxPolicy::DangerFullAccess && cfg.network != NetworkMode::Full
+}
 
 /// Summary of secret patterns redacted from tool output before reaching the model or disk logs.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]

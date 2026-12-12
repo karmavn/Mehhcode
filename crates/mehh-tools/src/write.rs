@@ -5,9 +5,13 @@ use mehh_agent::{AgentTool, AgentToolResult, AgentToolUpdateCallback, ToolExecut
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 use crate::core::context::{self, PathPolicy};
-use crate::core::fs::{atomic_write_checked, read_file_bounded};
+use crate::core::fs::{
+    atomic_write_checked, create_parent_dirs_with_rollback, read_file_bounded, run_rollback,
+};
 use crate::file_mutation_queue::with_file_mutation_queue_key;
-use crate::undo_edit::{EditUndoStore, UNDO_UNAVAILABLE_WARNING};
+use crate::undo_edit::{EditUndoStore, MAX_TOTAL_UNDO_BYTES, UNDO_UNAVAILABLE_WARNING};
+
+const MAX_WRITE_FILE_BYTES: usize = 50 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct WriteTool {
@@ -98,6 +102,14 @@ impl AgentTool for WriteTool {
             .get("content")
             .and_then(|v| v.as_str())
             .ok_or_else(|| "Missing required parameter 'content'".to_string())?;
+        if content.len() > MAX_WRITE_FILE_BYTES {
+            return Err(format!(
+                "Content for {} is too large to write ({} bytes exceeds {} byte limit)",
+                path_str,
+                content.len(),
+                MAX_WRITE_FILE_BYTES
+            ));
+        }
 
         let effective_policy = context::effective_write_path_policy(
             &self.cwd,
@@ -128,7 +140,7 @@ impl AgentTool for WriteTool {
                 ));
             }
 
-            let existing_file_len = match tokio::fs::metadata(&full_path).await {
+            let existing_info = match tokio::fs::metadata(&full_path).await {
                 Ok(meta) => {
                     if meta.is_dir() {
                         return Err(format!("Path is a directory: {}", path_str));
@@ -136,21 +148,22 @@ impl AgentTool for WriteTool {
                     if !meta.file_type().is_file() {
                         return Err(format!("Path is not a regular file: {}", path_str));
                     }
-                    Some(meta.len())
+                    Some((meta.len(), meta.permissions()))
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
                 Err(e) => return Err(format!("Failed to stat {}: {}", path_str, e)),
             };
 
-            if let Some(parent) = full_path.parent() {
-                if !parent.as_os_str().is_empty() {
-                    tokio::fs::create_dir_all(parent)
-                        .await
-                        .map_err(|e| format!("Failed to create directories for {}: {}", path_str, e))?;
+            let mut rollback_log = Vec::new();
+            if let Err(err) = create_parent_dirs_with_rollback(&current_target, &mut rollback_log).await {
+                if let Some(rb_err) = run_rollback(rollback_log).await {
+                    return Err(format!("{err}; rollback also failed: {rb_err}"));
                 }
+                return Err(err);
             }
 
             if cancel_inner.is_cancelled() {
+                let _ = run_rollback(rollback_log).await;
                 return Err("Tool execution cancelled".to_string());
             }
 
@@ -159,8 +172,8 @@ impl AgentTool for WriteTool {
             // huge files are not read into RAM just to be rejected by push_transaction.
             let mut undo_unavailable = false;
             let pre_bytes: Option<Option<Vec<u8>>> = if undo_store.is_some() {
-                match existing_file_len {
-                    Some(len) if len > crate::undo_edit::MAX_SNAPSHOT_BYTES as u64 => {
+                match existing_info {
+                    Some((len, _)) if len > crate::undo_edit::MAX_SNAPSHOT_BYTES as u64 => {
                         undo_unavailable = true;
                         None
                     }
@@ -172,6 +185,7 @@ impl AgentTool for WriteTool {
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(None),
                         Err(e) => {
+                            let _ = run_rollback(rollback_log).await;
                             return Err(format!(
                                 "Failed to read {} for undo snapshot: {}",
                                 path_str, e
@@ -184,18 +198,27 @@ impl AgentTool for WriteTool {
                 None
             };
 
-            atomic_write_checked(&full_path, &inspected_target, content.as_bytes()).await?;
+            if let Err(err) =
+                atomic_write_checked(&full_path, &inspected_target, content.as_bytes()).await
+            {
+                if let Some(rb_err) = run_rollback(rollback_log).await {
+                    return Err(format!("{err}; rollback also failed: {rb_err}"));
+                }
+                return Err(err);
+            }
 
+            let existing_permissions = existing_info.map(|(_, p)| p);
             if let Some(store) = undo_store.as_ref() {
                 if let Some(pre) = pre_bytes {
                     let post_hash = mehh_ai::sha256_bytes(content.as_bytes());
-                    if !store.push_single_file_tx(
+                    if !store.push_single_file_tx_with_permissions(
                         queue_key.clone(),
                         full_path.clone(),
                         inspected_target.clone(),
                         pre,
                         post_hash,
                         format!("write {path_str}"),
+                        existing_permissions,
                     ) {
                         undo_unavailable = true;
                     }
@@ -209,6 +232,8 @@ impl AgentTool for WriteTool {
             let line_count = content.lines().count();
             let warning = if undo_unavailable {
                 format!("\n\n{}", UNDO_UNAVAILABLE_WARNING)
+            } else if undo_store.is_some() && byte_count > MAX_TOTAL_UNDO_BYTES {
+                "\n\nNote: written file exceeds the 16 MiB undo drift-check limit; undo_edit will require force=true.".to_string()
             } else {
                 String::new()
             };
@@ -357,5 +382,44 @@ mod tests {
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .collect();
         assert_eq!(entries, vec!["subdir".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn write_creates_dangling_symlink_target_parent() {
+        let dir = crate::TempTestDir::new("write_dangling_parent");
+        let missing_dir = dir.path().join("missing_sub");
+        let target = missing_dir.join("target.txt");
+        let link = dir.path().join("link.txt");
+        #[cfg(unix)]
+        let sym = std::os::unix::fs::symlink(&target, &link);
+        #[cfg(windows)]
+        let sym = std::os::windows::fs::symlink_file(&target, &link);
+        #[cfg(not(any(unix, windows)))]
+        let sym: std::io::Result<()> = Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "u"));
+        if sym.is_ok() {
+            let tool = WriteTool::new(dir.path().to_path_buf());
+            let params = json!({ "path": "link.txt", "content": "hello" })
+                .as_object()
+                .unwrap()
+                .clone();
+            tool.execute("tc", params, CancellationToken::new(), None)
+                .await
+                .expect("write through dangling symlink should create target parent");
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), "hello");
+        }
+    }
+
+    #[tokio::test]
+    async fn write_rollback_removes_created_parent_dirs_when_aborted() {
+        let dir = crate::TempTestDir::new("write_parent_rollback");
+        let nested_file = dir.path().join("a").join("b").join("c.txt");
+        let mut rollback_log = Vec::new();
+        create_parent_dirs_with_rollback(&nested_file, &mut rollback_log)
+            .await
+            .unwrap();
+        assert!(dir.path().join("a").join("b").is_dir());
+        assert!(run_rollback(rollback_log).await.is_none());
+        assert!(!dir.path().join("a").exists());
+        assert!(dir.path().is_dir());
     }
 }

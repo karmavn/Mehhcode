@@ -93,7 +93,10 @@ fn is_valid_sgr(s: &str) -> bool {
             return false;
         };
         let params = &after_esc[..m_idx];
-        if !params.bytes().all(|b| b.is_ascii_digit() || b == b';') {
+        if !params
+            .bytes()
+            .all(|b| b.is_ascii_digit() || b == b';' || b == b':')
+        {
             return false;
         }
         rest = &after_esc[m_idx + 1..];
@@ -101,11 +104,13 @@ fn is_valid_sgr(s: &str) -> bool {
     true
 }
 
-/// Resolve a color value string: converts hex colors to ANSI SGR escapes, or preserves valid SGR escapes.
-fn resolve_color_value(val: &str, is_bg: bool) -> String {
+/// Resolve a color value string: converts hex/named/SGR colors to ANSI SGR escapes,
+/// returns `Some("")` when explicitly empty (color disabled), or `None` when invalid
+/// so callers preserve the default theme token.
+fn resolve_color_value(val: &str, is_bg: bool) -> Option<String> {
     let trimmed = val.trim();
     if trimmed.is_empty() {
-        return String::new();
+        return Some(String::new());
     }
 
     // If it's a valid hex code, convert it
@@ -114,25 +119,27 @@ fn resolve_color_value(val: &str, is_bg: bool) -> String {
     } else {
         hex_to_fg_ansi(trimmed)
     } {
-        return ansi;
+        return Some(ansi);
     }
 
     // Common standard color name mapping
     match trimmed.to_ascii_lowercase().as_str() {
-        "black" => (if is_bg { "\x1b[40m" } else { "\x1b[30m" }).to_string(),
-        "red" => (if is_bg { "\x1b[41m" } else { "\x1b[31m" }).to_string(),
-        "green" => (if is_bg { "\x1b[42m" } else { "\x1b[32m" }).to_string(),
-        "yellow" => (if is_bg { "\x1b[43m" } else { "\x1b[33m" }).to_string(),
-        "blue" => (if is_bg { "\x1b[44m" } else { "\x1b[34m" }).to_string(),
+        "black" => Some((if is_bg { "\x1b[40m" } else { "\x1b[30m" }).to_string()),
+        "red" => Some((if is_bg { "\x1b[41m" } else { "\x1b[31m" }).to_string()),
+        "green" => Some((if is_bg { "\x1b[42m" } else { "\x1b[32m" }).to_string()),
+        "yellow" => Some((if is_bg { "\x1b[43m" } else { "\x1b[33m" }).to_string()),
+        "blue" => Some((if is_bg { "\x1b[44m" } else { "\x1b[34m" }).to_string()),
         "magenta" | "violet" | "purple" => {
-            (if is_bg { "\x1b[45m" } else { "\x1b[35m" }).to_string()
+            Some((if is_bg { "\x1b[45m" } else { "\x1b[35m" }).to_string())
         }
-        "cyan" => (if is_bg { "\x1b[46m" } else { "\x1b[36m" }).to_string(),
-        "white" => (if is_bg { "\x1b[47m" } else { "\x1b[37m" }).to_string(),
-        "gray" | "grey" | "muted" => (if is_bg { "\x1b[100m" } else { "\x1b[90m" }).to_string(),
+        "cyan" => Some((if is_bg { "\x1b[46m" } else { "\x1b[36m" }).to_string()),
+        "white" => Some((if is_bg { "\x1b[47m" } else { "\x1b[37m" }).to_string()),
+        "gray" | "grey" | "muted" => {
+            Some((if is_bg { "\x1b[100m" } else { "\x1b[90m" }).to_string())
+        }
         // Valid raw SGR escapes only; reject unrecognized strings and non-SGR sequences
-        _ if is_valid_sgr(trimmed) => trimmed.to_string(),
-        _ => String::new(),
+        _ if is_valid_sgr(trimmed) => Some(trimmed.to_string()),
+        _ => None,
     }
 }
 
@@ -286,15 +293,53 @@ impl Theme {
         Self::try_load(name_str).unwrap_or_else(|_| Self::from_name(name_str))
     }
 
+    #[cfg(test)]
     fn theme_file_path_for_os(
         name: &str,
         is_windows: bool,
         home: Option<&std::ffi::OsStr>,
         userprofile: Option<&std::ffi::OsStr>,
     ) -> Option<PathBuf> {
-        let non_empty = |v: Option<&std::ffi::OsStr>| v.filter(|s| !s.is_empty()).map(PathBuf::from);
+        Self::theme_file_path_for_os_with_drive(name, is_windows, home, userprofile, None, None)
+    }
+
+    fn theme_file_path_for_os_with_drive(
+        name: &str,
+        is_windows: bool,
+        home: Option<&std::ffi::OsStr>,
+        userprofile: Option<&std::ffi::OsStr>,
+        homedrive: Option<&std::ffi::OsStr>,
+        homepath: Option<&std::ffi::OsStr>,
+    ) -> Option<PathBuf> {
+        let non_empty = |v: Option<&std::ffi::OsStr>| {
+            v.and_then(|s| match s.to_str() {
+                Some(t) => {
+                    let t = t.trim();
+                    (!t.is_empty()).then(|| PathBuf::from(t))
+                }
+                None => (!s.is_empty()).then(|| PathBuf::from(s)),
+            })
+        };
+        let drive_home = || -> Option<PathBuf> {
+            let clean_part = |val: Option<&std::ffi::OsStr>| -> Option<std::ffi::OsString> {
+                let s = val?;
+                match s.to_str() {
+                    Some(t) => {
+                        let t = t.trim();
+                        (!t.is_empty()).then(|| std::ffi::OsString::from(t))
+                    }
+                    None => (!s.is_empty()).then(|| s.to_os_string()),
+                }
+            };
+            let mut combined = clean_part(homedrive)?;
+            let p = clean_part(homepath)?;
+            combined.push(p);
+            Some(PathBuf::from(combined))
+        };
         let dir = if is_windows {
-            non_empty(userprofile).or_else(|| non_empty(home))?
+            non_empty(userprofile)
+                .or_else(|| non_empty(home))
+                .or_else(drive_home)?
         } else {
             non_empty(home).or_else(|| non_empty(userprofile))?
         };
@@ -309,11 +354,15 @@ impl Theme {
     fn theme_file_path(name: &str) -> Option<PathBuf> {
         let home = std::env::var_os("HOME");
         let userprofile = std::env::var_os("USERPROFILE");
-        Self::theme_file_path_for_os(
+        let homedrive = std::env::var_os("HOMEDRIVE");
+        let homepath = std::env::var_os("HOMEPATH");
+        Self::theme_file_path_for_os_with_drive(
             name,
             cfg!(windows),
             home.as_deref(),
             userprofile.as_deref(),
+            homedrive.as_deref(),
+            homepath.as_deref(),
         )
     }
 
@@ -339,106 +388,74 @@ impl Theme {
                 .or_else(|| colors.get(snake))
                 .and_then(|v| v.as_str())?;
 
-            // If raw references a key in vars, resolve it
+            // Resolve variable references up to 8 hops with cycle detection
             if let Some(v_obj) = vars {
-                if let Some(resolved) = v_obj.get(raw).and_then(|v| v.as_str()) {
-                    raw = resolved;
+                for step in 0..8 {
+                    match v_obj.get(raw).and_then(|v| v.as_str()) {
+                        Some(resolved) if resolved == raw => return None,
+                        Some(resolved) => {
+                            raw = resolved;
+                            if step == 7 && v_obj.contains_key(raw) {
+                                return None;
+                            }
+                        }
+                        None => break,
+                    }
                 }
             }
 
-            Some(resolve_color_value(raw, is_bg))
+            resolve_color_value(raw, is_bg)
         };
 
-        if let Some(c) = get_color("accent", "accent", false) {
-            theme.accent = c;
+        macro_rules! apply_color {
+            ($field:ident, $camel:expr, $snake:expr, $is_bg:expr) => {
+                if let Some(c) = get_color($camel, $snake, $is_bg) {
+                    theme.$field = c;
+                }
+            };
         }
-        if let Some(c) = get_color("border", "border", false) {
-            theme.border = c;
-        }
-        if let Some(c) = get_color("borderAccent", "border_accent", false) {
-            theme.border_accent = c;
-        }
-        if let Some(c) = get_color("borderMuted", "border_muted", false) {
-            theme.border_muted = c;
-        }
-        if let Some(c) = get_color("success", "success", false) {
-            theme.success = c;
-        }
-        if let Some(c) = get_color("error", "error", false) {
-            theme.error = c;
-        }
-        if let Some(c) = get_color("warning", "warning", false) {
-            theme.warning = c;
-        }
-        if let Some(c) = get_color("muted", "muted", false) {
-            theme.muted = c;
-        }
-        if let Some(c) = get_color("dim", "dim", false) {
-            theme.dim = c;
-        }
-        if let Some(c) = get_color("text", "text", false) {
-            theme.text = c;
-        }
-        if let Some(c) = get_color("thinkingText", "thinking_text", false) {
-            theme.thinking_text = c;
-        }
-        if let Some(c) = get_color("userPrefix", "user_prefix", false) {
-            theme.user_prefix = c;
-        }
-        if let Some(c) = get_color("userBg", "user_bg", true) {
-            theme.user_bg = c;
-        }
-        if let Some(c) = get_color("diffAddBg", "diff_add_bg", true) {
-            theme.diff_add_bg = c;
-        }
-        if let Some(c) = get_color("diffDelBg", "diff_del_bg", true) {
-            theme.diff_del_bg = c;
-        }
-        if let Some(c) = get_color("toolPending", "tool_pending", false) {
-            theme.tool_pending = c;
-        }
-        if let Some(c) = get_color("toolSuccess", "tool_success", false) {
-            theme.tool_success = c;
-        }
-        if let Some(c) = get_color("toolError", "tool_error", false) {
-            theme.tool_error = c;
-        }
-        if let Some(c) = get_color("selectedBg", "selected_bg", true) {
-            theme.selected_bg = c;
-        }
-        if let Some(c) = get_color("surfaceElevated", "surface_elevated", true) {
-            theme.surface_elevated = c;
-        }
-        if let Some(c) = get_color("mdHeading", "md_heading", false) {
-            theme.md_heading = c;
-        }
-        if let Some(c) = get_color("mdCode", "md_code", false) {
-            theme.md_code = c;
-        }
-        if let Some(c) = get_color("mdQuote", "md_quote", false) {
-            theme.md_quote = c;
-        }
-        if let Some(c) = get_color("mdLink", "md_link", false) {
-            theme.md_link = c;
-        }
+
+        apply_color!(accent, "accent", "accent", false);
+        apply_color!(border, "border", "border", false);
+        apply_color!(border_accent, "borderAccent", "border_accent", false);
+        apply_color!(border_muted, "borderMuted", "border_muted", false);
+        apply_color!(success, "success", "success", false);
+        apply_color!(error, "error", "error", false);
+        apply_color!(warning, "warning", "warning", false);
+        apply_color!(muted, "muted", "muted", false);
+        apply_color!(dim, "dim", "dim", false);
+        apply_color!(text, "text", "text", false);
+        apply_color!(thinking_text, "thinkingText", "thinking_text", false);
+        apply_color!(user_prefix, "userPrefix", "user_prefix", false);
+        apply_color!(user_bg, "userBg", "user_bg", true);
+        apply_color!(diff_add_bg, "diffAddBg", "diff_add_bg", true);
+        apply_color!(diff_del_bg, "diffDelBg", "diff_del_bg", true);
+        apply_color!(tool_pending, "toolPending", "tool_pending", false);
+        apply_color!(tool_success, "toolSuccess", "tool_success", false);
+        apply_color!(tool_error, "toolError", "tool_error", false);
+        apply_color!(selected_bg, "selectedBg", "selected_bg", true);
+        apply_color!(surface_elevated, "surfaceElevated", "surface_elevated", true);
+        apply_color!(md_heading, "mdHeading", "md_heading", false);
+        apply_color!(md_code, "mdCode", "md_code", false);
+        apply_color!(md_quote, "mdQuote", "md_quote", false);
+        apply_color!(md_link, "mdLink", "md_link", false);
     }
 
     /// Wrap `text` with `color_code` and reset `\x1b[0m` if `color_code` is non-empty.
     pub fn fg(&self, color_code: &str, text: &str) -> String {
         if color_code.is_empty() {
-            text.to_string()
-        } else {
-            format!("{color_code}{text}\x1b[0m")
+            return text.to_string();
         }
+        let mut out = String::with_capacity(color_code.len() + text.len() + 4);
+        out.push_str(color_code);
+        out.push_str(text);
+        out.push_str("\x1b[0m");
+        out
     }
 
     /// Wrap `text` with `color_code` (background) and reset `\x1b[0m` if `color_code` is non-empty.
     pub fn bg(&self, color_code: &str, text: &str) -> String {
-        if color_code.is_empty() {
-            text.to_string()
-        } else {
-            format!("{color_code}{text}\x1b[0m")
-        }
+        self.fg(color_code, text)
     }
 }
 
@@ -501,11 +518,54 @@ mod tests {
 
     #[test]
     fn resolve_color_value_rejects_non_sgr_and_arbitrary_strings() {
-        assert_eq!(resolve_color_value("\x1b[38;2;10;20;30m", false), "\x1b[38;2;10;20;30m");
-        assert_eq!(resolve_color_value("\x1b[1m\x1b[35m", false), "\x1b[1m\x1b[35m");
-        assert_eq!(resolve_color_value("\x1b[2J", false), "");
-        assert_eq!(resolve_color_value("\x1b]0;pwned\x07", false), "");
-        assert_eq!(resolve_color_value("arbitrary-text", false), "");
+        assert_eq!(
+            resolve_color_value("\x1b[38;2;10;20;30m", false).as_deref(),
+            Some("\x1b[38;2;10;20;30m")
+        );
+        assert_eq!(
+            resolve_color_value("\x1b[1m\x1b[35m", false).as_deref(),
+            Some("\x1b[1m\x1b[35m")
+        );
+        assert_eq!(
+            resolve_color_value("\x1b[38:2::10:20:30m", false).as_deref(),
+            Some("\x1b[38:2::10:20:30m")
+        );
+        assert_eq!(resolve_color_value("", false).as_deref(), Some(""));
+        assert_eq!(resolve_color_value("\x1b[2J", false), None);
+        assert_eq!(resolve_color_value("\x1b]0;pwned\x07", false), None);
+        assert_eq!(resolve_color_value("arbitrary-text", false), None);
+    }
+
+    #[test]
+    fn invalid_color_preserves_default_and_vars_resolve_multi_hop_with_cycle_guard() {
+        let mut theme = Theme::dark();
+        let default_accent = theme.accent.clone();
+        let val: serde_json::Value = serde_json::from_str(
+            r##"{
+                "vars": {
+                    "a": "b",
+                    "b": "#112233",
+                    "loop1": "loop2",
+                    "loop2": "loop1",
+                    "red": "blue",
+                    "blue": "red"
+                },
+                "colors": {
+                    "accent": "#gggggg",
+                    "success": "a",
+                    "warning": "loop1",
+                    "error": "red",
+                    "muted": ""
+                }
+            }"##,
+        )
+        .unwrap();
+        Theme::apply_json_value(&mut theme, &val);
+        assert_eq!(theme.accent, default_accent, "invalid color must keep default");
+        assert_eq!(theme.success, "\x1b[38;2;17;34;51m");
+        assert_eq!(theme.warning, Theme::dark().warning, "cyclic var must keep default");
+        assert_eq!(theme.error, Theme::dark().error, "named-color cyclic var must keep default");
+        assert_eq!(theme.muted, "", "explicit empty string must disable color");
     }
 
     #[test]

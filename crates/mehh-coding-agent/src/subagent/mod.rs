@@ -21,8 +21,8 @@ use mehh_agent::{AgentTool, AgentToolResult, AgentToolUpdateCallback};
 use mehh_ai::{now_ms, LlmProvider, Model, Usage};
 
 use runner::{
-    accumulate_usage, prefixed_update, CancelOnDrop, ChildRunError, ChildRunFailure,
-    ChildRunParams, RegistrationGuard,
+    accumulate_usage, prefixed_update, ChildRunError, ChildRunFailure, ChildRunParams,
+    RegistrationGuard,
 };
 #[cfg(test)]
 use runner::{append_web_tool_guidance, collect_files_touched, finalize_wait_budget};
@@ -112,6 +112,10 @@ pub struct SubagentTool {
     pub models_file: Option<PathBuf>,
     /// Prompt cache retention preference inherited from parent session settings.
     pub cache_retention: Option<mehh_ai::CacheRetention>,
+    /// Optional sampling temperature inherited from parent session settings.
+    pub temperature: Option<f64>,
+    /// Optional max output token cap inherited from parent session settings.
+    pub max_tokens: Option<u64>,
     /// Shared sandbox policy configuration inherited from parent session.
     pub sandbox_config: Option<mehh_tools::SharedSandboxConfig>,
     /// Security audit log shared with parent session.
@@ -146,6 +150,8 @@ impl SubagentTool {
             auth_file: None,
             models_file: None,
             cache_retention: None,
+            temperature: None,
+            max_tokens: None,
             sandbox_config: None,
             audit_log: None,
         }
@@ -204,6 +210,16 @@ impl SubagentTool {
         self
     }
 
+    pub fn with_temperature(mut self, temperature: Option<f64>) -> Self {
+        self.temperature = temperature;
+        self
+    }
+
+    pub fn with_max_tokens(mut self, max_tokens: Option<u64>) -> Self {
+        self.max_tokens = max_tokens;
+        self
+    }
+
     pub fn with_sandbox_config(mut self, cfg: mehh_tools::SharedSandboxConfig) -> Self {
         self.sandbox_config = Some(cfg);
         self
@@ -250,6 +266,8 @@ impl SubagentTool {
             auth_file: self.auth_file.clone(),
             models_file: self.models_file.clone(),
             cache_retention: self.cache_retention,
+            temperature: self.temperature,
+            max_tokens: self.max_tokens,
             sandbox_config: self.sandbox_config.clone(),
             audit_log: self.audit_log.clone(),
         }
@@ -286,7 +304,7 @@ impl SubagentTool {
         .await
     }
 
-    pub(super) async fn resolve_cached_api_key(
+    pub(crate) async fn resolve_cached_api_key(
         cache: &ApiKeyCache,
         inflight: &ApiKeyInflightLocks,
         provider: &str,
@@ -495,6 +513,10 @@ impl AgentTool for SubagentTool {
         Self::parameters_schema()
     }
 
+    fn is_read_only(&self) -> Option<bool> {
+        None
+    }
+
     async fn execute(
         &self,
         _tool_call_id: &str,
@@ -597,7 +619,7 @@ impl AgentTool for SubagentTool {
                 // Detached batch tasks must die with the caller's future, not
                 // keep running after the tool call has cancelled or dropped.
                 let batch_cancel = cancel.child_token();
-                let _batch_cancel_guard = CancelOnDrop(batch_cancel.clone());
+                let _batch_cancel_guard = batch_cancel.clone().drop_guard();
                 // Coding tasks share one working tree: run them one at a time
                 // to avoid file/build-lock conflicts. Read-only modes fan out.
                 let local_permits = if mode == "coding" { 1 } else { 4 };
@@ -955,7 +977,7 @@ impl AgentTool for SubagentTool {
                 o.result_text(),
                 false,
                 Some(o.metadata_json()),
-                Some(o.usage.clone()),
+                Some(o.usage),
             ),
             Err(failure) => (failure.to_string(), true, None, Some(failure.usage)),
         };

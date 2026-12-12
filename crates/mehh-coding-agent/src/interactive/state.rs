@@ -122,8 +122,9 @@ pub(super) struct StreamingMarkdownPrefix {
     pub(super) prefix_byte_len: usize,
     pub(super) prefix_hash: [u8; 16],
     pub(super) prefix_lines: Arc<[String]>,
+    pub(super) ends_with_html_block: bool,
     pub(super) width: usize,
-    pub(super) theme_name: String,
+    pub(super) theme_name_hash: u64,
     pub(super) theme_generation: u64,
 }
 
@@ -132,15 +133,24 @@ pub(super) struct CachedTranscriptEntry {
     pub(super) flags: u8,
     pub(super) frame: usize,
     pub(super) thinking_elapsed: u64,
-    pub(super) theme_name: String,
+    pub(super) theme_name_hash: u64,
     pub(super) theme_generation: u64,
     pub(super) item_hash: [u8; 16],
     pub(super) thinking_hash: [u8; 16],
     pub(super) thinking_lines: Arc<[String]>,
     pub(super) text_hash: [u8; 16],
-    pub(super) text_lines: Arc<[String]>,
+    pub(super) text_prefix_lines: Arc<[String]>,
+    pub(super) text_needs_sep: bool,
+    pub(super) text_tail_lines: Arc<[String]>,
     pub(super) streaming_md: Option<StreamingMarkdownPrefix>,
     pub(super) lines: Arc<[String]>,
+}
+
+pub(super) struct CachedContextTokens {
+    pub(super) overhead_tokens: u64,
+    pub(super) entry_count: usize,
+    pub(super) leaf_id: Option<String>,
+    pub(super) total: u64,
 }
 
 pub(super) type TranscriptCache = Vec<Option<CachedTranscriptEntry>>;
@@ -332,7 +342,7 @@ pub struct InteractiveState {
     /// Full expanded prompt of the current turn (expanded text + blocks from
     /// `@file` expansion). Kept as one value so the two cannot drift apart.
     /// Overflow auto-retries must resend this, not the raw submitted text.
-    pub last_prompt_content: Option<(String, Vec<UserContentBlock>)>,
+    pub last_prompt_content: Option<(Arc<str>, Arc<[UserContentBlock]>)>,
     pub overflow_retried: bool,
     pub turn_start_idx: Option<usize>,
     pub last_turn_error: Option<String>,
@@ -358,6 +368,8 @@ pub struct InteractiveState {
     pub connected_provider_count: usize,
     /// Non-blocking background model-discovery banner shown even when idle.
     pub discovery_status: Option<String>,
+    /// True when the active discovery batch was triggered automatically on startup.
+    pub(in crate::interactive) discovery_is_background_auto: bool,
     /// Monotonic generation ID for active model discovery batch; stale completions are ignored.
     pub discovery_batch_id: u64,
     /// Number of in-flight provider discovery tasks in the active batch.
@@ -372,19 +384,37 @@ pub struct InteractiveState {
     pub(super) discovery_client: Option<reqwest::Client>,
     /// Abort handles for active agent turn/compaction background tasks.
     pub(crate) turn_handles: Vec<tokio::task::AbortHandle>,
+    /// Monotonic generation ID for active foreground prep/compaction/tree op; stale signals are ignored.
+    pub(in crate::interactive) active_fg_op_gen: u64,
     pub(super) transcript_cache: Mutex<TranscriptCache>,
-    pub(super) cached_ctx_tokens: Mutex<Option<u64>>,
+    pub(super) cached_ctx_tokens: Mutex<Option<CachedContextTokens>>,
     /// Original theme saved while `/theme` picker previews choices live.
     pub(crate) theme_preview_restore: Option<Theme>,
     /// Cached parsed themes during `/theme` live preview so arrow navigation avoids disk re-reads.
     pub(crate) theme_preview_cache: std::collections::HashMap<String, Theme>,
     /// Monotonic counter bumped whenever the active theme changes or reloads.
     pub(crate) theme_generation: u64,
+    /// Monotonic counter bumped whenever `selector` opens, closes, or is replaced.
+    pub(in crate::interactive) modal_generation: u64,
+    /// Snapshot of `modal_generation` recorded when `click_regions` were last rendered.
+    pub(in crate::interactive) rendered_modal_generation: std::sync::atomic::AtomicU64,
+    /// Monotonic counter bumped whenever editor autocomplete changes or clears.
+    pub(in crate::interactive) autocomplete_generation: u64,
+    /// Snapshot of `autocomplete_generation` recorded when `click_regions` were last rendered.
+    pub(in crate::interactive) rendered_autocomplete_generation: std::sync::atomic::AtomicU64,
+    /// Draft text saved when `@file` expansion fails asynchronously during turn preparation.
+    pub(in crate::interactive) pending_restore_editor_text: Option<String>,
+    /// Abort handle for the currently active foreground preparation / compaction / tree op.
+    pub(in crate::interactive) fg_op_handle: Option<tokio::task::AbortHandle>,
+    /// True when the active foreground turn preparation took dirty MCP tools for refresh.
+    pub(in crate::interactive) fg_prep_had_mcp_refresh: bool,
+    /// Background task abort handles spawned while draining signals between UI ticks.
+    pub(in crate::interactive) pending_bg_handles: Vec<tokio::task::AbortHandle>,
     /// Timestamp when the active tool approval prompt was first painted on screen.
     pub(crate) approval_first_rendered_at: Option<std::time::Instant>,
     /// Terminal escape sequences (e.g., OSC 52 clipboard fallback) queued for synchronized
     /// flushing through the active `Terminal` between frames.
-    pub pending_terminal_sequences: Vec<String>,
+    pub pending_terminal_sequences: std::collections::VecDeque<String>,
     /// Set by `drain_agent_signals_report_async` when `FileCompletionWarmed` arrives during key drain.
     pub(in crate::interactive) file_completion_warmed: bool,
     /// Queued background MCP reconnect required after sandbox, settings, session switch, or `/reload`.
@@ -488,6 +518,7 @@ impl InteractiveState {
             pending_open_model_picker: false,
             connected_provider_count: 0,
             discovery_status: None,
+            discovery_is_background_auto: false,
             discovery_batch_id: 0,
             discovery_pending: 0,
             discovery_open_picker: false,
@@ -495,13 +526,22 @@ impl InteractiveState {
             discovery_cancel: None,
             discovery_client: None,
             turn_handles: Vec::new(),
+            active_fg_op_gen: 0,
             transcript_cache: Mutex::new(Vec::new()),
             cached_ctx_tokens: Mutex::new(None),
             theme_preview_restore: None,
             theme_preview_cache: std::collections::HashMap::new(),
             theme_generation: 0,
+            modal_generation: 0,
+            rendered_modal_generation: std::sync::atomic::AtomicU64::new(0),
+            autocomplete_generation: 0,
+            rendered_autocomplete_generation: std::sync::atomic::AtomicU64::new(0),
+            pending_restore_editor_text: None,
+            fg_op_handle: None,
+            fg_prep_had_mcp_refresh: false,
+            pending_bg_handles: Vec::new(),
             approval_first_rendered_at: None,
-            pending_terminal_sequences: Vec::new(),
+            pending_terminal_sequences: std::collections::VecDeque::new(),
             file_completion_warmed: false,
             pending_mcp_reconnect: None,
             mcp_reconnect_generation: 0,
@@ -530,23 +570,40 @@ impl InteractiveState {
         self.cached_custom_provider_ids = Some(custom_ids);
     }
 
+    pub(in crate::interactive) fn bump_modal_generation(&mut self) {
+        self.modal_generation = self.modal_generation.wrapping_add(1);
+    }
+
+    pub(in crate::interactive) fn bump_autocomplete_generation(&mut self) {
+        self.autocomplete_generation = self.autocomplete_generation.wrapping_add(1);
+    }
+
+    pub(in crate::interactive) fn begin_busy_operation(&mut self, status: impl Into<String>) {
+        self.is_busy = true;
+        self.status = Some(status.into());
+        *mehh_ai::lock_recover(&self.turn_started_at) = Some(std::time::Instant::now());
+        *mehh_ai::lock_recover(&self.turn_completed_at) = None;
+    }
+
     pub fn has_tool_approval(&self) -> bool {
         self.pending_approval
             .as_ref()
             .is_some_and(|p| !p.reply_tx.is_closed())
-            || self
-                .selector
-                .as_ref()
-                .is_some_and(|s| s.kind == SelectorKind::ToolApproval)
     }
 
-    /// Drops an orphaned approval prompt if the caller already timed out or cancelled (`reply_tx.is_closed()`).
+    /// Drops an orphaned approval prompt if the caller already timed out or cancelled (`reply_tx.is_closed()`),
+    /// or if a `ToolApproval` selector remains open without a live `pending_approval`.
     pub(in crate::interactive) fn prune_stale_tool_approval(&mut self) -> bool {
         let is_closed = self
             .pending_approval
             .as_ref()
             .is_some_and(|p| p.reply_tx.is_closed());
-        if !is_closed {
+        let is_orphaned_selector = self.pending_approval.is_none()
+            && self
+                .selector
+                .as_ref()
+                .is_some_and(|s| s.kind == SelectorKind::ToolApproval);
+        if !is_closed && !is_orphaned_selector {
             return false;
         }
         self.pending_approval = None;
@@ -557,6 +614,7 @@ impl InteractiveState {
             .is_some_and(|s| s.kind == SelectorKind::ToolApproval)
         {
             self.selector = None;
+            self.bump_modal_generation();
         }
         true
     }
@@ -567,10 +625,13 @@ impl InteractiveState {
     }
 
     pub fn close_modal(&mut self) {
+        self.prune_stale_tool_approval();
         if self.has_tool_approval() {
             return;
         }
-        self.selector = None;
+        if self.selector.take().is_some() {
+            self.bump_modal_generation();
+        }
         self.connect_input = None;
         self.connect_provider_target = None;
         self.approval_first_rendered_at = None;
@@ -582,6 +643,7 @@ impl InteractiveState {
 
     /// Opens `selector` unless a mandatory tool-approval prompt is currently active.
     pub fn open_modal(&mut self, selector: Selector) -> bool {
+        self.prune_stale_tool_approval();
         if self.has_tool_approval() {
             return false;
         }
@@ -598,6 +660,7 @@ impl InteractiveState {
             }
         }
         self.selector = Some(selector);
+        self.bump_modal_generation();
         true
     }
 
@@ -639,6 +702,7 @@ impl InteractiveState {
         self.discovery_pending = 0;
         self.discovery_open_picker = false;
         self.discovery_status = None;
+        self.discovery_is_background_auto = false;
     }
 
     pub(crate) fn invalidate_context_tokens(&self) {
@@ -657,7 +721,13 @@ impl InteractiveState {
     }
 
     pub(crate) fn abort_turn_tasks(&mut self) {
+        if let Some(h) = self.fg_op_handle.take() {
+            h.abort();
+        }
         for handle in self.turn_handles.drain(..) {
+            handle.abort();
+        }
+        for handle in self.pending_bg_handles.drain(..) {
             handle.abort();
         }
     }
@@ -772,8 +842,11 @@ pub(super) fn peel_follow_up_prefixes(mut input: &str) -> &str {
 /// steering message injected into the running turn.
 pub fn route_busy_input(input: &str) -> BusyInput {
     let trimmed = input.trim();
-    if let Some(text) = strip_follow_up_prefix(trimmed) {
-        return BusyInput::FollowUp(text.to_string());
+    if strip_follow_up_prefix(trimmed).is_some() {
+        let peeled = peel_follow_up_prefixes(trimmed);
+        if !peeled.is_empty() {
+            return BusyInput::FollowUp(peeled.to_string());
+        }
     }
     BusyInput::Steer(trimmed.to_string())
 }

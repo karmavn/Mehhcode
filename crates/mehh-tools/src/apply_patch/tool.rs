@@ -12,7 +12,8 @@ use crate::core::context::{self, PathPolicy};
 use crate::core::fs::{
     atomic_case_rename_with_bytes, atomic_write_checked, atomic_write_checked_with_permissions,
     create_parent_dirs_with_rollback, parse_inspected_targets, read_file_bounded,
-    resolve_write_target_checked, run_rollback, targets_match, RollbackStep,
+    remove_file_clearing_readonly_checked, resolve_write_target_checked, run_rollback,
+    targets_match, RollbackStep, MAX_DIFF_INPUT_BYTES,
 };
 use crate::core::output::truncate_head;
 use crate::file_mutation_queue::{get_mutation_queue_key, with_file_mutation_queue_keys};
@@ -102,7 +103,7 @@ enum ResolvedHunk {
 }
 
 enum DeleteBytes {
-    Present(Vec<u8>),
+    Present(Arc<[u8]>),
     PresentOversized,
 }
 
@@ -111,7 +112,7 @@ enum PreparedHunk {
         queue_key: String,
         full_path: PathBuf,
         expected_target: PathBuf,
-        new_bytes: Vec<u8>,
+        new_bytes: Arc<[u8]>,
         post_hash: [u8; 32],
     },
     Delete {
@@ -126,8 +127,9 @@ enum PreparedHunk {
         queue_key: String,
         full_path: PathBuf,
         expected_target: PathBuf,
-        orig_bytes: Vec<u8>,
-        new_bytes: Vec<u8>,
+        orig_permissions: std::fs::Permissions,
+        orig_bytes: Arc<[u8]>,
+        new_bytes: Arc<[u8]>,
         post_hash: [u8; 32],
     },
     Move {
@@ -140,8 +142,8 @@ enum PreparedHunk {
         expected_to: PathBuf,
         is_case_only: bool,
         from_permissions: std::fs::Permissions,
-        orig_bytes: Vec<u8>,
-        new_bytes: Vec<u8>,
+        orig_bytes: Arc<[u8]>,
+        new_bytes: Arc<[u8]>,
         post_hash: [u8; 32],
     },
 }
@@ -150,8 +152,8 @@ struct DiffInput {
     kind: &'static str,
     header_old: String,
     header_new: String,
-    orig: Option<Vec<u8>>,
-    new: Option<Vec<u8>>,
+    orig: Option<Arc<[u8]>>,
+    new: Option<Arc<[u8]>>,
     oversized: bool,
 }
 
@@ -200,7 +202,7 @@ async fn read_regular_file_checked(
     path: &Path,
     display_label: &str,
     follow_symlinks: bool,
-) -> Result<Vec<u8>, String> {
+) -> Result<(Arc<[u8]>, std::fs::Metadata), String> {
     let meta = if follow_symlinks {
         tokio::fs::metadata(path).await
     } else {
@@ -219,7 +221,7 @@ async fn read_regular_file_checked(
         ));
     }
     match read_file_bounded(path, MAX_PATCH_FILE_BYTES).await {
-        Ok(Some(bytes)) => Ok(bytes),
+        Ok(Some(bytes)) => Ok((Arc::from(bytes), meta)),
         Ok(None) => Err(format!(
             "File '{display_label}' is too large to patch (exceeds {MAX_PATCH_FILE_BYTES} byte limit)"
         )),
@@ -269,7 +271,7 @@ async fn prepare_patch_hunks(
                 ensure_locked_key(locked_keys, &queue_key, &raw_path)?;
                 insert_unique_key(&mut seen_keys, &queue_key, &raw_path)?;
                 touched_keys.push(queue_key.clone());
-                let new_bytes = contents.into_bytes();
+                let new_bytes: Arc<[u8]> = Arc::from(contents.into_bytes());
                 let post_hash = sha256_bytes(&new_bytes);
                 prepared.push(PreparedHunk::Add {
                     queue_key,
@@ -312,7 +314,7 @@ async fn prepare_patch_hunks(
                         if record_undo && bytes.len() > MAX_SNAPSHOT_BYTES {
                             undo_unavailable = true;
                         }
-                        DeleteBytes::Present(bytes)
+                        DeleteBytes::Present(Arc::from(bytes))
                     }
                     None => {
                         if record_undo {
@@ -344,7 +346,7 @@ async fn prepare_patch_hunks(
                 insert_unique_key(&mut seen_keys, &queue_key, &raw_path)?;
                 touched_keys.push(queue_key.clone());
 
-                let orig_bytes =
+                let (orig_bytes, orig_meta) =
                     read_regular_file_checked(&current_target, &raw_path, true).await?;
                 if record_undo && orig_bytes.len() > MAX_SNAPSHOT_BYTES {
                     undo_unavailable = true;
@@ -357,12 +359,13 @@ async fn prepare_patch_hunks(
                         "No changes made to '{raw_path}'. Patch produced identical content."
                     ));
                 }
-                let new_bytes = new_text.into_bytes();
+                let new_bytes: Arc<[u8]> = Arc::from(new_text.into_bytes());
                 let post_hash = sha256_bytes(&new_bytes);
                 prepared.push(PreparedHunk::Update {
                     queue_key,
                     full_path,
                     expected_target,
+                    orig_permissions: orig_meta.permissions(),
                     orig_bytes,
                     new_bytes,
                     post_hash,
@@ -384,19 +387,13 @@ async fn prepare_patch_hunks(
                 let expected_to =
                     validate_inspected_path(inspected_targets, &raw_to, &current_to)?;
 
-                let from_meta = tokio::fs::symlink_metadata(&full_from)
-                    .await
-                    .map_err(|e| format!("Failed to stat '{raw_from}': {e}"))?;
-                if !from_meta.file_type().is_file() {
-                    return Err(format!(
-                        "Refusing to patch '{raw_from}': target must be a regular file"
-                    ));
-                }
-
                 let from_key = get_mutation_queue_key(&current_from);
                 let to_key = get_mutation_queue_key(&current_to);
                 let is_case_only = from_key == to_key;
                 ensure_locked_key(locked_keys, &from_key, &raw_from)?;
+
+                let (orig_bytes, from_meta) =
+                    read_regular_file_checked(&full_from, &raw_from, false).await?;
 
                 if is_case_only {
                     ensure_locked_key(locked_keys, &to_key, &raw_to)?;
@@ -457,17 +454,15 @@ async fn prepare_patch_hunks(
                     touched_keys.push(to_key.clone());
                 }
 
-                let orig_bytes =
-                    read_regular_file_checked(&full_from, &raw_from, false).await?;
                 if record_undo && orig_bytes.len() > MAX_SNAPSHOT_BYTES {
                     undo_unavailable = true;
                 }
-                let new_bytes = if chunks.is_empty() {
-                    orig_bytes.clone()
+                let new_bytes: Arc<[u8]> = if chunks.is_empty() {
+                    Arc::clone(&orig_bytes)
                 } else {
                     let orig_text = std::str::from_utf8(&orig_bytes)
                         .map_err(|e| format!("File '{raw_from}' is not valid UTF-8: {e}"))?;
-                    apply_update_chunks(orig_text, &raw_from, &chunks)?.into_bytes()
+                    Arc::from(apply_update_chunks(orig_text, &raw_from, &chunks)?.into_bytes())
                 };
                 let post_hash = sha256_bytes(&new_bytes);
                 prepared.push(PreparedHunk::Move {
@@ -510,7 +505,7 @@ async fn remove_regular_file_checked(
             "Refusing to delete '{raw_label}': target changed before delete"
         ));
     }
-    tokio::fs::remove_file(full_path)
+    remove_file_clearing_readonly_checked(full_path)
         .await
         .map_err(|e| format!("Failed to delete '{raw_label}': {e}"))
 }
@@ -544,6 +539,7 @@ async fn execute_patch_phase2(prepared: &[PreparedHunk]) -> Result<(), Phase2Err
                 PreparedHunk::Update {
                     full_path,
                     expected_target,
+                    orig_permissions,
                     orig_bytes,
                     new_bytes,
                     ..
@@ -552,8 +548,8 @@ async fn execute_patch_phase2(prepared: &[PreparedHunk]) -> Result<(), Phase2Err
                     rollback_log.push(RollbackStep::RestoreFile {
                         req: full_path.clone(),
                         expected_target: expected_target.clone(),
-                        bytes: orig_bytes.clone(),
-                        permissions: None,
+                        bytes: orig_bytes.to_vec(),
+                        permissions: Some(orig_permissions.clone()),
                     });
                 }
                 PreparedHunk::Move {
@@ -610,7 +606,7 @@ async fn execute_patch_phase2(prepared: &[PreparedHunk]) -> Result<(), Phase2Err
                     from_expected: expected_to.clone(),
                     to_req: full_from.clone(),
                     to_expected: expected_from.clone(),
-                    bytes: orig_bytes.clone(),
+                    bytes: orig_bytes.to_vec(),
                 });
             }
         }
@@ -630,7 +626,7 @@ async fn execute_patch_phase2(prepared: &[PreparedHunk]) -> Result<(), Phase2Err
                     rollback_log.push(RollbackStep::RestoreFile {
                         req: full_path.clone(),
                         expected_target: expected_target.clone(),
-                        bytes: bytes.clone(),
+                        bytes: bytes.to_vec(),
                         permissions: Some(orig_permissions.clone()),
                     });
                 }
@@ -647,7 +643,7 @@ async fn execute_patch_phase2(prepared: &[PreparedHunk]) -> Result<(), Phase2Err
                     rollback_log.push(RollbackStep::RestoreFile {
                         req: full_from.clone(),
                         expected_target: expected_from.clone(),
-                        bytes: orig_bytes.clone(),
+                        bytes: orig_bytes.to_vec(),
                         permissions: Some(from_permissions.clone()),
                     });
                 }
@@ -788,7 +784,7 @@ fn collect_outputs_and_undo_ops(
                 let disp = context::display_relative_path(&full_path, cwd);
                 summary_lines.push(format!("A {disp}"));
                 files_json.push(json!({ "op": "add", "path": disp }));
-                let oversized = new_bytes.len() > MAX_TOTAL_UNDO_BYTES;
+                let oversized = new_bytes.len() > MAX_DIFF_INPUT_BYTES;
                 if record_undo && !*undo_unavailable {
                     undo_ops.push(UndoOp::DeleteCreated {
                         queue_key,
@@ -811,6 +807,7 @@ fn collect_outputs_and_undo_ops(
                 full_path,
                 expected_target,
                 orig_bytes,
+                orig_permissions,
                 ..
             } => {
                 let disp = context::display_relative_path(&full_path, cwd);
@@ -824,20 +821,22 @@ fn collect_outputs_and_undo_ops(
                                     queue_key,
                                     path: full_path,
                                     target: expected_target,
-                                    pre_bytes: Arc::from(bytes.clone()),
+                                    pre_bytes: Arc::clone(&bytes),
                                     expected_post_hash: None,
+                                    permissions: Some(orig_permissions),
                                 });
                             } else {
                                 *undo_unavailable = true;
                             }
                         }
+                        let oversized = bytes.len() > MAX_DIFF_INPUT_BYTES;
                         diff_inputs.push(DiffInput {
                             kind: "D",
                             header_old: disp.clone(),
                             header_new: disp,
-                            orig: Some(bytes),
+                            orig: (!oversized).then_some(bytes),
                             new: None,
-                            oversized: false,
+                            oversized,
                         });
                     }
                     DeleteBytes::PresentOversized => {
@@ -859,6 +858,7 @@ fn collect_outputs_and_undo_ops(
                 queue_key,
                 full_path,
                 expected_target,
+                orig_permissions,
                 orig_bytes,
                 new_bytes,
                 post_hash,
@@ -867,16 +867,17 @@ fn collect_outputs_and_undo_ops(
                 let disp = context::display_relative_path(&full_path, cwd);
                 summary_lines.push(format!("M {disp}"));
                 files_json.push(json!({ "op": "update", "path": disp }));
-                let oversized = orig_bytes.len() > MAX_TOTAL_UNDO_BYTES
-                    || new_bytes.len() > MAX_TOTAL_UNDO_BYTES;
+                let oversized = orig_bytes.len() > MAX_DIFF_INPUT_BYTES
+                    || new_bytes.len() > MAX_DIFF_INPUT_BYTES;
                 if record_undo && !*undo_unavailable {
                     if orig_bytes.len() <= MAX_SNAPSHOT_BYTES {
                         undo_ops.push(UndoOp::RestoreExisted {
                             queue_key,
                             path: full_path,
                             target: expected_target,
-                            pre_bytes: Arc::from(orig_bytes.clone()),
+                            pre_bytes: Arc::clone(&orig_bytes),
                             expected_post_hash: Some(post_hash),
+                            permissions: Some(orig_permissions),
                         });
                     } else {
                         *undo_unavailable = true;
@@ -898,6 +899,7 @@ fn collect_outputs_and_undo_ops(
                 full_to,
                 expected_from,
                 expected_to,
+                from_permissions,
                 orig_bytes,
                 new_bytes,
                 post_hash,
@@ -907,8 +909,8 @@ fn collect_outputs_and_undo_ops(
                 let disp_to = context::display_relative_path(&full_to, cwd);
                 summary_lines.push(format!("R {disp_from} -> {disp_to}"));
                 files_json.push(json!({ "op": "move", "from": disp_from, "path": disp_to }));
-                let oversized = orig_bytes.len() > MAX_TOTAL_UNDO_BYTES
-                    || new_bytes.len() > MAX_TOTAL_UNDO_BYTES;
+                let oversized = orig_bytes.len() > MAX_DIFF_INPUT_BYTES
+                    || new_bytes.len() > MAX_DIFF_INPUT_BYTES;
                 if record_undo && !*undo_unavailable {
                     if orig_bytes.len() <= MAX_SNAPSHOT_BYTES {
                         undo_ops.push(UndoOp::RevertMove {
@@ -918,8 +920,9 @@ fn collect_outputs_and_undo_ops(
                             to_path: full_to,
                             from_target: expected_from,
                             to_target: expected_to,
-                            pre_bytes: Arc::from(orig_bytes.clone()),
+                            pre_bytes: Arc::clone(&orig_bytes),
                             post_hash,
+                            permissions: Some(from_permissions),
                         });
                     } else {
                         *undo_unavailable = true;
@@ -998,7 +1001,9 @@ impl AgentTool for ApplyPatchTool {
             match hunk {
                 PatchHunk::AddFile { path, contents } => {
                     let full_path = context::resolve_path(&self.cwd, &effective_policy, &path)?;
-                    lock_paths.push(full_path.clone());
+                    let lock_target = resolve_write_target_checked(&full_path).await?;
+                    effective_policy.validate(&lock_target)?;
+                    lock_paths.push(lock_target);
                     resolved.push(ResolvedHunk::Add {
                         raw_path: path,
                         full_path,
@@ -1007,7 +1012,9 @@ impl AgentTool for ApplyPatchTool {
                 }
                 PatchHunk::DeleteFile { path } => {
                     let full_path = context::resolve_path(&self.cwd, &effective_policy, &path)?;
-                    lock_paths.push(full_path.clone());
+                    let lock_target = resolve_write_target_checked(&full_path).await?;
+                    effective_policy.validate(&lock_target)?;
+                    lock_paths.push(lock_target);
                     resolved.push(ResolvedHunk::Delete {
                         raw_path: path,
                         full_path,
@@ -1035,8 +1042,12 @@ impl AgentTool for ApplyPatchTool {
                 } => {
                     let full_from = context::resolve_path(&self.cwd, &effective_policy, &path)?;
                     let full_to = context::resolve_path(&self.cwd, &effective_policy, &dest)?;
-                    lock_paths.push(full_from.clone());
-                    lock_paths.push(full_to.clone());
+                    let lock_from = resolve_write_target_checked(&full_from).await?;
+                    let lock_to = resolve_write_target_checked(&full_to).await?;
+                    effective_policy.validate(&lock_from)?;
+                    effective_policy.validate(&lock_to)?;
+                    lock_paths.push(lock_from);
+                    lock_paths.push(lock_to);
                     resolved.push(ResolvedHunk::Move {
                         raw_from: path,
                         raw_to: dest,
@@ -1945,8 +1956,8 @@ mod tests {
                 expected_to: context::canonicalize_lossy(&to_path),
                 is_case_only: true,
                 from_permissions: from_perms,
-                orig_bytes: b"fn old() {}\n".to_vec(),
-                new_bytes: b"fn renamed() {}\n".to_vec(),
+                orig_bytes: Arc::from(b"fn old() {}\n".as_slice()),
+                new_bytes: Arc::from(b"fn renamed() {}\n".as_slice()),
                 post_hash: sha256_bytes(b"fn renamed() {}\n"),
             },
             PreparedHunk::Delete {
@@ -1954,7 +1965,7 @@ mod tests {
                 queue_key: get_mutation_queue_key(&missing_path),
                 full_path: missing_path.clone(),
                 expected_target: context::canonicalize_lossy(&missing_path),
-                orig_bytes: DeleteBytes::Present(b"x".to_vec()),
+                orig_bytes: DeleteBytes::Present(Arc::from(b"x".as_slice())),
                 orig_permissions: huge_perms.clone(),
             },
         ];
@@ -1991,6 +2002,7 @@ mod tests {
             bytes: b"old".to_vec(),
             timestamp_ms: 0,
             target: context::canonicalize_lossy(&seeded_path),
+            permissions: None,
         };
         assert!(store.push_snapshot(&seeded_path, seeded_snap));
         assert!(store.has_snapshot(&seeded_path));

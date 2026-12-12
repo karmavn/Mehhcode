@@ -1,6 +1,13 @@
-use crate::ansi::{truncate_to_width, wrap_text_with_ansi};
+use std::borrow::Cow;
+
+use unicode_segmentation::UnicodeSegmentation;
+
+use crate::ansi::{
+    ansi_code_len, sanitize_terminal_text_cow, truncate_to_width, visible_width,
+    wrap_text_with_ansi,
+};
 use crate::theme::Theme;
-use crate::tui::Component;
+use crate::tui::{Component, CURSOR_MARKER};
 
 /// Plain or padded text component with ANSI-safe word wrapping.
 #[derive(Debug, Clone)]
@@ -29,11 +36,21 @@ fn close_trailing_styles(line: &str, out: &mut String) {
     }
     let mut tracker = crate::ansi::AnsiCodeTracker::default();
     crate::ansi::process_ansi_in_str(line, &mut tracker);
-    if tracker.has_active_codes() {
-        if let Some((_, _, ref term)) = tracker.active_hyperlink {
-            out.push_str("\x1b]8;;");
-            out.push_str(term);
-        }
+    if let Some((_, _, ref term)) = tracker.active_hyperlink {
+        out.push_str("\x1b]8;;");
+        out.push_str(term);
+    }
+    let has_sgr = tracker.bold
+        || tracker.dim
+        || tracker.italic
+        || tracker.underline
+        || tracker.blink
+        || tracker.inverse
+        || tracker.hidden
+        || tracker.strikethrough
+        || tracker.fg_color.is_some()
+        || tracker.bg_color.is_some();
+    if has_sgr {
         out.push_str("\x1b[0m");
     }
 }
@@ -43,11 +60,8 @@ impl Component for Text {
         if width == 0 {
             return Vec::new();
         }
-        let pad_x = self.padding_x;
+        let pad_x = self.padding_x.min(width.saturating_sub(1) / 2);
         let inner_width = width.saturating_sub(pad_x.saturating_mul(2));
-        if inner_width == 0 {
-            return Vec::new();
-        }
         let wrapped = wrap_text_with_ansi(&self.content, inner_width);
         if pad_x == 0 {
             wrapped
@@ -154,6 +168,44 @@ impl BorderedBox {
     }
 }
 
+fn insert_cursor_before_last_visible_grapheme(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    let mut last_idx: Option<usize> = None;
+    while i < bytes.len() {
+        if bytes[i] == 0x1b {
+            let len = ansi_code_len(s, i);
+            if len > 0 {
+                i += len;
+                continue;
+            }
+        }
+        let mut chunk_end = i;
+        while chunk_end < bytes.len() {
+            if bytes[chunk_end] == 0x1b && ansi_code_len(s, chunk_end) > 0 {
+                break;
+            }
+            chunk_end += 1;
+        }
+        for (rel_s, g) in s[i..chunk_end].grapheme_indices(true) {
+            if visible_width(g) > 0 {
+                last_idx = Some(i + rel_s);
+            }
+        }
+        i = chunk_end;
+    }
+    let mut out = String::with_capacity(s.len() + CURSOR_MARKER.len());
+    if let Some(idx) = last_idx {
+        out.push_str(&s[..idx]);
+        out.push_str(CURSOR_MARKER);
+        out.push_str(&s[idx..]);
+    } else {
+        out.push_str(s);
+        out.push_str(CURSOR_MARKER);
+    }
+    out
+}
+
 impl Component for BorderedBox {
     fn render(&self, width: usize) -> Vec<String> {
         if width < 3 {
@@ -164,85 +216,139 @@ impl Component for BorderedBox {
         let inner_width = width - 2;
         let child_lines = self.child.render(inner_width);
         let mut lines = Vec::with_capacity(child_lines.len() + 2);
-        let mut h_fill = String::with_capacity(inner_width * h.len_utf8());
-        h_fill.extend(std::iter::repeat_n(h, inner_width));
         let mut v_buf = [0u8; 4];
         let v_str = v.encode_utf8(&mut v_buf);
-        let left = paint(&self.border_color, v_str);
-        let right = paint(&self.border_color, v_str);
+        let border_edge = paint(&self.border_color, v_str);
 
-        // Top line with optional title
+        let build_plain_border = |left_ch: char, right_ch: char| -> String {
+            let mut s = String::with_capacity(
+                self.border_color.len() + inner_width * h.len_utf8() + 12,
+            );
+            s.push_str(&self.border_color);
+            s.push(left_ch);
+            s.extend(std::iter::repeat_n(h, inner_width));
+            s.push(right_ch);
+            if !self.border_color.is_empty() {
+                s.push_str("\x1b[0m");
+            }
+            s
+        };
+
+        // Top line with optional non-empty title
         let top_line = if let Some(ref title) = self.title {
-            let sanitized_title = crate::ansi::sanitize_terminal_text(title, false);
-            let title_w = crate::ansi::visible_width(&sanitized_title);
-            let fitted = if title_w + 4 <= inner_width {
-                Some((std::borrow::Cow::Borrowed(sanitized_title.as_str()), title_w))
-            } else if inner_width >= 6 {
-                let truncated =
-                    truncate_to_width(&sanitized_title, inner_width.saturating_sub(4), "…", false);
-                let trunc_w = crate::ansi::visible_width(&truncated);
-                Some((std::borrow::Cow::Owned(truncated), trunc_w))
+            let sanitized_title = sanitize_terminal_text_cow(title, false);
+            let title_w = visible_width(&sanitized_title);
+            if sanitized_title.is_empty() || title_w == 0 {
+                build_plain_border(tl, tr)
             } else {
-                None
-            };
-            if let Some((display_title, display_w)) = fitted {
-                let right_pad = inner_width - display_w - 3;
-                let mut top_inner = String::with_capacity(inner_width + 16);
-                top_inner.push(tl);
-                top_inner.push(h);
-                top_inner.push(' ');
-                if !self.title_color.is_empty() {
-                    top_inner.push_str("\x1b[0m");
-                    top_inner.push_str(&self.title_color);
-                    top_inner.push_str(&display_title);
-                    top_inner.push_str("\x1b[0m");
-                    top_inner.push_str(&self.border_color);
+                let fitted = if title_w + 4 <= inner_width {
+                    Some((Cow::Borrowed(sanitized_title.as_ref()), title_w))
+                } else if inner_width >= 6 {
+                    let truncated =
+                        truncate_to_width(&sanitized_title, inner_width.saturating_sub(4), "…", false);
+                    let trunc_w = visible_width(&truncated);
+                    Some((Cow::Owned(truncated), trunc_w))
                 } else {
-                    top_inner.push_str(&display_title);
-                    if !self.border_color.is_empty() {
-                        top_inner.push_str(&self.border_color);
+                    None
+                };
+                if let Some((display_title, display_w)) = fitted {
+                    let right_pad = inner_width.saturating_sub(display_w + 3);
+                    let mut top_out = String::with_capacity(
+                        self.border_color.len() * 2 + self.title_color.len() + inner_width + 24,
+                    );
+                    top_out.push_str(&self.border_color);
+                    top_out.push(tl);
+                    top_out.push(h);
+                    top_out.push(' ');
+                    if !self.title_color.is_empty() {
+                        top_out.push_str("\x1b[0m");
+                        top_out.push_str(&self.title_color);
+                        top_out.push_str(&display_title);
+                        top_out.push_str("\x1b[0m");
+                        top_out.push_str(&self.border_color);
+                    } else {
+                        top_out.push_str(&display_title);
                     }
+                    top_out.push(' ');
+                    top_out.extend(std::iter::repeat_n(h, right_pad));
+                    top_out.push(tr);
+                    if !self.border_color.is_empty() {
+                        top_out.push_str("\x1b[0m");
+                    }
+                    top_out
+                } else {
+                    build_plain_border(tl, tr)
                 }
-                top_inner.push(' ');
-                top_inner.extend(std::iter::repeat_n(h, right_pad));
-                top_inner.push(tr);
-                paint(&self.border_color, &top_inner)
-            } else {
-                paint(&self.border_color, &format!("{tl}{h_fill}{tr}"))
             }
         } else {
-            paint(&self.border_color, &format!("{tl}{h_fill}{tr}"))
+            build_plain_border(tl, tr)
         };
         lines.push(top_line);
 
         // Child lines with vertical borders. Paint only the border glyphs:
         // wrapping the whole line would tint plain child text (e.g. the prompt
         // input) with the border color, which is nearly invisible in dark themes.
-        for line in child_lines {
-            let line_w = crate::ansi::visible_width(&line);
-            let (fitted, fitted_w) = if line_w > inner_width {
-                let has_cursor = line.contains(crate::tui::CURSOR_MARKER);
-                let mut truncated = truncate_to_width(&line, inner_width, "", false);
-                if has_cursor && !truncated.contains(crate::tui::CURSOR_MARKER) {
-                    truncated.push_str(crate::tui::CURSOR_MARKER);
-                }
-                let w = crate::ansi::visible_width(&truncated);
-                (truncated, w)
-            } else {
-                (line, line_w)
-            };
-            let pad = inner_width.saturating_sub(fitted_w);
-            let mut row = String::with_capacity(left.len() + fitted.len() + pad + right.len() + 16);
-            row.push_str(&left);
-            row.push_str(&fitted);
-            close_trailing_styles(&fitted, &mut row);
-            row.extend(std::iter::repeat_n(' ', pad));
-            row.push_str(&right);
-            lines.push(row);
+        for child_line in child_lines {
+            for raw_line in child_line.split('\n').map(|s| s.trim_end_matches('\r')) {
+                let cleaned_line: Cow<'_, str> = if raw_line.contains('\r') {
+                    Cow::Owned(raw_line.replace('\r', ""))
+                } else {
+                    Cow::Borrowed(raw_line)
+                };
+                let line = cleaned_line.as_ref();
+                let line_w = visible_width(line);
+                let (fitted, fitted_w) = if line_w > inner_width {
+                    let has_cursor = line.contains(CURSOR_MARKER);
+                    let mut truncated = truncate_to_width(line, inner_width, "", false);
+                    let mut w = visible_width(&truncated);
+                    if has_cursor {
+                        if w >= inner_width {
+                            let needs_reposition = match truncated.find(CURSOR_MARKER) {
+                                None => true,
+                                Some(pos) => {
+                                    visible_width(&truncated[pos + CURSOR_MARKER.len()..]) == 0
+                                }
+                            };
+                            if needs_reposition {
+                                let stripped = truncated.replace(CURSOR_MARKER, "");
+                                truncated = insert_cursor_before_last_visible_grapheme(&stripped);
+                                w = visible_width(&truncated);
+                            }
+                        } else if !truncated.contains(CURSOR_MARKER) {
+                            truncated.push_str(CURSOR_MARKER);
+                        }
+                    }
+                    (Cow::Owned(truncated), w)
+                } else if line_w == inner_width {
+                    if let Some(pos) = line.find(CURSOR_MARKER) {
+                        if visible_width(&line[pos + CURSOR_MARKER.len()..]) == 0 {
+                            let stripped = line.replace(CURSOR_MARKER, "");
+                            let adjusted = insert_cursor_before_last_visible_grapheme(&stripped);
+                            (Cow::Owned(adjusted), line_w)
+                        } else {
+                            (Cow::Borrowed(line), line_w)
+                        }
+                    } else {
+                        (Cow::Borrowed(line), line_w)
+                    }
+                } else {
+                    (Cow::Borrowed(line), line_w)
+                };
+                let pad = inner_width.saturating_sub(fitted_w);
+                let mut row = String::with_capacity(
+                    border_edge.len() * 2 + fitted.len() + pad + 16,
+                );
+                row.push_str(&border_edge);
+                row.push_str(&fitted);
+                close_trailing_styles(&fitted, &mut row);
+                row.extend(std::iter::repeat_n(' ', pad));
+                row.push_str(&border_edge);
+                lines.push(row);
+            }
         }
 
         // Bottom line
-        lines.push(paint(&self.border_color, &format!("{bl}{h_fill}{br}")));
+        lines.push(build_plain_border(bl, br));
 
         lines
     }
@@ -304,10 +410,11 @@ impl Component for Loader {
             return Vec::new();
         }
         let spinner = BRAILLE_FRAMES[self.frame % BRAILLE_FRAMES.len()];
+        let clean_label = sanitize_terminal_text_cow(&self.label, false);
         let line = format!(
             "{} {}",
             self.theme.fg(&self.theme.accent, spinner),
-            self.label
+            clean_label
         );
         wrap_text_with_ansi(&line, width)
     }
@@ -344,6 +451,38 @@ impl SelectItem {
     }
 }
 
+#[derive(Default)]
+struct SelectFilterCacheInner {
+    filter: String,
+    fingerprint: u64,
+    indices: Vec<usize>,
+}
+
+#[derive(Default)]
+struct SelectFilterCache(std::sync::Mutex<Option<SelectFilterCacheInner>>);
+
+impl Clone for SelectFilterCache {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl std::fmt::Debug for SelectFilterCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SelectFilterCache").finish()
+    }
+}
+
+#[inline]
+fn fnv_feed(hash: &mut u64, bytes: &[u8]) {
+    for &b in bytes {
+        *hash ^= u64::from(b);
+        *hash = hash.wrapping_mul(0x100000001b3);
+    }
+    *hash ^= 0xff;
+    *hash = hash.wrapping_mul(0x100000001b3);
+}
+
 /// Interactive scrollable selection list with filtering.
 #[derive(Debug, Clone)]
 pub struct SelectList {
@@ -352,6 +491,7 @@ pub struct SelectList {
     pub selected: usize,
     pub max_visible: usize,
     pub theme: Theme,
+    filtered_cache: SelectFilterCache,
 }
 
 impl SelectList {
@@ -366,6 +506,7 @@ impl SelectList {
             selected: 0,
             max_visible: max_visible.max(1),
             theme,
+            filtered_cache: SelectFilterCache::default(),
         }
     }
 
@@ -374,21 +515,50 @@ impl SelectList {
         self
     }
 
+    fn invalidate_filter_cache(&self) {
+        if let Ok(mut guard) = self.filtered_cache.0.lock() {
+            *guard = None;
+        }
+    }
+
+    fn items_fingerprint(&self) -> u64 {
+        let mut h: u64 = 0xcbf29ce484222325;
+        fnv_feed(&mut h, &self.items.len().to_le_bytes());
+        for item in &self.items {
+            fnv_feed(&mut h, item.id.as_bytes());
+            fnv_feed(&mut h, item.label.as_bytes());
+            if let Some(ref d) = item.description {
+                fnv_feed(&mut h, d.as_bytes());
+            }
+        }
+        h
+    }
+
     pub fn set_items(&mut self, items: Vec<SelectItem>) {
         self.items = items;
         self.selected = 0;
+        self.invalidate_filter_cache();
     }
 
     pub fn set_filter(&mut self, filter: &str) {
         self.filter = filter.to_string();
         self.selected = 0;
+        self.invalidate_filter_cache();
     }
 
     pub fn filtered_indices(&self) -> Vec<usize> {
         if self.filter.trim().is_empty() {
             return (0..self.items.len()).collect();
         }
-        crate::fuzzy::fuzzy_filter_indexed(&self.items, &self.filter, |item| {
+        let fp = self.items_fingerprint();
+        if let Ok(guard) = self.filtered_cache.0.lock() {
+            if let Some(ref cached) = *guard {
+                if cached.fingerprint == fp && cached.filter == self.filter {
+                    return cached.indices.clone();
+                }
+            }
+        }
+        let indices: Vec<usize> = crate::fuzzy::fuzzy_filter_indexed(&self.items, &self.filter, |item| {
             if let Some(desc) = &item.description {
                 format!("{} {} {}", item.label, item.id, desc)
             } else {
@@ -397,15 +567,31 @@ impl SelectList {
         })
         .into_iter()
         .map(|(idx, _)| idx)
-        .collect()
+        .collect();
+        if let Ok(mut guard) = self.filtered_cache.0.lock() {
+            *guard = Some(SelectFilterCacheInner {
+                filter: self.filter.clone(),
+                fingerprint: fp,
+                indices: indices.clone(),
+            });
+        }
+        indices
+    }
+
+    fn filtered_len(&self) -> usize {
+        if self.filter.trim().is_empty() {
+            self.items.len()
+        } else {
+            self.filtered_indices().len()
+        }
     }
 
     pub fn move_up(&mut self) {
-        let filtered = self.filtered_indices();
-        if !filtered.is_empty() {
-            let cur = self.selected.min(filtered.len() - 1);
+        let len = self.filtered_len();
+        if len > 0 {
+            let cur = self.selected.min(len - 1);
             if cur == 0 {
-                self.selected = filtered.len() - 1;
+                self.selected = len - 1;
             } else {
                 self.selected = cur - 1;
             }
@@ -413,38 +599,45 @@ impl SelectList {
     }
 
     pub fn move_down(&mut self) {
-        let filtered = self.filtered_indices();
-        if !filtered.is_empty() {
-            let cur = self.selected.min(filtered.len() - 1);
-            self.selected = (cur + 1) % filtered.len();
+        let len = self.filtered_len();
+        if len > 0 {
+            let cur = self.selected.min(len - 1);
+            self.selected = (cur + 1) % len;
         }
     }
 
     pub fn page_up(&mut self) {
-        let filtered = self.filtered_indices();
-        if filtered.is_empty() {
+        let len = self.filtered_len();
+        if len == 0 {
             return;
         }
-        let cur = self.selected.min(filtered.len() - 1);
+        let cur = self.selected.min(len - 1);
         self.selected = cur.saturating_sub(self.max_visible);
     }
 
     pub fn page_down(&mut self) {
-        let filtered = self.filtered_indices();
-        if filtered.is_empty() {
+        let len = self.filtered_len();
+        if len == 0 {
             return;
         }
-        let cur = self.selected.min(filtered.len() - 1);
-        self.selected = (cur + self.max_visible).min(filtered.len() - 1);
+        let cur = self.selected.min(len - 1);
+        self.selected = (cur + self.max_visible).min(len - 1);
     }
 
     pub fn selected_item(&self) -> Option<&SelectItem> {
+        if self.filter.trim().is_empty() {
+            if self.items.is_empty() {
+                return None;
+            }
+            let sel = self.selected.min(self.items.len() - 1);
+            return self.items.get(sel);
+        }
         let filtered = self.filtered_indices();
         if filtered.is_empty() {
             return None;
         }
         let sel = self.selected.min(filtered.len() - 1);
-        Some(&self.items[filtered[sel]])
+        self.items.get(filtered[sel])
     }
 
     /// Returns `(start, end, filtered_indices)` for the currently visible viewport rows.
@@ -458,10 +651,11 @@ impl SelectList {
         if total == 0 {
             return (0, 0);
         }
-        let clamped_sel = selected.min(total.saturating_sub(1));
+        let clamped_sel = selected.min(total - 1);
         let max_vis = max_visible.max(1).min(total);
-        let start = (clamped_sel as isize - (max_vis as isize / 2))
-            .clamp(0, (total as isize - max_vis as isize).max(0)) as usize;
+        let start = clamped_sel
+            .saturating_sub(max_vis / 2)
+            .min(total.saturating_sub(max_vis));
         let end = (start + max_vis).min(total);
         (start, end)
     }
@@ -474,8 +668,23 @@ impl SelectList {
         max_visible: usize,
         filtered: &[usize],
     ) -> (Vec<String>, usize, usize) {
-        let (start, end) = Self::visible_bounds(self.selected, max_visible, filtered.len());
-        if filtered.is_empty() {
+        if width == 0 {
+            return (Vec::new(), 0, 0);
+        }
+        let valid_filtered: Cow<'_, [usize]> = if filtered.iter().all(|&idx| idx < self.items.len())
+        {
+            Cow::Borrowed(filtered)
+        } else {
+            Cow::Owned(
+                filtered
+                    .iter()
+                    .copied()
+                    .filter(|&idx| idx < self.items.len())
+                    .collect(),
+            )
+        };
+        let (start, end) = Self::visible_bounds(self.selected, max_visible, valid_filtered.len());
+        if valid_filtered.is_empty() {
             if self.filter.trim().is_empty() {
                 return (
                     vec![truncate_to_width(
@@ -488,11 +697,12 @@ impl SelectList {
                     0,
                 );
             }
-            let clean_filter = crate::ansi::sanitize_terminal_text(self.filter.trim(), false);
+            let clean_filter = sanitize_terminal_text_cow(self.filter.trim(), false);
             let msg = format!(
                 "No match for '{clean_filter}' · Backspace or Esc to clear"
             );
-            let lines = wrap_text_with_ansi(&msg, width.saturating_sub(4).max(10))
+            let wrap_w = width.saturating_sub(4).max(1);
+            let lines = wrap_text_with_ansi(&msg, wrap_w)
                 .into_iter()
                 .map(|w| {
                     truncate_to_width(
@@ -506,62 +716,56 @@ impl SelectList {
             return (lines, 0, 0);
         }
 
-        let selected = self.selected.min(filtered.len().saturating_sub(1));
+        let selected = self.selected.min(valid_filtered.len() - 1);
 
-        let max_label_width = filtered
+        let label_cap = width.saturating_sub(2).clamp(1, 36);
+        let max_label_width = valid_filtered
             .iter()
             .filter_map(|&idx| self.items.get(idx))
             .map(|item| {
-                let clean = crate::ansi::sanitize_terminal_text_cow(&item.label, false);
-                crate::ansi::visible_width(&clean)
+                let clean = sanitize_terminal_text_cow(&item.label, false);
+                visible_width(&clean)
             })
             .max()
             .unwrap_or(12)
-            .clamp(10, 36);
+            .clamp(10.min(label_cap), label_cap);
 
         let mut lines = Vec::with_capacity(end.saturating_sub(start));
         let reset = "\x1b[0m";
         let bg = theme.selected_bg.as_str();
-        for (vis_idx, &item_idx) in filtered[start..end].iter().enumerate() {
+        for (vis_idx, &item_idx) in valid_filtered[start..end].iter().enumerate() {
             let actual_idx = start + vis_idx;
-            let Some(item) = self.items.get(item_idx) else {
-                continue;
-            };
+            let item = &self.items[item_idx];
             let is_selected = actual_idx == selected;
 
-            let raw_clean_label = crate::ansi::sanitize_terminal_text_cow(&item.label, false);
-            let raw_label_len = crate::ansi::visible_width(&raw_clean_label);
-            let clean_label = if raw_label_len > max_label_width {
-                std::borrow::Cow::Owned(truncate_to_width(
-                    &raw_clean_label,
-                    max_label_width,
-                    "...",
-                    false,
-                ))
+            let raw_clean_label = sanitize_terminal_text_cow(&item.label, false);
+            let raw_label_len = visible_width(&raw_clean_label);
+            let (clean_label, label_len) = if raw_label_len > max_label_width {
+                let truncated = truncate_to_width(&raw_clean_label, max_label_width, "...", false);
+                let w = visible_width(&truncated);
+                (Cow::Owned(truncated), w)
             } else {
-                raw_clean_label
+                (raw_clean_label, raw_label_len)
             };
-            let label_len = crate::ansi::visible_width(&clean_label);
             let label_pad_len = max_label_width.saturating_sub(label_len);
-            let raw_clean_desc = crate::ansi::sanitize_terminal_text_cow(
-                item.description.as_deref().unwrap_or(""),
-                false,
-            );
+            let raw_clean_desc =
+                sanitize_terminal_text_cow(item.description.as_deref().unwrap_or(""), false);
             let desc_budget = width.saturating_sub(2 + max_label_width + 2);
-            let clean_desc = if desc_budget > 0
-                && crate::ansi::visible_width(&raw_clean_desc) > desc_budget
-            {
-                std::borrow::Cow::Owned(truncate_to_width(
-                    &raw_clean_desc,
-                    desc_budget,
-                    "...",
-                    false,
-                ))
+            let (clean_desc, desc_len) = if desc_budget == 0 || raw_clean_desc.is_empty() {
+                (Cow::Borrowed(""), 0)
             } else {
-                raw_clean_desc
+                let raw_desc_w = visible_width(&raw_clean_desc);
+                if raw_desc_w > desc_budget {
+                    let truncated = truncate_to_width(&raw_clean_desc, desc_budget, "...", false);
+                    let w = visible_width(&truncated);
+                    (Cow::Owned(truncated), w)
+                } else {
+                    (raw_clean_desc, raw_desc_w)
+                }
             };
-            let desc_len = crate::ansi::visible_width(&clean_desc);
-            let used = 2 + label_len + label_pad_len + 2 + desc_len;
+            let has_desc = !clean_desc.is_empty();
+            let sep_w = if has_desc { 2 } else { 0 };
+            let used = 2 + label_len + label_pad_len + sep_w + desc_len;
             let tail_pad_len = width.saturating_sub(used);
             let label_color = item.label_color.as_deref().unwrap_or(&theme.text);
 
@@ -576,11 +780,16 @@ impl SelectList {
                 line.push_str(label_color);
                 line.push_str(&clean_label);
                 line.extend(std::iter::repeat_n(' ', label_pad_len));
-                line.push_str("  ");
-                line.push_str(reset);
-                line.push_str(bg);
-                line.push_str(&theme.dim);
-                line.push_str(&clean_desc);
+                if has_desc {
+                    line.push_str("  ");
+                    line.push_str(reset);
+                    line.push_str(bg);
+                    line.push_str(&theme.dim);
+                    line.push_str(&clean_desc);
+                } else {
+                    line.push_str(reset);
+                    line.push_str(bg);
+                }
                 line.extend(std::iter::repeat_n(' ', tail_pad_len));
                 line.push_str(reset);
             } else {
@@ -588,15 +797,20 @@ impl SelectList {
                 line.push_str(label_color);
                 line.push_str(&clean_label);
                 line.extend(std::iter::repeat_n(' ', label_pad_len));
-                line.push_str("  ");
-                line.push_str(reset);
-                line.push_str(&theme.dim);
-                line.push_str(&clean_desc);
-                line.extend(std::iter::repeat_n(' ', tail_pad_len));
-                line.push_str(reset);
+                if has_desc {
+                    line.push_str("  ");
+                    line.push_str(reset);
+                    line.push_str(&theme.dim);
+                    line.push_str(&clean_desc);
+                    line.extend(std::iter::repeat_n(' ', tail_pad_len));
+                    line.push_str(reset);
+                } else {
+                    line.push_str(reset);
+                    line.extend(std::iter::repeat_n(' ', tail_pad_len));
+                }
             }
 
-            if crate::ansi::visible_width(&line) > width {
+            if used > width {
                 lines.push(truncate_to_width(&line, width, "...", false));
             } else {
                 lines.push(line);
@@ -887,11 +1101,95 @@ mod tests {
             vec![SelectItem::new("id", "x".repeat(50)).with_description("desc")],
             5,
         );
-        let (sl_lines, _, _) = sl.render_with_filtered(60, &Theme::dark(), 5, &[0, 99]);
+        let (sl_lines, sl_start, sl_end) = sl.render_with_filtered(60, &Theme::dark(), 5, &[0, 99]);
+        assert_eq!((sl_start, sl_end), (0, 1));
         let plain_row = crate::ansi::strip_ansi(&sl_lines[0]);
         assert!(
             plain_row.contains("desc"),
             "long label must truncate to max_label_width so description aligns: {plain_row:?}"
         );
+    }
+
+    #[test]
+    fn loader_sanitization_text_narrow_bordered_empty_title_newlines_and_select_list_edge_cases() {
+        // 1. Loader::render sanitizes label
+        let loader = Loader::new("\x1b]52;c;AAAA\x07\x1b[31mRunning\u{202E}...");
+        let loader_out = loader.render(40).join("\n");
+        assert!(!loader_out.contains("\x1b]52;"));
+        assert!(!loader_out.contains("\x1b[31m"));
+        assert!(!loader_out.contains('\u{202E}'));
+
+        // 2. Text::render does not vanish when width <= padding_x * 2
+        let text_lines = Text::new("hi").with_padding(2).render(4);
+        assert!(text_lines.join("").contains("hi"), "{text_lines:?}");
+
+        // 3. BorderedBox: empty title omits blank gap; embedded '\n' splits; overflow cursor does not hit right border
+        struct RawChild(Vec<String>);
+        impl Component for RawChild {
+            fn render(&self, _width: usize) -> Vec<String> {
+                self.0.clone()
+            }
+        }
+        let empty_title = BorderedBox::new(Box::new(RawChild(vec!["a\nb".into()]))).with_title("");
+        let et_lines = empty_title.render(10);
+        assert!(!et_lines[0].contains(' '), "empty title added spaces: {:?}", et_lines[0]);
+        assert_eq!(et_lines.len(), 4);
+
+        let overflow_cursor = BorderedBox::new(Box::new(RawChild(vec![format!(
+            "abcdef{CURSOR_MARKER}"
+        )])));
+        let oc_lines = overflow_cursor.render(7);
+        let mut term = crate::tui::MockTerminal::new(7, 3);
+        let mut tui = crate::tui::TuiRenderer::new();
+        tui.render_frame(&mut term, oc_lines, false).unwrap();
+        assert!(!term.full_output().contains("\x1b[7m│\x1b[27m"));
+
+        // Exact inner_width line ending in CURSOR_MARKER must not invert right border │
+        let exact_cursor = BorderedBox::new(Box::new(RawChild(vec![format!(
+            "> 123{CURSOR_MARKER}"
+        )])));
+        let ec_lines = exact_cursor.render(7);
+        let mut term2 = crate::tui::MockTerminal::new(7, 3);
+        let mut tui2 = crate::tui::TuiRenderer::new();
+        tui2.render_frame(&mut term2, ec_lines, false).unwrap();
+        let ec_out = term2.full_output();
+        assert!(!ec_out.contains("\x1b[7m│\x1b[27m"), "{ec_out:?}");
+        assert!(ec_out.contains("\x1b[7m3\x1b[27m"), "{ec_out:?}");
+
+        // 4. SelectList: width==0 empty; no-desc tight width keeps label intact; desc_budget==0 drops desc
+        let sl_empty_desc = SelectList::new(vec![SelectItem::new("id", "1234567890")], 4);
+        assert!(sl_empty_desc.render(0).is_empty());
+        let plain13 = crate::ansi::strip_ansi(&sl_empty_desc.render(13)[0]);
+        assert!(plain13.contains("1234567890"), "label truncated unnecessarily: {plain13:?}");
+
+        let sl_drop_desc = SelectList::new(
+            vec![SelectItem::new("id", "1234567890").with_description("long description")],
+            4,
+        );
+        let plain14 = crate::ansi::strip_ansi(&sl_drop_desc.render(14)[0]);
+        assert!(!plain14.contains("long"), "desc_budget==0 leaked description: {plain14:?}");
+
+        // 5. BorderedBox: mid-line '\r' stripped, zero-width title omits gaps, wide-char truncation keeps EOL cursor on pad, OSC8-only avoids \x1b[0m
+        let cr_box = BorderedBox::new(Box::new(RawChild(vec!["foo\rbar".into()]))).with_title("\u{200B}");
+        let cr_lines = cr_box.render(12);
+        assert!(!cr_lines[0].contains(' '), "zero-width title added spaces: {:?}", cr_lines[0]);
+        assert!(!cr_lines[1].contains('\r'), "mid-line CR leaked: {:?}", cr_lines[1]);
+
+        let wide_trunc = BorderedBox::new(Box::new(RawChild(vec![format!("a\u{4E16}{CURSOR_MARKER}")])));
+        let wt_lines = wide_trunc.render(4); // inner_width = 2; 'a' (1) fits, '\u{4E16}' (2) doesn't -> w=1 < inner_width=2 -> pad=1
+        assert!(
+            wt_lines[1].contains(CURSOR_MARKER),
+            "wide-char truncation must preserve CURSOR_MARKER: {:?}",
+            wt_lines[1]
+        );
+        let mut term3 = crate::tui::MockTerminal::new(4, 3);
+        let mut tui3 = crate::tui::TuiRenderer::new();
+        tui3.render_frame(&mut term3, wt_lines, false).unwrap();
+        let wt_out = term3.full_output();
+        assert!(!wt_out.contains("\x1b[7ma\x1b[27m"), "cursor moved off pad onto 'a': {wt_out:?}");
+
+        let mut osc_only_out = String::new();
+        close_trailing_styles("\x1b]8;;https://example.com\x07link", &mut osc_only_out);
+        assert_eq!(osc_only_out, "\x1b]8;;\x07");
     }
 }

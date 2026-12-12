@@ -45,35 +45,219 @@ pub fn html_to_text(html: &str) -> String {
     let src = &html[..input_limit];
     let mut extractor = TextExtractor::with_capacity(src.len());
     scan_html(src, &mut extractor);
-    collapse_blank_lines(extractor.out, MAX_HTML_BYTES)
+    collapse_blank_lines(&extractor.out, MAX_HTML_BYTES)
 }
 
-/// Zero-allocation ASCII case-insensitive substring check.
-#[inline]
-pub(crate) fn contains_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> bool {
-    let nlen = needle_lower.len();
-    if nlen == 0 {
-        return true;
-    }
-    if haystack.len() < nlen {
-        return false;
-    }
-    let first = needle_lower[0];
-    let limit = haystack.len() - nlen;
-    let mut i = 0;
-    while i <= limit {
-        if haystack[i].to_ascii_lowercase() == first
-            && haystack[i + 1..i + nlen].eq_ignore_ascii_case(&needle_lower[1..])
-        {
-            return true;
-        }
-        i += 1;
-    }
-    false
-}
+use crate::core::text::contains_ascii_ci;
 
 /// Strips common Markdown formatting syntax into plain readable text.
 pub fn strip_markdown_to_text(md: &str) -> String {
+    const MAX_INLINE_MD_DEPTH: usize = 32;
+
+    fn is_ident_byte(b: u8) -> bool {
+        b.is_ascii_alphanumeric() || b == b'_'
+    }
+
+    fn precompute_link_spans(s: &str) -> std::collections::HashMap<usize, (usize, usize)> {
+        let mut link_spans = std::collections::HashMap::new();
+        if !s.contains("](") {
+            return link_spans;
+        }
+        let bytes = s.as_bytes();
+        let mut bracket_stack: Vec<usize> = Vec::new();
+        let mut paren_candidates: std::collections::HashMap<usize, (usize, usize)> =
+            std::collections::HashMap::new();
+        for (idx, &b) in bytes.iter().enumerate() {
+            match b {
+                b'[' => bracket_stack.push(idx),
+                b']' => {
+                    if let Some(open_b) = bracket_stack.pop() {
+                        if bytes.get(idx + 1) == Some(&b'(') {
+                            paren_candidates.insert(idx + 1, (open_b, idx));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if paren_candidates.is_empty() {
+            return link_spans;
+        }
+        let mut paren_stack: Vec<usize> = Vec::new();
+        for (idx, &b) in bytes.iter().enumerate() {
+            match b {
+                b'(' => paren_stack.push(idx),
+                b')' => {
+                    if let Some(open_p) = paren_stack.pop() {
+                        if let Some((open_b, close_b)) = paren_candidates.remove(&open_p) {
+                            link_spans.insert(open_b, (close_b, idx));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        link_spans
+    }
+
+    fn find_matching_pair(
+        bytes: &[u8],
+        start: usize,
+        end: usize,
+        marker: u8,
+        len: usize,
+        forbid_alnum_after: bool,
+    ) -> Option<usize> {
+        let mut j = start + len;
+        while j + len <= end {
+            if bytes[j..j + len].iter().all(|&b| b == marker) {
+                let prev_ws = j > start && bytes[j - 1].is_ascii_whitespace();
+                let after_alnum = forbid_alnum_after
+                    && j + len < end
+                    && bytes[j + len].is_ascii_alphanumeric();
+                if !prev_ws && !after_alnum && j > start + len {
+                    return Some(j);
+                }
+            }
+            j += 1;
+        }
+        None
+    }
+
+    fn strip_inline_range(
+        s: &str,
+        start: usize,
+        end: usize,
+        link_spans: &std::collections::HashMap<usize, (usize, usize)>,
+        depth: usize,
+        out: &mut String,
+    ) {
+        if depth >= MAX_INLINE_MD_DEPTH {
+            out.push_str(&s[start..end]);
+            return;
+        }
+        let bytes = s.as_bytes();
+        let mut i = start;
+        let mut no_more_backtick = false;
+        let mut no_more_double_under = false;
+        let mut no_more_single_star = false;
+        let mut no_more_single_under = false;
+        while i < end {
+            // Inline code span: emit interior verbatim.
+            if bytes[i] == b'`' {
+                if !no_more_backtick {
+                    if let Some(rel_end) = s[i + 1..end].find('`') {
+                        out.push_str(&s[i + 1..i + 1 + rel_end]);
+                        i = i + 1 + rel_end + 1;
+                        continue;
+                    }
+                    no_more_backtick = true;
+                }
+                i += 1;
+                continue;
+            }
+            // Image ![alt](url) or link [label](url) using precomputed balanced bracket/paren spans.
+            let link_open = if bytes[i] == b'!' && i + 1 < end && bytes[i + 1] == b'[' {
+                Some(i + 1)
+            } else if bytes[i] == b'[' {
+                Some(i)
+            } else {
+                None
+            };
+            if let Some(open_bracket) = link_open {
+                if let Some(&(close_bracket, close_paren)) = link_spans.get(&open_bracket) {
+                    if close_paren < end {
+                        strip_inline_range(
+                            s,
+                            open_bracket + 1,
+                            close_bracket,
+                            link_spans,
+                            depth + 1,
+                            out,
+                        );
+                        i = close_paren + 1;
+                        continue;
+                    }
+                }
+            }
+            // Bold / strikethrough (** and ~~).
+            if i + 1 < end
+                && ((bytes[i] == b'*' && bytes[i + 1] == b'*')
+                    || (bytes[i] == b'~' && bytes[i + 1] == b'~'))
+            {
+                i += 2;
+                continue;
+            }
+            // Double underscore __...__: preserve dunder code identifiers (e.g. __init__)
+            // and intraword underscores, strip markdown __bold phrase__.
+            if i + 1 < end && bytes[i] == b'_' && bytes[i + 1] == b'_' {
+                let prev_ident = i > start && is_ident_byte(bytes[i - 1]);
+                let next_ident = i + 2 < end && is_ident_byte(bytes[i + 2]);
+                if prev_ident && next_ident {
+                    out.push_str("__");
+                    i += 2;
+                    continue;
+                }
+                if !no_more_double_under {
+                    if let Some(close) = find_matching_pair(bytes, i, end, b'_', 2, false) {
+                        let inner = &bytes[i + 2..close];
+                        let after_ident = close + 2 < end && is_ident_byte(bytes[close + 2]);
+                        let is_dunder = !prev_ident
+                            && !after_ident
+                            && !inner.is_empty()
+                            && inner.iter().all(|&b| is_ident_byte(b));
+                        if is_dunder {
+                            out.push_str(&s[i..close + 2]);
+                        } else {
+                            strip_inline_range(s, i + 2, close, link_spans, depth + 1, out);
+                        }
+                        i = close + 2;
+                        continue;
+                    }
+                    no_more_double_under = true;
+                }
+                out.push_str("__");
+                i += 2;
+                continue;
+            }
+            // Single *italic* or _italic_ at non-intraword boundaries.
+            if bytes[i] == b'*' || bytes[i] == b'_' {
+                let marker = bytes[i];
+                let prev_alnum = i > start && bytes[i - 1].is_ascii_alphanumeric();
+                let next_alnum = i + 1 < end && bytes[i + 1].is_ascii_alphanumeric();
+                let next_ws = i + 1 >= end || bytes[i + 1].is_ascii_whitespace();
+                let intraword_underscore = marker == b'_' && prev_alnum && next_alnum;
+                let already_exhausted = if marker == b'*' {
+                    no_more_single_star
+                } else {
+                    no_more_single_under
+                };
+                if !intraword_underscore && !next_ws && !already_exhausted {
+                    if let Some(close) =
+                        find_matching_pair(bytes, i, end, marker, 1, marker == b'_')
+                    {
+                        strip_inline_range(s, i + 1, close, link_spans, depth + 1, out);
+                        i = close + 1;
+                        continue;
+                    }
+                    if marker == b'*' {
+                        no_more_single_star = true;
+                    } else {
+                        no_more_single_under = true;
+                    }
+                }
+            }
+            let ch = s[i..end].chars().next().unwrap_or('\0');
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+
+    fn strip_inline_md(s: &str, out: &mut String) {
+        let link_spans = precompute_link_spans(s);
+        strip_inline_range(s, 0, s.len(), &link_spans, 0, out);
+    }
+
     let mut out = String::with_capacity(md.len());
     let mut in_fence = false;
     let mut first = true;
@@ -92,27 +276,9 @@ pub fn strip_markdown_to_text(md: &str) -> String {
             continue;
         }
         let s = trimmed.trim_start_matches('#').trim_start();
-        let bytes = s.as_bytes();
-        let mut i = 0;
-        while i < bytes.len() {
-            if i + 1 < bytes.len()
-                && ((bytes[i] == b'*' && bytes[i + 1] == b'*')
-                    || (bytes[i] == b'_' && bytes[i + 1] == b'_')
-                    || (bytes[i] == b'~' && bytes[i + 1] == b'~'))
-            {
-                i += 2;
-                continue;
-            }
-            if bytes[i] == b'`' {
-                i += 1;
-                continue;
-            }
-            let ch = s[i..].chars().next().unwrap_or('\0');
-            out.push(ch);
-            i += ch.len_utf8();
-        }
+        strip_inline_md(s, &mut out);
     }
-    collapse_blank_lines(out, MAX_HTML_BYTES)
+    collapse_blank_lines(&out, MAX_HTML_BYTES)
 }
 
 /// Returns true when `raw_html` produced almost no visible content yet carries SPA shell markers.
@@ -233,12 +399,7 @@ pub(crate) fn scan_html(src: &str, sink: &mut impl HtmlSink) {
                             }
                         }
                     } else if !inner.is_empty() {
-                        let self_closing = inner.ends_with('/');
-                        let body = if self_closing {
-                            inner[..inner.len() - 1].trim_end()
-                        } else {
-                            inner
-                        };
+                        let (body, parsed_self_closing) = parse_self_closing(inner);
                         let (raw_name, raw_attrs) = split_tag_name_and_attrs(body);
                         if !raw_name.is_empty() {
                             let name: &str = if !has_ascii_uppercase(raw_name) {
@@ -252,8 +413,9 @@ pub(crate) fn scan_html(src: &str, sink: &mut impl HtmlSink) {
                                 }
                             };
                             if !name.is_empty() {
-                                let is_raw_text =
-                                    !self_closing && matches!(name, "script" | "style");
+                                let self_closing =
+                                    parsed_self_closing && !matches!(name, "script" | "style");
+                                let is_raw_text = matches!(name, "script" | "style");
                                 sink.on_start_tag(name, raw_attrs, self_closing);
                                 if is_raw_text {
                                     if let Some(close_end) = skip_raw_text_element(src, pos, name) {
@@ -279,6 +441,66 @@ pub(crate) fn scan_html(src: &str, sink: &mut impl HtmlSink) {
     }
 }
 
+fn parse_self_closing(inner: &str) -> (&str, bool) {
+    if !inner.ends_with('/') {
+        return (inner, false);
+    }
+    let bytes = inner.as_bytes();
+    let mut i = 0;
+    // Skip tag name.
+    while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'/' {
+        i += 1;
+    }
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        if bytes[i] == b'/' {
+            if i + 1 == bytes.len() {
+                return (inner[..i].trim_end(), true);
+            }
+            i += 1;
+            continue;
+        }
+        // Attribute name.
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && bytes[i] != b'='
+            && bytes[i] != b'/'
+        {
+            i += 1;
+        }
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i < bytes.len() && bytes[i] == b'=' {
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i < bytes.len() && (bytes[i] == b'"' || bytes[i] == b'\'') {
+                let q = bytes[i];
+                i += 1;
+                while i < bytes.len() && bytes[i] != q {
+                    i += 1;
+                }
+                if i < bytes.len() {
+                    i += 1;
+                }
+            } else {
+                // Unquoted attribute value: trailing '/' belongs to the value, not self-closing.
+                while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+            }
+        }
+    }
+    (inner, false)
+}
+
 fn read_tag_slice<'a>(
     src: &'a str,
     lt_pos: usize,
@@ -300,15 +522,24 @@ fn read_tag_slice<'a>(
 
     let mut scanned = 0usize;
     let mut quote: Option<u8> = None;
+    let mut saw_equals_for_attr = false;
     while i < bytes.len() {
         scanned += 1;
         let b = bytes[i];
         match quote {
-            Some(q) if b == q => quote = None,
+            Some(q) if b == q => {
+                quote = None;
+                saw_equals_for_attr = false;
+            }
             Some(_) => {}
-            None if b == b'"' || b == b'\'' => quote = Some(b),
+            None if (b == b'"' || b == b'\'') && saw_equals_for_attr => {
+                quote = Some(b);
+                saw_equals_for_attr = false;
+            }
+            None if b == b'=' => saw_equals_for_attr = true,
+            None if b.is_ascii_whitespace() => {}
             None if b == b'>' => return Some((i + 1, &src[lt_pos + 1..i])),
-            _ => {}
+            None => saw_equals_for_attr = false,
         }
         if scanned >= *failed_budget {
             *failed_budget = 0;
@@ -511,6 +742,7 @@ struct MdConverter<'a> {
     nested_table_depth: usize,
     pending_code_lang: Option<String>,
     pre_has_inner_code: bool,
+    pending_list_marker: bool,
 }
 
 impl<'a> MdConverter<'a> {
@@ -530,6 +762,7 @@ impl<'a> MdConverter<'a> {
             nested_table_depth: 0,
             pending_code_lang: None,
             pre_has_inner_code: false,
+            pending_list_marker: false,
         }
     }
 
@@ -547,6 +780,9 @@ impl<'a> MdConverter<'a> {
                 }
                 return;
             }
+        }
+        if !s.trim().is_empty() {
+            self.pending_list_marker = false;
         }
         if self.out.len() < MAX_HTML_BYTES {
             self.out.push_str(s);
@@ -575,7 +811,8 @@ impl<'a> MdConverter<'a> {
     }
 
     fn ensure_newlines(&mut self, count: usize) {
-        if self.link_stack.last().is_some()
+        if self.pending_list_marker
+            || self.link_stack.last().is_some()
             || self.table.as_ref().is_some_and(|t| t.in_cell)
         {
             return;
@@ -744,7 +981,7 @@ impl<'a> MdConverter<'a> {
             }
             self.emit("```");
         }
-        collapse_blank_lines(self.out, MAX_HTML_BYTES)
+        collapse_blank_lines(&self.out, MAX_HTML_BYTES)
     }
 }
 
@@ -921,6 +1158,7 @@ impl HtmlSink for MdConverter<'_> {
                 }
             }
             "li" => {
+                self.pending_list_marker = false;
                 self.ensure_newlines(1);
                 let indent_levels = self.list_stack.len().saturating_sub(1);
                 for _ in 0..indent_levels {
@@ -939,6 +1177,7 @@ impl HtmlSink for MdConverter<'_> {
                     }
                     _ => self.emit("- "),
                 }
+                self.pending_list_marker = true;
             }
             "table" => {
                 if self_closing {
@@ -1029,6 +1268,7 @@ impl HtmlSink for MdConverter<'_> {
                 }
             }
             "ul" | "ol" => {
+                self.pending_list_marker = false;
                 if self.list_overflow > 0 {
                     self.list_overflow -= 1;
                 } else {
@@ -1036,7 +1276,10 @@ impl HtmlSink for MdConverter<'_> {
                 }
                 self.ensure_newlines(if self.list_stack.is_empty() { 2 } else { 1 });
             }
-            "li" => self.ensure_newlines(1),
+            "li" => {
+                self.pending_list_marker = false;
+                self.ensure_newlines(1);
+            }
             "th" | "td" => {
                 if self.nested_table_depth > 0 {
                     return;
@@ -1220,7 +1463,7 @@ fn collapse_inline_whitespace_into(s: &str, out: &mut String) {
     }
 }
 
-fn collapse_blank_lines(raw: String, max_bytes: usize) -> String {
+fn collapse_blank_lines(raw: &str, max_bytes: usize) -> String {
     let mut out = String::with_capacity(raw.len().min(max_bytes));
     let mut empty_run = 0usize;
     for line in raw.lines() {
@@ -1559,5 +1802,48 @@ mod tests {
         let md = html_to_markdown(html, None);
         assert!(md.contains("| H1 | H2 |"), "outer table header corrupted: {md}");
         assert!(md.contains("| A") && md.contains("inner") && md.contains("| B |"), "outer row split by nested table: {md}");
+    }
+
+    #[test]
+    fn unquoted_trailing_slash_script_li_p_apostrophes_and_strip_markdown() {
+        let md_a = html_to_markdown("<a href=https://docs.rs/>Docs</a>", None);
+        assert_eq!(md_a, "[Docs](https://docs.rs/)");
+
+        let md_s1 = html_to_markdown("<script src=https://cdn.example.com/a/>secret()</script><p>ok</p>", None);
+        assert_eq!(md_s1, "ok");
+
+        let md_s2 = html_to_markdown("<script/>secret()</script><p>ok</p>", None);
+        assert_eq!(md_s2, "ok");
+
+        let md_li = html_to_markdown("<ul><li><p>Item</p></li><li><div>Two</div></li></ul>", None);
+        assert!(!md_li.contains("-\n"), "dangling bullet emitted: {md_li:?}");
+        assert!(md_li.contains("- Item"), "got: {md_li:?}");
+        assert!(md_li.contains("- Two"), "got: {md_li:?}");
+
+        let md_ap = html_to_markdown("<p>x<y don't</p><p>it's</p>", None);
+        assert!(md_ap.contains("it's"), "apostrophe swallowed prose: {md_ap:?}");
+
+        let stripped = strip_markdown_to_text("## See `__init__` and __init__ and foo_bar in [Docs](https://docs.rs) *italic* __bold phrase__");
+        assert!(stripped.contains("__init__"), "got: {stripped}");
+        assert!(stripped.contains("foo_bar"), "got: {stripped}");
+        assert!(stripped.contains("Docs"), "got: {stripped}");
+        assert!(!stripped.contains("https://docs.rs"), "got: {stripped}");
+        assert!(!stripped.contains("*italic*"), "got: {stripped}");
+        assert!(stripped.contains("italic"), "got: {stripped}");
+        assert!(stripped.contains("bold phrase"), "got: {stripped}");
+
+        let bracketed = strip_markdown_to_text("[NOTE] see [docs](https://example.com) and [![logo](https://img.example/a.png)](https://example.com/home)");
+        assert_eq!(bracketed, "[NOTE] see docs and logo");
+
+        // Adversarial unmatched delimiters must complete in linear time without stalling.
+        let adversarial = format!(
+            "{}{}{}{}",
+            "[".repeat(20_000),
+            " _( ".repeat(10_000),
+            "*a ".repeat(10_000),
+            "[ok](https://example.com)"
+        );
+        let stripped_adv = strip_markdown_to_text(&adversarial);
+        assert!(stripped_adv.ends_with("ok"), "got len {}", stripped_adv.len());
     }
 }

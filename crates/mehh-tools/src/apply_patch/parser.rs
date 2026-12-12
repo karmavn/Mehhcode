@@ -78,27 +78,33 @@ fn push_resolved_components<'a>(
 }
 
 fn normalize_lexical_patch_key(path: &str) -> String {
-    let unified = path.trim().replace('\\', "/");
+    let trimmed = path.trim();
+    let unified = trimmed.replace('\\', "/");
     let mut parts: Vec<&str> = Vec::new();
-    if let Some(after_unc) = unified.strip_prefix("//").filter(|_| !unified.starts_with("///")) {
-        let mut comps = after_unc.split('/').filter(|s| !s.is_empty());
-        let prefix = match (comps.next(), comps.next()) {
-            (Some(server), Some(share)) => format!("//{server}/{share}"),
-            (Some(server), None) => format!("//{server}"),
-            (None, _) => "//".to_string(),
-        };
-        push_resolved_components(&mut parts, comps, true);
-        return if parts.is_empty() {
-            prefix
-        } else {
-            format!("{prefix}/{}", parts.join("/"))
-        };
+    let is_unc = (trimmed.starts_with(r"\\") || cfg!(windows))
+        && unified.starts_with("//")
+        && !unified.starts_with("///");
+    if is_unc {
+        if let Some(after_unc) = unified.strip_prefix("//") {
+            let mut comps = after_unc.split('/').filter(|s| !s.is_empty());
+            let prefix = match (comps.next(), comps.next()) {
+                (Some(server), Some(share)) => format!("//{server}/{share}"),
+                (Some(server), None) => format!("//{server}"),
+                (None, _) => "//".to_string(),
+            };
+            push_resolved_components(&mut parts, comps, true);
+            return if parts.is_empty() {
+                prefix
+            } else {
+                format!("{prefix}/{}", parts.join("/"))
+            };
+        }
     }
     let bytes = unified.as_bytes();
     if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
         let drive = (bytes[0] as char).to_ascii_uppercase();
         let rest = &unified[2..];
-        if rest.is_empty() || rest.starts_with('/') {
+        if rest.starts_with('/') {
             push_resolved_components(&mut parts, rest.split('/'), true);
             return format!("{drive}:/{}", parts.join("/"));
         }
@@ -189,7 +195,7 @@ pub fn parse_patch(input: &str) -> Result<Vec<PatchHunk>, String> {
 
     let mut lines: Vec<&str> = norm.split('\n').collect();
     if let Some(first) = lines.first_mut() {
-        *first = first.strip_prefix('\u{feff}').unwrap_or(first);
+        *first = mehh_ai::strip_utf8_bom(first);
     }
 
     let mut start = 0usize;

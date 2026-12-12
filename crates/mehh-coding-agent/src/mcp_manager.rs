@@ -33,6 +33,16 @@ pub struct McpRefreshReport {
     pub errors: Vec<String>,
 }
 
+/// Snapshot of a connected MCP server needed to fetch its tools off-manager without borrowing `&mut McpManager`.
+pub(crate) struct McpToolRefreshTarget {
+    pub(crate) name: String,
+    pub(crate) client: Arc<McpClient>,
+    pub(crate) timeout: Duration,
+}
+
+pub(crate) type McpFetchedServerTools =
+    Vec<(String, Arc<McpClient>, anyhow::Result<Vec<McpToolInfo>>)>;
+
 /// Snapshot of a single server configuration scheduled for background reconnection.
 #[derive(Debug, Clone)]
 pub struct McpReconnectTarget {
@@ -240,10 +250,9 @@ pub struct McpManager {
 impl Default for McpManager {
     fn default() -> Self {
         let registry: McpServerRegistry = Arc::new(tokio::sync::RwLock::new(Vec::new()));
-        let auth_store = Arc::new(McpAuthStore::try_new().unwrap_or_else(|e| {
-            eprintln!("Warning: failed to open MCP auth store ({e}); using ephemeral store");
-            McpAuthStore::ephemeral()
-        }));
+        let auth_store = Arc::new(
+            McpAuthStore::try_new().unwrap_or_else(|_| McpAuthStore::ephemeral()),
+        );
         let resource_tools: Vec<Arc<dyn AgentTool>> = vec![
             Arc::new(ListMcpResourcesTool::new(registry.clone())),
             Arc::new(ListMcpResourceTemplatesTool::new(registry.clone())),
@@ -308,7 +317,36 @@ fn effective_mcp_http_sandbox_config_opt(
                 .is_none_or(|f| f.load(std::sync::atomic::Ordering::Acquire));
             if base.network == mehh_sandbox::NetworkMode::Off && !is_explicit_off {
                 if srv.allowed_domains.is_some() {
-                    effective_mcp_http_sandbox_config_opt(None, None, true, srv)
+                    let mut cfg = effective_mcp_http_sandbox_config_opt(None, None, true, srv)
+                        .expect("srv.allowed_domains=Some produces Some");
+                    if base.policy != mehh_sandbox::SandboxPolicy::DangerFullAccess {
+                        cfg.policy = base.policy.stricter(cfg.policy);
+                    }
+                    for d in &base.denied_domains {
+                        if !cfg.denied_domains.iter().any(|x| x.eq_ignore_ascii_case(d)) {
+                            cfg.denied_domains.push(d.clone());
+                        }
+                    }
+                    cfg.allowed_domains.retain(|d| {
+                        !cfg.denied_domains
+                            .iter()
+                            .any(|den| mehh_sandbox::domain_matches_pattern(d, den))
+                    });
+                    if cfg.network == mehh_sandbox::NetworkMode::Allowlist
+                        && cfg.allowed_domains.is_empty()
+                    {
+                        cfg.network = mehh_sandbox::NetworkMode::Off;
+                    }
+                    Some(cfg)
+                } else if !base.denied_domains.is_empty()
+                    && base.policy != mehh_sandbox::SandboxPolicy::DangerFullAccess
+                {
+                    Some(mehh_sandbox::SandboxConfig {
+                        policy: base.policy,
+                        network: mehh_sandbox::NetworkMode::Full,
+                        denied_domains: base.denied_domains,
+                        ..Default::default()
+                    })
                 } else {
                     None
                 }
@@ -363,38 +401,19 @@ fn validate_url_against_sandbox_config(
     raw_url: &str,
     sb: &mehh_sandbox::SandboxConfig,
 ) -> anyhow::Result<()> {
-    if sb.network == mehh_sandbox::NetworkMode::Off {
-        anyhow::bail!("MCP HTTP access for '{label}' blocked by sandbox network=off policy");
-    }
     let parsed = reqwest::Url::parse(raw_url)
         .with_context(|| format!("Invalid MCP URL '{raw_url}' for '{label}'"))?;
     let host = parsed
         .host_str()
         .ok_or_else(|| anyhow::anyhow!("MCP URL '{raw_url}' for '{label}' has no host"))?;
     let host_unbracketed = host.trim_start_matches('[').trim_end_matches(']');
-    if sb
-        .denied_domains
-        .iter()
-        .any(|pat| mehh_sandbox::domain_matches_pattern(host_unbracketed, pat))
-    {
-        anyhow::bail!(
-            "MCP URL host '{host}' for '{label}' is blocked by sandbox denied_domains"
-        );
-    }
-    if sb.network == mehh_sandbox::NetworkMode::Full {
-        return Ok(());
-    }
-    if host_unbracketed.parse::<std::net::IpAddr>().is_ok() {
-        anyhow::bail!(
-            "Direct IP MCP URL '{host}' for '{label}' blocked by sandbox domain allowlist"
-        );
-    }
-    if !mehh_sandbox::domain_is_allowed(host, &sb.allowed_domains, &sb.denied_domains) {
-        anyhow::bail!(
-            "MCP URL host '{host}' for '{label}' is not in the sandbox domain allowlist"
-        );
-    }
-    Ok(())
+    mehh_sandbox::check_host_network_policy(
+        sb,
+        true,
+        Some(host_unbracketed),
+        &format!("MCP URL for '{label}'"),
+    )
+    .map_err(|e| anyhow::anyhow!(e))
 }
 
 fn validate_mcp_http_url_against_sandbox_with_state(
@@ -424,15 +443,6 @@ impl McpManager {
         let configs = load_mcp_configs_with_trust(cwd, trusted)?;
         let auth_store = Arc::new(McpAuthStore::try_new()?);
         Ok(Self::connect_with_configs_and_sandbox(cwd, configs, auth_store, trusted, None).await)
-    }
-
-    /// Variant of [`connect_from_configs_with_trust`] binding session sandbox settings to stdio MCP servers.
-    pub async fn connect_from_configs_with_sandbox(
-        cwd: &Path,
-        trusted: bool,
-        sandbox_config: mehh_tools::SharedSandboxConfig,
-    ) -> anyhow::Result<Self> {
-        Self::connect_from_configs_with_sandbox_state(cwd, trusted, sandbox_config, None).await
     }
 
     /// Connects from disk configs using live session sandbox state and explicit `network=off` flag.
@@ -586,7 +596,7 @@ impl McpManager {
                     let adapted = create_mcp_agent_tools_with_shared_names_and_timeout(
                         &name,
                         tool_infos,
-                        client.clone(),
+                        &client,
                         &mut used_names,
                         timeout,
                     );
@@ -894,29 +904,58 @@ impl McpManager {
         }
     }
 
-    /// Fetches the latest tools from all connected MCP clients concurrently and returns a structured report.
-    pub async fn refresh_server_tools_report(&mut self) -> McpRefreshReport {
+    /// Snapshots connected clients and per-server timeouts for off-thread tool fetching.
+    pub(crate) fn snapshot_tool_refresh_targets(&self) -> Vec<McpToolRefreshTarget> {
+        self.clients
+            .iter()
+            .map(|(name, client)| {
+                let timeout = self
+                    .configs
+                    .get(name)
+                    .and_then(|c| c.effective_timeout_ms())
+                    .map(Duration::from_millis)
+                    .unwrap_or_else(|| Duration::from_secs(10));
+                McpToolRefreshTarget {
+                    name: name.clone(),
+                    client: Arc::clone(client),
+                    timeout,
+                }
+            })
+            .collect()
+    }
+
+    /// Fetches updated tool lists for the snapshotted servers without borrowing `McpManager`.
+    pub(crate) async fn fetch_server_tools_snapshot(
+        targets: Vec<McpToolRefreshTarget>,
+    ) -> McpFetchedServerTools {
+        let futs = targets.into_iter().map(|t| async move {
+            let res = match tokio::time::timeout(t.timeout, list_tools_if_supported(&t.client)).await
+            {
+                Ok(inner) => inner,
+                Err(_) => Err(anyhow::anyhow!(
+                    "Timed out refreshing tools after {:?}",
+                    t.timeout
+                )),
+            };
+            (t.name, t.client, res)
+        });
+        futures::future::join_all(futs).await
+    }
+
+    /// Applies fetched server tools onto this manager, returning whether tools changed and any errors.
+    pub(crate) fn apply_fetched_server_tools(
+        &mut self,
+        results: McpFetchedServerTools,
+    ) -> McpRefreshReport {
         let mut changed = false;
         let mut errors = Vec::new();
-        let futs = self.clients.iter().map(|(name, client)| {
-            let name = name.clone();
-            let client = Arc::clone(client);
-            let timeout = self
-                .configs
-                .get(&name)
-                .and_then(|c| c.effective_timeout_ms())
-                .map(Duration::from_millis)
-                .unwrap_or_else(|| Duration::from_secs(10));
-            async move {
-                let res = match tokio::time::timeout(timeout, list_tools_if_supported(&client)).await {
-                    Ok(inner) => inner,
-                    Err(_) => Err(anyhow::anyhow!("Timed out refreshing tools after {:?}", timeout)),
-                };
-                (name, client, res)
-            }
-        });
-        let results = futures::future::join_all(futs).await;
         for (name, client, res) in results {
+            let Some((_, active_client)) = self.clients.iter().find(|(n, _)| n == &name) else {
+                continue;
+            };
+            if !Arc::ptr_eq(active_client, &client) {
+                continue;
+            }
             match res {
                 Ok(new_tools) => {
                     let mut used = self.names_used_by_other_servers(Some(&name));
@@ -928,7 +967,7 @@ impl McpManager {
                     let adapted = create_mcp_agent_tools_with_shared_names_and_timeout(
                         &name,
                         new_tools,
-                        client,
+                        &client,
                         &mut used,
                         timeout,
                     );
@@ -951,6 +990,13 @@ impl McpManager {
             }
         }
         McpRefreshReport { changed, errors }
+    }
+
+    /// Fetches the latest tools from all connected MCP clients concurrently and returns a structured report.
+    pub async fn refresh_server_tools_report(&mut self) -> McpRefreshReport {
+        let targets = self.snapshot_tool_refresh_targets();
+        let results = Self::fetch_server_tools_snapshot(targets).await;
+        self.apply_fetched_server_tools(results)
     }
 
     /// Fetches the latest tools from all connected MCP clients and updates active tools.
@@ -1275,7 +1321,7 @@ impl McpManager {
                 let adapted = create_mcp_agent_tools_with_shared_names_and_timeout(
                     name,
                     tool_infos,
-                    client.clone(),
+                    &client,
                     &mut used,
                     timeout,
                 );
@@ -1645,7 +1691,6 @@ impl McpManager {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mehh_mcp::create_mcp_agent_tools;
 
     #[tokio::test]
     async fn test_mcp_manager_empty_configs() {
@@ -1797,7 +1842,13 @@ mod tests {
 
         let client = Arc::new(McpClient::connect(client_transport).await.unwrap());
         let tools = client.list_tools().await.unwrap();
-        let adapted = create_mcp_agent_tools("mock", tools, client.clone());
+        let adapted = create_mcp_agent_tools_with_shared_names_and_timeout(
+            "mock",
+            tools,
+            &client,
+            &mut HashSet::new(),
+            None,
+        );
 
         let mut mgr = McpManager::default();
         let dirty = mgr.tools_dirty.clone();
@@ -2579,7 +2630,7 @@ mod tests {
                 input_schema: serde_json::json!({"type": "object"}),
                 annotations: None,
             }],
-            mock_client.clone(),
+            &mock_client,
             &mut used_names,
             None,
         );
@@ -2995,5 +3046,121 @@ mod tests {
             .is_err(),
             "stdio server cwd outside workspace under WorkspaceWrite must fail"
         );
+    }
+
+    #[test]
+    fn unit4_mcp_http_enforces_denied_domains_in_default_off_and_short_circuits_danger_full_access() {
+        let srv_plain = McpServerConfig {
+            url: Some("https://evil.example.com/mcp".to_string()),
+            ..Default::default()
+        };
+        let srv_scoped = McpServerConfig {
+            url: Some("https://evil.example.com/mcp".to_string()),
+            allowed_domains: Some(vec!["*.example.com".to_string()]),
+            ..Default::default()
+        };
+        let sb_default_deny = Arc::new(std::sync::RwLock::new(mehh_sandbox::SandboxConfig {
+            policy: mehh_sandbox::SandboxPolicy::WorkspaceWrite,
+            network: mehh_sandbox::NetworkMode::Off,
+            denied_domains: vec!["evil.example.com".to_string()],
+            ..Default::default()
+        }));
+        let explicit_off = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        let cfg_plain = effective_mcp_http_sandbox_config_opt(
+            Some(&sb_default_deny),
+            Some(&explicit_off),
+            true,
+            &srv_plain,
+        )
+        .expect("denied_domains must remain enforced in default NetworkMode::Off");
+        assert!(
+            validate_url_against_sandbox_config("plain", "https://evil.example.com/mcp", &cfg_plain)
+                .is_err()
+        );
+        assert!(
+            validate_url_against_sandbox_config("plain", "https://good.example.com/mcp", &cfg_plain)
+                .is_ok()
+        );
+
+        let cfg_scoped = effective_mcp_http_sandbox_config_opt(
+            Some(&sb_default_deny),
+            Some(&explicit_off),
+            true,
+            &srv_scoped,
+        )
+        .expect("scoped server config");
+        assert!(
+            validate_url_against_sandbox_config("scoped", "https://evil.example.com/mcp", &cfg_scoped)
+                .is_err()
+        );
+        assert!(
+            validate_url_against_sandbox_config("scoped", "https://api.example.com/mcp", &cfg_scoped)
+                .is_ok()
+        );
+
+        let dfa = mehh_sandbox::SandboxConfig {
+            policy: mehh_sandbox::SandboxPolicy::DangerFullAccess,
+            network: mehh_sandbox::NetworkMode::Off,
+            denied_domains: vec!["evil.example.com".to_string()],
+            ..Default::default()
+        };
+        assert!(validate_url_against_sandbox_config("dfa", "https://evil.example.com/mcp", &dfa).is_ok());
+    }
+
+    #[tokio::test]
+    async fn apply_fetched_server_tools_ignores_evicted_and_replaced_clients() {
+        use mehh_mcp::jsonrpc::{JsonRpcMessage, JsonRpcResponse};
+        use mehh_mcp::transport::{InMemoryTransport, McpTransport};
+
+        let mut mgr = McpManager::default();
+        let (c_tr1, s_tr1) = InMemoryTransport::pair();
+        let (c_tr2, s_tr2) = InMemoryTransport::pair();
+        for s_tr in [s_tr1, s_tr2] {
+            tokio::spawn(async move {
+                while let Some(Ok(msg)) = s_tr.recv().await {
+                    if let JsonRpcMessage::Request(req) = msg {
+                        let resp = JsonRpcResponse::success(
+                            req.id,
+                            serde_json::json!({
+                                "protocolVersion": "2025-06-18",
+                                "capabilities": {},
+                                "serverInfo": { "name": "srv", "version": "1.0" }
+                            }),
+                        );
+                        let _ = s_tr.send(JsonRpcMessage::Response(resp)).await;
+                    }
+                }
+            });
+        }
+        let stale_client = Arc::new(McpClient::connect(Arc::new(c_tr1)).await.unwrap());
+        let active_client = Arc::new(McpClient::connect(Arc::new(c_tr2)).await.unwrap());
+
+        let tool_info = McpToolInfo {
+            name: "stale_tool".to_string(),
+            description: None,
+            input_schema: serde_json::json!({"type": "object"}),
+            annotations: None,
+        };
+
+        // 1. Server evicted (absent from self.clients): stale fetch result must not resurrect tools or log errors.
+        let report_evicted = mgr.apply_fetched_server_tools(vec![
+            ("evicted_srv".to_string(), Arc::clone(&stale_client), Ok(vec![tool_info.clone()])),
+            ("evicted_err".to_string(), Arc::clone(&stale_client), Err(anyhow::anyhow!("late error"))),
+        ]);
+        assert!(!report_evicted.changed);
+        assert!(report_evicted.errors.is_empty());
+        assert!(mgr.tools().is_empty());
+
+        // 2. Server replaced with a newly reconnected/sandboxed client: stale Arc must be skipped.
+        mgr.clients.push(("srv".to_string(), active_client));
+        let report_replaced = mgr.apply_fetched_server_tools(vec![(
+            "srv".to_string(),
+            stale_client,
+            Ok(vec![tool_info]),
+        )]);
+        assert!(!report_replaced.changed);
+        assert!(report_replaced.errors.is_empty());
+        assert!(mgr.tools().is_empty());
     }
 }

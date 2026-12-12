@@ -121,22 +121,30 @@ pub(in crate::interactive) async fn expand_prompt_with_files_async(
         .map_err(|e| anyhow::anyhow!("@file expansion task failed: {e}"))?
 }
 
-/// Refreshes credentials and runs optional proactive compaction off the UI thread so the TUI and Ctrl+C remain responsive.
+/// Refreshes MCP tools, expands `@file` references, refreshes credentials, and runs optional
+/// proactive compaction off the UI thread so the TUI and Ctrl+C remain responsive.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn start_turn_preparation(
     session: &AgentSession,
-    text: &str,
-    blocks: Vec<UserContentBlock>,
+    op_generation: u64,
+    raw_expanded_cmd: String,
+    original_submitted: String,
+    cwd: PathBuf,
+    mcp_refresh_targets: Option<Vec<crate::mcp_manager::McpToolRefreshTarget>>,
     auth_file: Option<&Path>,
     agent_tx: &tokio::sync::mpsc::UnboundedSender<AgentSignal>,
 ) -> tokio::task::AbortHandle {
     let cancel = CancellationToken::new();
     session.set_active_cancel_token(cancel.clone());
 
-    let prompt_text = text.to_string();
+    let had_mcp_refresh = mcp_refresh_targets.is_some();
     let provider_name = session.model.provider.clone();
     let model_api = session.model.api.clone();
     let has_explicit_key = session.has_explicit_api_key();
-    let auth_file = auth_file.map(Path::to_path_buf);
+    let auth_file = auth_file
+        .map(Path::to_path_buf)
+        .or_else(|| session.auth_file().map(Path::to_path_buf));
+    let models_file = session.models_file().map(Path::to_path_buf);
     let existing_key = session.api_key.clone();
     let model = session.model.clone();
     let provider = session.provider.clone();
@@ -152,9 +160,65 @@ pub(super) fn start_turn_preparation(
 
     let handle = tokio::spawn(async move {
         let outcome = AssertUnwindSafe(async {
+            let mcp_refresh_results = if let Some(targets) = mcp_refresh_targets {
+                let res = tokio::select! {
+                    _ = cancel.cancelled() => {
+                        let _ = tx.send(AgentSignal::PrepAborted {
+                            op_generation,
+                            had_mcp_refresh,
+                        });
+                        return;
+                    }
+                    res = crate::mcp_manager::McpManager::fetch_server_tools_snapshot(targets) => res,
+                };
+                if cancel.is_cancelled() {
+                    let _ = tx.send(AgentSignal::PrepAborted {
+                        op_generation,
+                        had_mcp_refresh,
+                    });
+                    return;
+                }
+                Some(res)
+            } else {
+                None
+            };
+
+            let file_res = tokio::select! {
+                _ = cancel.cancelled() => {
+                    let _ = tx.send(AgentSignal::PrepAborted {
+                        op_generation,
+                        had_mcp_refresh,
+                    });
+                    return;
+                }
+                res = expand_prompt_with_files_async(&cwd, &raw_expanded_cmd) => res,
+            };
+            if cancel.is_cancelled() {
+                let _ = tx.send(AgentSignal::PrepAborted {
+                    op_generation,
+                    had_mcp_refresh,
+                });
+                return;
+            }
+            let (prompt_text, blocks) = match file_res {
+                Ok(v) => v,
+                Err(e) => {
+                    let _ = tx.send(AgentSignal::PrepFailed {
+                        op_generation,
+                        message: format!("Failed to attach @file: {e}"),
+                        restore_editor_text: Some(original_submitted),
+                        had_mcp_refresh,
+                    });
+                    return;
+                }
+            };
+
             let key_res = tokio::select! {
                 _ = cancel.cancelled() => {
-                    let _ = tx.send(AgentSignal::PrepAborted);
+                    let _ = tx.send(AgentSignal::PrepAborted {
+                        op_generation,
+                        had_mcp_refresh,
+                    });
                     return;
                 }
                 res = AgentSession::refresh_resolved_api_key_outcome(
@@ -162,18 +226,25 @@ pub(super) fn start_turn_preparation(
                     &model_api,
                     has_explicit_key,
                     auth_file.as_deref(),
+                    models_file.as_deref(),
                 ) => res,
             };
             if cancel.is_cancelled() {
-                let _ = tx.send(AgentSignal::PrepAborted);
+                let _ = tx.send(AgentSignal::PrepAborted {
+                    op_generation,
+                    had_mcp_refresh,
+                });
                 return;
             }
             let new_api_key = match key_res {
                 Ok(k) => k,
                 Err(e) => {
-                    let _ = tx.send(AgentSignal::PrepFailed(format!(
-                        "Failed to resolve provider credentials: {e}"
-                    )));
+                    let _ = tx.send(AgentSignal::PrepFailed {
+                        op_generation,
+                        message: format!("Failed to resolve provider credentials: {e}"),
+                        restore_editor_text: None,
+                        had_mcp_refresh,
+                    });
                     return;
                 }
             };
@@ -183,7 +254,10 @@ pub(super) fn start_turn_preparation(
             if let Some((worker_provider, worker_api)) = worker_info {
                 let w_res = tokio::select! {
                     _ = cancel.cancelled() => {
-                        let _ = tx.send(AgentSignal::PrepAborted);
+                        let _ = tx.send(AgentSignal::PrepAborted {
+                            op_generation,
+                            had_mcp_refresh,
+                        });
                         return;
                     }
                     res = AgentSession::refresh_resolved_api_key_outcome(
@@ -191,10 +265,14 @@ pub(super) fn start_turn_preparation(
                         &worker_api,
                         false,
                         auth_file.as_deref(),
+                        models_file.as_deref(),
                     ) => res,
                 };
                 if cancel.is_cancelled() {
-                    let _ = tx.send(AgentSignal::PrepAborted);
+                    let _ = tx.send(AgentSignal::PrepAborted {
+                        op_generation,
+                        had_mcp_refresh,
+                    });
                     return;
                 }
                 match w_res {
@@ -232,7 +310,10 @@ pub(super) fn start_turn_preparation(
                     }
                     Err(e) => {
                         if cancel.is_cancelled() {
-                            let _ = tx.send(AgentSignal::PrepAborted);
+                            let _ = tx.send(AgentSignal::PrepAborted {
+                                op_generation,
+                                had_mcp_refresh,
+                            });
                             return;
                         }
                         warning = Some(e.to_string());
@@ -241,9 +322,13 @@ pub(super) fn start_turn_preparation(
             }
 
             if cancel.is_cancelled() {
-                let _ = tx.send(AgentSignal::PrepAborted);
+                let _ = tx.send(AgentSignal::PrepAborted {
+                    op_generation,
+                    had_mcp_refresh,
+                });
             } else {
                 let _ = tx.send(AgentSignal::ReadyForTurn(Box::new(ReadyForTurnPayload {
+                    op_generation,
                     prompt_text,
                     blocks,
                     provider_name,
@@ -252,6 +337,7 @@ pub(super) fn start_turn_preparation(
                     compaction,
                     worker_warning,
                     warning,
+                    mcp_refresh_results,
                     cancel,
                 })));
             }
@@ -260,9 +346,12 @@ pub(super) fn start_turn_preparation(
         .await;
 
         if outcome.is_err() {
-            let _ = tx_panic.send(AgentSignal::PrepFailed(
-                "turn preparation panicked".to_string(),
-            ));
+            let _ = tx_panic.send(AgentSignal::PrepFailed {
+                op_generation,
+                message: "turn preparation panicked".to_string(),
+                restore_editor_text: None,
+                had_mcp_refresh,
+            });
         }
     });
     handle.abort_handle()
@@ -283,7 +372,10 @@ pub(super) fn start_overflow_compaction(
     let provider = session.provider.clone();
     let existing_key = session.api_key.clone();
     let has_explicit_key = session.has_explicit_api_key();
-    let auth_file = auth_file.map(Path::to_path_buf);
+    let auth_file = auth_file
+        .map(Path::to_path_buf)
+        .or_else(|| session.auth_file().map(Path::to_path_buf));
+    let models_file = session.models_file().map(Path::to_path_buf);
     let tx = agent_tx.clone();
     let tx_panic = agent_tx.clone();
     let prep_meta = (prep.first_kept_entry_id.clone(), prep.tokens_before);
@@ -297,6 +389,7 @@ pub(super) fn start_overflow_compaction(
                     &model.api,
                     has_explicit_key,
                     auth_file.as_deref(),
+                    models_file.as_deref(),
                 ) => match key_res {
                     Ok(k) => k,
                     Err(e) => return (Err(format!("Failed to resolve provider credentials: {e}")), None),
@@ -349,6 +442,7 @@ pub(super) fn start_overflow_compaction(
 
 pub(super) fn start_manual_compaction(
     session: &AgentSession,
+    op_generation: u64,
     prep: crate::compaction::CompactionPreparation,
     custom_instructions: Option<String>,
     auth_file: Option<&Path>,
@@ -361,7 +455,10 @@ pub(super) fn start_manual_compaction(
     let provider = session.provider.clone();
     let existing_key = session.api_key.clone();
     let has_explicit_key = session.has_explicit_api_key();
-    let auth_file = auth_file.map(Path::to_path_buf);
+    let auth_file = auth_file
+        .map(Path::to_path_buf)
+        .or_else(|| session.auth_file().map(Path::to_path_buf));
+    let models_file = session.models_file().map(Path::to_path_buf);
     let tx = agent_tx.clone();
     let tx_panic = agent_tx.clone();
     let prep_meta = (prep.first_kept_entry_id.clone(), prep.tokens_before);
@@ -375,6 +472,7 @@ pub(super) fn start_manual_compaction(
                     &model.api,
                     has_explicit_key,
                     auth_file.as_deref(),
+                    models_file.as_deref(),
                 ) => match key_res {
                     Ok(k) => k,
                     Err(e) => return (Err(format!("Failed to resolve provider credentials: {e}")), None),
@@ -406,6 +504,7 @@ pub(super) fn start_manual_compaction(
                 let cancelled = cancel.is_cancelled();
                 let _ = tx.send(AgentSignal::ManualCompacted(Box::new(
                     ManualCompactedPayload {
+                        op_generation,
                         prep: prep_meta,
                         result: compact_res,
                         cancelled,
@@ -414,9 +513,12 @@ pub(super) fn start_manual_compaction(
                 )));
             }
             Err(_) => {
-                let _ = tx_panic.send(AgentSignal::Failed(
-                    "compaction panicked".to_string(),
-                ));
+                let _ = tx_panic.send(AgentSignal::PrepFailed {
+                    op_generation,
+                    message: "compaction panicked".to_string(),
+                    restore_editor_text: None,
+                    had_mcp_refresh: false,
+                });
             }
         }
     });
@@ -425,6 +527,7 @@ pub(super) fn start_manual_compaction(
 
 pub(in crate::interactive) fn start_tree_navigation(
     session: &AgentSession,
+    op_generation: u64,
     entry_id: String,
     old_leaf_id: Option<String>,
     entries: Vec<crate::session::SessionEntry>,
@@ -438,7 +541,10 @@ pub(in crate::interactive) fn start_tree_navigation(
     let provider = session.provider.clone();
     let existing_key = session.api_key.clone();
     let has_explicit_key = session.has_explicit_api_key();
-    let auth_file = auth_file.map(Path::to_path_buf);
+    let auth_file = auth_file
+        .map(Path::to_path_buf)
+        .or_else(|| session.auth_file().map(Path::to_path_buf));
+    let models_file = session.models_file().map(Path::to_path_buf);
     let tx = agent_tx.clone();
     let tx_panic = agent_tx.clone();
 
@@ -451,6 +557,7 @@ pub(in crate::interactive) fn start_tree_navigation(
                     &model.api,
                     has_explicit_key,
                     auth_file.as_deref(),
+                    models_file.as_deref(),
                 ) => match key_res {
                     Ok(k) => k,
                     Err(e) => return (Err(format!("Failed to resolve provider credentials: {e}")), None),
@@ -482,6 +589,7 @@ pub(in crate::interactive) fn start_tree_navigation(
             Ok((result, refreshed_api_key)) => {
                 let cancelled = cancel.is_cancelled();
                 let _ = tx.send(AgentSignal::TreeNavigated(Box::new(TreeNavigatedPayload {
+                    op_generation,
                     entry_id,
                     old_leaf_id,
                     result,
@@ -490,9 +598,12 @@ pub(in crate::interactive) fn start_tree_navigation(
                 })));
             }
             Err(_) => {
-                let _ = tx_panic.send(AgentSignal::Failed(
-                    "branch navigation panicked".to_string(),
-                ));
+                let _ = tx_panic.send(AgentSignal::PrepFailed {
+                    op_generation,
+                    message: "branch navigation panicked".to_string(),
+                    restore_editor_text: None,
+                    had_mcp_refresh: false,
+                });
             }
         }
     });
@@ -1127,7 +1238,13 @@ pub(in crate::interactive) async fn cycle_active_setting_and_refresh(
                     session.set_permission_mode(mode).await;
                 }
             }
-            match persist_settings(&session.settings, id, state.settings_file.as_deref()) {
+            match persist_settings_keys_async(
+                session.settings.clone(),
+                vec![id.to_string()],
+                state.settings_file.clone(),
+            )
+            .await
+            {
                 Ok(()) => (format!("Saved: {msg}"), false),
                 Err(e) => (format!("{msg} (save failed: {e})"), true),
             }
@@ -1316,8 +1433,17 @@ pub(in crate::interactive) fn trigger_providers_model_refresh_with_registry(
         },
     };
 
+    let single_target = providers.len() == 1;
     let mut launched_providers = Vec::new();
     for prov in providers {
+        if !reg.provider_supports_live_discovery(&prov) {
+            if single_target {
+                state.items.push(TranscriptItem::System(format!(
+                    "Provider '{prov}' does not support live /models discovery."
+                )));
+            }
+            continue;
+        }
         let cfg = reg.provider_config(&prov);
         let base_url = cfg
             .and_then(|c| c.base_url.as_deref())

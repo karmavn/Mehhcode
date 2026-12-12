@@ -298,6 +298,15 @@ pub fn check_url_host_policy(policy: DnsPolicy, url: &reqwest::Url) -> Result<()
     Ok(())
 }
 
+/// Creates a hardened `reqwest::ClientBuilder` with automatic redirects disabled,
+/// connect-time [`SafeDnsResolver`], and system/ambient proxy usage disabled (`.no_proxy()`).
+pub(crate) fn hardened_http_client_builder(policy: DnsPolicy) -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .dns_resolver(Arc::new(SafeDnsResolver::new(policy)))
+        .no_proxy()
+}
+
 /// Builds a `reqwest::Client` with no automatic redirects and connect-time [`SafeDnsResolver`].
 /// Fails closed if client construction fails.
 pub fn build_safe_http_client(
@@ -305,11 +314,7 @@ pub fn build_safe_http_client(
     connect_timeout: Duration,
     request_timeout: Option<Duration>,
 ) -> anyhow::Result<reqwest::Client> {
-    let mut builder = reqwest::Client::builder()
-        .connect_timeout(connect_timeout)
-        .redirect(reqwest::redirect::Policy::none())
-        .dns_resolver(Arc::new(SafeDnsResolver::new(policy)))
-        .no_proxy();
+    let mut builder = hardened_http_client_builder(policy).connect_timeout(connect_timeout);
     if let Some(timeout) = request_timeout {
         builder = builder.timeout(timeout);
     }

@@ -88,7 +88,7 @@ pub fn resolve_provider_env_var(provider: &str) -> Option<String> {
 
 /// Parses a JSON value into a `StoredCredential`, supporting standard format,
 /// legacy string token, or legacy `{ apiKey: "..." }` shapes.
-fn parse_stored_credential_value(val: serde_json::Value) -> Option<StoredCredential> {
+fn parse_stored_credential_value(val: &serde_json::Value) -> Option<StoredCredential> {
     if let Ok(cred) = serde_json::from_value::<StoredCredential>(val.clone()) {
         return Some(cred);
     }
@@ -183,7 +183,7 @@ pub fn load_auth_entries(
         }
     };
 
-    let clean = content.strip_prefix('\u{feff}').unwrap_or(&content);
+    let clean = mehh_ai::strip_utf8_bom(&content);
     if clean.trim().is_empty() {
         return Ok(HashMap::new());
     }
@@ -206,7 +206,7 @@ pub fn load_auth_entries(
                 path.display()
             );
         }
-        let cred = parse_stored_credential_value(val).ok_or_else(|| {
+        let cred = parse_stored_credential_value(&val).ok_or_else(|| {
             anyhow::anyhow!(
                 "Invalid credential entry for provider '{k}' in '{}'",
                 path.display()
@@ -313,14 +313,6 @@ impl FileCredentialStore {
 
     pub async fn lock(&self) -> anyhow::Result<FileLockGuard> {
         acquire_file_lock(&self.lock_path, self.process_lock.clone()).await
-    }
-
-    pub async fn modify_locked(
-        &self,
-        provider_id: &str,
-        modify_fn: CredentialModifyFn,
-    ) -> anyhow::Result<Option<StoredCredential>> {
-        self.modify(provider_id, modify_fn).await
     }
 }
 
@@ -896,6 +888,14 @@ pub fn list_connected_providers(
         .iter()
         .map(|spec| spec.id.to_string())
         .collect();
+
+    let mut catalog_providers: Vec<String> = mehh_ai::builtin_models_slice()
+        .iter()
+        .map(|m| m.provider.clone())
+        .collect();
+    catalog_providers.sort();
+    catalog_providers.dedup();
+    candidates.extend(catalog_providers);
 
     let mut extra_entries: Vec<String> = entries.keys().cloned().collect();
     extra_entries.sort();
@@ -1780,7 +1780,7 @@ mod tests {
         let _env_lock = crate::ENV_MUTEX.lock().await;
         // C7.3: Typed credential missing required OAuth fields must NOT downgrade to ApiKey via legacy keys.
         assert!(
-            parse_stored_credential_value(serde_json::json!({
+            parse_stored_credential_value(&serde_json::json!({
                 "type": "oauth",
                 "accessToken": "stale-token"
             }))
@@ -1788,7 +1788,7 @@ mod tests {
             "malformed typed oauth credential must fail closed"
         );
         assert!(
-            parse_stored_credential_value(serde_json::json!({
+            parse_stored_credential_value(&serde_json::json!({
                 "type": "future_kind",
                 "token": "tok"
             }))
@@ -1967,5 +1967,47 @@ mod tests {
             !missing_sub.exists() && !lock_file.exists(),
             "deleting from a missing auth file must not create parent dirs or .lock file"
         );
+    }
+
+    #[tokio::test]
+    async fn unit4_list_connected_providers_discovers_env_only_bedrock_vertex_and_azure() {
+        let _env_lock = crate::ENV_MUTEX.lock().await;
+        let dir = crate::TempTestDir::new("unit4_env_connected");
+        let auth_file = dir.path().join("auth.json");
+        let reg = crate::models_config::ModelRegistry::default();
+
+        struct EnvGuard(&'static str, Option<std::ffi::OsString>);
+        impl EnvGuard {
+            fn set(k: &'static str, v: &str) -> Self {
+                let prev = std::env::var_os(k);
+                // SAFETY: Held under crate::ENV_MUTEX.
+                unsafe { std::env::set_var(k, v) };
+                Self(k, prev)
+            }
+        }
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                // SAFETY: Held under crate::ENV_MUTEX.
+                unsafe {
+                    match &self.1 {
+                        Some(v) => std::env::set_var(self.0, v),
+                        None => std::env::remove_var(self.0),
+                    }
+                }
+            }
+        }
+
+        let _g1 = EnvGuard::set("BEDROCK_API_KEY", "bedrock-test-token");
+        let _g2 = EnvGuard::set("GOOGLE_CLOUD_API_KEY", "vertex-test-token");
+        let _g3 = EnvGuard::set("AZURE_OPENAI_API_KEY", "azure-test-token");
+
+        let connected = list_connected_providers(Some(&auth_file), &reg).unwrap();
+        let ids: Vec<&str> = connected.iter().map(|c| c.provider_id.as_str()).collect();
+        for expected in ["amazon-bedrock", "google-vertex", "azure-openai-responses"] {
+            assert!(
+                ids.contains(&expected),
+                "env-only provider '{expected}' must appear in connected providers: {ids:?}"
+            );
+        }
     }
 }

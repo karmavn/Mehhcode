@@ -94,13 +94,18 @@ fn is_reserved_shell_keyword(token: &str) -> bool {
 }
 
 /// Push a completed token, refusing assignment words, globs, or reserved shell
-/// keywords in executable position.
-fn push_token(current: &mut Vec<String>, token: &mut String) -> bool {
+/// keywords in executable position, and refusing PowerShell stop-parsing `--%`.
+fn push_token(current: &mut Vec<String>, token: &mut String, dialect: ShellDialect) -> bool {
     if current.is_empty()
         && (is_assignment_word(token)
             || is_reserved_shell_keyword(token)
+            || (!dialect.is_cmd() && token.starts_with('='))
+            || (dialect.is_powershell() && token == ".")
             || token.contains(['*', '?', '[', ']']))
     {
+        return false;
+    }
+    if dialect.is_powershell() && token.starts_with("--%") {
         return false;
     }
     current.push(std::mem::take(token));
@@ -142,7 +147,10 @@ impl ShellDialect {
             Self::Cmd
         } else if key.as_ref() == "powershell" || is_versioned_key(&key, "pwsh") {
             Self::PowerShell
-        } else if matches!(key.as_ref(), "sh" | "zsh" | "dash") {
+        } else if matches!(
+            key.as_ref(),
+            "sh" | "zsh" | "dash" | "fish" | "ksh" | "ash" | "csh" | "tcsh"
+        ) {
             Self::Posix
         } else if key.as_ref() == "bash" {
             if is_windows {
@@ -167,7 +175,8 @@ impl ShellDialect {
         self == Self::Posix
     }
 
-    fn is_case_insensitive_tokens(self) -> bool {
+    /// Return true when tokens in this dialect are matched case-insensitively.
+    pub fn is_case_insensitive_tokens(self) -> bool {
         self != Self::Posix
     }
 }
@@ -184,6 +193,7 @@ fn split_commands_for_dialect(input: &str, dialect: ShellDialect) -> Option<Vec<
     let mut token = String::new();
     let mut has_token = false;
     let mut quote: Option<char> = None;
+    let mut expecting_command = false;
     let mut chars = input.chars().peekable();
 
     while let Some(ch) = chars.next() {
@@ -228,7 +238,13 @@ fn split_commands_for_dialect(input: &str, dialect: ShellDialect) -> Option<Vec<
                             // Fail closed on POSIX `\<newline>` line continuation.
                             return None;
                         }
-                        token.push(next);
+                        if matches!(next, '$' | '`' | '"' | '\\') {
+                            token.push(next);
+                        } else {
+                            // POSIX keeps the backslash before any other character inside `"..."`.
+                            token.push('\\');
+                            token.push(next);
+                        }
                     }
                 } else if q == '"' && (ch == '$' || ch == '`') {
                     // The shell still expands these inside double quotes, so
@@ -238,6 +254,7 @@ fn split_commands_for_dialect(input: &str, dialect: ShellDialect) -> Option<Vec<
                     token.push(ch);
                 }
                 has_token = true;
+                expecting_command = false;
             }
             None => match ch {
                 '#' => return None,
@@ -246,6 +263,7 @@ fn split_commands_for_dialect(input: &str, dialect: ShellDialect) -> Option<Vec<
                     // executes `calc.exe`.
                     token.push('\'');
                     has_token = true;
+                    expecting_command = false;
                 }
                 '\'' | '"' => {
                     if (dialect.is_powershell() || dialect.is_cmd()) && has_token {
@@ -255,6 +273,11 @@ fn split_commands_for_dialect(input: &str, dialect: ShellDialect) -> Option<Vec<
                     }
                     quote = Some(ch);
                     has_token = true;
+                    expecting_command = false;
+                }
+                '@' if (dialect.is_powershell() || dialect.is_cmd()) && !has_token => {
+                    // PowerShell `@var`/`@(...)`/`@{...}` and cmd `@echo` echo suppression.
+                    return None;
                 }
                 c if dialect.is_powershell()
                     && matches!(c, '\u{2018}'..='\u{201E}' | '\u{2013}'..='\u{2015}') =>
@@ -274,16 +297,18 @@ fn split_commands_for_dialect(input: &str, dialect: ShellDialect) -> Option<Vec<
                         token.push(next);
                     }
                     has_token = true;
+                    expecting_command = false;
                 }
-                '%' | '!' | '^' if dialect.is_cmd() => return None,
+                ',' if dialect.is_powershell() => return None,
+                '%' | '!' | '^' | ',' | '=' | ';' if dialect.is_cmd() => return None,
                 '$' => return None,
                 // PowerShell evaluates bare `(...)` and `@(...)` as expressions.
                 // POSIX groups `{ ...; }` and expands `~`.
                 '(' | ')' | '{' | '}' | '~' => return None,
                 '`' | '>' | '<' => return None,
-                ';' | '&' | '|' | '\n' | '\r' => {
+                '\n' | '\r' => {
                     if has_token {
-                        if !push_token(&mut current, &mut token) {
+                        if !push_token(&mut current, &mut token, dialect) {
                             return None;
                         }
                         has_token = false;
@@ -292,9 +317,64 @@ fn split_commands_for_dialect(input: &str, dialect: ShellDialect) -> Option<Vec<
                         commands.push(std::mem::take(&mut current));
                     }
                 }
+                ';' => {
+                    if !has_token && current.is_empty() {
+                        return None;
+                    }
+                    if has_token {
+                        if !push_token(&mut current, &mut token, dialect) {
+                            return None;
+                        }
+                        has_token = false;
+                    }
+                    if !current.is_empty() {
+                        commands.push(std::mem::take(&mut current));
+                    }
+                    expecting_command = true;
+                }
+                '|' => {
+                    if chars.peek() == Some(&'|') {
+                        chars.next();
+                    }
+                    if !has_token && current.is_empty() {
+                        return None;
+                    }
+                    if has_token {
+                        if !push_token(&mut current, &mut token, dialect) {
+                            return None;
+                        }
+                        has_token = false;
+                    }
+                    if !current.is_empty() {
+                        commands.push(std::mem::take(&mut current));
+                    }
+                    expecting_command = true;
+                }
+                '&' => {
+                    let is_and = chars.peek() == Some(&'&');
+                    if is_and {
+                        chars.next();
+                    } else if !dialect.is_cmd() {
+                        // Single `&` runs a background job in POSIX or is the call operator in PowerShell.
+                        return None;
+                    }
+                    if !has_token && current.is_empty() {
+                        return None;
+                    }
+                    if has_token {
+                        if !push_token(&mut current, &mut token, dialect) {
+                            return None;
+                        }
+                        has_token = false;
+                    }
+                    if !current.is_empty() {
+                        commands.push(std::mem::take(&mut current));
+                    }
+                    expecting_command = true;
+                }
                 c if c.is_whitespace() => {
                     if has_token {
-                        if !push_token(&mut current, &mut token) {
+                        if !push_token(&mut current, &mut token, dialect) {
                             return None;
                         }
                         has_token = false;
@@ -303,6 +383,7 @@ fn split_commands_for_dialect(input: &str, dialect: ShellDialect) -> Option<Vec<
                 c => {
                     token.push(c);
                     has_token = true;
+                    expecting_command = false;
                 }
             },
         }
@@ -311,13 +392,13 @@ fn split_commands_for_dialect(input: &str, dialect: ShellDialect) -> Option<Vec<
     if quote.is_some() {
         return None;
     }
-    if has_token && !push_token(&mut current, &mut token) {
+    if has_token && !push_token(&mut current, &mut token, dialect) {
         return None;
     }
     if !current.is_empty() {
         commands.push(current);
     }
-    if commands.is_empty() {
+    if expecting_command || commands.is_empty() {
         None
     } else {
         Some(commands)
@@ -325,15 +406,27 @@ fn split_commands_for_dialect(input: &str, dialect: ShellDialect) -> Option<Vec<
 }
 
 fn executable_key_cow(name: &str) -> std::borrow::Cow<'_, str> {
-    let basename = name.rsplit(['/', '\\']).next().unwrap_or(name);
-    let stem = if basename.len() >= 4
-        && [".exe", ".cmd", ".bat", ".com"].iter().any(|ext| {
-            basename.as_bytes()[basename.len() - 4..].eq_ignore_ascii_case(ext.as_bytes())
-        }) {
-        &basename[..basename.len() - 4]
+    let raw_base = name.rsplit(['/', '\\']).next().unwrap_or(name);
+    let base_eq = raw_base
+        .strip_prefix('=')
+        .filter(|s| !s.is_empty())
+        .unwrap_or(raw_base);
+    let trimmed_dots = base_eq.trim_end_matches('.');
+    let basename = if trimmed_dots.is_empty() {
+        base_eq
     } else {
-        basename
+        trimmed_dots
     };
+    const WIN_EXEC_EXTS: [&str; 7] = [".exe", ".cmd", ".bat", ".com", ".ps1", ".vbs", ".msc"];
+    let stem = WIN_EXEC_EXTS
+        .iter()
+        .find_map(|ext| {
+            (basename.len() > ext.len()
+                && basename.as_bytes()[basename.len() - ext.len()..]
+                    .eq_ignore_ascii_case(ext.as_bytes()))
+            .then(|| &basename[..basename.len() - ext.len()])
+        })
+        .unwrap_or(basename);
     if stem
         .bytes()
         .all(|b| b.is_ascii() && !b.is_ascii_uppercase())
@@ -381,41 +474,549 @@ fn prefix_matches_tokens<S: AsRef<str>>(
         .all(|(a, b)| token_eq_for_dialect(a.as_ref(), b, dialect))
 }
 
-fn push_best_effort_token(current: &mut Vec<String>, token: &mut String) {
-    let tok = std::mem::take(token);
+fn push_best_effort_token(
+    current: &mut Vec<String>,
+    token: &mut String,
+    dialect: ShellDialect,
+) {
+    let mut tok = std::mem::take(token);
+    if current.is_empty() && dialect.is_cmd() {
+        let stripped = tok.trim_start_matches('@');
+        if stripped.is_empty() {
+            return;
+        }
+        if stripped.len() != tok.len() {
+            tok = stripped.to_string();
+        }
+    }
+    if current.is_empty() && dialect.is_powershell() && tok == "." {
+        return;
+    }
     if current.is_empty() && (is_assignment_word(&tok) || is_reserved_shell_keyword(&tok)) {
         return;
     }
     current.push(tok);
 }
 
-fn collect_balanced_parens(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> String {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BestEffortQuote {
+    Single,
+    Double,
+}
+
+fn is_ps_single_quote(c: char) -> bool {
+    c == '\'' || matches!(c, '\u{2018}'..='\u{201B}')
+}
+
+fn is_ps_double_quote(c: char) -> bool {
+    c == '"' || matches!(c, '\u{201C}'..='\u{201E}')
+}
+
+fn consume_crlf_or_lf(chars: &mut std::iter::Peekable<std::str::Chars<'_>>, first: char) {
+    if first == '\r' && chars.peek() == Some(&'\n') {
+        chars.next();
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PosixCaseState {
+    AwaitingIn,
+    InPattern,
+    InBody,
+}
+
+/// Tracks nested POSIX `case ... in pat) ... ;; esac` constructs so pattern `)`
+/// tokens do not prematurely close an enclosing `$(...)` subshell.
+pub struct PosixCaseTracker {
+    stack: Vec<PosixCaseState>,
+    word_buf: String,
+    at_cmd_pos: bool,
+}
+
+impl Default for PosixCaseTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PosixCaseTracker {
+    /// Creates a new tracker positioned at the start of a command list.
+    pub fn new() -> Self {
+        Self {
+            stack: Vec::new(),
+            word_buf: String::new(),
+            at_cmd_pos: true,
+        }
+    }
+
+    /// Appends an unquoted character to the current keyword buffer.
+    pub fn push_char(&mut self, c: char) {
+        self.word_buf.push(c);
+    }
+
+    /// Marks the current word as quoted/escaped so it cannot match `case`/`in`/`esac`.
+    pub fn mark_non_keyword(&mut self) {
+        self.word_buf.push('\0');
+    }
+
+    /// Sets whether the parser is currently at the start of a command position.
+    pub fn set_at_cmd_pos(&mut self, at_cmd_pos: bool) {
+        self.at_cmd_pos = at_cmd_pos;
+    }
+
+    /// Flushes the buffered word and updates any active `case ... esac` state.
+    pub fn flush_word(&mut self) {
+        if self.word_buf.is_empty() {
+            return;
+        }
+        let word = std::mem::take(&mut self.word_buf);
+        match word.as_str() {
+            "case" if self.at_cmd_pos => {
+                self.stack.push(PosixCaseState::AwaitingIn);
+                self.at_cmd_pos = false;
+            }
+            "in" if self.stack.last() == Some(&PosixCaseState::AwaitingIn) => {
+                if let Some(top) = self.stack.last_mut() {
+                    *top = PosixCaseState::InPattern;
+                }
+                self.at_cmd_pos = false;
+            }
+            "esac"
+                if matches!(
+                    self.stack.last(),
+                    Some(PosixCaseState::InPattern | PosixCaseState::InBody)
+                ) =>
+            {
+                self.stack.pop();
+                self.at_cmd_pos = false;
+            }
+            "then" | "do" | "else" | "elif" | "!" if self.at_cmd_pos => {}
+            _ => {
+                self.at_cmd_pos = false;
+            }
+        }
+    }
+
+    /// Returns `true` while parsing a `case` pattern list before its closing `)`.
+    pub fn in_pattern(&self) -> bool {
+        self.stack.last() == Some(&PosixCaseState::InPattern)
+    }
+
+    /// Returns `true` while parsing inside a `case` branch body before `;;`/`;&`/`esac`.
+    pub fn in_body(&self) -> bool {
+        self.stack.last() == Some(&PosixCaseState::InBody)
+    }
+
+    /// Transitions from `InPattern` to `InBody` after consuming the pattern `)`.
+    pub fn enter_body(&mut self) {
+        if let Some(top) = self.stack.last_mut() {
+            *top = PosixCaseState::InBody;
+        }
+        self.at_cmd_pos = true;
+    }
+
+    /// Transitions from `InBody` to `InPattern` after consuming `;;` or `;&`.
+    pub fn next_pattern(&mut self) {
+        if let Some(top) = self.stack.last_mut() {
+            *top = PosixCaseState::InPattern;
+        }
+        self.at_cmd_pos = false;
+    }
+}
+
+fn consume_param_expansion(
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    dialect: ShellDialect,
+    in_double_quotes: bool,
+    out: &mut String,
+    mut embedded: Option<&mut Vec<Vec<String>>>,
+) {
+    let mut brace_depth = 1usize;
+    if dialect.is_powershell() {
+        // In PowerShell, `${...}` is a variable-name literal (quotes are not delimiters).
+        while let Some(c) = chars.next() {
+            out.push(c);
+            match c {
+                '{' => brace_depth += 1,
+                '}' => {
+                    brace_depth -= 1;
+                    if brace_depth == 0 {
+                        break;
+                    }
+                }
+                '`' => {
+                    if let Some(esc) = chars.next() {
+                        out.push(esc);
+                        if esc == '\r' && chars.peek() == Some(&'\n') {
+                            if let Some(lf) = chars.next() {
+                                out.push(lf);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        return;
+    }
+    let mut quote: Option<BestEffortQuote> = None;
+    while let Some(c) = chars.next() {
+        out.push(c);
+        match quote {
+            Some(BestEffortQuote::Single) => {
+                if c == '\'' {
+                    quote = None;
+                }
+            }
+            Some(BestEffortQuote::Double) => {
+                if c == '$' && !dialect.is_cmd() && chars.peek() == Some(&'(') {
+                    if let Some(open) = chars.next() {
+                        out.push(open);
+                    }
+                    let nested = collect_balanced_parens(chars, dialect);
+                    if let Some(ref mut emb) = embedded {
+                        emb.extend(best_effort_segments_for_dialect(&nested, dialect));
+                    }
+                    out.push_str(&nested);
+                    out.push(')');
+                } else if c == '`' && dialect == ShellDialect::Posix {
+                    let nested = collect_until_backtick(chars);
+                    if let Some(ref mut emb) = embedded {
+                        emb.extend(best_effort_segments_for_dialect(&nested, dialect));
+                    }
+                    out.push_str(&nested);
+                    out.push('`');
+                } else if c == '\\' && dialect.uses_backslash_escape() {
+                    if let Some(esc) = chars.next() {
+                        out.push(esc);
+                        if esc == '\r' && chars.peek() == Some(&'\n') {
+                            if let Some(lf) = chars.next() {
+                                out.push(lf);
+                            }
+                        }
+                    }
+                } else if c == '"' {
+                    quote = None;
+                }
+            }
+            None => match c {
+                '{' => brace_depth += 1,
+                '}' => {
+                    brace_depth -= 1;
+                    if brace_depth == 0 {
+                        break;
+                    }
+                }
+                '\'' if !dialect.is_cmd() && !in_double_quotes => {
+                    quote = Some(BestEffortQuote::Single);
+                }
+                '"' => quote = Some(BestEffortQuote::Double),
+                '$' if !dialect.is_cmd() && chars.peek() == Some(&'(') => {
+                    if let Some(open) = chars.next() {
+                        out.push(open);
+                    }
+                    let nested = collect_balanced_parens(chars, dialect);
+                    if let Some(ref mut emb) = embedded {
+                        emb.extend(best_effort_segments_for_dialect(&nested, dialect));
+                    }
+                    out.push_str(&nested);
+                    out.push(')');
+                }
+                '`' if dialect == ShellDialect::Posix => {
+                    let nested = collect_until_backtick(chars);
+                    if let Some(ref mut emb) = embedded {
+                        emb.extend(best_effort_segments_for_dialect(&nested, dialect));
+                    }
+                    out.push_str(&nested);
+                    out.push('`');
+                }
+                '\\' if dialect.uses_backslash_escape() => {
+                    if let Some(esc) = chars.next() {
+                        out.push(esc);
+                        if esc == '\r' && chars.peek() == Some(&'\n') {
+                            if let Some(lf) = chars.next() {
+                                out.push(lf);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            },
+        }
+    }
+}
+
+fn collect_balanced_parens(
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    dialect: ShellDialect,
+) -> String {
     let mut inner = String::new();
     let mut depth = 1usize;
+    let mut quote: Option<BestEffortQuote> = None;
+    let mut at_word_start = true;
+    let mut case_tracker = PosixCaseTracker::new();
     while let Some(c) = chars.next() {
-        match c {
-            '(' => {
-                depth += 1;
+        match quote {
+            Some(BestEffortQuote::Single) => {
                 inner.push(c);
-            }
-            ')' => {
-                depth -= 1;
-                if depth == 0 {
-                    break;
+                let is_close = if dialect.is_powershell() {
+                    is_ps_single_quote(c)
+                } else {
+                    c == '\''
+                };
+                if is_close {
+                    if dialect.is_powershell()
+                        && chars.peek().is_some_and(|&n| is_ps_single_quote(n))
+                    {
+                        if let Some(next_q) = chars.next() {
+                            inner.push(next_q);
+                        }
+                    } else {
+                        quote = None;
+                        at_word_start = false;
+                    }
                 }
-                inner.push(c);
             }
-            '\\' => {
+            Some(BestEffortQuote::Double) => {
                 inner.push(c);
-                if let Some(&next) = chars.peek() {
-                    if next != '\n' && next != '\r' {
-                        if let Some(esc) = chars.next() {
-                            inner.push(esc);
+                if c == '$' && !dialect.is_cmd() && chars.peek() == Some(&'(') {
+                    if let Some(open) = chars.next() {
+                        inner.push(open);
+                    }
+                    let nested = collect_balanced_parens(chars, dialect);
+                    inner.push_str(&nested);
+                    inner.push(')');
+                    continue;
+                }
+                if c == '$' && !dialect.is_cmd() && chars.peek() == Some(&'{') {
+                    if let Some(open) = chars.next() {
+                        inner.push(open);
+                    }
+                    consume_param_expansion(chars, dialect, true, &mut inner, None);
+                    continue;
+                }
+                if c == '`' && dialect == ShellDialect::Posix {
+                    let nested = collect_until_backtick(chars);
+                    inner.push_str(&nested);
+                    inner.push('`');
+                    continue;
+                }
+                let is_close = if dialect.is_powershell() {
+                    is_ps_double_quote(c)
+                } else {
+                    c == '"'
+                };
+                if is_close {
+                    if dialect.is_powershell()
+                        && chars.peek().is_some_and(|&n| is_ps_double_quote(n))
+                    {
+                        if let Some(next_q) = chars.next() {
+                            inner.push(next_q);
+                        }
+                    } else {
+                        quote = None;
+                        at_word_start = false;
+                    }
+                } else if (c == '`' && dialect.is_powershell())
+                    || (c == '\\' && dialect.uses_backslash_escape())
+                {
+                    if let Some(esc) = chars.next() {
+                        inner.push(esc);
+                        if esc == '\r' && chars.peek() == Some(&'\n') {
+                            if let Some(lf) = chars.next() {
+                                inner.push(lf);
+                            }
                         }
                     }
                 }
             }
-            _ => inner.push(c),
+            None => match c {
+                '<' if dialect.is_powershell() && chars.peek() == Some(&'#') => {
+                    inner.push(c);
+                    if let Some(hash) = chars.next() {
+                        inner.push(hash);
+                    }
+                    while let Some(comment_ch) = chars.next() {
+                        inner.push(comment_ch);
+                        if comment_ch == '#' && chars.peek() == Some(&'>') {
+                            if let Some(gt) = chars.next() {
+                                inner.push(gt);
+                            }
+                            break;
+                        }
+                    }
+                    at_word_start = true;
+                }
+                '#' if !dialect.is_cmd() && at_word_start => {
+                    if dialect == ShellDialect::Posix {
+                        case_tracker.flush_word();
+                    }
+                    inner.push(c);
+                    for comment_ch in chars.by_ref() {
+                        inner.push(comment_ch);
+                        if comment_ch == '\n' || comment_ch == '\r' {
+                            break;
+                        }
+                    }
+                    at_word_start = true;
+                    case_tracker.at_cmd_pos = true;
+                }
+                '\'' if dialect.is_cmd() => {
+                    inner.push(c);
+                    at_word_start = false;
+                }
+                c if dialect.is_powershell() && is_ps_single_quote(c) => {
+                    inner.push(c);
+                    if at_word_start {
+                        quote = Some(BestEffortQuote::Single);
+                    }
+                    at_word_start = false;
+                }
+                c if dialect.is_powershell() && is_ps_double_quote(c) => {
+                    inner.push(c);
+                    if at_word_start {
+                        quote = Some(BestEffortQuote::Double);
+                    }
+                    at_word_start = false;
+                }
+                '\'' => {
+                    if dialect == ShellDialect::Posix {
+                        case_tracker.word_buf.push('\0');
+                    }
+                    inner.push(c);
+                    quote = Some(BestEffortQuote::Single);
+                    at_word_start = false;
+                }
+                '"' => {
+                    if dialect == ShellDialect::Posix {
+                        case_tracker.word_buf.push('\0');
+                    }
+                    inner.push(c);
+                    quote = Some(BestEffortQuote::Double);
+                    at_word_start = false;
+                }
+                ';' if dialect == ShellDialect::Posix
+                    && case_tracker.in_body()
+                    && matches!(chars.peek(), Some(';' | '&')) =>
+                {
+                    case_tracker.flush_word();
+                    inner.push(c);
+                    if let Some(next) = chars.next() {
+                        inner.push(next);
+                    }
+                    case_tracker.next_pattern();
+                    at_word_start = true;
+                }
+                '(' => {
+                    if dialect == ShellDialect::Posix {
+                        case_tracker.flush_word();
+                        if case_tracker.in_pattern() {
+                            inner.push(c);
+                            at_word_start = false;
+                            continue;
+                        }
+                        case_tracker.at_cmd_pos = true;
+                    }
+                    depth += 1;
+                    inner.push(c);
+                    at_word_start = true;
+                }
+                ')' => {
+                    if dialect == ShellDialect::Posix {
+                        case_tracker.flush_word();
+                        if case_tracker.in_pattern() {
+                            inner.push(c);
+                            case_tracker.enter_body();
+                            at_word_start = true;
+                            continue;
+                        }
+                    }
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                    inner.push(c);
+                    at_word_start = false;
+                }
+                '\\' if dialect.uses_backslash_escape() => {
+                    if dialect == ShellDialect::Posix {
+                        case_tracker.word_buf.push('\0');
+                    }
+                    inner.push(c);
+                    if let Some(esc) = chars.next() {
+                        inner.push(esc);
+                        if esc == '\r' && chars.peek() == Some(&'\n') {
+                            if let Some(lf) = chars.next() {
+                                inner.push(lf);
+                            }
+                        }
+                    }
+                    at_word_start = false;
+                }
+                '`' if dialect.is_powershell() => {
+                    inner.push(c);
+                    if let Some(esc) = chars.next() {
+                        inner.push(esc);
+                        if esc == '\r' && chars.peek() == Some(&'\n') {
+                            if let Some(lf) = chars.next() {
+                                inner.push(lf);
+                            }
+                        }
+                    }
+                    at_word_start = false;
+                }
+                '`' if dialect == ShellDialect::Posix => {
+                    case_tracker.word_buf.push('\0');
+                    inner.push(c);
+                    let nested = collect_until_backtick(chars);
+                    inner.push_str(&nested);
+                    inner.push('`');
+                    at_word_start = false;
+                }
+                '^' if dialect.is_cmd() => {
+                    inner.push(c);
+                    if let Some(esc) = chars.next() {
+                        inner.push(esc);
+                        if esc == '\r' && chars.peek() == Some(&'\n') {
+                            if let Some(lf) = chars.next() {
+                                inner.push(lf);
+                            }
+                        }
+                    }
+                    at_word_start = false;
+                }
+                '$' if !dialect.is_cmd() && chars.peek() == Some(&'{') => {
+                    if dialect == ShellDialect::Posix {
+                        case_tracker.word_buf.push('\0');
+                    }
+                    inner.push(c);
+                    if let Some(open) = chars.next() {
+                        inner.push(open);
+                    }
+                    consume_param_expansion(chars, dialect, false, &mut inner, None);
+                    at_word_start = false;
+                }
+                c if c.is_whitespace()
+                    || matches!(c, ';' | '&' | '|' | '\n' | '\r' | '{' | '}' | '<' | '>')
+                    || (dialect.is_cmd() && matches!(c, ',' | '=')) =>
+                {
+                    if dialect == ShellDialect::Posix {
+                        case_tracker.flush_word();
+                        if matches!(c, ';' | '&' | '|' | '\n' | '\r' | '{') {
+                            case_tracker.at_cmd_pos = true;
+                        }
+                    }
+                    inner.push(c);
+                    at_word_start = true;
+                }
+                _ => {
+                    if dialect == ShellDialect::Posix {
+                        case_tracker.word_buf.push(c);
+                    }
+                    inner.push(c);
+                    at_word_start = false;
+                }
+            },
         }
     }
     inner
@@ -447,26 +1048,85 @@ fn best_effort_segments_for_dialect(input: &str, dialect: ShellDialect) -> Vec<V
     let mut current: Vec<String> = Vec::new();
     let mut token = String::new();
     let mut has_token = false;
-    let mut quote: Option<char> = None;
+    let mut at_word_start = true;
+    let mut quote: Option<BestEffortQuote> = None;
     let mut chars = input.chars().peekable();
 
     while let Some(ch) = chars.next() {
         match quote {
-            Some(q) => {
-                if ch == q {
-                    quote = None;
-                } else if q == '"' && ch == '$' && chars.peek() == Some(&'(') {
+            Some(BestEffortQuote::Single) => {
+                let is_close = if dialect.is_powershell() {
+                    is_ps_single_quote(ch)
+                } else {
+                    ch == '\''
+                };
+                if is_close {
+                    if dialect.is_powershell()
+                        && chars.peek().is_some_and(|&n| is_ps_single_quote(n))
+                    {
+                        let _ = chars.next();
+                        token.push('\'');
+                    } else {
+                        quote = None;
+                    }
+                } else {
+                    token.push(ch);
+                }
+                has_token = true;
+                at_word_start = false;
+            }
+            Some(BestEffortQuote::Double) => {
+                let is_close = if dialect.is_powershell() {
+                    is_ps_double_quote(ch)
+                } else {
+                    ch == '"'
+                };
+                if is_close {
+                    if dialect.is_powershell()
+                        && chars.peek().is_some_and(|&n| is_ps_double_quote(n))
+                    {
+                        let _ = chars.next();
+                        token.push('"');
+                    } else {
+                        quote = None;
+                    }
+                } else if ch == '$' && !dialect.is_cmd() && chars.peek() == Some(&'(') {
                     let _ = chars.next();
-                    let inner = collect_balanced_parens(&mut chars);
+                    let inner = collect_balanced_parens(&mut chars, dialect);
                     embedded_segments.extend(best_effort_segments_for_dialect(&inner, dialect));
-                } else if q == '"' && ch == '`' && dialect == ShellDialect::Posix {
+                } else if ch == '$' && !dialect.is_cmd() && chars.peek() == Some(&'{') {
+                    token.push('$');
+                    if let Some(open) = chars.next() {
+                        token.push(open);
+                    }
+                    consume_param_expansion(
+                        &mut chars,
+                        dialect,
+                        true,
+                        &mut token,
+                        Some(&mut embedded_segments),
+                    );
+                } else if ch == '`' && dialect == ShellDialect::Posix {
                     let inner = collect_until_backtick(&mut chars);
                     embedded_segments.extend(best_effort_segments_for_dialect(&inner, dialect));
-                } else if ch == '\\' && q == '"' {
+                } else if ch == '`' && dialect.is_powershell() {
+                    if let Some(next) = chars.next() {
+                        if matches!(next, '\n' | '\r') {
+                            consume_crlf_or_lf(&mut chars, next);
+                        } else {
+                            token.push(next);
+                        }
+                    }
+                } else if ch == '\\' {
                     if !dialect.uses_backslash_escape() {
                         token.push('\\');
                     } else if let Some(next) = chars.next() {
-                        if next != '\n' && next != '\r' {
+                        if matches!(next, '\n' | '\r') {
+                            consume_crlf_or_lf(&mut chars, next);
+                        } else if matches!(next, '$' | '`' | '"' | '\\') {
+                            token.push(next);
+                        } else {
+                            token.push('\\');
                             token.push(next);
                         }
                     }
@@ -474,69 +1134,202 @@ fn best_effort_segments_for_dialect(input: &str, dialect: ShellDialect) -> Vec<V
                     token.push(ch);
                 }
                 has_token = true;
+                at_word_start = false;
             }
             None => match ch {
-                '#' => {
+                '<' if dialect.is_powershell() && chars.peek() == Some(&'#') => {
                     if has_token {
-                        push_best_effort_token(&mut current, &mut token);
+                        push_best_effort_token(&mut current, &mut token, dialect);
                         has_token = false;
                     }
-                    if !current.is_empty() {
-                        segments.push(std::mem::take(&mut current));
-                    }
-                    for c in chars.by_ref() {
-                        if c == '\n' || c == '\r' {
+                    chars.next();
+                    while let Some(c) = chars.next() {
+                        if c == '#' && chars.peek() == Some(&'>') {
+                            chars.next();
                             break;
                         }
+                    }
+                    at_word_start = true;
+                }
+                '#' => {
+                    if dialect.is_cmd() || !at_word_start {
+                        token.push('#');
+                        has_token = true;
+                        at_word_start = false;
+                    } else {
+                        if has_token {
+                            push_best_effort_token(&mut current, &mut token, dialect);
+                            has_token = false;
+                        }
+                        if !current.is_empty() {
+                            segments.push(std::mem::take(&mut current));
+                        }
+                        for c in chars.by_ref() {
+                            if c == '\n' || c == '\r' {
+                                break;
+                            }
+                        }
+                        at_word_start = true;
                     }
                 }
                 '\'' if dialect.is_cmd() => {
                     token.push('\'');
                     has_token = true;
+                    at_word_start = false;
                 }
-                '\'' | '"' => {
-                    if (dialect.is_powershell() || dialect.is_cmd()) && has_token {
-                        token.push(ch);
+                c if dialect.is_powershell() && is_ps_single_quote(c) => {
+                    if has_token {
+                        token.push(c);
                     } else {
-                        quote = Some(ch);
+                        quote = Some(BestEffortQuote::Single);
                     }
                     has_token = true;
+                    at_word_start = false;
+                }
+                c if dialect.is_powershell() && is_ps_double_quote(c) => {
+                    if has_token {
+                        token.push(c);
+                    } else {
+                        quote = Some(BestEffortQuote::Double);
+                    }
+                    has_token = true;
+                    at_word_start = false;
+                }
+                '\'' => {
+                    quote = Some(BestEffortQuote::Single);
+                    has_token = true;
+                    at_word_start = false;
+                }
+                '"' => {
+                    quote = Some(BestEffortQuote::Double);
+                    has_token = true;
+                    at_word_start = false;
+                }
+                c if dialect.is_powershell() && matches!(c, '\u{2013}'..='\u{2015}') => {
+                    token.push('-');
+                    has_token = true;
+                    at_word_start = false;
+                }
+                '`' if dialect.is_powershell() => {
+                    if let Some(next) = chars.next() {
+                        if matches!(next, '\n' | '\r') {
+                            consume_crlf_or_lf(&mut chars, next);
+                        } else {
+                            token.push(next);
+                            has_token = true;
+                        }
+                    }
+                    at_word_start = false;
+                }
+                '`' if dialect.is_cmd() => {
+                    token.push('`');
+                    has_token = true;
+                    at_word_start = false;
+                }
+                '`' if dialect == ShellDialect::Posix => {
+                    let inner = collect_until_backtick(&mut chars);
+                    embedded_segments.extend(best_effort_segments_for_dialect(&inner, dialect));
+                    token.push('`');
+                    token.push_str(&inner);
+                    token.push('`');
+                    has_token = true;
+                    at_word_start = false;
+                }
+                '^' if dialect.is_cmd() => {
+                    if let Some(next) = chars.next() {
+                        if matches!(next, '\n' | '\r') {
+                            consume_crlf_or_lf(&mut chars, next);
+                        } else {
+                            token.push(next);
+                            has_token = true;
+                        }
+                    }
+                    at_word_start = false;
+                }
+                ',' | '=' | ';' if dialect.is_cmd() => {
+                    if has_token {
+                        push_best_effort_token(&mut current, &mut token, dialect);
+                        has_token = false;
+                    }
+                    at_word_start = true;
                 }
                 '\\' => {
                     if !dialect.uses_backslash_escape() {
                         token.push('\\');
+                        has_token = true;
                     } else if let Some(next) = chars.next() {
-                        if next != '\n' && next != '\r' {
+                        if matches!(next, '\n' | '\r') {
+                            consume_crlf_or_lf(&mut chars, next);
+                        } else {
                             token.push(next);
+                            has_token = true;
                         }
                     }
-                    has_token = true;
+                    at_word_start = false;
                 }
-                ';' | '&' | '|' | '\n' | '\r' | '(' | ')' | '{' | '}' | '`' | '<' | '>' => {
+                '$' if !dialect.is_cmd() && chars.peek() == Some(&'(') => {
+                    let _ = chars.next();
+                    let inner = collect_balanced_parens(&mut chars, dialect);
+                    embedded_segments.extend(best_effort_segments_for_dialect(&inner, dialect));
+                    token.push_str("$(");
+                    token.push_str(&inner);
+                    token.push(')');
+                    has_token = true;
+                    at_word_start = false;
+                }
+                '$' if !dialect.is_cmd() && chars.peek() == Some(&'{') => {
+                    token.push('$');
+                    if let Some(open) = chars.next() {
+                        token.push(open);
+                    }
+                    consume_param_expansion(
+                        &mut chars,
+                        dialect,
+                        false,
+                        &mut token,
+                        Some(&mut embedded_segments),
+                    );
+                    has_token = true;
+                    at_word_start = false;
+                }
+                ')' => {
                     if has_token {
-                        push_best_effort_token(&mut current, &mut token);
+                        push_best_effort_token(&mut current, &mut token, dialect);
                         has_token = false;
                     }
                     if !current.is_empty() {
                         segments.push(std::mem::take(&mut current));
                     }
+                    at_word_start = false;
+                }
+                ';' | '&' | '|' | '\n' | '\r' | '(' | '{' | '}' | '`' | '<' | '>' => {
+                    if has_token {
+                        push_best_effort_token(&mut current, &mut token, dialect);
+                        has_token = false;
+                    }
+                    if !current.is_empty() {
+                        segments.push(std::mem::take(&mut current));
+                    }
+                    at_word_start = true;
                 }
                 c if c.is_whitespace() => {
                     if has_token {
-                        push_best_effort_token(&mut current, &mut token);
+                        push_best_effort_token(&mut current, &mut token, dialect);
                         has_token = false;
                     }
+                    at_word_start = true;
                 }
                 c => {
                     token.push(c);
                     has_token = true;
+                    at_word_start = false;
                 }
             },
         }
     }
 
     if has_token {
-        push_best_effort_token(&mut current, &mut token);
+        push_best_effort_token(&mut current, &mut token, dialect);
     }
     if !current.is_empty() {
         segments.push(current);
@@ -687,7 +1480,8 @@ pub fn verdict_for(eval: PrefixEval, action_allows: bool) -> Verdict {
             Verdict::Prompt
         }
     } else {
-        Verdict::Allow
+        // An unmatched Deny rule means "no deny matched", NOT "allow execution".
+        Verdict::Prompt
     }
 }
 
@@ -701,10 +1495,11 @@ fn is_dangerous_argv(argv: &[String]) -> bool {
         return true;
     }
     let key = executable_key_cow(&argv[0]);
-    let is_versioned_interpreter = ["python", "ruby", "perl", "php", "node", "pwsh"]
+    let is_versioned_interpreter = ["python", "ruby", "perl", "php", "node", "pwsh", "pip"]
         .iter()
         .any(|base| is_versioned_key(&key, base));
     if is_versioned_interpreter
+        || key.starts_with("mkfs.")
         || matches!(
             key.as_ref(),
             "bash"
@@ -735,6 +1530,8 @@ fn is_dangerous_argv(argv: &[String]) -> bool {
                 | "bun"
                 | "awk"
                 | "gawk"
+                | "mawk"
+                | "nawk"
                 | "sed"
                 | "find"
                 | "xargs"
@@ -761,31 +1558,214 @@ fn is_dangerous_argv(argv: &[String]) -> bool {
                 | "pnpm"
                 | "yarn"
                 | "uv"
-                | "pip"
                 | "cargo"
                 | "go"
                 | "make"
                 | "just"
+                | "rm"
+                | "rmdir"
+                | "rd"
+                | "del"
+                | "erase"
+                | "remove-item"
+                | "ri"
+                | "chmod"
+                | "chown"
+                | "chgrp"
+                | "dd"
+                | "mkfs"
+                | "mv"
+                | "cp"
+                | "tee"
+                | "ln"
+                | "install"
+                | "shred"
+                | "truncate"
+                | "kill"
+                | "pkill"
+                | "killall"
+                | "taskkill"
+                | "stop-process"
+                | "set-content"
+                | "add-content"
+                | "out-file"
+                | "move-item"
+                | "copy-item"
+                | "new-item"
+                | "rename-item"
+                | "curl"
+                | "wget"
+                | "irm"
+                | "iwr"
+                | "invoke-restmethod"
+                | "invoke-webrequest"
+                | "scp"
+                | "rsync"
+                | "sftp"
+                | "ftp"
+                | "tftp"
+                | "nc"
+                | "ncat"
+                | "netcat"
+                | "socat"
+                | "rclone"
+                | "gh"
+                | "aws"
+                | "gsutil"
+                | "az"
+                | "azcopy"
+                | "mshta"
+                | "rundll32"
+                | "regsvr32"
+                | "msiexec"
+                | "certutil"
+                | "bitsadmin"
+                | "osascript"
+                | "lua"
+                | "luajit"
+                | "java"
+                | "javac"
+                | "jshell"
+                | "dotnet"
+                | "cmake"
+                | "meson"
+                | "ninja"
+                | "bazel"
+                | "gradle"
+                | "mvn"
+                | "ant"
+                | "stdbuf"
+                | "setsid"
+                | "script"
+                | "strace"
+                | "ltrace"
+                | "gdb"
+                | "lldb"
+                | "watch"
+                | "chroot"
+                | "unshare"
+                | "nsenter"
+                | "bwrap"
+                | "sqlite3"
+                | "vim"
+                | "nvim"
+                | "vi"
+                | "nano"
+                | "emacs"
+                | "ed"
+                | "invoke-item"
+                | "ii"
+                | "new-object"
+                | "add-type"
+                | "forfiles"
+                | "pcalua"
+                | "explorer"
+                | "xdg-open"
+                | "open"
+                | "reg"
+                | "schtasks"
+                | "at"
+                | "crontab"
+                | "systemctl"
+                | "service"
+                | "sc"
+                | "icacls"
+                | "takeown"
+                | "unzip"
+                | "7z"
+                | "7za"
+                | "7zz"
+                | "cpio"
+                | "patch"
+                | "gcc"
+                | "g++"
+                | "clang"
+                | "clang++"
+                | "cc"
+                | "rustc"
+                | "wmic"
+                | "net"
+                | "netsh"
+                | "cat"
+                | "head"
+                | "tail"
+                | "base64"
+                | "xxd"
+                | "get-content"
+                | "gc"
+                | "type"
         )
+        || (matches!(key.as_ref(), "fd" | "fdfind")
+            && argv[1..].iter().any(|arg| {
+                matches!(arg.as_str(), "-x" | "-X" | "--exec" | "--exec-batch")
+                    || arg.starts_with("--exec=")
+                    || arg.starts_with("--exec-batch=")
+            }))
     {
         return true;
     }
-    let second = &argv[1];
-    ["-c", "/c", "/k", "-ec", "-e", "-f", "--exec", "run", "-en"]
-        .iter()
-        .any(|flag| second.eq_ignore_ascii_case(flag))
-        || second
-            .get(..2)
-            .is_some_and(|p| p.eq_ignore_ascii_case("-c"))
-        || second
-            .get(..6)
-            .is_some_and(|p| p.eq_ignore_ascii_case("--exec"))
-        || second
-            .get(..4)
-            .is_some_and(|p| p.eq_ignore_ascii_case("-enc"))
-        || second
-            .get(..8)
-            .is_some_and(|p| p.eq_ignore_ascii_case("-encoded"))
+    if key.as_ref() == "git" {
+        let second = argv[1].to_ascii_lowercase();
+        if second.starts_with('-')
+            || matches!(
+                second.as_str(),
+                "config"
+                    | "clone"
+                    | "push"
+                    | "pull"
+                    | "fetch"
+                    | "checkout"
+                    | "switch"
+                    | "reset"
+                    | "clean"
+                    | "rebase"
+                    | "merge"
+                    | "apply"
+                    | "am"
+                    | "bisect"
+                    | "submodule"
+                    | "worktree"
+                    | "archive"
+                    | "filter-branch"
+                    | "filter-repo"
+                    | "gc"
+                    | "hook"
+                    | "remote"
+                    | "diff"
+                    | "log"
+                    | "show"
+            )
+        {
+            return true;
+        }
+    }
+    argv[1..].iter().any(|arg| {
+        ["-c", "/c", "/k", "-ec", "-e", "-f", "--exec", "run", "-en"]
+            .iter()
+            .any(|flag| arg.eq_ignore_ascii_case(flag))
+            || arg
+                .get(..2)
+                .is_some_and(|p| p.eq_ignore_ascii_case("-c"))
+            || [
+                "--exec",
+                "--output",
+                "--ext-diff",
+                "--config",
+                "--upload-pack",
+                "--receive-pack",
+            ]
+            .iter()
+            .any(|pfx| {
+                arg.get(..pfx.len())
+                    .is_some_and(|p| p.eq_ignore_ascii_case(pfx))
+            })
+            || arg
+                .get(..4)
+                .is_some_and(|p| p.eq_ignore_ascii_case("-enc"))
+            || arg
+                .get(..8)
+                .is_some_and(|p| p.eq_ignore_ascii_case("-encoded"))
+    })
 }
 
 /// Prefixes that must never be suggested for auto-allow: a shell or
@@ -820,7 +1800,7 @@ pub fn safe_rule_prefix_with_dialect(command: &str, dialect: ShellDialect) -> Op
         return None;
     }
     let argv = &commands[0];
-    if argv.len() < 2 {
+    if argv.len() < 2 || is_dangerous_argv(argv) {
         return None;
     }
     let kept = &argv[..argv.len().min(2)];
@@ -834,13 +1814,8 @@ pub fn safe_rule_prefix_with_dialect(command: &str, dialect: ShellDialect) -> Op
         return None;
     }
     let prefix = kept.join(" ");
-    if prefix.bytes().any(|b| {
-        !matches!(
-            b,
-            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'/' | b':' | b' '
-        )
-    }) && is_dangerous_prefix_with_dialect(&prefix, dialect)
-    {
+    let reparsed = split_commands_for_dialect(&prefix, dialect)?;
+    if reparsed.len() != 1 || reparsed[0] != kept || is_dangerous_argv(&reparsed[0]) {
         return None;
     }
     Some(prefix)
@@ -851,7 +1826,17 @@ pub fn is_shell_tool(name: &str) -> bool {
     is_versioned_key(&key, "pwsh")
         || matches!(
             key.as_ref(),
-            "bash" | "sh" | "zsh" | "dash" | "cmd" | "powershell"
+            "bash"
+                | "sh"
+                | "zsh"
+                | "dash"
+                | "fish"
+                | "ksh"
+                | "ash"
+                | "csh"
+                | "tcsh"
+                | "cmd"
+                | "powershell"
         )
 }
 
@@ -979,7 +1964,7 @@ mod tests {
         let eval = check_prefix("curl -x", "curl -X DELETE url");
         assert!(eval.safe_parse);
         assert!(!eval.all_covered, "-X must not match -x on POSIX");
-        assert_eq!(verdict_for(eval, false), Verdict::Allow);
+        assert_eq!(verdict_for(eval, false), Verdict::Prompt);
 
         let eval = check_prefix("curl -x", "curl -x proxy");
         assert!(eval.all_covered, "exact flag case must still match on POSIX");
@@ -1263,13 +2248,19 @@ mod tests {
             (ShellDialect::Posix, r#"echo "$(rm -rf /tmp/x)""#),
             (ShellDialect::Posix, r#"echo "`rm -rf /tmp/x`""#),
             (ShellDialect::PowerShell, "echo a'b; rm -rf /tmp/x"),
-            (ShellDialect::Cmd, r#"echo a"b && rm -rf /tmp/x"#),
+            (ShellDialect::Cmd, r#"echo a"b" && rm -rf /tmp/x"#),
         ] {
             let eval = check_prefix_for_dialect("rm -rf", cmd, dialect);
             assert!(!eval.safe_parse, "{dialect:?}: {cmd}");
             assert!(eval.matched, "must match deny rule in {dialect:?}: {cmd}");
             assert_eq!(verdict_for(eval, false), Verdict::Deny, "{dialect:?}: {cmd}");
         }
+        let cmd_sq = check_prefix_for_dialect("rm -rf", "echo a'b && rm -rf /tmp/x", ShellDialect::Cmd);
+        assert!(cmd_sq.matched && verdict_for(cmd_sq, false) == Verdict::Deny);
+        assert!(
+            !check_prefix_for_dialect("echo", r#"echo a"b && rm -rf /tmp/x"#, ShellDialect::Cmd)
+                .safe_parse
+        );
     }
 
     #[test]
@@ -1288,5 +2279,254 @@ mod tests {
 
         let win_parsed = ParsedCommand::parse_with_dialect(r"C:\tools\git.exe status --short", ShellDialect::Cmd);
         assert!(win_parsed.check_prefix(r"C:\tools\git.exe status").matched);
+    }
+
+    #[test]
+    fn best_effort_handles_ps_backtick_smart_doubled_quotes_parens_cmd_caret_and_crlf() {
+        // PowerShell backtick obfuscation must NOT split `r`m` into two segments.
+        let ps_bt = check_prefix_for_dialect("rm -rf", "r`m -rf /", ShellDialect::PowerShell);
+        assert!(!ps_bt.safe_parse);
+        assert!(ps_bt.matched);
+        assert_eq!(verdict_for(ps_bt, false), Verdict::Deny);
+
+        // PowerShell Unicode smart quotes must close properly so trailing `; rm -rf /` is exposed.
+        let ps_smart = check_prefix_for_dialect(
+            "rm -rf",
+            "echo \"a\u{201D}; rm -rf /",
+            ShellDialect::PowerShell,
+        );
+        assert!(!ps_smart.safe_parse);
+        assert!(ps_smart.matched);
+        assert_eq!(verdict_for(ps_smart, false), Verdict::Deny);
+
+        // PowerShell doubled quotes inside strings must not throw off quote state.
+        let ps_doubled_d =
+            check_prefix_for_dialect("rm -rf", r#"echo "a"""; rm -rf /"#, ShellDialect::PowerShell);
+        assert!(ps_doubled_d.matched);
+        assert_eq!(verdict_for(ps_doubled_d, false), Verdict::Deny);
+
+        let ps_doubled_s =
+            check_prefix_for_dialect("rm -rf", "echo 'a'''; rm -rf /", ShellDialect::PowerShell);
+        assert!(ps_doubled_s.matched);
+        assert_eq!(verdict_for(ps_doubled_s, false), Verdict::Deny);
+
+        // PowerShell backtick-escaped double quote inside double quotes.
+        let ps_bt_quote = check_prefix_for_dialect(
+            "rm -rf",
+            r#"echo "a`""; rm -rf /"#,
+            ShellDialect::PowerShell,
+        );
+        assert!(ps_bt_quote.matched);
+        assert_eq!(verdict_for(ps_bt_quote, false), Verdict::Deny);
+
+        // Quoted `')'` inside `$(...)` must not prematurely close `collect_balanced_parens`.
+        let nested_paren = check_prefix_for_dialect(
+            "rm -rf",
+            r#"echo "$(echo ')' && rm -rf /)""#,
+            ShellDialect::Posix,
+        );
+        assert!(nested_paren.matched);
+        assert_eq!(verdict_for(nested_paren, false), Verdict::Deny);
+
+        // Cmd caret escape must not stay literal in tokens, and `,` / `=` must split tokens.
+        let cmd_caret = check_prefix_for_dialect("git push", "g^it p^ush", ShellDialect::Cmd);
+        assert!(cmd_caret.matched);
+        assert_eq!(verdict_for(cmd_caret, false), Verdict::Deny);
+
+        let cmd_delim =
+            check_prefix_for_dialect("git push", "git,push,--force", ShellDialect::Cmd);
+        assert!(!cmd_delim.safe_parse);
+        assert!(cmd_delim.matched);
+        assert_eq!(verdict_for(cmd_delim, false), Verdict::Deny);
+
+        // POSIX CRLF line continuation `\\\r\n` must glue `r` and `m` into `rm`.
+        let posix_crlf =
+            check_prefix_for_dialect("rm -rf", "r\\\r\nm -rf /", ShellDialect::Posix);
+        assert!(!posix_crlf.safe_parse);
+        assert!(posix_crlf.matched);
+        assert_eq!(verdict_for(posix_crlf, false), Verdict::Deny);
+    }
+
+    #[test]
+    fn trailing_leading_operators_ps_splat_stop_parsing_and_posix_quotes_are_safe() {
+        for (dialect, cmd) in [
+            (ShellDialect::Posix, "git status &"),
+            (ShellDialect::Posix, "& git status"),
+            (ShellDialect::Posix, "git status &&"),
+            (ShellDialect::Posix, "git status |"),
+            (ShellDialect::Posix, "; git status"),
+            (ShellDialect::PowerShell, "git status &"),
+            (ShellDialect::PowerShell, "git status @evil"),
+            (ShellDialect::PowerShell, "git status --% %SECRET%"),
+            (ShellDialect::Cmd, "git status &"),
+            (ShellDialect::Cmd, "cmd.exe,/c,calc.exe"),
+        ] {
+            let eval = check_prefix_for_dialect("git status", cmd, dialect);
+            assert!(!eval.safe_parse, "{dialect:?}: {cmd} must fail closed");
+            assert_eq!(verdict_for(eval, true), Verdict::Prompt, "{dialect:?}: {cmd}");
+        }
+
+        // POSIX double-quote backslash only strips `$`, `` ` ``, `"`, `\`.
+        let parsed = ParsedCommand::parse_with_dialect(r#"echo "\a" "\$x""#, ShellDialect::Posix);
+        assert!(parsed.is_safe_parse());
+        assert!(!parsed.check_prefix(r#"echo a"#).all_covered);
+        assert!(parsed.check_prefix(r#"echo \\a"#).all_covered);
+
+        // safe_rule_prefix_with_dialect rejects quotes that alter token structure on re-parse.
+        assert!(safe_rule_prefix_with_dialect(r#"git 'a\b'"#, ShellDialect::Posix).is_none());
+        assert!(safe_rule_prefix_with_dialect(r#"git 'a"b"c'"#, ShellDialect::Posix).is_none());
+
+        // Tightened dangerous argv & flags + unmatched Deny verdict_for (#17, #25, #4).
+        for (dialect, cmd) in [
+            (ShellDialect::Posix, "pip3 install ."),
+            (ShellDialect::Posix, "rm -rf target"),
+            (ShellDialect::Posix, "chmod +x a"),
+            (ShellDialect::Posix, "git config user.name x"),
+            (ShellDialect::Posix, "git clone https://example.com/repo"),
+            (ShellDialect::Posix, "git diff --output=/tmp/x"),
+            (ShellDialect::Posix, "mawk 'BEGIN{}'"),
+            (ShellDialect::Posix, "curl https://example.com"),
+            (ShellDialect::Posix, "stdbuf -o0 id"),
+            (ShellDialect::PowerShell, "mshta http://evil"),
+            (ShellDialect::Posix, "echo ok --exec=evil"),
+        ] {
+            assert!(
+                safe_rule_prefix_with_dialect(cmd, dialect).is_none(),
+                "must refuse auto-allow prefix for {cmd}"
+            );
+        }
+
+        for shell in ["fish", "ksh", "ash", "csh", "tcsh"] {
+            assert!(is_shell_tool(shell), "{shell} must be recognized as shell");
+            assert_eq!(ShellDialect::for_tool(shell), ShellDialect::Posix);
+        }
+
+        let unmatched = check_prefix_for_dialect("rm -rf", "git status", ShellDialect::Posix);
+        assert!(unmatched.safe_parse && !unmatched.matched);
+        assert_eq!(verdict_for(unmatched, false), Verdict::Prompt);
+    }
+
+    #[test]
+    fn best_effort_hash_block_comment_and_attached_stop_parsing_do_not_bypass_deny() {
+        for (dialect, cmd) in [
+            (ShellDialect::Posix, "echo foo#bar; rm -rf /"),
+            (ShellDialect::Posix, "echo ${#HOME}; rm -rf /"),
+            (ShellDialect::Cmd, "echo # & rm -rf /"),
+            (ShellDialect::PowerShell, "<# comment #> rm -rf /"),
+            (ShellDialect::PowerShell, "rm <# comment #> -rf /"),
+            (ShellDialect::Posix, r#"echo "$(echo foo#bar; rm -rf /)""#),
+            (
+                ShellDialect::PowerShell,
+                r#"echo "$(echo a"b; rm -rf /)""#,
+            ),
+        ] {
+            let eval = check_prefix_for_dialect("rm -rf", cmd, dialect);
+            assert!(eval.matched, "{dialect:?}: `{cmd}` must match NeverAllow");
+            assert_eq!(verdict_for(eval, false), Verdict::Deny);
+        }
+
+        let attached_stop =
+            check_prefix_for_dialect("git status", "git status --%foo", ShellDialect::PowerShell);
+        assert!(!attached_stop.safe_parse);
+        assert_eq!(verdict_for(attached_stop, true), Verdict::Prompt);
+
+        assert!(safe_rule_prefix_with_dialect("git log -n 5", ShellDialect::Posix).is_none());
+        assert!(safe_rule_prefix_with_dialect("git show HEAD", ShellDialect::Posix).is_none());
+    }
+
+    #[test]
+    fn round2_param_subshell_nested_parens_hash_after_paren_cmd_semicolon_zsh_and_argv() {
+        for (dialect, cmd) in [
+            (ShellDialect::Posix, "echo ${a:-$(rm -rf /)}"),
+            (ShellDialect::Posix, r#"echo "$(echo ${a:-$(rm -rf /)})""#),
+            (
+                ShellDialect::Posix,
+                r#"echo "$(echo "$(echo ")")" && rm -rf /)""#,
+            ),
+            (
+                ShellDialect::PowerShell,
+                r#"echo "$(echo "$(echo ")")" && rm -rf /)""#,
+            ),
+            (ShellDialect::Posix, "echo $(echo hi)#comment; rm -rf /"),
+            (ShellDialect::Posix, "echo `echo hi`#comment; rm -rf /"),
+            (ShellDialect::Posix, "=rm -rf /"),
+        ] {
+            let eval = check_prefix_for_dialect("rm -rf", cmd, dialect);
+            assert!(
+                eval.matched && !eval.safe_parse,
+                "{dialect:?}: `{cmd}` must fail_parse and match NeverAllow"
+            );
+            assert_eq!(verdict_for(eval, false), Verdict::Deny);
+        }
+
+        let cmd_semi = check_prefix_for_dialect("git push", "git;push;--force", ShellDialect::Cmd);
+        assert!(!cmd_semi.safe_parse);
+        assert!(cmd_semi.matched);
+        assert_eq!(verdict_for(cmd_semi, false), Verdict::Deny);
+
+        assert_eq!(executable_key("cmd.exe."), "cmd");
+        assert_eq!(executable_key("script.ps1"), "script");
+        assert_eq!(executable_key("evil.vbs"), "evil");
+        assert_eq!(executable_key("tool.msc"), "tool");
+        assert_eq!(executable_key("=rm"), "rm");
+
+        for cmd in [
+            "mkfs.ext4 /dev/sda",
+            "fd -x id",
+            "cat -n README.md",
+            "unzip foo.zip",
+            "patch -p1",
+        ] {
+            assert!(
+                safe_rule_prefix_with_dialect(cmd, ShellDialect::Posix).is_none(),
+                "must refuse auto-allow prefix for `{cmd}`"
+            );
+        }
+    }
+
+    #[test]
+    fn round3_param_quotes_cmd_at_ps_dot_case_subshell_and_cmd_mid_quote() {
+        for (dialect, cmd) in [
+            (ShellDialect::Posix, r#"echo "${x:-'}" ; git push --force"#),
+            (
+                ShellDialect::Posix,
+                r#"echo "${x:-'$(git push --force)'}""#,
+            ),
+            (ShellDialect::PowerShell, "Write-Output ${a'b}; git push --force"),
+            (ShellDialect::Cmd, "@git push --force"),
+            (ShellDialect::Cmd, "@ git push --force"),
+            (ShellDialect::Cmd, "@@git push --force"),
+            (ShellDialect::PowerShell, ". git push --force"),
+            (
+                ShellDialect::Posix,
+                r#"echo "$(case x in x) git push --force ;; esac)""#,
+            ),
+            (
+                ShellDialect::Posix,
+                r#"echo "$(case x in (x) git push --force ;; esac)""#,
+            ),
+            (ShellDialect::Cmd, r#"g"it" push --force"#),
+        ] {
+            let eval = check_prefix_for_dialect("git push", cmd, dialect);
+            assert!(
+                eval.matched && !eval.safe_parse,
+                "{dialect:?}: `{cmd}` must fail_parse and match NeverAllow"
+            );
+            assert_eq!(verdict_for(eval, false), Verdict::Deny);
+            assert_eq!(verdict_for(eval, true), Verdict::Prompt);
+        }
+
+        assert!(
+            safe_rule_prefix_with_dialect("@rm -rf /tmp/x", ShellDialect::Cmd).is_none(),
+            "must refuse cmd @ prefix on dangerous command"
+        );
+        assert!(
+            safe_rule_prefix_with_dialect("@powershell foo", ShellDialect::Cmd).is_none(),
+            "must refuse cmd @ prefix on powershell"
+        );
+        assert!(
+            !check_prefix_for_dialect("Get-ChildItem", r"Get-ChildItem src,C:\Windows", ShellDialect::PowerShell).safe_parse,
+            "PowerShell comma array must not safe-parse under AlwaysAllow"
+        );
     }
 }

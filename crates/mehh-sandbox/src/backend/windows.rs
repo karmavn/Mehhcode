@@ -1400,6 +1400,7 @@ pub fn build_windows_command_line(program: &OsStr, args: &[OsString]) -> Vec<u16
 pub(crate) fn build_unicode_env_block(
     extra_env: &[(String, String)],
     explicit_env: &[(String, String)],
+    strip_inherited_proxy: bool,
 ) -> Result<Vec<u16>, SandboxError> {
     // Keep uppercase proxy names (e.g., `HTTP_PROXY`) when a lowercase duplicate with identical value
     // follows, so case-sensitive MSYS2/Git Bash children see both Win32 lookup and `$HTTP_PROXY`.
@@ -1424,7 +1425,9 @@ pub(crate) fn build_unicode_env_block(
     for (k, v) in std::env::vars_os() {
         let key_str = k.to_string_lossy();
         let val_str = v.to_string_lossy();
-        if is_secret_env_entry(&key_str, &val_str) {
+        if is_secret_env_entry(&key_str, &val_str)
+            || (strip_inherited_proxy && crate::redact::is_proxy_env_key(&key_str))
+        {
             continue;
         }
         validate_no_nul("inherited environment key", &k)?;
@@ -1869,7 +1872,7 @@ pub fn spawn_windows_sandboxed(
     args: &[OsString],
     plan: &SandboxPlan,
     prepared: &PreparedSandbox,
-    options: WindowsSpawnOptions,
+    options: &WindowsSpawnOptions,
 ) -> Result<WindowsSandboxedChild, SandboxError> {
     if plan.policy == SandboxPolicy::DangerFullAccess
         || plan.backend == crate::policy::SandboxBackendPreference::None
@@ -1925,7 +1928,9 @@ pub fn spawn_windows_sandboxed(
         Some(ref raw) => to_wide_null(OsStr::new(raw)),
         None => build_windows_command_line(program, args),
     };
-    let env_block = build_unicode_env_block(&plan.extra_env, &options.explicit_env)?;
+    let strip_inherited_proxy = plan.effective_network_mode() != crate::policy::NetworkMode::Full;
+    let env_block =
+        build_unicode_env_block(&plan.extra_env, &options.explicit_env, strip_inherited_proxy)?;
     let cwd_w = to_wide_null(effective_cwd.as_os_str());
     let (mut desktop_w, winsta_diag) = sandbox_desktop_wide(applied_low)?;
 
@@ -2348,7 +2353,7 @@ mod tests {
             &[OsString::from("/c"), OsString::from("echo job-ok")],
             &plan,
             &prep,
-            WindowsSpawnOptions::default(),
+            &WindowsSpawnOptions::default(),
         )
         .expect("cmd.exe spawn must succeed");
 
@@ -2424,7 +2429,7 @@ mod tests {
                         ],
                         &p,
                         &pr,
-                        opts,
+                        &opts,
                     )
                     .expect("parallel powershell spawn must succeed");
                     drop(c.take_stdin());

@@ -23,6 +23,45 @@ pub enum ThinkingLevel {
     Max,
 }
 
+impl ThinkingLevel {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ThinkingLevel::Off => "off",
+            ThinkingLevel::Minimal => "minimal",
+            ThinkingLevel::Low => "low",
+            ThinkingLevel::Medium => "medium",
+            ThinkingLevel::High => "high",
+            ThinkingLevel::Xhigh => "xhigh",
+            ThinkingLevel::Max => "max",
+        }
+    }
+}
+
+/// Applies `model.thinking_level_map` overrides for a requested [`ThinkingLevel`].
+///
+/// Returns `None` when the requested level is explicitly mapped to JSON `null`,
+/// `Some(mapped)` when mapped to another level string, or `Some(level)` unchanged
+/// when no override applies (or when the override is a provider-specific label).
+pub fn resolve_mapped_thinking_level(model: &Model, level: ThinkingLevel) -> Option<ThinkingLevel> {
+    let Some(map) = model.thinking_level_map.as_ref() else {
+        return Some(level);
+    };
+    let Some(entry) = map.get(level.as_str()) else {
+        return Some(level);
+    };
+    let raw = entry.as_deref()?;
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "off" | "none" | "disabled" => Some(ThinkingLevel::Off),
+        "minimal" => Some(ThinkingLevel::Minimal),
+        "low" => Some(ThinkingLevel::Low),
+        "medium" => Some(ThinkingLevel::Medium),
+        "high" => Some(ThinkingLevel::High),
+        "xhigh" => Some(ThinkingLevel::Xhigh),
+        "max" => Some(ThinkingLevel::Max),
+        _ => Some(level),
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum StopReason {

@@ -5,11 +5,9 @@ mod protocol;
 mod tests;
 
 pub use protocol::format_rpc_event;
-#[cfg(test)]
-use protocol::handle_concurrent_command;
 use protocol::{
-    run_with_concurrent_commands, RpcOutput, MAX_PENDING_LINES, MAX_QUEUED_OUTBOUND_EVENTS,
-    MAX_RPC_LINE_BYTES,
+    handle_concurrent_command, run_with_concurrent_commands, RpcOutput, MAX_PENDING_LINES,
+    MAX_QUEUED_OUTBOUND_EVENTS, MAX_RPC_LINE_BYTES,
 };
 
 use anyhow::Result;
@@ -172,6 +170,25 @@ where
             }
         };
 
+        let sub_control = session.subagent_control();
+        let steering_queue = session.steering_queue();
+        let follow_queue = session.follow_up_queue();
+        let cancel_slot = session.active_cancel_slot();
+        let bash_cancel_slot = session.active_bash_cancel.clone();
+        if handle_concurrent_command(
+            &val,
+            &output,
+            &sub_control,
+            &steering_queue,
+            &follow_queue,
+            &cancel_slot,
+            &bash_cancel_slot,
+        )
+        .await?
+        {
+            continue;
+        }
+
         match cmd_type {
             "prompt" => {
                 let message = val.get("message").and_then(|v| v.as_str()).unwrap_or("");
@@ -269,7 +286,8 @@ where
                     .unwrap_or("");
 
                 let reg = match crate::models_config::ModelRegistry::load_with_discovered_or_default(
-                    None, None,
+                    session.models_file(),
+                    None,
                 ) {
                     Ok((r, _)) => r,
                     Err(e) => {
@@ -304,7 +322,13 @@ where
                 };
 
                 let resolved_key = if model.provider != "faux" && model.api != "faux" {
-                    match crate::auth::resolve_api_key_async(&model.provider, None, None).await {
+                    match crate::auth::resolve_api_key_async(
+                        &model.provider,
+                        None,
+                        session.auth_file(),
+                    )
+                    .await
+                    {
                         Ok(key) => key
                             .or_else(|| reg.provider_api_key(&model.provider).map(str::to_string)),
                         Err(e) => {
@@ -356,7 +380,8 @@ where
                 }
             }
             "get_available_models" => match crate::models_config::ModelRegistry::load_with_discovered_or_default(
-                None, None,
+                session.models_file(),
+                None,
             ) {
                 Ok((reg, _)) => {
                     output
@@ -479,91 +504,6 @@ where
                     output.send_error(id, "new_session", &e.to_string()).await?;
                 }
             },
-            "abort" => {
-                session.abort();
-                output.send_success(id, "abort", None).await?;
-            }
-            "steer" => {
-                let msg = val
-                    .get("message")
-                    .or_else(|| val.get("text"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
-                if msg.trim().is_empty() {
-                    output
-                        .send_error(id, "steer", "Message must not be empty")
-                        .await?;
-                    continue;
-                }
-                session.steer(msg);
-                output.send_success(id, "steer", None).await?;
-            }
-            "subagent_list" => {
-                let agents: Vec<serde_json::Value> = session
-                    .subagent_control()
-                    .list()
-                    .into_iter()
-                    .map(|s| {
-                        serde_json::json!({
-                            "agent_id": s.agent_id,
-                            "mode": s.mode,
-                            "elapsed_ms": s.elapsed_ms,
-                        })
-                    })
-                    .collect();
-                output
-                    .send_success(
-                        id,
-                        "subagent_list",
-                        Some(serde_json::json!({ "agents": agents })),
-                    )
-                    .await?;
-            }
-            "subagent_steer" => {
-                let agent_id = val.get("agent_id").and_then(|v| v.as_str());
-                let message = val
-                    .get("message")
-                    .or_else(|| val.get("text"))
-                    .and_then(|v| v.as_str());
-                let ok = match (agent_id, message) {
-                    (Some(id), Some(text)) if !text.trim().is_empty() => {
-                        session.subagent_control().steer(id, text)
-                    }
-                    _ => false,
-                };
-                output
-                    .send_success(id, "subagent_steer", Some(serde_json::json!({ "ok": ok })))
-                    .await?;
-            }
-            "subagent_kill" => {
-                let agent_id = val.get("agent_id").and_then(|v| v.as_str());
-                let ok = match agent_id {
-                    Some(id) => session.subagent_control().kill(id),
-                    None => false,
-                };
-                output
-                    .send_success(id, "subagent_kill", Some(serde_json::json!({ "ok": ok })))
-                    .await?;
-            }
-            "follow_up" => {
-                let msg = val
-                    .get("message")
-                    .or_else(|| val.get("text"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
-                if msg.trim().is_empty() {
-                    output
-                        .send_error(id, "follow_up", "Message must not be empty")
-                        .await?;
-                    continue;
-                }
-                session.follow_up(msg);
-                output.send_success(id, "follow_up", None).await?;
-            }
-            "clear_queue" => {
-                session.clear_queues();
-                output.send_success(id, "clear_queue", None).await?;
-            }
             "cycle_model" => {
                 let prev_model = session.model.clone();
                 let prev_provider = session.provider.clone();
@@ -752,10 +692,6 @@ where
                     }
                 }
             }
-            "abort_bash" => {
-                session.abort_bash();
-                output.send_success(id, "abort_bash", None).await?;
-            }
             "fork" => {
                 let entry_id = val
                     .get("entryId")
@@ -805,7 +741,7 @@ where
                 match session_path {
                     Some(p) => {
                         let path = PathBuf::from(p);
-                        match SessionManager::open_existing_file(&path, session.cwd.clone()) {
+                        match SessionManager::open_existing_file(&path, &session.cwd) {
                             Ok(opened) => {
                                 let sid = opened.session_id().to_string();
                                 session.session = opened;
@@ -853,7 +789,7 @@ where
                     .map(str::trim)
                     .filter(|s| !s.is_empty());
                 match name {
-                    Some(n) => match session.session_mut().set_session_name(Some(n.to_string())) {
+                    Some(n) => match session.session_mut().set_session_name(Some(n)) {
                         Ok(()) => {
                             output.send_success(id, "set_session_name", None).await?;
                         }

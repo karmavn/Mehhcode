@@ -244,7 +244,7 @@ impl TrustStore {
                     .with_context(|| format!("Failed to read trust store: {}", path.display()))
             }
         };
-        let clean = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+        let clean = mehh_ai::strip_utf8_bom(&raw);
         serde_json::from_str(clean)
             .with_context(|| format!("Failed to parse trust store JSON: {}", path.display()))
     }

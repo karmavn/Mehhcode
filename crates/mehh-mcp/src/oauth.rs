@@ -74,7 +74,7 @@ const MAX_OAUTH_AUTH_SERVERS: usize = 5;
 
 /// Returns the standard default path for MCP authentication state: `~/.mehh/agent/mcp-auth.json`.
 /// Fails closed if neither `HOME` nor `USERPROFILE` is set to a non-empty path.
-pub fn default_mcp_auth_path() -> anyhow::Result<PathBuf> {
+fn default_mcp_auth_path() -> anyhow::Result<PathBuf> {
     let home = crate::config::user_home_dir().ok_or_else(|| {
         anyhow::anyhow!(
             "Cannot resolve MCP auth path: neither HOME nor USERPROFILE is set"
@@ -536,7 +536,7 @@ impl McpAuthStore {
                 });
             }
         };
-        let clean = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+        let clean = mehh_ai::strip_utf8_bom(&raw);
         let map = serde_json::from_str(clean).with_context(|| {
             format!("Failed to parse MCP auth store '{}'", path.display())
         })?;

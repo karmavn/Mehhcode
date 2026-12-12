@@ -1,11 +1,14 @@
+use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
+
+use unicode_segmentation::UnicodeSegmentation;
 
 const MAX_UNDO_SNAPSHOTS: usize = 100;
 const MAX_HISTORY_ENTRIES: usize = 500;
 const TYPING_COALESCE_WINDOW: Duration = Duration::from_millis(500);
 
-use crate::ansi::wrap_text_with_ansi;
+use crate::ansi::{sanitize_terminal_text_cow, visible_width, wrap_text_with_ansi};
 use crate::components::basic::{SelectItem, SelectList};
 use crate::keys::{Keybindings, TuiAction};
 use crate::theme::Theme;
@@ -18,6 +21,22 @@ pub enum EditorOutput {
     Changed(String),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EditorKeyAction {
+    Unhandled,
+    Handled,
+    Changed,
+    Submit(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EditorKeyResult {
+    Unhandled,
+    HandledNoChange,
+    Changed,
+    Submit,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EditorLastAction {
     Kill,
@@ -28,7 +47,8 @@ pub enum EditorLastAction {
 /// Ring buffer for Emacs-style kill/yank operations (max 60 entries).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KillRing {
-    ring: Vec<String>,
+    ring: VecDeque<String>,
+    yank_cursor: usize,
     max_entries: usize,
 }
 
@@ -41,7 +61,8 @@ impl Default for KillRing {
 impl KillRing {
     pub fn new(max_entries: usize) -> Self {
         Self {
-            ring: Vec::new(),
+            ring: VecDeque::new(),
+            yank_cursor: 0,
             max_entries: max_entries.max(1),
         }
     }
@@ -52,29 +73,34 @@ impl KillRing {
         }
 
         if accumulate {
-            if let Some(last) = self.ring.pop() {
-                let merged = if prepend {
-                    format!("{text}{last}")
+            if let Some(last) = self.ring.back_mut() {
+                if prepend {
+                    last.insert_str(0, text);
                 } else {
-                    format!("{last}{text}")
-                };
-                self.ring.push(merged);
+                    last.push_str(text);
+                }
+                self.yank_cursor = self.ring.len() - 1;
                 return;
             }
         }
-        self.ring.push(text.to_string());
+        self.ring.push_back(text.to_string());
         if self.ring.len() > self.max_entries {
-            self.ring.remove(0);
+            self.ring.pop_front();
         }
+        self.yank_cursor = self.ring.len() - 1;
     }
 
     pub fn peek(&self) -> Option<&str> {
-        self.ring.last().map(|s| s.as_str())
+        self.ring.get(self.yank_cursor).map(|s| s.as_str())
     }
 
     pub fn rotate(&mut self) {
         if self.ring.len() > 1 {
-            self.ring.rotate_right(1);
+            if self.yank_cursor == 0 {
+                self.yank_cursor = self.ring.len() - 1;
+            } else {
+                self.yank_cursor -= 1;
+            }
         }
     }
 
@@ -129,59 +155,114 @@ pub struct PasteMarkerSpan {
     pub end_col: usize,
 }
 
+fn parse_paste_marker_at(
+    s: &str,
+    start: usize,
+    allow_cursor_marker: bool,
+) -> Option<(usize, usize)> {
+    const PREFIX: &str = "[paste #";
+    if !s.get(start..)?.starts_with(PREFIX) {
+        return None;
+    }
+    let body_start = start + PREFIX.len();
+    let bytes = s.as_bytes();
+    let mut j = body_start;
+    let mut end_byte = None;
+    while j < bytes.len() {
+        match bytes[j] {
+            b']' => {
+                end_byte = Some(j + 1);
+                break;
+            }
+            b'\n' | b'\r' | b'[' => return None,
+            _ => j += 1,
+        }
+    }
+    let abs_end = end_byte?;
+    let raw_body = &s[body_start..abs_end - 1];
+    let body: Cow<'_, str> = if allow_cursor_marker && raw_body.contains(CURSOR_MARKER) {
+        Cow::Owned(raw_body.replace(CURSOR_MARKER, ""))
+    } else {
+        Cow::Borrowed(raw_body)
+    };
+    let id_len = body.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if id_len == 0 {
+        return None;
+    }
+    let id = body[..id_len].parse::<usize>().ok()?;
+    let rest = &body[id_len..];
+    let after_sep = rest
+        .strip_prefix(" +")
+        .or_else(|| rest.strip_prefix(": "))?;
+    let count_len = after_sep.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if count_len == 0 {
+        return None;
+    }
+    let unit = &after_sep[count_len..];
+    if unit == " line" || unit == " lines" {
+        Some((abs_end, id))
+    } else {
+        None
+    }
+}
+
 pub fn find_paste_markers(line: &str) -> Vec<PasteMarkerSpan> {
     let mut markers = Vec::new();
-    let mut offset = 0;
-    while let Some(start_byte) = line[offset..].find("[paste #") {
-        let abs_start_byte = offset + start_byte;
-        if let Some(end_bracket) = line[abs_start_byte..].find(']') {
-            let abs_end_byte = abs_start_byte + end_bracket + 1;
-            let after_prefix = &line[abs_start_byte + 8..abs_end_byte - 1];
-            let id_len = after_prefix
-                .chars()
-                .take_while(|c| c.is_ascii_digit())
-                .count();
-            if id_len > 0 {
-                let start_col = line[..abs_start_byte].chars().count();
-                let marker_len = line[abs_start_byte..abs_end_byte].chars().count();
-                markers.push(PasteMarkerSpan {
-                    start_col,
-                    end_col: start_col + marker_len,
-                });
-            }
-            offset = abs_end_byte;
+    let mut offset = 0usize;
+    let mut char_offset = 0usize;
+    while let Some(rel) = line[offset..].find("[paste #") {
+        let abs_start = offset + rel;
+        char_offset += line[offset..abs_start].chars().count();
+        if let Some((abs_end, _)) = parse_paste_marker_at(line, abs_start, false) {
+            let marker_len = line[abs_start..abs_end].chars().count();
+            markers.push(PasteMarkerSpan {
+                start_col: char_offset,
+                end_col: char_offset + marker_len,
+            });
+            char_offset += marker_len;
+            offset = abs_end;
         } else {
-            break;
+            char_offset += "[paste #".chars().count();
+            offset = abs_start + "[paste #".len();
         }
     }
     markers
+}
+
+fn char_to_byte_idx(text: &str, char_pos: usize) -> (usize, usize) {
+    let mut count = 0usize;
+    for (byte_idx, _) in text.char_indices() {
+        if count == char_pos {
+            return (byte_idx, count);
+        }
+        count += 1;
+    }
+    (text.len(), count)
 }
 
 pub fn find_word_backward(text: &str, cursor: usize) -> usize {
     if cursor == 0 {
         return 0;
     }
-    let chars: Vec<char> = text.chars().collect();
-    if cursor > chars.len() {
-        return chars.len();
-    }
+    let (cursor_byte, actual_col) = char_to_byte_idx(text, cursor);
     let markers = find_paste_markers(text);
 
-    // If cursor is inside or at end of an atomic paste marker, jump to start
     for m in &markers {
-        if cursor > m.start_col && cursor <= m.end_col {
+        if actual_col > m.start_col && actual_col <= m.end_col {
             return m.start_col;
         }
     }
 
-    let mut pos = cursor;
+    let mut pos = actual_col;
+    let mut rev_iter = text[..cursor_byte].chars().rev().peekable();
 
     // Step 1: Skip trailing whitespace
     while pos > 0 {
         if markers.iter().any(|m| m.end_col == pos) {
             break;
         }
-        if chars[pos - 1].is_whitespace() {
+        if rev_iter.peek().is_some_and(|c| c.is_whitespace()) {
+            rev_iter.next();
             pos -= 1;
         } else {
             break;
@@ -200,12 +281,13 @@ pub fn find_word_backward(text: &str, cursor: usize) -> usize {
     }
 
     // Step 2: Skip punctuation run or word-like run
-    if is_punctuation_char(chars[pos - 1]) {
+    if rev_iter.peek().is_some_and(|&c| is_punctuation_char(c)) {
         while pos > 0 {
             if markers.iter().any(|m| m.end_col == pos) {
                 break;
             }
-            if is_punctuation_char(chars[pos - 1]) {
+            if rev_iter.peek().is_some_and(|&c| is_punctuation_char(c)) {
+                rev_iter.next();
                 pos -= 1;
             } else {
                 break;
@@ -216,7 +298,11 @@ pub fn find_word_backward(text: &str, cursor: usize) -> usize {
             if markers.iter().any(|m| m.end_col == pos) {
                 break;
             }
-            if !chars[pos - 1].is_whitespace() && !is_punctuation_char(chars[pos - 1]) {
+            if rev_iter
+                .peek()
+                .is_some_and(|&c| !c.is_whitespace() && !is_punctuation_char(c))
+            {
+                rev_iter.next();
                 pos -= 1;
             } else {
                 break;
@@ -228,14 +314,13 @@ pub fn find_word_backward(text: &str, cursor: usize) -> usize {
 }
 
 pub fn find_word_forward(text: &str, cursor: usize) -> usize {
-    let chars: Vec<char> = text.chars().collect();
-    let len = chars.len();
-    if cursor >= len {
-        return len;
+    let (cursor_byte, actual_col) = char_to_byte_idx(text, cursor);
+    if cursor_byte >= text.len() {
+        return actual_col;
     }
+    let total_len = actual_col + text[cursor_byte..].chars().count();
     let markers = find_paste_markers(text);
 
-    // If cursor is inside or at start of an atomic paste marker, jump to end
     for m in &markers {
         if cursor >= m.start_col && cursor < m.end_col {
             return m.end_col;
@@ -243,21 +328,23 @@ pub fn find_word_forward(text: &str, cursor: usize) -> usize {
     }
 
     let mut pos = cursor;
+    let mut fwd_iter = text[cursor_byte..].chars().peekable();
 
     // Step 1: Skip leading whitespace
-    while pos < len {
+    while pos < total_len {
         if markers.iter().any(|m| m.start_col == pos) {
             break;
         }
-        if chars[pos].is_whitespace() {
+        if fwd_iter.peek().is_some_and(|c| c.is_whitespace()) {
+            fwd_iter.next();
             pos += 1;
         } else {
             break;
         }
     }
 
-    if pos >= len {
-        return len;
+    if pos >= total_len {
+        return total_len;
     }
 
     // Check if we hit an atomic marker boundary
@@ -268,23 +355,28 @@ pub fn find_word_forward(text: &str, cursor: usize) -> usize {
     }
 
     // Step 2: Skip punctuation run or word-like run
-    if is_punctuation_char(chars[pos]) {
-        while pos < len {
+    if fwd_iter.peek().is_some_and(|&c| is_punctuation_char(c)) {
+        while pos < total_len {
             if markers.iter().any(|m| m.start_col == pos) {
                 break;
             }
-            if is_punctuation_char(chars[pos]) {
+            if fwd_iter.peek().is_some_and(|&c| is_punctuation_char(c)) {
+                fwd_iter.next();
                 pos += 1;
             } else {
                 break;
             }
         }
     } else {
-        while pos < len {
+        while pos < total_len {
             if markers.iter().any(|m| m.start_col == pos) {
                 break;
             }
-            if !chars[pos].is_whitespace() && !is_punctuation_char(chars[pos]) {
+            if fwd_iter
+                .peek()
+                .is_some_and(|&c| !c.is_whitespace() && !is_punctuation_char(c))
+            {
+                fwd_iter.next();
                 pos += 1;
             } else {
                 break;
@@ -326,6 +418,7 @@ pub struct Editor {
     pub last_action: Option<EditorLastAction>,
     pub autocomplete: Option<SelectList>,
     pub autocomplete_replace_start: Option<usize>,
+    autocomplete_row: Option<usize>,
     pub prompt_prefix: String,
     pub placeholder: String,
     pub theme: Theme,
@@ -355,6 +448,7 @@ impl Editor {
             last_action: None,
             autocomplete: None,
             autocomplete_replace_start: None,
+            autocomplete_row: None,
             prompt_prefix: "> ".to_string(),
             placeholder: String::new(),
             theme: Theme::default(),
@@ -376,11 +470,6 @@ impl Editor {
 
     pub fn with_theme(mut self, theme: Theme) -> Self {
         self.theme = theme;
-        self
-    }
-
-    pub fn with_max_lines(mut self, max_lines: usize) -> Self {
-        self.max_lines = max_lines.max(1);
         self
     }
 
@@ -410,57 +499,76 @@ impl Editor {
         if !line.contains("[paste #") {
             return line.to_string();
         }
-        let mut out = String::new();
-        let mut rest = line;
-        while let Some(pos) = rest.find("[paste #") {
-            out.push_str(&rest[..pos]);
-            let tail = &rest[pos..];
-            if let Some(end) = tail.find(']') {
-                let candidate = &tail[..=end];
-                let clean = candidate.replace(crate::tui::CURSOR_MARKER, "");
-                let inner = clean.strip_prefix("[paste #").and_then(|s| s.strip_suffix(']'));
-                let valid = inner.is_some_and(|body| {
-                    let digits = body.split(|c: char| !c.is_ascii_digit()).next().unwrap_or("");
-                    !digits.is_empty()
-                });
-                if valid {
-                    out.push_str(&theme.fg(&theme.accent, candidate));
-                } else {
-                    out.push_str(candidate);
-                }
-                rest = &tail[end + 1..];
+        let mut out = String::with_capacity(line.len() + 16);
+        let mut offset = 0usize;
+        while let Some(rel) = line[offset..].find("[paste #") {
+            let abs_start = offset + rel;
+            out.push_str(&line[offset..abs_start]);
+            if let Some((abs_end, _)) = parse_paste_marker_at(line, abs_start, true) {
+                let candidate = &line[abs_start..abs_end];
+                out.push_str(&theme.fg(&theme.accent, candidate));
+                offset = abs_end;
             } else {
-                out.push_str(tail);
-                rest = "";
+                let adv = abs_start + "[paste #".len();
+                out.push_str(&line[abs_start..adv]);
+                offset = adv;
             }
         }
-        out.push_str(rest);
+        out.push_str(&line[offset..]);
         out
     }
 
     /// Renders editor lines with an explicit `theme` and `max_lines` without cloning `Editor` (history, undo stack, or paste payloads).
     pub fn render_with_options(&self, width: usize, theme: &Theme, max_lines: usize) -> Vec<String> {
+        if width == 0 {
+            return Vec::new();
+        }
+        let max_lines = max_lines.max(1);
+        let clean_prefix = sanitize_terminal_text_cow(&self.prompt_prefix, false);
+        let cont_prefix = " ".repeat(visible_width(&clean_prefix));
         let mut result = Vec::new();
 
         if self.is_empty() && !self.placeholder.is_empty() {
+            let clean_placeholder = sanitize_terminal_text_cow(&self.placeholder, false);
             let line = format!(
                 "{}{CURSOR_MARKER}{}",
-                self.prompt_prefix,
-                theme.fg(&theme.dim, &self.placeholder)
+                clean_prefix,
+                theme.fg(&theme.dim, &clean_placeholder)
             );
             for w in wrap_text_with_ansi(&line, width) {
                 result.push(w);
             }
         } else {
-            for (row, line_str) in self.lines.iter().enumerate() {
-                let pref = if row == 0 { &self.prompt_prefix } else { "  " };
-                let formatted = if row == self.cursor_row {
+            let clamped_cursor_row = self.cursor_row.min(self.lines.len().saturating_sub(1));
+            let (row_start, row_end) = if max_lines != usize::MAX && self.lines.len() > max_lines {
+                (
+                    clamped_cursor_row.saturating_sub(max_lines),
+                    clamped_cursor_row
+                        .saturating_add(max_lines)
+                        .saturating_add(1)
+                        .min(self.lines.len()),
+                )
+            } else {
+                (0, self.lines.len())
+            };
+
+            for (row, line_str) in self.lines[row_start..row_end]
+                .iter()
+                .enumerate()
+                .map(|(off, s)| (row_start + off, s))
+            {
+                let pref = if row == 0 {
+                    clean_prefix.as_ref()
+                } else {
+                    cont_prefix.as_str()
+                };
+                let formatted = if row == clamped_cursor_row {
                     let (b, a) = split_char_at(line_str, self.cursor_col);
-                    let b = crate::ansi::sanitize_terminal_text(b, false);
-                    let a = crate::ansi::sanitize_terminal_text(a, false);
+                    let b = sanitize_terminal_text_cow(b, false);
+                    let a = sanitize_terminal_text_cow(a, false);
                     format!("{pref}{b}{CURSOR_MARKER}{a}")
                 } else {
-                    let clean_line = crate::ansi::sanitize_terminal_text(line_str, false);
+                    let clean_line = sanitize_terminal_text_cow(line_str, false);
                     format!("{pref}{clean_line}")
                 };
                 let formatted = self.colorize_paste_markers_with_theme(&formatted, theme);
@@ -471,7 +579,6 @@ impl Editor {
             }
         }
 
-        let max_lines = max_lines.max(1);
         if max_lines != usize::MAX && result.len() > max_lines {
             let marker_row = result
                 .iter()
@@ -493,6 +600,9 @@ impl Editor {
     pub fn set_text(&mut self, text: &str) {
         self.push_undo();
         self.last_action = None;
+        self.history_idx = None;
+        self.history_draft = None;
+        self.clear_autocomplete();
         let normalized = normalize_line_endings(text);
         self.lines = normalized.split('\n').map(str::to_string).collect();
         if self.lines.is_empty() {
@@ -513,37 +623,26 @@ impl Editor {
             return input.to_string();
         }
 
-        let mut output = String::new();
-        let mut rest = input;
+        let mut output = String::with_capacity(input.len());
+        let mut offset = 0usize;
 
-        while let Some(start_pos) = rest.find("[paste #") {
-            output.push_str(&rest[..start_pos]);
-            let after = &rest[start_pos + 8..];
-            if let Some(end_bracket) = after.find(']') {
-                let marker_body = &after[..end_bracket];
-                // parse ID before space or end
-                let id_end = marker_body
-                    .as_bytes()
-                    .iter()
-                    .take_while(|b| b.is_ascii_digit())
-                    .count();
-                if let Ok(id) = marker_body[..id_end].parse::<usize>() {
-                    if let Some(payload) = self.pastes.get(&id) {
-                        output.push_str(payload);
-                    } else {
-                        output.push_str(&rest[start_pos..start_pos + 8 + end_bracket + 1]);
-                    }
+        while let Some(rel) = input[offset..].find("[paste #") {
+            let abs_start = offset + rel;
+            output.push_str(&input[offset..abs_start]);
+            if let Some((abs_end, id)) = parse_paste_marker_at(input, abs_start, false) {
+                if let Some(payload) = self.pastes.get(&id) {
+                    output.push_str(payload);
                 } else {
-                    output.push_str(&rest[start_pos..start_pos + 8 + end_bracket + 1]);
+                    output.push_str(&input[abs_start..abs_end]);
                 }
-                rest = &after[end_bracket + 1..];
+                offset = abs_end;
             } else {
-                output.push_str(&rest[start_pos..]);
-                rest = "";
-                break;
+                let adv = abs_start + "[paste #".len();
+                output.push_str(&input[abs_start..adv]);
+                offset = adv;
             }
         }
-        output.push_str(rest);
+        output.push_str(&input[offset..]);
         output
     }
 
@@ -567,6 +666,7 @@ impl Editor {
                 self.history.pop();
                 if self.history_idx.is_some_and(|idx| idx >= self.history.len()) {
                     self.history_idx = None;
+                    self.history_draft = None;
                 }
             }
         }
@@ -588,13 +688,16 @@ impl Editor {
             self.cursor_col = col.min(self.lines[self.cursor_row].chars().count());
             self.last_action = None;
             self.last_typing_undo = None;
+            self.history_idx = None;
+            self.history_draft = None;
+            self.clear_autocomplete();
             true
         } else {
             false
         }
     }
 
-    /// Inserts a single typed character, coalescing consecutive word characters
+    /// Inserts a single typed grapheme, coalescing consecutive word characters
     /// within [`TYPING_COALESCE_WINDOW`] so typing does not deep-clone the buffer on every key.
     fn insert_typed_char(&mut self, key: &str) {
         let Some(ch) = key.chars().next() else {
@@ -620,6 +723,9 @@ impl Editor {
 
     /// Insert text at cursor, collapsing multi-line pastes > 10 lines into `[paste #N +L lines]`.
     pub fn insert_text(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
         self.push_undo();
         self.last_action = None;
         let normalized = normalize_line_endings(text);
@@ -629,7 +735,8 @@ impl Editor {
             self.paste_counter += 1;
             let paste_id = self.paste_counter;
             self.pastes.insert(paste_id, normalized.into_owned());
-            let marker = format!("[paste #{paste_id} +{pasted_line_count} lines]");
+            let unit = if pasted_line_count == 1 { "line" } else { "lines" };
+            let marker = format!("[paste #{paste_id} +{pasted_line_count} {unit}]");
             self.insert_text_internal(&marker);
         } else {
             self.insert_text_internal(&normalized);
@@ -642,25 +749,21 @@ impl Editor {
 
         if input_lines.len() <= 1 {
             let single = input_lines.first().copied().unwrap_or("");
-            let updated = {
-                let cur = &self.lines[self.cursor_row];
-                let (before, after) = split_char_at(cur, self.cursor_col);
-                format!("{before}{single}{after}")
-            };
-            self.lines[self.cursor_row] = updated;
-            self.cursor_col += single.chars().count();
+            if !single.is_empty() {
+                let (byte_pos, _) = char_to_byte_idx(&self.lines[self.cursor_row], self.cursor_col);
+                self.lines[self.cursor_row].insert_str(byte_pos, single);
+                self.cursor_col += single.chars().count();
+            }
         } else {
             let last_idx = input_lines.len() - 1;
             let last_line = input_lines[last_idx];
-            let (first, last) = {
-                let cur = &self.lines[self.cursor_row];
-                let (before, after) = split_char_at(cur, self.cursor_col);
-                (
-                    format!("{before}{}", input_lines[0]),
-                    format!("{last_line}{after}"),
-                )
-            };
-            self.lines[self.cursor_row] = first;
+            let (byte_pos, _) = char_to_byte_idx(&self.lines[self.cursor_row], self.cursor_col);
+            let tail = &self.lines[self.cursor_row][byte_pos..];
+            let mut last = String::with_capacity(last_line.len() + tail.len());
+            last.push_str(last_line);
+            last.push_str(tail);
+            self.lines[self.cursor_row].truncate(byte_pos);
+            self.lines[self.cursor_row].push_str(input_lines[0]);
 
             for line in &input_lines[1..last_idx] {
                 self.cursor_row += 1;
@@ -676,33 +779,32 @@ impl Editor {
     pub fn set_autocomplete(&mut self, items: Vec<SelectItem>) {
         self.autocomplete = Some(SelectList::new_with_theme(items, 5, self.theme.clone()));
         self.autocomplete_replace_start = None;
+        self.autocomplete_row = Some(self.cursor_row);
     }
 
     /// Sets autocomplete items that replace `[replace_start..cursor_col]` on the active line.
     pub fn set_autocomplete_replacing(&mut self, items: Vec<SelectItem>, replace_start: usize) {
         self.autocomplete = Some(SelectList::new_with_theme(items, 5, self.theme.clone()));
         self.autocomplete_replace_start = Some(replace_start);
+        self.autocomplete_row = Some(self.cursor_row);
     }
 
     pub fn clear_autocomplete(&mut self) {
         self.autocomplete = None;
         self.autocomplete_replace_start = None;
+        self.autocomplete_row = None;
     }
 
     fn replace_current_line_range(&mut self, start_col: usize, replacement: &str) {
         self.push_undo();
         self.last_action = None;
-        let line = &self.lines[self.cursor_row];
+        let line = &mut self.lines[self.cursor_row];
         let char_len = line.chars().count();
         let start = start_col.min(self.cursor_col).min(char_len);
         let end = self.cursor_col.min(char_len);
-        let updated = {
-            let line = &self.lines[self.cursor_row];
-            let (before, _) = split_char_at(line, start);
-            let (_, after) = split_char_at(line, end);
-            format!("{before}{replacement}{after}")
-        };
-        self.lines[self.cursor_row] = updated;
+        let (start_byte, _) = char_to_byte_idx(line, start);
+        let (end_byte, _) = char_to_byte_idx(line, end);
+        line.replace_range(start_byte..end_byte, replacement);
         self.cursor_col = start + replacement.chars().count();
     }
 
@@ -753,14 +855,13 @@ impl Editor {
         let target = {
             let cur = &self.lines[self.cursor_row];
             let target = find_word_backward(cur, self.cursor_col);
-            let (before, rest) = split_char_at(cur, target);
-            let (deleted, after) = split_char_at(rest, self.cursor_col - target);
-            self.kill_ring.push(deleted, true, was_kill);
-            let updated = format!("{before}{after}");
-            self.lines[self.cursor_row] = updated;
-            target
+            let (del_start, _) = char_to_byte_idx(cur, target);
+            let (del_end, _) = char_to_byte_idx(cur, self.cursor_col);
+            self.kill_ring.push(&cur[del_start..del_end], true, was_kill);
+            (del_start, del_end, target)
         };
-        self.cursor_col = target;
+        self.lines[self.cursor_row].replace_range(target.0..target.1, "");
+        self.cursor_col = target.2;
         self.last_action = Some(EditorLastAction::Kill);
         true
     }
@@ -781,15 +882,15 @@ impl Editor {
         }
 
         self.push_undo();
-        let updated = {
+        let (del_start, del_end) = {
             let cur = &self.lines[self.cursor_row];
             let target = find_word_forward(cur, self.cursor_col);
-            let (before, rest) = split_char_at(cur, self.cursor_col);
-            let (deleted, after) = split_char_at(rest, target - self.cursor_col);
-            self.kill_ring.push(deleted, false, was_kill);
-            format!("{before}{after}")
+            let (del_start, _) = char_to_byte_idx(cur, self.cursor_col);
+            let (del_end, _) = char_to_byte_idx(cur, target);
+            self.kill_ring.push(&cur[del_start..del_end], false, was_kill);
+            (del_start, del_end)
         };
-        self.lines[self.cursor_row] = updated;
+        self.lines[self.cursor_row].replace_range(del_start..del_end, "");
         self.last_action = Some(EditorLastAction::Kill);
         true
     }
@@ -841,43 +942,6 @@ impl Editor {
         true
     }
 
-    fn insert_yanked_text(&mut self, text: &str) {
-        let normalized = normalize_line_endings(text);
-        let lines: Vec<&str> = normalized.split('\n').collect();
-        if lines.is_empty() {
-            return;
-        }
-
-        if lines.len() == 1 {
-            let single = lines[0];
-            let updated = {
-                let cur = &self.lines[self.cursor_row];
-                let (before, after) = split_char_at(cur, self.cursor_col);
-                format!("{before}{single}{after}")
-            };
-            self.lines[self.cursor_row] = updated;
-            self.cursor_col += single.chars().count();
-        } else {
-            let last_idx = lines.len() - 1;
-            let last_line = lines[last_idx];
-            let (first, last) = {
-                let cur = &self.lines[self.cursor_row];
-                let (before, after) = split_char_at(cur, self.cursor_col);
-                (format!("{before}{}", lines[0]), format!("{last_line}{after}"))
-            };
-            self.lines[self.cursor_row] = first;
-
-            for line in &lines[1..last_idx] {
-                self.cursor_row += 1;
-                self.lines.insert(self.cursor_row, line.to_string());
-            }
-
-            self.cursor_row += 1;
-            self.lines.insert(self.cursor_row, last);
-            self.cursor_col = last_line.chars().count();
-        }
-    }
-
     fn delete_yanked_text(&mut self) {
         let yanked_text = match self.kill_ring.peek() {
             Some(t) => t.to_string(),
@@ -893,14 +957,10 @@ impl Editor {
         if yank_lines.len() == 1 {
             let delete_len = yank_lines[0].chars().count();
             if self.cursor_col >= delete_len {
-                let updated = {
-                    let current_line = &self.lines[self.cursor_row];
-                    let (before, rest) =
-                        split_char_at(current_line, self.cursor_col - delete_len);
-                    let (_, after) = split_char_at(rest, delete_len);
-                    format!("{before}{after}")
-                };
-                self.lines[self.cursor_row] = updated;
+                let line = &mut self.lines[self.cursor_row];
+                let (del_start, _) = char_to_byte_idx(line, self.cursor_col - delete_len);
+                let (del_end, _) = char_to_byte_idx(line, self.cursor_col);
+                line.replace_range(del_start..del_end, "");
                 self.cursor_col -= delete_len;
             }
         } else {
@@ -916,8 +976,7 @@ impl Editor {
             let (_, after_cursor) = split_char_at(current_line_str, self.cursor_col);
             let (before_yank, _) = split_char_at(&self.lines[start_line], start_col);
 
-            let drain_count = yank_lines.len();
-            let splice_end = (start_line + drain_count).min(self.lines.len());
+            let splice_end = (self.cursor_row + 1).min(self.lines.len());
             let merged = format!("{before_yank}{after_cursor}");
             self.lines.splice(
                 start_line..splice_end,
@@ -931,7 +990,7 @@ impl Editor {
     pub fn yank(&mut self) -> bool {
         if let Some(text) = self.kill_ring.peek().map(|s| s.to_string()) {
             self.push_undo();
-            self.insert_yanked_text(&text);
+            self.insert_text_internal(&text);
             self.last_action = Some(EditorLastAction::Yank);
             true
         } else {
@@ -948,7 +1007,7 @@ impl Editor {
         self.delete_yanked_text();
         self.kill_ring.rotate();
         if let Some(text) = self.kill_ring.peek().map(|s| s.to_string()) {
-            self.insert_yanked_text(&text);
+            self.insert_text_internal(&text);
             self.last_action = Some(EditorLastAction::Yank);
             true
         } else {
@@ -962,6 +1021,7 @@ impl Editor {
             return false;
         }
         self.push_undo();
+        self.clear_autocomplete();
         if self.history_idx.is_none() {
             self.history_draft = Some((self.lines.clone(), self.cursor_row, self.cursor_col));
         }
@@ -971,9 +1031,9 @@ impl Editor {
         };
         self.history_idx = Some(new_idx);
         let hist_text = self.history[new_idx].clone();
-        self.lines = hist_text
+        self.lines = normalize_line_endings(&hist_text)
             .split('\n')
-            .map(|s| s.trim_end_matches('\r').to_string())
+            .map(str::to_string)
             .collect();
         self.cursor_row = self.lines.len() - 1;
         self.cursor_col = self.lines[self.cursor_row].chars().count();
@@ -984,13 +1044,14 @@ impl Editor {
         self.last_action = None;
         if let Some(i) = self.history_idx {
             self.push_undo();
+            self.clear_autocomplete();
             if i + 1 < self.history.len() {
                 let new_idx = i + 1;
                 self.history_idx = Some(new_idx);
                 let hist_text = self.history[new_idx].clone();
-                self.lines = hist_text
+                self.lines = normalize_line_endings(&hist_text)
                     .split('\n')
-                    .map(|s| s.trim_end_matches('\r').to_string())
+                    .map(str::to_string)
                     .collect();
                 self.cursor_row = self.lines.len() - 1;
                 self.cursor_col = self.lines[self.cursor_row].chars().count();
@@ -1012,53 +1073,100 @@ impl Editor {
         }
     }
 
-    /// Process a key event and return `EditorOutput`.
-    pub fn handle_editor_key(&mut self, key: &str, bindings: &Keybindings) -> EditorOutput {
+    fn sync_autocomplete_after_cursor_move(&mut self) {
+        if self.autocomplete.is_some()
+            && (self.autocomplete_row != Some(self.cursor_row)
+                || self
+                    .autocomplete_replace_start
+                    .is_some_and(|start| self.cursor_col < start))
+        {
+            self.clear_autocomplete();
+        }
+    }
+
+    /// Accept the currently selected autocomplete suggestion, if any.
+    /// Returns `true` if text was modified.
+    pub fn accept_autocomplete(&mut self) -> bool {
+        let Some(ac) = self.autocomplete.as_ref() else {
+            return false;
+        };
+        if let Some(item) = ac.selected_item().cloned() {
+            let replace_start = self.autocomplete_replace_start;
+            self.clear_autocomplete();
+            self.last_action = None;
+            if let Some(start) = replace_start {
+                self.replace_current_line_range(start, &item.id);
+            } else {
+                self.insert_text(&item.label);
+            }
+            true
+        } else {
+            self.clear_autocomplete();
+            false
+        }
+    }
+
+    fn handle_editor_key_inner(
+        &mut self,
+        key: &str,
+        bindings: &Keybindings,
+    ) -> (EditorKeyResult, Option<String>) {
+        let mask = bindings.action_mask(key);
+        let has = |action: TuiAction| (mask & action.bit()) != 0;
+
         if let Some(ac) = self.autocomplete.as_mut() {
             match key {
                 "up" => {
                     ac.move_up();
-                    return EditorOutput::None;
+                    return (EditorKeyResult::HandledNoChange, None);
                 }
                 "down" => {
                     ac.move_down();
-                    return EditorOutput::None;
+                    return (EditorKeyResult::HandledNoChange, None);
                 }
                 "pageup" => {
                     ac.page_up();
-                    return EditorOutput::None;
+                    return (EditorKeyResult::HandledNoChange, None);
                 }
                 "pagedown" => {
                     ac.page_down();
-                    return EditorOutput::None;
+                    return (EditorKeyResult::HandledNoChange, None);
                 }
-                "enter" | "tab" => {
-                    if let Some(item) = ac.selected_item().cloned() {
-                        let replace_start = self.autocomplete_replace_start;
+                _ if has(TuiAction::Submit)
+                    || has(TuiAction::TabComplete)
+                    || matches!(key, "enter" | "return" | "tab") =>
+                {
+                    let already_exact = has(TuiAction::Submit)
+                        && self.autocomplete_replace_start.is_some_and(|start| {
+                            let line = &self.lines[self.cursor_row];
+                            let (byte_start, _) = char_to_byte_idx(line, start);
+                            let (byte_end, _) = char_to_byte_idx(line, self.cursor_col);
+                            byte_start <= byte_end
+                                && ac
+                                    .selected_item()
+                                    .is_some_and(|item| line[byte_start..byte_end] == item.id)
+                        });
+                    if already_exact {
                         self.clear_autocomplete();
-                        self.last_action = None;
-                        if let Some(start) = replace_start {
-                            self.replace_current_line_range(start, &item.id);
-                        } else {
-                            self.insert_text(&item.label);
-                        }
-                        return EditorOutput::Changed(self.text());
+                    } else if self.accept_autocomplete() {
+                        return (EditorKeyResult::Changed, None);
                     } else {
-                        self.clear_autocomplete();
-                        return EditorOutput::None;
+                        return (EditorKeyResult::HandledNoChange, None);
                     }
                 }
-                "escape" => {
+                "escape" | "esc" => {
                     self.clear_autocomplete();
-                    return EditorOutput::None;
+                    return (EditorKeyResult::HandledNoChange, None);
                 }
                 _ => {}
             }
         }
 
-        if bindings.matches(key, TuiAction::Submit) {
+        if has(TuiAction::Submit) {
             let submitted = self.text();
-            if !submitted.trim().is_empty() {
+            if !submitted.trim().is_empty()
+                && self.history.last().map(String::as_str) != Some(submitted.as_str())
+            {
                 if self.history.len() >= MAX_HISTORY_ENTRIES {
                     let drain_n = self.history.len() + 1 - MAX_HISTORY_ENTRIES;
                     self.history.drain(..drain_n);
@@ -1066,10 +1174,10 @@ impl Editor {
                 self.history.push(submitted.clone());
             }
             self.clear();
-            return EditorOutput::Submit(submitted);
+            return (EditorKeyResult::Submit, Some(submitted));
         }
 
-        if bindings.matches(key, TuiAction::Newline) {
+        if has(TuiAction::Newline) {
             self.push_undo();
             self.last_action = None;
             let (before_len, after_owned) = {
@@ -1081,91 +1189,124 @@ impl Editor {
             self.lines.insert(self.cursor_row + 1, after_owned);
             self.cursor_row += 1;
             self.cursor_col = 0;
-            return EditorOutput::Changed(self.text());
+            self.sync_autocomplete_after_cursor_move();
+            return (EditorKeyResult::Changed, None);
         }
 
-        if bindings.matches(key, TuiAction::CursorLeft) {
+        if has(TuiAction::CursorLeft) {
             self.last_action = Some(EditorLastAction::Other);
+            self.cursor_col = self.cursor_col.min(self.lines[self.cursor_row].chars().count());
             if self.cursor_col > 0 {
-                self.cursor_col -= 1;
+                let markers = find_paste_markers(&self.lines[self.cursor_row]);
+                if let Some(m) = markers
+                    .iter()
+                    .find(|m| self.cursor_col > m.start_col && self.cursor_col <= m.end_col)
+                {
+                    self.cursor_col = m.start_col;
+                } else {
+                    self.cursor_col =
+                        prev_grapheme_char_col(&self.lines[self.cursor_row], self.cursor_col);
+                }
             } else if self.cursor_row > 0 {
                 self.cursor_row -= 1;
                 self.cursor_col = self.lines[self.cursor_row].chars().count();
             }
-            return EditorOutput::None;
+            self.sync_autocomplete_after_cursor_move();
+            return (EditorKeyResult::HandledNoChange, None);
         }
 
-        if bindings.matches(key, TuiAction::CursorRight) {
+        if has(TuiAction::CursorRight) {
             self.last_action = Some(EditorLastAction::Other);
             let len = self.lines[self.cursor_row].chars().count();
             if self.cursor_col < len {
-                self.cursor_col += 1;
+                let markers = find_paste_markers(&self.lines[self.cursor_row]);
+                if let Some(m) = markers
+                    .iter()
+                    .find(|m| self.cursor_col >= m.start_col && self.cursor_col < m.end_col)
+                {
+                    self.cursor_col = m.end_col;
+                } else {
+                    self.cursor_col =
+                        next_grapheme_char_col(&self.lines[self.cursor_row], self.cursor_col);
+                }
             } else if self.cursor_row + 1 < self.lines.len() {
                 self.cursor_row += 1;
                 self.cursor_col = 0;
             }
-            return EditorOutput::None;
+            self.sync_autocomplete_after_cursor_move();
+            return (EditorKeyResult::HandledNoChange, None);
         }
 
-        if bindings.matches(key, TuiAction::CursorUp) {
+        if has(TuiAction::CursorUp) {
             self.last_action = Some(EditorLastAction::Other);
             if self.cursor_row > 0 {
                 self.cursor_row -= 1;
                 self.cursor_col = self
                     .cursor_col
                     .min(self.lines[self.cursor_row].chars().count());
-                return EditorOutput::None;
+                self.sync_autocomplete_after_cursor_move();
+                return (EditorKeyResult::HandledNoChange, None);
             } else if self.history_prev() {
-                return EditorOutput::Changed(self.text());
+                self.sync_autocomplete_after_cursor_move();
+                return (EditorKeyResult::Changed, None);
             } else {
-                return EditorOutput::None;
+                return (EditorKeyResult::HandledNoChange, None);
             }
         }
 
-        if bindings.matches(key, TuiAction::CursorDown) {
+        if has(TuiAction::CursorDown) {
             self.last_action = Some(EditorLastAction::Other);
             if self.cursor_row + 1 < self.lines.len() {
                 self.cursor_row += 1;
                 self.cursor_col = self
                     .cursor_col
                     .min(self.lines[self.cursor_row].chars().count());
-                return EditorOutput::None;
+                self.sync_autocomplete_after_cursor_move();
+                return (EditorKeyResult::HandledNoChange, None);
             } else if self.history_next() {
-                return EditorOutput::Changed(self.text());
+                self.sync_autocomplete_after_cursor_move();
+                return (EditorKeyResult::Changed, None);
             } else {
-                return EditorOutput::None;
+                return (EditorKeyResult::HandledNoChange, None);
             }
         }
 
-        if bindings.matches(key, TuiAction::LineStart) {
+        if has(TuiAction::LineStart) {
             self.last_action = Some(EditorLastAction::Other);
             self.cursor_col = 0;
-            return EditorOutput::None;
+            self.sync_autocomplete_after_cursor_move();
+            return (EditorKeyResult::HandledNoChange, None);
         }
 
-        if bindings.matches(key, TuiAction::LineEnd) {
+        if has(TuiAction::LineEnd) {
             self.last_action = Some(EditorLastAction::Other);
             self.cursor_col = self.lines[self.cursor_row].chars().count();
-            return EditorOutput::None;
+            self.sync_autocomplete_after_cursor_move();
+            return (EditorKeyResult::HandledNoChange, None);
         }
 
-        if bindings.matches(key, TuiAction::WordLeft) {
+        if has(TuiAction::WordLeft) {
             self.move_word_left();
-            return EditorOutput::None;
+            self.sync_autocomplete_after_cursor_move();
+            return (EditorKeyResult::HandledNoChange, None);
         }
 
-        if bindings.matches(key, TuiAction::WordRight) {
+        if has(TuiAction::WordRight) {
             self.move_word_right();
-            return EditorOutput::None;
+            self.sync_autocomplete_after_cursor_move();
+            return (EditorKeyResult::HandledNoChange, None);
         }
 
-        if bindings.matches(key, TuiAction::Backspace) {
+        if has(TuiAction::Backspace) {
             self.last_action = Some(EditorLastAction::Other);
+            let line_chars = self.lines[self.cursor_row].chars().count();
+            if self.cursor_col > line_chars {
+                self.cursor_col = line_chars;
+            }
             if self.cursor_col > 0 {
-                self.push_undo();
-                let line = &self.lines[self.cursor_row];
-                let markers = find_paste_markers(line);
+                let markers = find_paste_markers(&self.lines[self.cursor_row]);
                 if let Some(m) = markers.iter().find(|m| m.end_col == self.cursor_col) {
+                    self.push_undo();
                     let (del_start, del_end) = {
                         let line = &self.lines[self.cursor_row];
                         let (before, rest) = split_char_at(line, m.start_col);
@@ -1174,35 +1315,43 @@ impl Editor {
                     };
                     self.lines[self.cursor_row].replace_range(del_start..del_end, "");
                     self.cursor_col = m.start_col;
-                } else {
-                    if let Some((byte_start, ch)) = self.lines[self.cursor_row]
-                        .char_indices()
-                        .nth(self.cursor_col - 1)
-                    {
-                        let byte_end = byte_start + ch.len_utf8();
-                        self.lines[self.cursor_row].replace_range(byte_start..byte_end, "");
-                    }
-                    self.cursor_col -= 1;
+                    self.sync_autocomplete_after_cursor_move();
+                    return (EditorKeyResult::Changed, None);
                 }
-                return EditorOutput::Changed(self.text());
+                let prev_col =
+                    prev_grapheme_char_col(&self.lines[self.cursor_row], self.cursor_col);
+                let (byte_start, _) = char_to_byte_idx(&self.lines[self.cursor_row], prev_col);
+                let (byte_end, _) =
+                    char_to_byte_idx(&self.lines[self.cursor_row], self.cursor_col);
+                if byte_start < byte_end {
+                    self.push_undo();
+                    self.lines[self.cursor_row].replace_range(byte_start..byte_end, "");
+                    self.cursor_col = prev_col;
+                    self.sync_autocomplete_after_cursor_move();
+                    return (EditorKeyResult::Changed, None);
+                }
+                self.cursor_col = prev_col;
+                self.sync_autocomplete_after_cursor_move();
+                return (EditorKeyResult::HandledNoChange, None);
             } else if self.cursor_row > 0 {
                 self.push_undo();
                 let current_line = self.lines.remove(self.cursor_row);
                 self.cursor_row -= 1;
                 self.cursor_col = self.lines[self.cursor_row].chars().count();
                 self.lines[self.cursor_row].push_str(&current_line);
-                return EditorOutput::Changed(self.text());
+                self.sync_autocomplete_after_cursor_move();
+                return (EditorKeyResult::Changed, None);
             }
-            return EditorOutput::None;
+            return (EditorKeyResult::HandledNoChange, None);
         }
 
-        if bindings.matches(key, TuiAction::Delete) {
+        if has(TuiAction::Delete) {
             self.last_action = Some(EditorLastAction::Other);
             let len = self.lines[self.cursor_row].chars().count();
             if self.cursor_col < len {
-                self.push_undo();
                 let markers = find_paste_markers(&self.lines[self.cursor_row]);
                 if let Some(m) = markers.iter().find(|m| m.start_col == self.cursor_col) {
+                    self.push_undo();
                     let (del_start, del_end) = {
                         let line = &self.lines[self.cursor_row];
                         let (before, rest) = split_char_at(line, m.start_col);
@@ -1210,107 +1359,182 @@ impl Editor {
                         (before.len(), line.len() - after.len())
                     };
                     self.lines[self.cursor_row].replace_range(del_start..del_end, "");
-                } else if let Some((byte_start, ch)) = self.lines[self.cursor_row]
-                    .char_indices()
-                    .nth(self.cursor_col)
-                {
-                    let byte_end = byte_start + ch.len_utf8();
-                    self.lines[self.cursor_row].replace_range(byte_start..byte_end, "");
+                    return (EditorKeyResult::Changed, None);
                 }
-                return EditorOutput::Changed(self.text());
+                let next_col =
+                    next_grapheme_char_col(&self.lines[self.cursor_row], self.cursor_col);
+                let (byte_start, _) =
+                    char_to_byte_idx(&self.lines[self.cursor_row], self.cursor_col);
+                let (byte_end, _) = char_to_byte_idx(&self.lines[self.cursor_row], next_col);
+                if byte_start < byte_end {
+                    self.push_undo();
+                    self.lines[self.cursor_row].replace_range(byte_start..byte_end, "");
+                    return (EditorKeyResult::Changed, None);
+                }
+                return (EditorKeyResult::HandledNoChange, None);
             } else if self.cursor_row + 1 < self.lines.len() {
                 self.push_undo();
                 let next_line = self.lines.remove(self.cursor_row + 1);
                 self.lines[self.cursor_row].push_str(&next_line);
-                return EditorOutput::Changed(self.text());
+                return (EditorKeyResult::Changed, None);
             }
-            return EditorOutput::None;
+            return (EditorKeyResult::HandledNoChange, None);
         }
 
-        if bindings.matches(key, TuiAction::DeleteWordBackward) {
+        if has(TuiAction::DeleteWordBackward) {
             if self.delete_word_backward() {
-                return EditorOutput::Changed(self.text());
+                self.sync_autocomplete_after_cursor_move();
+                return (EditorKeyResult::Changed, None);
             }
-            return EditorOutput::None;
+            return (EditorKeyResult::HandledNoChange, None);
         }
 
-        if bindings.matches(key, TuiAction::DeleteWordForward) {
+        if has(TuiAction::DeleteWordForward) {
             if self.delete_word_forward() {
-                return EditorOutput::Changed(self.text());
+                return (EditorKeyResult::Changed, None);
             }
-            return EditorOutput::None;
+            return (EditorKeyResult::HandledNoChange, None);
         }
 
-        if bindings.matches(key, TuiAction::KillToEnd) {
+        if has(TuiAction::KillToEnd) {
             if self.kill_to_end() {
-                return EditorOutput::Changed(self.text());
+                return (EditorKeyResult::Changed, None);
             }
-            return EditorOutput::None;
+            return (EditorKeyResult::HandledNoChange, None);
         }
 
-        if bindings.matches(key, TuiAction::KillToStart) {
+        if has(TuiAction::KillToStart) {
             if self.kill_to_start() {
-                return EditorOutput::Changed(self.text());
+                self.sync_autocomplete_after_cursor_move();
+                return (EditorKeyResult::Changed, None);
             }
-            return EditorOutput::None;
+            return (EditorKeyResult::HandledNoChange, None);
         }
 
-        if bindings.matches(key, TuiAction::Yank) {
+        if has(TuiAction::Yank) {
             if self.yank() {
-                return EditorOutput::Changed(self.text());
+                self.sync_autocomplete_after_cursor_move();
+                return (EditorKeyResult::Changed, None);
             }
-            return EditorOutput::None;
+            return (EditorKeyResult::HandledNoChange, None);
         }
 
-        if bindings.matches(key, TuiAction::YankPop) {
+        if has(TuiAction::YankPop) {
             if self.yank_pop() {
-                return EditorOutput::Changed(self.text());
+                self.sync_autocomplete_after_cursor_move();
+                return (EditorKeyResult::Changed, None);
             }
-            return EditorOutput::None;
+            return (EditorKeyResult::HandledNoChange, None);
         }
 
-        if bindings.matches(key, TuiAction::Undo) {
+        if has(TuiAction::Undo) {
             self.last_action = Some(EditorLastAction::Other);
             if self.undo() {
-                return EditorOutput::Changed(self.text());
+                return (EditorKeyResult::Changed, None);
             }
-            return EditorOutput::None;
+            return (EditorKeyResult::HandledNoChange, None);
         }
 
-        if bindings.matches(key, TuiAction::HistoryPrev) {
+        if has(TuiAction::HistoryPrev) {
             self.last_action = Some(EditorLastAction::Other);
             if self.history_prev() {
-                return EditorOutput::Changed(self.text());
+                self.sync_autocomplete_after_cursor_move();
+                return (EditorKeyResult::Changed, None);
             }
-            return EditorOutput::None;
+            return (EditorKeyResult::HandledNoChange, None);
         }
 
-        if bindings.matches(key, TuiAction::HistoryNext) {
+        if has(TuiAction::HistoryNext) {
             self.last_action = Some(EditorLastAction::Other);
             if self.history_next() {
-                return EditorOutput::Changed(self.text());
+                self.sync_autocomplete_after_cursor_move();
+                return (EditorKeyResult::Changed, None);
             }
-            return EditorOutput::None;
+            return (EditorKeyResult::HandledNoChange, None);
         }
 
-        if bindings.matches(key, TuiAction::Interrupt) {
+        if has(TuiAction::Interrupt) {
             self.last_action = Some(EditorLastAction::Other);
             if !self.is_empty() {
                 self.clear();
-                return EditorOutput::Changed(self.text());
+                return (EditorKeyResult::Changed, None);
             }
-            return EditorOutput::None;
+            return (EditorKeyResult::HandledNoChange, None);
         }
 
-        // Single character input
-        if key.chars().count() == 1 {
+        // Single printable grapheme input (rejects control chars while allowing multi-codepoint emoji / NFD text)
+        if is_insertable_key_text(key) {
             self.last_action = Some(EditorLastAction::Other);
             self.insert_typed_char(key);
-            return EditorOutput::Changed(self.text());
+            return (EditorKeyResult::Changed, None);
         }
 
-        EditorOutput::None
+        (EditorKeyResult::Unhandled, None)
     }
+
+    /// Process a key event and return `EditorOutput`.
+    pub fn handle_editor_key(&mut self, key: &str, bindings: &Keybindings) -> EditorOutput {
+        match self.handle_editor_key_inner(key, bindings) {
+            (EditorKeyResult::Submit, Some(submitted)) => EditorOutput::Submit(submitted),
+            (EditorKeyResult::Changed, _) => EditorOutput::Changed(self.text()),
+            _ => EditorOutput::None,
+        }
+    }
+
+    /// Process a key event without expanding pastes or allocating buffer text on `Changed`.
+    pub fn handle_editor_key_action(
+        &mut self,
+        key: &str,
+        bindings: &Keybindings,
+    ) -> EditorKeyAction {
+        match self.handle_editor_key_inner(key, bindings) {
+            (EditorKeyResult::Submit, Some(submitted)) => EditorKeyAction::Submit(submitted),
+            (EditorKeyResult::Changed, _) => EditorKeyAction::Changed,
+            (EditorKeyResult::HandledNoChange, _) => EditorKeyAction::Handled,
+            (EditorKeyResult::Unhandled, _) => EditorKeyAction::Unhandled,
+            (EditorKeyResult::Submit, None) => EditorKeyAction::Handled,
+        }
+    }
+}
+
+fn prev_grapheme_char_col(line: &str, cursor_col: usize) -> usize {
+    if cursor_col == 0 {
+        return 0;
+    }
+    if line.is_ascii() {
+        return cursor_col.min(line.len()).saturating_sub(1);
+    }
+    let mut char_pos = 0usize;
+    for g in line.graphemes(true) {
+        let g_chars = g.chars().count();
+        let next_pos = char_pos + g_chars;
+        if next_pos >= cursor_col {
+            return char_pos;
+        }
+        char_pos = next_pos;
+    }
+    char_pos
+}
+
+fn next_grapheme_char_col(line: &str, cursor_col: usize) -> usize {
+    if line.is_ascii() {
+        return (cursor_col + 1).min(line.len());
+    }
+    let mut char_pos = 0usize;
+    for g in line.graphemes(true) {
+        let g_chars = g.chars().count();
+        let next_pos = char_pos + g_chars;
+        if next_pos > cursor_col {
+            return next_pos;
+        }
+        char_pos = next_pos;
+    }
+    char_pos
+}
+
+#[inline]
+fn is_insertable_key_text(key: &str) -> bool {
+    !key.is_empty() && !key.chars().any(char::is_control) && key.graphemes(true).count() == 1
 }
 
 impl Component for Editor {
@@ -1321,9 +1545,9 @@ impl Component for Editor {
     fn handle_key(&mut self, key: &str) -> bool {
         static DEFAULT_BINDINGS: std::sync::LazyLock<Keybindings> =
             std::sync::LazyLock::new(Keybindings::default_bindings);
-        matches!(
-            self.handle_editor_key(key, &DEFAULT_BINDINGS),
-            EditorOutput::Changed(_) | EditorOutput::Submit(_)
+        !matches!(
+            self.handle_editor_key_inner(key, &DEFAULT_BINDINGS).0,
+            EditorKeyResult::Unhandled
         )
     }
 }
@@ -1917,5 +2141,195 @@ mod tests {
         assert!(matches!(resubmitted, EditorOutput::Submit(_)));
         assert_eq!(editor.history.len(), MAX_HISTORY_ENTRIES);
         assert!(editor.history_idx.is_none());
+    }
+
+    #[test]
+    fn strict_paste_marker_parser_and_delete_yanked_text_and_kill_ring_fifo() {
+        // 1. Unclosed "[paste #x" before valid "[paste #1 +12 lines]" must not swallow real paste
+        let mut editor = Editor::new();
+        let big = (1..=12).map(|i| format!("row{i}")).collect::<Vec<_>>().join("\n");
+        editor.insert_text("prefix [paste #x ");
+        editor.insert_text(&big);
+        assert!(editor.text().contains("row12"), "real paste skipped: {}", editor.text());
+
+        // Arbitrary "[paste #1 note\nline2 arr[0]]" must NOT expand or delete atomically
+        editor.set_text("prefix [paste #1 note\nline2 arr[0]]");
+        assert!(editor.text().contains("[paste #1 note"), "{}", editor.text());
+        assert!(find_paste_markers("a [paste #1 random] b").is_empty());
+
+        // 2. delete_yanked_text when buffer has fewer lines than yank must NOT delete below cursor_row
+        let mut e2 = Editor::new();
+        e2.kill_ring.push("a\nb\nc", false, false);
+        e2.lines = vec!["only".to_string(), "keep_below".to_string()];
+        e2.cursor_row = 0;
+        e2.cursor_col = 4;
+        e2.delete_yanked_text();
+        assert_eq!(e2.lines, vec!["onl".to_string(), "keep_below".to_string()]);
+
+        // 3. KillRing rotate() then push() over max_entries evicts oldest, not newest
+        let mut kr = KillRing::new(3);
+        kr.push("oldest", false, false);
+        kr.push("middle", false, false);
+        kr.push("newest", false, false);
+        kr.rotate();
+        assert_eq!(kr.peek(), Some("middle"));
+        kr.push("brand_new", false, false);
+        assert_eq!(kr.peek(), Some("brand_new"));
+        kr.rotate();
+        assert_eq!(kr.peek(), Some("newest"), "newest must not have been evicted");
+    }
+
+    #[test]
+    fn editor_input_controls_graphemes_atomic_cursor_autocomplete_and_render_edge_cases() {
+        let mut editor = Editor::new();
+        let kb = Keybindings::default_bindings();
+
+        // Reject raw control chars; accept multi-codepoint graphemes (VS16, ZWJ, NFD)
+        for ctrl in ["\x1b", "\x00", "\r", "\x7f"] {
+            assert_eq!(editor.handle_editor_key(ctrl, &kb), EditorOutput::None);
+        }
+        assert_eq!(editor.text(), "");
+        for g in ["❤️", "e\u{0301}", "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}"] {
+            assert!(matches!(editor.handle_editor_key(g, &kb), EditorOutput::Changed(_)));
+        }
+        assert_eq!(editor.text(), "❤️e\u{0301}\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}");
+
+        // CursorLeft / CursorRight jump over atomic paste markers
+        editor.clear();
+        let big = (1..=12).map(|i| format!("l{i}")).collect::<Vec<_>>().join("\n");
+        editor.insert_text("a ");
+        editor.insert_text(&big);
+        editor.insert_text(" b");
+        let end_col = editor.cursor_col;
+        let _ = editor.handle_editor_key("left", &kb); // before 'b'
+        let _ = editor.handle_editor_key("left", &kb); // before ' ' -> at end of marker
+        let _ = editor.handle_editor_key("left", &kb); // jumps to start of marker (col 2)
+        assert_eq!(editor.cursor_col, 2);
+        let _ = editor.handle_editor_key("right", &kb); // jumps back past entire marker
+        assert_eq!(editor.cursor_col, end_col - 2);
+
+        // Component::handle_key returns true for navigation/autocomplete and "return" accepts autocomplete
+        assert!(editor.handle_key("left"));
+        editor.set_text("check @ma");
+        editor.set_autocomplete_replacing(vec![SelectItem::new("@main.rs", "main.rs")], 6);
+        assert!(editor.handle_key("down"));
+        let ac_out = editor.handle_editor_key("return", &kb);
+        assert_eq!(ac_out, EditorOutput::Changed("check @main.rs".to_string()));
+        assert!(editor.autocomplete.is_none());
+
+        // Moving cursor before replace_start clears autocomplete
+        editor.set_autocomplete_replacing(vec![SelectItem::new("@main.rs", "main.rs")], 6);
+        let _ = editor.handle_editor_key("home", &kb);
+        assert!(editor.autocomplete.is_none());
+
+        // undo() resets history_idx; render_with_options handles width==0 and sanitizes prefix
+        editor.history.push("hist1".to_string());
+        let _ = editor.handle_editor_key("up", &kb);
+        assert!(editor.history_idx.is_some());
+        assert!(editor.undo());
+        assert!(editor.history_idx.is_none());
+
+        let dirty_ed = Editor::new().with_prefix("\x1b]0;pwn\x07mehh> ");
+        assert!(dirty_ed.render_with_options(0, &Theme::dark(), 5).is_empty());
+        let lines = dirty_ed.render_with_options(40, &Theme::dark(), 5);
+        assert!(!lines.join("\n").contains("\x1b]0;"));
+
+        // OOB cursor_row and max_lines = usize::MAX - 1 must not overflow or panic
+        let mut oob_ed = Editor::new();
+        oob_ed.lines = vec!["a".into(), "b".into(), "c".into()];
+        oob_ed.cursor_row = 99;
+        assert!(!oob_ed.render_with_options(20, &Theme::dark(), usize::MAX - 1).is_empty());
+        assert!(!oob_ed.render_with_options(20, &Theme::dark(), 2).is_empty());
+
+        // Ctrl+P (HistoryPrev) clears open autocomplete on row 0
+        let mut ac_hist_ed = Editor::new();
+        ac_hist_ed.history.push("recalled".to_string());
+        ac_hist_ed.set_text("@fi");
+        ac_hist_ed.set_autocomplete_replacing(vec![SelectItem::new("@file.rs", "file.rs")], 0);
+        let _ = ac_hist_ed.handle_editor_key("ctrl+p", &kb);
+        assert_eq!(ac_hist_ed.text(), "recalled");
+        assert!(ac_hist_ed.autocomplete.is_none());
+
+        // Enter submits on the first press when selected autocomplete id already matches buffer
+        let mut exact_ed = Editor::new();
+        exact_ed.set_text("/connect openai");
+        exact_ed.set_autocomplete_replacing(
+            vec![
+                SelectItem::new("openai", "openai"),
+                SelectItem::new("openai-codex", "openai-codex"),
+            ],
+            9,
+        );
+        let first_enter = exact_ed.handle_editor_key("enter", &kb);
+        assert_eq!(first_enter, EditorOutput::Submit("/connect openai".to_string()));
+        assert!(exact_ed.autocomplete.is_none());
+
+        // Grapheme-aware Left/Right/Backspace/Delete for ZWJ emoji, variation selector, and NFD
+        let mut g_ed = Editor::new();
+        assert_eq!(g_ed.handle_editor_key_action("\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}", &kb), EditorKeyAction::Changed);
+        assert_eq!(g_ed.handle_editor_key_action("❤️", &kb), EditorKeyAction::Changed);
+        assert_eq!(g_ed.handle_editor_key_action("e\u{0301}", &kb), EditorKeyAction::Changed);
+        let end_c = g_ed.cursor_col;
+        let _ = g_ed.handle_editor_key_action("left", &kb); // skips whole NFD e\u{0301}
+        assert_eq!(g_ed.cursor_col, end_c - 2);
+        let _ = g_ed.handle_editor_key_action("left", &kb); // skips whole ❤️
+        assert_eq!(g_ed.cursor_col, end_c - 4);
+        let rendered_mid = g_ed.render_with_options(40, &Theme::dark(), 5).join("\n");
+        assert!(
+            rendered_mid.contains(&format!("\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}{CURSOR_MARKER}❤️")),
+            "cursor split multi-codepoint grapheme: {rendered_mid:?}"
+        );
+        let _ = g_ed.handle_editor_key_action("right", &kb);
+        assert_eq!(g_ed.cursor_col, end_c - 2);
+        assert_eq!(g_ed.handle_editor_key_action("backspace", &kb), EditorKeyAction::Changed);
+        assert_eq!(g_ed.text(), "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}e\u{0301}");
+        assert_eq!(g_ed.handle_editor_key_action("delete", &kb), EditorKeyAction::Changed);
+        assert_eq!(g_ed.text(), "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}");
+        assert_eq!(g_ed.handle_editor_key_action("backspace", &kb), EditorKeyAction::Changed);
+        assert_eq!(g_ed.text(), "");
+        // Backspace/Delete with OOB cursor_col or empty buffer
+        let mut noop_ed = Editor::new();
+        noop_ed.lines = vec!["hi".into()];
+        noop_ed.cursor_col = 99;
+        assert_eq!(noop_ed.handle_editor_key_action("backspace", &kb), EditorKeyAction::Changed);
+        assert_eq!(noop_ed.text(), "h");
+
+        // OOB cursor_row still renders CURSOR_MARKER on clamped row
+        let mut oob_cursor = Editor::new();
+        oob_cursor.lines = vec!["a".into(), "b".into()];
+        oob_cursor.cursor_row = 99;
+        let oob_rendered = oob_cursor.render_with_options(20, &Theme::dark(), 5);
+        assert!(
+            oob_rendered.iter().any(|l| l.contains(CURSOR_MARKER)),
+            "OOB cursor_row dropped CURSOR_MARKER: {oob_rendered:?}"
+        );
+
+        // Rebound Submit with already_exact submits via custom Submit binding & ignores rebound "enter"
+        let mut custom_kb = Keybindings::default_bindings();
+        custom_kb.apply_overrides([
+            (TuiAction::Submit, vec!["ctrl+enter".into()]),
+            (TuiAction::Newline, vec!["enter".into()]),
+        ]);
+        let mut rebind_ed = Editor::new();
+        rebind_ed.set_text("/connect openai");
+        rebind_ed.set_autocomplete_replacing(vec![SelectItem::new("openai", "openai")], 9);
+        assert_eq!(
+            rebind_ed.handle_editor_key_action("ctrl+enter", &custom_kb),
+            EditorKeyAction::Submit("/connect openai".to_string())
+        );
+        rebind_ed.set_text("/connect op");
+        rebind_ed.set_autocomplete_replacing(vec![SelectItem::new("openai", "openai")], 9);
+        assert_eq!(
+            rebind_ed.handle_editor_key_action("enter", &custom_kb),
+            EditorKeyAction::Changed
+        );
+        assert_eq!(rebind_ed.text(), "/connect openai");
+
+        // OOB cursor_col on non-ASCII line clamps before CursorLeft (matching ASCII)
+        let mut oob_left = Editor::new();
+        oob_left.lines = vec!["éé".into()];
+        oob_left.cursor_col = 99;
+        let _ = oob_left.handle_editor_key_action("left", &kb);
+        assert_eq!(oob_left.cursor_col, 1);
     }
 }

@@ -27,6 +27,24 @@ ROOT_CONFIGS = [
     "AGENTS.md",
 ]
 
+AREA_PRESETS: dict[str, tuple[str, str, list[str]]] = {
+    "execpolicy": (
+        "execpolicy_dump.txt",
+        "MEHH-EXECPOLICY AREA",
+        [
+            "crates/mehh-execpolicy/Cargo.toml",
+            "crates/mehh-execpolicy/src/lib.rs",
+            "crates/mehh-coding-agent/src/permissions.rs",
+            "crates/mehh-coding-agent/src/tool_inspection.rs",
+            "crates/mehh-coding-agent/src/interactive/events/input.rs",
+            "crates/mehh-coding-agent/tests/test_tool_inspection.rs",
+            "crates/mehh-tools/src/bash.rs",
+            "crates/mehh-tools/src/powershell.rs",
+            "crates/mehh-tools/src/core/shell.rs",
+        ],
+    ),
+}
+
 
 def assert_no_bom(path: pathlib.Path) -> bytes:
     raw = path.read_bytes()
@@ -398,9 +416,52 @@ def export_full_parts(repo_dir: pathlib.Path, out_dir: pathlib.Path, max_parts: 
     return 0
 
 
+def export_area_dump(repo_dir: pathlib.Path, area: str, out_override: str | None) -> int:
+    default_name, title, files = AREA_PRESETS[area]
+    out_path = pathlib.Path(out_override) if out_override else repo_dir / default_name
+    if not out_path.is_absolute():
+        out_path = repo_dir / out_path
+
+    missing = [rel for rel in files if not (repo_dir / rel).is_file()]
+    if missing:
+        raise FileNotFoundError(f"Missing files for area '{area}': {missing}")
+
+    total_lines = 0
+    with out_path.open("w", encoding="utf-8", newline="\n") as out:
+        out.write(f"# DUMP OF {title} ({len(files)} files)\n\n")
+        for rel in files:
+            content = (repo_dir / rel).read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n")
+            lines_count = len(content.splitlines())
+            total_lines += lines_count
+            out.write("=" * 80 + "\n")
+            out.write(f"FILE: {rel} ({lines_count} lines)\n")
+            out.write("=" * 80 + "\n\n")
+            out.write(content)
+            if not content.endswith("\n"):
+                out.write("\n")
+            out.write("\n")
+
+    raw = assert_no_bom(out_path)
+    print(
+        f"Area '{area}' dump: {len(files)} files ({total_lines} source lines), "
+        f"{len(raw.splitlines())} lines, {len(raw)} bytes, BOM=False -> {out_path}"
+    )
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Export UTF-8 (no BOM) diff or bounded multi-part production dumps for external review."
+        description="Export UTF-8 (no BOM) diff, area preset, or bounded multi-part production dumps for external review."
+    )
+    parser.add_argument(
+        "--area",
+        choices=sorted(AREA_PRESETS),
+        help="Export a focused area dump (e.g., execpolicy) instead of uncommitted diff.",
+    )
+    parser.add_argument(
+        "--out",
+        default=None,
+        help="Optional output path relative to repo root when using --area.",
     )
     parser.add_argument(
         "--full-parts",
@@ -416,12 +477,16 @@ def main() -> int:
         help="Output directory relative to repo root for --full-parts (default: mehhcode_dump_parts).",
     )
     args = parser.parse_args()
+    if args.area is not None and args.full_parts is not None:
+        parser.error("--area and --full-parts are mutually exclusive")
     if args.full_parts is not None and args.full_parts < 1:
         parser.error("--full-parts must be >= 1")
 
     repo_dir = pathlib.Path(
         subprocess.check_output(["git", "rev-parse", "--show-toplevel"], text=True, encoding="utf-8").strip()
     )
+    if args.area is not None:
+        return export_area_dump(repo_dir, args.area, args.out)
     if args.full_parts is None:
         return export_modified_dumps(repo_dir)
     return export_full_parts(repo_dir, repo_dir / args.out_dir, args.full_parts)

@@ -766,7 +766,10 @@ mod tests {
         let call = ToolCall {
             id: "call_constraints".to_string(),
             name: name.to_string(),
-            arguments: args.as_object().cloned().unwrap_or_default(),
+            arguments: match args {
+                Value::Object(map) => map,
+                _ => Map::new(),
+            },
             arguments_error: None,
             thought_signature: None,
         };

@@ -7,7 +7,9 @@ use crate::retry::{
     default_http_client, retry_failure_event, send_with_retry_with_secrets, RetryPolicy,
     DEFAULT_STREAM_CHUNK_TIMEOUT,
 };
-use crate::sse::{SseEvent, SseParser};
+use crate::sse::SseParser;
+#[cfg(test)]
+use crate::sse::SseEvent;
 use crate::stream::{create_event_stream, AssistantEventSender, AssistantEventStream, LlmProvider};
 use crate::types::*;
 
@@ -946,96 +948,106 @@ pub fn build_google_request(
     if model.reasoning {
         let profile = crate::model_discovery::model_thinking_profile(model);
         let uses_thinking_level = crate::model_discovery::gemini_uses_thinking_level(&model.id);
-        if options.reasoning == Some(ThinkingLevel::Off) {
-            // Gemini 2.5 Flash / Flash-Lite disable thinking via thinkingBudget: 0.
-            // Gemini 3+ Flash/Lite cannot truly turn off thinking; map Off to nearest-off MINIMAL
-            // when supported, and omit thinkingConfig on models where minimal is unsupported.
-            if uses_thinking_level {
-                if profile.levels.contains(&ThinkingLevel::Minimal) {
+        let mapped_reasoning = options
+            .reasoning
+            .map(|r| crate::types::resolve_mapped_thinking_level(model, r));
+        let skip_thinking = matches!(mapped_reasoning, Some(None));
+        let eff_reasoning = match mapped_reasoning {
+            Some(Some(lvl)) => Some(lvl),
+            Some(None) | None => None,
+        };
+        if !skip_thinking {
+            if eff_reasoning == Some(ThinkingLevel::Off) {
+                // Gemini 2.5 Flash / Flash-Lite disable thinking via thinkingBudget: 0.
+                // Gemini 3+ Flash/Lite cannot truly turn off thinking; map Off to nearest-off MINIMAL
+                // when supported, and omit thinkingConfig on models where minimal is unsupported.
+                if uses_thinking_level {
+                    if profile.levels.contains(&ThinkingLevel::Minimal) {
+                        gen_config.insert(
+                            "thinkingConfig".to_string(),
+                            serde_json::json!({ "thinkingLevel": "MINIMAL" }),
+                        );
+                    }
+                } else if profile.can_disable {
                     gen_config.insert(
                         "thinkingConfig".to_string(),
-                        serde_json::json!({ "thinkingLevel": "MINIMAL" }),
-                    );
-                }
-            } else if profile.can_disable {
-                gen_config.insert(
-                    "thinkingConfig".to_string(),
-                    serde_json::json!({ "thinkingBudget": 0 }),
-                );
-            }
-        } else {
-            let mut thinking_config = serde_json::Map::new();
-            let mut disabled_via_zero_budget = false;
-            if uses_thinking_level {
-                if let Some(requested) = options.reasoning {
-                    let mapped = resolve_gemini_thinking_level(requested, &profile);
-                    thinking_config.insert(
-                        "thinkingLevel".to_string(),
-                        serde_json::json!(gemini_thinking_level_str(mapped)),
+                        serde_json::json!({ "thinkingBudget": 0 }),
                     );
                 }
             } else {
-                let bare = crate::model_discovery::bare_gemini_id(&model.id);
-                let max_budget: u64 = if bare.starts_with("gemini-2.5-flash") {
-                    24_576
-                } else {
-                    32_768
-                };
-                let custom_u64 = options.thinking_budget_tokens.or_else(|| {
-                    let budgets = options.thinking_budgets.as_ref()?;
-                    match options.reasoning? {
-                        ThinkingLevel::Minimal => budgets.minimal,
-                        ThinkingLevel::Low => budgets.low,
-                        ThinkingLevel::Medium => budgets.medium,
-                        ThinkingLevel::High => budgets.high,
-                        ThinkingLevel::Xhigh => budgets.xhigh.or(budgets.high),
-                        ThinkingLevel::Max => budgets.max.or(budgets.xhigh).or(budgets.high),
-                        ThinkingLevel::Off => None,
+                let mut thinking_config = serde_json::Map::new();
+                let mut disabled_via_zero_budget = false;
+                if uses_thinking_level {
+                    if let Some(requested) = eff_reasoning {
+                        let mapped = resolve_gemini_thinking_level(requested, &profile);
+                        thinking_config.insert(
+                            "thinkingLevel".to_string(),
+                            serde_json::json!(gemini_thinking_level_str(mapped)),
+                        );
                     }
-                });
-                let budget_opt: Option<u64> = if let Some(raw) = custom_u64 {
-                    let mut clamped = raw.min(max_budget);
-                    if !profile.can_disable {
-                        clamped = clamped.max(128);
-                    } else if bare.starts_with("gemini-2.5-flash-lite") && clamped > 0 {
-                        clamped = clamped.max(512);
-                    }
-                    Some(clamped)
                 } else {
-                    let default_val = match options.reasoning {
-                        Some(ThinkingLevel::Minimal) => Some(128u64),
-                        Some(ThinkingLevel::Low) => Some(2048),
-                        Some(ThinkingLevel::Medium) => Some(8192),
-                        Some(ThinkingLevel::High)
-                        | Some(ThinkingLevel::Xhigh)
-                        | Some(ThinkingLevel::Max) => Some(max_budget),
-                        _ => None,
+                    let bare = crate::model_discovery::bare_gemini_id(&model.id);
+                    let max_budget: u64 = if bare.starts_with("gemini-2.5-flash") {
+                        24_576
+                    } else {
+                        32_768
                     };
-                    default_val.map(|b| {
-                        let mut adjusted = b.min(max_budget);
-                        if !profile.can_disable {
-                            adjusted = adjusted.max(128);
-                        } else if bare.starts_with("gemini-2.5-flash-lite") && adjusted > 0 {
-                            adjusted = adjusted.max(512);
+                    let custom_u64 = options.thinking_budget_tokens.or_else(|| {
+                        let budgets = options.thinking_budgets.as_ref()?;
+                        match eff_reasoning? {
+                            ThinkingLevel::Minimal => budgets.minimal,
+                            ThinkingLevel::Low => budgets.low,
+                            ThinkingLevel::Medium => budgets.medium,
+                            ThinkingLevel::High => budgets.high,
+                            ThinkingLevel::Xhigh => budgets.xhigh.or(budgets.high),
+                            ThinkingLevel::Max => budgets.max.or(budgets.xhigh).or(budgets.high),
+                            ThinkingLevel::Off => None,
                         }
-                        adjusted
-                    })
-                };
-                if let Some(budget) = budget_opt {
-                    if budget == 0 {
-                        disabled_via_zero_budget = true;
+                    });
+                    let budget_opt: Option<u64> = if let Some(raw) = custom_u64 {
+                        let mut clamped = raw.min(max_budget);
+                        if !profile.can_disable {
+                            clamped = clamped.max(128);
+                        } else if bare.starts_with("gemini-2.5-flash-lite") && clamped > 0 {
+                            clamped = clamped.max(512);
+                        }
+                        Some(clamped)
+                    } else {
+                        let default_val = match eff_reasoning {
+                            Some(ThinkingLevel::Minimal) => Some(128u64),
+                            Some(ThinkingLevel::Low) => Some(2048),
+                            Some(ThinkingLevel::Medium) => Some(8192),
+                            Some(ThinkingLevel::High)
+                            | Some(ThinkingLevel::Xhigh)
+                            | Some(ThinkingLevel::Max) => Some(max_budget),
+                            _ => None,
+                        };
+                        default_val.map(|b| {
+                            let mut adjusted = b.min(max_budget);
+                            if !profile.can_disable {
+                                adjusted = adjusted.max(128);
+                            } else if bare.starts_with("gemini-2.5-flash-lite") && adjusted > 0 {
+                                adjusted = adjusted.max(512);
+                            }
+                            adjusted
+                        })
+                    };
+                    if let Some(budget) = budget_opt {
+                        if budget == 0 {
+                            disabled_via_zero_budget = true;
+                        }
+                        thinking_config
+                            .insert("thinkingBudget".to_string(), serde_json::json!(budget));
                     }
-                    thinking_config
-                        .insert("thinkingBudget".to_string(), serde_json::json!(budget));
                 }
+                if !disabled_via_zero_budget {
+                    thinking_config.insert("includeThoughts".to_string(), serde_json::json!(true));
+                }
+                gen_config.insert(
+                    "thinkingConfig".to_string(),
+                    serde_json::Value::Object(thinking_config),
+                );
             }
-            if !disabled_via_zero_budget {
-                thinking_config.insert("includeThoughts".to_string(), serde_json::json!(true));
-            }
-            gen_config.insert(
-                "thinkingConfig".to_string(),
-                serde_json::Value::Object(thinking_config),
-            );
         }
     }
 
@@ -1089,22 +1101,25 @@ impl GoogleStreamState {
         self.secrets = secrets;
     }
 
-    fn redact_error(&self, msg: &str) -> String {
-        let refs: Vec<&str> = self.secrets.iter().map(String::as_str).collect();
-        redact_error_body_with_limit(msg, &refs, 4096)
-    }
-
     /// Marks the stream as aborted so `finish_into` emits an aborted terminal event.
     pub fn mark_aborted(&mut self, msg: &str) {
-        self.output.stop_reason = StopReason::Aborted;
-        self.output.error_message = Some(self.redact_error(msg));
+        crate::stream::mark_stream_status(
+            &mut self.output,
+            &self.secrets,
+            StopReason::Aborted,
+            msg,
+        );
     }
 
     /// Marks the stream as failed so `finish_into` emits an error terminal event.
     pub fn mark_error(&mut self, msg: impl Into<String>) {
-        self.output.stop_reason = StopReason::Error;
         let raw = msg.into();
-        self.output.error_message = Some(self.redact_error(&raw));
+        crate::stream::mark_stream_status(
+            &mut self.output,
+            &self.secrets,
+            StopReason::Error,
+            &raw,
+        );
     }
 
     /// Processes a raw SSE data payload string and sends produced events.
@@ -1225,7 +1240,12 @@ impl GoogleStreamState {
                 .filter(|s| !s.is_empty())
                 .map(|detail| format!("Prompt blocked ({block_reason}): {detail}"))
                 .unwrap_or_else(|| format!("Prompt blocked: {block_reason}"));
-            self.mark_error(msg);
+            crate::stream::mark_stream_status(
+                &mut self.output,
+                &self.secrets,
+                StopReason::Refusal,
+                &msg,
+            );
             self.finish_into(events);
             return;
         }
@@ -1239,16 +1259,27 @@ impl GoogleStreamState {
                             "STOP" => StopReason::Stop,
                             "MAX_TOKENS" => StopReason::Length,
                             "SAFETY"
-                            | "RECITATION"
-                            | "LANGUAGE"
                             | "BLOCKLIST"
                             | "PROHIBITED_CONTENT"
                             | "SPII"
+                            | "IMAGE_SAFETY"
+                            | "IMAGE_PROHIBITED_CONTENT" => {
+                                let detail = candidate
+                                    .get("finishMessage")
+                                    .and_then(|m| m.as_str())
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty());
+                                self.output.error_message = Some(match detail {
+                                    Some(msg) => format!("Provider finishReason: {finish_reason} ({msg})"),
+                                    None => format!("Provider finishReason: {finish_reason}"),
+                                });
+                                StopReason::Refusal
+                            }
+                            "RECITATION"
+                            | "LANGUAGE"
                             | "MALFORMED_FUNCTION_CALL"
                             | "UNEXPECTED_TOOL_CALL"
                             | "TOO_MANY_TOOL_CALLS"
-                            | "IMAGE_SAFETY"
-                            | "IMAGE_PROHIBITED_CONTENT"
                             | "MISSING_THOUGHT_SIGNATURE"
                             | "MALFORMED_RESPONSE" => {
                                 let detail = candidate
@@ -1587,7 +1618,8 @@ impl GoogleStreamState {
 }
 
 /// Pure processor converting Google SSE events into an AssistantMessage.
-pub fn process_google_sse_events(
+#[cfg(test)]
+fn process_google_sse_events(
     model: &Model,
     events: &[SseEvent],
     sender: &AssistantEventSender,
@@ -2140,7 +2172,7 @@ mod tests {
         assert_eq!(final_msg.stop_reason, StopReason::ToolUse);
         assert_eq!(final_msg.error_message, None);
 
-        // 2. promptFeedback.blockReason sets StopReason::Error and received_terminal = true
+        // 2. promptFeedback.blockReason sets StopReason::Refusal and received_terminal = true
         let mut blocked_state = GoogleStreamState::new(&model);
         let mut blocked_events = Vec::new();
         blocked_state.process_chunk_into(
@@ -2157,7 +2189,7 @@ mod tests {
         assert!(matches!(
             blocked_events.last(),
             Some(AssistantMessageEvent::Error {
-                reason: StopReason::Error,
+                reason: StopReason::Refusal,
                 error,
             }) if error.error_message.as_deref().unwrap_or("").contains("SAFETY")
         ));
@@ -2329,7 +2361,7 @@ mod tests {
             &mut safety_events,
         );
         let final_msg = safety_state.finish_into(&mut safety_events);
-        assert_eq!(final_msg.stop_reason, StopReason::Error);
+        assert_eq!(final_msg.stop_reason, StopReason::Refusal);
     }
 
     #[test]
@@ -2954,5 +2986,41 @@ mod tests {
         assert_eq!(st_u.output.usage.input, 60);
         assert_eq!(st_u.output.usage.output, 620);
         assert_eq!(st_u.output.usage.cache_read, 40);
+
+        // thinking_level_map remaps levels and null omits thinkingConfig
+        let mut mapped_gemini = test_gemini_model();
+        mapped_gemini.thinking_level_map = Some(std::collections::HashMap::from([
+            ("minimal".to_string(), Some("low".to_string())),
+            ("high".to_string(), None),
+        ]));
+        let ctx_map = Context {
+            system_prompt: None,
+            messages: vec![Message::User(UserMessage {
+                content: UserContent::Text("hi".to_string()),
+                timestamp: 1,
+            })],
+            tools: None,
+        };
+        let req_mapped = build_google_request(
+            &mapped_gemini,
+            &ctx_map,
+            &StreamOptions {
+                reasoning: Some(ThinkingLevel::Minimal),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            req_mapped["generationConfig"]["thinkingConfig"]["thinkingBudget"],
+            2048
+        );
+        let req_null = build_google_request(
+            &mapped_gemini,
+            &ctx_map,
+            &StreamOptions {
+                reasoning: Some(ThinkingLevel::High),
+                ..Default::default()
+            },
+        );
+        assert!(req_null["generationConfig"].get("thinkingConfig").is_none());
     }
 }

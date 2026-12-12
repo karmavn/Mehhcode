@@ -640,7 +640,7 @@ mod tests {
             "message": Message::User(UserMessage { content: UserContent::Text("b".into()), timestamp: 2 })
         });
         std::fs::write(&file, format!("{header_line}\n{e1}\n{e2}\n")).unwrap();
-        let session = SessionManager::open_existing_file(&file, dir.clone()).unwrap();
+        let session = SessionManager::open_existing_file(&file, &dir).unwrap();
         let res = collect_entries_for_branch_summary(&session, Some("n1"), "n2");
         assert!(res.entries.len() <= 2);
         let _ = std::fs::remove_dir_all(dir);

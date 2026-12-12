@@ -27,6 +27,7 @@ const HTML_OFFLOAD_THRESHOLD_BYTES: usize = 16 * 1024;
 const MAX_SOURCE_REDIRECTS: usize = 3;
 const BLOCKED_SOURCE_COOLDOWN: Duration = Duration::from_secs(120);
 pub(crate) const TRANSIENT_SOURCE_COOLDOWN: Duration = Duration::from_secs(30);
+pub(crate) const MAX_RETRY_AFTER_COOLDOWN: Duration = Duration::from_secs(600);
 
 /// Configurable endpoints for native search sources (overrideable in offline tests).
 #[derive(Debug, Clone)]
@@ -74,12 +75,51 @@ impl Default for NativeEndpoints {
 
 #[derive(Debug)]
 pub(crate) enum SourceOutcome {
-    Hits(Vec<RawHit>),
+    Hits {
+        hits: Vec<RawHit>,
+        redirect_urls: Vec<String>,
+    },
+    PolicyBlocked {
+        reason: String,
+    },
     Failed {
         reason: String,
         cooldown: Option<Duration>,
     },
+    TimedOut {
+        reason: String,
+    },
     Cancelled,
+}
+
+impl SourceOutcome {
+    fn hits(hits: Vec<RawHit>) -> Self {
+        Self::Hits {
+            hits,
+            redirect_urls: Vec::new(),
+        }
+    }
+
+    fn with_redirect_urls(self, redirect_urls: Vec<String>) -> Self {
+        match self {
+            Self::Hits { hits, .. } => Self::Hits {
+                hits,
+                redirect_urls,
+            },
+            other => other,
+        }
+    }
+}
+
+fn is_timeout_error(err: &ProviderError, deadline: Instant) -> bool {
+    Instant::now() >= deadline
+        || matches!(
+            err,
+            ProviderError::VendorUnavailable {
+                status: None,
+                detail,
+            } if detail.starts_with("Request timed out")
+        )
 }
 
 pub(crate) struct SourceFetchOpts<'a> {
@@ -123,7 +163,13 @@ fn build_source_request(
     if let Some(query) = query {
         req = match source {
             SourceId::DuckDuckGo => req.query(&[("q", query), ("kl", "wt-wt")]),
-            SourceId::Bing => req.query(&[("q", query), ("setlang", "en"), ("count", "10")]),
+            SourceId::Bing => {
+                let mut b = req.query(&[("q", query), ("count", "10")]);
+                if query.is_ascii() {
+                    b = b.query(&[("setlang", "en")]);
+                }
+                b
+            }
             SourceId::Wikipedia => req.query(&[
                 ("action", "query"),
                 ("list", "search"),
@@ -155,7 +201,7 @@ fn build_source_request(
         SourceId::DuckDuckGo | SourceId::Bing => req
             .header(reqwest::header::USER_AGENT, BROWSER_UA)
             .header(reqwest::header::ACCEPT, "text/html,application/xhtml+xml")
-            .header(reqwest::header::ACCEPT_LANGUAGE, "en-US,en;q=0.9"),
+            .header(reqwest::header::ACCEPT_LANGUAGE, "en-US,en;q=0.9,*;q=0.5"),
         SourceId::GitHub => req
             .header(reqwest::header::USER_AGENT, API_UA)
             .header(reqwest::header::ACCEPT, "application/vnd.github+json"),
@@ -194,14 +240,16 @@ pub(crate) async fn fetch_source_url(
         };
     }
     if let Some(checker) = url_policy_checker {
+        // Stage 1 initiates the user-requested search against a configured endpoint, so it uses
+        // check_url (allowing interactive PermissionMode::Approve prompts), while 3xx hops use check_redirect_url.
         if let Err(reason) = checker.check_url(current_url.as_str()).await {
-            return SourceOutcome::Failed {
+            return SourceOutcome::PolicyBlocked {
                 reason: format!("{}: blocked by URL policy: {reason}", source.label()),
-                cooldown: Some(TRANSIENT_SOURCE_COOLDOWN),
             };
         }
     }
 
+    let mut redirect_urls: Vec<String> = Vec::new();
     let mut final_resp = None;
     for hop in 0..=MAX_SOURCE_REDIRECTS {
         let req = build_source_request(
@@ -214,8 +262,12 @@ pub(crate) async fn fetch_source_url(
             Ok(r) => r,
             Err(ProviderError::Cancelled) => return SourceOutcome::Cancelled,
             Err(err) => {
+                let reason = format!("{}: {err}", source.label());
+                if is_timeout_error(&err, deadline) {
+                    return SourceOutcome::TimedOut { reason };
+                }
                 return SourceOutcome::Failed {
-                    reason: format!("{}: {err}", source.label()),
+                    reason,
                     cooldown: Some(TRANSIENT_SOURCE_COOLDOWN),
                 };
             }
@@ -272,15 +324,18 @@ pub(crate) async fn fetch_source_url(
                 };
             }
             if let Some(checker) = url_policy_checker {
-                if let Err(reason) = checker.check_url(next.as_str()).await {
-                    return SourceOutcome::Failed {
+                if let Err(reason) = checker.check_redirect_url(next.as_str()).await {
+                    return SourceOutcome::PolicyBlocked {
                         reason: format!(
                             "{} redirect blocked by URL policy: {reason}",
                             source.label()
                         ),
-                        cooldown: Some(TRANSIENT_SOURCE_COOLDOWN),
                     };
                 }
+            }
+            let next_str = next.as_str().to_string();
+            if !redirect_urls.iter().any(|existing| existing == &next_str) {
+                redirect_urls.push(next_str);
             }
             current_url = next;
             continue;
@@ -290,7 +345,8 @@ pub(crate) async fn fetch_source_url(
                 .headers()
                 .get(reqwest::header::RETRY_AFTER)
                 .and_then(|v| v.to_str().ok())
-                .and_then(|hdr| parse_retry_after(Some(hdr), SystemTime::now()));
+                .and_then(|hdr| parse_retry_after(Some(hdr), SystemTime::now()))
+                .map(|dur| dur.min(MAX_RETRY_AFTER_COOLDOWN));
             let snippet = match read_error_body_snippet(
                 resp,
                 MAX_PROVIDER_ERROR_BODY_BYTES,
@@ -310,6 +366,8 @@ pub(crate) async fn fetch_source_url(
             };
             let cooldown = if status == 429 {
                 Some(retry_after.unwrap_or(BLOCKED_SOURCE_COOLDOWN))
+            } else if status == 503 {
+                Some(retry_after.unwrap_or(TRANSIENT_SOURCE_COOLDOWN))
             } else if matches!(status, 401..=403) {
                 Some(BLOCKED_SOURCE_COOLDOWN)
             } else {
@@ -341,8 +399,12 @@ pub(crate) async fn fetch_source_url(
         Ok(b) => b,
         Err(ProviderError::Cancelled) => return SourceOutcome::Cancelled,
         Err(err) => {
+            let reason = format!("{}: {err}", source.label());
+            if is_timeout_error(&err, deadline) {
+                return SourceOutcome::TimedOut { reason };
+            }
             return SourceOutcome::Failed {
-                reason: format!("{}: {err}", source.label()),
+                reason,
                 cooldown: Some(TRANSIENT_SOURCE_COOLDOWN),
             };
         }
@@ -368,29 +430,42 @@ pub(crate) async fn fetch_source_url(
                     cooldown: Some(BLOCKED_SOURCE_COOLDOWN),
                 };
             }
-            SourceOutcome::Hits(hits)
+            SourceOutcome::hits(hits)
         };
         if len > HTML_OFFLOAD_THRESHOLD_BYTES {
             return match tokio::task::spawn_blocking(parse_html).await {
-                Ok(outcome) => outcome,
+                Ok(outcome) => outcome.with_redirect_urls(redirect_urls),
                 Err(err) => SourceOutcome::Failed {
                     reason: format!("{} HTML parse task failed: {err}", source.label()),
                     cooldown: None,
                 },
             };
         }
-        return parse_html();
+        return parse_html().with_redirect_urls(redirect_urls);
     }
 
-    let text = String::from_utf8_lossy(&bytes);
-    match source {
-        SourceId::Wikipedia => parse_wikipedia_json(&text),
-        SourceId::GitHub => parse_github_json(&text),
-        SourceId::CratesIo => parse_crates_json(&text),
-        SourceId::Npm => parse_npm_json(&text),
-        SourceId::StackOverflow => parse_stackoverflow_json(&text),
-        SourceId::DuckDuckGo | SourceId::Bing => unreachable!(),
+    let len = bytes.len();
+    let parse_json = move || {
+        let text = String::from_utf8_lossy(&bytes);
+        match source {
+            SourceId::Wikipedia => parse_wikipedia_json(&text),
+            SourceId::GitHub => parse_github_json(&text),
+            SourceId::CratesIo => parse_crates_json(&text),
+            SourceId::Npm => parse_npm_json(&text),
+            SourceId::StackOverflow => parse_stackoverflow_json(&text),
+            SourceId::DuckDuckGo | SourceId::Bing => unreachable!(),
+        }
+    };
+    if len > HTML_OFFLOAD_THRESHOLD_BYTES {
+        return match tokio::task::spawn_blocking(parse_json).await {
+            Ok(outcome) => outcome.with_redirect_urls(redirect_urls),
+            Err(err) => SourceOutcome::Failed {
+                reason: format!("{} JSON parse task failed: {err}", source.label()),
+                cooldown: None,
+            },
+        };
     }
+    parse_json().with_redirect_urls(redirect_urls)
 }
 
 fn non_empty_str(v: Option<&str>) -> Option<String> {
@@ -436,7 +511,7 @@ fn parse_wikipedia_json(raw: &str) -> SourceOutcome {
         Err(err) => return err,
     };
     let Some(query) = data.query else {
-        return SourceOutcome::Hits(Vec::new());
+        return SourceOutcome::hits(Vec::new());
     };
 
     let mut hits = Vec::with_capacity(query.search.len());
@@ -447,7 +522,16 @@ fn parse_wikipedia_json(raw: &str) -> SourceOutcome {
         let url = if let Some(pageid) = item.pageid {
             format!("https://en.wikipedia.org/?curid={pageid}")
         } else {
-            format!("https://en.wikipedia.org/wiki/{}", title.replace(' ', "_"))
+            let slug = title.replace(' ', "_");
+            match Url::parse("https://en.wikipedia.org/wiki") {
+                Ok(mut u) => {
+                    if let Ok(mut segs) = u.path_segments_mut() {
+                        segs.push(&slug);
+                    }
+                    u.into()
+                }
+                Err(_) => format!("https://en.wikipedia.org/wiki/{slug}"),
+            }
         };
         let snippet = item
             .snippet
@@ -465,7 +549,7 @@ fn parse_wikipedia_json(raw: &str) -> SourceOutcome {
             published,
         });
     }
-    SourceOutcome::Hits(hits)
+    SourceOutcome::hits(hits)
 }
 
 #[derive(Deserialize)]
@@ -531,7 +615,7 @@ fn parse_github_json(raw: &str) -> SourceOutcome {
             published: non_empty_str(item.updated_at.as_deref()),
         });
     }
-    SourceOutcome::Hits(hits)
+    SourceOutcome::hits(hits)
 }
 
 #[derive(Deserialize)]
@@ -544,8 +628,18 @@ struct CratesResp<'a> {
 struct CrateEntry<'a> {
     #[serde(default, borrow, rename = "crate")]
     inner: Option<CrateFields<'a>>,
-    #[serde(flatten)]
-    flat: CrateFields<'a>,
+    #[serde(default, borrow)]
+    name: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    description: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    newest_version: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    max_version: Option<Cow<'a, str>>,
+    #[serde(default)]
+    downloads: Option<u64>,
+    #[serde(default, borrow)]
+    updated_at: Option<Cow<'a, str>>,
 }
 
 #[derive(Deserialize, Default)]
@@ -564,6 +658,38 @@ struct CrateFields<'a> {
     updated_at: Option<Cow<'a, str>>,
 }
 
+struct CrateFieldsRef<'a> {
+    name: Option<&'a str>,
+    description: Option<&'a str>,
+    newest_version: Option<&'a str>,
+    max_version: Option<&'a str>,
+    downloads: Option<u64>,
+    updated_at: Option<&'a str>,
+}
+
+impl<'a> CrateEntry<'a> {
+    fn fields(&self) -> CrateFieldsRef<'_> {
+        match self.inner.as_ref() {
+            Some(inner) => CrateFieldsRef {
+                name: inner.name.as_deref(),
+                description: inner.description.as_deref(),
+                newest_version: inner.newest_version.as_deref(),
+                max_version: inner.max_version.as_deref(),
+                downloads: inner.downloads,
+                updated_at: inner.updated_at.as_deref(),
+            },
+            None => CrateFieldsRef {
+                name: self.name.as_deref(),
+                description: self.description.as_deref(),
+                newest_version: self.newest_version.as_deref(),
+                max_version: self.max_version.as_deref(),
+                downloads: self.downloads,
+                updated_at: self.updated_at.as_deref(),
+            },
+        }
+    }
+}
+
 fn parse_crates_json(raw: &str) -> SourceOutcome {
     let data: CratesResp<'_> = match parse_typed(raw, SourceId::CratesIo) {
         Ok(v) => v,
@@ -572,23 +698,17 @@ fn parse_crates_json(raw: &str) -> SourceOutcome {
 
     let mut hits = Vec::with_capacity(data.crates.len());
     for (idx, entry) in data.crates.iter().enumerate() {
-        let info = entry.inner.as_ref().unwrap_or(&entry.flat);
-        let Some(name) = non_empty_str(info.name.as_deref()) else {
+        let info = entry.fields();
+        let Some(name) = non_empty_str(info.name) else {
             continue;
         };
         let url = format!("https://crates.io/crates/{name}");
-        let desc = info.description.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let desc = info.description.map(str::trim).filter(|s| !s.is_empty());
         let ver = info
             .newest_version
-            .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .or_else(|| {
-                info.max_version
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-            });
+            .or_else(|| info.max_version.map(str::trim).filter(|s| !s.is_empty()));
 
         let mut snippet = String::with_capacity(desc.map_or(0, str::len) + 32);
         if let Some(d) = desc {
@@ -617,10 +737,10 @@ fn parse_crates_json(raw: &str) -> SourceOutcome {
             url,
             title,
             snippet: (!snippet.is_empty()).then_some(snippet),
-            published: non_empty_str(info.updated_at.as_deref()),
+            published: non_empty_str(info.updated_at),
         });
     }
-    SourceOutcome::Hits(hits)
+    SourceOutcome::hits(hits)
 }
 
 #[derive(Deserialize)]
@@ -701,7 +821,7 @@ fn parse_npm_json(raw: &str) -> SourceOutcome {
             published: non_empty_str(pkg.date.as_deref()),
         });
     }
-    SourceOutcome::Hits(hits)
+    SourceOutcome::hits(hits)
 }
 
 #[derive(Deserialize)]
@@ -772,7 +892,7 @@ fn parse_stackoverflow_json(raw: &str) -> SourceOutcome {
             published: None,
         });
     }
-    SourceOutcome::Hits(hits)
+    SourceOutcome::hits(hits)
 }
 
 #[cfg(test)]
@@ -835,11 +955,12 @@ mod tests {
 
     #[tokio::test]
     async fn test_fetch_source_all_adapters_including_gzip_and_failures() {
-        let client = reqwest::Client::builder()
-            .gzip(true)
-            .deflate(true)
-            .build()
-            .unwrap();
+        let client = mehh_ai::http_safety::build_safe_http_client(
+            DnsPolicy::AllowPrivate,
+            Duration::from_secs(5),
+            None,
+        )
+        .unwrap();
         let cancel = CancellationToken::new();
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut endpoints = NativeEndpoints::production();
@@ -863,7 +984,7 @@ mod tests {
             fetch_source(&client, &endpoints, SourceId::CratesIo, "serde", deadline, &cancel)
                 .await;
         match crates_res {
-            SourceOutcome::Hits(hits) => {
+            SourceOutcome::Hits { hits, .. } => {
                 assert_eq!(hits.len(), 1);
                 assert_eq!(hits[0].url, "https://crates.io/crates/serde");
                 assert!(hits[0].title.as_deref().unwrap().contains("1.0.220"));
@@ -887,7 +1008,7 @@ mod tests {
         endpoints.npm_api =
             serve_once(200, &[("Content-Type", "application/json")], npm_body).await;
         match fetch_source(&client, &endpoints, SourceId::Npm, "vite", deadline, &cancel).await {
-            SourceOutcome::Hits(hits) => {
+            SourceOutcome::Hits { hits, .. } => {
                 assert_eq!(hits[0].url, "https://www.npmjs.com/package/vite");
             }
             other => panic!("expected npm hits, got {other:?}"),
@@ -908,7 +1029,7 @@ mod tests {
         endpoints.github_api =
             serve_once(200, &[("Content-Type", "application/json")], gh_body).await;
         match fetch_source(&client, &endpoints, SourceId::GitHub, "axum", deadline, &cancel).await {
-            SourceOutcome::Hits(hits) => {
+            SourceOutcome::Hits { hits, .. } => {
                 assert_eq!(hits[0].url, "https://github.com/tokio-rs/axum");
                 assert!(hits[0].snippet.as_deref().unwrap().contains("20000 stars"));
             }
@@ -932,7 +1053,7 @@ mod tests {
         match fetch_source(&client, &endpoints, SourceId::Wikipedia, "rust", deadline, &cancel)
             .await
         {
-            SourceOutcome::Hits(hits) => {
+            SourceOutcome::Hits { hits, .. } => {
                 assert_eq!(hits[0].url, "https://en.wikipedia.org/?curid=42");
                 assert_eq!(
                     hits[0].snippet.as_deref(),
@@ -973,7 +1094,7 @@ mod tests {
         )
         .await
         {
-            SourceOutcome::Hits(hits) => {
+            SourceOutcome::Hits { hits, .. } => {
                 assert_eq!(
                     hits[0].title.as_deref(),
                     Some("How to fix \"cannot borrow\" in Rust?")
@@ -1079,9 +1200,13 @@ mod tests {
         endpoints.ddg_html = format!("http://{addr}/ddg-redir");
         match fetch_source(&client, &endpoints, SourceId::DuckDuckGo, "rust", deadline, &cancel).await
         {
-            SourceOutcome::Hits(hits) => {
+            SourceOutcome::Hits {
+                hits,
+                redirect_urls,
+            } => {
                 assert_eq!(hits.len(), 1);
                 assert_eq!(hits[0].url, "https://rust-lang.org/");
+                assert_eq!(redirect_urls, vec![format!("http://{addr}/ddg-target")]);
             }
             other => panic!("expected 302->200 hits, got {other:?}"),
         }
@@ -1146,11 +1271,57 @@ mod tests {
         endpoints.ddg_html =
             serve_once(200, &[("Content-Type", "text/html")], serp_with_phrase).await;
         match fetch_source(&client, &endpoints, SourceId::DuckDuckGo, "verify you are human", deadline, &cancel).await {
-            SourceOutcome::Hits(hits) => {
+            SourceOutcome::Hits { hits, .. } => {
                 assert_eq!(hits.len(), 1);
                 assert_eq!(hits[0].url, "https://example.org/guide");
             }
             other => panic!("organic SERP with captcha keywords must not trip CAPTCHA gate: {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn test_wikipedia_fallback_percent_encodes_title_and_503_uses_retry_after() {
+        let wiki_body = serde_json::json!({
+            "query": {
+                "search": [{
+                    "title": "C#",
+                    "snippet": "Object-oriented language"
+                }]
+            }
+        })
+        .to_string();
+        let SourceOutcome::Hits { hits, .. } = parse_wikipedia_json(&wiki_body) else {
+            panic!("expected wikipedia hits");
+        };
+        assert_eq!(hits[0].url, "https://en.wikipedia.org/wiki/C%23");
+
+        let url = serve_once(503, &[("Retry-After", "45")], b"maintenance".to_vec()).await;
+        let client = mehh_ai::http_safety::build_safe_http_client(
+            DnsPolicy::AllowPrivate,
+            Duration::from_secs(5),
+            None,
+        )
+        .unwrap();
+        let cancel = CancellationToken::new();
+        let out = fetch_source_url(
+            &client,
+            &url,
+            SourceId::Wikipedia,
+            "test",
+            SourceFetchOpts {
+                dns_policy: DnsPolicy::AllowPrivate,
+                url_policy_checker: None,
+                deadline: Instant::now() + Duration::from_secs(5),
+                cancel: &cancel,
+            },
+        )
+        .await;
+        assert!(matches!(
+            out,
+            SourceOutcome::Failed {
+                cooldown: Some(dur),
+                ..
+            } if dur == Duration::from_secs(45)
+        ));
     }
 }

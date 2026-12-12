@@ -625,10 +625,10 @@ fn test_list_sessions_reflects_latest_renamed_session_name() {
     create_dir_all(&ws).unwrap();
     let mut session = SessionManager::create_default_file(&ws).unwrap();
     session
-        .set_session_name(Some("Original Name".to_string()))
+        .set_session_name(Some("Original Name"))
         .unwrap();
     session
-        .set_session_name(Some("Renamed Name".to_string()))
+        .set_session_name(Some("Renamed Name"))
         .unwrap();
 
     let list = list_sessions(&ws).unwrap();
@@ -653,7 +653,7 @@ fn list_sessions_parses_escaped_quotes_and_backslashes_in_session_name() {
         .unwrap();
 
     let name = "Fix \"auth\" bug in D:\\Mehhcode";
-    session.set_session_name(Some(name.to_string())).unwrap();
+    session.set_session_name(Some(name)).unwrap();
 
     let list = list_sessions(&ws).unwrap();
     assert_eq!(list.len(), 1);
@@ -715,7 +715,7 @@ fn test_list_sessions_skips_empty_user_message_for_first_prompt_and_trims_whites
     let ws = temp.path().join("ws");
     create_dir_all(&ws).unwrap();
     let mut session = SessionManager::create_default_file(&ws).unwrap();
-    session.set_session_name(Some("   ".to_string())).unwrap();
+    session.set_session_name(Some("   ")).unwrap();
 
     // First user message is whitespace
     session
@@ -888,7 +888,7 @@ fn valid_calendar_timestamp_parses_exactly() {
 fn open_existing_file_refuses_missing_path_without_creating_it() {
     let temp = crate::TempTestDir::new("open_existing");
     let missing = temp.path().join("does_not_exist.jsonl");
-    let err = SessionManager::open_existing_file(&missing, temp.path().to_path_buf());
+    let err = SessionManager::open_existing_file(&missing, temp.path());
     assert!(err.is_err(), "open_existing_file must fail on missing file");
     assert!(!missing.exists(), "open_existing_file must not create missing file");
 }
@@ -1040,7 +1040,7 @@ fn open_existing_file_and_export_session_resolve_relative_to_cwd_without_creatin
     }))
     .unwrap();
 
-    let opened = SessionManager::open_existing_file(Path::new("saved.jsonl"), dir.path().to_path_buf())
+    let opened = SessionManager::open_existing_file(Path::new("saved.jsonl"), dir.path())
         .expect("relative existing session should resolve against cwd");
     assert_eq!(opened.session_id(), sm.session_id());
 

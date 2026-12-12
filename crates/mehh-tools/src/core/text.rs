@@ -13,11 +13,7 @@ pub(crate) struct MatchedReplacement {
 const CLOSEST_HINT_MIN_SCORE: f64 = 0.4;
 
 pub(crate) fn split_bom(s: &str) -> (&str, &str) {
-    if let Some(stripped) = s.strip_prefix('\u{feff}') {
-        ("\u{feff}", stripped)
-    } else {
-        ("", s)
-    }
+    mehh_ai::split_utf8_bom(s)
 }
 
 pub(crate) fn normalize_crlf_cow(s: &str) -> Cow<'_, str> {
@@ -338,6 +334,48 @@ pub(crate) fn closest_line_hint(content: &str, old_norm: &str) -> Option<String>
         let clipped: String = preview.chars().take(120).collect();
         format!("Closest match near line {line_num}: `{clipped}`")
     })
+}
+
+/// Zero-allocation ASCII case-insensitive substring check.
+#[inline]
+pub(crate) fn contains_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    let nlen = needle_lower.len();
+    if nlen == 0 {
+        return true;
+    }
+    if haystack.len() < nlen {
+        return false;
+    }
+    let first = needle_lower[0];
+    let limit = haystack.len() - nlen;
+    let mut i = 0;
+    while i <= limit {
+        if haystack[i].to_ascii_lowercase() == first
+            && haystack[i + 1..i + nlen].eq_ignore_ascii_case(&needle_lower[1..])
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Deterministic case-insensitive sort with exact-case tie-breaker and a
+/// zero-allocation ASCII fast path.
+pub(crate) fn sort_strings_case_insensitive_deterministic(entries: &mut [String]) {
+    if entries.iter().all(|s| s.is_ascii()) {
+        entries.sort_by(|a, b| {
+            for (&ba, &bb) in a.as_bytes().iter().zip(b.as_bytes()) {
+                let cmp = ba.to_ascii_lowercase().cmp(&bb.to_ascii_lowercase());
+                if cmp != std::cmp::Ordering::Equal {
+                    return cmp;
+                }
+            }
+            a.len().cmp(&b.len()).then_with(|| a.cmp(b))
+        });
+    } else {
+        entries.sort_by_cached_key(|s| (s.to_lowercase(), s.clone()));
+    }
 }
 
 #[cfg(test)]

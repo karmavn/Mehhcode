@@ -5,11 +5,10 @@ use mehh_ai::{
     now_ms, LlmProvider, Message, Model, StreamOptions, ThinkingLevel, UserContent,
     UserMessage,
 };
-use crate::agent_loop::{run_agent_loop, AgentLoopConfig, DynamicToolsList};
+use crate::agent_loop::{run_agent_loop, AgentLoopConfig};
 use crate::types::{
-    AfterToolCallContext, AfterToolCallHook, AfterToolCallResult, AgentEvent, AgentState, AgentTool,
-    BeforeToolCallContext, BeforeToolCallHook, BeforeToolCallResult, FinishTurnHook,
-    PrepareNextTurnHook, PrepareRequestHook, QueueMode, TransformContextHook,
+    AgentEvent, AgentState, AgentTool, BeforeToolCallContext, BeforeToolCallHook,
+    BeforeToolCallResult, PrepareRequestHook, QueueMode, TransformContextHook,
 };
 
 #[derive(Clone)]
@@ -59,13 +58,9 @@ pub struct Agent {
     follow_up_mode: QueueMode,
     listeners: Vec<(usize, EventListener)>,
     before_tool_call: Option<BeforeToolCallHook>,
-    after_tool_call: Option<AfterToolCallHook>,
-    dynamic_tools: Option<DynamicToolsList>,
     max_turns: Option<usize>,
     prepare_request: Option<PrepareRequestHook>,
-    prepare_next_turn: Option<PrepareNextTurnHook>,
     transform_context: Option<TransformContextHook>,
-    finish_turn: Option<FinishTurnHook>,
     cancel: CancelHandle,
     state: Arc<std::sync::RwLock<AgentState>>,
 }
@@ -96,13 +91,9 @@ impl Agent {
             follow_up_mode: QueueMode::default(),
             listeners: Vec::new(),
             before_tool_call: None,
-            after_tool_call: None,
-            dynamic_tools: None,
             max_turns: Some(crate::agent_loop::DEFAULT_MAX_AGENT_TURNS),
             prepare_request: None,
-            prepare_next_turn: None,
             transform_context: None,
-            finish_turn: None,
             cancel: CancelHandle::new(),
             state: Arc::new(std::sync::RwLock::new(initial_state)),
         }
@@ -121,18 +112,6 @@ impl Agent {
         self
     }
 
-    pub fn with_stream_options(mut self, options: StreamOptions) -> Self {
-        mehh_ai::write_recover(&self.state).thinking_level = options.reasoning;
-        self.stream_options = options;
-        self
-    }
-
-    pub fn with_thinking_level(mut self, level: Option<ThinkingLevel>) -> Self {
-        self.stream_options.reasoning = level;
-        mehh_ai::write_recover(&self.state).thinking_level = level;
-        self
-    }
-
     pub fn with_before_tool_call(
         mut self,
         hook: impl Fn(&BeforeToolCallContext) -> BeforeToolCallResult + Send + Sync + 'static,
@@ -141,22 +120,6 @@ impl Agent {
             let res = hook(&ctx);
             Box::pin(async move { res })
         }));
-        self
-    }
-
-    pub fn with_after_tool_call(
-        mut self,
-        hook: impl Fn(&AfterToolCallContext) -> AfterToolCallResult + Send + Sync + 'static,
-    ) -> Self {
-        self.after_tool_call = Some(Arc::new(move |ctx, _cancel| {
-            let res = hook(&ctx);
-            Box::pin(async move { res })
-        }));
-        self
-    }
-
-    pub fn with_dynamic_tools(mut self, dt: DynamicToolsList) -> Self {
-        self.dynamic_tools = Some(dt);
         self
     }
 
@@ -170,18 +133,8 @@ impl Agent {
         self
     }
 
-    pub fn with_prepare_next_turn(mut self, hook: PrepareNextTurnHook) -> Self {
-        self.prepare_next_turn = Some(hook);
-        self
-    }
-
     pub fn with_transform_context(mut self, hook: TransformContextHook) -> Self {
         self.transform_context = Some(hook);
-        self
-    }
-
-    pub fn with_finish_turn(mut self, hook: FinishTurnHook) -> Self {
-        self.finish_turn = Some(hook);
         self
     }
 
@@ -203,44 +156,6 @@ impl Agent {
     pub fn set_thinking_level(&mut self, level: Option<ThinkingLevel>) {
         mehh_ai::write_recover(&self.state).thinking_level = level;
         self.stream_options.reasoning = level;
-    }
-
-    pub fn set_before_tool_call(
-        &mut self,
-        hook: Option<BeforeToolCallHook>,
-    ) {
-        self.before_tool_call = hook;
-    }
-
-    pub fn set_after_tool_call(
-        &mut self,
-        hook: Option<AfterToolCallHook>,
-    ) {
-        self.after_tool_call = hook;
-    }
-
-    pub fn set_dynamic_tools(&mut self, dt: Option<DynamicToolsList>) {
-        self.dynamic_tools = dt;
-    }
-
-    pub fn set_max_turns(&mut self, max_turns: Option<usize>) {
-        self.max_turns = max_turns;
-    }
-
-    pub fn set_prepare_request(&mut self, hook: Option<PrepareRequestHook>) {
-        self.prepare_request = hook;
-    }
-
-    pub fn set_prepare_next_turn(&mut self, hook: Option<PrepareNextTurnHook>) {
-        self.prepare_next_turn = hook;
-    }
-
-    pub fn set_transform_context(&mut self, hook: Option<TransformContextHook>) {
-        self.transform_context = hook;
-    }
-
-    pub fn set_finish_turn(&mut self, hook: Option<FinishTurnHook>) {
-        self.finish_turn = hook;
     }
 
     pub fn state(&self) -> AgentState {
@@ -334,10 +249,6 @@ impl Agent {
         self.run_turn(messages).await
     }
 
-    pub async fn continue_turn(&mut self) -> Vec<Message> {
-        self.run_turn(Vec::new()).await
-    }
-
     async fn run_turn(&mut self, messages: Vec<Message>) -> Vec<Message> {
         self.cancel.reset_if_cancelled();
 
@@ -385,18 +296,18 @@ impl Agent {
             stream_options: self.stream_options.clone(),
             system_prompt: self.system_prompt.clone(),
             tools: self.tools.clone(),
-            dynamic_tools: self.dynamic_tools.clone(),
+            dynamic_tools: None,
             max_turns: self.max_turns,
             steering_queue: self.steering_queue.clone(),
             follow_up_queue: self.follow_up_queue.clone(),
             steering_mode: self.steering_mode,
             follow_up_mode: self.follow_up_mode,
             before_tool_call: self.before_tool_call.clone(),
-            after_tool_call: self.after_tool_call.clone(),
+            after_tool_call: None,
             prepare_request: self.prepare_request.clone(),
-            prepare_next_turn: self.prepare_next_turn.clone(),
+            prepare_next_turn: None,
             transform_context: self.transform_context.clone(),
-            finish_turn: self.finish_turn.clone(),
+            finish_turn: None,
             cancel: self.cancel.current(),
         }
     }

@@ -3,11 +3,10 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-pub const PARSE_ERROR: i64 = -32700;
-pub const INVALID_REQUEST: i64 = -32600;
+#[cfg(test)]
 pub const METHOD_NOT_FOUND: i64 = -32601;
+#[cfg(test)]
 pub const INVALID_PARAMS: i64 = -32602;
-pub const INTERNAL_ERROR: i64 = -32603;
 
 static NEXT_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
 

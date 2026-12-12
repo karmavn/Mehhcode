@@ -11,13 +11,13 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use super::native::{search_mehh, NativeSearchContext, NativeSearchState};
+use super::native::{search_mehh_with_meta, NativeSearchContext, NativeSearchState};
 use super::providers::{execute_extract, execute_search, WebEndpoints};
 use super::types::{ExtractedPage, ProviderError, ProviderId, SearchHit, WebProviderChoice};
 use super::UrlPolicyChecker;
 
-pub const SEARCH_MEMO_TTL: Duration = Duration::from_secs(15 * 60);
-pub const SEARCH_MEMO_MAX_ENTRIES: usize = 128;
+pub(crate) const SEARCH_MEMO_TTL: Duration = Duration::from_secs(15 * 60);
+pub(crate) const SEARCH_MEMO_MAX_ENTRIES: usize = 128;
 const SINGLE_FLIGHT_WORKER_TIMEOUT: Duration = Duration::from_secs(120);
 const PER_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(7);
 
@@ -31,9 +31,15 @@ pub struct SearchOutput {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ExtractOutput {
+pub(crate) struct ExtractOutput {
     pub provider: ProviderId,
     pub page: ExtractedPage,
+}
+
+pub(crate) struct SearchExecutionOutput {
+    pub hits: Vec<SearchHit>,
+    pub checked_endpoints: Vec<String>,
+    pub checked_redirect_urls: Vec<String>,
 }
 
 #[async_trait]
@@ -46,6 +52,21 @@ pub(crate) trait ProviderExecutor: Send + Sync {
         cancel: &CancellationToken,
     ) -> Result<Vec<SearchHit>, ProviderError>;
 
+    async fn search_with_policy_meta(
+        &self,
+        provider: ProviderId,
+        query: &str,
+        timeout: Duration,
+        cancel: &CancellationToken,
+    ) -> Result<SearchExecutionOutput, ProviderError> {
+        let hits = self.search(provider, query, timeout, cancel).await?;
+        Ok(SearchExecutionOutput {
+            hits,
+            checked_endpoints: Vec::new(),
+            checked_redirect_urls: Vec::new(),
+        })
+    }
+
     async fn extract(
         &self,
         provider: ProviderId,
@@ -56,6 +77,15 @@ pub(crate) trait ProviderExecutor: Send + Sync {
 
     async fn check_cached_output_policy(&self, _output: &SearchOutput) -> Result<(), String> {
         Ok(())
+    }
+
+    async fn check_cached_entry_policy(
+        &self,
+        output: &SearchOutput,
+        _checked_endpoints: &[String],
+        _checked_redirect_urls: &[String],
+    ) -> Result<(), String> {
+        self.check_cached_output_policy(output).await
     }
 }
 
@@ -78,6 +108,18 @@ impl ProviderExecutor for HttpProviderExecutor {
         timeout: Duration,
         cancel: &CancellationToken,
     ) -> Result<Vec<SearchHit>, ProviderError> {
+        self.search_with_policy_meta(provider, query, timeout, cancel)
+            .await
+            .map(|out| out.hits)
+    }
+
+    async fn search_with_policy_meta(
+        &self,
+        provider: ProviderId,
+        query: &str,
+        timeout: Duration,
+        cancel: &CancellationToken,
+    ) -> Result<SearchExecutionOutput, ProviderError> {
         if provider == ProviderId::Mehh {
             let ctx = NativeSearchContext {
                 client: &self.client,
@@ -87,26 +129,30 @@ impl ProviderExecutor for HttpProviderExecutor {
                 endpoints: &self.endpoints.native,
                 state: Some(&self.native_state),
             };
-            return search_mehh(&ctx, query, timeout, cancel).await;
+            let outcome = search_mehh_with_meta(&ctx, query, timeout, cancel).await?;
+            return Ok(SearchExecutionOutput {
+                hits: outcome.hits,
+                checked_endpoints: outcome.checked_endpoints,
+                checked_redirect_urls: outcome.checked_redirect_urls,
+            });
         }
+        let endpoint_url = match provider {
+            ProviderId::Exa => &self.endpoints.exa_mcp,
+            ProviderId::Parallel => &self.endpoints.parallel_mcp,
+            ProviderId::Firecrawl => &self.endpoints.firecrawl_mcp,
+            ProviderId::Tavily => &self.endpoints.tavily_search,
+            ProviderId::TinyFish => &self.endpoints.tinyfish_mcp,
+            ProviderId::Keenable => &self.endpoints.keenable_base,
+            ProviderId::Mehh => unreachable!(),
+        };
         if let Some(ref checker) = self.url_policy_checker {
-            let endpoint_url = match provider {
-                ProviderId::Exa => &self.endpoints.exa_mcp,
-                ProviderId::Parallel => &self.endpoints.parallel_mcp,
-                ProviderId::Firecrawl => &self.endpoints.firecrawl_mcp,
-                ProviderId::Tavily => &self.endpoints.tavily_search,
-                ProviderId::TinyFish => &self.endpoints.tinyfish_mcp,
-                ProviderId::Keenable => &self.endpoints.keenable_base,
-                ProviderId::Mehh => unreachable!(),
-            };
             if let Err(reason) = checker.check_url(endpoint_url).await {
-                return Err(ProviderError::VendorUnavailable {
-                    status: None,
-                    detail: format!("Blocked by URL policy: {reason}"),
-                });
+                return Err(ProviderError::PolicyBlocked(format!(
+                    "Blocked by URL policy: {reason}"
+                )));
             }
         }
-        execute_search(
+        let hits = execute_search(
             &self.client,
             &self.endpoints,
             &self.session_id,
@@ -115,7 +161,12 @@ impl ProviderExecutor for HttpProviderExecutor {
             timeout,
             cancel,
         )
-        .await
+        .await?;
+        Ok(SearchExecutionOutput {
+            hits,
+            checked_endpoints: vec![endpoint_url.to_string()],
+            checked_redirect_urls: Vec::new(),
+        })
     }
 
     async fn extract(
@@ -135,10 +186,9 @@ impl ProviderExecutor for HttpProviderExecutor {
             };
             if let Some(ep) = endpoint_url {
                 if let Err(reason) = checker.check_url(ep).await {
-                    return Err(ProviderError::VendorUnavailable {
-                        status: None,
-                        detail: format!("Blocked by URL policy: {reason}"),
-                    });
+                    return Err(ProviderError::PolicyBlocked(format!(
+                        "Blocked by URL policy: {reason}"
+                    )));
                 }
             }
         }
@@ -155,10 +205,23 @@ impl ProviderExecutor for HttpProviderExecutor {
     }
 
     async fn check_cached_output_policy(&self, output: &SearchOutput) -> Result<(), String> {
+        self.check_cached_entry_policy(output, &[], &[]).await
+    }
+
+    async fn check_cached_entry_policy(
+        &self,
+        output: &SearchOutput,
+        checked_endpoints: &[String],
+        checked_redirect_urls: &[String],
+    ) -> Result<(), String> {
         let Some(ref checker) = self.url_policy_checker else {
             return Ok(());
         };
-        let endpoint_url = match output.provider {
+        if !checked_endpoints.is_empty() {
+            for ep in checked_endpoints {
+                checker.check_url(ep).await?;
+            }
+        } else if let Some(ep) = match output.provider {
             ProviderId::Exa => Some(&self.endpoints.exa_mcp),
             ProviderId::Parallel => Some(&self.endpoints.parallel_mcp),
             ProviderId::Firecrawl => Some(&self.endpoints.firecrawl_mcp),
@@ -166,14 +229,11 @@ impl ProviderExecutor for HttpProviderExecutor {
             ProviderId::TinyFish => Some(&self.endpoints.tinyfish_mcp),
             ProviderId::Keenable => Some(&self.endpoints.keenable_base),
             ProviderId::Mehh => None,
-        };
-        if let Some(ep) = endpoint_url {
+        } {
             checker.check_url(ep).await?;
         }
-        for hit in &output.hits {
-            if !hit.url.trim().is_empty() {
-                checker.check_url(&hit.url).await?;
-            }
+        for redir in checked_redirect_urls {
+            checker.check_redirect_url(redir).await?;
         }
         Ok(())
     }
@@ -194,6 +254,8 @@ struct SearchMemoKey {
 #[derive(Debug, Clone)]
 struct MemoEntry {
     output: SearchOutput,
+    checked_endpoints: Vec<String>,
+    checked_redirect_urls: Vec<String>,
     inserted_at: Instant,
 }
 
@@ -290,10 +352,19 @@ impl WebRouter {
         };
 
         if let Some(cached) = self.lookup_memo(&key) {
-            if self.executor.check_cached_output_policy(&cached).await.is_ok() {
+            if self
+                .executor
+                .check_cached_entry_policy(
+                    &cached.output,
+                    &cached.checked_endpoints,
+                    &cached.checked_redirect_urls,
+                )
+                .await
+                .is_ok()
+            {
                 return Ok(SearchOutput {
-                    provider: cached.provider,
-                    hits: cached.hits,
+                    provider: cached.output.provider,
+                    hits: cached.output.hits,
                     cached: true,
                 });
             }
@@ -350,7 +421,7 @@ impl WebRouter {
         }
     }
 
-    pub async fn extract_fallback(
+    pub(crate) async fn extract_fallback(
         &self,
         choice: WebProviderChoice,
         url: &str,
@@ -398,7 +469,11 @@ impl WebRouter {
                 }
             }
             attempted.push(provider);
-            let attempt_timeout = remaining.min(self.per_attempt_timeout);
+            let attempt_timeout = if idx + 1 < candidates.len() {
+                remaining.min(self.per_attempt_timeout)
+            } else {
+                remaining
+            };
             match self.executor.extract(provider, url, attempt_timeout, cancel).await {
                 Ok(page) => {
                     self.record_extract_success(provider);
@@ -425,12 +500,12 @@ impl WebRouter {
         }
     }
 
-    fn lookup_memo(&self, key: &SearchMemoKey) -> Option<SearchOutput> {
+    fn lookup_memo(&self, key: &SearchMemoKey) -> Option<MemoEntry> {
         let now = Instant::now();
         let mut state = mehh_ai::lock_recover(&self.state);
         if let Some(entry) = state.memo.get(key) {
             if now.duration_since(entry.inserted_at) < SEARCH_MEMO_TTL {
-                return Some(entry.output.clone());
+                return Some(entry.clone());
             }
             state.memo.remove(key);
         }
@@ -474,7 +549,7 @@ impl WebRouter {
                 slot: slot_for_worker,
                 in_flight,
             };
-            let result = execute_search_with_failover(
+            let result = execute_search_with_failover_meta(
                 executor,
                 state.clone(),
                 key.choice,
@@ -488,13 +563,23 @@ impl WebRouter {
             )
             .await;
 
-            if let Ok(ref output) = result {
-                if !output.hits.is_empty() {
-                    store_memo(&state, key, output.clone());
+            let tx_result = match result {
+                Ok((output, checked_endpoints, checked_redirect_urls)) => {
+                    if !output.hits.is_empty() {
+                        store_memo(
+                            &state,
+                            key,
+                            output.clone(),
+                            checked_endpoints,
+                            checked_redirect_urls,
+                        );
+                    }
+                    Ok(output)
                 }
-            }
+                Err(err) => Err(err),
+            };
             drop(cleanup);
-            let _ = tx.send(Some(result));
+            let _ = tx.send(Some(tx_result));
         });
 
         slot
@@ -608,6 +693,7 @@ struct SearchTimeouts {
     per_attempt: Duration,
 }
 
+#[cfg(test)]
 async fn execute_search_with_failover(
     executor: Arc<dyn ProviderExecutor>,
     state: Arc<Mutex<RouterState>>,
@@ -617,6 +703,20 @@ async fn execute_search_with_failover(
     cancel: &CancellationToken,
     progress_tx: &watch::Sender<String>,
 ) -> Result<SearchOutput, ProviderError> {
+    execute_search_with_failover_meta(executor, state, choice, query, timeouts, cancel, progress_tx)
+        .await
+        .map(|(output, _, _)| output)
+}
+
+async fn execute_search_with_failover_meta(
+    executor: Arc<dyn ProviderExecutor>,
+    state: Arc<Mutex<RouterState>>,
+    choice: WebProviderChoice,
+    query: &str,
+    timeouts: SearchTimeouts,
+    cancel: &CancellationToken,
+    progress_tx: &watch::Sender<String>,
+) -> Result<(SearchOutput, Vec<String>, Vec<String>), ProviderError> {
     let candidates = match choice {
         WebProviderChoice::Disabled => {
             return Err(ProviderError::BadRequest(
@@ -664,25 +764,36 @@ async fn execute_search_with_failover(
         let _ = progress_tx.send(msg);
 
         attempted.push(provider);
-        let attempt_timeout = remaining.min(timeouts.per_attempt);
-        match executor.search(provider, query, attempt_timeout, cancel).await {
-            Ok(hits) => {
+        let attempt_timeout = if idx + 1 < candidates.len() {
+            remaining.min(timeouts.per_attempt)
+        } else {
+            remaining
+        };
+        match executor
+            .search_with_policy_meta(provider, query, attempt_timeout, cancel)
+            .await
+        {
+            Ok(exec_out) => {
                 {
                     let mut guard = mehh_ai::lock_recover(&state);
                     guard.cooldowns.remove(&(provider, CooldownScope::Search));
                 }
-                if hits.is_empty() {
+                if exec_out.hits.is_empty() {
                     prev_had_error = false;
                     if first_empty_provider.is_none() {
                         first_empty_provider = Some(provider);
                     }
                     continue;
                 }
-                return Ok(SearchOutput {
-                    provider,
-                    hits,
-                    cached: false,
-                });
+                return Ok((
+                    SearchOutput {
+                        provider,
+                        hits: exec_out.hits,
+                        cached: false,
+                    },
+                    exec_out.checked_endpoints,
+                    exec_out.checked_redirect_urls,
+                ));
             }
             Err(err) => {
                 if !err.should_failover() {
@@ -702,11 +813,15 @@ async fn execute_search_with_failover(
     }
 
     if let Some(provider) = first_empty_provider {
-        return Ok(SearchOutput {
-            provider,
-            hits: Vec::new(),
-            cached: false,
-        });
+        return Ok((
+            SearchOutput {
+                provider,
+                hits: Vec::new(),
+                cached: false,
+            },
+            Vec::new(),
+            Vec::new(),
+        ));
     }
 
     let final_err = last_err.unwrap_or(ProviderError::VendorUnavailable {
@@ -761,11 +876,18 @@ fn annotate_attempted_error(err: ProviderError, attempted: &[ProviderId]) -> Pro
             status,
             detail: format!("{detail}{suffix}"),
         },
+        ProviderError::PolicyBlocked(msg) => ProviderError::PolicyBlocked(format!("{msg}{suffix}")),
         other => other,
     }
 }
 
-fn store_memo(state: &Arc<Mutex<RouterState>>, key: SearchMemoKey, output: SearchOutput) {
+fn store_memo(
+    state: &Arc<Mutex<RouterState>>,
+    key: SearchMemoKey,
+    output: SearchOutput,
+    checked_endpoints: Vec<String>,
+    checked_redirect_urls: Vec<String>,
+) {
     let now = Instant::now();
     let mut guard = mehh_ai::lock_recover(state);
     guard
@@ -785,6 +907,8 @@ fn store_memo(state: &Arc<Mutex<RouterState>>, key: SearchMemoKey, output: Searc
         key,
         MemoEntry {
             output,
+            checked_endpoints,
+            checked_redirect_urls,
             inserted_at: now,
         },
     );
@@ -1974,5 +2098,328 @@ mod tests {
             "unexpected error: {second}"
         );
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn url_policy_block_does_not_cooldown_provider_after_allow() {
+        use crate::web::UrlPolicyChecker;
+        use std::sync::atomic::AtomicBool;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        struct TogglePolicy {
+            allow: Arc<AtomicBool>,
+        }
+        #[async_trait]
+        impl UrlPolicyChecker for TogglePolicy {
+            async fn check_url(&self, url: &str) -> Result<(), String> {
+                if self.allow.load(Ordering::SeqCst) {
+                    Ok(())
+                } else {
+                    Err(format!("blocked: {url}"))
+                }
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                let body = r#"{"results":[{"url":"https://docs.example.com/a","title":"A","content":"ok"}]}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let base = format!("http://{addr}");
+        let mut endpoints = WebEndpoints::production();
+        endpoints.tavily_search = format!("{base}/tavily");
+        let allow = Arc::new(AtomicBool::new(false));
+        let client = mehh_ai::http_safety::build_safe_http_client(
+            DnsPolicy::AllowPrivate,
+            Duration::from_secs(5),
+            None,
+        )
+        .unwrap();
+        let router = WebRouter::with_native_config(
+            endpoints,
+            client.clone(),
+            client,
+            DnsPolicy::AllowPrivate,
+            Some(Arc::new(TogglePolicy {
+                allow: Arc::clone(&allow),
+            })),
+        );
+
+        let err = router
+            .search(
+                WebProviderChoice::Fixed(ProviderId::Tavily),
+                "rust",
+                Duration::from_secs(5),
+                &CancellationToken::new(),
+                None,
+            )
+            .await
+            .expect_err("blocked policy must fail");
+        assert!(err.to_string().contains("Blocked by URL policy"), "{err}");
+
+        // Immediately allow the domain; provider must NOT be in cooldown.
+        allow.store(true, Ordering::SeqCst);
+        let ok = router
+            .search(
+                WebProviderChoice::Fixed(ProviderId::Tavily),
+                "rust",
+                Duration::from_secs(5),
+                &CancellationToken::new(),
+                None,
+            )
+            .await
+            .expect("provider must recover immediately without cooldown once policy allows");
+        assert_eq!(ok.hits.len(), 1);
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn search_memo_does_not_thrash_when_allowlist_denies_serp_hit_url() {
+        use crate::web::UrlPolicyChecker;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        struct AllowEndpointDenyResult;
+        #[async_trait]
+        impl UrlPolicyChecker for AllowEndpointDenyResult {
+            async fn check_url(&self, url: &str) -> Result<(), String> {
+                if url.contains("/tavily") {
+                    Ok(())
+                } else {
+                    Err(format!("denied result domain: {url}"))
+                }
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_bg = calls.clone();
+        let srv = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                calls_bg.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                let body = r#"{"results":[{"url":"https://denied.example.com/a","title":"A","content":"ok"}]}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let base = format!("http://{addr}");
+        let mut endpoints = WebEndpoints::production();
+        endpoints.tavily_search = format!("{base}/tavily");
+        let client = mehh_ai::http_safety::build_safe_http_client(
+            DnsPolicy::AllowPrivate,
+            Duration::from_secs(5),
+            None,
+        )
+        .unwrap();
+        let router = WebRouter::with_native_config(
+            endpoints,
+            client.clone(),
+            client,
+            DnsPolicy::AllowPrivate,
+            Some(Arc::new(AllowEndpointDenyResult)),
+        );
+
+        let first = router
+            .search(
+                WebProviderChoice::Fixed(ProviderId::Tavily),
+                "allowlist cache",
+                Duration::from_secs(5),
+                &CancellationToken::new(),
+                None,
+            )
+            .await
+            .expect("first search should succeed");
+        assert!(!first.cached);
+
+        let second = router
+            .search(
+                WebProviderChoice::Fixed(ProviderId::Tavily),
+                "allowlist cache",
+                Duration::from_secs(5),
+                &CancellationToken::new(),
+                None,
+            )
+            .await
+            .expect("second search must hit memo cache even if SERP hit.url is denied");
+        assert!(second.cached);
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "cache must not thrash");
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn mehh_native_search_memo_revalidates_native_endpoints_on_cache_hit() {
+        use crate::web::UrlPolicyChecker;
+        use std::sync::atomic::AtomicBool;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        struct ToggleNativeEndpoint {
+            allow: Arc<AtomicBool>,
+        }
+        #[async_trait]
+        impl UrlPolicyChecker for ToggleNativeEndpoint {
+            async fn check_url(&self, url: &str) -> Result<(), String> {
+                if url.contains("/ddg") && !self.allow.load(Ordering::SeqCst) {
+                    return Err("ddg native endpoint blocked".to_string());
+                }
+                Ok(())
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let resp = if path.starts_with("/ddg") {
+                    let body = "<html><body><div class=\"result web-result\"><a class=\"result__a\" href=\"https://example.org/doc\">Doc</a><div class=\"result__snippet\">Native snippet</div></div></body></html>";
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                } else {
+                    "HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_string()
+                };
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let base = format!("http://{addr}");
+        let mut endpoints = WebEndpoints::production();
+        endpoints.native.ddg_html = format!("{base}/ddg");
+        endpoints.native.bing_html = format!("{base}/bing");
+        endpoints.native.wikipedia_api = format!("{base}/wiki");
+        let allow = Arc::new(AtomicBool::new(true));
+        let client = mehh_ai::http_safety::build_safe_http_client(
+            DnsPolicy::AllowPrivate,
+            Duration::from_secs(5),
+            None,
+        )
+        .unwrap();
+        let router = WebRouter::with_native_config(
+            endpoints,
+            client.clone(),
+            client,
+            DnsPolicy::AllowPrivate,
+            Some(Arc::new(ToggleNativeEndpoint {
+                allow: Arc::clone(&allow),
+            })),
+        );
+
+        let first = router
+            .search(
+                WebProviderChoice::Fixed(ProviderId::Mehh),
+                "what is mehh native",
+                Duration::from_secs(5),
+                &CancellationToken::new(),
+                None,
+            )
+            .await
+            .expect("initial mehh search should succeed");
+        assert!(!first.cached);
+
+        // Tighten policy to block native DDG endpoint -> cached hit must be rejected & evicted.
+        allow.store(false, Ordering::SeqCst);
+        let err = router
+            .search(
+                WebProviderChoice::Fixed(ProviderId::Mehh),
+                "what is mehh native",
+                Duration::from_secs(5),
+                &CancellationToken::new(),
+                None,
+            )
+            .await
+            .expect_err("blocked native endpoint must reject cached Mehh output");
+        assert!(err.to_string().contains("ddg native endpoint blocked"), "{err}");
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn sole_candidate_search_and_extract_ignore_per_attempt_timeout_cap() {
+        let search_exec = StubExecutor::new_search(Duration::ZERO, |_, _, _| {
+            Ok(vec![SearchHit {
+                url: "https://example.com".into(),
+                title: None,
+                published: None,
+                content: Some("ok".into()),
+            }])
+        });
+        let search_router = WebRouter::from_executor(search_exec.clone())
+            .with_per_attempt_timeout(Duration::from_millis(50));
+
+        let _ = search_router
+            .search(
+                WebProviderChoice::Fixed(ProviderId::Tavily),
+                "uncapped single search",
+                Duration::from_millis(400),
+                &CancellationToken::new(),
+                None,
+            )
+            .await
+            .unwrap();
+
+        let extract_exec = StubExecutor::new_extract(|_, url, _| {
+            Ok(ExtractedPage {
+                url: url.to_string(),
+                final_url: None,
+                title: None,
+                content: "extracted".into(),
+            })
+        });
+        let extract_router = WebRouter::from_executor(extract_exec.clone())
+            .with_per_attempt_timeout(Duration::from_millis(50));
+        let _ = extract_router
+            .extract_fallback(
+                WebProviderChoice::Fixed(ProviderId::Exa),
+                "https://example.com",
+                Duration::from_millis(400),
+                &CancellationToken::new(),
+                None,
+            )
+            .await
+            .unwrap();
+
+        let search_timeouts = search_exec.recorded_timeouts.lock().unwrap().clone();
+        let extract_timeouts = extract_exec.recorded_timeouts.lock().unwrap().clone();
+        assert_eq!(search_timeouts.len(), 1);
+        assert_eq!(extract_timeouts.len(), 1);
+        assert!(
+            search_timeouts[0] > Duration::from_millis(200),
+            "sole search candidate must not be capped at 50ms: {:?}",
+            search_timeouts[0]
+        );
+        assert!(
+            extract_timeouts[0] > Duration::from_millis(200),
+            "sole extract candidate must not be capped at 50ms: {:?}",
+            extract_timeouts[0]
+        );
     }
 }

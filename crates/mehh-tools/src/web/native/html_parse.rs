@@ -5,9 +5,8 @@ use std::borrow::Cow;
 use base64::Engine as _;
 use reqwest::Url;
 
-use crate::web::html_markdown::{
-    contains_ascii_ci, decode_entities, find_attr_decoded, scan_html, HtmlSink,
-};
+use crate::core::text::contains_ascii_ci;
+use crate::web::html_markdown::{decode_entities, find_attr_decoded, scan_html, HtmlSink};
 use crate::web::native::rank::{RawHit, SourceId};
 
 /// Checks common CAPTCHA or bot-wall signatures in HTML search responses.
@@ -35,16 +34,10 @@ fn host_matches_domain(host: &str, domain: &str) -> bool {
     host.as_bytes()[split_at - 1] == b'.' && host[split_at..].eq_ignore_ascii_case(domain)
 }
 
-/// Unwraps DuckDuckGo `/l/?uddg=...` redirect URLs and skips DDG ad links.
+/// Unwraps DuckDuckGo `/l/?uddg=...` redirect URLs and skips DDG ad/internal links.
 pub(crate) fn unwrap_ddg_url(raw_href: &str) -> Option<String> {
     let trimmed = raw_href.trim();
     if trimmed.is_empty() || trimmed.starts_with('#') {
-        return None;
-    }
-    let trimmed_bytes = trimmed.as_bytes();
-    if contains_ascii_ci(trimmed_bytes, b"duckduckgo.com/y.js")
-        || contains_ascii_ci(trimmed_bytes, b"ad_provider=")
-    {
         return None;
     }
 
@@ -57,18 +50,29 @@ pub(crate) fn unwrap_ddg_url(raw_href: &str) -> Option<String> {
     };
 
     let url = Url::parse(&normalized).ok()?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return None;
+    }
+    if url
+        .query_pairs()
+        .any(|(k, _)| k.eq_ignore_ascii_case("ad_provider"))
+    {
+        return None;
+    }
     let host = url.host_str().unwrap_or("");
-    if host_matches_domain(host, "duckduckgo.com") && url.path().starts_with("/l/") {
-        for (k, v) in url.query_pairs() {
-            if k == "uddg" {
-                let target = Url::parse(v.trim()).ok()?;
-                return matches!(target.scheme(), "http" | "https").then(|| target.into());
+    if host_matches_domain(host, "duckduckgo.com") {
+        if url.path().starts_with("/l/") {
+            for (k, v) in url.query_pairs() {
+                if k == "uddg" {
+                    let target = Url::parse(v.trim()).ok()?;
+                    return matches!(target.scheme(), "http" | "https").then(|| target.into());
+                }
             }
         }
         return None;
     }
 
-    matches!(url.scheme(), "http" | "https").then(|| url.into())
+    Some(url.into())
 }
 
 /// Unwraps Bing `/ck/a?...&u=a1<base64url>` redirect URLs and drops Bing ad/internal links.
@@ -86,11 +90,11 @@ pub(crate) fn unwrap_bing_url(raw_href: &str) -> Option<String> {
     };
 
     let url = Url::parse(&normalized).ok()?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return None;
+    }
     let host = url.host_str().unwrap_or("");
     if host_matches_domain(host, "bing.com") {
-        if url.path().starts_with("/aclick") {
-            return None;
-        }
         if url.path().starts_with("/ck/a") {
             for (k, v) in url.query_pairs() {
                 if k == "u" {
@@ -103,11 +107,11 @@ pub(crate) fn unwrap_bing_url(raw_href: &str) -> Option<String> {
                     return matches!(target.scheme(), "http" | "https").then(|| target.into());
                 }
             }
-            return None;
         }
+        return None;
     }
 
-    matches!(url.scheme(), "http" | "https").then(|| url.into())
+    Some(url.into())
 }
 
 fn has_class_token(class_attr: &str, token: &str) -> bool {
@@ -182,6 +186,9 @@ impl DdgParser {
 
 impl HtmlSink for DdgParser {
     fn on_start_tag(&mut self, name: &str, raw_attrs: &str, self_closing: bool) {
+        if self.in_result && self.in_snippet && name == "br" {
+            self.current_snippet.push(' ');
+        }
         if self_closing {
             return;
         }
@@ -215,7 +222,10 @@ impl HtmlSink for DdgParser {
                     self.title_anchor_depth = 1;
                     return;
                 }
-                if has_class_token(&cls, "result__snippet") && self.current_snippet.is_empty() {
+                if !self.in_snippet
+                    && has_class_token(&cls, "result__snippet")
+                    && self.current_snippet.is_empty()
+                {
                     self.in_snippet = true;
                     self.snippet_tag_depth = 1;
                     return;
@@ -226,13 +236,8 @@ impl HtmlSink for DdgParser {
         if self.in_title && name == "a" {
             self.title_anchor_depth += 1;
         }
-        if self.in_snippet {
-            if name == "br" {
-                self.current_snippet.push(' ');
-            }
-            if !is_html_void_tag(name) {
-                self.snippet_tag_depth += 1;
-            }
+        if self.in_snippet && !is_html_void_tag(name) {
+            self.snippet_tag_depth += 1;
         }
     }
 
@@ -246,7 +251,7 @@ impl HtmlSink for DdgParser {
                 self.in_title = false;
             }
         }
-        if self.in_snippet {
+        if self.in_snippet && !is_html_void_tag(name) {
             self.snippet_tag_depth = self.snippet_tag_depth.saturating_sub(1);
             if self.snippet_tag_depth == 0 {
                 self.in_snippet = false;
@@ -352,8 +357,47 @@ impl BingParser {
     }
 }
 
+fn closes_html_p(name: &str) -> bool {
+    matches!(
+        name,
+        "address"
+            | "article"
+            | "aside"
+            | "blockquote"
+            | "details"
+            | "div"
+            | "dl"
+            | "fieldset"
+            | "figcaption"
+            | "figure"
+            | "footer"
+            | "form"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "header"
+            | "hgroup"
+            | "hr"
+            | "main"
+            | "menu"
+            | "nav"
+            | "ol"
+            | "p"
+            | "pre"
+            | "section"
+            | "table"
+            | "ul"
+    )
+}
+
 impl HtmlSink for BingParser {
     fn on_start_tag(&mut self, name: &str, raw_attrs: &str, self_closing: bool) {
+        if self.in_result && self.in_snippet && name == "br" {
+            self.current_snippet.push(' ');
+        }
         if self_closing {
             return;
         }
@@ -375,6 +419,13 @@ impl HtmlSink for BingParser {
 
         if !self.in_result {
             return;
+        }
+
+        if self.in_snippet && closes_html_p(name) {
+            self.in_snippet = false;
+            if !self.current_snippet.trim().is_empty() {
+                self.snippet_done = true;
+            }
         }
 
         match name {
@@ -563,5 +614,46 @@ mod tests {
         let hits = parse_ddg_html(html);
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].snippet.as_deref(), Some("First line secondline"));
+    }
+
+    #[test]
+    fn test_unwrap_drops_relative_ddg_and_bing_internal_links_and_fixes_snippet_html_edges() {
+        // 1. Relative DDG ad/pagination links & Bing internal search/images links are dropped
+        assert!(unwrap_ddg_url("/y.js?ad_domain=foo").is_none());
+        assert!(unwrap_ddg_url("/html/?q=next+page").is_none());
+        assert!(unwrap_ddg_url("https://html.duckduckgo.com/html/?q=test").is_none());
+        assert!(unwrap_bing_url("/search?q=foo").is_none());
+        assert!(unwrap_bing_url("https://www.bing.com/images/search?q=foo").is_none());
+        assert!(unwrap_bing_url("https://www.bing.com/maps?q=foo").is_none());
+
+        // 2. DDG handles <br/> self-closing spacing, stray </br> void end tag, and nested result__snippet
+        let ddg_html = r##"<html><body>
+          <div class="result web-result">
+            <h2><a class="result__a" href="https://example.org/ddg-edge">DDG Edge</a></h2>
+            <div class="result__snippet"><span class="result__snippet">Alpha<br/>beta</br> gamma</span></div>
+          </div>
+        </body></html>"##;
+        let ddg_hits = parse_ddg_html(ddg_html);
+        assert_eq!(ddg_hits.len(), 1);
+        assert_eq!(
+            ddg_hits[0].snippet.as_deref(),
+            Some("Alpha beta gamma")
+        );
+
+        // 3. Bing handles <br/> inside <p> and HTML5 implicit </p> closure before <div> / <p>
+        let bing_html = r#"<ol>
+          <li class="b_algo">
+            <h2><a href="https://example.org/bing-edge">Bing Edge</a></h2>
+            <div class="b_caption"><p>Line one<br/>line two<div>Sitelink footer</div></div>
+          </li>
+          <li class="b_algo">
+            <h2><a href="https://example.org/bing-two-p">Bing Two P</a></h2>
+            <p>First paragraph<p>Second paragraph
+          </li>
+        </ol>"#;
+        let bing_hits = parse_bing_html(bing_html);
+        assert_eq!(bing_hits.len(), 2);
+        assert_eq!(bing_hits[0].snippet.as_deref(), Some("Line one line two"));
+        assert_eq!(bing_hits[1].snippet.as_deref(), Some("First paragraph"));
     }
 }

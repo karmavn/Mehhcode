@@ -159,6 +159,9 @@ pub struct CliArgs {
 
     #[arg(long = "sandbox-strict")]
     pub sandbox_strict: bool,
+
+    #[arg(long = "sandbox-backend", value_name = "BACKEND")]
+    pub sandbox_backend: Option<String>,
 }
 
 fn validate_session_id(id: &str) -> anyhow::Result<()> {
@@ -216,6 +219,25 @@ impl CliArgs {
         } else {
             None
         };
+        let parsed_backend = if let Some(ref backend) = self.sandbox_backend {
+            Some(
+                backend
+                    .parse::<mehh_coding_agent::SandboxBackendPreference>()
+                    .map_err(|e| anyhow::anyhow!("Invalid --sandbox-backend: {e}"))?,
+            )
+        } else {
+            None
+        };
+        if parsed_backend == Some(mehh_coding_agent::SandboxBackendPreference::None)
+            && self.sandbox_strict
+        {
+            anyhow::bail!("Cannot combine --sandbox-backend none with --sandbox-strict");
+        }
+        if self.no_approve
+            && parsed_backend == Some(mehh_coding_agent::SandboxBackendPreference::None)
+        {
+            anyhow::bail!("Cannot combine --no-approve with --sandbox-backend none");
+        }
         for domain in &self.sandbox_allow_domain {
             mehh_coding_agent::normalize_domain_pattern(domain).map_err(|e| {
                 anyhow::anyhow!("Invalid --sandbox-allow-domain '{domain}': {e}")
@@ -292,15 +314,8 @@ impl CliArgs {
                 "--fork requires an existing session (-c/--continue, -r/--resume, or --session)"
             );
         }
-        if self.session_dir.is_some()
-            && (self.no_session
-                || self.session.is_some()
-                || self.continue_session
-                || self.resume.is_some())
-        {
-            anyhow::bail!(
-                "--session-dir cannot be combined with --no-session, --session, -c/--continue, or -r/--resume"
-            );
+        if self.session_dir.is_some() && (self.no_session || self.session.is_some()) {
+            anyhow::bail!("--session-dir cannot be combined with --no-session or --session");
         }
         if let Some(ref id) = self.session_id {
             if self.no_session
@@ -570,7 +585,14 @@ pub fn build_print_user_content(
     let mut prompt_text = processed.text;
     let mut blocks = processed.blocks;
 
-    let piped = piped.trim_start_matches('\u{feff}');
+    let mut piped = piped;
+    loop {
+        let next = mehh_ai::strip_utf8_bom(piped);
+        if next.len() == piped.len() {
+            break;
+        }
+        piped = next;
+    }
     if !piped.trim().is_empty() {
         if !prompt_text.trim().is_empty() {
             prompt_text.push_str("\n\n");
@@ -913,6 +935,8 @@ mod tests {
             &["mehh", "--approve", "--permission-mode", "auto"],
             &["mehh", "--permission-mode", "bogus"],
             &["mehh", "--no-approve", "--permission-mode", "auto"],
+            &["mehh", "--session-dir", "sessions", "--no-session"],
+            &["mehh", "--session-dir", "sessions", "--session", "s.jsonl"],
         ];
 
         for argv in invalid_cases {
@@ -926,6 +950,8 @@ mod tests {
         let valid_cases: &[&[&str]] = &[
             &["mehh", "--mode", "json", "-p", "explain code"],
             &["mehh", "--session-id", "abc-123", "--session-dir", "sessions"],
+            &["mehh", "-c", "--session-dir", "sessions"],
+            &["mehh", "-r", "abc-123", "--session-dir", "sessions"],
             &["mehh", "--mode", "rpc"],
         ];
         for argv in valid_cases {
@@ -1094,6 +1120,33 @@ mod tests {
 
         let bad_net = CliArgs::try_parse_from(["mehh", "--sandbox-net", "weird"]).unwrap();
         assert!(bad_net.validate().is_err());
+
+        let ok_backend =
+            CliArgs::try_parse_from(["mehh", "--sandbox-backend", "native"]).unwrap();
+        ok_backend.validate().unwrap();
+        assert_eq!(ok_backend.sandbox_backend.as_deref(), Some("native"));
+
+        let bad_backend =
+            CliArgs::try_parse_from(["mehh", "--sandbox-backend", "bogus"]).unwrap();
+        assert!(bad_backend.validate().is_err());
+
+        let strict_none_backend = CliArgs::try_parse_from([
+            "mehh",
+            "--sandbox-strict",
+            "--sandbox-backend",
+            "none",
+        ])
+        .unwrap();
+        assert!(strict_none_backend.validate().is_err());
+
+        let no_approve_none_backend = CliArgs::try_parse_from([
+            "mehh",
+            "--no-approve",
+            "--sandbox-backend",
+            "none",
+        ])
+        .unwrap();
+        assert!(no_approve_none_backend.validate().is_err());
 
         let conflict = CliArgs::try_parse_from([
             "mehh",

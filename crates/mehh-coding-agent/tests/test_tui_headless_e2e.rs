@@ -15,24 +15,30 @@ use mehh_tui::{Editor, MockTerminal, TuiRenderer, strip_ansi, visible_width};
 static TUI_SEQ: AtomicU64 = AtomicU64::new(0);
 static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-struct TempWorkspace(PathBuf);
+struct TempWorkspace {
+    root: PathBuf,
+    home: PathBuf,
+    ws: PathBuf,
+}
 
 impl TempWorkspace {
     fn new(prefix: &str) -> Self {
         let seq = TUI_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
+        let root = std::env::temp_dir().join(format!(
             "mehh_tui_e2e_{prefix}_{}_{}",
             std::process::id(),
             seq
         ));
-        fs::create_dir_all(&dir).expect("create temp tui dir");
-        Self(dir)
+        let home = root.join("home");
+        let ws = home.join("ws");
+        fs::create_dir_all(ws.join(".git")).expect("create temp tui workspace");
+        Self { root, home, ws }
     }
 }
 
 impl Drop for TempWorkspace {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        let _ = fs::remove_dir_all(&self.root);
     }
 }
 
@@ -46,13 +52,26 @@ impl IsolatedEnvGuard {
         let mut keys: Vec<String> = vec![
             "HOME".to_string(),
             "USERPROFILE".to_string(),
+            "HOMEDRIVE".to_string(),
+            "HOMEPATH".to_string(),
+            "XDG_CONFIG_HOME".to_string(),
+            "XDG_DATA_HOME".to_string(),
+            "XDG_STATE_HOME".to_string(),
+            "APPDATA".to_string(),
+            "LOCALAPPDATA".to_string(),
             "GOOGLE_API_KEY".to_string(),
             "AWS_BEARER_TOKEN_BEDROCK".to_string(),
             "API_KEY".to_string(),
         ];
         for spec in KNOWN_PROVIDERS {
-            keys.push(spec.env_var.to_string());
+            let trimmed = spec.env_var.trim();
+            if !trimmed.is_empty() && !keys.iter().any(|k| k == trimmed) {
+                keys.push(trimmed.to_string());
+            }
         }
+
+        let mut seen = std::collections::HashSet::with_capacity(keys.len());
+        keys.retain(|k| !k.is_empty() && seen.insert(k.clone()));
 
         let mut saved = Vec::with_capacity(keys.len());
         for key in keys {
@@ -71,7 +90,7 @@ impl IsolatedEnvGuard {
 
 impl Drop for IsolatedEnvGuard {
     fn drop(&mut self) {
-        for (key, val) in self.saved.drain(..) {
+        for (key, val) in self.saved.drain(..).rev() {
             unsafe {
                 match val {
                     Some(v) => std::env::set_var(&key, v),
@@ -92,6 +111,81 @@ fn new_test_session(dir: &PathBuf) -> AgentSession {
     )
 }
 
+fn has_unterminated_escape(line: &str) -> bool {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == 0x1b {
+            if i + 1 >= bytes.len() {
+                return true;
+            }
+            match bytes[i + 1] {
+                b'[' => {
+                    let mut j = i + 2;
+                    while j < bytes.len() && !(0x40..=0x7e).contains(&bytes[j]) {
+                        j += 1;
+                    }
+                    if j >= bytes.len() {
+                        return true;
+                    }
+                    i = j + 1;
+                    continue;
+                }
+                b']' => {
+                    let mut j = i + 2;
+                    let mut closed = false;
+                    while j < bytes.len() {
+                        if bytes[j] == 0x07 {
+                            closed = true;
+                            j += 1;
+                            break;
+                        }
+                        if bytes[j] == 0x1b && j + 1 < bytes.len() && bytes[j + 1] == b'\\' {
+                            closed = true;
+                            j += 2;
+                            break;
+                        }
+                        j += 1;
+                    }
+                    if !closed {
+                        return true;
+                    }
+                    i = j;
+                    continue;
+                }
+                b'P' | b'X' | b'^' | b'_' => {
+                    let mut j = i + 2;
+                    let mut closed = false;
+                    while j < bytes.len() {
+                        if bytes[j] == 0x07 {
+                            closed = true;
+                            j += 1;
+                            break;
+                        }
+                        if bytes[j] == 0x1b && j + 1 < bytes.len() && bytes[j + 1] == b'\\' {
+                            closed = true;
+                            j += 2;
+                            break;
+                        }
+                        j += 1;
+                    }
+                    if !closed {
+                        return true;
+                    }
+                    i = j;
+                    continue;
+                }
+                _ => {
+                    i += 2;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
 fn assert_frame_invariants(lines: &[String], width: usize, height: usize) {
     assert_eq!(
         lines.len(),
@@ -100,6 +194,19 @@ fn assert_frame_invariants(lines: &[String], width: usize, height: usize) {
         lines.len()
     );
     for (idx, line) in lines.iter().enumerate() {
+        assert!(
+            !line.contains('\r') && !line.contains('\n'),
+            "row {idx} contains embedded CR/LF: {line:?}"
+        );
+        assert!(
+            !has_unterminated_escape(line),
+            "row {idx} contains unterminated escape sequence: {line:?}"
+        );
+        let raw_w = visible_width(line);
+        assert!(
+            raw_w <= width,
+            "row {idx} ANSI visible_width exceeds viewport width {width} (got {raw_w}): {line:?}"
+        );
         let clean = strip_ansi(line);
         let w = visible_width(&clean);
         assert!(
@@ -133,8 +240,8 @@ fn render_to_mock(
 async fn tui_renders_startup_and_conversation_turn_within_bounds() {
     let _env_lock = ENV_LOCK.lock().await;
     let ws = TempWorkspace::new("startup_turn");
-    let _env = IsolatedEnvGuard::isolate(&ws.0.join("home"));
-    let session = new_test_session(&ws.0);
+    let _env = IsolatedEnvGuard::isolate(&ws.home);
+    let session = new_test_session(&ws.ws);
     let mut state = InteractiveState::new(Vec::new(), &Settings::default());
     let editor = Editor::new().with_prefix("> ");
     let mut renderer = TuiRenderer::new();
@@ -174,9 +281,9 @@ async fn tui_renders_startup_and_conversation_turn_within_bounds() {
 async fn tui_slash_commands_update_state_and_render_cleanly() {
     let _env_lock = ENV_LOCK.lock().await;
     let ws = TempWorkspace::new("slash_cmds");
-    let _env = IsolatedEnvGuard::isolate(&ws.0.join("home"));
+    let _env = IsolatedEnvGuard::isolate(&ws.home);
 
-    let mut session = new_test_session(&ws.0);
+    let mut session = new_test_session(&ws.ws);
     let mut state = InteractiveState::new(Vec::new(), &Settings::default());
     let editor = Editor::new().with_prefix("> ");
     let mut renderer = TuiRenderer::new();
@@ -210,7 +317,7 @@ async fn tui_slash_commands_update_state_and_render_cleanly() {
         settings_frame.contains("Settings"),
         "expected Settings modal in frame:\n{settings_frame}"
     );
-    state.selector = None;
+    state.close_modal();
 
     let mode_out = handle_slash_command("/mode", &mut session, &mut state, None, false).await;
     assert!(matches!(mode_out, SlashCommandOutcome::Handled));
@@ -223,7 +330,7 @@ async fn tui_slash_commands_update_state_and_render_cleanly() {
         mode_frame.contains("smart_approve") || mode_frame.contains("auto"),
         "expected mode picker options in frame:\n{mode_frame}"
     );
-    state.selector = None;
+    state.close_modal();
 
     // With isolated empty HOME and cleared provider env vars, /model must not leak host credentials.
     let model_out = handle_slash_command("/model", &mut session, &mut state, None, false).await;
@@ -246,7 +353,7 @@ async fn tui_slash_commands_update_state_and_render_cleanly() {
             && (model_frame.contains("Connect") || model_frame.contains("Anthropic")),
         "expected clean connect selector modal without host credentials on /model:\n{model_frame}"
     );
-    state.selector = None;
+    state.close_modal();
 
     let clear_outcome =
         handle_slash_command("/clear", &mut session, &mut state, None, false).await;
@@ -260,8 +367,8 @@ async fn tui_slash_commands_update_state_and_render_cleanly() {
 async fn tui_handles_resize_with_unicode_and_code_blocks() {
     let _env_lock = ENV_LOCK.lock().await;
     let ws = TempWorkspace::new("resize_unicode");
-    let _env = IsolatedEnvGuard::isolate(&ws.0.join("home"));
-    let session = new_test_session(&ws.0);
+    let _env = IsolatedEnvGuard::isolate(&ws.home);
+    let session = new_test_session(&ws.ws);
     let mut state = InteractiveState::new(Vec::new(), &Settings::default());
     let editor = Editor::new().with_prefix("> ");
     let mut renderer = TuiRenderer::new();
@@ -290,8 +397,8 @@ async fn tui_handles_resize_with_unicode_and_code_blocks() {
 async fn tui_renders_tool_execution_lifecycle_without_overflow() {
     let _env_lock = ENV_LOCK.lock().await;
     let ws = TempWorkspace::new("tool_lifecycle");
-    let _env = IsolatedEnvGuard::isolate(&ws.0.join("home"));
-    let session = new_test_session(&ws.0);
+    let _env = IsolatedEnvGuard::isolate(&ws.home);
+    let session = new_test_session(&ws.ws);
     let mut state = InteractiveState::new(Vec::new(), &Settings::default());
     let editor = Editor::new().with_prefix("> ");
     let mut renderer = TuiRenderer::new();
@@ -323,7 +430,11 @@ async fn tui_renders_tool_execution_lifecycle_without_overflow() {
             partial_result: mehh_agent::AgentToolResult::text("line 1\nline 2\nline 3"),
         },
     );
-    let _mid = render_to_mock(&state, &editor, &session, &mut renderer, &mut term);
+    let mid = render_to_mock(&state, &editor, &session, &mut renderer, &mut term);
+    assert!(
+        mid.contains("read") && mid.contains("line 1"),
+        "mid frame missing tool output: {mid}"
+    );
 
     apply_agent_event(
         &mut state,
@@ -336,11 +447,14 @@ async fn tui_renders_tool_execution_lifecycle_without_overflow() {
         },
     );
     let done = render_to_mock(&state, &editor, &session, &mut renderer, &mut term);
-    assert!(done.contains("read"));
+    assert!(
+        done.contains("read") && done.contains("12ms"),
+        "done frame missing tool duration: {done}"
+    );
 }
 
-#[test]
-fn cache_opt_available_skills_precedes_current_date_and_cwd() {
+#[tokio::test]
+async fn cache_opt_available_skills_precedes_current_date_and_cwd() {
     let skills = vec![mehh_coding_agent::Skill {
         name: "my-skill".to_string(),
         description: "Deterministic skill description".to_string(),
@@ -366,8 +480,8 @@ fn cache_opt_available_skills_precedes_current_date_and_cwd() {
     );
 }
 
-#[test]
-fn cache_opt_proactive_compaction_anchors_on_provider_usage() {
+#[tokio::test]
+async fn cache_opt_proactive_compaction_anchors_on_provider_usage() {
     let entry = |id: &str, parent_id: Option<&str>, message: mehh_ai::Message| {
         mehh_coding_agent::SessionEntry {
             id: id.to_string(),
@@ -456,13 +570,13 @@ impl mehh_agent::AgentTool for DummyDeferredMcpTool {
 async fn cache_opt_on_session_switched_clears_dynamic_tools() {
     let _env_lock = ENV_LOCK.lock().await;
     let ws = TempWorkspace::new("session_switch_dyn_tools");
-    let _env = IsolatedEnvGuard::isolate(&ws.0.join("home"));
+    let _env = IsolatedEnvGuard::isolate(&ws.home);
 
     let mut session = AgentSession::new_with_trust(
-        ws.0.clone(),
+        ws.ws.clone(),
         faux_model(),
         Arc::new(FauxProvider::new()),
-        SessionManager::in_memory(&ws.0),
+        SessionManager::in_memory(&ws.ws),
         Settings::default(),
         true,
     );
@@ -496,7 +610,7 @@ async fn cache_opt_on_session_switched_clears_dynamic_tools() {
 async fn cache_opt_worker_context_window_triggers_proactive_compaction() {
     let _env_lock = ENV_LOCK.lock().await;
     let ws = TempWorkspace::new("worker_ctx_window_compact");
-    let _env = IsolatedEnvGuard::isolate(&ws.0.join("home"));
+    let _env = IsolatedEnvGuard::isolate(&ws.home);
 
     let mut lead = faux_model();
     lead.id = "lead-big".to_string();
@@ -507,10 +621,10 @@ async fn cache_opt_worker_context_window_triggers_proactive_compaction() {
     worker.context_window = 10_000;
 
     let mut session = AgentSession::new_with_trust(
-        ws.0.clone(),
+        ws.ws.clone(),
         lead,
         Arc::new(FauxProvider::new()),
-        SessionManager::in_memory(&ws.0),
+        SessionManager::in_memory(&ws.ws),
         Settings::default(),
         false,
     );
@@ -548,9 +662,9 @@ async fn cache_opt_worker_context_window_triggers_proactive_compaction() {
 async fn cache_opt_tui_footer_counts_cached_tokens_and_renders_hit_rate() {
     let _env_lock = ENV_LOCK.lock().await;
     let ws = TempWorkspace::new("tui_footer_cache_hit");
-    let _env = IsolatedEnvGuard::isolate(&ws.0.join("home"));
+    let _env = IsolatedEnvGuard::isolate(&ws.home);
 
-    let session = new_test_session(&ws.0);
+    let session = new_test_session(&ws.ws);
     let mut state = InteractiveState::new(Vec::new(), &Settings::default());
     let mut ast = faux_assistant_message("cached reply");
     ast.usage = mehh_ai::Usage {
@@ -586,11 +700,11 @@ async fn cache_opt_tui_footer_counts_cached_tokens_and_renders_hit_rate() {
     );
 }
 
-#[test]
-fn tui_flushes_pending_osc52_sequences_through_terminal_between_frames() {
+#[tokio::test]
+async fn tui_flushes_pending_osc52_sequences_through_terminal_between_frames() {
     let mut state = InteractiveState::new(Vec::new(), &Settings::default());
     let osc52 = mehh_coding_agent::clipboard::format_osc52("hello").expect("osc52 sequence");
-    state.pending_terminal_sequences.push(osc52.clone());
+    state.pending_terminal_sequences.push_back(osc52.clone());
 
     let mut term = MockTerminal::new(80, 24);
     mehh_coding_agent::interactive::flush_pending_terminal_sequences(&mut state, &mut term)

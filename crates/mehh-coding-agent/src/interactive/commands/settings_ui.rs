@@ -80,8 +80,25 @@ pub fn copy_toggle(target: &mut Settings, source: &Settings, key: &str) {
                 target.sandbox.get_or_insert_with(Default::default).strict = Some(st);
             }
         }
-        _ => {}
+        _ => {
+            debug_assert!(false, "unhandled copy_toggle key: {key}");
+        }
     }
+}
+
+/// Persists one or more interactive settings asynchronously via `spawn_blocking`
+/// so OS file locking never stalls the UI event loop.
+pub(in crate::interactive) async fn persist_settings_keys_async(
+    settings: Settings,
+    keys: Vec<String>,
+    path: Option<PathBuf>,
+) -> anyhow::Result<()> {
+    tokio::task::spawn_blocking(move || {
+        let key_refs: Vec<&str> = keys.iter().map(String::as_str).collect();
+        persist_settings_keys(&settings, &key_refs, path.as_deref())
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("Settings persistence task failed: {e}"))?
 }
 
 /// Persists one or more interactive settings in a single read-modify-write cycle.
@@ -89,7 +106,7 @@ pub fn copy_toggle(target: &mut Settings, source: &Settings, key: &str) {
 /// The target file is loaded first, so a malformed file is reported instead of
 /// overwritten, and only the changed keys are written, so project-local values of
 /// the other keys are not promoted into the global configuration.
-pub fn persist_settings_keys(
+pub(in crate::interactive) fn persist_settings_keys(
     settings: &Settings,
     keys: &[&str],
     path: Option<&Path>,
@@ -165,15 +182,23 @@ pub(in crate::interactive) fn discover_available_themes() -> Vec<String> {
         if let Ok(entries) = std::fs::read_dir(&dir) {
             let mut custom: Vec<String> = entries
                 .filter_map(|e| e.ok())
-                .map(|e| e.path())
-                .filter(|p| {
-                    p.is_file()
-                        && p.extension()
-                            .and_then(|ext| ext.to_str())
-                            .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
-                })
-                .filter_map(|p| {
-                    p.file_stem()
+                .filter_map(|entry| {
+                    let path = entry.path();
+                    if !path
+                        .extension()
+                        .and_then(|ext| ext.to_str())
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+                    {
+                        return None;
+                    }
+                    let is_file = entry
+                        .file_type()
+                        .map(|ft| ft.is_file() || (ft.is_symlink() && path.is_file()))
+                        .unwrap_or_else(|_| path.is_file());
+                    if !is_file {
+                        return None;
+                    }
+                    path.file_stem()
                         .and_then(|s| s.to_str())
                         .filter(|s| !s.trim().is_empty())
                         .map(str::to_string)
@@ -218,7 +243,9 @@ pub(in crate::interactive) async fn effective_settings_snapshot(session: &AgentS
     ));
     snapshot.default_thinking_level = Some(
         session
-            .effective_thinking_level()
+            .settings
+            .default_thinking_level
+            .or_else(|| session.effective_thinking_level())
             .unwrap_or(ThinkingLevel::Off),
     );
     let live_sb = session.sandbox_config_snapshot();
@@ -303,8 +330,8 @@ pub(in crate::interactive) fn parse_thinking_level_str(raw: &str) -> Option<Thin
     }
 }
 
-pub(super) fn thinking_levels_for_current(current: ThinkingLevel) -> Vec<ThinkingLevel> {
-    let mut levels = vec![
+pub(super) fn thinking_levels_for_current() -> Vec<ThinkingLevel> {
+    vec![
         ThinkingLevel::Off,
         ThinkingLevel::Minimal,
         ThinkingLevel::Low,
@@ -312,11 +339,7 @@ pub(super) fn thinking_levels_for_current(current: ThinkingLevel) -> Vec<Thinkin
         ThinkingLevel::High,
         ThinkingLevel::Xhigh,
         ThinkingLevel::Max,
-    ];
-    if !levels.contains(&current) {
-        levels.push(current);
-    }
-    levels
+    ]
 }
 
 /// Canonical lowercase label for a permission mode.
@@ -377,16 +400,19 @@ fn theme_file_exists_on_disk(name: &str) -> bool {
     if trimmed.is_empty() {
         return false;
     }
-    if Path::new(trimmed).exists() {
-        return true;
+    let explicit = trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.starts_with('.')
+        || trimmed.to_ascii_lowercase().ends_with(".json")
+        || Path::new(trimmed).is_absolute();
+    if explicit {
+        return Path::new(trimmed).is_file();
     }
-    mehh_themes_dir().is_some_and(|dir| {
-        dir.join(trimmed).exists() || dir.join(format!("{trimmed}.json")).exists()
-    })
+    mehh_themes_dir().is_some_and(|dir| dir.join(format!("{trimmed}.json")).is_file())
 }
 
 /// Applies and persists a validated theme selection, returning a status message.
-pub(in crate::interactive) fn apply_theme_choice(
+pub(in crate::interactive) async fn apply_theme_choice(
     name: &str,
     session: &mut AgentSession,
     state: &mut InteractiveState,
@@ -402,7 +428,13 @@ pub(in crate::interactive) fn apply_theme_choice(
     };
     state.set_theme(theme.clone());
     session.set_theme_setting(name.to_string());
-    match persist_settings(&session.settings, "theme", state.settings_file.as_deref()) {
+    match persist_settings_keys_async(
+        session.settings.clone(),
+        vec!["theme".to_string()],
+        state.settings_file.clone(),
+    )
+    .await
+    {
         Ok(()) => format!("Theme set to '{name}' (active: {})", theme.name),
         Err(e) => format!("Theme set to '{name}' but saving settings failed: {e}"),
     }
@@ -497,7 +529,7 @@ pub(in crate::interactive) fn build_settings_list_with_themes(
 
     let current_thinking_enum = settings.default_thinking_level.unwrap_or(ThinkingLevel::Off);
     let current_thinking = thinking_level_label(current_thinking_enum);
-    let thinking_levels = thinking_levels_for_current(current_thinking_enum);
+    let thinking_levels = thinking_levels_for_current();
     let thinking_values: Vec<String> = thinking_levels
         .iter()
         .map(|&l| thinking_level_label(l).to_string())
@@ -764,6 +796,25 @@ pub(in crate::interactive) fn settings_selected_id(selector: &Selector) -> Optio
         .or_else(|| selector.list.selected_item().map(|i| i.id.clone()))
 }
 
+/// Keeps `sel.list.selected` pointing at the same `setting_id` as `sel.settings_list`.
+pub(in crate::interactive) fn sync_settings_list_selection(sel: &mut Selector) {
+    let Some(ref sl) = sel.settings_list else {
+        return;
+    };
+    let Some(id) = sl.selected_item().map(|i| i.id.as_str()) else {
+        sel.list.selected = 0;
+        return;
+    };
+    if let Some(pos) = sel
+        .list
+        .filtered_indices()
+        .iter()
+        .position(|&i| sel.list.items.get(i).is_some_and(|it| it.id == id))
+    {
+        sel.list.selected = pos;
+    }
+}
+
 /// Rebuilds the settings overlay after a toggle while preserving focused row, filter, and optional status banner.
 pub(in crate::interactive) fn refresh_settings_selector_with_status(
     state: &mut InteractiveState,
@@ -774,7 +825,15 @@ pub(in crate::interactive) fn refresh_settings_selector_with_status(
     let prev = state
         .selector
         .as_ref()
-        .map(|sel| sel.list.selected)
+        .map(|sel| {
+            sel.settings_list
+                .as_ref()
+                .filter(|sl| {
+                    sl.filter == sel.list.filter && !(sel.list.selected != 0 && sl.selected == 0)
+                })
+                .map(|sl| sl.selected)
+                .unwrap_or(sel.list.selected)
+        })
         .unwrap_or(0);
     let current_theme = settings
         .theme
@@ -796,17 +855,13 @@ pub(in crate::interactive) fn refresh_settings_selector_with_status(
                     .position(|&idx| detail.items[idx].id == target_id)
             })
             .unwrap_or_else(|| {
-                let count = if focus_id.is_some() {
-                    filtered.len()
-                } else {
-                    sel.list.items.len()
-                };
+                let count = filtered.len();
                 prev.min(count.saturating_sub(1))
             });
-        sel.list.selected = resolved_idx;
         detail.selected = resolved_idx;
         detail.status_message = status;
         sel.settings_list = Some(detail);
+        sync_settings_list_selection(sel);
     }
 }
 
@@ -827,7 +882,7 @@ pub(in crate::interactive) fn update_selector_filter(selector: &mut Selector, ke
         }
         filter
     } else if key == " "
-        && (selector.kind != SelectorKind::Settings || !selector.list.filter.is_empty())
+        && !(selector.kind == SelectorKind::Settings && selector.list.filter.is_empty())
     {
         format!("{}{}", selector.list.filter, " ")
     } else if key.chars().count() == 1
@@ -894,12 +949,34 @@ pub(in crate::interactive) fn apply_setting_cycle_dir(
                 .iter()
                 .position(|t| t.eq_ignore_ascii_case(&current))
                 .unwrap_or(0);
-            let next = themes[cycle_index(themes.len(), curr_idx, forward)].clone();
-            let theme = Theme::try_load(&next)
-                .map_err(|e| anyhow::anyhow!("Failed to load theme '{next}': {e}"))?;
-            state.set_theme(theme);
-            session.set_theme_setting(next.clone());
-            Ok(format!("Color theme → {next}"))
+            let mut skipped: Vec<String> = Vec::new();
+            let mut last_err: Option<String> = None;
+            let mut scan_idx = curr_idx;
+            for _ in 0..themes.len() {
+                scan_idx = cycle_index(themes.len(), scan_idx, forward);
+                let candidate = &themes[scan_idx];
+                match Theme::try_load(candidate) {
+                    Ok(theme) => {
+                        state.set_theme(theme);
+                        session.set_theme_setting(candidate.clone());
+                        if skipped.is_empty() {
+                            return Ok(format!("Color theme → {candidate}"));
+                        }
+                        return Ok(format!(
+                            "Color theme → {candidate} (skipped broken: {})",
+                            skipped.join(", ")
+                        ));
+                    }
+                    Err(e) => {
+                        skipped.push(candidate.clone());
+                        last_err = Some(format!("Failed to load theme '{candidate}': {e}"));
+                    }
+                }
+            }
+            Err(anyhow::anyhow!(
+                "{}",
+                last_err.unwrap_or_else(|| "No valid themes available".to_string())
+            ))
         }
         "steering_mode" => {
             let current = session.settings.steering_mode.unwrap_or_default();
@@ -921,7 +998,7 @@ pub(in crate::interactive) fn apply_setting_cycle_dir(
         }
         "default_thinking_level" => {
             let current = session.settings.default_thinking_level.unwrap_or(ThinkingLevel::Off);
-            let levels = thinking_levels_for_current(current);
+            let levels = thinking_levels_for_current();
             let curr_idx = levels.iter().position(|&l| l == current).unwrap_or(0);
             let next = levels[cycle_index(levels.len(), curr_idx, forward)];
             session.settings.default_thinking_level = Some(next);
@@ -960,9 +1037,8 @@ pub(in crate::interactive) fn apply_setting_cycle_dir(
         }
         "sandbox_policy" => {
             if !session.trusted || session.no_approve() {
-                return Ok(
+                anyhow::bail!(
                     "Sandbox policy is locked to read-only in untrusted / --no-approve sessions"
-                        .to_string(),
                 );
             }
             let order = [
@@ -978,9 +1054,8 @@ pub(in crate::interactive) fn apply_setting_cycle_dir(
         }
         "sandbox_network" => {
             if !session.trusted || session.no_approve() {
-                return Ok(
+                anyhow::bail!(
                     "Sandbox network is locked to off in untrusted / --no-approve sessions"
-                        .to_string(),
                 );
             }
             let order = [
@@ -996,7 +1071,7 @@ pub(in crate::interactive) fn apply_setting_cycle_dir(
         }
         "sandbox_strict" => {
             let next = !session.sandbox_config_snapshot().strict;
-            session.set_sandbox_strict_setting(next);
+            session.set_sandbox_strict_setting(next)?;
             Ok(if next {
                 "Sandbox strict → on".to_string()
             } else {
@@ -1182,6 +1257,11 @@ pub(in crate::interactive) async fn apply_setting_value(
             format!("Prompt cache → {}", cache_retention_label(retention))
         }
         "sandbox_policy" => {
+            if !session.trusted || session.no_approve() {
+                anyhow::bail!(
+                    "Sandbox policy is locked to read-only in untrusted or --no-approve sessions."
+                );
+            }
             let policy = val
                 .parse::<mehh_sandbox::SandboxPolicy>()
                 .map_err(|e| anyhow::anyhow!(e))?;
@@ -1189,6 +1269,11 @@ pub(in crate::interactive) async fn apply_setting_value(
             format!("Sandbox policy → {}", sandbox_policy_label(policy))
         }
         "sandbox_network" => {
+            if !session.trusted || session.no_approve() {
+                anyhow::bail!(
+                    "Sandbox network is locked to off in untrusted or --no-approve sessions."
+                );
+            }
             let net = val
                 .parse::<mehh_sandbox::NetworkMode>()
                 .map_err(|e| anyhow::anyhow!(e))?;
@@ -1202,7 +1287,7 @@ pub(in crate::interactive) async fn apply_setting_value(
                 &["off", "false", "no", "0"],
                 "on, off",
             )?;
-            session.set_sandbox_strict_setting(strict);
+            session.set_sandbox_strict_setting(strict)?;
             if strict {
                 "Sandbox strict → on".to_string()
             } else {
@@ -1218,10 +1303,15 @@ pub(in crate::interactive) async fn apply_setting_value(
 pub(in crate::interactive) fn cycle_session_thinking(session: &mut AgentSession, state: &mut InteractiveState) {
     let profile = mehh_ai::model_thinking_profile(&session.model);
     if !profile.supported || profile.levels.is_empty() {
-        state.items.push(TranscriptItem::System(format!(
+        let msg = format!(
             "Model '{}' does not support extended thinking.",
             session.model.id
-        )));
+        );
+        if state.is_busy {
+            state.items.push(TranscriptItem::System(msg));
+        } else {
+            state.status = Some(msg);
+        }
         return;
     }
     let current = session
@@ -1234,11 +1324,13 @@ pub(in crate::interactive) fn cycle_session_thinking(session: &mut AgentSession,
         .unwrap_or(0);
     let next = profile.levels[(idx + 1) % profile.levels.len()];
     session.set_thinking_level_explicit(next);
-    state.status = None;
     let label = thinking_level_label(next);
-    state.items.push(TranscriptItem::System(if next == ThinkingLevel::Off {
+    let msg = if next == ThinkingLevel::Off {
         "Thinking disabled for this session.".to_string()
     } else {
         format!("Thinking level set to: {label}")
-    }));
+    };
+    if !state.is_busy {
+        state.status = Some(msg);
+    }
 }

@@ -333,12 +333,7 @@ fn build_refresh_client(
     pinned: Option<(&str, &[std::net::SocketAddr])>,
     policy: crate::http_safety::DnsPolicy,
 ) -> anyhow::Result<reqwest::Client> {
-    let mut builder = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .no_proxy()
-        .dns_resolver(std::sync::Arc::new(
-            crate::http_safety::SafeDnsResolver::new(policy),
-        ))
+    let mut builder = crate::http_safety::hardened_http_client_builder(policy)
         .connect_timeout(OAUTH_HTTP_TIMEOUT)
         .timeout(OAUTH_HTTP_TIMEOUT);
     if let Some((host, addrs)) = pinned {
@@ -496,17 +491,6 @@ pub fn percent_decode(s: &str) -> String {
         i += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
-}
-
-/// Exchanges an authorization code and PKCE verifier for OAuth access and refresh tokens.
-pub async fn exchange_code_for_tokens(
-    client: &reqwest::Client,
-    kind: OAuthProviderKind,
-    code: &str,
-    verifier: &str,
-    redirect_uri: &str,
-) -> anyhow::Result<StoredCredential> {
-    exchange_code_for_tokens_with_state(client, kind, code, verifier, redirect_uri, None).await
 }
 
 /// Exchanges an authorization code, PKCE verifier, and optional CSRF `state` for OAuth tokens.

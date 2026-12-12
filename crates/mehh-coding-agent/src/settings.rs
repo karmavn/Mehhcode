@@ -50,6 +50,9 @@ pub(crate) fn restrict_to_current_user_windows_handle(
     use windows_sys::Win32::Storage::FileSystem::FILE_ALL_ACCESS;
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
+    // SAFETY: Caller passes a valid open Win32 file `HANDLE` from `std::fs::File::as_raw_handle()`.
+    // `token` and `acl` are stack-allocated pointers populated by Win32 and released before return;
+    // `buf` is sized by the initial `GetTokenInformation` length query and outlives `user.User.Sid`.
     unsafe {
         let mut token: HANDLE = std::ptr::null_mut();
         if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
@@ -67,6 +70,7 @@ pub(crate) fn restrict_to_current_user_windows_handle(
         if ok == 0 {
             anyhow::bail!("GetTokenInformation failed");
         }
+        // SAFETY: `buf` is at least `len` bytes as filled by `GetTokenInformation(TokenUser)`.
         let user = buf.as_ptr().cast::<TOKEN_USER>().read_unaligned();
         let trustee = TRUSTEE_W {
             pMultipleTrustee: std::ptr::null_mut(),
@@ -82,10 +86,12 @@ pub(crate) fn restrict_to_current_user_windows_handle(
             Trustee: trustee,
         };
         let mut acl: *mut windows_sys::Win32::Security::ACL = std::ptr::null_mut();
+        // SAFETY: `explicit` references `user.User.Sid` inside live `buf`; on success `acl` is freed below.
         let status = SetEntriesInAclW(1, &explicit, std::ptr::null(), &mut acl);
         if status != ERROR_SUCCESS {
             anyhow::bail!("SetEntriesInAclW failed with {status}");
         }
+        // SAFETY: `handle` is open for `FILE_ALL_ACCESS` / DACL modification and `acl` is valid.
         let status = SetSecurityInfo(
             handle as HANDLE,
             SE_FILE_OBJECT,
@@ -95,6 +101,7 @@ pub(crate) fn restrict_to_current_user_windows_handle(
             acl,
             std::ptr::null(),
         );
+        // SAFETY: `acl` was allocated by `SetEntriesInAclW` and is no longer referenced.
         LocalFree(acl.cast());
         if status != ERROR_SUCCESS {
             anyhow::bail!("SetSecurityInfo failed with {status}");
@@ -305,6 +312,8 @@ pub struct SandboxSettings {
     pub redact_secrets: Option<bool>,
     #[serde(default, alias = "audit_log", skip_serializing_if = "Option::is_none")]
     pub audit_log: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend: Option<mehh_sandbox::SandboxBackendPreference>,
 }
 
 /// Application and session settings.
@@ -384,25 +393,13 @@ impl Settings {
             if let Some(ref domains) = sb.allowed_domains {
                 cfg.allowed_domains = domains
                     .iter()
-                    .filter_map(|d| match mehh_sandbox::normalize_domain_pattern(d) {
-                        Ok(clean) => Some(clean),
-                        Err(e) => {
-                            eprintln!("Warning: Ignoring invalid sandbox.allowedDomains pattern '{d}': {e}");
-                            None
-                        }
-                    })
+                    .filter_map(|d| mehh_sandbox::normalize_domain_pattern(d).ok())
                     .collect();
             }
             if let Some(ref denied) = sb.denied_domains {
                 cfg.denied_domains = denied
                     .iter()
-                    .filter_map(|d| match mehh_sandbox::normalize_domain_pattern(d) {
-                        Ok(clean) => Some(clean),
-                        Err(e) => {
-                            eprintln!("Warning: Ignoring invalid sandbox.deniedDomains pattern '{d}': {e}");
-                            None
-                        }
-                    })
+                    .filter_map(|d| mehh_sandbox::normalize_domain_pattern(d).ok())
                     .collect();
             }
             if let Some(ref roots) = sb.writable_roots {
@@ -420,12 +417,18 @@ impl Settings {
             if let Some(audit) = sb.audit_log {
                 cfg.audit_log = audit;
             }
+            if let Some(backend) = sb.backend {
+                cfg.backend = backend;
+            }
         }
         if !trusted {
             cfg.policy = mehh_sandbox::SandboxPolicy::ReadOnly;
             cfg.network = mehh_sandbox::NetworkMode::Off;
             cfg.allowed_domains.clear();
             cfg.extra_writable_roots.clear();
+            if cfg.backend == mehh_sandbox::SandboxBackendPreference::None {
+                cfg.backend = mehh_sandbox::SandboxBackendPreference::Auto;
+            }
         }
         cfg
     }
@@ -462,7 +465,7 @@ impl SettingsManager {
             }
         };
 
-        let clean = content.strip_prefix('\u{feff}').unwrap_or(&content);
+        let clean = mehh_ai::strip_utf8_bom(&content);
         if clean.trim().is_empty() {
             return Ok(Settings::default());
         }
@@ -479,16 +482,6 @@ impl SettingsManager {
         let json = serde_json::to_string_pretty(settings)
             .context("Failed to serialize settings to JSON")?;
         write_file_atomic(path, json.as_bytes(), true)
-    }
-
-    /// Saves settings to global path `~/.mehh/agent/settings.json`.
-    pub fn save_global(settings: &Settings) -> anyhow::Result<()> {
-        Self::save_file(&Self::global_path()?, settings)
-    }
-
-    /// Saves settings to project-local path `<cwd>/.mehh/settings.json`.
-    pub fn save_project(cwd: &Path, settings: &Settings) -> anyhow::Result<()> {
-        Self::save_file(&Self::project_path(cwd), settings)
     }
 
     /// Merges two settings structs, with non-None fields in `overlay` overriding `base`.
@@ -619,6 +612,7 @@ fn merge_sandbox_settings(
             strict: o.strict.or(b.strict),
             redact_secrets: o.redact_secrets.or(b.redact_secrets),
             audit_log: o.audit_log.or(b.audit_log),
+            backend: o.backend.or(b.backend),
         }),
     }
 }
@@ -666,6 +660,14 @@ fn enforce_sandbox_escalation_guard(
     }
     if g.and_then(|s| s.audit_log).unwrap_or(true) && proj.audit_log == Some(false) {
         proj.audit_log = None;
+    }
+    let baseline_backend = g
+        .and_then(|s| s.backend)
+        .unwrap_or(mehh_sandbox::SandboxBackendPreference::Auto);
+    if let Some(proj_backend) = proj.backend {
+        if proj_backend.strictness_rank() < baseline_backend.strictness_rank() {
+            proj.backend = None;
+        }
     }
     if baseline_net != mehh_sandbox::NetworkMode::Full {
         if let Some(ref mut proj_domains) = proj.allowed_domains {

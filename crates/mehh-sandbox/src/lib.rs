@@ -21,16 +21,19 @@ pub use net_proxy::{
     IpValidator, ProxyPolicy, SandboxNetworkProxy,
 };
 pub use policy::{
-    domain_is_allowed, domain_matches_pattern, intersect_domain_allowlists,
-    normalize_domain_pattern, NetworkMode, SandboxBackendPreference, SandboxConfig, SandboxPolicy,
-    SandboxStatus,
+    check_host_network_policy, domain_is_allowed, domain_matches_pattern,
+    intersect_domain_allowlists, normalize_domain_pattern, NetworkMode, SandboxBackendPreference,
+    SandboxConfig, SandboxPolicy, SandboxStatus,
 };
 pub use prepare::{
     build_sandbox_plan, build_sandbox_plan_for_os, is_secret_env_entry, is_secret_env_key,
     probe_status_for_config, probe_status_for_sandbox_config, PreparedSandbox, ProxyPlanArgs,
     SandboxCleanupGuard, SandboxError, SandboxInvocation, SandboxPlan,
 };
-pub use redact::{redact_secrets, RedactionSummary};
+pub use redact::{
+    is_dangerous_wrapper_env_key, is_proxy_env_key, redact_secrets,
+    should_strip_inherited_proxy_env, RedactionSummary,
+};
 pub use violation::{
     classify_violation, detect_violation, BlockedNetworkAttempt, SandboxViolation, ViolationKind,
     STATUS_ACCESS_DENIED, STATUS_DLL_INIT_FAILED,
@@ -1300,7 +1303,7 @@ mod tests {
             ],
             &ws_plan,
             &ws_prep,
-            backend::windows::WindowsSpawnOptions::default(),
+            &backend::windows::WindowsSpawnOptions::default(),
         )
         .expect("cmd.exe spawn in Windows sandbox must succeed");
 
@@ -1323,7 +1326,7 @@ mod tests {
             ],
             &ws_plan,
             &ws_prep,
-            backend::windows::WindowsSpawnOptions::default(),
+            &backend::windows::WindowsSpawnOptions::default(),
         )
         .expect("powershell.exe spawn in Windows sandbox must succeed");
         let mut ps_out = String::new();
@@ -1343,7 +1346,7 @@ mod tests {
             ],
             &ro_plan,
             &ro_prep,
-            backend::windows::WindowsSpawnOptions::default(),
+            &backend::windows::WindowsSpawnOptions::default(),
         )
         .expect("ReadOnly cmd.exe spawn must succeed");
         let mut ro_err = String::new();
@@ -1363,7 +1366,7 @@ mod tests {
             ],
             &ro_plan,
             &ro_prep,
-            backend::windows::WindowsSpawnOptions::default(),
+            &backend::windows::WindowsSpawnOptions::default(),
         )
         .expect("ReadOnly powershell.exe spawn must succeed");
         let mut ps_ro_out = String::new();
@@ -1400,7 +1403,7 @@ mod tests {
             ],
             &ro_plan,
             &ro_prep,
-            backend::windows::WindowsSpawnOptions::default(),
+            &backend::windows::WindowsSpawnOptions::default(),
         )
         .expect("ReadOnly powershell.exe write-test spawn must succeed");
         let mut ps_ro_err = String::new();
@@ -1432,7 +1435,7 @@ mod tests {
             &[OsString::from("/c"), OsString::from("echo nope")],
             &strict_plan,
             &ro_prep,
-            backend::windows::WindowsSpawnOptions::default(),
+            &backend::windows::WindowsSpawnOptions::default(),
         )
         .err()
         .expect("strict mode must fail closed on Windows");
@@ -1444,7 +1447,7 @@ mod tests {
             &[OsString::from("/c"), OsString::from("cd")],
             &ws_plan,
             &ws_prep,
-            backend::windows::WindowsSpawnOptions::default(),
+            &backend::windows::WindowsSpawnOptions::default(),
         )
         .expect("cmd.exe /c cd must succeed");
         let mut cd_out = String::new();
@@ -1822,7 +1825,7 @@ mod tests {
             ("http_proxy".to_string(), "http://127.0.0.1:8080".to_string()),
         ];
         let explicit = vec![("NO_PROXY".to_string(), "*".to_string())];
-        let block = backend::windows::build_unicode_env_block(&extra, &explicit).unwrap();
+        let block = backend::windows::build_unicode_env_block(&extra, &explicit, true).unwrap();
         let decoded = String::from_utf16_lossy(&block);
         assert!(decoded.contains("NO_PROXY=\0"), "expected sandbox NO_PROXY= to win: {decoded:?}");
         assert!(!decoded.contains("NO_PROXY=*"), "{decoded:?}");
@@ -1831,8 +1834,8 @@ mod tests {
             "lowercase proxy var must not clobber uppercase HTTP_PROXY in Windows env block: {decoded:?}"
         );
 
-        assert!(backend::windows::build_unicode_env_block(&[], &[("".to_string(), "1".to_string())]).is_err());
-        assert!(backend::windows::build_unicode_env_block(&[], &[("A=B".to_string(), "1".to_string())]).is_err());
+        assert!(backend::windows::build_unicode_env_block(&[], &[("".to_string(), "1".to_string())], true).is_err());
+        assert!(backend::windows::build_unicode_env_block(&[], &[("A=B".to_string(), "1".to_string())], true).is_err());
     }
 
     #[cfg(windows)]
@@ -2235,7 +2238,7 @@ mod tests {
                         &[],
                         &dfa_plan,
                         &ws_prep,
-                        backend::windows::WindowsSpawnOptions::default(),
+                        &backend::windows::WindowsSpawnOptions::default(),
                     )
                     .is_err()
                 );
@@ -2247,7 +2250,7 @@ mod tests {
                         &[],
                         &dfa_plan,
                         &ws_prep,
-                        backend::windows::WindowsSpawnOptions::default(),
+                        &backend::windows::WindowsSpawnOptions::default(),
                     )
                     .is_err()
                 );
@@ -2259,7 +2262,7 @@ mod tests {
                     &[],
                     &dfa_plan,
                     &ws_prep,
-                    backend::windows::WindowsSpawnOptions::default(),
+                    &backend::windows::WindowsSpawnOptions::default(),
                 ) {
                     Err(e) => e,
                     Ok(_) => panic!("Windows Allowlist without proxy_port must fail closed"),
@@ -2652,5 +2655,119 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn unit1_sandbox_policy_helper_backend_parse_and_bwrap_wsl_remount_order() {
+        // 1. SandboxBackendPreference Display/FromStr round-trip.
+        for (raw, expected) in [
+            ("auto", SandboxBackendPreference::Auto),
+            ("native", SandboxBackendPreference::Native),
+            ("none", SandboxBackendPreference::None),
+        ] {
+            let parsed: SandboxBackendPreference = raw.parse().expect("parse backend");
+            assert_eq!(parsed, expected);
+            assert_eq!(parsed.to_string(), raw);
+        }
+        assert!("invalid".parse::<SandboxBackendPreference>().is_err());
+
+        // 2. check_host_network_policy covers DangerFullAccess, implicit/explicit Off, Allowlist, Full.
+        let mut cfg = SandboxConfig {
+            policy: SandboxPolicy::WorkspaceWrite,
+            network: NetworkMode::Off,
+            denied_domains: vec!["evil.example".to_string(), "*.bad.org".to_string()],
+            ..Default::default()
+        };
+        assert!(check_host_network_policy(&cfg, false, Some("good.example"), "Web").is_ok());
+        assert!(check_host_network_policy(&cfg, false, Some("evil.example"), "Web").is_err());
+        assert!(check_host_network_policy(&cfg, false, Some("sub.bad.org"), "Web").is_err());
+        assert!(check_host_network_policy(&cfg, true, Some("good.example"), "Web").is_err());
+
+        cfg.network = NetworkMode::Allowlist;
+        assert!(check_host_network_policy(&cfg, true, None, "Web").is_err());
+        cfg.allowed_domains = vec!["*.example.org".to_string(), "evil.example".to_string()];
+        assert!(check_host_network_policy(&cfg, true, Some("api.example.org"), "Web").is_ok());
+        assert!(check_host_network_policy(&cfg, true, Some("evil.example"), "Web").is_err());
+        assert!(check_host_network_policy(&cfg, true, Some("1.2.3.4"), "Web").is_err());
+        assert!(check_host_network_policy(&cfg, true, Some("other.com"), "Web").is_err());
+
+        cfg.network = NetworkMode::Full;
+        assert!(check_host_network_policy(&cfg, true, Some("good.example"), "Web").is_ok());
+        assert!(check_host_network_policy(&cfg, true, Some("evil.example"), "Web").is_err());
+
+        cfg.policy = SandboxPolicy::DangerFullAccess;
+        assert!(check_host_network_policy(&cfg, true, Some("evil.example"), "Web").is_ok());
+
+        // 3. WSL /mnt/<drive> masking must defer --remount-ro until after workspace --bind.
+        let wsl_root = std::env::temp_dir().join(format!("sandbox-wsl-mnt-{}", std::process::id()));
+        let wsl_drive = wsl_root.join("mnt").join("c");
+        let wsl_cwd = wsl_drive.join("Users").join("dev").join("repo");
+        std::fs::create_dir_all(&wsl_cwd).unwrap();
+        let plan = SandboxPlan::new(SandboxPolicy::WorkspaceWrite, wsl_cwd.clone());
+        let prepared = plan.prepare().expect("prepare plan");
+        let drive_str = wsl_drive.to_string_lossy().into_owned();
+        let cwd_str = prepared.cwd().to_string_lossy().into_owned();
+        let wsl_args = backend::bwrap::linux_wrapper_args_with_wsl_drives(
+            &plan,
+            &prepared,
+            std::slice::from_ref(&drive_str),
+        );
+        let tmpfs_c = wsl_args
+            .windows(2)
+            .position(|w| w == ["--tmpfs", drive_str.as_str()])
+            .expect("tmpfs drive");
+        let bind_cwd = wsl_args
+            .windows(2)
+            .position(|w| w == ["--bind", cwd_str.as_str()])
+            .expect("bind cwd");
+        let remount_c = wsl_args
+            .windows(2)
+            .position(|w| w == ["--remount-ro", drive_str.as_str()])
+            .expect("remount-ro drive");
+        assert!(tmpfs_c < bind_cwd, "tmpfs must precede cwd bind: {wsl_args:?}");
+        assert!(
+            bind_cwd < remount_c,
+            "cwd bind must precede --remount-ro drive to avoid EROFS: {wsl_args:?}"
+        );
+        let _ = std::fs::remove_dir_all(&wsl_root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_env_block_strips_inherited_proxy_when_requested() {
+        static TEST_PROXY_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = TEST_PROXY_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let prev_http = std::env::var_os("HTTP_PROXY");
+        let prev_https = std::env::var_os("HTTPS_PROXY");
+        // SAFETY: Guarded by TEST_PROXY_ENV_LOCK.
+        unsafe {
+            std::env::set_var("HTTP_PROXY", "http://host-proxy.invalid:3128");
+            std::env::set_var("HTTPS_PROXY", "http://host-proxy.invalid:3129");
+        }
+        let stripped = backend::windows::build_unicode_env_block(&[], &[], true).unwrap();
+        let kept = backend::windows::build_unicode_env_block(&[], &[], false).unwrap();
+        // SAFETY: Guarded by TEST_PROXY_ENV_LOCK.
+        unsafe {
+            match prev_http {
+                Some(v) => std::env::set_var("HTTP_PROXY", v),
+                None => std::env::remove_var("HTTP_PROXY"),
+            }
+            match prev_https {
+                Some(v) => std::env::set_var("HTTPS_PROXY", v),
+                None => std::env::remove_var("HTTPS_PROXY"),
+            }
+        }
+        let stripped_s = String::from_utf16_lossy(&stripped);
+        let kept_s = String::from_utf16_lossy(&kept);
+        assert!(
+            !stripped_s.contains("host-proxy.invalid"),
+            "inherited proxy env must be stripped when strip_inherited_proxy=true: {stripped_s:?}"
+        );
+        assert!(
+            kept_s.contains("host-proxy.invalid"),
+            "inherited proxy env must be preserved when strip_inherited_proxy=false: {kept_s:?}"
+        );
     }
 }

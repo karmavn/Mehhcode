@@ -20,6 +20,7 @@ const MAX_LINE_CHARS: usize = 2000;
 pub struct ReadTool {
     pub cwd: PathBuf,
     pub path_policy: PathPolicy,
+    pub sandbox_config: Option<crate::SharedSandboxConfig>,
 }
 
 impl ReadTool {
@@ -27,6 +28,7 @@ impl ReadTool {
         Self {
             cwd,
             path_policy: PathPolicy::Unrestricted,
+            sandbox_config: None,
         }
     }
 
@@ -35,8 +37,13 @@ impl ReadTool {
         self
     }
 
+    pub fn with_sandbox_config(mut self, sandbox_config: crate::SharedSandboxConfig) -> Self {
+        self.sandbox_config = Some(sandbox_config);
+        self
+    }
+
     fn resolve_path(&self, p: &str) -> Result<PathBuf, String> {
-        context::resolve_path(&self.cwd, &self.path_policy, p)
+        context::resolve_read_path(&self.cwd, &self.path_policy, self.sandbox_config.as_ref(), p)
     }
 }
 
@@ -95,16 +102,22 @@ impl AgentTool for ReadTool {
             .and_then(|v| v.as_str())
             .ok_or_else(|| "Missing required parameter 'path'".to_string())?;
 
-        let offset = params
-            .get("offset")
-            .and_then(|v| v.as_i64())
-            .unwrap_or(1)
-            .max(1) as usize;
-        let limit = params
-            .get("limit")
-            .and_then(|v| v.as_i64())
-            .unwrap_or(MAX_READ_LINES as i64)
-            .clamp(1, MAX_READ_LINES as i64) as usize;
+        let offset = match params.get("offset").filter(|v| !v.is_null()) {
+            Some(v) => v
+                .as_i64()
+                .filter(|&n| n >= 1)
+                .map(|n| n as usize)
+                .ok_or_else(|| "Parameter 'offset' must be an integer >= 1".to_string())?,
+            None => 1,
+        };
+        let limit = match params.get("limit").filter(|v| !v.is_null()) {
+            Some(v) => v
+                .as_i64()
+                .filter(|&n| n >= 1)
+                .map(|n| (n as usize).min(MAX_READ_LINES))
+                .ok_or_else(|| "Parameter 'limit' must be an integer >= 1".to_string())?,
+            None => MAX_READ_LINES,
+        };
 
         let full_path = self.resolve_path(path_str)?;
 
@@ -144,13 +157,31 @@ impl AgentTool for ReadTool {
                     MAX_IMAGE_FILE_BYTES
                 ));
             }
-            let bytes = read_file_bounded(&full_path, MAX_IMAGE_FILE_BYTES, path_str, true).await?;
+            let bytes_opt = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err("Tool execution cancelled".to_string()),
+                res = crate::core::fs::read_file_bounded(&full_path, MAX_IMAGE_FILE_BYTES) => {
+                    res.map_err(|e| format!("Failed to read image file {}: {}", path_str, e))?
+                }
+            };
+            let Some(bytes) = bytes_opt else {
+                return Err(format!(
+                    "Image file {} is too large (exceeds {} byte limit)",
+                    path_str, MAX_IMAGE_FILE_BYTES
+                ));
+            };
             if bytes.is_empty() {
                 return Ok(AgentToolResult::text(""));
             }
+            if cancel.is_cancelled() {
+                return Err("Tool execution cancelled".to_string());
+            }
+            let encoded = tokio::task::spawn_blocking(move || BASE64_STANDARD.encode(&bytes))
+                .await
+                .map_err(|e| format!("Image encode task failed: {e}"))?;
             return Ok(AgentToolResult {
                 content: vec![ToolResultContentBlock::Image(ImageContent {
-                    data: BASE64_STANDARD.encode(&bytes),
+                    data: encoded,
                     mime_type: mime_type.to_string(),
                 })],
                 details: None,
@@ -237,8 +268,29 @@ impl LineAccumulator {
             self.cur_truncated = true;
             return;
         }
-        match frag.char_indices().nth(rem) {
-            Some((cut, _)) => {
+        if frag.is_ascii() {
+            if frag.len() > rem {
+                self.cur_line.push_str(&frag[..rem]);
+                self.cur_line.push_str("... [truncated]");
+                self.cur_chars = MAX_LINE_CHARS;
+                self.cur_truncated = true;
+            } else {
+                self.cur_line.push_str(frag);
+                self.cur_chars += frag.len();
+            }
+            return;
+        }
+        let mut count = 0usize;
+        let mut cut_at = None;
+        for (idx, _) in frag.char_indices() {
+            if count == rem {
+                cut_at = Some(idx);
+                break;
+            }
+            count += 1;
+        }
+        match cut_at {
+            Some(cut) => {
                 self.cur_line.push_str(&frag[..cut]);
                 self.cur_line.push_str("... [truncated]");
                 self.cur_chars = MAX_LINE_CHARS;
@@ -246,7 +298,7 @@ impl LineAccumulator {
             }
             None => {
                 self.cur_line.push_str(frag);
-                self.cur_chars += frag.chars().count();
+                self.cur_chars += count;
             }
         }
     }
@@ -277,7 +329,8 @@ impl LineAccumulator {
     fn feed_str(&mut self, mut s: &str) {
         if self.at_start && !s.is_empty() {
             self.at_start = false;
-            if let Some(stripped) = s.strip_prefix('\u{feff}') {
+            let (bom, stripped) = crate::core::text::split_bom(s);
+            if !bom.is_empty() {
                 self.cur_has_data = true;
                 s = stripped;
             }
@@ -370,10 +423,9 @@ async fn read_text_streaming(
 ) -> Result<Option<String>, String> {
     use tokio::io::AsyncReadExt;
 
-    let file = tokio::fs::File::open(path)
+    let mut file = tokio::fs::File::open(path)
         .await
         .map_err(|e| format!("Failed to read {}: {}", path_str, e))?;
-    let mut reader = tokio::io::BufReader::with_capacity(64 * 1024, file);
     let mut buf = vec![0u8; 64 * 1024];
     let mut total_bytes: u64 = 0;
     let mut carry = [0u8; 4];
@@ -383,7 +435,7 @@ async fn read_text_streaming(
     loop {
         let n = tokio::select! {
             _ = cancel.cancelled() => return Err("Tool execution cancelled".to_string()),
-            res = reader.read(&mut buf) => {
+            res = file.read(&mut buf) => {
                 res.map_err(|e| format!("Failed to read {}: {}", path_str, e))?
             }
         };
@@ -472,11 +524,18 @@ async fn read_text_streaming(
         ));
     }
     if total_bytes == 0 {
+        if offset > 1 {
+            return Err(format!(
+                "Offset {} is beyond end of file (0 lines total)",
+                offset
+            ));
+        }
         return Ok(None);
     }
     acc.finalize(offset).map(Some)
 }
 
+#[cfg(test)]
 async fn read_reader_bounded<R: tokio::io::AsyncRead + Unpin>(
     reader: R,
     max_bytes: u64,
@@ -510,22 +569,6 @@ async fn read_reader_bounded<R: tokio::io::AsyncRead + Unpin>(
         });
     }
     Ok(buf)
-}
-
-async fn read_file_bounded(
-    path: &std::path::Path,
-    max_bytes: u64,
-    path_str: &str,
-    is_image: bool,
-) -> Result<Vec<u8>, String> {
-    let file = tokio::fs::File::open(path).await.map_err(|e| {
-        if is_image {
-            format!("Failed to read image file {}: {}", path_str, e)
-        } else {
-            format!("Failed to read {}: {}", path_str, e)
-        }
-    })?;
-    read_reader_bounded(file, max_bytes, path_str, is_image).await
 }
 
 #[cfg(test)]

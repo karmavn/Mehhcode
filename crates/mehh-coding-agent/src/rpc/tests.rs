@@ -2115,3 +2115,83 @@ fn wave4a_rpc_prompt_checks_only_last_assistant_not_rescued_worker_error() {
         Some("transient worker failure")
     );
 }
+
+#[tokio::test]
+async fn unit4_rpc_set_model_and_get_available_models_honor_custom_auth_and_models_files() {
+    let _env_lock = crate::ENV_MUTEX.lock().await;
+    let dir = crate::TempTestDir::new("unit4_rpc_cfg");
+    let custom_auth = dir.path().join("auth.json");
+    let custom_models = dir.path().join("models.json");
+    std::fs::write(
+        &custom_auth,
+        r#"{"custom-rpc-prov":{"type":"api_key","key":"sk-rpc-custom-auth"}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &custom_models,
+        r#"{
+            "providers": {
+                "custom-rpc-prov": {
+                    "baseUrl": "https://rpc.example.com/v1",
+                    "api": "openai-completions",
+                    "models": [{ "id": "rpc-custom-1", "name": "RPC Custom 1" }]
+                }
+            }
+        }"#,
+    )
+    .unwrap();
+
+    let mut session = AgentSession::new_with_trust(
+        dir.path().to_path_buf(),
+        mehh_ai::faux_model(),
+        Arc::new(FauxProvider::new()),
+        SessionManager::in_memory(dir.path()),
+        Settings::default(),
+        true,
+    );
+    session.set_config_paths(Some(custom_auth), Some(custom_models));
+
+    let (client_write, server_read) = tokio::io::duplex(16384);
+    let (server_write, client_read) = tokio::io::duplex(16384);
+    let mut writer = client_write;
+    let mut reader = BufReader::new(client_read);
+    let rpc_handle = tokio::spawn(async move {
+        let res = run_rpc_mode(&mut session, BufReader::new(server_read), server_write).await;
+        (res, session)
+    });
+
+    writer
+        .write_all(
+            b"{\"id\":\"m1\",\"type\":\"get_available_models\"}\n{\"id\":\"s1\",\"type\":\"set_model\",\"provider\":\"custom-rpc-prov\",\"modelId\":\"rpc-custom-1\"}\n",
+        )
+        .await
+        .unwrap();
+    writer.flush().await.unwrap();
+    drop(writer);
+
+    let mut lines = Vec::new();
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line).await.unwrap() == 0 {
+            break;
+        }
+        lines.push(serde_json::from_str::<serde_json::Value>(&line).unwrap());
+    }
+    let (res, session) = rpc_handle.await.unwrap();
+    res.unwrap();
+
+    let avail = lines.iter().find(|v| v["id"] == "m1").unwrap();
+    assert_eq!(avail["success"], true);
+    let has_custom = avail["data"]["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|m| m["provider"] == "custom-rpc-prov" && m["id"] == "rpc-custom-1");
+    assert!(has_custom, "get_available_models must include custom models_file: {avail}");
+
+    let set_resp = lines.iter().find(|v| v["id"] == "s1").unwrap();
+    assert_eq!(set_resp["success"], true, "set_model failed: {set_resp}");
+    assert_eq!(session.model.provider, "custom-rpc-prov");
+    assert_eq!(session.model.id, "rpc-custom-1");
+    assert_eq!(session.api_key.as_deref(), Some("sk-rpc-custom-auth"));
+}

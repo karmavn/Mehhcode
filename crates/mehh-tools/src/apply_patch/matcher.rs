@@ -363,8 +363,13 @@ pub(crate) fn apply_update_chunks(
 
     replacements.sort_by_key(|r| (r.start, r.end));
     for w in replacements.windows(2) {
+        let adjacent_delete_and_eof_nl_insert = w[0].end == w[1].start
+            && w[0].start < w[0].end
+            && w[1].start == w[1].end
+            && w[1].new_text.starts_with('\n');
         if w[0].end > w[1].start
             || (w[0].start == w[1].start && w[0].end == w[0].start && w[1].end == w[1].start)
+            || adjacent_delete_and_eof_nl_insert
         {
             return Err(format!(
                 "Update chunks overlap in {path_label} at normalized byte offsets [{}..{}] and [{}..{}]",
@@ -373,7 +378,19 @@ pub(crate) fn apply_update_chunks(
         }
     }
 
-    let patched_body = apply_replacements_to_original(body_raw, &replacements)?;
+    let patched_body = if matches!(body_norm, std::borrow::Cow::Borrowed(_)) {
+        let mut out = String::with_capacity(body_raw.len());
+        let mut pos = 0usize;
+        for m in &replacements {
+            out.push_str(&body_raw[pos..m.start]);
+            out.push_str(&m.new_text);
+            pos = m.end;
+        }
+        out.push_str(&body_raw[pos..]);
+        out
+    } else {
+        apply_replacements_to_original(body_raw, &replacements)?
+    };
     if bom.is_empty() {
         Ok(patched_body)
     } else {
@@ -915,5 +932,26 @@ mod tests {
                 "#[test]\nfn second() {\n    let b = 200;\n}\n",
             )
         );
+    }
+
+    #[test]
+    fn matcher_rejects_adjacent_delete_plus_eof_pure_insert_on_no_trailing_nl() {
+        let chunks = vec![
+            UpdateChunk {
+                change_context: None,
+                ops: vec![ChunkLineOp::Remove("last".to_string())],
+                is_end_of_file: false,
+            },
+            UpdateChunk {
+                change_context: None,
+                ops: vec![
+                    ChunkLineOp::Keep("last".to_string()),
+                    ChunkLineOp::Add("appended".to_string()),
+                ],
+                is_end_of_file: true,
+            },
+        ];
+        let err = apply_update_chunks("first\nlast", "no_nl.txt", &chunks).unwrap_err();
+        assert!(err.contains("overlap"), "got: {err}");
     }
 }

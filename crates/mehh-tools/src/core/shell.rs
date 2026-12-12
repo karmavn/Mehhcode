@@ -332,9 +332,7 @@ fn ends_with_powershell_line_continuation(command: &str) -> bool {
         }
         if escaped {
             escaped = false;
-            if !c.is_whitespace() {
-                last_was_unquoted_backtick = false;
-            }
+            last_was_unquoted_backtick = false;
             continue;
         }
         match c {
@@ -347,6 +345,7 @@ fn ends_with_powershell_line_continuation(command: &str) -> bool {
                 last_was_unquoted_backtick = false;
             }
             '#' => {
+                last_was_unquoted_backtick = false;
                 for nc in chars.by_ref() {
                     if nc == '\n' {
                         break;
@@ -383,11 +382,11 @@ struct CommandSpec {
 fn build_command_spec(kind: ShellKind, command: &str) -> CommandSpec {
     match kind {
         ShellKind::PosixSh => {
-            let program = if Path::new("/bin/sh").is_file() {
-                "/bin/sh".to_string()
-            } else {
-                "sh".to_string()
-            };
+            let program = ["/bin/bash", "/usr/bin/bash", "/bin/sh"]
+                .into_iter()
+                .find(|p| Path::new(p).is_file())
+                .unwrap_or("sh")
+                .to_string();
             CommandSpec {
                 program,
                 args: vec!["-c".to_string(), command.to_string()],
@@ -425,9 +424,81 @@ fn build_command_spec(kind: ShellKind, command: &str) -> CommandSpec {
 pub(crate) struct ShellSandboxOutcome {
     pub policy: mehh_sandbox::SandboxPolicy,
     pub network: mehh_sandbox::NetworkMode,
-    pub status: mehh_sandbox::SandboxStatus,
+    pub status: Option<mehh_sandbox::SandboxStatus>,
     pub blocked_network: Vec<mehh_sandbox::BlockedNetworkAttempt>,
     pub secrets_redacted: usize,
+}
+
+pub(crate) fn with_sandbox_policy_detached(
+    shared: &crate::SharedSandboxConfig,
+    policy: mehh_sandbox::SandboxPolicy,
+) -> crate::SharedSandboxConfig {
+    let mut cfg = mehh_ai::read_recover(shared).clone();
+    cfg.policy = policy;
+    cfg.network = if policy == mehh_sandbox::SandboxPolicy::DangerFullAccess {
+        mehh_sandbox::NetworkMode::Full
+    } else if cfg.network == mehh_sandbox::NetworkMode::Full {
+        mehh_sandbox::NetworkMode::Off
+    } else {
+        cfg.network
+    };
+    std::sync::Arc::new(std::sync::RwLock::new(cfg))
+}
+
+pub(crate) fn shell_tool_parameters(command_desc: &str) -> serde_json::Value {
+    serde_json::json!({
+        "type": "object",
+        "properties": {
+            "command": {
+                "type": "string",
+                "description": command_desc
+            },
+            "timeout": {
+                "type": "integer",
+                "description": "Timeout in milliseconds (default: 120000; alias: timeoutMs; max: 600000)"
+            },
+            "timeoutMs": {
+                "type": "integer",
+                "description": "Explicit timeout in milliseconds (alias of timeout)"
+            }
+        },
+        "required": ["command"]
+    })
+}
+
+pub(crate) async fn execute_shell_tool(
+    kind: ShellKind,
+    cwd: &Path,
+    path_policy: &crate::core::context::PathPolicy,
+    sandbox_config: &crate::SharedSandboxConfig,
+    params: &Map<String, Value>,
+    cancel: CancellationToken,
+    on_update: Option<AgentToolUpdateCallback>,
+) -> Result<mehh_agent::AgentToolResult, String> {
+    if cancel.is_cancelled() {
+        return Err("Command aborted".to_string());
+    }
+    path_policy.validate(cwd)?;
+
+    let command = params
+        .get("command")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "Missing required parameter 'command'".to_string())?;
+    let timeout_ms = parse_timeout_ms(params);
+    let sandbox_cfg = mehh_ai::read_recover(sandbox_config).clone();
+
+    let outcome = run_shell_with_config(
+        kind,
+        cwd,
+        command,
+        timeout_ms,
+        cancel,
+        on_update,
+        Some(&sandbox_cfg),
+    )
+    .await?;
+
+    finalize_shell_tool_result(outcome, sandbox_cfg.policy)
 }
 
 pub(crate) struct ShellOutcome {
@@ -480,7 +551,7 @@ pub(crate) fn finalize_shell_tool_result(
 
     if let Some(reason) = outcome.aborted_reason {
         let mut body = if outcome.text == "(no output)" {
-            reason.clone()
+            reason
         } else {
             format!("{reason}:\nPartial output:\n{}", outcome.text)
         };
@@ -564,28 +635,6 @@ async fn wait_grace(grace: &mut Option<Pin<Box<Sleep>>>) {
     }
 }
 
-#[allow(dead_code)]
-pub(crate) async fn run_shell(
-    kind: ShellKind,
-    cwd: &Path,
-    command: &str,
-    timeout_ms: u64,
-    cancel: CancellationToken,
-    on_update: Option<AgentToolUpdateCallback>,
-    sandbox_policy: Option<mehh_sandbox::SandboxPolicy>,
-) -> Result<ShellOutcome, String> {
-    let cfg = sandbox_policy.map(|policy| mehh_sandbox::SandboxConfig {
-        policy,
-        network: if policy == mehh_sandbox::SandboxPolicy::DangerFullAccess {
-            mehh_sandbox::NetworkMode::Full
-        } else {
-            mehh_sandbox::NetworkMode::Off
-        },
-        ..Default::default()
-    });
-    run_shell_with_config(kind, cwd, command, timeout_ms, cancel, on_update, cfg.as_ref()).await
-}
-
 fn preview_text_for_update(raw: &str, redact: bool) -> String {
     if redact {
         mehh_sandbox::redact_secrets(raw).0
@@ -649,7 +698,7 @@ fn make_aborted_outcome(
         } else {
             cfg.network
         },
-        status: status.unwrap_or_else(|| mehh_sandbox::SandboxStatus::degraded(reason.clone())),
+        status,
         blocked_network,
         secrets_redacted: 0,
     });
@@ -793,9 +842,13 @@ pub(crate) async fn run_shell_with_config(
     let mut cmd = tokio::process::Command::new(&program);
     cmd.args(&args);
     cmd.current_dir(&effective_cwd);
-    // Build scripts and shell commands must not inherit agent credentials.
+    // Build scripts and shell commands must not inherit agent credentials or host proxy env when restricted.
+    let strip_proxy_env = sandbox_config.is_some_and(mehh_sandbox::should_strip_inherited_proxy_env);
     for (key, val) in std::env::vars_os() {
-        if mehh_sandbox::is_secret_env_entry(&key.to_string_lossy(), &val.to_string_lossy()) {
+        let key_str = key.to_string_lossy();
+        if mehh_sandbox::is_secret_env_entry(&key_str, &val.to_string_lossy())
+            || (strip_proxy_env && mehh_sandbox::is_proxy_env_key(&key_str))
+        {
             cmd.env_remove(&key);
         }
     }
@@ -1001,7 +1054,7 @@ pub(crate) async fn run_shell_with_config(
             } else {
                 cfg.network
             },
-            status,
+            status: Some(status),
             blocked_network,
             secrets_redacted,
         }),
@@ -1048,7 +1101,7 @@ async fn run_shell_windows_sandboxed(
             &os_args,
             &plan,
             &prepared,
-            mehh_sandbox::backend::windows::WindowsSpawnOptions::default(),
+            &mehh_sandbox::backend::windows::WindowsSpawnOptions::default(),
         )
         .map_err(|e| format!("Sandbox setup failed: {e}"))
     });
@@ -1280,7 +1333,7 @@ async fn run_shell_windows_sandboxed(
             } else {
                 cfg.network
             },
-            status: status_snapshot,
+            status: Some(status_snapshot),
             blocked_network,
             secrets_redacted,
         }),
@@ -1496,11 +1549,14 @@ mod tests {
         let rendered = cap.format();
         assert!(!rendered.contains('\u{FFFD}'), "must not introduce U+FFFD at boundary");
 
-        // PowerShell backtick continuation vs comment/string backtick
+        // PowerShell backtick continuation vs comment/string/escaped-space backtick
         assert!(ends_with_powershell_line_continuation("Write-Output `"));
         assert!(!ends_with_powershell_line_continuation("Write-Output 'ok`'"));
         assert!(!ends_with_powershell_line_continuation("Write-Output ok # trailing `"));
         assert!(!ends_with_powershell_line_continuation("Write-Output ``"));
+        assert!(!ends_with_powershell_line_continuation("Write-Output ok` # comment"));
+        assert!(!ends_with_powershell_line_continuation("Write-Output ok` "));
+        assert!(!ends_with_powershell_line_continuation("Write-Output ok`\n"));
         let spec_comment = build_command_spec(
             ShellKind::WindowsPowerShell,
             "Write-Output ok # trailing `",
@@ -1516,11 +1572,21 @@ mod tests {
     }
 
     #[test]
+    fn make_aborted_outcome_leaves_status_none_before_spawn() {
+        let cfg = mehh_sandbox::SandboxConfig::default();
+        let outcome = make_aborted_outcome("Command aborted".to_string(), Some(&cfg), None, None);
+        assert!(outcome.sandbox.as_ref().unwrap().status.is_none());
+        let res = finalize_shell_tool_result(outcome, cfg.policy).unwrap();
+        let details = res.details.unwrap();
+        assert!(details["sandbox"]["status"].is_null());
+    }
+
+    #[test]
     fn finalize_shell_tool_result_preserves_sandbox_metadata_on_cancel_and_nonzero() {
         let sb = ShellSandboxOutcome {
             policy: mehh_sandbox::SandboxPolicy::WorkspaceWrite,
             network: mehh_sandbox::NetworkMode::Allowlist,
-            status: mehh_sandbox::SandboxStatus::active("test"),
+            status: Some(mehh_sandbox::SandboxStatus::active("test")),
             blocked_network: vec![mehh_sandbox::BlockedNetworkAttempt {
                 host: "evil.example".to_string(),
                 port: 443,

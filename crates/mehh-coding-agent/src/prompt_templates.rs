@@ -298,11 +298,6 @@ pub fn load_prompt_templates_with_trust(cwd: &Path, trusted: bool) -> Vec<Prompt
     result
 }
 
-/// Loads global prompt templates only (untrusted default). Call `load_prompt_templates_with_trust` for trusted projects.
-pub fn load_prompt_templates(cwd: &Path) -> Vec<PromptTemplate> {
-    load_prompt_templates_with_trust(cwd, false)
-}
-
 /// Expands `/<name> [args]` command input into substituted template content.
 pub fn expand_prompt_template(input: &str, templates: &[PromptTemplate]) -> Option<String> {
     if !input.starts_with('/') || input.starts_with("/skill:") {

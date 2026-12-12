@@ -149,16 +149,7 @@ impl AgentSession {
                     let is_read_only = live_tools.is_safe_for_auto_approve(&name_str, &args_map);
                     // Approval may be installed after the tool was created (TUI
                     // calls set_approval_handler on session startup).
-                    let approval_h = approval_slot
-                        .read()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .clone();
-                    struct CancelBridgeGuard(tokio_util::sync::CancellationToken);
-                    impl Drop for CancelBridgeGuard {
-                        fn drop(&mut self) {
-                            self.0.cancel();
-                        }
-                    }
+                    let approval_h = mehh_ai::read_recover(&approval_slot).clone();
                     // Link both `call_cancel` (codemode timeout / direct execute cancel)
                     // and `active_cancel_slot` (session.abort()) without leaking tasks.
                     let (effective_cancel, _bridge_guard) =
@@ -174,7 +165,7 @@ impl AgentSession {
                                         _ = bridge_tok.cancelled() => {}
                                     }
                                 });
-                                let guard = CancelBridgeGuard(combined.clone());
+                                let guard = combined.clone().drop_guard();
                                 (combined, Some(guard))
                             }
                             None => (call_cancel, None),
@@ -288,7 +279,7 @@ impl AgentSession {
         self.rebuild_system_prompt();
     }
 
-    fn build_subagent_tool(&self, child_tools: Vec<Arc<dyn AgentTool>>) -> Arc<dyn AgentTool> {
+    pub(super) fn build_subagent_tool(&self, child_tools: Vec<Arc<dyn AgentTool>>) -> Arc<dyn AgentTool> {
         let filtered: Vec<Arc<dyn AgentTool>> = child_tools
             .into_iter()
             .filter(|t| {
@@ -296,7 +287,7 @@ impl AgentSession {
             })
             .collect();
         let (subagent_model, subagent_provider, subagent_api_key) = {
-            let lw = self.lead_worker.lock().unwrap_or_else(|e| e.into_inner());
+            let lw = mehh_ai::lock_recover(&self.lead_worker);
             let wm = lw
                 .worker_model()
                 .cloned()
@@ -329,6 +320,8 @@ impl AgentSession {
             .with_control(self.subagent_control.clone())
             .with_lead_worker(self.lead_worker.clone())
             .with_cache_retention(subagent_cache_retention(self.settings.cache_retention))
+            .with_temperature(self.settings.temperature)
+            .with_max_tokens(self.settings.max_tokens)
             .with_sandbox_config(self.sandbox_config.clone())
             .with_audit_log(self.audit_log.clone()),
         )

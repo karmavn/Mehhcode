@@ -55,4 +55,16 @@ packages/agent/docs/extensions/mehh-server-artifact/index.md
 .mehh-agents/
 .superpowers/
 measurements/
+.tmp_*/
+.tmp_*
+__pycache__/
+*.pyc
+
+# Generated review/source dumps (see .agents/skills/review-export)
+mehhcode_dump_parts/
+tools_dump_parts/
+tui_dump_parts/
+*_dump.txt
+modified_files_dump.txt
+modified_diff_dump.txt
 

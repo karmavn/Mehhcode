@@ -12,14 +12,14 @@ use tokio_util::sync::CancellationToken;
 use crate::core::context::{self, PathPolicy};
 use crate::core::output::truncate_head;
 
-const MAX_ANALYZE_CHARS: usize = 24_000;
+const MAX_ANALYZE_BYTES: usize = 24_000;
 const MAX_FOCUS_LINES: usize = 250;
 const MAX_ANALYZE_FILE_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_WALK_ENTRIES: usize = 5_000;
 
 static RUST_SYMBOL_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"^[ \t]*(?:pub(?:\([^)]+\))?[ \t]+)?(?:async[ \t]+)?(?:unsafe[ \t]+)?(?:extern[ \t]+(?:\x22[^\x22]+\x22[ \t]+)?)?(fn|struct|enum|trait|impl|type|const|static)\b(?:[ \t]+([A-Za-z0-9_]+))?",
+        r"^[ \t]*(?:pub(?:\([^)]+\))?[ \t]+)?(?:(?:const[ \t]+)?(?:async[ \t]+)?(?:unsafe[ \t]+)?(?:extern[ \t]+(?:\x22[^\x22]+\x22[ \t]+)?)?(fn)|(?:unsafe[ \t]+)?(trait|impl)|(struct|enum|type|const|static))\b(?:[ \t]+([A-Za-z0-9_]+))?",
     )
     .expect("valid static regex")
 });
@@ -46,6 +46,7 @@ static GO_TYPE_RE: LazyLock<Regex> = LazyLock::new(|| {
 pub struct AnalyzeTool {
     pub cwd: PathBuf,
     pub path_policy: PathPolicy,
+    pub sandbox_config: Option<crate::SharedSandboxConfig>,
 }
 
 impl AnalyzeTool {
@@ -53,6 +54,7 @@ impl AnalyzeTool {
         Self {
             cwd,
             path_policy: PathPolicy::Unrestricted,
+            sandbox_config: None,
         }
     }
 
@@ -61,8 +63,13 @@ impl AnalyzeTool {
         self
     }
 
+    pub fn with_sandbox_config(mut self, sandbox_config: crate::SharedSandboxConfig) -> Self {
+        self.sandbox_config = Some(sandbox_config);
+        self
+    }
+
     fn resolve_path(&self, p: &str) -> Result<PathBuf, String> {
-        context::resolve_path(&self.cwd, &self.path_policy, p)
+        context::resolve_read_path(&self.cwd, &self.path_policy, self.sandbox_config.as_ref(), p)
     }
 }
 
@@ -135,7 +142,12 @@ fn rust_raw_string_prefix_len(bytes: &[u8], k: usize) -> Option<(usize, usize)> 
 
 /// Find the closing brace of a declaration without counting braces inside
 /// strings, character literals or comments.
-fn track_brace_end(lines: &[&str], start_idx: usize, syntax: BraceSyntax) -> usize {
+fn track_brace_end(
+    lines: &[&str],
+    masked_lines: &[String],
+    start_idx: usize,
+    syntax: BraceSyntax,
+) -> usize {
     let mut depth: i32 = 0;
     let mut saw_open = false;
     let mut quote: Option<u8> = None;
@@ -151,7 +163,7 @@ fn track_brace_end(lines: &[&str], start_idx: usize, syntax: BraceSyntax) -> usi
             && quote.is_none()
             && raw_hashes.is_none()
             && block_comment_depth == 0
-            && TS_SYMBOL_RE.is_match(line)
+            && TS_SYMBOL_RE.is_match(&masked_lines[i])
         {
             return i;
         }
@@ -487,33 +499,101 @@ fn mask_non_code_lines(lines: &[&str], syntax: BraceSyntax) -> Vec<String> {
     masked
 }
 
-fn mask_py_docstring_lines(lines: &[&str]) -> Vec<bool> {
-    let mut in_doc = Vec::with_capacity(lines.len());
-    let mut active_marker: Option<&str> = None;
-    for line in lines {
-        let trimmed = line.trim();
-        if let Some(marker) = active_marker {
-            in_doc.push(true);
-            if trimmed.contains(marker) {
-                active_marker = None;
+fn scan_python_line(
+    line: &str,
+    in_triple: &mut Option<&'static str>,
+    delim_depth: &mut usize,
+) -> String {
+    let bytes = line.as_bytes();
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0usize;
+    let mut single_quote: Option<u8> = None;
+    let mut escaped = false;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(marker) = *in_triple {
+            if escaped {
+                escaped = false;
+                let step = line[i..].chars().next().map_or(1, char::len_utf8);
+                i += step;
+                out.push(' ');
+                continue;
             }
+            if b == b'\\' {
+                escaped = true;
+                i += 1;
+                out.push(' ');
+                continue;
+            }
+            if bytes[i..].starts_with(marker.as_bytes()) {
+                *in_triple = None;
+                i += 3;
+                out.push_str("   ");
+                continue;
+            }
+            let step = line[i..].chars().next().map_or(1, char::len_utf8);
+            i += step;
+            out.push(' ');
             continue;
         }
-        if trimmed.starts_with("\"\"\"") || trimmed.starts_with("'''") {
-            let marker = if trimmed.starts_with("\"\"\"") {
-                "\"\"\""
-            } else {
-                "'''"
-            };
-            in_doc.push(true);
-            if trimmed.matches(marker).count() < 2 {
-                active_marker = Some(marker);
+
+        if let Some(q) = single_quote {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == q {
+                single_quote = None;
             }
+            let step = line[i..].chars().next().map_or(1, char::len_utf8);
+            out.push_str(&line[i..i + step]);
+            i += step;
             continue;
         }
-        in_doc.push(false);
+
+        if b == b'#' {
+            break;
+        }
+        if bytes[i..].starts_with(b"\"\"\"") {
+            *in_triple = Some("\"\"\"");
+            i += 3;
+            out.push_str("   ");
+            continue;
+        }
+        if bytes[i..].starts_with(b"'''") {
+            *in_triple = Some("'''");
+            i += 3;
+            out.push_str("   ");
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            single_quote = Some(b);
+            out.push(b as char);
+            i += 1;
+            continue;
+        }
+        if matches!(b, b'(' | b'[' | b'{') {
+            *delim_depth += 1;
+        } else if matches!(b, b')' | b']' | b'}') {
+            *delim_depth = delim_depth.saturating_sub(1);
+        }
+        let step = line[i..].chars().next().map_or(1, char::len_utf8);
+        out.push_str(&line[i..i + step]);
+        i += step;
     }
-    in_doc
+
+    out
+}
+
+fn mask_py_multiline_strings(lines: &[&str]) -> Vec<String> {
+    let mut masked = Vec::with_capacity(lines.len());
+    let mut in_triple: Option<&'static str> = None;
+    let mut delim_depth = 0usize;
+    for line in lines {
+        masked.push(scan_python_line(line, &mut in_triple, &mut delim_depth));
+    }
+    masked
 }
 
 fn indent_width(line: &str) -> usize {
@@ -525,36 +605,23 @@ fn indent_width(line: &str) -> usize {
 
 fn track_python_indent_end(lines: &[&str], start_idx: usize, base_indent: usize) -> usize {
     let mut end_line = start_idx + 1;
-    let mut in_docstring = false;
-    let mut marker = "";
+    let mut in_triple: Option<&'static str> = None;
+    let mut delim_depth = 0usize;
+    let _ = scan_python_line(lines[start_idx], &mut in_triple, &mut delim_depth);
 
     for (i, line) in lines.iter().enumerate().skip(start_idx + 1) {
+        let was_in_triple = in_triple.is_some();
+        let was_in_delim = delim_depth > 0;
         let trimmed = line.trim();
-        if in_docstring {
-            end_line = i + 1;
-            if trimmed.contains(marker) {
-                in_docstring = false;
+        if !was_in_triple && !was_in_delim {
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
             }
-            continue;
-        }
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        if indent_width(line) <= base_indent {
-            return end_line;
-        }
-        if trimmed.starts_with("\"\"\"") || trimmed.starts_with("'''") {
-            marker = if trimmed.starts_with("\"\"\"") {
-                "\"\"\""
-            } else {
-                "'''"
-            };
-            if trimmed.matches(marker).count() < 2 {
-                in_docstring = true;
+            if indent_width(line) <= base_indent {
+                return end_line;
             }
-            end_line = i + 1;
-            continue;
         }
+        let _ = scan_python_line(line, &mut in_triple, &mut delim_depth);
         end_line = i + 1;
     }
     end_line
@@ -566,8 +633,13 @@ fn extract_rust_symbols(lines: &[&str]) -> Vec<SymbolSpan> {
     for (idx, code_line) in masked.iter().enumerate() {
         let orig_line = lines[idx];
         if let Some(caps) = RUST_SYMBOL_RE.captures(code_line) {
-            let kind = caps.get(1).map_or("", |m| m.as_str()).to_string();
-            let name = caps.get(2).map_or_else(
+            let kind = caps
+                .get(1)
+                .or_else(|| caps.get(2))
+                .or_else(|| caps.get(3))
+                .map_or("", |m| m.as_str())
+                .to_string();
+            let name = caps.get(4).map_or_else(
                 || {
                     orig_line
                         .split_whitespace()
@@ -581,7 +653,7 @@ fn extract_rust_symbols(lines: &[&str]) -> Vec<SymbolSpan> {
                 name,
                 kind,
                 start_line: idx + 1,
-                end_line: track_brace_end(lines, idx, BraceSyntax::Rust),
+                end_line: track_brace_end(lines, &masked, idx, BraceSyntax::Rust),
                 signature: orig_line.trim().to_string(),
             });
         }
@@ -618,7 +690,7 @@ fn extract_ts_symbols(lines: &[&str]) -> Vec<SymbolSpan> {
                 name,
                 kind,
                 start_line: idx + 1,
-                end_line: track_brace_end(lines, idx, BraceSyntax::JsTs),
+                end_line: track_brace_end(lines, &masked, idx, BraceSyntax::JsTs),
                 signature: orig_line.trim().to_string(),
             });
         }
@@ -627,13 +699,11 @@ fn extract_ts_symbols(lines: &[&str]) -> Vec<SymbolSpan> {
 }
 
 fn extract_py_symbols(lines: &[&str]) -> Vec<SymbolSpan> {
-    let in_docstring = mask_py_docstring_lines(lines);
+    let masked = mask_py_multiline_strings(lines);
     let mut symbols = Vec::new();
-    for (idx, line) in lines.iter().enumerate() {
-        if in_docstring[idx] {
-            continue;
-        }
-        if let Some(caps) = PY_SYMBOL_RE.captures(line) {
+    for (idx, code_line) in masked.iter().enumerate() {
+        let orig_line = lines[idx];
+        if let Some(caps) = PY_SYMBOL_RE.captures(code_line) {
             let indent_str = caps.get(1).map_or("", |m| m.as_str());
             let kind = caps.get(2).map_or("", |m| m.as_str()).to_string();
             let name = caps.get(3).map_or("", |m| m.as_str()).to_string();
@@ -642,7 +712,7 @@ fn extract_py_symbols(lines: &[&str]) -> Vec<SymbolSpan> {
                 kind,
                 start_line: idx + 1,
                 end_line: track_python_indent_end(lines, idx, indent_width(indent_str)),
-                signature: line.trim().to_string(),
+                signature: orig_line.trim().to_string(),
             });
         }
     }
@@ -660,7 +730,7 @@ fn extract_go_symbols(lines: &[&str]) -> Vec<SymbolSpan> {
                 name,
                 kind: "func".to_string(),
                 start_line: idx + 1,
-                end_line: track_brace_end(lines, idx, BraceSyntax::Go),
+                end_line: track_brace_end(lines, &masked, idx, BraceSyntax::Go),
                 signature: orig_line.trim().to_string(),
             });
         } else if let Some(caps) = GO_TYPE_RE.captures(code_line) {
@@ -670,7 +740,7 @@ fn extract_go_symbols(lines: &[&str]) -> Vec<SymbolSpan> {
                 name,
                 kind,
                 start_line: idx + 1,
-                end_line: track_brace_end(lines, idx, BraceSyntax::Go),
+                end_line: track_brace_end(lines, &masked, idx, BraceSyntax::Go),
                 signature: orig_line.trim().to_string(),
             });
         }
@@ -694,17 +764,12 @@ fn extract_symbols_for_file(path: &Path, content: &str) -> Vec<SymbolSpan> {
 }
 
 fn analyze_structure(
+    cwd: &Path,
     dir_path: &Path,
     max_depth: usize,
     cancel: &CancellationToken,
 ) -> Result<String, String> {
-    if !dir_path.exists() {
-        return Err(format!("Directory not found: {}", dir_path.display()));
-    }
-    if !dir_path.is_dir() {
-        return Err(format!("Path is not a directory: {}", dir_path.display()));
-    }
-
+    let explicit_protected = context::path_targets_protected_credential(cwd, dir_path);
     let mut total_files: usize = 0;
     let mut total_dirs: usize = 0;
     let mut ext_counts: BTreeMap<String, usize> = BTreeMap::new();
@@ -712,14 +777,24 @@ fn analyze_structure(
     let mut seen_entries: usize = 0;
     let mut truncated_walk = false;
 
-    let walker = WalkBuilder::new(dir_path)
+    let mut builder = WalkBuilder::new(dir_path);
+    builder
         .max_depth(Some(max_depth))
         .standard_filters(true)
         // .gitignore must apply even when the directory was exported without
         // its .git metadata, matching grep/find behaviour.
         .require_git(false)
         .sort_by_file_name(|a, b| a.cmp(b))
-        .build();
+        .filter_entry(move |e| {
+            if e.depth() == 0 {
+                return true;
+            }
+            let Some(name) = e.file_name().to_str() else {
+                return true;
+            };
+            explicit_protected || !context::is_protected_credential_name(name)
+        });
+    let walker = builder.build();
 
     let root_canon = dir_path.canonicalize().unwrap_or_else(|_| dir_path.to_path_buf());
 
@@ -892,10 +967,11 @@ fn analyze_focus(path: &Path, content: &str, symbol: &str) -> Result<String, Str
     }
 }
 
-async fn read_source_for_analysis(path: &Path, path_str: &str) -> Result<String, String> {
-    let meta = tokio::fs::metadata(path)
-        .await
-        .map_err(|e| format!("Failed to stat file {}: {}", path_str, e))?;
+async fn read_source_for_analysis(
+    path: &Path,
+    path_str: &str,
+    meta: &std::fs::Metadata,
+) -> Result<String, String> {
     if meta.is_dir() {
         return Err(format!("Path is a directory: {}", path_str));
     }
@@ -1011,37 +1087,48 @@ impl AgentTool for AnalyzeTool {
 
         let output = match mode {
             "structure" => {
+                if meta.is_none() {
+                    return Err(format!("Directory not found: {}", resolved_path.display()));
+                }
+                if !is_dir {
+                    return Err(format!(
+                        "Path is not a directory: {}",
+                        resolved_path.display()
+                    ));
+                }
                 let depth = arguments
                     .get("depth")
                     .and_then(|v| v.as_u64())
                     .unwrap_or(2)
                     .clamp(1, 5) as usize;
+                let cwd = self.cwd.clone();
                 let path = resolved_path.clone();
                 let token = cancellation_token.clone();
-                tokio::task::spawn_blocking(move || analyze_structure(&path, depth, &token))
+                tokio::task::spawn_blocking(move || analyze_structure(&cwd, &path, depth, &token))
                     .await
                     .map_err(|e| format!("Analyze task failed: {e}"))??
             }
             "symbols" => {
-                if meta.is_none() {
+                let Some(ref file_meta) = meta else {
                     return Err(format!("File not found: {}", resolved_path.display()));
-                }
+                };
                 if is_dir {
                     return Err(format!(
                         "Path {} is a directory. Use mode 'structure' instead.",
                         resolved_path.display()
                     ));
                 }
-                let content = read_source_for_analysis(&resolved_path, path_str).await?;
+                let content =
+                    read_source_for_analysis(&resolved_path, path_str, file_meta).await?;
                 let path = resolved_path.clone();
                 tokio::task::spawn_blocking(move || analyze_symbols(&path, &content))
                     .await
                     .map_err(|e| format!("Analyze task failed: {e}"))??
             }
             "focus" => {
-                if meta.is_none() {
+                let Some(ref file_meta) = meta else {
                     return Err(format!("File not found: {}", resolved_path.display()));
-                }
+                };
                 if is_dir {
                     return Err(format!(
                         "Path {} is a directory. Use mode 'structure' instead.",
@@ -1055,7 +1142,8 @@ impl AgentTool for AnalyzeTool {
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string();
-                let content = read_source_for_analysis(&resolved_path, path_str).await?;
+                let content =
+                    read_source_for_analysis(&resolved_path, path_str, file_meta).await?;
                 let path = resolved_path.clone();
                 tokio::task::spawn_blocking(move || analyze_focus(&path, &content, &symbol))
                     .await
@@ -1071,8 +1159,8 @@ impl AgentTool for AnalyzeTool {
 
         let output = truncate_head(
             &output,
-            MAX_ANALYZE_CHARS,
-            "\n... [Output truncated to 24000 characters. Use focus mode or specific file paths]",
+            MAX_ANALYZE_BYTES,
+            "\n... [Output truncated to 24000 bytes. Use focus mode or specific file paths]",
         );
         Ok(AgentToolResult::text(output))
     }
@@ -1204,5 +1292,82 @@ mod tests {
         let py_src = "'''\ndef fake_py():\n    pass\n'''\ndef real_py():\n    return 1\n";
         let py_syms = extract_symbols_for_file(Path::new("m.py"), py_src);
         assert_eq!(py_syms.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), vec!["real_py"]);
+    }
+
+    #[tokio::test]
+    async fn analyze_structure_hides_protected_credential_files() {
+        let dir = crate::TempTestDir::new("analyze_cred_filter");
+        std::fs::write(dir.path().join("main.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(dir.path().join("auth.json"), "{}").unwrap();
+        std::fs::write(dir.path().join("mcp-auth.json"), "{}").unwrap();
+        std::fs::write(dir.path().join("trust.json"), "{}").unwrap();
+        std::fs::write(dir.path().join(".env.local"), "SECRET=1").unwrap();
+
+        let tool = AnalyzeTool::new(dir.path().to_path_buf());
+        let args = json!({ "path": ".", "mode": "structure" })
+            .as_object()
+            .unwrap()
+            .clone();
+        let res = tool
+            .execute("tc", args, CancellationToken::new(), None)
+            .await
+            .unwrap();
+        let txt = match &res.content[0] {
+            mehh_ai::ToolResultContentBlock::Text(t) => t.text.clone(),
+            _ => panic!("expected text"),
+        };
+        assert!(txt.contains("main.rs"), "{txt}");
+        for hidden in ["auth.json", "mcp-auth.json", "trust.json", ".env.local"] {
+            assert!(!txt.contains(hidden), "must hide '{hidden}':\n{txt}");
+        }
+    }
+
+    #[test]
+    fn analyze_handles_rust_const_fn_and_python_multiline_strings_and_signatures() {
+        let rs_src = concat!(
+            "pub const fn answer() -> usize {\n    42\n}\n",
+            "const unsafe fn raw_fn() {}\n",
+            "pub const LIMIT: usize = 10;\n",
+            "pub unsafe trait Marker {}\n",
+            "unsafe impl Send for Foo {}\n",
+        );
+        let rs_syms = extract_symbols_for_file(Path::new("lib.rs"), rs_src);
+        assert_eq!(rs_syms.len(), 5, "syms: {rs_syms:?}");
+        assert_eq!(rs_syms[0].kind, "fn");
+        assert_eq!(rs_syms[0].name, "answer");
+        assert_eq!(rs_syms[1].kind, "fn");
+        assert_eq!(rs_syms[1].name, "raw_fn");
+        assert_eq!(rs_syms[2].kind, "const");
+        assert_eq!(rs_syms[2].name, "LIMIT");
+        assert_eq!(rs_syms[3].kind, "trait");
+        assert_eq!(rs_syms[3].name, "Marker");
+        assert_eq!(rs_syms[4].kind, "impl");
+        assert_eq!(rs_syms[4].name, "Send");
+
+        let py_src = concat!(
+            "SQL = \"\"\"\n",
+            "def fake_inside_sql():\n",
+            "    pass\n",
+            "\"\"\"\n",
+            "DOC = r'''\n",
+            "class FakeClass:\n",
+            "    pass\n",
+            "'''\n",
+            "def real_fn(\n",
+            "    a: int,\n",
+            ") -> int:\n",
+            "    query = \"\"\"\n",
+            "SELECT *\n",
+            "FROM t\n",
+            "\"\"\"\n",
+            "    return a\n",
+            "def after():\n",
+            "    return 1\n",
+        );
+        let py_syms = extract_symbols_for_file(Path::new("m.py"), py_src);
+        let names: Vec<&str> = py_syms.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, vec!["real_fn", "after"]);
+        assert_eq!(py_syms[0].start_line, 9);
+        assert_eq!(py_syms[0].end_line, 16);
     }
 }

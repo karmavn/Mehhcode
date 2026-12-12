@@ -249,7 +249,7 @@ pub(crate) fn read_bounded_moim(cwd: &Path) -> Option<String> {
         Err(_) => return None,
     };
 
-    let clean = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+    let clean = mehh_ai::strip_utf8_bom(raw);
     let clamped = if clean.len() > MAX_MOIM_BYTES {
         let mut end = MAX_MOIM_BYTES;
         while end > 0 && !clean.is_char_boundary(end) {

@@ -1,61 +1,182 @@
 use super::*;
 use super::tasks::{cycle_active_setting_and_refresh, spawn_oauth_login, trigger_model_refresh};
 
+fn build_scoped_approval_rule(
+    tool_name: &str,
+    args: &serde_json::Map<String, serde_json::Value>,
+    cwd: &std::path::Path,
+    persist: bool,
+) -> Result<crate::permissions::PermissionRule, String> {
+    if mehh_execpolicy::is_shell_tool(tool_name) {
+        let Some(cmd) = args.get("command").and_then(|v| v.as_str()) else {
+            return Err("No rule saved: missing shell command".to_string());
+        };
+        if let Some(egress_kind) = crate::tool_inspection::detect_outbound_egress_for_tool(tool_name, cmd) {
+            return Err(format!(
+                "No rule saved: outbound egress command ({egress_kind}) always requires approval"
+            ));
+        }
+        let Some(prefix) = mehh_execpolicy::safe_rule_prefix_with_dialect(
+            cmd,
+            mehh_execpolicy::ShellDialect::for_tool(tool_name),
+        ) else {
+            return Err(
+                "No rule saved: command is compound or too broad to allow safely".to_string(),
+            );
+        };
+        return Ok(crate::permissions::PermissionRule {
+            tool_name: tool_name.to_ascii_lowercase(),
+            arg_prefix: Some(prefix),
+            path_glob: None,
+            action: crate::permissions::PermissionAction::AlwaysAllow,
+        });
+    }
+
+    if tool_name.eq_ignore_ascii_case("web_fetch") {
+        let Some(raw_url) = args.get("url").and_then(|v| v.as_str()) else {
+            return Err("No rule saved: web_fetch requires a valid URL to scope the rule".to_string());
+        };
+        let parsed = mehh_ai::http_safety::normalize_and_validate_http_url(raw_url)
+            .map_err(|e| format!("No rule saved: invalid URL for web_fetch rule: {e}"))?;
+        let host = mehh_ai::http_safety::normalized_url_host(&parsed)
+            .ok_or_else(|| "No rule saved: web_fetch URL has no host".to_string())?;
+        let host_fmt = if host.contains(':') {
+            format!("[{host}]")
+        } else {
+            host
+        };
+        let port = parsed.port().map(|p| format!(":{p}")).unwrap_or_default();
+        let origin = format!("{}://{}{}", parsed.scheme(), host_fmt, port);
+        return Ok(crate::permissions::PermissionRule {
+            tool_name: tool_name.to_ascii_lowercase(),
+            arg_prefix: Some(origin),
+            path_glob: None,
+            action: crate::permissions::PermissionAction::AlwaysAllow,
+        });
+    }
+
+    if tool_name.eq_ignore_ascii_case("web_search") {
+        return Err(
+            "No rule saved: web_search queries cannot be safely auto-scoped to Always Allow"
+                .to_string(),
+        );
+    }
+
+    let lower = tool_name.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "read" | "write" | "edit" | "ls" | "find" | "grep" | "analyze" | "undo_edit"
+    ) {
+        let raw_path = args
+            .get("path")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .or_else(|| matches!(lower.as_str(), "ls" | "find" | "grep").then_some("."));
+        let Some(raw_path) = raw_path else {
+            return Err(format!(
+                "No rule saved: multi-file or omitted-path '{tool_name}' cannot be scoped to a single rule"
+            ));
+        };
+        let resolved = crate::tool_inspection::resolve_existing_path(cwd, raw_path)
+            .ok_or_else(|| format!("No rule saved: cannot resolve target path '{raw_path}'"))?;
+        let resolved_text = resolved.to_string_lossy();
+        let stripped_resolved = crate::settings::strip_windows_verbatim_prefix(&resolved_text);
+        let target_str = if persist {
+            stripped_resolved.replace('\\', "/")
+        } else {
+            let cwd_resolved = crate::tool_inspection::resolve_existing_path(cwd, "")
+                .ok_or_else(|| "No rule saved: cannot resolve current working directory".to_string())?;
+            let cwd_text = cwd_resolved.to_string_lossy();
+            let stripped_cwd = crate::settings::strip_windows_verbatim_prefix(&cwd_text);
+            std::path::Path::new(stripped_resolved.as_ref())
+                .strip_prefix(std::path::Path::new(stripped_cwd.as_ref()))
+                .ok()
+                .map(|rel| {
+                    if rel.as_os_str().is_empty() {
+                        ".".to_string()
+                    } else {
+                        rel.to_string_lossy().replace('\\', "/")
+                    }
+                })
+                .unwrap_or_else(|| stripped_resolved.replace('\\', "/"))
+        };
+        let escaped_glob = crate::permissions::escape_glob_literal(&target_str);
+        return Ok(crate::permissions::PermissionRule {
+            tool_name: lower,
+            arg_prefix: None,
+            path_glob: Some(escaped_glob),
+            action: crate::permissions::PermissionAction::AlwaysAllow,
+        });
+    }
+
+    Err(format!(
+        "No rule saved: tool '{tool_name}' cannot be auto-scoped to a blanket Always Allow rule"
+    ))
+}
+
 pub(super) async fn apply_tool_approval_decision(
     decision: ToolApprovalDecision,
     session: &mut AgentSession,
     state: &mut InteractiveState,
 ) {
-    state.selector = None;
+    if state.selector.take().is_some() {
+        state.bump_modal_generation();
+    }
     state.approval_first_rendered_at = None;
     if let Some(pending) = state.pending_approval.take() {
         if pending.reply_tx.is_closed() {
             return;
         }
-        if decision.persist_rule || decision.session_rule {
-            let arg_prefix = pending
-                .args
-                .get("command")
-                .and_then(|v| v.as_str())
-                .and_then(|cmd| {
-                    mehh_execpolicy::safe_rule_prefix_with_dialect(
-                        cmd,
-                        mehh_execpolicy::ShellDialect::for_tool(&pending.tool_name),
-                    )
-                });
-            if mehh_execpolicy::is_shell_tool(&pending.tool_name) && arg_prefix.is_none() {
-                state.items.push(TranscriptItem::System(
-                    "No rule saved: command is compound or too broad to allow safely".to_string(),
-                ));
-            } else {
-                let rule = crate::permissions::PermissionRule {
-                    tool_name: pending.tool_name.clone(),
-                    arg_prefix,
-                    path_glob: None,
-                    action: crate::permissions::PermissionAction::AlwaysAllow,
-                };
-                let save_result = if decision.persist_rule {
-                    Some(session.inspection_manager.add_permission_rule(rule).await)
-                } else {
-                    session.inspection_manager.add_session_permission_rule(rule).await;
-                    None
-                };
-                state.items.push(TranscriptItem::System(
-                    permission_rule_status_message(
-                        decision.persist_rule,
-                        &pending.tool_name,
-                        save_result.as_ref(),
-                    ),
-                ));
+        if decision.allow && (decision.persist_rule || decision.session_rule) {
+            match build_scoped_approval_rule(
+                &pending.tool_name,
+                &pending.args,
+                &session.cwd,
+                decision.persist_rule,
+            ) {
+                Err(msg) => {
+                    state.items.push(TranscriptItem::System(msg));
+                }
+                Ok(rule) => {
+                    let save_result = if decision.persist_rule {
+                        session.inspection_manager.add_permission_rule(rule).await
+                    } else {
+                        session
+                            .inspection_manager
+                            .try_add_session_permission_rule(rule)
+                            .await
+                    };
+                    state.items.push(TranscriptItem::System(
+                        permission_rule_status_message(
+                            decision.persist_rule,
+                            &pending.tool_name,
+                            Some(&save_result),
+                        ),
+                    ));
+                }
             }
         }
         let _ = pending.reply_tx.send(decision.allow);
     }
 }
 
+fn is_invisible_format_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{061C}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{FEFF}'
+    )
+}
+
 /// Routes pasted text safely: into active `ConnectInput`, dropped when another modal/approval
 /// blocks editor input, or inserted into `editor` otherwise. Returns true when a re-render is needed.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(in crate::interactive) fn handle_interactive_paste(
     pasted: &str,
     session: &AgentSession,
@@ -81,11 +202,12 @@ pub(in crate::interactive) fn handle_interactive_paste_with_tx(
     if state.selector.is_some() {
         return false;
     }
+    if pasted.is_empty() {
+        return false;
+    }
     editor.insert_text(pasted);
-    let text = editor.text();
     super::super::commands::update_autocomplete_for_state(
         editor,
-        &text,
         session,
         state,
         agent_tx,
@@ -100,13 +222,13 @@ pub(in crate::interactive) fn handle_connect_input_paste(pasted: &str, state: &m
     };
     let clean: String = pasted
         .chars()
-        .filter(|c| !c.is_control() && !matches!(c, '\r' | '\n'))
+        .filter(|c| !c.is_control() && !c.is_whitespace() && !is_invisible_format_char(*c))
         .collect();
-    let trimmed = clean.trim();
-    if !trimmed.is_empty() {
-        inp.value.push_str(trimmed);
-        inp.error = None;
+    if clean.is_empty() {
+        return false;
     }
+    inp.value.push_str(&clean);
+    inp.error = None;
     true
 }
 
@@ -136,13 +258,17 @@ pub(in crate::interactive) async fn handle_connect_input_key(
         }
         "enter" => {
             if state.is_busy {
-                state.items.push(TranscriptItem::System(
-                    "Cannot modify provider credentials while a turn is running.".to_string(),
-                ));
+                let msg = "Cannot modify provider credentials while a turn is running.";
+                if let Some(ref mut inp) = state.connect_input {
+                    inp.error = Some(msg.to_string());
+                }
+                state.items.push(TranscriptItem::System(msg.to_string()));
                 return;
             }
             let Some(inp) = state.connect_input.clone() else {
-                state.selector = None;
+                if state.selector.take().is_some() {
+                    state.bump_modal_generation();
+                }
                 return;
             };
             let val = inp.value.trim().to_string();
@@ -182,16 +308,10 @@ pub(in crate::interactive) async fn handle_connect_input_key(
                 }
                 ConnectInputKind::CustomProviderId => {
                     let id = val.to_ascii_lowercase();
-                    if id.is_empty()
-                        || id == "__custom__"
-                        || id.starts_with("__action:")
-                        || !id
-                            .chars()
-                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-                    {
+                    if !crate::models_config::is_valid_custom_provider_id(&id) {
                         if let Some(ref mut cur) = state.connect_input {
                             cur.error = Some(
-                                "Use letters, digits, '-', '_', or '.' (e.g. ollama)".to_string(),
+                                "Use letters, digits, '-', '_', or '.' without leading/trailing '.' or '..' (e.g. ollama)".to_string(),
                             );
                         }
                         return;
@@ -236,6 +356,25 @@ pub(in crate::interactive) async fn handle_connect_input_key(
                     provider_id,
                     base_url,
                 } => {
+                    let prev_cred = if !val.is_empty() {
+                        let auth_path = state.auth_file.clone();
+                        let pid = provider_id.clone();
+                        tokio::task::spawn_blocking(move || {
+                            crate::auth::load_auth_entries(auth_path.as_deref())
+                                .ok()
+                                .and_then(|entries| {
+                                    entries
+                                        .into_iter()
+                                        .find(|(k, _)| k.eq_ignore_ascii_case(&pid))
+                                        .map(|(_, v)| v)
+                                })
+                        })
+                        .await
+                        .ok()
+                        .flatten()
+                    } else {
+                        None
+                    };
                     if !val.is_empty() {
                         if let Err(e) =
                             perform_login(&provider_id, Some(&val), state.auth_file.as_deref()).await
@@ -254,6 +393,22 @@ pub(in crate::interactive) async fn handle_connect_input_key(
                     )
                     .await
                     {
+                        if !val.is_empty() {
+                            if let Some(prev) = prev_cred {
+                                let _ = crate::auth::save_credential_async(
+                                    &provider_id,
+                                    &prev,
+                                    state.auth_file.as_deref(),
+                                )
+                                .await;
+                            } else {
+                                let _ = crate::auth::remove_credential_async(
+                                    &provider_id,
+                                    state.auth_file.as_deref(),
+                                )
+                                .await;
+                            }
+                        }
                         if let Some(ref mut cur) = state.connect_input {
                             cur.error = Some(format!("Failed to save provider config: {e}"));
                         }
@@ -288,7 +443,7 @@ pub(in crate::interactive) async fn handle_connect_input_key(
         other => {
             let mut chars = other.chars();
             if let (Some(ch), None) = (chars.next(), chars.next()) {
-                if !ch.is_control() && !ch.is_whitespace() {
+                if !ch.is_control() && !ch.is_whitespace() && !is_invisible_format_char(ch) {
                     if let Some(ref mut inp) = state.connect_input {
                         inp.value.push(ch);
                         inp.error = None;
@@ -300,12 +455,34 @@ pub(in crate::interactive) async fn handle_connect_input_key(
 }
 
 /// Handles keyboard input while any non-approval selector modal is open.
+#[cfg(test)]
 pub(in crate::interactive) async fn handle_non_approval_selector_key(
     key_str: &str,
     keybindings: &Keybindings,
     session: &mut AgentSession,
     state: &mut InteractiveState,
     agent_tx: &tokio::sync::mpsc::UnboundedSender<AgentSignal>,
+) -> Option<tokio::task::AbortHandle> {
+    handle_non_approval_selector_key_with_mcp(
+        key_str,
+        keybindings,
+        session,
+        state,
+        agent_tx,
+        None,
+        false,
+    )
+    .await
+}
+
+pub(in crate::interactive) async fn handle_non_approval_selector_key_with_mcp(
+    key_str: &str,
+    keybindings: &Keybindings,
+    session: &mut AgentSession,
+    state: &mut InteractiveState,
+    agent_tx: &tokio::sync::mpsc::UnboundedSender<AgentSignal>,
+    mcp_manager: Option<&mut McpManager>,
+    codemode_enabled: bool,
 ) -> Option<tokio::task::AbortHandle> {
     if key_str != "escape" && keybindings.matches(key_str, TuiAction::Interrupt) {
         state.close_modal();
@@ -328,12 +505,34 @@ pub(in crate::interactive) async fn handle_non_approval_selector_key(
     let is_settings = state.selector.as_ref().map(|s| s.kind) == Some(SelectorKind::Settings);
     match key_str {
         "left" | "right" if is_settings => {
+            if state.is_busy {
+                if let Some(ref mut sl) = state.selector.as_mut().and_then(|s| s.settings_list.as_mut()) {
+                    sl.set_status("Cannot change settings while a turn is running.", true);
+                } else {
+                    state.close_modal();
+                    state.items.push(TranscriptItem::System(
+                        "Cannot change settings while a turn is running.".to_string(),
+                    ));
+                }
+                return None;
+            }
             if let Some(id) = state.selector.as_ref().and_then(settings_selected_id) {
                 cycle_active_setting_and_refresh(&id, key_str == "right", session, state).await;
             }
         }
         "enter" | " " | "space" if key_str == "enter" || is_settings => {
             if is_settings {
+                if state.is_busy {
+                    if let Some(ref mut sl) = state.selector.as_mut().and_then(|s| s.settings_list.as_mut()) {
+                        sl.set_status("Cannot change settings while a turn is running.", true);
+                    } else {
+                        state.close_modal();
+                        state.items.push(TranscriptItem::System(
+                            "Cannot change settings while a turn is running.".to_string(),
+                        ));
+                    }
+                    return None;
+                }
                 if let Some(id) = state.selector.as_ref().and_then(settings_selected_id) {
                     cycle_active_setting_and_refresh(&id, true, session, state).await;
                 }
@@ -345,7 +544,33 @@ pub(in crate::interactive) async fn handle_non_approval_selector_key(
                 .and_then(|s| s.list.selected_item())
                 .cloned()?;
             let kind = state.selector.as_ref().map(|s| s.kind);
+            if state.is_busy {
+                let busy_msg = match kind {
+                    Some(SelectorKind::Model) => {
+                        Some("Cannot switch models while a turn is running.")
+                    }
+                    Some(SelectorKind::Tree) => {
+                        Some("Cannot switch branches while a turn is running.")
+                    }
+                    Some(SelectorKind::Resume) if item.id == "__action:new_session" => {
+                        Some("Cannot start a new session while a turn is running.")
+                    }
+                    Some(SelectorKind::Resume) if item.id != "__action:current_session" => {
+                        Some("Cannot switch sessions while a turn is running.")
+                    }
+                    Some(SelectorKind::Login) | Some(SelectorKind::ConnectMethod) => {
+                        Some("Cannot modify provider credentials while a turn is running.")
+                    }
+                    _ => None,
+                };
+                if let Some(msg) = busy_msg {
+                    state.status = Some(msg.to_string());
+                    state.items.push(TranscriptItem::System(msg.to_string()));
+                    return None;
+                }
+            }
             state.selector = None;
+            state.bump_modal_generation();
             if kind != Some(SelectorKind::Theme) {
                 if let Some(orig) = state.theme_preview_restore.take() {
                     state.set_theme(orig);
@@ -353,11 +578,7 @@ pub(in crate::interactive) async fn handle_non_approval_selector_key(
             }
             match kind {
                 Some(SelectorKind::Model) => {
-                    if state.is_busy {
-                        state.items.push(TranscriptItem::System(
-                            "Cannot switch models while a turn is running.".to_string(),
-                        ));
-                    } else if item.id == "__action:connect_provider" {
+                    if item.id == "__action:connect_provider" {
                         open_connect_provider_selector(session, state);
                     } else if item.id == "__action:refresh_models" {
                         trigger_model_refresh("__all__", session, state, true, agent_tx).await;
@@ -398,7 +619,7 @@ pub(in crate::interactive) async fn handle_non_approval_selector_key(
                 }
                 Some(SelectorKind::Theme) => {
                     let prev = state.theme_preview_restore.take();
-                    let msg = apply_theme_choice(&item.id, session, state);
+                    let msg = apply_theme_choice(&item.id, session, state).await;
                     if !msg.starts_with("Theme set to") {
                         if let Some(orig) = prev {
                             state.set_theme(orig);
@@ -407,48 +628,39 @@ pub(in crate::interactive) async fn handle_non_approval_selector_key(
                     state.items.push(TranscriptItem::System(msg));
                 }
                 Some(SelectorKind::Tree) => {
-                    if state.is_busy {
-                        state.items.push(TranscriptItem::System(
-                            "Cannot switch branches while a turn is running.".to_string(),
-                        ));
-                    } else {
-                        match session.navigate_tree(&item.id, false, None).await {
-                            Ok(_) => {
-                                super::super::commands::finish_interactive_session_switch(
-                                    session, state,
-                                )
-                                .await;
-                                crate::interactive::state::sync_state_from_session(state, session);
-                                state.items.push(TranscriptItem::System(format!(
-                                    "Switched to branch at {}",
-                                    item.id
-                                )));
-                            }
-                            Err(e) => state.items.push(TranscriptItem::System(format!(
-                                "Failed to switch branch: {e}"
-                            ))),
+                    match session.navigate_tree(&item.id, false, None).await {
+                        Ok(_) => {
+                            super::super::commands::finish_interactive_session_switch(
+                                session, state,
+                            )
+                            .await;
+                            crate::interactive::state::sync_state_from_session(state, session);
+                            state.items.push(TranscriptItem::System(format!(
+                                "Switched to branch at {}",
+                                item.id
+                            )));
                         }
+                        Err(e) => state.items.push(TranscriptItem::System(format!(
+                            "Failed to switch branch: {e}"
+                        ))),
                     }
                 }
                 Some(SelectorKind::Resume) => {
                     if item.id == "__action:new_session" {
-                        if state.is_busy {
-                            state.items.push(TranscriptItem::System(
-                                "Cannot start a new session while a turn is running.".to_string(),
-                            ));
-                        } else {
-                            let _ = handle_slash_command("/new", session, state, None, false).await;
-                        }
+                        let _ = handle_slash_command(
+                            "/new",
+                            session,
+                            state,
+                            mcp_manager,
+                            codemode_enabled,
+                        )
+                        .await;
                     } else if item.id == "__action:current_session" {
                         // Already active; nothing to switch.
-                    } else if state.is_busy {
-                        state.items.push(TranscriptItem::System(
-                            "Cannot switch sessions while a turn is running.".to_string(),
-                        ));
                     } else {
                         match SessionManager::open_existing_file(
                             std::path::Path::new(&item.id),
-                            session.cwd.clone(),
+                            &session.cwd,
                         )
                         {
                             Ok(mgr) => {
@@ -470,26 +682,14 @@ pub(in crate::interactive) async fn handle_non_approval_selector_key(
                     }
                 }
                 Some(SelectorKind::Login) => {
-                    if state.is_busy {
-                        state.items.push(TranscriptItem::System(
-                            "Cannot modify provider credentials while a turn is running."
-                                .to_string(),
-                        ));
-                    } else {
-                        open_connect_for_provider(&item.id, session, state);
-                    }
+                    open_connect_for_provider(&item.id, session, state);
                 }
                 Some(SelectorKind::ConnectMethod) => {
                     let target = state
                         .connect_provider_target
                         .take()
                         .unwrap_or_default();
-                    if state.is_busy {
-                        state.items.push(TranscriptItem::System(
-                            "Cannot modify provider credentials while a turn is running."
-                                .to_string(),
-                        ));
-                    } else if !target.is_empty() {
+                    if !target.is_empty() {
                         match item.id.as_str() {
                             "oauth" => {
                                 let auth_file = state.auth_file.clone();
@@ -536,10 +736,12 @@ pub(in crate::interactive) async fn handle_non_approval_selector_key(
             }
         }
         "escape" => {
-            let had_filter = state
-                .selector
-                .as_ref()
-                .is_some_and(|s| !s.list.filter.is_empty());
+            let had_filter = state.selector.as_ref().is_some_and(|s| {
+                !s.list.filter.is_empty()
+                    || s.settings_list
+                        .as_ref()
+                        .is_some_and(|sl| !sl.filter.is_empty())
+            });
             if had_filter {
                 if let Some(sel) = state.selector.as_mut() {
                     sel.list.set_filter("");
@@ -565,7 +767,7 @@ pub(in crate::interactive) async fn handle_non_approval_selector_key(
                             _ => {}
                         }
                         sl.clear_status();
-                        sel.list.selected = sl.selected;
+                        sync_settings_list_selection(sel);
                     } else {
                         match key_str {
                             "up" => sel.list.move_up(),
@@ -616,6 +818,7 @@ pub(in crate::interactive) async fn handle_mouse_event(
     .0
 }
 
+#[cfg(test)]
 pub(in crate::interactive) async fn handle_mouse_event_inner(
     mouse: crossterm::event::MouseEvent,
     session: &mut AgentSession,
@@ -625,38 +828,87 @@ pub(in crate::interactive) async fn handle_mouse_event_inner(
     keybindings: &Keybindings,
     agent_tx: &tokio::sync::mpsc::UnboundedSender<AgentSignal>,
 ) -> (bool, Option<tokio::task::AbortHandle>) {
+    handle_mouse_event_with_mcp(
+        mouse,
+        session,
+        state,
+        editor,
+        wheel_accelerator,
+        keybindings,
+        agent_tx,
+        None,
+        false,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(in crate::interactive) async fn handle_mouse_event_with_mcp(
+    mouse: crossterm::event::MouseEvent,
+    session: &mut AgentSession,
+    state: &mut InteractiveState,
+    editor: &mut Editor,
+    wheel_accelerator: &mut WheelScrollAccelerator,
+    keybindings: &Keybindings,
+    agent_tx: &tokio::sync::mpsc::UnboundedSender<AgentSignal>,
+    mcp_manager: Option<&mut McpManager>,
+    codemode_enabled: bool,
+) -> (bool, Option<tokio::task::AbortHandle>) {
     match mouse.kind {
         MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
             let up = matches!(mouse.kind, MouseEventKind::ScrollUp);
+            if state.selector.as_ref().is_some_and(|s| s.kind == SelectorKind::ToolApproval) {
+                if state.prune_stale_tool_approval() {
+                    return (true, None);
+                }
+                if !approval_guard_allows(
+                    state.approval_first_rendered_at,
+                    std::time::Instant::now(),
+                ) {
+                    return (false, None);
+                }
+            }
             if let Some(ref mut sel) = state.selector {
-                if sel.kind != SelectorKind::ConnectInput {
-                    if sel.kind == SelectorKind::Settings {
-                        if let Some(ref mut sl) = sel.settings_list {
-                            if up {
-                                sl.move_up();
-                            } else {
-                                sl.move_down();
-                            }
-                            sl.clear_status();
-                            sel.list.selected = sl.selected;
-                        } else if up {
-                            sel.list.move_up();
+                if sel.kind == SelectorKind::ConnectInput {
+                    return (false, None);
+                }
+                if sel.kind == SelectorKind::Settings {
+                    if let Some(ref mut sl) = sel.settings_list {
+                        if up {
+                            sl.move_up();
                         } else {
-                            sel.list.move_down();
+                            sl.move_down();
                         }
+                        sl.clear_status();
+                        sync_settings_list_selection(sel);
                     } else if up {
                         sel.list.move_up();
                     } else {
                         sel.list.move_down();
                     }
-                    sync_theme_preview(state);
-                    return (true, None);
+                } else if up {
+                    sel.list.move_up();
+                } else {
+                    sel.list.move_down();
                 }
+                sync_theme_preview(state);
+                return (true, None);
             }
-            let now_ms = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs_f64() * 1000.0)
-                .unwrap_or(0.0);
+            if let Some(ref mut ac) = editor.autocomplete {
+                if up {
+                    ac.move_up();
+                } else {
+                    ac.move_down();
+                }
+                return (true, None);
+            }
+            static SCROLL_EPOCH: std::sync::OnceLock<std::time::Instant> =
+                std::sync::OnceLock::new();
+            let now_ms = SCROLL_EPOCH
+                .get_or_init(std::time::Instant::now)
+                .elapsed()
+                .as_secs_f64()
+                * 1000.0;
             let lines = wheel_accelerator.next(if up { -1 } else { 1 }, now_ms);
             let max_scroll = state.last_max_scroll.load(Ordering::Relaxed);
             if up {
@@ -739,11 +991,24 @@ pub(in crate::interactive) async fn handle_mouse_event_inner(
                             "Cannot start a new session while a turn is running.".to_string(),
                         ));
                     } else {
-                        let _ = handle_slash_command("/new", session, state, None, false).await;
+                        let _ = handle_slash_command(
+                            "/new",
+                            session,
+                            state,
+                            mcp_manager,
+                            codemode_enabled,
+                        )
+                        .await;
                     }
                 }
                 ClickAction::OpenSettings => {
-                    let _ = handle_slash_command("/settings", session, state, None, false).await;
+                    if state.is_busy {
+                        state.items.push(TranscriptItem::System(
+                            "Cannot change settings while a turn is running.".to_string(),
+                        ));
+                    } else {
+                        let _ = handle_slash_command("/settings", session, state, None, false).await;
+                    }
                 }
                 ClickAction::OpenHelp => {
                     let _ = handle_slash_command("/help", session, state, None, false).await;
@@ -753,15 +1018,34 @@ pub(in crate::interactive) async fn handle_mouse_event_inner(
                     state.scroll_anchor.store(0, Ordering::Relaxed);
                 }
                 ClickAction::SelectModalRow(idx) => {
-                    if let Some(ref mut sel) = state.selector {
-                        sel.list.selected = idx;
+                    if state.rendered_modal_generation.load(Ordering::Relaxed)
+                        != state.modal_generation
+                    {
+                        return (false, None);
                     }
-                    spawned_task = handle_non_approval_selector_key(
+                    let Some(ref mut sel) = state.selector else {
+                        return (false, None);
+                    };
+                    if matches!(
+                        sel.kind,
+                        SelectorKind::Settings
+                            | SelectorKind::ConnectInput
+                            | SelectorKind::ToolApproval
+                    ) {
+                        return (false, None);
+                    }
+                    if idx >= sel.list.filtered_indices().len() {
+                        return (false, None);
+                    }
+                    sel.list.selected = idx;
+                    spawned_task = handle_non_approval_selector_key_with_mcp(
                         "enter",
                         keybindings,
                         session,
                         state,
                         agent_tx,
+                        mcp_manager,
+                        codemode_enabled,
                     )
                     .await;
                 }
@@ -769,15 +1053,56 @@ pub(in crate::interactive) async fn handle_mouse_event_inner(
                     filtered_idx,
                     setting_id,
                 } => {
-                    if let Some(ref mut sel) = state.selector {
-                        sel.list.selected = filtered_idx;
-                        if let Some(ref mut sl) = sel.settings_list {
-                            sl.selected = filtered_idx;
+                    if state.rendered_modal_generation.load(Ordering::Relaxed)
+                        != state.modal_generation
+                    {
+                        return (false, None);
+                    }
+                    if state.is_busy {
+                        if let Some(ref mut sl) =
+                            state.selector.as_mut().and_then(|s| s.settings_list.as_mut())
+                        {
+                            sl.set_status("Cannot change settings while a turn is running.", true);
+                        } else {
+                            state.close_modal();
+                            state.items.push(TranscriptItem::System(
+                                "Cannot change settings while a turn is running.".to_string(),
+                            ));
                         }
+                        return (true, None);
+                    }
+                    let Some(ref mut sel) = state.selector else {
+                        return (false, None);
+                    };
+                    if sel.kind != SelectorKind::Settings {
+                        return (false, None);
+                    }
+                    if let Some(ref mut sl) = sel.settings_list {
+                        let sl_filtered = sl.filtered_indices();
+                        let Some(&raw_idx) = sl_filtered.get(filtered_idx) else {
+                            return (false, None);
+                        };
+                        if sl.items.get(raw_idx).is_none_or(|it| it.id != setting_id) {
+                            return (false, None);
+                        }
+                        sl.selected = filtered_idx;
+                        sync_settings_list_selection(sel);
+                    } else {
+                        let list_filtered = sel.list.filtered_indices();
+                        let Some(&raw_idx) = list_filtered.get(filtered_idx) else {
+                            return (false, None);
+                        };
+                        if sel.list.items.get(raw_idx).is_none_or(|it| it.id != setting_id) {
+                            return (false, None);
+                        }
+                        sel.list.selected = filtered_idx;
                     }
                     cycle_active_setting_and_refresh(&setting_id, true, session, state).await;
                 }
                 ClickAction::ApproveToolChoice(choice_id) => {
+                    if state.prune_stale_tool_approval() {
+                        return (true, None);
+                    }
                     if !approval_guard_allows(
                         state.approval_first_rendered_at,
                         std::time::Instant::now(),
@@ -791,15 +1116,21 @@ pub(in crate::interactive) async fn handle_mouse_event_inner(
                     }
                 }
                 ClickAction::SelectAutocompleteRow(idx) => {
-                    if let Some(ref mut ac) = editor.autocomplete {
-                        ac.selected = idx;
-                    }
-                    if let EditorOutput::Changed(current_text) =
-                        editor.handle_editor_key("tab", keybindings)
+                    if state.rendered_autocomplete_generation.load(Ordering::Relaxed)
+                        != state.autocomplete_generation
                     {
+                        return (false, None);
+                    }
+                    let Some(ref mut ac) = editor.autocomplete else {
+                        return (false, None);
+                    };
+                    if idx >= ac.filtered_indices().len() {
+                        return (false, None);
+                    }
+                    ac.selected = idx;
+                    if editor.accept_autocomplete() {
                         super::super::commands::update_autocomplete_for_state(
                             editor,
-                            &current_text,
                             session,
                             state,
                             Some(agent_tx),
@@ -807,6 +1138,11 @@ pub(in crate::interactive) async fn handle_mouse_event_inner(
                     }
                 }
                 ClickAction::CloseModal => {
+                    if state.rendered_modal_generation.load(Ordering::Relaxed)
+                        != state.modal_generation
+                    {
+                        return (false, None);
+                    }
                     if !state.has_tool_approval() && state.selector.is_some() {
                         state.close_modal();
                     }
@@ -834,7 +1170,23 @@ pub(in crate::interactive) async fn handle_mouse_event_inner(
                     (true, None)
                 }
                 Some(ClickAction::SelectModalRow(idx)) => {
+                    if state.rendered_modal_generation.load(Ordering::Relaxed)
+                        != state.modal_generation
+                    {
+                        return (false, None);
+                    }
                     if let Some(ref mut sel) = state.selector {
+                        if matches!(
+                            sel.kind,
+                            SelectorKind::Settings
+                                | SelectorKind::ConnectInput
+                                | SelectorKind::ToolApproval
+                        ) {
+                            return (false, None);
+                        }
+                        if idx >= sel.list.filtered_indices().len() {
+                            return (false, None);
+                        }
                         sel.list.selected = idx;
                         sync_theme_preview(state);
                         return (true, None);
@@ -872,6 +1224,9 @@ pub(in crate::interactive) async fn handle_tool_approval_key(
         // Zero-frame guard: prompt has not rendered yet, reject all approval keypresses.
         return false;
     };
+    if !approval_guard_allows(Some(rendered_at), std::time::Instant::now()) {
+        return false;
+    }
     let selected_id = state
         .selector
         .as_ref()
@@ -905,10 +1260,6 @@ pub(in crate::interactive) async fn handle_tool_approval_key(
         _ => {}
     }
 
-    if !approval_guard_allows(Some(rendered_at), std::time::Instant::now()) {
-        return false;
-    }
-
     if let Some(decision) = tool_approval_decision(key_str, keybindings, selected_id.as_deref()) {
         apply_tool_approval_decision(decision, session, state).await;
         return true;
@@ -938,7 +1289,8 @@ pub(in crate::interactive) fn is_undo_slash_command(input: &str) -> bool {
 
 pub(in crate::interactive) fn scrub_sensitive_submission(editor: &mut Editor) {
     editor.scrub_last_history_if(|entry| {
-        let candidate = crate::interactive::state::peel_follow_up_prefixes(entry);
+        let candidate = crate::interactive::state::peel_follow_up_prefixes(entry.trim_start())
+            .trim_start();
         candidate
             .get(..6)
             .is_some_and(|p| p.eq_ignore_ascii_case("/login"))
@@ -946,46 +1298,84 @@ pub(in crate::interactive) fn scrub_sensitive_submission(editor: &mut Editor) {
     });
 }
 
-pub(in crate::interactive) fn queue_busy_submission(
+pub(in crate::interactive) async fn queue_busy_submission(
     trimmed: &str,
     force_follow_up: bool,
     session: &AgentSession,
     state: &mut InteractiveState,
-) {
+) -> bool {
+    let trimmed = trimmed.trim();
     let inner = crate::interactive::state::peel_follow_up_prefixes(trimmed);
     if is_login_slash_command(trimmed) || is_login_slash_command(inner) {
         state.items.push(TranscriptItem::System(
             "Cannot run /login while a turn is running; wait for the turn to finish and retry."
                 .to_string(),
         ));
-        return;
+        return false;
     }
     if is_undo_slash_command(trimmed) || is_undo_slash_command(inner) {
         state.items.push(TranscriptItem::System(
             "Cannot run /undo while a turn is running; wait for the turn to finish and retry."
                 .to_string(),
         ));
-        return;
+        return false;
     }
-    if force_follow_up {
-        session.follow_up(trimmed.to_string());
+    let blocked_cmd = super::super::commands::find_builtin_slash_command(trimmed)
+        .filter(|cmd| !cmd.eq_ignore_ascii_case("/follow-up"))
+        .or_else(|| {
+            super::super::commands::find_builtin_slash_command(inner)
+                .filter(|cmd| !cmd.eq_ignore_ascii_case("/follow-up"))
+        });
+    if let Some(cmd) = blocked_cmd {
         state.items.push(TranscriptItem::System(format!(
-            "Queued follow-up: {trimmed}"
+            "Cannot run {cmd} while a turn is running; wait for the turn to finish and retry."
         )));
-        return;
+        return false;
     }
-    match route_busy_input(trimmed) {
-        BusyInput::Steer(text) => {
-            session.steer(text.clone());
-            state.items.push(TranscriptItem::System(format!(
-                "Queued steering message: {text}"
-            )));
-        }
-        BusyInput::FollowUp(text) => {
-            session.follow_up(text.clone());
-            state.items.push(TranscriptItem::System(format!(
-                "Queued follow-up: {text}"
-            )));
-        }
+    let has_follow_up_prefix = crate::interactive::state::strip_follow_up_prefix(trimmed).is_some()
+        || trimmed.eq_ignore_ascii_case("/follow-up");
+    if has_follow_up_prefix && inner.is_empty() {
+        state.items.push(TranscriptItem::System(
+            "Usage: /follow-up <message>".to_string(),
+        ));
+        return false;
     }
+    let (is_follow_up, raw_msg) = if force_follow_up {
+        let msg = if has_follow_up_prefix { inner } else { trimmed };
+        if msg.is_empty() {
+            state.items.push(TranscriptItem::System(
+                "Usage: /follow-up <message>".to_string(),
+            ));
+            return false;
+        }
+        (true, msg.to_string())
+    } else {
+        match route_busy_input(trimmed) {
+            BusyInput::Steer(text) => (false, text),
+            BusyInput::FollowUp(text) => (true, text),
+        }
+    };
+    let expanded_cmd = session.expand_input(&raw_msg);
+    let (expanded_text, blocks) =
+        match super::tasks::expand_prompt_with_files_async(&session.cwd, &expanded_cmd).await {
+            Ok(v) => v,
+            Err(e) => {
+                state.items.push(TranscriptItem::System(format!(
+                    "Failed to attach @file: {e}"
+                )));
+                return false;
+            }
+        };
+    if is_follow_up {
+        session.follow_up_with_blocks(expanded_text, blocks);
+        state.items.push(TranscriptItem::System(format!(
+            "Queued follow-up: {raw_msg}"
+        )));
+    } else {
+        session.steer_with_blocks(expanded_text, blocks);
+        state.items.push(TranscriptItem::System(format!(
+            "Queued steering message: {raw_msg}"
+        )));
+    }
+    true
 }

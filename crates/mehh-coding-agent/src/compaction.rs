@@ -189,19 +189,6 @@ fn proactive_compaction_settings_for_tokens(
     .then_some(comp_settings)
 }
 
-/// Returns `Some(CompactionSettings)` when `context_messages` + `overhead_tokens`
-/// crosses the proactive compaction threshold for `budget`, else `None`.
-pub fn proactive_compaction_settings_for_budget(
-    context_messages: &[Message],
-    budget: ContextBudget,
-) -> Option<CompactionSettings> {
-    if !budget.auto_compact_enabled {
-        return None;
-    }
-    let current_tokens = effective_context_tokens(context_messages, budget.overhead_tokens);
-    proactive_compaction_settings_for_tokens(current_tokens, budget)
-}
-
 /// Entry-aware proactive compaction threshold check that ignores pre-boundary usage
 /// after `Compaction` or `ContextEdit`.
 pub fn proactive_compaction_settings_for_entries(

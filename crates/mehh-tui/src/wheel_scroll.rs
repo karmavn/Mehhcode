@@ -14,9 +14,9 @@ const MAX_AUTO_LINES: usize = 6;
 fn terminal_accelerates_wheel() -> bool {
     #[cfg(target_os = "macos")]
     {
-        std::env::var("SSH_CONNECTION").is_err()
-            && std::env::var("SSH_CLIENT").is_err()
-            && std::env::var("SSH_TTY").is_err()
+        ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"]
+            .into_iter()
+            .all(|k| std::env::var_os(k).is_none_or(|v| v.is_empty()))
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -78,9 +78,13 @@ impl WheelScrollAccelerator {
         if !self.accelerate {
             return 1;
         }
+        if !now.is_finite() {
+            self.reset();
+            return 1;
+        }
 
         let gap = now - self.last_time;
-        let same_gesture = direction == self.last_direction && gap <= GESTURE_GAP_MS;
+        let same_gesture = direction == self.last_direction && (0.0..=GESTURE_GAP_MS).contains(&gap);
         self.last_time = now;
         self.last_direction = direction;
 
@@ -156,5 +160,22 @@ mod tests {
     fn test_fractional_line_carry() {
         let mut acc = WheelScrollAccelerator::new(WheelScrollLines::Auto, true);
         assert_eq!(scroll(&mut acc, &[0.0, 40.0, 80.0, 120.0, 160.0], 1), vec![1, 2, 3, 2, 3]);
+    }
+
+    #[test]
+    fn test_non_monotonic_timestamp_resets_momentum() {
+        let mut acc = WheelScrollAccelerator::new(WheelScrollLines::Auto, true);
+        assert_eq!(scroll(&mut acc, &[100.0, 120.0, 140.0], 1), vec![1, 5, 5]);
+        assert_eq!(acc.next(1, 50.0), 1);
+        assert_eq!(acc.next(1, 90.0), 2);
+    }
+
+    #[test]
+    fn test_nan_timestamp_resets_without_poisoning_next_event() {
+        let mut acc = WheelScrollAccelerator::new(WheelScrollLines::Auto, true);
+        assert_eq!(acc.next(1, 100.0), 1);
+        assert_eq!(acc.next(1, f64::NAN), 1);
+        assert_eq!(acc.next(1, 120.0), 1);
+        assert_eq!(acc.next(1, 140.0), 5);
     }
 }

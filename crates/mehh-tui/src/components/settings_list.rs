@@ -1,12 +1,16 @@
 //! Two-column settings list with description pane and value cycling,
 //! ported from TypeScript `packages/tui/src/components/settings-list.ts`.
 
-use crate::ansi::{sanitize_terminal_text, truncate_to_width, visible_width, wrap_text_with_ansi};
+use std::borrow::Cow;
+
+use crate::ansi::{
+    sanitize_terminal_text_cow, truncate_to_width, visible_width, wrap_text_with_ansi,
+};
 use crate::fuzzy::fuzzy_filter_indexed;
 use crate::theme::Theme;
 use crate::tui::Component;
 
-/// Row-to-item mapping for clickable settings rows: `(row_index -> (item_index, setting_id))`.
+/// Row-to-item mapping for clickable settings rows: `(row_index -> (filtered_pos, setting_id))`.
 pub type SettingsListRowMap = Vec<Option<(usize, String)>>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,6 +70,38 @@ impl SettingItem {
     }
 }
 
+#[derive(Default)]
+struct SettingsFilterCacheInner {
+    filter: String,
+    fingerprint: u64,
+    indices: Vec<usize>,
+}
+
+#[derive(Default)]
+struct SettingsFilterCache(std::sync::Mutex<Option<SettingsFilterCacheInner>>);
+
+impl Clone for SettingsFilterCache {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl std::fmt::Debug for SettingsFilterCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SettingsFilterCache").finish()
+    }
+}
+
+#[inline]
+fn fnv_feed(hash: &mut u64, bytes: &[u8]) {
+    for &b in bytes {
+        *hash ^= u64::from(b);
+        *hash = hash.wrapping_mul(0x100000001b3);
+    }
+    *hash ^= 0xff;
+    *hash = hash.wrapping_mul(0x100000001b3);
+}
+
 /// Two-column interactive settings list.
 #[derive(Debug, Clone)]
 pub struct SettingsList {
@@ -76,6 +112,7 @@ pub struct SettingsList {
     pub filter: String,
     pub theme: Theme,
     pub status_message: Option<(String, bool)>,
+    filtered_cache: SettingsFilterCache,
 }
 
 impl SettingsList {
@@ -88,6 +125,7 @@ impl SettingsList {
             filter: String::new(),
             theme: Theme::default(),
             status_message: None,
+            filtered_cache: SettingsFilterCache::default(),
         }
     }
 
@@ -106,27 +144,58 @@ impl SettingsList {
         self.status_message = None;
     }
 
+    fn invalidate_filter_cache(&self) {
+        if let Ok(mut guard) = self.filtered_cache.0.lock() {
+            *guard = None;
+        }
+    }
+
+    fn items_fingerprint(&self) -> u64 {
+        let mut h: u64 = 0xcbf29ce484222325;
+        fnv_feed(&mut h, &self.items.len().to_le_bytes());
+        for item in &self.items {
+            fnv_feed(&mut h, item.id.as_bytes());
+            fnv_feed(&mut h, item.label.as_bytes());
+            if let Some(ref c) = item.category {
+                fnv_feed(&mut h, c.as_bytes());
+            }
+            if let Some(ref d) = item.description {
+                fnv_feed(&mut h, d.as_bytes());
+            }
+            fnv_feed(&mut h, &item.values.len().to_le_bytes());
+            for v in &item.values {
+                fnv_feed(&mut h, v.as_bytes());
+            }
+            fnv_feed(&mut h, item.current_value.as_bytes());
+        }
+        h
+    }
+
     pub fn set_items(&mut self, items: Vec<SettingItem>) {
         self.items = items;
         self.selected = self.selected.min(self.items.len().saturating_sub(1));
+        self.invalidate_filter_cache();
     }
 
     pub fn set_filter(&mut self, filter: &str) {
         self.filter = filter.to_string();
         self.selected = 0;
-    }
-
-    pub fn update_value(&mut self, id: &str, new_value: &str) {
-        if let Some(item) = self.items.iter_mut().find(|it| it.id == id) {
-            item.current_value = new_value.to_string();
-        }
+        self.invalidate_filter_cache();
     }
 
     pub fn filtered_indices(&self) -> Vec<usize> {
         if self.filter.trim().is_empty() {
             return (0..self.items.len()).collect();
         }
-        fuzzy_filter_indexed(&self.items, &self.filter, |item| {
+        let fp = self.items_fingerprint();
+        if let Ok(guard) = self.filtered_cache.0.lock() {
+            if let Some(ref cached) = *guard {
+                if cached.fingerprint == fp && cached.filter == self.filter {
+                    return cached.indices.clone();
+                }
+            }
+        }
+        let indices: Vec<usize> = fuzzy_filter_indexed(&self.items, &self.filter, |item| {
             let extra_cap = item.category.as_ref().map_or(0, |s| s.len() + 1)
                 + item.description.as_ref().map_or(0, |s| s.len() + 1)
                 + item.values.iter().map(|v| v.len() + 1).sum::<usize>()
@@ -156,15 +225,31 @@ impl SettingsList {
         })
         .into_iter()
         .map(|(idx, _)| idx)
-        .collect()
+        .collect();
+        if let Ok(mut guard) = self.filtered_cache.0.lock() {
+            *guard = Some(SettingsFilterCacheInner {
+                filter: self.filter.clone(),
+                fingerprint: fp,
+                indices: indices.clone(),
+            });
+        }
+        indices
+    }
+
+    fn filtered_len(&self) -> usize {
+        if self.filter.trim().is_empty() {
+            self.items.len()
+        } else {
+            self.filtered_indices().len()
+        }
     }
 
     pub fn move_up(&mut self) {
-        let filtered = self.filtered_indices();
-        if !filtered.is_empty() {
-            let cur = self.selected.min(filtered.len() - 1);
+        let len = self.filtered_len();
+        if len > 0 {
+            let cur = self.selected.min(len - 1);
             if cur == 0 {
-                self.selected = filtered.len() - 1;
+                self.selected = len - 1;
             } else {
                 self.selected = cur - 1;
             }
@@ -172,57 +257,61 @@ impl SettingsList {
     }
 
     pub fn move_down(&mut self) {
-        let filtered = self.filtered_indices();
-        if !filtered.is_empty() {
-            let cur = self.selected.min(filtered.len() - 1);
-            self.selected = (cur + 1) % filtered.len();
+        let len = self.filtered_len();
+        if len > 0 {
+            let cur = self.selected.min(len - 1);
+            self.selected = (cur + 1) % len;
         }
     }
 
     pub fn page_up(&mut self) {
-        let filtered = self.filtered_indices();
-        if filtered.is_empty() {
+        let len = self.filtered_len();
+        if len == 0 {
             return;
         }
-        let cur = self.selected.min(filtered.len() - 1);
+        let cur = self.selected.min(len - 1);
         self.selected = cur.saturating_sub(self.max_visible);
     }
 
     pub fn page_down(&mut self) {
-        let filtered = self.filtered_indices();
-        if filtered.is_empty() {
+        let len = self.filtered_len();
+        if len == 0 {
             return;
         }
-        let cur = self.selected.min(filtered.len() - 1);
-        self.selected = (cur + self.max_visible).min(filtered.len() - 1);
+        let cur = self.selected.min(len - 1);
+        self.selected = (cur + self.max_visible).min(len - 1);
     }
 
     pub fn selected_item(&self) -> Option<&SettingItem> {
+        if self.filter.trim().is_empty() {
+            if self.items.is_empty() {
+                return None;
+            }
+            let sel = self.selected.min(self.items.len() - 1);
+            return self.items.get(sel);
+        }
         let filtered = self.filtered_indices();
         if filtered.is_empty() {
             return None;
         }
         let sel = self.selected.min(filtered.len() - 1);
-        Some(&self.items[filtered[sel]])
-    }
-
-    pub fn selected_item_mut(&mut self) -> Option<&mut SettingItem> {
-        let filtered = self.filtered_indices();
-        if filtered.is_empty() {
-            return None;
-        }
-        let sel = self.selected.min(filtered.len() - 1);
-        let idx = filtered[sel];
-        self.items.get_mut(idx)
+        self.items.get(filtered[sel])
     }
 
     fn cycle_with_delta(&mut self, forward: bool) -> Option<(String, String)> {
-        let filtered = self.filtered_indices();
-        if filtered.is_empty() {
-            return None;
-        }
-        let sel = self.selected.min(filtered.len() - 1);
-        let idx = filtered[sel];
+        let idx = if self.filter.trim().is_empty() {
+            if self.items.is_empty() {
+                return None;
+            }
+            self.selected.min(self.items.len() - 1)
+        } else {
+            let filtered = self.filtered_indices();
+            if filtered.is_empty() {
+                return None;
+            }
+            let sel = self.selected.min(filtered.len() - 1);
+            filtered[sel]
+        };
         let item = self.items.get_mut(idx)?;
 
         if item.values.is_empty() {
@@ -269,16 +358,16 @@ impl SettingsList {
     }
     fn render_option_chips(&self, item: &SettingItem, width: usize, theme: &Theme) -> Vec<String> {
         let label_prefix = format!("  {} ", theme.fg(&theme.muted, "Options:"));
-        let cont_prefix = "           ";
-        let prefix_width = 11usize;
+        let mut active_cont_prefix = "           ";
+        let mut active_cont_width = 11usize;
         let mut lines = Vec::new();
         let mut current = label_prefix;
-        let mut cur_width = prefix_width;
+        let mut cur_width = active_cont_width;
         let mut has_chip_on_line = false;
 
         for v in &item.values {
             let is_active = v == &item.current_value;
-            let clean_v = sanitize_terminal_text(v, false);
+            let clean_v = sanitize_terminal_text_cow(v, false);
             let plain_len = visible_width(&clean_v) + if is_active { 2 } else { 0 };
             let styled = if is_active {
                 format!("\x1b[1m{}[{}]\x1b[0m", theme.accent, clean_v)
@@ -286,10 +375,26 @@ impl SettingsList {
                 theme.fg(&theme.dim, &clean_v)
             };
             let gap = if has_chip_on_line { 2 } else { 0 };
-            if has_chip_on_line && cur_width + gap + plain_len > width {
-                lines.push(truncate_to_width(&current, width, "...", false));
-                current = format!("{cont_prefix}{styled}");
-                cur_width = prefix_width + plain_len;
+            if !has_chip_on_line && cur_width + plain_len > width && width > 4 {
+                let header = format!("  {}", theme.fg(&theme.muted, "Options:"));
+                lines.push(if width < 10 {
+                    truncate_to_width(&header, width, "...", false)
+                } else {
+                    header
+                });
+                active_cont_prefix = "    ";
+                active_cont_width = 4;
+                current = format!("{active_cont_prefix}{styled}");
+                cur_width = active_cont_width + plain_len;
+                has_chip_on_line = true;
+            } else if has_chip_on_line && cur_width + gap + plain_len > width {
+                lines.push(if cur_width > width {
+                    truncate_to_width(&current, width, "...", false)
+                } else {
+                    current
+                });
+                current = format!("{active_cont_prefix}{styled}");
+                cur_width = active_cont_width + plain_len;
             } else {
                 if has_chip_on_line {
                     current.push_str("  ");
@@ -301,9 +406,79 @@ impl SettingsList {
             }
         }
         if has_chip_on_line {
-            lines.push(truncate_to_width(&current, width, "...", false));
+            lines.push(if cur_width > width {
+                truncate_to_width(&current, width, "...", false)
+            } else {
+                current
+            });
         }
         lines
+    }
+
+    fn visible_bounds(selected: usize, max_visible: usize, total: usize) -> (usize, usize) {
+        if total == 0 {
+            return (0, 0);
+        }
+        let clamped_sel = selected.min(total - 1);
+        let max_vis = max_visible.max(1).min(total);
+        let start = clamped_sel
+            .saturating_sub(max_vis / 2)
+            .min(total.saturating_sub(max_vis));
+        let end = (start + max_vis).min(total);
+        (start, end)
+    }
+
+    fn precompute_inspector(
+        &self,
+        item: &SettingItem,
+        width: usize,
+        theme: &Theme,
+    ) -> (Vec<String>, Vec<String>, Vec<String>) {
+        let chip_lines = if item.values.is_empty() {
+            Vec::new()
+        } else {
+            self.render_option_chips(item, width, theme)
+        };
+        let desc_lines = item
+            .description
+            .as_deref()
+            .map(|desc| {
+                let clean_desc = sanitize_terminal_text_cow(desc, false);
+                let wrap_w = width.saturating_sub(4).clamp(1, width.saturating_sub(2).max(1));
+                wrap_text_with_ansi(&clean_desc, wrap_w)
+                    .into_iter()
+                    .map(|w| {
+                        let row = format!("  {}", theme.fg(&theme.muted, &w));
+                        if 2 + visible_width(&w) > width {
+                            truncate_to_width(&row, width, "...", false)
+                        } else {
+                            row
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let val_desc_lines = item
+            .current_value_description()
+            .map(|val_desc| {
+                let clean_val_desc = sanitize_terminal_text_cow(val_desc, false);
+                let wrap_w = width.saturating_sub(6).clamp(1, width.saturating_sub(4).max(1));
+                wrap_text_with_ansi(&clean_val_desc, wrap_w)
+                    .into_iter()
+                    .enumerate()
+                    .map(|(idx, w)| {
+                        let prefix = if idx == 0 { "  ▸ " } else { "    " };
+                        let row = format!("{prefix}{}", theme.fg(&theme.dim, &w));
+                        if 4 + visible_width(&w) > width {
+                            truncate_to_width(&row, width, "...", false)
+                        } else {
+                            row
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        (chip_lines, desc_lines, val_desc_lines)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -316,9 +491,11 @@ impl SettingsList {
         filtered: &[usize],
         max_label_width: usize,
         theme: &Theme,
+        precomputed: Option<(Vec<String>, Vec<String>, Vec<String>)>,
     ) -> (Vec<String>, Vec<Option<(usize, String)>>) {
+        let filter_active = !self.filter.trim().is_empty();
         if filtered.is_empty() {
-            if self.filter.trim().is_empty() {
+            if !filter_active {
                 return (
                     vec![truncate_to_width(
                         "  No matching settings",
@@ -329,23 +506,23 @@ impl SettingsList {
                     vec![None],
                 );
             }
-            let clean_filter = sanitize_terminal_text(self.filter.trim(), false);
+            let clean_filter = sanitize_terminal_text_cow(self.filter.trim(), false);
             let msg = format!(
                 "No match for '{}' · Backspace or Esc to clear",
                 clean_filter
             );
-            let mut lines: Vec<String> =
-                wrap_text_with_ansi(&msg, width.saturating_sub(4).max(10))
-                    .into_iter()
-                    .map(|w| {
-                        truncate_to_width(
-                            &format!("  {}", theme.fg(&theme.dim, &w)),
-                            width,
-                            "...",
-                            false,
-                        )
-                    })
-                    .collect();
+            let wrap_w = width.saturating_sub(4).max(1);
+            let mut lines: Vec<String> = wrap_text_with_ansi(&msg, wrap_w)
+                .into_iter()
+                .map(|w| {
+                    truncate_to_width(
+                        &format!("  {}", theme.fg(&theme.dim, &w)),
+                        width,
+                        "...",
+                        false,
+                    )
+                })
+                .collect();
             lines.push(String::new());
             lines.push(truncate_to_width(
                 &format!(
@@ -364,13 +541,11 @@ impl SettingsList {
         }
 
         let total = filtered.len();
-        let selected = self.selected.min(total.saturating_sub(1));
+        let selected = self.selected.min(total - 1);
         let max_vis = max_visible.max(1).min(total);
-        let start = (selected as isize - (max_vis as isize / 2))
-            .clamp(0, (total as isize - max_vis as isize).max(0)) as usize;
-        let end = (start + max_vis).min(total);
+        let (start, end) = Self::visible_bounds(selected, max_vis, total);
 
-        let show_categories = include_categories && self.filter.trim().is_empty();
+        let show_categories = include_categories && !filter_active;
         let mut last_category: Option<&str> = None;
         let mut lines = Vec::new();
         let mut row_map: Vec<Option<(usize, String)>> = Vec::new();
@@ -381,7 +556,7 @@ impl SettingsList {
             if show_categories {
                 if let Some(cat) = item.category.as_deref() {
                     if last_category != Some(cat) {
-                        let clean_cat = sanitize_terminal_text(cat, false);
+                        let clean_cat = sanitize_terminal_text_cow(cat, false);
                         lines.push(truncate_to_width(
                             &format!("  {}", theme.fg(&theme.muted, &clean_cat)),
                             width,
@@ -395,10 +570,17 @@ impl SettingsList {
             }
             let is_selected = actual_idx == selected;
 
-            let clean_label = crate::ansi::sanitize_terminal_text_cow(&item.label, false);
-            let clean_val = crate::ansi::sanitize_terminal_text_cow(&item.current_value, false);
+            let raw_clean_label = sanitize_terminal_text_cow(&item.label, false);
+            let raw_label_len = visible_width(&raw_clean_label);
+            let (clean_label, label_len) = if raw_label_len > max_label_width {
+                let truncated = truncate_to_width(&raw_clean_label, max_label_width, "...", false);
+                let w = visible_width(&truncated);
+                (Cow::Owned(truncated), w)
+            } else {
+                (raw_clean_label, raw_label_len)
+            };
+            let clean_val = sanitize_terminal_text_cow(&item.current_value, false);
             let has_cycle = is_selected && item.values.len() > 1;
-            let label_len = visible_width(&clean_label);
             let label_pad_len = max_label_width.saturating_sub(label_len);
             let value_len = visible_width(&clean_val) + if has_cycle { 4 } else { 0 };
             let used = 2 + label_len + label_pad_len + 2 + value_len;
@@ -414,6 +596,7 @@ impl SettingsList {
                 row.push_str(reset);
                 row.push_str(bg);
                 row.push_str("\x1b[1m");
+                row.push_str(&theme.text);
                 row.push_str(&clean_label);
                 row.extend(std::iter::repeat_n(' ', label_pad_len));
                 row.push_str("  ");
@@ -436,6 +619,7 @@ impl SettingsList {
                     _ => &theme.text,
                 };
                 row.push_str("  ");
+                row.push_str(&theme.text);
                 row.push_str(&clean_label);
                 row.extend(std::iter::repeat_n(' ', label_pad_len));
                 row.push_str("  ");
@@ -445,7 +629,11 @@ impl SettingsList {
                 row.extend(std::iter::repeat_n(' ', tail_pad_len));
                 row.push_str(reset);
             }
-            lines.push(truncate_to_width(&row, width, "...", false));
+            if used > width {
+                lines.push(truncate_to_width(&row, width, "...", false));
+            } else {
+                lines.push(row.clone());
+            }
             row_map.push(Some((actual_idx, item.id.clone())));
         }
 
@@ -462,12 +650,16 @@ impl SettingsList {
             row_map.push(None);
         }
 
-        let selected_item = Some(&self.items[filtered[selected]]);
-        let has_inspector = selected_item.is_some_and(|it| {
-            !it.values.is_empty()
-                || (include_description && it.description.is_some())
-                || it.current_value_description().is_some()
-        }) || self.status_message.is_some();
+        let selected_item = &self.items[filtered[selected]];
+        let (chip_lines, desc_lines, val_desc_lines) = match precomputed {
+            Some(p) => p,
+            None => self.precompute_inspector(selected_item, width, theme),
+        };
+
+        let has_inspector = !chip_lines.is_empty()
+            || (include_description && !desc_lines.is_empty())
+            || !val_desc_lines.is_empty()
+            || self.status_message.is_some();
 
         if has_inspector {
             let sep_len = width.saturating_sub(4).clamp(1, 60);
@@ -483,44 +675,19 @@ impl SettingsList {
             row_map.push(None);
         }
 
-        if let Some(item) = selected_item {
-            if !item.values.is_empty() {
-                let chip_lines = self.render_option_chips(item, width, theme);
-                let count = chip_lines.len();
-                lines.extend(chip_lines);
-                row_map.extend(std::iter::repeat_n(None, count));
-            }
+        if !chip_lines.is_empty() {
+            row_map.extend(std::iter::repeat_n(None, chip_lines.len()));
+            lines.extend(chip_lines);
+        }
 
-            if include_description {
-                if let Some(desc) = item.description.as_deref() {
-                    let clean_desc = sanitize_terminal_text(desc, false);
-                    let wrapped = wrap_text_with_ansi(&clean_desc, width.saturating_sub(4).max(10));
-                    for w in wrapped {
-                        lines.push(truncate_to_width(
-                            &format!("  {}", theme.fg(&theme.muted, &w)),
-                            width,
-                            "...",
-                            false,
-                        ));
-                        row_map.push(None);
-                    }
-                }
-            }
+        if include_description && !desc_lines.is_empty() {
+            row_map.extend(std::iter::repeat_n(None, desc_lines.len()));
+            lines.extend(desc_lines);
+        }
 
-            if let Some(val_desc) = item.current_value_description() {
-                let clean_val_desc = sanitize_terminal_text(val_desc, false);
-                let wrapped = wrap_text_with_ansi(&clean_val_desc, width.saturating_sub(6).max(10));
-                for (idx, w) in wrapped.into_iter().enumerate() {
-                    let prefix = if idx == 0 { "  ▸ " } else { "    " };
-                    lines.push(truncate_to_width(
-                        &format!("{prefix}{}", theme.fg(&theme.dim, &w)),
-                        width,
-                        "...",
-                        false,
-                    ));
-                    row_map.push(None);
-                }
-            }
+        if !val_desc_lines.is_empty() {
+            row_map.extend(std::iter::repeat_n(None, val_desc_lines.len()));
+            lines.extend(val_desc_lines);
         }
 
         if let Some((ref msg, is_err)) = self.status_message {
@@ -529,7 +696,7 @@ impl SettingsList {
             } else {
                 ("✓", &theme.success)
             };
-            let clean_msg = sanitize_terminal_text(msg, false);
+            let clean_msg = sanitize_terminal_text_cow(msg, false);
             lines.push(truncate_to_width(
                 &format!("  {}", theme.fg(color, &format!("{icon} {clean_msg}"))),
                 width,
@@ -539,7 +706,7 @@ impl SettingsList {
             row_map.push(None);
         }
 
-        let controls = if !self.filter.is_empty() {
+        let controls = if filter_active {
             "↑↓ Move · ←→/Enter Change · Backspace · Esc Clear filter"
         } else {
             "↑↓ Move · ←→ / Enter Change · Type to filter · Esc Close"
@@ -555,36 +722,6 @@ impl SettingsList {
         (lines, row_map)
     }
 
-    fn option_chip_line_count(&self, item: &SettingItem, width: usize) -> usize {
-        if item.values.is_empty() {
-            return 0;
-        }
-        let prefix_width = 11usize;
-        let mut lines = 0usize;
-        let mut cur_width = prefix_width;
-        let mut has_chip_on_line = false;
-        for v in &item.values {
-            let clean_v = sanitize_terminal_text(v, false);
-            let is_active = v == &item.current_value;
-            let plain_len = visible_width(&clean_v) + if is_active { 2 } else { 0 };
-            let gap = if has_chip_on_line { 2 } else { 0 };
-            if has_chip_on_line && cur_width + gap + plain_len > width {
-                lines += 1;
-                cur_width = prefix_width + plain_len;
-            } else {
-                if has_chip_on_line {
-                    cur_width += 2;
-                }
-                cur_width += plain_len;
-                has_chip_on_line = true;
-            }
-        }
-        if has_chip_on_line {
-            lines += 1;
-        }
-        lines
-    }
-
     fn layout_line_count(
         &self,
         _width: usize,
@@ -597,9 +734,7 @@ impl SettingsList {
         let total = filtered.len();
         let selected = self.selected.min(total.saturating_sub(1));
         let max_vis = max_visible.max(1).min(total);
-        let start = (selected as isize - (max_vis as isize / 2))
-            .clamp(0, (total as isize - max_vis as isize).max(0)) as usize;
-        let end = (start + max_vis).min(total);
+        let (start, end) = Self::visible_bounds(selected, max_vis, total);
 
         let show_categories = include_categories && self.filter.trim().is_empty();
         let mut count = end - start;
@@ -628,15 +763,19 @@ impl SettingsList {
         theme: &Theme,
         max_height: Option<usize>,
     ) -> (Vec<String>, SettingsListRowMap, usize) {
+        if width == 0 {
+            return (Vec::new(), Vec::new(), 0);
+        }
         let filtered = self.filtered_indices();
         let total = filtered.len();
+        let label_cap = width.saturating_sub(2).clamp(1, 36);
         let max_label_width = self
             .items
             .iter()
-            .map(|it| visible_width(&sanitize_terminal_text(&it.label, false)))
+            .map(|it| visible_width(&sanitize_terminal_text_cow(&it.label, false)))
             .max()
             .unwrap_or(12)
-            .clamp(10, 36);
+            .clamp(10.min(label_cap), label_cap);
 
         let Some(budget) = max_height else {
             let (lines, row_map) = self.render_with_layout_and_map(
@@ -647,9 +786,13 @@ impl SettingsList {
                 &filtered,
                 max_label_width,
                 theme,
+                None,
             );
             return (lines, row_map, total);
         };
+        if budget == 0 {
+            return (Vec::new(), Vec::new(), total);
+        }
         if total == 0 {
             let (mut lines, mut row_map) = self.render_with_layout_and_map(
                 width,
@@ -659,15 +802,19 @@ impl SettingsList {
                 &filtered,
                 max_label_width,
                 theme,
+                None,
             );
             if lines.len() > budget {
-                let last_line = lines.pop();
-                let last_map = row_map.pop();
-                let keep = budget.saturating_sub(usize::from(last_line.is_some()));
-                lines.truncate(keep);
-                row_map.truncate(keep);
-                if let (Some(c), Some(m)) = (last_line, last_map) {
-                    if budget > 0 {
+                if budget == 1 {
+                    lines.truncate(1);
+                    row_map.truncate(1);
+                } else {
+                    let last_line = lines.pop();
+                    let last_map = row_map.pop();
+                    let keep = budget.saturating_sub(usize::from(last_line.is_some()));
+                    lines.truncate(keep);
+                    row_map.truncate(keep);
+                    if let (Some(c), Some(m)) = (last_line, last_map) {
                         lines.push(c);
                         row_map.push(m);
                     }
@@ -676,34 +823,20 @@ impl SettingsList {
             return (lines, row_map, total);
         }
 
-        let selected = self.selected.min(total.saturating_sub(1));
+        let selected = self.selected.min(total - 1);
         let selected_item = &self.items[filtered[selected]];
-        let chips_count = self.option_chip_line_count(selected_item, width);
-        let desc_count = selected_item
-            .description
-            .as_deref()
-            .map(|desc| {
-                let clean_desc = sanitize_terminal_text(desc, false);
-                wrap_text_with_ansi(&clean_desc, width.saturating_sub(4).max(10)).len()
-            })
-            .unwrap_or(0);
-        let val_desc_count = selected_item
-            .current_value_description()
-            .map(|v| {
-                let clean = sanitize_terminal_text(v, false);
-                wrap_text_with_ansi(&clean, width.saturating_sub(6).max(10)).len()
-            })
-            .unwrap_or(0);
+        let precomputed = self.precompute_inspector(selected_item, width, theme);
+        let chips_count = precomputed.0.len();
+        let desc_count = precomputed.1.len();
+        let val_desc_count = precomputed.2.len();
         let status_count = usize::from(self.status_message.is_some());
         let sep_no_desc = usize::from(
-            !selected_item.values.is_empty()
-                || selected_item.current_value_description().is_some()
-                || self.status_message.is_some(),
+            chips_count > 0 || val_desc_count > 0 || self.status_message.is_some(),
         );
         let sep_with_desc = usize::from(
-            !selected_item.values.is_empty()
-                || selected_item.description.is_some()
-                || selected_item.current_value_description().is_some()
+            chips_count > 0
+                || desc_count > 0
+                || val_desc_count > 0
                 || self.status_message.is_some(),
         );
         let footer_no_desc = sep_no_desc + chips_count + val_desc_count + status_count + 1;
@@ -726,6 +859,7 @@ impl SettingsList {
                         &filtered,
                         max_label_width,
                         theme,
+                        Some(precomputed),
                     );
                     return (lines, row_map, total);
                 }
@@ -739,15 +873,19 @@ impl SettingsList {
             &filtered,
             max_label_width,
             theme,
+            Some(precomputed),
         );
         if lines.len() > budget {
-            let last_line = lines.pop();
-            let last_map = row_map.pop();
-            let keep = budget.saturating_sub(usize::from(last_line.is_some()));
-            lines.truncate(keep);
-            row_map.truncate(keep);
-            if let (Some(c), Some(m)) = (last_line, last_map) {
-                if budget > 0 {
+            if budget == 1 {
+                lines.truncate(1);
+                row_map.truncate(1);
+            } else {
+                let last_line = lines.pop();
+                let last_map = row_map.pop();
+                let keep = budget.saturating_sub(usize::from(last_line.is_some()));
+                lines.truncate(keep);
+                row_map.truncate(keep);
+                if let (Some(c), Some(m)) = (last_line, last_map) {
                     lines.push(c);
                     row_map.push(m);
                 }
@@ -1134,5 +1272,61 @@ mod tests {
             Some(("theme".into(), "dark".into())),
             "cycling forward from unknown current_value must land on values[0]"
         );
+    }
+
+    #[test]
+    fn settings_list_truncates_long_label_keeps_budget_1_row_and_handles_whitespace_filter() {
+        let items = vec![
+            SettingItem::new(
+                "long_id",
+                "ExtremelyLongSettingLabelThatExceedsThirtySixColumns",
+                "val",
+            )
+            .with_description("Description"),
+            SettingItem::new("short_id", "Short", "other"),
+        ];
+        let mut list = SettingsList::new(items, 5);
+        assert!(list.render(0).is_empty());
+
+        // Long label must truncate to <= 36 cols so values align
+        let lines = list.render(60);
+        let plain0 = crate::ansi::strip_ansi(&lines[0]);
+        let plain1 = crate::ansi::strip_ansi(&lines[1]);
+        assert!(plain0.contains("..."), "{plain0:?}");
+        assert_eq!(
+            plain0[..plain0.find("val").unwrap()].chars().count(),
+            plain1[..plain1.find("other").unwrap()].chars().count(),
+            "value columns misaligned:\n{plain0}\n{plain1}"
+        );
+        assert!(lines[0].contains(&list.theme.text), "missing theme.text on label");
+
+        // max_height = Some(1) must keep the selected setting row, not the controls bar
+        list.max_height = Some(1);
+        let (b1_lines, b1_map) = list.render_with_row_map(60);
+        assert_eq!(b1_lines.len(), 1);
+        assert_eq!(b1_map, vec![Some((0, "long_id".to_string()))]);
+
+        // Whitespace-only filter must not show "Esc Clear filter"
+        list.max_height = None;
+        list.set_filter("   ");
+        let ws_plain = crate::ansi::strip_ansi(&list.render(60).join("\n"));
+        assert!(!ws_plain.contains("Esc Clear filter"), "{ws_plain}");
+
+        // Narrow width=8/10/11 Options: header and wrapped multi-chips must fit and remain visible
+        let narrow_item =
+            SettingItem::new("opt", "Opt", "on").with_values(vec!["on".into(), "off".into()]);
+        let narrow_list = SettingsList::new(vec![narrow_item], 4);
+        for w in [8usize, 10, 11] {
+            let narrow_lines = narrow_list.render(w);
+            assert!(
+                narrow_lines.iter().all(|l| visible_width(l) <= w),
+                "narrow line exceeded width {w}: {narrow_lines:?}"
+            );
+            let plain_narrow = crate::ansi::strip_ansi(&narrow_lines.join("\n"));
+            assert!(
+                plain_narrow.contains("off"),
+                "wrapped option chip vanished at width {w}: {plain_narrow:?}"
+            );
+        }
     }
 }

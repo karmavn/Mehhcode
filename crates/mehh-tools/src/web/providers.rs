@@ -200,6 +200,7 @@ async fn search_exa(
 fn starts_exa_hit_header(trimmed: &str) -> bool {
     trimmed.starts_with("Title:")
         || trimmed.starts_with("Published:")
+        || trimmed.starts_with("Published Date:")
         || trimmed.starts_with("Author:")
         || trimmed
             .strip_prefix("URL:")
@@ -265,7 +266,7 @@ fn parse_exa_blocks(text: &str) -> Vec<SearchHit> {
         }
 
         if in_body {
-            body_lines.push(trimmed);
+            body_lines.push(line.trim_end());
             continue;
         }
 
@@ -279,7 +280,10 @@ fn parse_exa_blocks(text: &str) -> Vec<SearchHit> {
             if !val.is_empty() {
                 url = Some(val.to_string());
             }
-        } else if let Some(rest) = trimmed.strip_prefix("Published:") {
+        } else if let Some(rest) = trimmed
+            .strip_prefix("Published Date:")
+            .or_else(|| trimmed.strip_prefix("Published:"))
+        {
             let val = rest.trim();
             if !val.is_empty() && val != "N/A" {
                 published = Some(val.to_string());
@@ -313,7 +317,7 @@ fn parse_exa_blocks(text: &str) -> Vec<SearchHit> {
 fn exa_origin_status(text: &str) -> Option<u16> {
     static RE: OnceLock<Regex> = OnceLock::new();
     let re = RE.get_or_init(|| {
-        Regex::new(r"\bCRAWL_(?:HTTP_(\d{3})|(NOT_FOUND))\s*$")
+        Regex::new(r"\bCRAWL_(?:HTTP_(\d{3})|(NOT_FOUND))\b")
             .expect("valid Exa crawl status regex")
     });
     let caps = re.captures(text.trim())?;
@@ -379,6 +383,46 @@ async fn extract_exa(
             detail: "Exa returned empty page content".to_string(),
         });
     }
+    let final_url = res
+        .structured_content
+        .as_ref()
+        .and_then(|sc| {
+            sc.get("results")
+                .and_then(|r| r.as_array())
+                .and_then(|arr| arr.first())
+                .and_then(|item| item.get("url"))
+                .and_then(|v| v.as_str())
+                .or_else(|| sc.get("url").and_then(|v| v.as_str()))
+        })
+        .map(str::trim)
+        .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+        .map(str::to_string)
+        .or_else(|| {
+            for line in content.lines() {
+                let trimmed = line.trim();
+                if trimmed.is_empty()
+                    || trimmed == "---"
+                    || trimmed.starts_with("# ")
+                    || trimmed.starts_with("Text:")
+                    || trimmed.starts_with("Highlights:")
+                {
+                    break;
+                }
+                if let Some(rest) = trimmed.strip_prefix("URL:") {
+                    let v = rest.trim();
+                    if v.starts_with("http://") || v.starts_with("https://") {
+                        return Some(v.to_string());
+                    }
+                } else if !(trimmed.starts_with("Title:")
+                    || trimmed.starts_with("Published:")
+                    || trimmed.starts_with("Published Date:")
+                    || trimmed.starts_with("Author:"))
+                {
+                    break;
+                }
+            }
+            None
+        });
     let title = content
         .lines()
         .map(str::trim)
@@ -391,7 +435,7 @@ async fn extract_exa(
         });
     Ok(ExtractedPage {
         url: url.to_string(),
-        final_url: None,
+        final_url,
         title,
         content,
     })
@@ -648,14 +692,46 @@ async fn extract_firecrawl(
         }
     }
 
+    if parsed.get("success").and_then(|v| v.as_bool()) == Some(false) {
+        let detail = non_empty(parsed.get("error").and_then(|v| v.as_str()))
+            .or_else(|| non_empty(payload.get("error").and_then(|v| v.as_str())))
+            .unwrap_or_else(|| "Firecrawl scrape failed".to_string());
+        return Err(ProviderError::VendorUnavailable {
+            status: None,
+            detail,
+        });
+    }
+
     let final_url = metadata.and_then(|m| non_empty(m.get("url").and_then(|v| v.as_str())));
     let title = metadata.and_then(|m| non_empty(m.get("title").and_then(|v| v.as_str())));
-    let content = non_empty(payload.get("markdown").and_then(|v| v.as_str()))
-        .or_else(|| non_empty(payload.get("html").and_then(|v| v.as_str())))
-        .ok_or_else(|| ProviderError::VendorUnavailable {
+    let base_parsed = final_url
+        .as_deref()
+        .or(Some(url))
+        .and_then(|u| reqwest::Url::parse(u).ok());
+    let content = if let Some(md) = non_empty(payload.get("markdown").and_then(|v| v.as_str())) {
+        md
+    } else if let Some(html) = non_empty(payload.get("html").and_then(|v| v.as_str())) {
+        let converted = tokio::task::spawn_blocking(move || {
+            super::html_markdown::html_to_markdown(&html, base_parsed.as_ref())
+        })
+        .await
+        .map_err(|e| ProviderError::VendorUnavailable {
+            status: None,
+            detail: format!("Firecrawl HTML conversion task failed: {e}"),
+        })?;
+        if converted.trim().is_empty() {
+            return Err(ProviderError::VendorUnavailable {
+                status: None,
+                detail: "Firecrawl scrape returned empty content".to_string(),
+            });
+        }
+        converted
+    } else {
+        return Err(ProviderError::VendorUnavailable {
             status: None,
             detail: "Firecrawl scrape returned empty content".to_string(),
-        })?;
+        });
+    };
 
     Ok(ExtractedPage {
         url: url.to_string(),

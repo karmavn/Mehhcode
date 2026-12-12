@@ -129,6 +129,7 @@ pub enum ProviderError {
         status: u16,
         detail: String,
     },
+    PolicyBlocked(String),
     BadRequest(String),
     Cancelled,
 }
@@ -137,7 +138,7 @@ impl ProviderError {
     pub fn should_failover(&self) -> bool {
         matches!(
             self,
-            Self::RateLimited { .. } | Self::VendorUnavailable { .. }
+            Self::RateLimited { .. } | Self::VendorUnavailable { .. } | Self::PolicyBlocked(_)
         )
     }
 
@@ -157,7 +158,10 @@ impl ProviderError {
                 };
                 Some(Duration::from_secs(secs))
             }
-            Self::OriginBlocked { .. } | Self::BadRequest(_) | Self::Cancelled => None,
+            Self::OriginBlocked { .. }
+            | Self::PolicyBlocked(_)
+            | Self::BadRequest(_)
+            | Self::Cancelled => None,
         }
     }
 }
@@ -170,6 +174,7 @@ impl fmt::Display for ProviderError {
             Self::OriginBlocked { status, detail } => {
                 write!(f, "HTTP {status} from target site: {detail}")
             }
+            Self::PolicyBlocked(msg) => write!(f, "{msg}"),
             Self::BadRequest(msg) => write!(f, "Bad request: {msg}"),
             Self::Cancelled => f.write_str("Cancelled"),
         }
