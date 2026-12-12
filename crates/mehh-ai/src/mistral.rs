@@ -1154,7 +1154,7 @@ impl MistralStreamState {
                         idx,
                         ToolCallInProgress {
                             content_index,
-                            stream: Box::new(ToolCallArgumentsStream::new()),
+                            stream: Box::new(ToolCallArgumentsStream::new_deferred()),
                             id_is_generated,
                         },
                     );
@@ -2173,16 +2173,55 @@ mod tests {
                 assert!(partial.content.is_empty());
                 match &state.output.content[0] {
                     AssistantContentBlock::ToolCall(tc) => {
-                        assert_eq!(
-                            tc.arguments.get("path").and_then(|v| v.as_str()),
-                            Some("Cargo"),
-                            "Mistral state.output must parse partial JSON incrementally"
+                        assert!(
+                            tc.arguments.is_empty(),
+                            "Mistral deferred streaming must leave tc.arguments empty mid-stream"
                         );
                     }
                     other => panic!("expected ToolCall, got {other:?}"),
                 }
             }
             _ => unreachable!(),
+        }
+
+        events.clear();
+        state.process_chunk_into(
+            &serde_json::json!({
+                "choices": [{
+                    "delta": {
+                        "tool_calls": [{
+                            "index": 0,
+                            "function": { "arguments": ".toml\"}" }
+                        }]
+                    }
+                }]
+            })
+            .to_string(),
+            &mut events,
+        );
+        let final_msg = state.finish_into(&mut events);
+        let end_ev = events
+            .iter()
+            .find(|e| matches!(e, AssistantMessageEvent::ToolCallEnd { .. }))
+            .expect("ToolCallEnd emitted");
+        match end_ev {
+            AssistantMessageEvent::ToolCallEnd { tool_call, .. } => {
+                assert_eq!(tool_call.arguments_error, None);
+                assert_eq!(
+                    tool_call.arguments.get("path").and_then(|v| v.as_str()),
+                    Some("Cargo.toml")
+                );
+            }
+            _ => unreachable!(),
+        }
+        match &final_msg.content[0] {
+            AssistantContentBlock::ToolCall(tc) => {
+                assert_eq!(
+                    tc.arguments.get("path").and_then(|v| v.as_str()),
+                    Some("Cargo.toml")
+                );
+            }
+            other => panic!("expected ToolCall, got {other:?}"),
         }
 
         let mut err_state = MistralStreamState::new(&model);

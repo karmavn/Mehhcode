@@ -157,6 +157,7 @@ struct OpenString {
     target: StringTarget,
     slot: Option<Slot>,
     text: String,
+    value_len: usize,
     escape: String,
     pending_surrogate: Option<u16>,
 }
@@ -300,10 +301,13 @@ impl StreamingJsonParser {
             return false;
         }
         let pending = self.pending_scalar();
-        let open_text_cost = self
-            .open_string
-            .as_ref()
-            .map_or(0, |open| open.text.len() / 256);
+        let open_text_cost = self.open_string.as_ref().map_or(0, |open| {
+            let open_len = match open.target {
+                StringTarget::Key => open.text.len(),
+                StringTarget::Value => open.value_len,
+            };
+            open_len / 64
+        });
         let cost = self.path_cost + open_text_cost + if pending.is_some() { 1 } else { 0 };
         if cost > self.credit {
             return false;
@@ -459,10 +463,11 @@ impl StreamingJsonParser {
                 return;
             };
             open.pending_surrogate = None;
-            open.text.push_str(text);
-            if open.target != StringTarget::Value {
+            if open.target == StringTarget::Key {
+                open.text.push_str(text);
                 return;
             }
+            open.value_len += text.len();
         }
         let Some(slot) = self.open_string.as_ref().and_then(|o| o.slot.as_ref()) else {
             return;
@@ -505,6 +510,13 @@ impl StreamingJsonParser {
                 frame.phase = Phase::Colon;
             }
             return;
+        }
+        if open.target == StringTarget::Value && open.slot.is_some() {
+            if let Some(frame) = self.stack.last_mut() {
+                let w = open.value_len / 64;
+                frame.byte_weight += w;
+                self.path_cost += w;
+            }
         }
         self.value_ended();
     }
@@ -616,6 +628,7 @@ impl StreamingJsonParser {
                     target: StringTarget::Key,
                     slot: None,
                     text: String::new(),
+                    value_len: 0,
                     escape: String::new(),
                     pending_surrogate: None,
                 });
@@ -628,6 +641,7 @@ impl StreamingJsonParser {
             target: StringTarget::Value,
             slot: slot.clone(),
             text: String::new(),
+            value_len: 0,
             escape: String::new(),
             pending_surrogate: None,
         });
@@ -764,18 +778,43 @@ impl StreamingJsonParser {
 const MAX_TOOL_ARGS_BYTES: usize = 16 * 1024 * 1024;
 
 /// Helper tracking streaming tool call argument chunks.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct ToolCallArgumentsStream {
     text: String,
-    parser: StreamingJsonParser,
+    parser: Option<StreamingJsonParser>,
     snapshot_rev: u64,
     arguments: Map<String, Value>,
     overflowed: bool,
 }
 
+impl Default for ToolCallArgumentsStream {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl ToolCallArgumentsStream {
+    /// Creates an incremental argument stream that parses partial snapshots mid-stream.
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            text: String::new(),
+            parser: Some(StreamingJsonParser::new()),
+            snapshot_rev: 0,
+            arguments: Map::new(),
+            overflowed: false,
+        }
+    }
+
+    /// Creates a deferred argument stream that buffers raw chunks without mid-stream parsing,
+    /// parsing once in [`Self::finish`].
+    pub fn new_deferred() -> Self {
+        Self {
+            text: String::new(),
+            parser: None,
+            snapshot_rev: 0,
+            arguments: Map::new(),
+            overflowed: false,
+        }
     }
 
     pub fn text(&self) -> &str {
@@ -796,8 +835,12 @@ impl ToolCallArgumentsStream {
             return None;
         }
         self.text.push_str(delta);
-        self.parser.append(delta);
-        self.update_partial_if_changed()
+        if let Some(parser) = self.parser.as_mut() {
+            parser.append(delta);
+            self.update_partial_if_changed()
+        } else {
+            None
+        }
     }
 
     pub fn replace(&mut self, text: &str) -> Map<String, Value> {
@@ -816,7 +859,9 @@ impl ToolCallArgumentsStream {
         } else {
             let had_args = !self.arguments.is_empty();
             self.text.clear();
-            self.parser = StreamingJsonParser::new();
+            if let Some(parser) = self.parser.as_mut() {
+                *parser = StreamingJsonParser::new();
+            }
             self.snapshot_rev = 0;
             self.arguments.clear();
             self.overflowed = false;
@@ -844,7 +889,8 @@ impl ToolCallArgumentsStream {
     }
 
     fn update_partial_if_changed(&mut self) -> Option<&Map<String, Value>> {
-        let snapshot = self.parser.snapshot_if_changed(&mut self.snapshot_rev)?;
+        let parser = self.parser.as_mut()?;
+        let snapshot = parser.snapshot_if_changed(&mut self.snapshot_rev)?;
         self.arguments = match snapshot {
             Some(Value::Object(map)) => map.clone(),
             _ => Map::new(),
@@ -1053,5 +1099,135 @@ mod tests {
         p2.append(r#"{"a": 1, {"b": 2, "c": 3}"#);
         // Root object (1) + "a":1 (1) = 2; nested uncounted object elements must not leak.
         assert_eq!(p2.path_cost, 2);
+    }
+
+    #[test]
+    fn tool_call_arguments_stream_deferred_skips_midstream_parse_and_parses_at_finish() {
+        let content = "x".repeat(50 * 1024);
+        let full_json = format!(r#"{{"path":"a.rs","content":"{content}"}}"#);
+        let mut stream = ToolCallArgumentsStream::new_deferred();
+
+        let split = full_json.len() - 16;
+        for start in (0..split).step_by(16) {
+            let end = (start + 16).min(split);
+            assert!(
+                stream.append_if_changed(&full_json[start..end]).is_none(),
+                "deferred mode must not parse mid-stream on append_if_changed"
+            );
+            if start == 16 {
+                let buffered = stream.text().to_string();
+                assert!(
+                    stream.replace_if_changed(&buffered).is_none(),
+                    "deferred mode must not parse on idempotent replace_if_changed"
+                );
+            }
+        }
+
+        // Prefix-extending replace_if_changed must also stay deferred and return None.
+        assert!(stream.replace_if_changed(&full_json).is_none());
+        assert_eq!(stream.text(), full_json);
+
+        let (args, err) = stream.finish();
+        assert!(err.is_none(), "expected no parse error, got {err:?}");
+        assert_eq!(args.get("path").and_then(|v| v.as_str()), Some("a.rs"));
+        assert_eq!(
+            args.get("content").and_then(|v| v.as_str()),
+            Some(content.as_str())
+        );
+    }
+
+    #[test]
+    fn tool_call_arguments_stream_deferred_handles_non_prefix_replace_and_enforces_max_bytes() {
+        let mut stream = ToolCallArgumentsStream::new_deferred();
+        assert!(stream.append_if_changed(r#"{"a":1}"#).is_none());
+        assert!(stream.replace_if_changed(r#"{"b":2}"#).is_none());
+        assert_eq!(stream.text(), r#"{"b":2}"#);
+        let (args, err) = stream.finish();
+        assert!(err.is_none());
+        assert_eq!(args.get("b").and_then(|v| v.as_i64()), Some(2));
+        assert!(!args.contains_key("a"));
+
+        // Exceeding MAX_TOOL_ARGS_BYTES across chunks must flip overflowed, cap text, and error on finish.
+        let mut overflow_stream = ToolCallArgumentsStream::new_deferred();
+        let one_mib = "z".repeat(1024 * 1024);
+        for _ in 0..16 {
+            assert!(overflow_stream.append_if_changed(&one_mib).is_none());
+        }
+        assert_eq!(overflow_stream.text().len(), MAX_TOOL_ARGS_BYTES);
+        assert!(overflow_stream.append_if_changed("overflow").is_none());
+        assert!(overflow_stream.text().len() <= MAX_TOOL_ARGS_BYTES);
+        assert!(overflow_stream.append_if_changed("more").is_none());
+        assert!(overflow_stream.text().len() <= MAX_TOOL_ARGS_BYTES);
+
+        let (err_args, overflow_err) = overflow_stream.finish();
+        assert!(err_args.is_empty());
+        assert!(
+            overflow_err
+                .as_deref()
+                .is_some_and(|e| e.contains("exceeded maximum size")),
+            "expected overflow error, got {overflow_err:?}"
+        );
+
+        // Non-prefix replace after overflow must reset overflowed and keep deferred mode active.
+        let mut reset_stream = ToolCallArgumentsStream::new_deferred();
+        let over_limit = "q".repeat(MAX_TOOL_ARGS_BYTES + 1);
+        assert!(reset_stream.append_if_changed(&over_limit).is_none());
+        assert!(reset_stream.text().is_empty());
+        assert!(reset_stream.replace_if_changed(r#"{"c":3"#).is_none());
+        assert!(reset_stream.append_if_changed("}").is_none());
+        let (reset_args, reset_err) = reset_stream.finish();
+        assert!(reset_err.is_none());
+        assert_eq!(reset_args.get("c").and_then(|v| v.as_i64()), Some(3));
+    }
+
+    #[test]
+    fn streaming_parser_value_string_does_not_duplicate_open_text_and_tracks_closed_weight() {
+        let big = "a".repeat(64 * 1024);
+        let full_json = format!(r#"{{"content":"{big}","path":"a.rs"}}"#);
+
+        let mut stream = ToolCallArgumentsStream::new();
+        let mut saw_partial = false;
+        for start in (0..full_json.len()).step_by(256) {
+            let end = (start + 256).min(full_json.len());
+            if let Some(map) = stream.append_if_changed(&full_json[start..end]) {
+                saw_partial = true;
+                if let Some(v) = map.get("content").and_then(|v| v.as_str()) {
+                    assert!(big.starts_with(v));
+                }
+                if let Some(v) = map.get("path").and_then(|v| v.as_str()) {
+                    assert!("a.rs".starts_with(v));
+                }
+            }
+        }
+        assert!(saw_partial);
+        let (args, err) = stream.finish();
+        assert!(err.is_none());
+        assert_eq!(args.get("content").and_then(|v| v.as_str()), Some(big.as_str()));
+        assert_eq!(args.get("path").and_then(|v| v.as_str()), Some("a.rs"));
+
+        let mut parser = StreamingJsonParser::new();
+        parser.append(r#"{"content":""#);
+        parser.append(&big[..32 * 1024]);
+        parser.append(&big[32 * 1024..]);
+        {
+            let open = parser.open_string.as_ref().expect("open string active");
+            assert_eq!(open.target, StringTarget::Value);
+            assert!(
+                open.text.is_empty(),
+                "StringTarget::Value must not duplicate content into open.text"
+            );
+            assert_eq!(open.value_len, 64 * 1024);
+        }
+        parser.append(r#"","#);
+        assert!(parser.open_string.is_none());
+        assert_eq!(parser.stack[0].byte_weight, (64 * 1024) / 64);
+        assert_eq!(parser.path_cost, 2 + (64 * 1024) / 64);
+
+        parser.append(r#""path":"a.rs"}"#);
+        assert_eq!(parser.path_cost, 0);
+        assert!(parser.done);
+        let snap = parser.snapshot().expect("final snapshot");
+        assert_eq!(snap["content"].as_str(), Some(big.as_str()));
+        assert_eq!(snap["path"].as_str(), Some("a.rs"));
     }
 }

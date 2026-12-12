@@ -1371,7 +1371,7 @@ impl BedrockStreamState {
                         block_idx,
                         BedrockOpenBlock::ToolCall {
                             content_index,
-                            stream: Box::new(ToolCallArgumentsStream::new()),
+                            stream: Box::new(ToolCallArgumentsStream::new_deferred()),
                         },
                     );
 
@@ -2795,10 +2795,9 @@ mod tests {
                 assert!(partial.content.is_empty());
                 match &state.output.content[0] {
                     AssistantContentBlock::ToolCall(tc) => {
-                        assert_eq!(
-                            tc.arguments.get("query").and_then(|v| v.as_str()),
-                            Some("hel"),
-                            "state.output must reflect parsed partial arguments incrementally"
+                        assert!(
+                            tc.arguments.is_empty(),
+                            "deferred streaming must leave tc.arguments empty mid-stream"
                         );
                     }
                     _ => panic!("Expected ToolCall at index 0"),
@@ -2836,16 +2835,56 @@ mod tests {
                 assert!(partial.content.is_empty());
                 match &state.output.content[0] {
                     AssistantContentBlock::ToolCall(tc) => {
-                        assert_eq!(
-                            tc.arguments.get("query").and_then(|v| v.as_str()),
-                            Some("hello"),
-                            "state.output must reflect parsed arguments incrementally"
+                        assert!(
+                            tc.arguments.is_empty(),
+                            "deferred streaming must leave tc.arguments empty before contentBlockStop"
                         );
                     }
                     _ => panic!("Expected ToolCall at index 0"),
                 }
             }
             _ => panic!("Expected ToolCallDelta event"),
+        }
+
+        events.clear();
+
+        // 4. contentBlockStop triggers ToolCallEnd with parsed arguments
+        state.process_event_into(
+            &serde_json::json!({
+                "contentBlockStop": {
+                    "contentBlockIndex": 0
+                }
+            }),
+            &mut events,
+        );
+
+        let end_ev = events
+            .iter()
+            .find(|ev| matches!(ev, AssistantMessageEvent::ToolCallEnd { .. }))
+            .expect("Expected ToolCallEnd on contentBlockStop");
+        match end_ev {
+            AssistantMessageEvent::ToolCallEnd {
+                content_index,
+                tool_call,
+                ..
+            } => {
+                assert_eq!(*content_index, 0);
+                assert_eq!(tool_call.arguments_error, None);
+                assert_eq!(
+                    tool_call.arguments.get("query").and_then(|v| v.as_str()),
+                    Some("hello")
+                );
+            }
+            _ => unreachable!(),
+        }
+        match &state.output.content[0] {
+            AssistantContentBlock::ToolCall(tc) => {
+                assert_eq!(
+                    tc.arguments.get("query").and_then(|v| v.as_str()),
+                    Some("hello")
+                );
+            }
+            _ => panic!("Expected ToolCall at index 0"),
         }
     }
 

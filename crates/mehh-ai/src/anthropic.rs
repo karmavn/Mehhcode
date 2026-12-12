@@ -1677,7 +1677,7 @@ impl AnthropicStreamState {
                                 index,
                                 AnthropicOpenBlock::ToolCall {
                                     content_index,
-                                    stream: Box::new(ToolCallArgumentsStream::new()),
+                                    stream: Box::new(ToolCallArgumentsStream::new_deferred()),
                                 },
                             );
                             out.push(AssistantMessageEvent::ToolCallStart {
@@ -2599,8 +2599,7 @@ event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,
         );
 
         assert_eq!(events.len(), 1);
-        let delta_event = &events[0];
-        match delta_event {
+        match &events[0] {
             AssistantMessageEvent::ToolCallDelta {
                 content_index,
                 delta,
@@ -2611,16 +2610,87 @@ event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,
                 assert!(partial.content.is_empty(), "ToolCallDelta partial uses metadata_clone");
                 match &state.output.content[0] {
                     AssistantContentBlock::ToolCall(tc) => {
-                        assert_eq!(
-                            tc.arguments.get("query").and_then(|v| v.as_str()),
-                            Some("hel"),
-                            "state.output must reflect parsed partial arguments before content_block_stop"
+                        assert!(
+                            tc.arguments.is_empty(),
+                            "deferred streaming must leave tc.arguments empty before content_block_stop"
                         );
                     }
                     _ => panic!("Expected ToolCall at index 0"),
                 }
             }
             _ => panic!("Expected ToolCallDelta event"),
+        }
+
+        events.clear();
+        state.process_event_into(
+            &SseEvent {
+                event: Some("content_block_delta".to_string()),
+                data: serde_json::json!({
+                    "type": "content_block_delta",
+                    "index": 0,
+                    "delta": {
+                        "type": "input_json_delta",
+                        "partial_json": r#"lo"}"#
+                    }
+                })
+                .to_string(),
+            },
+            &mut events,
+        );
+        assert_eq!(events.len(), 1);
+        match &events[0] {
+            AssistantMessageEvent::ToolCallDelta { partial, delta, .. } => {
+                assert_eq!(delta, r#"lo"}"#);
+                assert!(partial.content.is_empty());
+                match &state.output.content[0] {
+                    AssistantContentBlock::ToolCall(tc) => {
+                        assert!(tc.arguments.is_empty());
+                    }
+                    _ => panic!("Expected ToolCall at index 0"),
+                }
+            }
+            _ => panic!("Expected ToolCallDelta event"),
+        }
+
+        events.clear();
+        state.process_event_into(
+            &SseEvent {
+                event: Some("content_block_stop".to_string()),
+                data: serde_json::json!({
+                    "type": "content_block_stop",
+                    "index": 0
+                })
+                .to_string(),
+            },
+            &mut events,
+        );
+        let end_ev = events
+            .iter()
+            .find(|ev| matches!(ev, AssistantMessageEvent::ToolCallEnd { .. }))
+            .expect("Expected ToolCallEnd on content_block_stop");
+        match end_ev {
+            AssistantMessageEvent::ToolCallEnd {
+                content_index,
+                tool_call,
+                ..
+            } => {
+                assert_eq!(*content_index, 0);
+                assert_eq!(tool_call.arguments_error, None);
+                assert_eq!(
+                    tool_call.arguments.get("query").and_then(|v| v.as_str()),
+                    Some("hello")
+                );
+            }
+            _ => unreachable!(),
+        }
+        match &state.output.content[0] {
+            AssistantContentBlock::ToolCall(tc) => {
+                assert_eq!(
+                    tc.arguments.get("query").and_then(|v| v.as_str()),
+                    Some("hello")
+                );
+            }
+            _ => panic!("Expected ToolCall at index 0"),
         }
     }
 

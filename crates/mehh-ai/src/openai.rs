@@ -1752,19 +1752,17 @@ impl OpenAiStreamState {
                                 _ => String::new(),
                             };
 
-                            let mut stream = ToolCallArgumentsStream::new();
-                            let args = if !delta.is_empty() {
-                                stream.append(&delta)
-                            } else {
-                                serde_json::Map::new()
-                            };
+                            let mut stream = ToolCallArgumentsStream::new_deferred();
+                            if !delta.is_empty() {
+                                let _ = stream.append_if_changed(&delta);
+                            }
 
                             self.output
                                 .content
                                 .push(AssistantContentBlock::ToolCall(ToolCall {
                                     id: id.clone(),
                                     name: name.clone(),
-                                    arguments: args,
+                                    arguments: serde_json::Map::new(),
                                     arguments_error: None,
                                     thought_signature: None,
                                 }));
@@ -2347,10 +2345,9 @@ mod tests {
                 assert!(partial.content.is_empty());
                 match &state.output.content[0] {
                     AssistantContentBlock::ToolCall(tc) => {
-                        assert_eq!(
-                            tc.arguments.get("query").and_then(|v| v.as_str()),
-                            Some("hel"),
-                            "state.output must reflect parsed partial arguments incrementally"
+                        assert!(
+                            tc.arguments.is_empty(),
+                            "deferred streaming must leave tc.arguments empty mid-stream"
                         );
                     }
                     _ => panic!("Expected ToolCall at index 0"),
@@ -2392,16 +2389,46 @@ mod tests {
                 assert!(partial.content.is_empty());
                 match &state.output.content[0] {
                     AssistantContentBlock::ToolCall(tc) => {
-                        assert_eq!(
-                            tc.arguments.get("query").and_then(|v| v.as_str()),
-                            Some("hello"),
-                            "state.output must reflect updated arguments before finish"
+                        assert!(
+                            tc.arguments.is_empty(),
+                            "deferred streaming must leave tc.arguments empty before ToolCallEnd"
                         );
                     }
                     _ => panic!("Expected ToolCall at index 0"),
                 }
             }
             _ => unreachable!(),
+        }
+
+        events.clear();
+        let final_msg = state.finish_into(&mut events);
+        let end_ev = events
+            .iter()
+            .find(|ev| matches!(ev, AssistantMessageEvent::ToolCallEnd { .. }))
+            .expect("Expected ToolCallEnd on finish");
+        match end_ev {
+            AssistantMessageEvent::ToolCallEnd {
+                content_index,
+                tool_call,
+                ..
+            } => {
+                assert_eq!(*content_index, 0);
+                assert_eq!(tool_call.arguments_error, None);
+                assert_eq!(
+                    tool_call.arguments.get("query").and_then(|v| v.as_str()),
+                    Some("hello")
+                );
+            }
+            _ => unreachable!(),
+        }
+        match &final_msg.content[0] {
+            AssistantContentBlock::ToolCall(tc) => {
+                assert_eq!(
+                    tc.arguments.get("query").and_then(|v| v.as_str()),
+                    Some("hello")
+                );
+            }
+            _ => panic!("Expected ToolCall at index 0"),
         }
     }
 
