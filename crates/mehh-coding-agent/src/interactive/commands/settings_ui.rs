@@ -1259,7 +1259,7 @@ pub(in crate::interactive) fn cycle_session_thinking(session: &mut AgentSession,
             session.model.id
         );
         if state.is_busy {
-            state.items.push(TranscriptItem::System(msg));
+            state.push_item(TranscriptItem::System(msg));
         } else {
             state.status = Some(msg);
         }

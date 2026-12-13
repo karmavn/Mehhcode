@@ -861,7 +861,7 @@ pub(super) fn spawn_oauth_login(
     agent_tx: &tokio::sync::mpsc::UnboundedSender<AgentSignal>,
 ) -> tokio::task::AbortHandle {
     let provider_owned = provider.to_string();
-    state.items.push(TranscriptItem::System(format!(
+    state.push_item(TranscriptItem::System(format!(
         "Starting OAuth login for {provider_owned}..."
     )));
     let tx_prompt = agent_tx.clone();
@@ -893,7 +893,7 @@ pub(super) fn spawn_mcp_auth(
     agent_tx: &tokio::sync::mpsc::UnboundedSender<AgentSignal>,
 ) -> Option<tokio::task::AbortHandle> {
     let Some(mgr) = mcp_manager else {
-        state.items.push(TranscriptItem::System(
+        state.push_item(TranscriptItem::System(
             "MCP is not enabled for this session.".to_string(),
         ));
         return None;
@@ -901,14 +901,14 @@ pub(super) fn spawn_mcp_auth(
     let (url, auth_store, sandbox) = match mgr.prepare_server_oauth_with_sandbox(name) {
         Ok(v) => v,
         Err(e) => {
-            state.items.push(TranscriptItem::System(format!(
+            state.push_item(TranscriptItem::System(format!(
                 "MCP authentication failed for '{name}': {e}"
             )));
             return None;
         }
     };
     let server = name.to_string();
-    state.items.push(TranscriptItem::System(format!(
+    state.push_item(TranscriptItem::System(format!(
         "Starting MCP OAuth authentication for '{server}'..."
     )));
     let tx_prompt = agent_tx.clone();
@@ -940,7 +940,7 @@ pub(in crate::interactive) fn spawn_mcp_reconnect(
     agent_tx: &tokio::sync::mpsc::UnboundedSender<AgentSignal>,
 ) -> Option<tokio::task::AbortHandle> {
     let Some(mgr) = mcp_manager else {
-        state.items.push(TranscriptItem::System(
+        state.push_item(TranscriptItem::System(
             "MCP is not enabled for this session.".to_string(),
         ));
         return None;
@@ -948,14 +948,14 @@ pub(in crate::interactive) fn spawn_mcp_reconnect(
     let plan = match mgr.prepare_reconnect_plan(target) {
         Ok(p) => p,
         Err(e) => {
-            state.items.push(TranscriptItem::System(format!(
+            state.push_item(TranscriptItem::System(format!(
                 "Reconnected 0 MCP server(s) — errors: {e}"
             )));
             return None;
         }
     };
     let status_target = target.unwrap_or("all configured servers");
-    state.items.push(TranscriptItem::System(format!(
+    state.push_item(TranscriptItem::System(format!(
         "Reconnecting MCP ({status_target})..."
     )));
     state.mcp_reconnect_generation = state.mcp_reconnect_generation.wrapping_add(1);
@@ -1000,7 +1000,7 @@ pub(in crate::interactive) async fn spawn_pending_mcp_reconnect(
             Ok(p) if !p.targets.is_empty() => p,
             Ok(_) => return None,
             Err(e) => {
-                state.items.push(TranscriptItem::System(format!(
+                state.push_item(TranscriptItem::System(format!(
                     "Reconnected 0 MCP server(s) — errors: {e}"
                 )));
                 return None;
@@ -1011,7 +1011,7 @@ pub(in crate::interactive) async fn spawn_pending_mcp_reconnect(
         } else {
             format!("{} servers", plan.targets.len())
         };
-        state.items.push(TranscriptItem::System(format!(
+        state.push_item(TranscriptItem::System(format!(
             "Reconnecting MCP ({label})..."
         )));
         state.mcp_reconnect_generation = state.mcp_reconnect_generation.wrapping_add(1);
@@ -1050,7 +1050,7 @@ pub(in crate::interactive) async fn spawn_pending_mcp_reconnect(
         {
             Ok(p) => (p, Some("Reconnecting all configured MCP servers...")),
             Err(e) => {
-                state.items.push(TranscriptItem::System(format!(
+                state.push_item(TranscriptItem::System(format!(
                     "Failed to prepare MCP reconnect: {e}"
                 )));
                 return None;
@@ -1075,7 +1075,7 @@ pub(in crate::interactive) async fn spawn_pending_mcp_reconnect(
     sync_mcp_tools(session, mgr.tools().to_vec(), codemode_enabled);
 
     if let Some(text) = notice {
-        state.items.push(TranscriptItem::System(text.to_string()));
+        state.push_item(TranscriptItem::System(text.to_string()));
     }
     let tx_done = agent_tx.clone();
     let handle = tokio::spawn(async move {
@@ -1128,7 +1128,7 @@ async fn finish_mcp_reconnect_with_policy(
     if !errors.is_empty() {
         msg.push_str(&format!(" — errors: {}", errors.join(", ")));
     }
-    state.items.push(TranscriptItem::System(msg));
+    state.push_item(TranscriptItem::System(msg));
 }
 
 pub(in crate::interactive) async fn finish_mcp_reconnect_signal(
@@ -1172,7 +1172,7 @@ pub(in crate::interactive) fn finish_mcp_reconnect_panicked_signal(
     }
     state.mcp_reconnect_handle = None;
     state.mcp_reconnect_fail_closed = false;
-    state.items.push(TranscriptItem::System(
+    state.push_item(TranscriptItem::System(
         "MCP reconnect failed unexpectedly (task panicked).".to_string(),
     ));
 }
@@ -1251,7 +1251,7 @@ pub(in crate::interactive) fn spawn_mcp_resources(
     agent_tx: &tokio::sync::mpsc::UnboundedSender<AgentSignal>,
 ) -> Option<tokio::task::AbortHandle> {
     let Some(mgr) = mcp_manager else {
-        state.items.push(TranscriptItem::System(
+        state.push_item(TranscriptItem::System(
             "MCP is not enabled for this session.".to_string(),
         ));
         return None;
@@ -1312,7 +1312,7 @@ pub(in crate::interactive) fn finish_mcp_auth_signal(
                         )
                     )
                 {
-                    state.items.push(TranscriptItem::System(format!(
+                    state.push_item(TranscriptItem::System(format!(
                         "Authenticated MCP server '{server}'; queued fail-closed reconnect for all configured servers..."
                     )));
                     state.queue_mcp_reconnect(super::super::state::PendingMcpReconnect::FullReload);
@@ -1320,7 +1320,7 @@ pub(in crate::interactive) fn finish_mcp_auth_signal(
                 } else if state.mcp_reconnect_handle.is_some()
                     || state.pending_mcp_reconnect.is_some()
                 {
-                    state.items.push(TranscriptItem::System(format!(
+                    state.push_item(TranscriptItem::System(format!(
                         "Authenticated MCP server '{server}'; queued reconnect..."
                     )));
                     state.queue_mcp_reconnect(super::super::state::PendingMcpReconnect::Servers(
@@ -1328,20 +1328,20 @@ pub(in crate::interactive) fn finish_mcp_auth_signal(
                     ));
                     None
                 } else {
-                    state.items.push(TranscriptItem::System(format!(
+                    state.push_item(TranscriptItem::System(format!(
                         "Authenticated MCP server '{server}'; reconnecting..."
                     )));
                     spawn_mcp_reconnect(Some(&server), mcp_manager, state, agent_tx)
                 }
             } else {
-                state.items.push(TranscriptItem::System(format!(
+                state.push_item(TranscriptItem::System(format!(
                     "Authenticated MCP server '{server}'"
                 )));
                 None
             }
         }
         Err(e) => {
-            state.items.push(TranscriptItem::System(format!(
+            state.push_item(TranscriptItem::System(format!(
                 "MCP authentication failed for '{server}': {e}"
             )));
             None
@@ -1515,12 +1515,12 @@ pub(in crate::interactive) async fn trigger_model_refresh(
 ) {
     let (reg, warn) = load_interactive_registry(state);
     if let Some(w) = warn {
-        state.items.push(TranscriptItem::System(w));
+        state.push_item(TranscriptItem::System(w));
     }
     let providers: Vec<String> = if target == "__all__" {
         let (connected, err) = connected_providers_with_session(session, state, &reg);
         if let Some(e) = err {
-            state.items.push(TranscriptItem::System(e));
+            state.push_item(TranscriptItem::System(e));
         }
         connected
             .into_iter()
@@ -1580,7 +1580,7 @@ pub(in crate::interactive) fn trigger_providers_model_refresh_with_registry(
     for prov in providers {
         if !reg.provider_supports_live_discovery(&prov) {
             if single_target {
-                state.items.push(TranscriptItem::System(format!(
+                state.push_item(TranscriptItem::System(format!(
                     "Provider '{prov}' does not support live /models discovery."
                 )));
             }
@@ -1596,7 +1596,7 @@ pub(in crate::interactive) fn trigger_providers_model_refresh_with_registry(
             .or_else(|| mehh_ai::default_base_url(&prov).map(str::to_string));
 
         let Some(base_url) = base_url else {
-            state.items.push(TranscriptItem::System(format!(
+            state.push_item(TranscriptItem::System(format!(
                 "No base URL known for provider '{prov}'."
             )));
             continue;

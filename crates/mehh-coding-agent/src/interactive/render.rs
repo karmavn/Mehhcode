@@ -2597,8 +2597,7 @@ fn render_transcript_segments(
             | ((is_thinking_active as u8) << 2)
             | ((is_current_item as u8) << 3);
         let frame_key = if needs_frame { state.loader.frame } else { 0 };
-        let item_rev = (state.item_revisions.len() == state.items.len())
-            .then(|| state.item_revisions[item_idx]);
+        let item_rev = state.items.revision_of(item_idx);
         if let Some(rev) = item_rev {
             if let Some(ref entry) = cache[item_idx] {
                 if entry.width == transcript_width

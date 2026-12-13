@@ -492,9 +492,7 @@ pub(super) fn open_session_switcher(session: &AgentSession, state: &mut Interact
             }
         }
         Err(e) => {
-            state
-                .items
-                .push(TranscriptItem::System(format!("Failed to list sessions: {e}")));
+            state.push_item(TranscriptItem::System(format!("Failed to list sessions: {e}")));
         }
     }
 
@@ -628,9 +626,7 @@ Keybindings:
   Ctrl+C         Interrupt the turn, clear the input, or exit on an empty prompt
   Esc            Interrupt the turn, clear the input, or close active picker
   Up / Down      Navigate history (Alt+P / Alt+N), Ctrl+R search, picker, or autocomplete";
-            state
-                .items
-                .push(TranscriptItem::System(help_text.to_string()));
+            state.push_item(TranscriptItem::System(help_text.to_string()));
             SlashCommandOutcome::Handled
         }
         "/mode" => {
@@ -641,13 +637,13 @@ Keybindings:
                         if new_mode == PermissionMode::Auto
                             && (!session.trusted || session.no_approve())
                         {
-                            state.items.push(TranscriptItem::System(
+                            state.push_item(TranscriptItem::System(
                                 "Cannot enable 'auto' permission mode in an untrusted or --no-approve session."
                                     .to_string(),
                             ));
                         } else {
                             session.set_permission_mode(new_mode).await;
-                            state.items.push(TranscriptItem::System(format!(
+                            state.push_item(TranscriptItem::System(format!(
                                 "Permission mode set to: {} — {} (this session; use /settings to save default)",
                                 permission_mode_label(new_mode),
                                 permission_mode_description(new_mode)
@@ -655,7 +651,7 @@ Keybindings:
                         }
                     }
                     Err(e) => {
-                        state.items.push(TranscriptItem::System(format!(
+                        state.push_item(TranscriptItem::System(format!(
                             "{e} (or run /mode with no arguments to pick interactively)"
                         )));
                     }
@@ -824,7 +820,7 @@ Keybindings:
                     msg.push_str("; reconnecting stdio MCP server(s) to apply sandbox change.");
                 }
             }
-            state.items.push(TranscriptItem::System(msg));
+            state.push_item(TranscriptItem::System(msg));
             SlashCommandOutcome::Handled
         }
         "/new" => {
@@ -833,12 +829,12 @@ Keybindings:
                     finish_interactive_session_switch(session, state).await;
                     state.status = None;
                     super::state::sync_state_from_session(state, session);
-                    state.items.push(TranscriptItem::System(format!(
+                    state.push_item(TranscriptItem::System(format!(
                         "Started new session: {}",
                         session.session().session_id()
                     )));
                 }
-                Err(e) => state.items.push(TranscriptItem::System(format!(
+                Err(e) => state.push_item(TranscriptItem::System(format!(
                     "Failed to start a new session: {e}"
                 ))),
             }
@@ -856,7 +852,7 @@ Keybindings:
         }
         "/model" => {
             if !rest.trim().is_empty() {
-                state.items.push(TranscriptItem::System(
+                state.push_item(TranscriptItem::System(
                     "Usage: /model [model_id | refresh]".to_string(),
                 ));
             } else if let Some(target) = arg {
@@ -875,7 +871,7 @@ Keybindings:
         }
         "/thinking" => {
             if !rest.trim().is_empty() {
-                state.items.push(TranscriptItem::System(
+                state.push_item(TranscriptItem::System(
                     "Usage: /thinking [off|minimal|low|medium|high|xhigh|max]".to_string(),
                 ));
                 return SlashCommandOutcome::Handled;
@@ -893,7 +889,7 @@ Keybindings:
             if let Some(level_str) = arg {
                 if let Some(level) = parse_thinking_level_str(level_str) {
                     if !profile.supported && level != ThinkingLevel::Off {
-                        state.items.push(TranscriptItem::System(format!(
+                        state.push_item(TranscriptItem::System(format!(
                             "Model '{}' does not support extended thinking.",
                             session.model.id
                         )));
@@ -901,7 +897,7 @@ Keybindings:
                         && level == ThinkingLevel::Off
                         && !profile.can_disable
                     {
-                        state.items.push(TranscriptItem::System(format!(
+                        state.push_item(TranscriptItem::System(format!(
                             "Model '{}' requires thinking and cannot be disabled.",
                             session.model.id
                         )));
@@ -910,7 +906,7 @@ Keybindings:
                         && !session.model.provider.eq_ignore_ascii_case("faux")
                         && !profile.levels.contains(&level)
                     {
-                        state.items.push(TranscriptItem::System(format!(
+                        state.push_item(TranscriptItem::System(format!(
                             "Model '{}' does not support thinking level '{}'. Supported: {}.",
                             session.model.id,
                             thinking_level_label(level),
@@ -930,7 +926,7 @@ Keybindings:
                                 thinking_level_label(effective)
                             )
                         };
-                        state.items.push(TranscriptItem::System(msg));
+                        state.push_item(TranscriptItem::System(msg));
                     }
                 } else {
                     let choices = if profile.supported && !profile.levels.is_empty() {
@@ -938,12 +934,12 @@ Keybindings:
                     } else {
                         "off, minimal, low, medium, high, xhigh, max".to_string()
                     };
-                    state.items.push(TranscriptItem::System(format!(
+                    state.push_item(TranscriptItem::System(format!(
                         "Unknown thinking level: '{level_str}'. Choose from: {choices}"
                     )));
                 }
             } else if !profile.supported {
-                state.items.push(TranscriptItem::System(format!(
+                state.push_item(TranscriptItem::System(format!(
                     "Model '{}' does not support extended thinking.",
                     session.model.id
                 )));
@@ -983,7 +979,7 @@ Keybindings:
             match full_arg {
                 Some(name) => {
                     let msg = apply_theme_choice(name, session, state).await;
-                    state.items.push(TranscriptItem::System(msg));
+                    state.push_item(TranscriptItem::System(msg));
                 }
                 None => {
                     if state.has_tool_approval() {
@@ -1034,7 +1030,7 @@ Keybindings:
         }
         "/settings" => {
             if state.is_busy {
-                state.items.push(TranscriptItem::System(
+                state.push_item(TranscriptItem::System(
                     "Cannot change settings while a turn is running.".to_string(),
                 ));
                 return SlashCommandOutcome::Handled;
@@ -1075,10 +1071,10 @@ Keybindings:
                                 Ok(()) => format!("Saved: {summary}"),
                                 Err(e) => format!("{summary} (saving settings failed: {e})"),
                             };
-                            state.items.push(TranscriptItem::System(msg));
+                            state.push_item(TranscriptItem::System(msg));
                         }
                         Err(e) => {
-                            state.items.push(TranscriptItem::System(e.to_string()));
+                            state.push_item(TranscriptItem::System(e.to_string()));
                         }
                     }
                 }
@@ -1116,12 +1112,12 @@ Keybindings:
                 }
                 msg
             };
-            state.items.push(TranscriptItem::System(summary));
+            state.push_item(TranscriptItem::System(summary));
             SlashCommandOutcome::Handled
         }
         "/undo" => {
             if state.is_busy {
-                state.items.push(TranscriptItem::System(
+                state.push_item(TranscriptItem::System(
                     "Cannot run /undo while a turn is running.".to_string(),
                 ));
                 return SlashCommandOutcome::Handled;
@@ -1129,20 +1125,20 @@ Keybindings:
             if session.inspection_manager.mode().await
                 == crate::tool_inspection::PermissionMode::Chat
             {
-                state.items.push(TranscriptItem::System(
+                state.push_item(TranscriptItem::System(
                     "Cannot run /undo in chat (read-only) mode. Switch mode with /mode first."
                         .to_string(),
                 ));
                 return SlashCommandOutcome::Handled;
             }
             if session.sandbox_config_snapshot().policy == mehh_sandbox::SandboxPolicy::ReadOnly {
-                state.items.push(TranscriptItem::System(
+                state.push_item(TranscriptItem::System(
                     "Cannot run /undo while sandbox policy is read-only.".to_string(),
                 ));
                 return SlashCommandOutcome::Handled;
             }
             if !session.trusted || session.no_approve() {
-                state.items.push(TranscriptItem::System(
+                state.push_item(TranscriptItem::System(
                     "Cannot run /undo in an untrusted or --no-approve workspace.".to_string(),
                 ));
                 return SlashCommandOutcome::Handled;
@@ -1151,9 +1147,7 @@ Keybindings:
                 None => false,
                 Some("--force") => true,
                 Some(_) => {
-                    state
-                        .items
-                        .push(TranscriptItem::System("Usage: /undo [--force]".to_string()));
+                    state.push_item(TranscriptItem::System("Usage: /undo [--force]".to_string()));
                     return SlashCommandOutcome::Handled;
                 }
             };
@@ -1180,14 +1174,14 @@ Keybindings:
                             paths.join(", ")
                         )
                     };
-                    state.items.push(TranscriptItem::System(msg));
+                    state.push_item(TranscriptItem::System(msg));
                 }
                 Err(err) => {
                     let mut msg = format!("Failed to undo last edit: {err}");
                     if !force && err.contains("force=true") {
                         msg.push_str("\nTip: run /undo --force to override external drift.");
                     }
-                    state.items.push(TranscriptItem::System(msg));
+                    state.push_item(TranscriptItem::System(msg));
                 }
             }
             SlashCommandOutcome::Handled
@@ -1197,7 +1191,7 @@ Keybindings:
             match sub.as_deref() {
                 None | Some("status") => {
                     if state.mcp_summaries.is_empty() {
-                        state.items.push(TranscriptItem::System(
+                        state.push_item(TranscriptItem::System(
                             "No MCP servers configured or connected.".to_string(),
                         ));
                     } else {
@@ -1212,15 +1206,13 @@ Keybindings:
                                 ));
                             }
                         }
-                        state
-                            .items
-                            .push(TranscriptItem::System(out.trim_end().to_string()));
+                        state.push_item(TranscriptItem::System(out.trim_end().to_string()));
                     }
                 }
                 Some("reconnect") => {
                     let name = rest.trim().to_string();
                     match mcp_manager {
-                        None => state.items.push(TranscriptItem::System(
+                        None => state.push_item(TranscriptItem::System(
                             "MCP is not enabled for this session.".to_string(),
                         )),
                         Some(_) => {
@@ -1232,11 +1224,11 @@ Keybindings:
                 Some("auth") => {
                     let name = rest.trim().to_string();
                     if name.is_empty() {
-                        state.items.push(TranscriptItem::System(
+                        state.push_item(TranscriptItem::System(
                             "Usage: /mcp auth <server>".to_string(),
                         ));
                     } else if mcp_manager.is_none() {
-                        state.items.push(TranscriptItem::System(
+                        state.push_item(TranscriptItem::System(
                             "MCP is not enabled for this session.".to_string(),
                         ));
                     } else {
@@ -1244,7 +1236,7 @@ Keybindings:
                     }
                 }
                 Some("resources") => match mcp_manager {
-                    None => state.items.push(TranscriptItem::System(
+                    None => state.push_item(TranscriptItem::System(
                         "MCP is not enabled for this session.".to_string(),
                     )),
                     Some(_) => return SlashCommandOutcome::StartMcpResources,
@@ -1256,7 +1248,7 @@ Keybindings:
                     )
                     .map(|best| format!(" Did you mean '{best}'?"))
                     .unwrap_or_default();
-                    state.items.push(TranscriptItem::System(format!(
+                    state.push_item(TranscriptItem::System(format!(
                         "Unknown /mcp subcommand: '{other}'.{hint} Use status, reconnect, auth or resources."
                     )));
                 }
@@ -1287,16 +1279,14 @@ Keybindings:
                             Ok(_) => {
                                 finish_interactive_session_switch(session, state).await;
                                 super::state::sync_state_from_session(state, session);
-                                state
-                                    .items
-                                    .push(TranscriptItem::System(format!("Switched to branch at {id}")));
+                                state.push_item(TranscriptItem::System(format!("Switched to branch at {id}")));
                             }
-                            Err(e) => state.items.push(TranscriptItem::System(format!(
+                            Err(e) => state.push_item(TranscriptItem::System(format!(
                                 "Failed to switch branch: {e}"
                             ))),
                         }
                     } else {
-                        state.items.push(TranscriptItem::System(
+                        state.push_item(TranscriptItem::System(
                             "Usage: /tree <entry-id> [--summarize]".to_string(),
                         ));
                     }
@@ -1304,9 +1294,7 @@ Keybindings:
                 None => {
                     let tree = session.session().build_tree();
                     if tree.is_empty() {
-                        state
-                            .items
-                            .push(TranscriptItem::System("Session tree is empty.".to_string()));
+                        state.push_item(TranscriptItem::System("Session tree is empty.".to_string()));
                     } else {
                         let selected_idx =
                             tree.iter().position(|node| node.is_active).unwrap_or(0);
@@ -1348,7 +1336,7 @@ Keybindings:
 
             match (target, unknown_target) {
                 (_, Some(id)) => {
-                    state.items.push(TranscriptItem::System(format!(
+                    state.push_item(TranscriptItem::System(format!(
                         "Unknown entry id: '{id}'. Use /tree to pick a branch."
                     )));
                 }
@@ -1358,11 +1346,11 @@ Keybindings:
                         session.session = new_session;
                         finish_interactive_session_switch(session, state).await;
                         super::state::sync_state_from_session(state, session);
-                        state.items.push(TranscriptItem::System(format!(
+                        state.push_item(TranscriptItem::System(format!(
                             "Forked session into {new_id}"
                         )));
                     }
-                    Err(e) => state.items.push(TranscriptItem::System(format!(
+                    Err(e) => state.push_item(TranscriptItem::System(format!(
                         "Failed to fork session: {e}"
                     ))),
                 },
@@ -1376,11 +1364,11 @@ Keybindings:
                     session.session = new_session;
                     finish_interactive_session_switch(session, state).await;
                     super::state::sync_state_from_session(state, session);
-                    state.items.push(TranscriptItem::System(format!(
+                    state.push_item(TranscriptItem::System(format!(
                         "Cloned session into {new_id}"
                     )));
                 }
-                Err(e) => state.items.push(TranscriptItem::System(format!(
+                Err(e) => state.push_item(TranscriptItem::System(format!(
                     "Failed to clone session: {e}"
                 ))),
             }
@@ -1388,7 +1376,7 @@ Keybindings:
         }
         "/connect" => {
             if !rest.trim().is_empty() {
-                state.items.push(TranscriptItem::System(
+                state.push_item(TranscriptItem::System(
                     "Usage: /connect [provider]".to_string(),
                 ));
             } else if let Some(provider) = arg {
@@ -1419,8 +1407,8 @@ Keybindings:
                                 )
                                 .await
                                 {
-                                    Ok(()) => state.items.push(TranscriptItem::System(msg)),
-                                    Err(e) => state.items.push(TranscriptItem::System(format!(
+                                    Ok(()) => state.push_item(TranscriptItem::System(msg)),
+                                    Err(e) => state.push_item(TranscriptItem::System(format!(
                                         "{msg} (could not refresh the session key: {e})"
                                     ))),
                                 }
@@ -1428,9 +1416,7 @@ Keybindings:
                                 state.pending_model_refresh =
                                     Some(provider.trim().to_ascii_lowercase());
                             }
-                            Err(e) => state
-                                .items
-                                .push(TranscriptItem::System(format!("Login failed: {e}"))),
+                            Err(e) => state.push_item(TranscriptItem::System(format!("Login failed: {e}"))),
                         }
                         SlashCommandOutcome::Handled
                     } else if crate::auth::oauth_kind_for_provider(provider).is_some() {
@@ -1439,7 +1425,7 @@ Keybindings:
                         let prov_lower = provider.trim().to_ascii_lowercase();
                         let (reg, warn) = load_interactive_registry(state);
                         if let Some(w) = warn {
-                            state.items.push(TranscriptItem::System(w));
+                            state.push_item(TranscriptItem::System(w));
                         }
                         let known_provider = mehh_ai::find_provider_spec(&prov_lower).is_some()
                             || reg
@@ -1462,7 +1448,7 @@ Keybindings:
                             let hint = mehh_tui::suggest_closest(&prov_lower, &provider_candidates)
                                 .map(|best| format!(" Did you mean '{best}'?"))
                                 .unwrap_or_default();
-                            state.items.push(TranscriptItem::System(format!(
+                            state.push_item(TranscriptItem::System(format!(
                                 "Unknown provider '{provider}'.{hint} Use /connect to pick a provider or register a custom endpoint."
                             )));
                         } else if !state.has_tool_approval() {
@@ -1495,13 +1481,13 @@ Keybindings:
         }
         "/logout" => {
             if !rest.trim().is_empty() {
-                state.items.push(TranscriptItem::System(
+                state.push_item(TranscriptItem::System(
                     "Usage: /logout <provider>".to_string(),
                 ));
             } else {
                 match arg {
                     Some(provider) => disconnect_provider(provider, session, state).await,
-                    None => state.items.push(TranscriptItem::System(
+                    None => state.push_item(TranscriptItem::System(
                         "Usage: /logout <provider>".to_string(),
                     )),
                 }
@@ -1512,15 +1498,15 @@ Keybindings:
             let text = full_arg.unwrap_or_default().trim();
             let peeled = super::state::peel_follow_up_prefixes(text);
             if text.is_empty() {
-                state.items.push(TranscriptItem::System(
+                state.push_item(TranscriptItem::System(
                     "Usage: /follow-up <text>".to_string(),
                 ));
             } else if super::events::is_login_slash_command(peeled) {
-                state.items.push(TranscriptItem::System(
+                state.push_item(TranscriptItem::System(
                     "Cannot queue /login as a follow-up; run /login directly.".to_string(),
                 ));
             } else if super::events::is_undo_slash_command(peeled) {
-                state.items.push(TranscriptItem::System(
+                state.push_item(TranscriptItem::System(
                     "Cannot queue /undo as a follow-up; run /undo directly.".to_string(),
                 ));
             } else {
@@ -1530,12 +1516,10 @@ Keybindings:
                 {
                     Ok((expanded_text, blocks)) => {
                         session.follow_up_with_blocks(expanded_text, blocks);
-                        state
-                            .items
-                            .push(TranscriptItem::System(format!("Queued follow-up: {text}")));
+                        state.push_item(TranscriptItem::System(format!("Queued follow-up: {text}")));
                     }
                     Err(e) => {
-                        state.items.push(TranscriptItem::System(format!(
+                        state.push_item(TranscriptItem::System(format!(
                             "Failed to attach @file: {e}"
                         )));
                     }
@@ -1557,25 +1541,25 @@ Keybindings:
                 Some(text) if !text.trim().is_empty() => {
                     match crate::clipboard::copy_to_clipboard_async(text).await {
                         Ok(crate::clipboard::ClipboardCopyOutcome::Platform) => {
-                            state.items.push(TranscriptItem::System(
+                            state.push_item(TranscriptItem::System(
                                 "Copied message to clipboard.".to_string(),
                             ));
                         }
                         Ok(crate::clipboard::ClipboardCopyOutcome::Osc52(seq)) => {
                             state.pending_terminal_sequences.push_back(seq);
-                            state.items.push(TranscriptItem::System(
+                            state.push_item(TranscriptItem::System(
                                 "Copied message to clipboard (OSC 52).".to_string(),
                             ));
                         }
                         Err(err) => {
-                            state.items.push(TranscriptItem::System(format!(
+                            state.push_item(TranscriptItem::System(format!(
                                 "Failed to copy to clipboard: {err}"
                             )));
                         }
                     }
                 }
                 _ => {
-                    state.items.push(TranscriptItem::System(
+                    state.push_item(TranscriptItem::System(
                         "No assistant message to copy.".to_string(),
                     ));
                 }
@@ -1591,12 +1575,12 @@ Keybindings:
                         .set_session_name(Some(&trimmed))
                     {
                         Ok(()) => {
-                            state.items.push(TranscriptItem::System(format!(
+                            state.push_item(TranscriptItem::System(format!(
                                 "Set session name to '{trimmed}'"
                             )));
                         }
                         Err(e) => {
-                            state.items.push(TranscriptItem::System(format!(
+                            state.push_item(TranscriptItem::System(format!(
                                 "Failed to set session name: {e}"
                             )));
                         }
@@ -1604,11 +1588,9 @@ Keybindings:
                 }
                 None => {
                     if let Some(n) = session.session().session_name() {
-                        state
-                            .items
-                            .push(TranscriptItem::System(format!("Session name: '{n}'")));
+                        state.push_item(TranscriptItem::System(format!("Session name: '{n}'")));
                     } else {
-                        state.items.push(TranscriptItem::System(
+                        state.push_item(TranscriptItem::System(
                             "Session has no name set.".to_string(),
                         ));
                     }
@@ -1655,15 +1637,13 @@ Keybindings:
             let m_id = &session.model().id;
             let m_prov = &session.model().provider;
             let thinking = session.effective_thinking_level();
-            state.items.push(TranscriptItem::System(format!(
+            state.push_item(TranscriptItem::System(format!(
                 "Session: {s_id}\nPath: {s_file}\nEntries: {entries_count} ({msg_count} active messages)\nEstimated Context Tokens: {tokens}\nTokens: {total_input} in / {output} out\nCache: {cache_read} read, {cache_write} write ({hit_pct:.1}% hit)\nModel: {m_prov}/{m_id}\nThinking Level: {thinking:?}"
             )));
             SlashCommandOutcome::Handled
         }
         "/hotkeys" => {
-            state
-                .items
-                .push(TranscriptItem::System(format_hotkeys(&state.keybindings)));
+            state.push_item(TranscriptItem::System(format_hotkeys(&state.keybindings)));
             SlashCommandOutcome::Handled
         }
         "/reload" => {
@@ -1705,10 +1685,10 @@ Keybindings:
                             }
                         }
                     }
-                    state.items.push(TranscriptItem::System(reload_msg));
+                    state.push_item(TranscriptItem::System(reload_msg));
                 }
                 Err(e) => {
-                    state.items.push(TranscriptItem::System(format!(
+                    state.push_item(TranscriptItem::System(format!(
                         "Failed to reload configuration: {e}"
                     )));
                 }
@@ -1720,7 +1700,7 @@ Keybindings:
                 Some(arg_str) => {
                     let (reg, warn) = load_interactive_registry(state);
                     if let Some(w) = warn {
-                        state.items.push(TranscriptItem::System(w));
+                        state.push_item(TranscriptItem::System(w));
                     }
                     let mut resolved = Vec::new();
                     let mut unknown = Vec::new();
@@ -1735,7 +1715,7 @@ Keybindings:
                         }
                     }
                     if resolved.is_empty() && !unknown.is_empty() {
-                        state.items.push(TranscriptItem::System(format!(
+                        state.push_item(TranscriptItem::System(format!(
                             "No valid scoped models found; unknown model token(s): {} (keeping existing scoped models).",
                             unknown.join(", ")
                         )));
@@ -1749,13 +1729,13 @@ Keybindings:
                                 unknown.join(", ")
                             ));
                         }
-                        state.items.push(TranscriptItem::System(msg));
+                        state.push_item(TranscriptItem::System(msg));
                     }
                 }
                 None => {
                     let current = session.scoped_models();
                     if current.is_empty() {
-                        state.items.push(TranscriptItem::System(
+                        state.push_item(TranscriptItem::System(
                             "No scoped models configured (cycles through all models).".to_string(),
                         ));
                     } else {
@@ -1763,7 +1743,7 @@ Keybindings:
                             .iter()
                             .map(|m| format!("{}/{}", m.provider, m.id))
                             .collect();
-                        state.items.push(TranscriptItem::System(format!(
+                        state.push_item(TranscriptItem::System(format!(
                             "Scoped models:\n  {}",
                             names.join("\n  ")
                         )));
@@ -1774,14 +1754,14 @@ Keybindings:
         }
         "/export" => {
             if session.inspection_manager.mode().await == crate::tool_inspection::PermissionMode::Chat {
-                state.items.push(TranscriptItem::System(
+                state.push_item(TranscriptItem::System(
                     "Cannot run /export in chat (read-only) mode. Switch mode with /mode first."
                         .to_string(),
                 ));
                 return SlashCommandOutcome::Handled;
             }
             if !session.trusted || session.no_approve() {
-                state.items.push(TranscriptItem::System(
+                state.push_item(TranscriptItem::System(
                     "Cannot run /export in an untrusted or --no-approve workspace.".to_string(),
                 ));
                 return SlashCommandOutcome::Handled;
@@ -1793,7 +1773,7 @@ Keybindings:
             ) {
                 Ok(p) => p,
                 Err(e) => {
-                    state.items.push(TranscriptItem::System(format!(
+                    state.push_item(TranscriptItem::System(format!(
                         "Failed to export session: {e}"
                     )));
                     return SlashCommandOutcome::Handled;
@@ -1811,13 +1791,13 @@ Keybindings:
                 &mehh_tools::core::context::canonicalize_lossy(&out_path),
             );
             if let Err(e) = write_policy.validate(&out_path) {
-                state.items.push(TranscriptItem::System(format!(
+                state.push_item(TranscriptItem::System(format!(
                     "Failed to export session: {e}"
                 )));
                 return SlashCommandOutcome::Handled;
             }
             if crate::tool_inspection::is_protected_resolved_path(&norm_out.to_string_lossy()) {
-                state.items.push(TranscriptItem::System(
+                state.push_item(TranscriptItem::System(
                     "Failed to export session: target path points to a protected directory or credential file"
                         .to_string(),
                 ));
@@ -1825,13 +1805,13 @@ Keybindings:
             }
             match session.session().export_jsonl(&out_path) {
                 Ok(()) => {
-                    state.items.push(TranscriptItem::System(format!(
+                    state.push_item(TranscriptItem::System(format!(
                         "Exported session to {}",
                         out_path.display()
                     )));
                 }
                 Err(e) => {
-                    state.items.push(TranscriptItem::System(format!(
+                    state.push_item(TranscriptItem::System(format!(
                         "Failed to export session: {e}"
                     )));
                 }
@@ -1849,7 +1829,7 @@ Keybindings:
                     };
                     let read_policy = session.path_policy();
                     if let Err(e) = read_policy.validate(&path) {
-                        state.items.push(TranscriptItem::System(format!(
+                        state.push_item(TranscriptItem::System(format!(
                             "Failed to import session: {e}"
                         )));
                         return SlashCommandOutcome::Handled;
@@ -1866,7 +1846,7 @@ Keybindings:
                             &norm_in.to_string_lossy(),
                         )
                     {
-                        state.items.push(TranscriptItem::System(
+                        state.push_item(TranscriptItem::System(
                             "Failed to import session: source path points to a protected file"
                                 .to_string(),
                         ));
@@ -1882,19 +1862,19 @@ Keybindings:
                             session.session = new_session;
                             finish_interactive_session_switch(session, state).await;
                             super::state::sync_state_from_session(state, session);
-                            state.items.push(TranscriptItem::System(format!(
+                            state.push_item(TranscriptItem::System(format!(
                                 "Imported session {id} from {display_path}"
                             )));
                         }
                         Err(e) => {
-                            state.items.push(TranscriptItem::System(format!(
+                            state.push_item(TranscriptItem::System(format!(
                                 "Failed to import session: {e}"
                             )));
                         }
                     }
                 }
                 None => {
-                    state.items.push(TranscriptItem::System(
+                    state.push_item(TranscriptItem::System(
                         "Usage: /import <session_file.jsonl>".to_string(),
                     ));
                 }

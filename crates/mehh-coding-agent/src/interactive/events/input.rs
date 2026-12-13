@@ -136,7 +136,7 @@ pub(super) async fn apply_tool_approval_decision(
                 decision.persist_rule,
             ) {
                 Err(msg) => {
-                    state.items.push(TranscriptItem::System(msg));
+                    state.push_item(TranscriptItem::System(msg));
                 }
                 Ok(rule) => {
                     let save_result = if decision.persist_rule {
@@ -147,7 +147,7 @@ pub(super) async fn apply_tool_approval_decision(
                             .try_add_session_permission_rule(rule)
                             .await
                     };
-                    state.items.push(TranscriptItem::System(
+                    state.push_item(TranscriptItem::System(
                         permission_rule_status_message(
                             decision.persist_rule,
                             &pending.tool_name,
@@ -262,7 +262,7 @@ pub(in crate::interactive) async fn handle_connect_input_key(
                 if let Some(ref mut inp) = state.connect_input {
                     inp.error = Some(msg.to_string());
                 }
-                state.items.push(TranscriptItem::System(msg.to_string()));
+                state.push_item(TranscriptItem::System(msg.to_string()));
                 return;
             }
             let Some(inp) = state.connect_input.clone() else {
@@ -296,7 +296,7 @@ pub(in crate::interactive) async fn handle_connect_input_key(
                             };
                             refresh_connected_state(session, state);
                             state.close_modal();
-                            state.items.push(TranscriptItem::System(final_msg));
+                            state.push_item(TranscriptItem::System(final_msg));
                             trigger_model_refresh(&provider, session, state, true, agent_tx).await;
                         }
                         Err(e) => {
@@ -430,11 +430,11 @@ pub(in crate::interactive) async fn handle_connect_input_key(
                     }
                     refresh_connected_state(session, state);
                     state.close_modal();
-                    state.items.push(TranscriptItem::System(format!(
+                    state.push_item(TranscriptItem::System(format!(
                         "Connected custom provider '{provider_id}' ({base_url})."
                     )));
                     if let Some(w) = warning {
-                        state.items.push(TranscriptItem::System(w));
+                        state.push_item(TranscriptItem::System(w));
                     }
                     trigger_model_refresh(&provider_id, session, state, true, agent_tx).await;
                 }
@@ -510,7 +510,7 @@ pub(in crate::interactive) async fn handle_non_approval_selector_key_with_mcp(
                     sl.set_status("Cannot change settings while a turn is running.", true);
                 } else {
                     state.close_modal();
-                    state.items.push(TranscriptItem::System(
+                    state.push_item(TranscriptItem::System(
                         "Cannot change settings while a turn is running.".to_string(),
                     ));
                 }
@@ -527,7 +527,7 @@ pub(in crate::interactive) async fn handle_non_approval_selector_key_with_mcp(
                         sl.set_status("Cannot change settings while a turn is running.", true);
                     } else {
                         state.close_modal();
-                        state.items.push(TranscriptItem::System(
+                        state.push_item(TranscriptItem::System(
                             "Cannot change settings while a turn is running.".to_string(),
                         ));
                     }
@@ -565,7 +565,7 @@ pub(in crate::interactive) async fn handle_non_approval_selector_key_with_mcp(
                 };
                 if let Some(msg) = busy_msg {
                     state.status = Some(msg.to_string());
-                    state.items.push(TranscriptItem::System(msg.to_string()));
+                    state.push_item(TranscriptItem::System(msg.to_string()));
                     return None;
                 }
             }
@@ -592,26 +592,26 @@ pub(in crate::interactive) async fn handle_non_approval_selector_key_with_mcp(
                             if mode == crate::tool_inspection::PermissionMode::Auto
                                 && (!session.trusted || session.no_approve())
                             {
-                                state.items.push(TranscriptItem::System(
+                                state.push_item(TranscriptItem::System(
                                     "Cannot enable 'auto' permission mode in an untrusted or --no-approve session."
                                         .to_string(),
                                 ));
                             } else {
                                 session.set_permission_mode(mode).await;
-                                state.items.push(TranscriptItem::System(format!(
+                                state.push_item(TranscriptItem::System(format!(
                                     "Permission mode set to: {} — {} (this session; use /settings to save default)",
                                     super::super::commands::permission_mode_label(mode),
                                     permission_mode_description(mode)
                                 )));
                             }
                         }
-                        Err(e) => state.items.push(TranscriptItem::System(e)),
+                        Err(e) => state.push_item(TranscriptItem::System(e)),
                     }
                 }
                 Some(SelectorKind::Thinking) => {
                     let level = parse_thinking_level_str(&item.id).unwrap_or(ThinkingLevel::Off);
                     set_session_thinking_level(session, level);
-                    state.items.push(TranscriptItem::System(format!(
+                    state.push_item(TranscriptItem::System(format!(
                         "Thinking effort set to {} — {} (this session; use /settings to save default)",
                         thinking_level_label(level),
                         thinking_level_description(level)
@@ -625,7 +625,7 @@ pub(in crate::interactive) async fn handle_non_approval_selector_key_with_mcp(
                             state.set_theme(orig);
                         }
                     }
-                    state.items.push(TranscriptItem::System(msg));
+                    state.push_item(TranscriptItem::System(msg));
                 }
                 Some(SelectorKind::Tree) => {
                     match session.navigate_tree(&item.id, false, None).await {
@@ -635,12 +635,12 @@ pub(in crate::interactive) async fn handle_non_approval_selector_key_with_mcp(
                             )
                             .await;
                             crate::interactive::state::sync_state_from_session(state, session);
-                            state.items.push(TranscriptItem::System(format!(
+                            state.push_item(TranscriptItem::System(format!(
                                 "Switched to branch at {}",
                                 item.id
                             )));
                         }
-                        Err(e) => state.items.push(TranscriptItem::System(format!(
+                        Err(e) => state.push_item(TranscriptItem::System(format!(
                             "Failed to switch branch: {e}"
                         ))),
                     }
@@ -670,12 +670,12 @@ pub(in crate::interactive) async fn handle_non_approval_selector_key_with_mcp(
                                 )
                                 .await;
                                 crate::interactive::state::sync_state_from_session(state, session);
-                                state.items.push(TranscriptItem::System(format!(
+                                state.push_item(TranscriptItem::System(format!(
                                     "Resumed session {}",
                                     session.session.session_id()
                                 )));
                             }
-                            Err(e) => state.items.push(TranscriptItem::System(format!(
+                            Err(e) => state.push_item(TranscriptItem::System(format!(
                                 "Failed to resume session: {e}"
                             ))),
                         }
@@ -952,7 +952,7 @@ pub(in crate::interactive) async fn handle_mouse_event_with_mcp(
             match action {
                 ClickAction::OpenModelPicker => {
                     if state.is_busy {
-                        state.items.push(TranscriptItem::System(
+                        state.push_item(TranscriptItem::System(
                             "Cannot switch models while a turn is running.".to_string(),
                         ));
                     } else {
@@ -961,7 +961,7 @@ pub(in crate::interactive) async fn handle_mouse_event_with_mcp(
                 }
                 ClickAction::OpenConnectProvider => {
                     if state.is_busy {
-                        state.items.push(TranscriptItem::System(
+                        state.push_item(TranscriptItem::System(
                             "Cannot connect a provider while a turn is running.".to_string(),
                         ));
                     } else {
@@ -978,7 +978,7 @@ pub(in crate::interactive) async fn handle_mouse_event_with_mcp(
                     let _ = handle_slash_command("/mode", session, state, None, false).await;
                 }
                 ClickAction::OpenSandboxStatus => {
-                    state.items.push(TranscriptItem::System(
+                    state.push_item(TranscriptItem::System(
                         crate::interactive::commands::format_sandbox_status(session).await,
                     ));
                 }
@@ -987,7 +987,7 @@ pub(in crate::interactive) async fn handle_mouse_event_with_mcp(
                 }
                 ClickAction::NewSession => {
                     if state.is_busy {
-                        state.items.push(TranscriptItem::System(
+                        state.push_item(TranscriptItem::System(
                             "Cannot start a new session while a turn is running.".to_string(),
                         ));
                     } else {
@@ -1003,7 +1003,7 @@ pub(in crate::interactive) async fn handle_mouse_event_with_mcp(
                 }
                 ClickAction::OpenSettings => {
                     if state.is_busy {
-                        state.items.push(TranscriptItem::System(
+                        state.push_item(TranscriptItem::System(
                             "Cannot change settings while a turn is running.".to_string(),
                         ));
                     } else {
@@ -1065,7 +1065,7 @@ pub(in crate::interactive) async fn handle_mouse_event_with_mcp(
                             sl.set_status("Cannot change settings while a turn is running.", true);
                         } else {
                             state.close_modal();
-                            state.items.push(TranscriptItem::System(
+                            state.push_item(TranscriptItem::System(
                                 "Cannot change settings while a turn is running.".to_string(),
                             ));
                         }
@@ -1388,14 +1388,14 @@ pub(in crate::interactive) async fn queue_busy_submission(
     let trimmed = trimmed.trim();
     let inner = crate::interactive::state::peel_follow_up_prefixes(trimmed);
     if is_login_slash_command(trimmed) || is_login_slash_command(inner) {
-        state.items.push(TranscriptItem::System(
+        state.push_item(TranscriptItem::System(
             "Cannot run /login while a turn is running; wait for the turn to finish and retry."
                 .to_string(),
         ));
         return false;
     }
     if is_undo_slash_command(trimmed) || is_undo_slash_command(inner) {
-        state.items.push(TranscriptItem::System(
+        state.push_item(TranscriptItem::System(
             "Cannot run /undo while a turn is running; wait for the turn to finish and retry."
                 .to_string(),
         ));
@@ -1408,7 +1408,7 @@ pub(in crate::interactive) async fn queue_busy_submission(
                 .filter(|cmd| !cmd.eq_ignore_ascii_case("/follow-up"))
         });
     if let Some(cmd) = blocked_cmd {
-        state.items.push(TranscriptItem::System(format!(
+        state.push_item(TranscriptItem::System(format!(
             "Cannot run {cmd} while a turn is running; wait for the turn to finish and retry."
         )));
         return false;
@@ -1416,7 +1416,7 @@ pub(in crate::interactive) async fn queue_busy_submission(
     let has_follow_up_prefix = crate::interactive::state::strip_follow_up_prefix(trimmed).is_some()
         || trimmed.eq_ignore_ascii_case("/follow-up");
     if has_follow_up_prefix && inner.is_empty() {
-        state.items.push(TranscriptItem::System(
+        state.push_item(TranscriptItem::System(
             "Usage: /follow-up <message>".to_string(),
         ));
         return false;
@@ -1424,7 +1424,7 @@ pub(in crate::interactive) async fn queue_busy_submission(
     let (is_follow_up, raw_msg) = if force_follow_up {
         let msg = if has_follow_up_prefix { inner } else { trimmed };
         if msg.is_empty() {
-            state.items.push(TranscriptItem::System(
+            state.push_item(TranscriptItem::System(
                 "Usage: /follow-up <message>".to_string(),
             ));
             return false;
@@ -1441,7 +1441,7 @@ pub(in crate::interactive) async fn queue_busy_submission(
         match super::tasks::expand_prompt_with_files_async(&session.cwd, &expanded_cmd).await {
             Ok(v) => v,
             Err(e) => {
-                state.items.push(TranscriptItem::System(format!(
+                state.push_item(TranscriptItem::System(format!(
                     "Failed to attach @file: {e}"
                 )));
                 return false;
@@ -1449,12 +1449,12 @@ pub(in crate::interactive) async fn queue_busy_submission(
         };
     if is_follow_up {
         session.follow_up_with_blocks(expanded_text, blocks);
-        state.items.push(TranscriptItem::System(format!(
+        state.push_item(TranscriptItem::System(format!(
             "Queued follow-up: {raw_msg}"
         )));
     } else {
         session.steer_with_blocks(expanded_text, blocks);
-        state.items.push(TranscriptItem::System(format!(
+        state.push_item(TranscriptItem::System(format!(
             "Queued steering message: {raw_msg}"
         )));
     }

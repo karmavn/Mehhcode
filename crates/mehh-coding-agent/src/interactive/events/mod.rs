@@ -300,12 +300,12 @@ pub(super) fn apply_mcp_refresh_report(
 ) {
     if report.changed {
         sync_mcp_tools(session, tools, codemode_enabled);
-        state.items.push(TranscriptItem::System(
+        state.push_item(TranscriptItem::System(
             "MCP tools updated via tools/list_changed.".to_string(),
         ));
     }
     for err in report.errors {
-        state.items.push(TranscriptItem::System(format!(
+        state.push_item(TranscriptItem::System(format!(
             "Warning: MCP tool refresh failed: {err}"
         )));
     }
@@ -442,7 +442,7 @@ async fn dispatch_foreground_prompt(
         && state.connected_provider_count == 0
     {
         editor.set_text(&submitted);
-        state.items.push(TranscriptItem::System(
+        state.push_item(TranscriptItem::System(
             "No provider connected yet. Connect a provider first:".to_string(),
         ));
         open_connect_provider_selector(session, state);
@@ -1400,7 +1400,7 @@ async fn run_interactive_mode_inner(
                                                 Some(std::time::Instant::now());
                                         }
                                     }
-                                    state.items.push(TranscriptItem::System(
+                                    state.push_item(TranscriptItem::System(
                                         if aborted || fg_aborted || was_bg_busy {
                                             if fg_aborted || was_bg_busy {
                                                 "Cancelled current operation.".to_string()
@@ -1804,7 +1804,7 @@ async fn run_interactive_mode_inner(
                                                 background_busy = true;
                                             } else {
                                                 state.invalidate_context_tokens();
-                                                state.items.push(TranscriptItem::System(
+                                                state.push_item(TranscriptItem::System(
                                                     "History below compaction threshold; no compaction performed.".to_string(),
                                                 ));
                                             }
@@ -1823,7 +1823,7 @@ async fn run_interactive_mode_inner(
                                         } => {
                                             if summarize {
                                                 match session.prepare_tree_navigation_summary(&entry_id) {
-                                                    Err(e) => state.items.push(TranscriptItem::System(format!(
+                                                    Err(e) => state.push_item(TranscriptItem::System(format!(
                                                         "Failed to switch branch: {e}"
                                                     ))),
                                                     Ok(None) => {
@@ -1831,11 +1831,11 @@ async fn run_interactive_mode_inner(
                                                             Ok(()) => {
                                                                 super::commands::finish_interactive_session_switch(session, &mut state).await;
                                                                 super::state::sync_state_from_session(&mut state, session);
-                                                                state.items.push(TranscriptItem::System(format!(
+                                                                state.push_item(TranscriptItem::System(format!(
                                                                     "Switched to branch at {entry_id}"
                                                                 )));
                                                             }
-                                                            Err(e) => state.items.push(TranscriptItem::System(format!(
+                                                            Err(e) => state.push_item(TranscriptItem::System(format!(
                                                                 "Failed to switch branch: {e}"
                                                             ))),
                                                         }
@@ -1866,11 +1866,11 @@ async fn run_interactive_mode_inner(
                                                     Ok(()) => {
                                                         super::commands::finish_interactive_session_switch(session, &mut state).await;
                                                         super::state::sync_state_from_session(&mut state, session);
-                                                        state.items.push(TranscriptItem::System(format!(
+                                                        state.push_item(TranscriptItem::System(format!(
                                                             "Switched to branch at {entry_id}"
                                                         )));
                                                     }
-                                                    Err(e) => state.items.push(TranscriptItem::System(format!(
+                                                    Err(e) => state.push_item(TranscriptItem::System(format!(
                                                         "Failed to switch branch: {e}"
                                                     ))),
                                                 }
@@ -1907,7 +1907,7 @@ async fn run_interactive_mode_inner(
                                                     }
                                                 }
                                                 Err(msg) => {
-                                                    state.items.push(TranscriptItem::System(
+                                                    state.push_item(TranscriptItem::System(
                                                         msg.to_string(),
                                                     ));
                                                 }
@@ -1941,7 +1941,7 @@ async fn run_interactive_mode_inner(
                                                         let hint = suggestion
                                                             .map(|s| format!(" Did you mean '{s}'?"))
                                                             .unwrap_or_default();
-                                                        state.items.push(TranscriptItem::System(
+                                                        state.push_item(TranscriptItem::System(
                                                             format!(
                                                                 "Unknown command '{cmd}'.{hint} (Prefix with // to send literally)"
                                                             ),
