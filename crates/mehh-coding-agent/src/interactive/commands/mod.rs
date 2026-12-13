@@ -856,6 +856,7 @@ Keybindings:
             SlashCommandOutcome::Compact(custom_instructions)
         }
         "/model" => {
+            state.invalidate_autocomplete_caches();
             if !rest.trim().is_empty() {
                 state.push_item(TranscriptItem::System(
                     "Usage: /model [model_id | refresh]".to_string(),
@@ -1383,6 +1384,7 @@ Keybindings:
             SlashCommandOutcome::Handled
         }
         "/connect" => {
+            state.invalidate_autocomplete_caches();
             if !rest.trim().is_empty() {
                 state.push_item(TranscriptItem::System(
                     "Usage: /connect [provider]".to_string(),
@@ -1653,6 +1655,7 @@ Keybindings:
                         .set_session_name(Some(&trimmed))
                     {
                         Ok(()) => {
+                            state.invalidate_autocomplete_caches();
                             state.push_item(TranscriptItem::System(format!(
                                 "Set session name to '{trimmed}'"
                             )));
@@ -1729,7 +1732,7 @@ Keybindings:
             match session.reload() {
                 Ok(()) => {
                     state.theme_preview_cache.clear();
-                    state.cached_available_themes = None;
+                    state.invalidate_autocomplete_caches();
                     state.set_theme(Theme::load_for_terminal(session.settings.theme.as_deref()));
                     refresh_connected_state(session, state);
                     let mut reload_msg =
@@ -1948,6 +1951,7 @@ pub(in crate::interactive) async fn finish_interactive_session_switch(
     session: &mut AgentSession,
     state: &mut InteractiveState,
 ) {
+    state.invalidate_autocomplete_caches();
     let sb_before = session.sandbox_mcp_state_snapshot();
     session.finish_session_switch().await;
     if session.sandbox_mcp_state_snapshot() != sb_before {

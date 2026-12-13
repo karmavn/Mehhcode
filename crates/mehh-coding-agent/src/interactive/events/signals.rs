@@ -1319,6 +1319,7 @@ pub(in crate::interactive) async fn handle_agent_signal_async(
                 state.discovery_handles.clear();
             }
 
+            state.invalidate_autocomplete_caches();
             let (reg, _) = load_interactive_registry(state);
             let (connected, _) = connected_providers_with_session(session, state, &reg);
             state.connected_provider_count = connected

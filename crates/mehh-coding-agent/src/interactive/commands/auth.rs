@@ -256,6 +256,7 @@ pub(in crate::interactive) fn connected_providers_with_session(
 
 /// Refreshes `state.connected_provider_count` from auth/env/models configuration.
 pub(in crate::interactive) fn refresh_connected_state(session: &AgentSession, state: &mut InteractiveState) {
+    state.invalidate_autocomplete_caches();
     let (reg, _warn) = load_interactive_registry(state);
     state.set_cached_custom_providers_from_registry(&reg);
     let (connected, _auth_warn) = connected_providers_with_session(session, state, &reg);
@@ -676,6 +677,7 @@ pub(in crate::interactive) async fn apply_interactive_resolved_model(
     }
     session.sync_thinking_for_model(true);
     session.record_model_change(&prev_provider, &prev_model_id);
+    state.invalidate_autocomplete_caches();
     refresh_connected_state(session, state);
 
     if !m.provider.eq_ignore_ascii_case("faux") {

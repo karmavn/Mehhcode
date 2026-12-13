@@ -593,6 +593,10 @@ pub struct InteractiveState {
         Option<(u64, Result<crate::mcp_manager::McpManager, String>)>,
     pub(in crate::interactive) cached_custom_provider_ids: Option<Vec<String>>,
     pub(in crate::interactive) cached_available_themes: Option<Vec<String>>,
+    pub(in crate::interactive) cached_model_items:
+        Option<(std::time::Instant, Vec<mehh_tui::SelectItem>)>,
+    pub(in crate::interactive) cached_resume_items:
+        Option<(std::time::Instant, PathBuf, Vec<mehh_tui::SelectItem>)>,
     pub(in crate::interactive) streaming_append_only: Option<(usize, u64)>,
     pub(super) cached_compact_cwd: Mutex<Option<(PathBuf, usize, String)>>,
 }
@@ -721,6 +725,8 @@ impl InteractiveState {
             pending_startup_mcp: None,
             cached_custom_provider_ids: None,
             cached_available_themes: None,
+            cached_model_items: None,
+            cached_resume_items: None,
             streaming_append_only: None,
             cached_compact_cwd: Mutex::new(None),
         }
@@ -962,7 +968,15 @@ impl InteractiveState {
         self.approval_first_rendered_at = None;
         self.streaming_append_only = None;
         mehh_ai::lock_recover(&self.transcript_cache).clear();
+        self.invalidate_autocomplete_caches();
         self.invalidate_context_tokens();
+    }
+
+    pub(in crate::interactive) fn invalidate_autocomplete_caches(&mut self) {
+        self.cached_model_items = None;
+        self.cached_resume_items = None;
+        self.cached_custom_provider_ids = None;
+        self.cached_available_themes = None;
     }
 
     /// Aborts any in-flight discovery batch and advances `discovery_batch_id` so late results are dropped.

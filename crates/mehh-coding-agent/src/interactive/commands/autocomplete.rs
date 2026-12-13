@@ -371,11 +371,77 @@ pub(in crate::interactive) struct ArgAutocompletePlan {
     is_settings_key: bool,
 }
 
+const AUTOCOMPLETE_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+
 #[derive(Default)]
 struct AutocompleteCaches<'a> {
     available_themes: Option<&'a mut Option<Vec<String>>>,
     custom_provider_ids: Option<&'a mut Option<Vec<String>>>,
+    models: Option<&'a mut Option<(std::time::Instant, Vec<SelectItem>)>>,
+    resume: Option<&'a mut Option<(std::time::Instant, PathBuf, Vec<SelectItem>)>>,
     models_file: Option<&'a Path>,
+}
+
+fn model_autocomplete_items_cached(
+    effective_models_file: Option<&Path>,
+    cache: Option<&mut Option<(std::time::Instant, Vec<SelectItem>)>>,
+) -> Vec<SelectItem> {
+    if let Some(slot) = cache.as_ref() {
+        if let Some((ts, cached)) = slot.as_ref() {
+            if ts.elapsed() < AUTOCOMPLETE_CACHE_TTL {
+                return cached.clone();
+            }
+        }
+    }
+    let reg = crate::models_config::ModelRegistry::load_or_default(effective_models_file)
+        .unwrap_or_else(|_| crate::models_config::ModelRegistry::builtin_only());
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for m in reg.models() {
+        if seen.insert(m.id.to_ascii_lowercase()) {
+            out.push(
+                SelectItem::new(&m.id, &m.id)
+                    .with_description(format!("{} · {}", m.provider, m.name)),
+            );
+        }
+    }
+    if let Some(slot) = cache {
+        *slot = Some((std::time::Instant::now(), out.clone()));
+    }
+    out
+}
+
+fn resume_autocomplete_items_cached(
+    session: Option<&AgentSession>,
+    cache: Option<&mut Option<(std::time::Instant, PathBuf, Vec<SelectItem>)>>,
+) -> Vec<SelectItem> {
+    let cwd = session.map(|s| s.cwd.clone()).unwrap_or_default();
+    if let Some(slot) = cache.as_ref() {
+        if let Some((ts, cached_cwd, cached)) = slot.as_ref() {
+            if ts.elapsed() < AUTOCOMPLETE_CACHE_TTL && *cached_cwd == cwd {
+                return cached.clone();
+            }
+        }
+    }
+    let out: Vec<SelectItem> = session
+        .and_then(|s| crate::session::list_sessions(&s.cwd).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .take(30)
+        .map(|sum| {
+            let summary_label = sum
+                .name
+                .as_deref()
+                .or(sum.first_prompt.as_deref())
+                .unwrap_or(&sum.timestamp);
+            let clean = mehh_tui::sanitize_terminal_text(summary_label, false);
+            SelectItem::new(&sum.id, &sum.id).with_description(clean)
+        })
+        .collect();
+    if let Some(slot) = cache {
+        *slot = Some((std::time::Instant::now(), cwd, out.clone()));
+    }
+    out
 }
 
 /// Resolves argument suggestions for slash commands whose options are known statically.
@@ -548,38 +614,9 @@ fn slash_argument_candidates_cached(
                     let effective_models_file = caches
                         .models_file
                         .or_else(|| session.and_then(|s| s.models_file()));
-                    let reg =
-                        crate::models_config::ModelRegistry::load_or_default(effective_models_file)
-                            .unwrap_or_else(|_| {
-                                crate::models_config::ModelRegistry::builtin_only()
-                            });
-                    let mut seen = std::collections::HashSet::new();
-                    let mut out = Vec::new();
-                    for m in reg.models() {
-                        if seen.insert(m.id.to_ascii_lowercase()) {
-                            out.push(
-                                SelectItem::new(&m.id, &m.id)
-                                    .with_description(format!("{} · {}", m.provider, m.name)),
-                            );
-                        }
-                    }
-                    out
+                    model_autocomplete_items_cached(effective_models_file, caches.models.take())
                 }
-                "/resume" => session
-                    .and_then(|s| crate::session::list_sessions(&s.cwd).ok())
-                    .unwrap_or_default()
-                    .into_iter()
-                    .take(30)
-                    .map(|sum| {
-                        let summary_label = sum
-                            .name
-                            .as_deref()
-                            .or(sum.first_prompt.as_deref())
-                            .unwrap_or(&sum.timestamp);
-                        let clean = mehh_tui::sanitize_terminal_text(summary_label, false);
-                        SelectItem::new(&sum.id, &sum.id).with_description(clean)
-                    })
-                    .collect(),
+                "/resume" => resume_autocomplete_items_cached(session, caches.resume.take()),
                 "/tree" => session
                     .map(|s| {
                         s.session()
@@ -784,6 +821,8 @@ pub(in crate::interactive) fn update_autocomplete_for_state(
         AutocompleteCaches {
             available_themes: Some(&mut state.cached_available_themes),
             custom_provider_ids: Some(&mut state.cached_custom_provider_ids),
+            models: Some(&mut state.cached_model_items),
+            resume: Some(&mut state.cached_resume_items),
             models_file: state.models_file.as_deref().or_else(|| session.models_file()),
         },
     );

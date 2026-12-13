@@ -50,9 +50,13 @@ pub(super) use input::{
     handle_non_approval_selector_key_with_mcp, handle_tool_approval_key, is_login_slash_command,
     is_undo_slash_command, queue_busy_submission, scrub_sensitive_submission,
 };
+#[cfg(test)]
+pub(in crate::interactive) use input::append_prompt_history;
 pub(in crate::interactive) use input::{
-    append_prompt_history, is_sensitive_prompt_entry, load_prompt_history,
+    append_prompt_history_background, is_sensitive_prompt_entry, load_prompt_history,
 };
+#[cfg(test)]
+pub(in crate::interactive) use input::{load_prompt_history_from, prompt_history_path};
 #[cfg(test)]
 pub(super) use input::{
     APPROVAL_MIN_DISPLAY_MS, handle_connect_input_paste, handle_interactive_paste,
@@ -1999,7 +2003,7 @@ async fn run_interactive_mode_inner(
                                                         continue 'outer;
                                                     }
                                                 };
-                                            append_prompt_history(&history_entry);
+                                            append_prompt_history_background(history_entry);
                                             if !dispatch_foreground_prompt(
                                                 effective_trimmed,
                                                 effective_submitted,

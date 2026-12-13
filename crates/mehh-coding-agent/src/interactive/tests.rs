@@ -12754,3 +12754,97 @@ async fn ui_affordance_runtime_contract_slash_args_hotkeys_and_approvals() {
     assert!(hotkeys.contains("ctrl+t"), "{hotkeys}");
     let _ = &mut state;
 }
+
+#[tokio::test]
+async fn w1_1a_autocomplete_cache_ttl_invalidation_and_async_history() {
+    let tmp = crate::TempTestDir::new("w1_1a_ac_cache");
+    let home = tmp.path().join("home");
+    let ws = tmp.path().join("ws");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(ws.join(".git")).unwrap();
+
+    let _env_lock = crate::ENV_MUTEX.lock().await;
+    let _home = crate::HomeGuard::enter(&home, &_env_lock);
+
+    let mut session = make_test_session_in(ws.clone());
+    let mut state = make_test_state();
+    let mut editor = Editor::new();
+
+    // 1. Populating `/model ` warms cached_model_items.
+    editor.set_text("/model ");
+    editor.cursor_col = "/model ".len();
+    super::commands::update_autocomplete_for_state(&mut editor, &session, &mut state, None);
+    assert!(
+        state.cached_model_items.is_some(),
+        "/model completion should populate cached_model_items"
+    );
+
+    // 2. Populating `/resume ` warms cached_resume_items, and stale cache serves within 5s TTL.
+    session
+        .session_mut()
+        .set_session_name(Some("Initial Title"))
+        .expect("set initial session name");
+    editor.set_text("/resume ");
+    editor.cursor_col = "/resume ".len();
+    super::commands::update_autocomplete_for_state(&mut editor, &session, &mut state, None);
+    assert!(
+        state.cached_resume_items.is_some(),
+        "/resume completion should populate cached_resume_items"
+    );
+
+    // Inject a sentinel entry into cached_resume_items to verify TTL cache hit before invalidation.
+    if let Some((_, _, ref mut items)) = state.cached_resume_items {
+        items.push(mehh_tui::SelectItem::new("sentinel-cached", "sentinel-cached"));
+    }
+    super::commands::update_autocomplete_for_state(&mut editor, &session, &mut state, None);
+    assert!(
+        editor
+            .autocomplete
+            .as_ref()
+            .is_some_and(|ac| ac.items.iter().any(|i| i.id == "sentinel-cached")),
+        "cached resume items should be served within 5s TTL"
+    );
+
+    // `/name` must invalidate autocomplete caches so sentinel is dropped on next completion.
+    let outcome = super::commands::handle_slash_command(
+        "/name Updated Title",
+        &mut session,
+        &mut state,
+        None,
+        false,
+    )
+    .await;
+    assert!(matches!(outcome, SlashCommandOutcome::Handled));
+    assert!(
+        state.cached_model_items.is_none() && state.cached_resume_items.is_none(),
+        "/name must invalidate autocomplete caches"
+    );
+
+    // Explicit invalidate_autocomplete_caches() and reset_transcript_metadata() also clear caches.
+    editor.set_text("/model ");
+    editor.cursor_col = "/model ".len();
+    super::commands::update_autocomplete_for_state(&mut editor, &session, &mut state, None);
+    assert!(state.cached_model_items.is_some());
+    state.reset_transcript_metadata();
+    assert!(
+        state.cached_model_items.is_none() && state.cached_resume_items.is_none(),
+        "reset_transcript_metadata must invalidate autocomplete caches"
+    );
+
+    // 3. append_prompt_history_background resolves path synchronously before spawn_blocking.
+    let expected_history_path =
+        super::events::prompt_history_path().expect("prompt history path resolved under HomeGuard");
+    super::events::append_prompt_history_background("cargo check -p mehh-cli".to_string());
+    super::events::append_prompt_history_background("/login openai sk-secret-should-not-write".to_string());
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    let mut loaded = Vec::new();
+    while std::time::Instant::now() < deadline {
+        loaded = super::events::load_prompt_history_from(&expected_history_path);
+        if !loaded.is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+    }
+    assert_eq!(loaded, vec!["cargo check -p mehh-cli".to_string()]);
+}

@@ -1337,10 +1337,10 @@ pub(in crate::interactive) fn prompt_history_path() -> Option<std::path::PathBuf
         .and_then(|p| p.parent().map(|dir| dir.join("history.jsonl")))
 }
 
-pub(in crate::interactive) fn load_prompt_history() -> Vec<String> {
-    let Some(path) = prompt_history_path() else {
-        return Vec::new();
-    };
+static PROMPT_HISTORY_IO_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> =
+    std::sync::OnceLock::new();
+
+fn read_prompt_history_unlocked(path: &Path) -> Vec<String> {
     let Ok(raw) = std::fs::read_to_string(path) else {
         return Vec::new();
     };
@@ -1362,15 +1362,27 @@ pub(in crate::interactive) fn load_prompt_history() -> Vec<String> {
     entries
 }
 
-pub(in crate::interactive) fn append_prompt_history(entry: &str) {
+pub(in crate::interactive) fn load_prompt_history_from(path: &Path) -> Vec<String> {
+    let lock = PROMPT_HISTORY_IO_LOCK.get_or_init(|| std::sync::Mutex::new(()));
+    let _guard = mehh_ai::lock_recover(lock);
+    read_prompt_history_unlocked(path)
+}
+
+pub(in crate::interactive) fn load_prompt_history() -> Vec<String> {
+    let Some(path) = prompt_history_path() else {
+        return Vec::new();
+    };
+    load_prompt_history_from(&path)
+}
+
+fn append_prompt_history_to(path: &Path, entry: &str) {
     let trimmed = entry.trim();
     if trimmed.is_empty() || is_sensitive_prompt_entry(trimmed) {
         return;
     }
-    let Some(path) = prompt_history_path() else {
-        return;
-    };
-    let mut entries = load_prompt_history();
+    let lock = PROMPT_HISTORY_IO_LOCK.get_or_init(|| std::sync::Mutex::new(()));
+    let _guard = mehh_ai::lock_recover(lock);
+    let mut entries = read_prompt_history_unlocked(path);
     if entries.last().is_some_and(|prev| prev == trimmed) {
         return;
     }
@@ -1385,7 +1397,33 @@ pub(in crate::interactive) fn append_prompt_history(entry: &str) {
             buf.push('\n');
         }
     }
-    let _ = crate::settings::write_file_atomic(&path, buf.as_bytes(), true);
+    let _ = crate::settings::write_file_atomic(path, buf.as_bytes(), true);
+}
+
+#[cfg(test)]
+pub(in crate::interactive) fn append_prompt_history(entry: &str) {
+    let trimmed = entry.trim();
+    if trimmed.is_empty() || is_sensitive_prompt_entry(trimmed) {
+        return;
+    }
+    let Some(path) = prompt_history_path() else {
+        return;
+    };
+    append_prompt_history_to(&path, trimmed);
+}
+
+pub(in crate::interactive) fn append_prompt_history_background(entry: String) {
+    let trimmed = entry.trim();
+    if trimmed.is_empty() || is_sensitive_prompt_entry(trimmed) {
+        return;
+    }
+    // Resolve history path synchronously before spawning so test env guards never race.
+    let Some(path) = prompt_history_path() else {
+        return;
+    };
+    drop(tokio::task::spawn_blocking(move || {
+        append_prompt_history_to(&path, &entry);
+    }));
 }
 
 pub(in crate::interactive) async fn queue_busy_submission(
