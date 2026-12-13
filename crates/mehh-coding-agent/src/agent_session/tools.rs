@@ -6,7 +6,7 @@ use super::{
     subagent_api_key, AgentSession, CODEMODE_DEFERRED_MCP_THRESHOLD, DEFERRED_MCP_TOOL_THRESHOLD,
 };
 use crate::subagent::SubagentTool;
-use crate::tool_search::{DeferredToolCatalog, ToolSearchTool};
+use crate::tool_search::{DeferredCallTool, DeferredToolCatalog, ToolSearchTool};
 
 pub(crate) fn subagent_cache_retention(
     parent: Option<mehh_ai::CacheRetention>,
@@ -26,6 +26,7 @@ fn strip_mcp_tools(tools: &mut Vec<Arc<dyn AgentTool>>) {
             && t.name() != "list_mcp_resource_templates"
             && t.name() != "read_mcp_resource"
             && t.name() != "tool_search"
+            && t.name() != "call_deferred_tool"
             && t.name() != "codemode"
     });
 }
@@ -45,7 +46,7 @@ impl AgentSession {
         let mut backing =
             Vec::with_capacity(self.tools.len() + self.codemode_deferred_tools.len());
         for tool in &self.tools {
-            if tool.name() != "codemode" {
+            if !matches!(tool.name(), "codemode" | "tool_search" | "call_deferred_tool") {
                 backing.push(Arc::clone(tool));
             }
         }
@@ -262,27 +263,33 @@ impl AgentSession {
     pub fn clear_deferred_mcp_tools(&mut self) {
         mehh_ai::write_recover(&self.dynamic_tools).clear();
         self.deferred_catalog = None;
-        self.tools.retain(|t| t.name() != "tool_search");
+        self.tools
+            .retain(|t| t.name() != "tool_search" && t.name() != "call_deferred_tool");
     }
 
-    /// Registers deferred tools behind `tool_search` and links them into `dynamic_tools`.
+    /// Registers deferred tools behind cache-invariant `tool_search` and `call_deferred_tool`
+    /// without mutating `dynamic_tools`.
     pub fn enable_deferred_mcp_tools(&mut self, deferred: Vec<Arc<dyn AgentTool>>) {
         if deferred.is_empty() {
             return;
         }
-        if let Some(ref catalog) = self.deferred_catalog {
-            catalog.replace_deferred(deferred);
-            if !self.tools.iter().any(|t| t.name() == "tool_search") {
-                self.tools
-                    .push(Arc::new(ToolSearchTool::new(catalog.clone())));
-            }
+        let catalog = if let Some(ref existing) = self.deferred_catalog {
+            existing.replace_deferred(deferred);
+            Arc::clone(existing)
         } else {
             let catalog = Arc::new(DeferredToolCatalog::new(deferred));
             self.dynamic_tools = catalog.dynamic_tools_handle();
             self.deferred_catalog = Some(Arc::clone(&catalog));
-            self.tools.retain(|t| t.name() != "tool_search");
-            self.tools.push(Arc::new(ToolSearchTool::new(catalog)));
-        }
+            catalog
+        };
+        mehh_ai::write_recover(&self.dynamic_tools).clear();
+        self.tools
+            .retain(|t| t.name() != "tool_search" && t.name() != "call_deferred_tool");
+        self.tools
+            .push(Arc::new(ToolSearchTool::new_cache_invariant(Arc::clone(
+                &catalog,
+            ))));
+        self.tools.push(Arc::new(DeferredCallTool::new(catalog)));
         self.rebuild_system_prompt_if_ready();
     }
 
@@ -293,7 +300,10 @@ impl AgentSession {
         let filtered: Vec<Arc<dyn AgentTool>> = child_tools
             .into_iter()
             .filter(|t| {
-                t.name() != "subagent" && t.name() != "codemode" && t.name() != "tool_search"
+                !matches!(
+                    t.name(),
+                    "subagent" | "codemode" | "tool_search" | "call_deferred_tool"
+                )
             })
             .collect();
         let (subagent_model, subagent_provider, subagent_api_key) = {

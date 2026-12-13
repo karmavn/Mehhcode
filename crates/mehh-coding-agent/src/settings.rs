@@ -402,6 +402,8 @@ pub struct Settings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lead_turns: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sticky_lead_worker: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub web: Option<WebSettings>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_retention: Option<mehh_ai::CacheRetention>,
@@ -561,6 +563,7 @@ impl SettingsManager {
             permission_mode: overlay.permission_mode.or(base.permission_mode),
             worker_model: overlay.worker_model.or(base.worker_model),
             lead_turns: overlay.lead_turns.or(base.lead_turns),
+            sticky_lead_worker: overlay.sticky_lead_worker.or(base.sticky_lead_worker),
             web: merge_web_settings(base.web, overlay.web),
             cache_retention: overlay.cache_retention.or(base.cache_retention),
             sandbox: merge_sandbox_settings(base.sandbox, overlay.sandbox),
@@ -874,6 +877,7 @@ mod tests {
             permission_mode: Some(crate::tool_inspection::PermissionMode::SmartApprove),
             worker_model: None,
             lead_turns: None,
+            sticky_lead_worker: Some(false),
             web: None,
             cache_retention: None,
             sandbox: None,
@@ -904,6 +908,7 @@ mod tests {
             permission_mode: Some(crate::tool_inspection::PermissionMode::SmartApprove),
             worker_model: Some("gemini-2.5-flash".to_string()),
             lead_turns: Some(2),
+            sticky_lead_worker: Some(false),
             web: None,
             cache_retention: None,
             sandbox: None,
@@ -923,6 +928,7 @@ mod tests {
             permission_mode: Some(crate::tool_inspection::PermissionMode::Auto),
             worker_model: None,
             lead_turns: None,
+            sticky_lead_worker: None,
             web: None,
             cache_retention: None,
             sandbox: None,
@@ -945,6 +951,7 @@ mod tests {
         );
         assert_eq!(merged.worker_model.as_deref(), Some("gemini-2.5-flash"));
         assert_eq!(merged.lead_turns, Some(2));
+        assert_eq!(merged.sticky_lead_worker, Some(false));
     }
 
     #[test]

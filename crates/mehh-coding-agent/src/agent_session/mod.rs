@@ -558,6 +558,7 @@ impl AgentSession {
             worker_provider,
             settings.lead_turns.unwrap_or(1),
         );
+        lw_mgr.sticky = settings.sticky_lead_worker.unwrap_or(true);
         lw_mgr.set_worker_api_key(worker_api_key);
         let lead_worker = Arc::new(Mutex::new(lw_mgr));
 
@@ -1566,7 +1567,8 @@ impl AgentSession {
             self.codemode_deferred_tools.clear();
         }
         if self.deferred_catalog.is_some()
-            && !self.tools.iter().any(|t| t.name() == "tool_search")
+            && (!self.tools.iter().any(|t| t.name() == "tool_search")
+                || !self.tools.iter().any(|t| t.name() == "call_deferred_tool"))
         {
             self.clear_deferred_mcp_tools();
         }
@@ -1861,6 +1863,7 @@ impl AgentSession {
         {
             let mut lw = mehh_ai::lock_recover(&self.lead_worker);
             lw.lead_turns = self.settings.lead_turns.unwrap_or(1);
+            lw.sticky = self.settings.sticky_lead_worker.unwrap_or(true);
             if let (Some(wm), Some(reg)) = (
                 self.settings.worker_model.as_deref(),
                 worker_registry.as_ref(),

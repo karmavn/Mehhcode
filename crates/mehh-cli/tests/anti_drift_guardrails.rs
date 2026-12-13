@@ -2573,7 +2573,7 @@ fn all_workspace_agent_tools_declare_explicit_read_only_and_mcp_strip_stays_in_s
     for expected in mcp_static_tool_names
         .iter()
         .map(String::as_str)
-        .chain(["mcp__", "tool_search", "codemode"])
+        .chain(["mcp__", "tool_search", "call_deferred_tool", "codemode"])
     {
         assert!(
             strip_literals.contains(expected),

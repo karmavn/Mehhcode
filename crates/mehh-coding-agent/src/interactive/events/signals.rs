@@ -93,6 +93,25 @@ pub(in crate::interactive) fn format_tool_args_summary(
         };
     }
 
+    if tool_name == "call_deferred_tool" {
+        let target = args
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("");
+        if let Some(inner_args) = args.get("arguments").and_then(|v| v.as_object()) {
+            let inner_summary = format_tool_args_summary(target, inner_args);
+            if !inner_summary.is_empty() && !target.is_empty() {
+                return format!("{target} {inner_summary}");
+            }
+            if !inner_summary.is_empty() {
+                return inner_summary;
+            }
+        }
+        return target.to_string();
+    }
+
     if let Some(p) = args.get("path").and_then(|v| v.as_str()) {
         p.to_string()
     } else if let Some(cmd) = args.get("command").and_then(|v| v.as_str()) {

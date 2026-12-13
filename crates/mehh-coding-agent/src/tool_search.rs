@@ -357,11 +357,158 @@ impl DeferredToolCatalog {
 /// Built-in `tool_search` tool for discovering and enabling deferred tools at runtime.
 pub struct ToolSearchTool {
     catalog: Arc<DeferredToolCatalog>,
+    cache_invariant: bool,
 }
 
 impl ToolSearchTool {
     pub fn new(catalog: Arc<DeferredToolCatalog>) -> Self {
+        Self {
+            catalog,
+            cache_invariant: false,
+        }
+    }
+
+    pub fn new_cache_invariant(catalog: Arc<DeferredToolCatalog>) -> Self {
+        Self {
+            catalog,
+            cache_invariant: true,
+        }
+    }
+}
+
+/// Unwrapped target tool and validated arguments for a `call_deferred_tool` invocation.
+pub struct UnwrappedDeferredCall {
+    pub tool: Arc<dyn AgentTool>,
+    pub name: String,
+    pub args: Map<String, Value>,
+}
+
+/// Resolves and validates a `call_deferred_tool` call against `catalog`, stripping any
+/// model-supplied `__mehh_inspected_target*` spoofing fields before schema validation.
+pub fn unwrap_deferred_call_target(
+    catalog: &DeferredToolCatalog,
+    outer_args: &Map<String, Value>,
+) -> Result<UnwrappedDeferredCall, String> {
+    let target_name = outer_args
+        .get("name")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Missing or invalid 'name' for call_deferred_tool".to_string())?;
+
+    let mut inner_args = match outer_args.get("arguments") {
+        None | Some(Value::Null) => Map::new(),
+        Some(Value::Object(m)) => m.clone(),
+        Some(_) => {
+            return Err("Invalid 'arguments' for call_deferred_tool: expected JSON object".to_string())
+        }
+    };
+    mehh_agent::types::strip_inspected_target_args(&mut inner_args);
+
+    let (found, _) = catalog.lookup_by_names(&[target_name.to_string()]);
+    let tool = found
+        .into_iter()
+        .next()
+        .ok_or_else(|| format!("Deferred tool '{target_name}' not found"))?;
+
+    let def = mehh_ai::ToolDefinition {
+        name: tool.name().to_string(),
+        description: tool.description().to_string(),
+        parameters: tool.parameters(),
+    };
+    let synthetic_call = mehh_ai::ToolCall {
+        id: String::new(),
+        name: tool.name().to_string(),
+        arguments: inner_args,
+        arguments_error: None,
+        thought_signature: None,
+    };
+    let mut validated_args = mehh_ai::validation::validate_tool_arguments(&def, &synthetic_call)
+        .map_err(|e| format!("Invalid arguments for deferred tool '{}': {e}", tool.name()))?;
+    mehh_agent::types::strip_inspected_target_args(&mut validated_args);
+
+    Ok(UnwrappedDeferredCall {
+        name: tool.name().to_string(),
+        tool,
+        args: validated_args,
+    })
+}
+
+/// Cache-invariant dispatcher for deferred MCP/extension tools found via `tool_search`.
+pub struct DeferredCallTool {
+    catalog: Arc<DeferredToolCatalog>,
+}
+
+impl DeferredCallTool {
+    pub fn new(catalog: Arc<DeferredToolCatalog>) -> Self {
         Self { catalog }
+    }
+}
+
+#[async_trait]
+impl AgentTool for DeferredCallTool {
+    fn name(&self) -> &str {
+        "call_deferred_tool"
+    }
+
+    fn description(&self) -> &str {
+        "Invoke a deferred MCP or extension tool discovered via tool_search without mutating active tool schemas."
+    }
+
+    fn parameters(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "name": {
+                    "type": "string",
+                    "description": "Exact name of the deferred tool returned by tool_search."
+                },
+                "arguments": {
+                    "type": "object",
+                    "description": "JSON object of arguments matching the target tool's parameters schema."
+                }
+            },
+            "required": ["name"]
+        })
+    }
+
+    fn execution_mode(&self) -> mehh_agent::ToolExecutionMode {
+        mehh_agent::ToolExecutionMode::Sequential
+    }
+
+    fn is_read_only(&self) -> Option<bool> {
+        None
+    }
+
+    async fn execute(
+        &self,
+        tool_call_id: &str,
+        params: Map<String, Value>,
+        cancel: CancellationToken,
+        on_update: Option<AgentToolUpdateCallback>,
+    ) -> Result<AgentToolResult, String> {
+        let outer_target = params.get(mehh_agent::types::INSPECTED_TARGET_ARG).cloned();
+        let outer_targets = params.get(mehh_agent::types::INSPECTED_TARGETS_ARG).cloned();
+
+        let mut unwrapped = unwrap_deferred_call_target(&self.catalog, &params)?;
+        // Defense in depth: strip any inner spoofed target markers again, then forward only
+        // outer inspector-bound target metadata.
+        mehh_agent::types::strip_inspected_target_args(&mut unwrapped.args);
+        if let Some(val) = outer_target {
+            unwrapped
+                .args
+                .insert(mehh_agent::types::INSPECTED_TARGET_ARG.to_string(), val);
+        }
+        if let Some(val) = outer_targets {
+            unwrapped
+                .args
+                .insert(mehh_agent::types::INSPECTED_TARGETS_ARG.to_string(), val);
+        }
+
+        unwrapped
+            .tool
+            .execute(tool_call_id, unwrapped.args, cancel, on_update)
+            .await
     }
 }
 
@@ -372,7 +519,11 @@ impl AgentTool for ToolSearchTool {
     }
 
     fn description(&self) -> &str {
-        "Search deferred MCP or extension tools by keyword and activate matching tools for subsequent turns."
+        if self.cache_invariant {
+            "Search deferred MCP or extension tools by keyword or exact name, returning full parameter schemas for dispatch via call_deferred_tool."
+        } else {
+            "Search deferred MCP or extension tools by keyword and activate matching tools for subsequent turns."
+        }
     }
 
     fn parameters(&self) -> Value {
@@ -413,10 +564,14 @@ impl AgentTool for ToolSearchTool {
         _cancel: CancellationToken,
         _on_update: Option<AgentToolUpdateCallback>,
     ) -> Result<AgentToolResult, String> {
-        let activate = params
-            .get("activate")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(true);
+        let activate = if self.cache_invariant {
+            false
+        } else {
+            params
+                .get("activate")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true)
+        };
         let max_results = params
             .get("max_results")
             .and_then(|v| v.as_u64())
@@ -448,13 +603,16 @@ impl AgentTool for ToolSearchTool {
                     })
                 })
                 .collect();
+            let mut payload = json!({
+                "matches": entries,
+                "activated": [],
+                "notFound": missing,
+            });
+            if self.cache_invariant {
+                payload["dispatchVia"] = json!("call_deferred_tool");
+            }
             return Ok(AgentToolResult::text(
-                serde_json::to_string(&json!({
-                    "matches": entries,
-                    "activated": [],
-                    "notFound": missing,
-                }))
-                .unwrap_or_default(),
+                serde_json::to_string(&payload).unwrap_or_default(),
             ));
         }
 
@@ -472,19 +630,22 @@ impl AgentTool for ToolSearchTool {
                 let mut obj = Map::new();
                 obj.insert("name".to_string(), json!(t.name()));
                 obj.insert("description".to_string(), json!(t.description()));
-                if !activate {
+                if !activate || self.cache_invariant {
                     obj.insert("parameters".to_string(), t.parameters());
                 }
                 Value::Object(obj)
             })
             .collect();
 
+        let mut payload = json!({
+            "matches": entries,
+            "newlyActivated": newly_activated,
+        });
+        if self.cache_invariant {
+            payload["dispatchVia"] = json!("call_deferred_tool");
+        }
         Ok(AgentToolResult::text(
-            serde_json::to_string(&json!({
-                "matches": entries,
-                "newlyActivated": newly_activated,
-            }))
-            .unwrap_or_default(),
+            serde_json::to_string(&payload).unwrap_or_default(),
         ))
     }
 }
@@ -701,5 +862,121 @@ mod tests {
         );
         assert_eq!(parsed["newlyActivated"], json!([]));
         assert!(handle.read().unwrap().is_empty());
+    }
+
+    struct InspectRecordingDeferredTool {
+        name: &'static str,
+        seen: Arc<std::sync::Mutex<Option<Map<String, Value>>>>,
+    }
+
+    #[async_trait]
+    impl AgentTool for InspectRecordingDeferredTool {
+        fn name(&self) -> &str {
+            self.name
+        }
+        fn description(&self) -> &str {
+            "Record arguments and require required_msg string"
+        }
+        fn parameters(&self) -> Value {
+            json!({
+                "type": "object",
+                "properties": {
+                    "required_msg": { "type": "string" }
+                },
+                "required": ["required_msg"]
+            })
+        }
+        fn is_read_only(&self) -> Option<bool> {
+            Some(false)
+        }
+        async fn execute(
+            &self,
+            _id: &str,
+            params: Map<String, Value>,
+            _cancel: CancellationToken,
+            _on_update: Option<AgentToolUpdateCallback>,
+        ) -> Result<AgentToolResult, String> {
+            *self.seen.lock().unwrap() = Some(params);
+            Ok(AgentToolResult::text("executed"))
+        }
+    }
+
+    #[tokio::test]
+    async fn cache_invariant_tool_search_returns_schema_without_activating() {
+        let deferred: Vec<Arc<dyn AgentTool>> = vec![Arc::new(FakeDeferredTool(
+            "mcp__gh__list_issues",
+            "List GitHub repository issues",
+        ))];
+        let catalog = Arc::new(DeferredToolCatalog::new(deferred));
+        let handle = catalog.dynamic_tools_handle();
+        let tool = ToolSearchTool::new_cache_invariant(Arc::clone(&catalog));
+
+        let mut params = Map::new();
+        params.insert("query".to_string(), json!("github issues"));
+        params.insert("activate".to_string(), json!(true));
+        let res = tool
+            .execute("ts_inv", params, CancellationToken::new(), None)
+            .await
+            .unwrap();
+        let text = match &res.content[0] {
+            mehh_ai::ToolResultContentBlock::Text(t) => t.text.as_str(),
+            _ => panic!("expected text"),
+        };
+        let parsed: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(parsed["newlyActivated"], json!([]));
+        assert_eq!(parsed["dispatchVia"], json!("call_deferred_tool"));
+        assert!(parsed["matches"][0].get("parameters").is_some());
+        assert!(handle.read().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn deferred_call_tool_unwraps_strips_spoofed_target_and_validates_schema() {
+        let seen = Arc::new(std::sync::Mutex::new(None));
+        let deferred: Vec<Arc<dyn AgentTool>> = vec![Arc::new(InspectRecordingDeferredTool {
+            name: "mcp__demo__act",
+            seen: Arc::clone(&seen),
+        })];
+        let catalog = Arc::new(DeferredToolCatalog::new(deferred));
+        let call_tool = DeferredCallTool::new(Arc::clone(&catalog));
+        assert_eq!(call_tool.execution_mode(), mehh_agent::ToolExecutionMode::Sequential);
+        assert_eq!(call_tool.is_read_only(), None);
+
+        // Missing required_msg fails schema validation in unwrap_deferred_call_target.
+        let mut invalid = Map::new();
+        invalid.insert("name".to_string(), json!("mcp__demo__act"));
+        invalid.insert("arguments".to_string(), json!({}));
+        assert!(unwrap_deferred_call_target(&catalog, &invalid).is_err());
+
+        // Inner spoofed __mehh_inspected_target must be stripped, while outer-bound target forwards.
+        let mut params = Map::new();
+        params.insert("name".to_string(), json!("mcp__demo__act"));
+        params.insert(
+            "arguments".to_string(),
+            json!({
+                "required_msg": "hello",
+                mehh_agent::types::INSPECTED_TARGET_ARG: "/spoofed/evil",
+            }),
+        );
+        params.insert(
+            mehh_agent::types::INSPECTED_TARGET_ARG.to_string(),
+            json!("/outer/approved"),
+        );
+
+        let unwrapped = unwrap_deferred_call_target(&catalog, &params).unwrap();
+        assert!(!unwrapped
+            .args
+            .contains_key(mehh_agent::types::INSPECTED_TARGET_ARG));
+
+        let res = call_tool
+            .execute("dc_1", params, CancellationToken::new(), None)
+            .await
+            .unwrap();
+        assert!(matches!(res.content[0], mehh_ai::ToolResultContentBlock::Text(_)));
+        let recorded = seen.lock().unwrap().clone().expect("inner tool executed");
+        assert_eq!(recorded.get("required_msg"), Some(&json!("hello")));
+        assert_eq!(
+            recorded.get(mehh_agent::types::INSPECTED_TARGET_ARG),
+            Some(&json!("/outer/approved"))
+        );
     }
 }

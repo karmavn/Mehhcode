@@ -572,6 +572,13 @@ fn summarize_tool_args_with_count(args: &serde_json::Map<String, serde_json::Val
         let first_line = code.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
         return sanitize_and_redact_summary_with_count(first_line);
     }
+    if let Some(target_name) = args
+        .get("name")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+    {
+        return sanitize_and_redact_summary_with_count(target_name);
+    }
     (String::new(), 0)
 }
 

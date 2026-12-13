@@ -10,10 +10,10 @@ use clap::Parser;
 use mehh_agent::AgentTool;
 use mehh_cli::CliArgs;
 use mehh_coding_agent::{
-    copy_toggle, AgentSession, DeferredToolCatalog, InspectionVerdict, NetworkMode,
-    PermissionInspector, PermissionMode, SandboxBackendPreference, SandboxPolicy,
-    SessionInitOptions, SessionManager, Settings, SettingsManager, SubagentTool, TodoState,
-    TodoTool, ToolInspectionContext, ToolSearchTool,
+    copy_toggle, unwrap_deferred_call_target, AgentSession, DeferredCallTool, DeferredToolCatalog,
+    InspectionVerdict, NetworkMode, PermissionInspector, PermissionMode, SandboxBackendPreference,
+    SandboxPolicy, SessionInitOptions, SessionManager, Settings, SettingsManager, SubagentTool,
+    TodoState, TodoTool, ToolInspectionContext, ToolSearchTool,
 };
 
 static TEMP_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -445,6 +445,26 @@ fn workspace_meta_tools_classify_safely_under_permission_inspector() {
     };
     assert_eq!(chat_inspector.inspect_sync(&search_ctx), InspectionVerdict::Allow);
     assert_eq!(smart_inspector.inspect_sync(&search_ctx), InspectionVerdict::Allow);
+
+    // 1b. call_deferred_tool is fail-closed when un-unwrapped (is_read_only == None)
+    let call_deferred = DeferredCallTool::new(Arc::new(DeferredToolCatalog::new(Vec::new())));
+    assert_eq!(call_deferred.is_read_only(), None);
+    let deferred_ctx = ToolInspectionContext {
+        tool_call_id: "meta_call_deferred".to_string(),
+        tool_name: call_deferred.name().to_string(),
+        args: serde_json::Map::new(),
+        is_read_only: call_deferred.is_read_only(),
+        cwd: ws.clone(),
+        origin: None,
+    };
+    assert!(matches!(
+        chat_inspector.inspect_sync(&deferred_ctx),
+        InspectionVerdict::Deny { .. }
+    ));
+    assert!(matches!(
+        smart_inspector.inspect_sync(&deferred_ctx),
+        InspectionVerdict::RequireApproval { .. }
+    ));
 
     // 2. todo depends on action: list is safe, add is blocked in Chat & gated in SmartApprove
     let todo_tool = TodoTool::new(Arc::new(tokio::sync::RwLock::new(TodoState::default())));
@@ -881,6 +901,20 @@ async fn cross_surface_security_parity_matrix_fails_closed() {
     rpc_handle.await.unwrap().unwrap();
     assert_eq!(lines.iter().find(|v| v["id"] == "1").unwrap()["success"], false);
     assert_eq!(lines.iter().find(|v| v["id"] == "2").unwrap()["success"], false);
+
+    // 5. call_deferred_tool surface fails closed on unknown tool & strips spoofed __mehh_inspected_target
+    let empty_catalog = Arc::new(DeferredToolCatalog::new(Vec::new()));
+    let mut bad_args = serde_json::Map::new();
+    bad_args.insert("name".to_string(), serde_json::json!("mcp__missing__tool"));
+    bad_args.insert(
+        "arguments".to_string(),
+        serde_json::json!({ mehh_agent::types::INSPECTED_TARGET_ARG: "/etc/passwd" }),
+    );
+    assert!(unwrap_deferred_call_target(&empty_catalog, &bad_args).is_err());
+    let mut non_obj_args = serde_json::Map::new();
+    non_obj_args.insert("name".to_string(), serde_json::json!("mcp__missing__tool"));
+    non_obj_args.insert("arguments".to_string(), serde_json::json!("not-an-object"));
+    assert!(unwrap_deferred_call_target(&empty_catalog, &non_obj_args).is_err());
 }
 
 #[test]

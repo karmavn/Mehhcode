@@ -431,6 +431,7 @@ impl AgentSession {
         let session_cwd = self.cwd.clone();
         let before_audit = self.audit_log.clone();
         let before_sb = self.sandbox_config.clone();
+        let before_deferred_catalog = self.deferred_catalog.clone();
 
         config.before_tool_call = Some(Arc::new(move |before_ctx, cancel| {
             let inspection_mgr = inspection_mgr.clone();
@@ -438,24 +439,65 @@ impl AgentSession {
             let session_cwd = session_cwd.clone();
             let before_audit = before_audit.clone();
             let before_sb = before_sb.clone();
+            let before_deferred_catalog = before_deferred_catalog.clone();
 
             Box::pin(async move {
-                let tool_name = before_ctx.tool_call.name.clone();
                 let tool_call_id = before_ctx.tool_call.id.clone();
-                let is_read_only = before_ctx
-                    .context
-                    .tools
-                    .as_ref()
-                    .and_then(|tools| tools.iter().find(|t| t.name() == tool_name))
-                    .and_then(|t| t.is_safe_for_auto_approve(&before_ctx.args));
+                let (tool_name, inspect_args, is_read_only, origin) =
+                    if before_ctx.tool_call.name == "call_deferred_tool" {
+                        let unwrapped = match before_deferred_catalog.as_deref() {
+                            Some(catalog) => {
+                                crate::tool_search::unwrap_deferred_call_target(
+                                    catalog,
+                                    &before_ctx.args,
+                                )
+                            }
+                            None => Err("No deferred tool catalog is active".to_string()),
+                        };
+                        match unwrapped {
+                            Ok(target) => {
+                                let ro = target.tool.is_safe_for_auto_approve(&target.args);
+                                (
+                                    target.name,
+                                    target.args,
+                                    ro,
+                                    Some("deferred_call".to_string()),
+                                )
+                            }
+                            Err(reason) => {
+                                crate::audit::record_blocked_tool_call(
+                                    Some(&before_audit),
+                                    Some(&before_sb),
+                                    &tool_call_id,
+                                    "call_deferred_tool",
+                                    &before_ctx.args,
+                                    "",
+                                );
+                                return mehh_agent::BeforeToolCallResult {
+                                    block: true,
+                                    reason: Some(reason),
+                                    ..Default::default()
+                                };
+                            }
+                        }
+                    } else {
+                        let tool_name = before_ctx.tool_call.name.clone();
+                        let is_read_only = before_ctx
+                            .context
+                            .tools
+                            .as_ref()
+                            .and_then(|tools| tools.iter().find(|t| t.name() == tool_name))
+                            .and_then(|t| t.is_safe_for_auto_approve(&before_ctx.args));
+                        (tool_name, before_ctx.args.clone(), is_read_only, None)
+                    };
 
                 let inspect_ctx = crate::tool_inspection::ToolInspectionContext {
                     tool_call_id: tool_call_id.clone(),
                     tool_name: tool_name.clone(),
-                    args: before_ctx.args.clone(),
+                    args: inspect_args.clone(),
                     is_read_only,
                     cwd: session_cwd,
-                    origin: None,
+                    origin,
                 };
 
                 let res = inspection_mgr
@@ -467,7 +509,7 @@ impl AgentSession {
                         Some(&before_sb),
                         &tool_call_id,
                         &tool_name,
-                        &before_ctx.args,
+                        &inspect_args,
                         "",
                     );
                 }
@@ -478,10 +520,24 @@ impl AgentSession {
         let lead_worker_outcomes = self.lead_worker.clone();
         let after_sb = self.sandbox_config.clone();
         let after_audit = self.audit_log.clone();
+        let after_deferred_catalog = self.deferred_catalog.clone();
         config.after_tool_call = Some(Arc::new(move |after_ctx, _cancel| {
             mehh_ai::lock_recover(&lead_worker_outcomes).record_tool_outcome(after_ctx.is_error);
+            let mut unwrapped_ctx_opt = None;
+            if after_ctx.tool_call.name == "call_deferred_tool" {
+                if let Some(Ok(target)) = after_deferred_catalog
+                    .as_deref()
+                    .map(|cat| crate::tool_search::unwrap_deferred_call_target(cat, &after_ctx.args))
+                {
+                    let mut cloned = after_ctx.clone();
+                    cloned.tool_call.name = target.name;
+                    cloned.args = target.args;
+                    unwrapped_ctx_opt = Some(cloned);
+                }
+            }
+            let effective_after_ctx = unwrapped_ctx_opt.as_ref().unwrap_or(&after_ctx);
             let outcome = crate::audit::apply_after_tool_security(
-                &after_ctx,
+                effective_after_ctx,
                 Some(&after_sb),
                 Some(&after_audit),
                 "",

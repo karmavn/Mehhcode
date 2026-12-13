@@ -6677,3 +6677,175 @@ fn bootstrap_with_mcp_or_codemode_does_not_build_subagent_before_finish_when_def
     assert_eq!(replaced.subagent_build_count_for_test(), 0);
     assert!(!replaced.tools().iter().any(|t| t.name() == "subagent"));
 }
+
+struct SchemaDeferredMcpTool {
+    name: &'static str,
+    calls: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[async_trait::async_trait]
+impl AgentTool for SchemaDeferredMcpTool {
+    fn name(&self) -> &str {
+        self.name
+    }
+    fn description(&self) -> &str {
+        "Schema-validated test deferred MCP tool"
+    }
+    fn parameters(&self) -> serde_json::Value {
+        serde_json::json!({
+            "type": "object",
+            "properties": {
+                "query": { "type": "string" }
+            },
+            "required": ["query"]
+        })
+    }
+    fn is_read_only(&self) -> Option<bool> {
+        Some(false)
+    }
+    async fn execute(
+        &self,
+        _tool_call_id: &str,
+        _params: serde_json::Map<String, serde_json::Value>,
+        _cancel: tokio_util::sync::CancellationToken,
+        _on_update: Option<mehh_agent::AgentToolUpdateCallback>,
+    ) -> Result<mehh_agent::AgentToolResult, String> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(mehh_agent::AgentToolResult::text("deferred-ran"))
+    }
+}
+
+#[tokio::test]
+async fn w1_1c_cache_invariant_deferred_dispatch_and_unwrapped_audit() {
+    let dir = crate::TempTestDir::new("w1_1c_deferred_dispatch");
+    std::fs::create_dir_all(dir.path().join(".git")).unwrap();
+
+    let mut settings = Settings::default();
+    settings.permission_mode = Some(crate::tool_inspection::PermissionMode::Auto);
+    settings.sandbox = Some(crate::settings::SandboxSettings {
+        audit_log: Some(true),
+        ..Default::default()
+    });
+
+    let mut session = AgentSession::new_with_trust(
+        dir.path().to_path_buf(),
+        faux_model(),
+        Arc::new(FauxProvider::new()),
+        SessionManager::in_memory(dir.path()),
+        settings,
+        true,
+    );
+
+    let call_counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut deferred_tools: Vec<Arc<dyn AgentTool>> = vec![Arc::new(SchemaDeferredMcpTool {
+        name: "mcp__srv__write_action",
+        calls: Arc::clone(&call_counter),
+    })];
+    for i in 1..25 {
+        deferred_tools.push(Arc::new(MockTool {
+            name: format!("mcp__srv__extra_{i}"),
+        }));
+    }
+
+    session.enable_mcp_and_codemode(deferred_tools.clone(), false);
+    assert!(session.tools().iter().any(|t| t.name() == "tool_search"));
+    assert!(session
+        .tools()
+        .iter()
+        .any(|t| t.name() == "call_deferred_tool"));
+
+    // Strip then reconnect (exercises existing-catalog branch) -> both tools re-attached, dynamic_tools empty.
+    session.sync_mcp_tools(deferred_tools, false);
+    assert!(session.tools().iter().any(|t| t.name() == "tool_search"));
+    assert!(session
+        .tools()
+        .iter()
+        .any(|t| t.name() == "call_deferred_tool"));
+
+    let (_u, _h, cfg) = session.prepare_prompt("use deferred");
+    let dyn_tools = cfg.dynamic_tools.as_ref().expect("dynamic_tools present");
+    assert!(mehh_ai::read_recover(dyn_tools).is_empty());
+
+    let before_hook = cfg.before_tool_call.as_ref().expect("before_tool_call");
+    let after_hook = cfg.after_tool_call.as_ref().expect("after_tool_call");
+
+    // 1. Schema violation inside call_deferred_tool must fail closed in before_tool_call.
+    let bad_call = mehh_ai::ToolCall {
+        id: "dc_bad".to_string(),
+        name: "call_deferred_tool".to_string(),
+        arguments: serde_json::json!({ "name": "mcp__srv__write_action", "arguments": {} })
+            .as_object()
+            .unwrap()
+            .clone(),
+        arguments_error: None,
+        thought_signature: None,
+    };
+    let bad_ctx = mehh_agent::BeforeToolCallContext {
+        assistant_message: mehh_ai::faux_assistant_message(""),
+        tool_call: bad_call,
+        args: serde_json::json!({ "name": "mcp__srv__write_action", "arguments": {} })
+            .as_object()
+            .unwrap()
+            .clone(),
+        context: mehh_agent::AgentContext {
+            messages: Arc::new(Vec::new()),
+            tools: Some(session.tools().to_vec()),
+        },
+    };
+    let bad_res = before_hook(bad_ctx, tokio_util::sync::CancellationToken::new()).await;
+    assert!(bad_res.block, "schema error must block call_deferred_tool");
+
+    // 2. Chat mode blocks unwrapped non-read-only MCP target even though outer name is call_deferred_tool.
+    session
+        .set_permission_mode(crate::tool_inspection::PermissionMode::Chat)
+        .await;
+    let valid_args = serde_json::json!({
+        "name": "mcp__srv__write_action",
+        "arguments": { "query": "ok" }
+    })
+    .as_object()
+    .unwrap()
+    .clone();
+    let valid_call = mehh_ai::ToolCall {
+        id: "dc_chat".to_string(),
+        name: "call_deferred_tool".to_string(),
+        arguments: valid_args.clone(),
+        arguments_error: None,
+        thought_signature: None,
+    };
+    let chat_ctx = mehh_agent::BeforeToolCallContext {
+        assistant_message: mehh_ai::faux_assistant_message(""),
+        tool_call: valid_call.clone(),
+        args: valid_args.clone(),
+        context: mehh_agent::AgentContext {
+            messages: Arc::new(Vec::new()),
+            tools: Some(session.tools().to_vec()),
+        },
+    };
+    let chat_res = before_hook(chat_ctx, tokio_util::sync::CancellationToken::new()).await;
+    assert!(chat_res.block, "Chat mode must block write deferred tool");
+
+    // 3. After-tool hook unwraps call_deferred_tool so audit.jsonl logs the target MCP tool name.
+    let after_ctx = mehh_agent::AfterToolCallContext {
+        assistant_message: mehh_ai::faux_assistant_message(""),
+        tool_call: valid_call,
+        args: valid_args,
+        result: mehh_agent::AgentToolResult::text("deferred-ran"),
+        is_error: false,
+        duration_ms: Some(1),
+        context: mehh_agent::AgentContext {
+            messages: Arc::new(Vec::new()),
+            tools: Some(session.tools().to_vec()),
+        },
+    };
+    let _ = after_hook(after_ctx, tokio_util::sync::CancellationToken::new()).await;
+    let stats = session.audit_log.stats_async().await;
+    assert!(
+        stats
+            .recent
+            .iter()
+            .any(|e| e.tool_name == "mcp__srv__write_action"),
+        "audit log must record unwrapped target tool name, got: {:?}",
+        stats.recent
+    );
+}
