@@ -430,7 +430,7 @@ impl AgentTool for ToolSearchTool {
             if activate {
                 let (activated, missing) = self.catalog.activate_by_names(&names);
                 return Ok(AgentToolResult::text(
-                    serde_json::to_string_pretty(&json!({
+                    serde_json::to_string(&json!({
                         "activated": activated,
                         "notFound": missing,
                     }))
@@ -449,7 +449,7 @@ impl AgentTool for ToolSearchTool {
                 })
                 .collect();
             return Ok(AgentToolResult::text(
-                serde_json::to_string_pretty(&json!({
+                serde_json::to_string(&json!({
                     "matches": entries,
                     "activated": [],
                     "notFound": missing,
@@ -469,16 +469,18 @@ impl AgentTool for ToolSearchTool {
         let entries: Vec<Value> = matches
             .iter()
             .map(|t| {
-                json!({
-                    "name": t.name(),
-                    "description": t.description(),
-                    "parameters": t.parameters(),
-                })
+                let mut obj = Map::new();
+                obj.insert("name".to_string(), json!(t.name()));
+                obj.insert("description".to_string(), json!(t.description()));
+                if !activate {
+                    obj.insert("parameters".to_string(), t.parameters());
+                }
+                Value::Object(obj)
             })
             .collect();
 
         Ok(AgentToolResult::text(
-            serde_json::to_string_pretty(&json!({
+            serde_json::to_string(&json!({
                 "matches": entries,
                 "newlyActivated": newly_activated,
             }))
@@ -624,5 +626,80 @@ mod tests {
             dynamic.read().unwrap().is_empty(),
             "names + activate=false must not activate tools into dynamic handle: {txt}"
         );
+    }
+
+    #[tokio::test]
+    async fn tool_search_query_activate_true_omits_parameters_and_is_compact_json() {
+        let deferred: Vec<Arc<dyn AgentTool>> = vec![Arc::new(FakeDeferredTool(
+            "mcp__gh__list_issues",
+            "List GitHub repository issues",
+        ))];
+        let catalog = Arc::new(DeferredToolCatalog::new(deferred));
+        let handle = catalog.dynamic_tools_handle();
+        let tool = ToolSearchTool::new(Arc::clone(&catalog));
+
+        let mut params = Map::new();
+        params.insert("query".to_string(), json!("github issues"));
+        let res = tool
+            .execute("tc_compact_true", params, CancellationToken::new(), None)
+            .await
+            .unwrap();
+        let text = match &res.content[0] {
+            mehh_ai::ToolResultContentBlock::Text(t) => t.text.as_str(),
+            _ => panic!("Expected text output"),
+        };
+
+        assert!(!text.contains('\n'), "output must be compact single-line JSON: {text}");
+        let parsed: Value = serde_json::from_str(text).expect("output must be valid JSON");
+        let first = parsed["matches"][0]
+            .as_object()
+            .expect("matches[0] must be an object");
+        assert_eq!(first.get("name"), Some(&json!("mcp__gh__list_issues")));
+        assert_eq!(
+            first.get("description"),
+            Some(&json!("List GitHub repository issues"))
+        );
+        assert!(
+            first.get("parameters").is_none(),
+            "activate=true must omit parameters: {text}"
+        );
+        let active = handle.read().unwrap();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].name(), "mcp__gh__list_issues");
+    }
+
+    #[tokio::test]
+    async fn tool_search_query_activate_false_includes_parameters_compact() {
+        let deferred: Vec<Arc<dyn AgentTool>> = vec![Arc::new(FakeDeferredTool(
+            "mcp__gh__list_issues",
+            "List GitHub repository issues",
+        ))];
+        let catalog = Arc::new(DeferredToolCatalog::new(deferred));
+        let handle = catalog.dynamic_tools_handle();
+        let tool = ToolSearchTool::new(Arc::clone(&catalog));
+
+        let mut params = Map::new();
+        params.insert("query".to_string(), json!("github issues"));
+        params.insert("activate".to_string(), json!(false));
+        let res = tool
+            .execute("tc_compact_false", params, CancellationToken::new(), None)
+            .await
+            .unwrap();
+        let text = match &res.content[0] {
+            mehh_ai::ToolResultContentBlock::Text(t) => t.text.as_str(),
+            _ => panic!("Expected text output"),
+        };
+
+        assert!(!text.contains('\n'), "output must be compact single-line JSON: {text}");
+        let parsed: Value = serde_json::from_str(text).expect("output must be valid JSON");
+        let first = parsed["matches"][0]
+            .as_object()
+            .expect("matches[0] must be an object");
+        assert!(
+            first.get("parameters").is_some(),
+            "activate=false must include parameters: {text}"
+        );
+        assert_eq!(parsed["newlyActivated"], json!([]));
+        assert!(handle.read().unwrap().is_empty());
     }
 }

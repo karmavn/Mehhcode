@@ -452,7 +452,7 @@ impl AgentTool for CodemodeTool {
 
         if let Some(ref val) = res.value {
             if !val.is_null() {
-                let val_str = serde_json::to_string_pretty(val).unwrap_or_else(|_| val.to_string());
+                let val_str = serde_json::to_string(val).unwrap_or_else(|_| val.to_string());
                 text_lines.push(format!("Return value:\n{val_str}"));
             }
         }
@@ -1428,6 +1428,31 @@ mod tests {
                 .tools_handle()
                 .is_safe_for_auto_approve("slow_tool", &serde_json::Map::new()),
             Some(false)
+        );
+    }
+
+    #[tokio::test]
+    async fn codemode_return_value_uses_compact_json() {
+        let codemode = CodemodeTool::new(Vec::new());
+        let params = serde_json::json!({
+            "code": "return {a: 1, b: [2, 3]};"
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+
+        let out = codemode
+            .execute("cm_compact", params, CancellationToken::new(), None)
+            .await
+            .expect("codemode execution must succeed");
+
+        let text = match &out.content[0] {
+            ToolResultContentBlock::Text(t) => t.text.as_str(),
+            _ => panic!("Expected text output"),
+        };
+        assert!(
+            text.contains("Return value:\n{\"a\":1,\"b\":[2,3]}"),
+            "expected compact JSON return value, got: {text}"
         );
     }
 }
