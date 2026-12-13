@@ -929,7 +929,7 @@ pub(in crate::interactive) async fn handle_agent_signal_async(
                         state.push_turn_handle(handle);
                         return SignalOutcome::RetryStarted;
                     } else {
-                        match session.truncate_oversized_kept_tool_results() {
+                        match session.truncate_oversized_kept_tool_results_async().await {
                             Ok(true) => {
                                 state.invalidate_context_tokens();
                                 let retry_content = state.last_prompt_content.clone().or_else(|| {
@@ -985,7 +985,7 @@ pub(in crate::interactive) async fn handle_agent_signal_async(
                                 state.push_turn_handle(handle);
                                 return SignalOutcome::RetryStarted;
                             } else {
-                                match session.truncate_oversized_kept_tool_results() {
+                                match session.truncate_oversized_kept_tool_results_async().await {
                                     Ok(true) => {
                                         state.invalidate_context_tokens();
                                         state.last_turn_error = None;
@@ -1057,7 +1057,7 @@ pub(in crate::interactive) async fn handle_agent_signal_async(
                             .await
                         {
                             Ok(warn) => {
-                                let _ = session.truncate_oversized_kept_tool_results();
+                                let _ = session.truncate_oversized_kept_tool_results_async().await;
                                 state.invalidate_context_tokens();
                                 state.last_turn_error = None;
                                 if let Some(w) = warn {
@@ -1105,7 +1105,7 @@ pub(in crate::interactive) async fn handle_agent_signal_async(
                             .await
                         {
                             Ok(warn) => {
-                                let _ = session.truncate_oversized_kept_tool_results();
+                                let _ = session.truncate_oversized_kept_tool_results_async().await;
                                 state.invalidate_context_tokens();
                                 if let Some(start_idx) = state.turn_start_idx {
                                     state.truncate_items(start_idx);
@@ -1231,11 +1231,10 @@ pub(in crate::interactive) async fn handle_agent_signal_async(
                 match result {
                     Ok(summary) => {
                         let summary_len = summary.len();
-                        match session.apply_tree_navigation(
-                            &entry_id,
-                            old_leaf_id,
-                            Some(summary),
-                        ) {
+                        match session
+                            .apply_tree_navigation_async(&entry_id, old_leaf_id, Some(summary))
+                            .await
+                        {
                             Ok(()) => {
                                 super::super::commands::finish_interactive_session_switch(
                                     session, state,

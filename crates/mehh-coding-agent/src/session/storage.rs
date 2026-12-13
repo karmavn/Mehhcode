@@ -795,67 +795,121 @@ impl SessionManager {
         Ok(self.commit_prepared_append(prepared, wrote_to_disk))
     }
 
+    fn serialize_branch_selection_line(entry_id: &str, prepend_nl: bool) -> Result<Vec<u8>> {
+        let mut line = Vec::with_capacity(128);
+        if prepend_nl {
+            line.push(b'\n');
+        }
+        serde_json::to_writer(&mut line, &PersistedBranchSelection::new(entry_id))?;
+        line.push(b'\n');
+        Ok(line)
+    }
+
+    fn write_initial_branch_file_blocking(
+        path: &Path,
+        header: &SessionHeader,
+        entries: &[SessionEntry],
+        entry_id: &str,
+    ) -> Result<()> {
+        with_session_file_lock(path, || {
+            let mut buf = Vec::with_capacity(entries.len().saturating_mul(256).saturating_add(512));
+            serde_json::to_writer(&mut buf, header)?;
+            buf.push(b'\n');
+            for entry in entries {
+                serde_json::to_writer(&mut buf, entry)?;
+                buf.push(b'\n');
+            }
+            serde_json::to_writer(&mut buf, &PersistedBranchSelection::new(entry_id))?;
+            buf.push(b'\n');
+            crate::settings::write_file_atomic(path, &buf, true)?;
+            Ok(())
+        })
+    }
+
+    fn append_branch_selection_blocking(path: &Path, selection_line: &[u8]) -> Result<()> {
+        with_session_file_lock(path, || {
+            let mut opts = OpenOptions::new();
+            opts.create(true).append(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let file = opts.open(path).with_context(|| {
+                format!(
+                    "Failed to persist branch selection to session file: {}",
+                    path.display()
+                )
+            })?;
+            let mut writer = std::io::BufWriter::new(file);
+            writer.write_all(selection_line)?;
+            writer.flush()?;
+            writer.get_ref().sync_all()?;
+            Ok(())
+        })
+    }
+
     /// Branches conversation from the specified entry ID and persists active branch selection.
     pub fn branch_from(&mut self, entry_id: &str) -> Result<()> {
-        if self.by_id.contains_key(entry_id) {
-            if let Some(path) = self.file_path.clone() {
-                let header_persisted = self.header_persisted;
-                let prepend_nl = self.needs_leading_newline;
-                if header_persisted {
-                    // Preserve partial-write recovery if the append fails before completion.
-                    self.needs_leading_newline = true;
-                }
-                let header = &self.header;
-                let entries = &self.entries;
-                with_session_file_lock(&path, || {
-                    if !header_persisted {
-                        let mut buf = Vec::with_capacity(
-                            entries.len().saturating_mul(256).saturating_add(512),
-                        );
-                        serde_json::to_writer(&mut buf, header)?;
-                        buf.push(b'\n');
-                        for entry in entries {
-                            serde_json::to_writer(&mut buf, entry)?;
-                            buf.push(b'\n');
-                        }
-                        serde_json::to_writer(&mut buf, &PersistedBranchSelection::new(entry_id))?;
-                        buf.push(b'\n');
-                        crate::settings::write_file_atomic(&path, &buf, true)?;
-                        return Ok(());
-                    }
-
-                    let mut opts = OpenOptions::new();
-                    opts.create(true).append(true);
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::OpenOptionsExt;
-                        opts.mode(0o600);
-                    }
-                    let file = opts.open(&path).with_context(|| {
-                        format!(
-                            "Failed to persist branch selection to session file: {}",
-                            path.display()
-                        )
-                    })?;
-                    let mut writer = std::io::BufWriter::new(file);
-                    if prepend_nl {
-                        writer.write_all(b"\n")?;
-                    }
-                    serde_json::to_writer(&mut writer, &PersistedBranchSelection::new(entry_id))?;
-                    writer.write_all(b"\n")?;
-                    writer.flush()?;
-                    writer.get_ref().sync_all()?;
-                    Ok(())
-                })?;
-                self.header_persisted = true;
-                self.needs_leading_newline = false;
-            }
-            // Only after the selection is durable may memory follow the disk.
-            self.leaf_id = Some(entry_id.to_string());
-            Ok(())
-        } else {
-            Err(anyhow!("Entry ID not found in session: {entry_id}"))
+        if !self.by_id.contains_key(entry_id) {
+            return Err(anyhow!("Entry ID not found in session: {entry_id}"));
         }
+        if let Some(path) = self.file_path.clone() {
+            if !self.header_persisted {
+                Self::write_initial_branch_file_blocking(
+                    &path,
+                    &self.header,
+                    &self.entries,
+                    entry_id,
+                )?;
+            } else {
+                let selection_line =
+                    Self::serialize_branch_selection_line(entry_id, self.needs_leading_newline)?;
+                // Preserve partial-write recovery if the append fails before completion.
+                self.needs_leading_newline = true;
+                Self::append_branch_selection_blocking(&path, &selection_line)?;
+            }
+            self.header_persisted = true;
+            self.needs_leading_newline = false;
+        }
+        // Only after the selection is durable may memory follow the disk.
+        self.leaf_id = Some(entry_id.to_string());
+        Ok(())
+    }
+
+    /// Async counterpart to [`Self::branch_from`] that offloads blocking disk persistence
+    /// (`write_file_atomic` or `append` + `sync_all`) to `tokio::task::spawn_blocking`.
+    pub(crate) async fn branch_from_async(&mut self, entry_id: &str) -> Result<()> {
+        if !self.by_id.contains_key(entry_id) {
+            return Err(anyhow!("Entry ID not found in session: {entry_id}"));
+        }
+        if let Some(path) = self.file_path.clone() {
+            if !self.header_persisted {
+                let header = self.header.clone();
+                let entries = self.entries.clone();
+                let target_id = entry_id.to_string();
+                tokio::task::spawn_blocking(move || {
+                    Self::write_initial_branch_file_blocking(&path, &header, &entries, &target_id)
+                })
+                .await
+                .map_err(|e| anyhow!("Session branch persistence task panicked: {e}"))??;
+            } else {
+                let selection_line =
+                    Self::serialize_branch_selection_line(entry_id, self.needs_leading_newline)?;
+                // Preserve partial-write recovery if the append fails before completion.
+                self.needs_leading_newline = true;
+                tokio::task::spawn_blocking(move || {
+                    Self::append_branch_selection_blocking(&path, &selection_line)
+                })
+                .await
+                .map_err(|e| anyhow!("Session branch persistence task panicked: {e}"))??;
+            }
+            self.header_persisted = true;
+            self.needs_leading_newline = false;
+        }
+        // Only after the selection is durable may memory follow the disk.
+        self.leaf_id = Some(entry_id.to_string());
+        Ok(())
     }
 
     /// Serializes the header, every entry, and the active leaf as JSONL bytes.

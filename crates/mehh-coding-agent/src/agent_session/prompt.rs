@@ -229,7 +229,7 @@ fn last_working_checklist_in_str(text: &str) -> Option<&str> {
         .filter(|b| is_generated_checklist_block(b))
 }
 
-fn last_working_checklist_in_messages(messages: &[Message]) -> Option<&str> {
+pub(crate) fn last_working_checklist_in_messages(messages: &[Message]) -> Option<&str> {
     for msg in messages.iter().rev() {
         match msg {
             Message::User(u) => match &u.content {
@@ -764,27 +764,24 @@ impl AgentSession {
         Ok(())
     }
 
-    fn persist_working_checklist_after_compaction_with_block(&mut self, block: &str) -> Result<()> {
+    fn plan_post_compaction_working_checklist_edit(
+        &self,
+        block: &str,
+    ) -> Option<(String, crate::session::ContextEditReplacement)> {
         let active = self.session.active_path_entries();
-        let Some(compact_pos) = active
+        let compact_pos = active
             .iter()
-            .rposition(|e| matches!(e.kind, crate::session::SessionEntryKind::Compaction { .. }))
-        else {
-            return Ok(());
-        };
+            .rposition(|e| matches!(e.kind, crate::session::SessionEntryKind::Compaction { .. }))?;
         let crate::session::SessionEntryKind::Compaction {
             first_kept_entry_id,
             ..
         } = &active[compact_pos].kind
         else {
-            return Ok(());
+            return None;
         };
-        let Some(first_kept_pos) = active[..compact_pos]
+        let first_kept_pos = active[..compact_pos]
             .iter()
-            .position(|e| e.id == *first_kept_entry_id)
-        else {
-            return Ok(());
-        };
+            .position(|e| e.id == *first_kept_entry_id)?;
 
         let mut edits: std::collections::HashMap<
             &str,
@@ -800,7 +797,6 @@ impl AgentSession {
             }
         }
 
-        let mut target_edit: Option<(String, crate::session::ContextEditableContent)> = None;
         for entry in active[first_kept_pos..compact_pos].iter().rev() {
             if edits.get(entry.id.as_str()).is_some_and(|rep| rep.is_none()) {
                 continue;
@@ -814,11 +810,14 @@ impl AgentSession {
                             updated.content = rep.content.to_tool_result_content();
                         }
                         append_text_to_tool_result(&mut updated, block);
-                        target_edit = Some((
+                        return Some((
                             entry.id.clone(),
-                            crate::session::ContextEditableContent::ToolResult(updated.content),
+                            crate::session::ContextEditReplacement {
+                                content: crate::session::ContextEditableContent::ToolResult(
+                                    updated.content,
+                                ),
+                            },
                         ));
-                        break;
                     }
                     Message::User(u) => {
                         let mut updated = u.clone();
@@ -834,26 +833,31 @@ impl AgentSession {
                                 crate::session::ContextEditableContent::User(blocks)
                             }
                         };
-                        target_edit = Some((entry.id.clone(), content));
-                        break;
+                        return Some((
+                            entry.id.clone(),
+                            crate::session::ContextEditReplacement { content },
+                        ));
                     }
                     _ => {}
                 }
             }
         }
 
-        if let Some((target_id, content)) = target_edit {
-            self.session.append_context_edit(
-                target_id,
-                Some(crate::session::ContextEditReplacement { content }),
-            )?;
+        None
+    }
+
+    fn persist_working_checklist_after_compaction_with_block(&mut self, block: &str) -> Result<()> {
+        if let Some((target_id, replacement)) =
+            self.plan_post_compaction_working_checklist_edit(block)
+        {
+            self.session
+                .append_context_edit(target_id, Some(replacement))?;
         }
         Ok(())
     }
 
     fn needs_post_compaction_working_checklist(&self) -> bool {
-        let history = self.session.build_context_messages();
-        last_working_checklist_in_messages(&history).is_none()
+        !self.session.active_context_has_working_checklist()
     }
 
     /// Persists the active `<working_checklist>` via a `ContextEdit` on the latest kept
@@ -875,12 +879,19 @@ impl AgentSession {
     }
 
     /// Async counterpart to `persist_working_checklist_after_compaction` that awaits `todo_state`
-    /// instead of skipping under read-lock contention.
+    /// and offloads MOIM disk read and `ContextEdit` `sync_all()` persistence to `spawn_blocking`.
     pub async fn persist_working_checklist_after_compaction_async(&mut self) -> Result<()> {
         if !self.needs_post_compaction_working_checklist() {
             return Ok(());
         }
-        let moim_raw = self.trusted.then(|| read_bounded_moim(&self.cwd)).flatten();
+        let moim_raw = if self.trusted {
+            let cwd = self.cwd.clone();
+            tokio::task::spawn_blocking(move || read_bounded_moim(&cwd))
+                .await
+                .context("MOIM read task panicked")?
+        } else {
+            None
+        };
         let block = {
             let guard = self.todo_state.read().await;
             guard.format_blocks_from_moim(moim_raw.as_deref()).0
@@ -888,7 +899,18 @@ impl AgentSession {
         let Some(block) = block else {
             return Ok(());
         };
-        self.persist_working_checklist_after_compaction_with_block(&block)
+        if let Some((target_id, replacement)) =
+            self.plan_post_compaction_working_checklist_edit(&block)
+        {
+            let prepared = self.session.prepare_append_entries(std::iter::once(
+                crate::session::SessionEntryKind::ContextEdit {
+                    target_id,
+                    replacement: Some(replacement),
+                },
+            ))?;
+            let _ = self.session.execute_prepared_append_async(prepared).await?;
+        }
+        Ok(())
     }
 
     /// Sends user content through the agent loop, expanding skills or prompt templates,

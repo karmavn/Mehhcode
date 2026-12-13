@@ -230,6 +230,215 @@ impl SessionManager {
         (summary.message_count, summary.estimated_tokens)
     }
 
+    /// Returns whether any surviving message in the active context ends with a
+    /// generated `<working_checklist>...</working_checklist>` block, matching
+    /// `last_working_checklist_in_messages(&self.build_context_messages()).is_some()`
+    /// without cloning messages.
+    pub fn active_context_has_working_checklist(&self) -> bool {
+        use std::borrow::Cow;
+
+        fn str_has_checklist(text: &str) -> bool {
+            crate::todo::trailing_closed_moim_span(text)
+                .is_some_and(|(s, e)| crate::todo::is_generated_checklist_block(&text[s..e]))
+        }
+
+        fn user_content_has_checklist(content: &mehh_ai::UserContent) -> bool {
+            match content {
+                mehh_ai::UserContent::Text(t) => str_has_checklist(t),
+                mehh_ai::UserContent::Blocks(blocks) => blocks.iter().rev().any(|b| match b {
+                    mehh_ai::UserContentBlock::Text(t) => str_has_checklist(&t.text),
+                    mehh_ai::UserContentBlock::Image(_) => false,
+                }),
+            }
+        }
+
+        fn tool_result_blocks_have_checklist(blocks: &[mehh_ai::ToolResultContentBlock]) -> bool {
+            blocks.iter().rev().any(|b| match b {
+                mehh_ai::ToolResultContentBlock::Text(t) => str_has_checklist(&t.text),
+                mehh_ai::ToolResultContentBlock::Image(_) => false,
+            })
+        }
+
+        fn replacement_user_has_checklist(rep: &ContextEditReplacement) -> bool {
+            match &rep.content {
+                super::types::ContextEditableContent::Text(s) => str_has_checklist(s),
+                super::types::ContextEditableContent::User(blocks) => {
+                    blocks.iter().rev().any(|b| match b {
+                        mehh_ai::UserContentBlock::Text(t) => str_has_checklist(&t.text),
+                        mehh_ai::UserContentBlock::Image(_) => false,
+                    })
+                }
+                super::types::ContextEditableContent::ToolResult(blocks) => {
+                    tool_result_blocks_have_checklist(blocks)
+                }
+                super::types::ContextEditableContent::Assistant(_)
+                | super::types::ContextEditableContent::Value(_) => {
+                    user_content_has_checklist(&rep.content.to_user_content())
+                }
+            }
+        }
+
+        fn replacement_tool_result_has_checklist(rep: &ContextEditReplacement) -> bool {
+            match &rep.content {
+                super::types::ContextEditableContent::ToolResult(blocks) => {
+                    tool_result_blocks_have_checklist(blocks)
+                }
+                super::types::ContextEditableContent::User(blocks) => {
+                    blocks.iter().rev().any(|b| match b {
+                        mehh_ai::UserContentBlock::Text(t) => str_has_checklist(&t.text),
+                        mehh_ai::UserContentBlock::Image(_) => false,
+                    })
+                }
+                super::types::ContextEditableContent::Text(s) => str_has_checklist(s),
+                super::types::ContextEditableContent::Assistant(_)
+                | super::types::ContextEditableContent::Value(_) => {
+                    let blocks = rep.content.to_tool_result_content();
+                    tool_result_blocks_have_checklist(&blocks)
+                }
+            }
+        }
+
+        let path_indices = self.collect_path_indices(self.leaf_id.as_deref());
+        let mut edits: HashMap<&str, &Option<ContextEditReplacement>> = HashMap::new();
+        for &idx in &path_indices {
+            if let SessionEntryKind::ContextEdit {
+                target_id,
+                replacement,
+            } = &self.entries[idx].kind
+            {
+                edits.insert(target_id.as_str(), replacement);
+            }
+        }
+
+        let last_compaction_pos = path_indices.iter().rposition(|&idx| {
+            matches!(&self.entries[idx].kind, SessionEntryKind::Compaction { .. })
+        });
+
+        let (kept_pre_comp, post_comp): (&[usize], &[usize]) =
+            if let Some(comp_pos) = last_compaction_pos {
+                let comp_idx = path_indices[comp_pos];
+                if let SessionEntryKind::Compaction {
+                    first_kept_entry_id,
+                    ..
+                } = &self.entries[comp_idx].kind
+                {
+                    let first_kept_pos = path_indices[..comp_pos]
+                        .iter()
+                        .position(|&idx| self.entries[idx].id == *first_kept_entry_id)
+                        .unwrap_or(0);
+                    (
+                        &path_indices[first_kept_pos..comp_pos],
+                        &path_indices[comp_pos + 1..],
+                    )
+                } else {
+                    (&[], &[])
+                }
+            } else {
+                (&path_indices[..], &[])
+            };
+
+        let collect_present_call_ids = || {
+            let mut call_ids: HashSet<Cow<'_, str>> = HashSet::new();
+            for &idx in kept_pre_comp.iter().chain(post_comp.iter()) {
+                let entry = &self.entries[idx];
+                if edits.get(entry.id.as_str()).is_some_and(|rep| rep.is_none()) {
+                    continue;
+                }
+                if let SessionEntryKind::Message {
+                    message: Message::Assistant(a),
+                } = &entry.kind
+                {
+                    let replacement = edits.get(entry.id.as_str()).and_then(|r| r.as_ref());
+                    match replacement.map(|r| &r.content) {
+                        None => {
+                            for b in &a.content {
+                                if let mehh_ai::AssistantContentBlock::ToolCall(tc) = b {
+                                    call_ids.insert(Cow::Borrowed(tc.id.as_str()));
+                                }
+                            }
+                        }
+                        Some(super::types::ContextEditableContent::Assistant(blocks)) => {
+                            for b in blocks {
+                                if let mehh_ai::AssistantContentBlock::ToolCall(tc) = b {
+                                    call_ids.insert(Cow::Borrowed(tc.id.as_str()));
+                                }
+                            }
+                        }
+                        Some(super::types::ContextEditableContent::Value(v)) => {
+                            if let Ok(blocks) =
+                                serde_json::from_value::<Vec<mehh_ai::AssistantContentBlock>>(
+                                    v.clone(),
+                                )
+                            {
+                                for b in blocks {
+                                    if let mehh_ai::AssistantContentBlock::ToolCall(tc) = b {
+                                        call_ids.insert(Cow::Owned(tc.id));
+                                    }
+                                }
+                            }
+                        }
+                        Some(
+                            super::types::ContextEditableContent::Text(_)
+                            | super::types::ContextEditableContent::User(_)
+                            | super::types::ContextEditableContent::ToolResult(_),
+                        ) => {}
+                    }
+                }
+            }
+            call_ids
+        };
+
+        let mut present_call_ids: Option<HashSet<Cow<'_, str>>> = None;
+
+        for &idx in post_comp.iter().rev().chain(kept_pre_comp.iter().rev()) {
+            let entry = &self.entries[idx];
+            if edits.get(entry.id.as_str()).is_some_and(|rep| rep.is_none()) {
+                continue;
+            }
+            let replacement = edits.get(entry.id.as_str()).and_then(|r| r.as_ref());
+            match &entry.kind {
+                SessionEntryKind::Message { message } => match message {
+                    Message::User(u) => {
+                        let found = match replacement {
+                            Some(rep) => replacement_user_has_checklist(rep),
+                            None => user_content_has_checklist(&u.content),
+                        };
+                        if found {
+                            return true;
+                        }
+                    }
+                    Message::ToolResult(tr) => {
+                        let call_ids =
+                            present_call_ids.get_or_insert_with(collect_present_call_ids);
+                        if !call_ids.contains(tr.tool_call_id.as_str()) {
+                            continue;
+                        }
+                        let found = match replacement {
+                            Some(rep) => replacement_tool_result_has_checklist(rep),
+                            None => tool_result_blocks_have_checklist(&tr.content),
+                        };
+                        if found {
+                            return true;
+                        }
+                    }
+                    Message::Assistant(_) | Message::System(_) => {}
+                },
+                SessionEntryKind::CustomMessage { content, .. } => {
+                    let found = match replacement {
+                        Some(rep) => replacement_user_has_checklist(rep),
+                        None => user_content_has_checklist(content),
+                    };
+                    if found {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        false
+    }
+
     fn project_token_summary(&self, overhead_tokens: Option<usize>) -> ProjectedTokenSummary {
         const BRANCH_SUMMARY_OVERHEAD_CHARS: usize =
             "The following is a summary of a branch that this conversation came back from:\n\n<summary>\n\n</summary>"

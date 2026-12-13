@@ -173,7 +173,7 @@ pub struct ContextBudget {
     pub auto_compact_enabled: bool,
 }
 
-fn proactive_compaction_settings_for_tokens(
+pub(crate) fn proactive_compaction_settings_for_tokens(
     current_tokens: usize,
     budget: ContextBudget,
 ) -> Option<CompactionSettings> {

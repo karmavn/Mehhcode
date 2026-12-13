@@ -1460,3 +1460,247 @@ fn estimate_effective_context_tokens_matches_build_context_without_cloning() {
     .unwrap();
     check_parity(&sm);
 }
+
+#[test]
+fn active_context_has_working_checklist_matches_build_context_across_compaction_and_edits() {
+    const CHECKLIST: &str = "<working_checklist>\nActive tasks:\n- [ ] Keep me\n</working_checklist>";
+    let dir = crate::TempTestDir::new("active_checklist_parity");
+    let mut sm = SessionManager::in_memory(dir.path());
+
+    let assert_parity = |mgr: &SessionManager, expected: bool, label: &str| {
+        let built = mgr.build_context_messages();
+        let expected_from_built =
+            crate::agent_session::last_working_checklist_in_messages(&built).is_some();
+        assert_eq!(
+            expected_from_built, expected,
+            "{label}: build_context_messages checklist presence mismatch"
+        );
+        assert_eq!(
+            mgr.active_context_has_working_checklist(),
+            expected_from_built,
+            "{label}: active_context_has_working_checklist must match build_context_messages"
+        );
+    };
+
+    let mk_tool_call_ast = |call_id: &str| {
+        let mut ast = mehh_ai::faux_assistant_message("calling tool");
+        ast.content.push(mehh_ai::AssistantContentBlock::ToolCall(
+            mehh_ai::ToolCall {
+                id: call_id.to_string(),
+                name: "read".to_string(),
+                arguments: serde_json::Map::new(),
+                arguments_error: None,
+                thought_signature: None,
+            },
+        ));
+        Message::Assistant(ast)
+    };
+    let mk_tool_result = |call_id: &str, text: String| {
+        Message::ToolResult(mehh_ai::ToolResultMessage {
+            tool_call_id: call_id.to_string(),
+            tool_name: "read".to_string(),
+            content: vec![mehh_ai::ToolResultContentBlock::Text(
+                mehh_ai::TextContent {
+                    text,
+                    text_signature: None,
+                },
+            )],
+            details: None,
+            is_error: false,
+            timestamp: 20,
+            duration_ms: None,
+            usage: None,
+        })
+    };
+
+    assert_parity(&sm, false, "empty session");
+
+    let _u_old = sm
+        .append_message(Message::User(UserMessage {
+            content: UserContent::Text(format!("old\n\n{CHECKLIST}")),
+            timestamp: 10,
+        }))
+        .unwrap();
+    assert_parity(&sm, true, "user with checklist");
+
+    let u_kept = sm
+        .append_message(Message::User(UserMessage {
+            content: UserContent::Text(format!("kept\n\n{CHECKLIST}")),
+            timestamp: 11,
+        }))
+        .unwrap();
+    let a_post = sm
+        .append_message(Message::Assistant(mehh_ai::faux_assistant_message("ack")))
+        .unwrap();
+
+    // (a) <working_checklist> inside first_kept_pos..comp_pos right after Compaction.
+    sm.append_entry(SessionEntryKind::Compaction {
+        summary: "summary 1".to_string(),
+        first_kept_entry_id: u_kept,
+        tokens_before: 500,
+    })
+    .unwrap();
+    assert_parity(&sm, true, "checklist in first_kept_pos..comp_pos");
+
+    // Compaction advancing past u_kept drops the checklist.
+    sm.append_entry(SessionEntryKind::Compaction {
+        summary: "summary 2".to_string(),
+        first_kept_entry_id: a_post,
+        tokens_before: 700,
+    })
+    .unwrap();
+    assert_parity(&sm, false, "compaction dropped checklist");
+
+    // (b) CustomMessage carrying a checklist, then omitted via ContextEdit(..., None).
+    let cm = sm
+        .append_entry(SessionEntryKind::CustomMessage {
+            display: Some(true),
+            custom_type: "reminder".to_string(),
+            content: UserContent::Text(format!("custom note\n\n{CHECKLIST}")),
+            details: None,
+        })
+        .unwrap();
+    assert_parity(&sm, true, "custom message carrying checklist");
+
+    sm.append_context_edit(&cm, None).unwrap();
+    assert_parity(&sm, false, "custom message hidden via ContextEdit::None");
+
+    // CustomMessage replaced via ContextEdit::Some with checklist, then replaced with plain text.
+    let cm_plain = sm
+        .append_entry(SessionEntryKind::CustomMessage {
+            display: Some(true),
+            custom_type: "reminder".to_string(),
+            content: UserContent::Text("plain custom".to_string()),
+            details: None,
+        })
+        .unwrap();
+    sm.append_context_edit(
+        &cm_plain,
+        Some(ContextEditReplacement {
+            content: ContextEditableContent::Text(format!("edited\n\n{CHECKLIST}")),
+        }),
+    )
+    .unwrap();
+    assert_parity(&sm, true, "custom message replaced with checklist");
+
+    sm.append_context_edit(
+        &cm_plain,
+        Some(ContextEditReplacement {
+            content: ContextEditableContent::Text("plain again".to_string()),
+        }),
+    )
+    .unwrap();
+    assert_parity(&sm, false, "custom message edited back to plain");
+
+    // (c) Orphaned ToolResult carrying a checklist whose parent Assistant was deleted by ContextEdit::None.
+    let a_tc1 = sm.append_message(mk_tool_call_ast("tc_1")).unwrap();
+    sm.append_message(mk_tool_result("tc_1", format!("out1\n\n{CHECKLIST}")))
+        .unwrap();
+    assert_parity(&sm, true, "paired tool result with checklist");
+
+    sm.append_context_edit(&a_tc1, None).unwrap();
+    assert_parity(&sm, false, "orphaned tool result after Assistant ContextEdit::None");
+
+    // Extra: ContextEdit::Some replacing an Assistant (which had a ToolCall) with plain text
+    // orphans its subsequent ToolResult carrying <working_checklist>.
+    let a_tc2 = sm.append_message(mk_tool_call_ast("tc_2")).unwrap();
+    sm.append_message(mk_tool_result("tc_2", format!("out2\n\n{CHECKLIST}")))
+        .unwrap();
+    assert_parity(&sm, true, "second paired tool result with checklist");
+
+    sm.append_context_edit(
+        &a_tc2,
+        Some(ContextEditReplacement {
+            content: ContextEditableContent::Text("plain assistant reply".to_string()),
+        }),
+    )
+    .unwrap();
+    assert_parity(
+        &sm,
+        false,
+        "orphaned tool result after Assistant replaced with plain text via ContextEdit::Some",
+    );
+}
+
+#[tokio::test]
+async fn branch_from_async_persists_lazy_and_hot_paths_and_leaves_leaf_unchanged_on_error() {
+    let temp = crate::TempTestDir::new("branch_from_async");
+
+    // 1. Lazy session (!header_persisted) path
+    let mut lazy = SessionManager::create_file_in_dir(temp.path(), temp.path()).unwrap();
+    let lazy_path = lazy.file_path().unwrap().to_path_buf();
+    let e1 = SessionEntry {
+        id: Uuid::now_v7().to_string(),
+        parent_id: None,
+        timestamp: now_iso8601(),
+        kind: SessionEntryKind::Message {
+            message: Message::User(UserMessage {
+                content: UserContent::Text("lazy one".to_string()),
+                timestamp: now_ms(),
+            }),
+        },
+    };
+    let e1_id = e1.id.clone();
+    let e2 = SessionEntry {
+        id: Uuid::now_v7().to_string(),
+        parent_id: Some(e1_id.clone()),
+        timestamp: now_iso8601(),
+        kind: SessionEntryKind::Message {
+            message: Message::User(UserMessage {
+                content: UserContent::Text("lazy two".to_string()),
+                timestamp: now_ms(),
+            }),
+        },
+    };
+    let e2_id = e2.id.clone();
+    lazy.by_id.insert(e1_id.clone(), 0);
+    lazy.by_id.insert(e2_id.clone(), 1);
+    lazy.entries.push(e1);
+    lazy.entries.push(e2);
+    lazy.leaf_id = Some(e2_id.clone());
+    assert!(!lazy.header_persisted);
+    assert!(!lazy_path.exists());
+
+    lazy.branch_from_async(&e1_id).await.unwrap();
+    assert!(lazy.header_persisted);
+    assert!(!lazy.needs_leading_newline);
+    assert_eq!(lazy.leaf_id(), Some(e1_id.as_str()));
+    assert!(lazy_path.exists());
+    let reopened_lazy = SessionManager::open_file(&lazy_path, temp.path()).unwrap();
+    assert_eq!(reopened_lazy.leaf_id(), Some(e1_id.as_str()));
+    assert_eq!(reopened_lazy.entries().len(), 2);
+
+    // 2. Hot path (header_persisted == true) and failure recovery
+    let hot_path = temp.path().join("hot.jsonl");
+    let mut hot = SessionManager::open_file(&hot_path, temp.path()).unwrap();
+    let m1 = hot
+        .append_message(Message::User(UserMessage {
+            content: UserContent::Text("first".to_string()),
+            timestamp: now_ms(),
+        }))
+        .unwrap();
+    let m2 = hot
+        .append_message(Message::User(UserMessage {
+            content: UserContent::Text("second".to_string()),
+            timestamp: now_ms(),
+        }))
+        .unwrap();
+    assert!(hot.header_persisted);
+
+    hot.branch_from_async(&m1).await.unwrap();
+    assert_eq!(hot.leaf_id(), Some(m1.as_str()));
+    assert!(!hot.needs_leading_newline);
+    let reopened_hot = SessionManager::open_file(&hot_path, temp.path()).unwrap();
+    assert_eq!(reopened_hot.leaf_id(), Some(m1.as_str()));
+
+    // Unknown entry ID must error without mutating leaf
+    assert!(hot.branch_from_async("missing-id").await.is_err());
+    assert_eq!(hot.leaf_id(), Some(m1.as_str()));
+
+    // Replace file with directory so append fails; leaf stays m1 and needs_leading_newline stays true.
+    std::fs::remove_file(&hot_path).unwrap();
+    std::fs::create_dir(&hot_path).unwrap();
+    assert!(hot.branch_from_async(&m2).await.is_err());
+    assert_eq!(hot.leaf_id(), Some(m1.as_str()));
+    assert!(hot.needs_leading_newline);
+}

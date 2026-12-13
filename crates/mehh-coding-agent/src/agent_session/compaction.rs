@@ -37,13 +37,12 @@ impl AgentSession {
             overhead_tokens: self.effective_overhead_tokens(),
             auto_compact_enabled,
         };
-        let context_messages = self.session.build_context_messages();
+        let current_tokens = self
+            .session
+            .estimate_effective_context_tokens(budget.overhead_tokens);
+        let comp_settings =
+            crate::compaction::proactive_compaction_settings_for_tokens(current_tokens, budget)?;
         let active_entries = self.session.active_path_entries();
-        let comp_settings = crate::compaction::proactive_compaction_settings_for_entries(
-            &active_entries,
-            &context_messages,
-            budget,
-        )?;
         crate::compaction::prepare_compaction_refs(
             &active_entries,
             comp_settings.keep_recent_tokens,
@@ -115,7 +114,8 @@ impl AgentSession {
         ))?;
         let _ = self.session.execute_prepared_append_async(prepared).await?;
         let warn = self
-            .persist_working_checklist_after_compaction()
+            .persist_working_checklist_after_compaction_async()
+            .await
             .err()
             .map(|e| format!("Warning: failed to persist working checklist after compaction: {e}"));
         Ok(warn)
@@ -149,28 +149,25 @@ impl AgentSession {
         crate::compaction::is_overflow_messages(std::slice::from_ref(last_msg), context_window, true)
     }
 
-    /// Truncates oversized `ToolResult` entries still kept after the latest compaction
-    /// boundary via `ContextEdit` when the active tail exceeds the context window budget.
-    pub fn truncate_oversized_kept_tool_results(&mut self) -> Result<bool> {
+    fn collect_oversized_kept_tool_result_edits(
+        &self,
+    ) -> Vec<(String, crate::session::ContextEditableContent)> {
         if !self.settings.auto_compact.unwrap_or(true) {
-            return Ok(false);
+            return Vec::new();
         }
         let context_window = self.active_context_window() as usize;
         if context_window == 0 {
-            return Ok(false);
+            return Vec::new();
         }
-        let active_entries = self.session.active_path_entries();
-        let ctx_msgs = self.session.build_context_messages();
         let overhead_tokens = self.effective_overhead_tokens();
-        let current_tokens = crate::compaction::effective_context_tokens_for_entries(
-            &active_entries,
-            &ctx_msgs,
-            overhead_tokens,
-        );
+        let current_tokens = self
+            .session
+            .estimate_effective_context_tokens(overhead_tokens);
         let budget = context_window.saturating_sub(256).max(1);
         if current_tokens < budget {
-            return Ok(false);
+            return Vec::new();
         }
+        let active_entries = self.session.active_path_entries();
 
         let kept_start = active_entries
             .iter()
@@ -265,15 +262,46 @@ impl AgentSession {
             }
         }
 
+        pending_edits
+    }
+
+    fn into_context_edit_entries(
+        pending_edits: Vec<(String, crate::session::ContextEditableContent)>,
+    ) -> impl Iterator<Item = crate::session::SessionEntryKind> {
+        pending_edits.into_iter().map(|(target_id, content)| {
+            crate::session::SessionEntryKind::ContextEdit {
+                target_id,
+                replacement: Some(crate::session::ContextEditReplacement { content }),
+            }
+        })
+    }
+
+    /// Truncates oversized `ToolResult` entries still kept after the latest compaction
+    /// boundary via a single batched `ContextEdit` append when the active tail exceeds
+    /// the context window budget.
+    pub fn truncate_oversized_kept_tool_results(&mut self) -> Result<bool> {
+        let pending_edits = self.collect_oversized_kept_tool_result_edits();
         if pending_edits.is_empty() {
             return Ok(false);
         }
-        for (target_id, content) in pending_edits {
-            self.session.append_context_edit(
-                target_id,
-                Some(crate::session::ContextEditReplacement { content }),
-            )?;
+        let _ = self
+            .session
+            .append_entries(Self::into_context_edit_entries(pending_edits))?;
+        Ok(true)
+    }
+
+    /// Async counterpart to [`Self::truncate_oversized_kept_tool_results`] that batches
+    /// all `ContextEdit` entries and offloads blocking disk I/O + `sync_all` to
+    /// `tokio::task::spawn_blocking`.
+    pub async fn truncate_oversized_kept_tool_results_async(&mut self) -> Result<bool> {
+        let pending_edits = self.collect_oversized_kept_tool_result_edits();
+        if pending_edits.is_empty() {
+            return Ok(false);
         }
+        let prepared = self
+            .session
+            .prepare_append_entries(Self::into_context_edit_entries(pending_edits))?;
+        let _ = self.session.execute_prepared_append_async(prepared).await?;
         Ok(true)
     }
 
@@ -301,7 +329,7 @@ impl AgentSession {
         if cancel.is_cancelled() {
             anyhow::bail!("Operation aborted");
         }
-        let truncated = self.truncate_oversized_kept_tool_results()?;
+        let truncated = self.truncate_oversized_kept_tool_results_async().await?;
         guard.disarm_and_clear();
         Ok(compacted || truncated)
     }
@@ -369,11 +397,14 @@ impl AgentSession {
         )
         .await?;
         guard.disarm_and_clear();
-        self.append_compaction_entry(
-            summary.clone(),
-            prep.first_kept_entry_id,
-            prep.tokens_before,
-        )?;
+        let prepared = self.session.prepare_append_entries(std::iter::once(
+            crate::session::SessionEntryKind::Compaction {
+                summary: summary.clone(),
+                first_kept_entry_id: prep.first_kept_entry_id,
+                tokens_before: prep.tokens_before,
+            },
+        ))?;
+        let _ = self.session.execute_prepared_append_async(prepared).await?;
         if let Err(err) = self.persist_working_checklist_after_compaction_async().await {
             self.pending_warnings.push(format!(
                 "Warning: failed to persist working checklist after compaction: {err}"
@@ -428,6 +459,28 @@ impl AgentSession {
         Ok(())
     }
 
+    /// Async counterpart to [`Self::apply_tree_navigation`] that offloads blocking disk
+    /// persistence to `tokio::task::spawn_blocking`.
+    pub(crate) async fn apply_tree_navigation_async(
+        &mut self,
+        target_id: &str,
+        old_leaf_id: Option<String>,
+        summary: Option<String>,
+    ) -> Result<()> {
+        self.session.branch_from_async(target_id).await?;
+        if let Some(sum) = summary {
+            let from_id = old_leaf_id.unwrap_or_else(|| "root".to_string());
+            let prepared = self.session.prepare_append_entries(std::iter::once(
+                crate::session::SessionEntryKind::BranchSummary {
+                    from_id,
+                    summary: sum,
+                },
+            ))?;
+            let _ = self.session.execute_prepared_append_async(prepared).await?;
+        }
+        Ok(())
+    }
+
     /// Navigates to a target entry in the session tree, optionally summarizing the abandoned branch.
     pub async fn navigate_tree(
         &mut self,
@@ -455,9 +508,9 @@ impl AgentSession {
             .is_empty();
             if has_messages {
                 let (cancel, mut guard) = ActiveCancelGuard::acquire(
-            self.active_cancel.clone(),
-            self.active_cancel_gen.clone(),
-        );
+                    self.active_cancel.clone(),
+                    self.active_cancel_gen.clone(),
+                );
 
                 let auth_res = tokio::select! {
                     _ = cancel.cancelled() => anyhow::bail!("Operation aborted"),
@@ -479,25 +532,16 @@ impl AgentSession {
                 )
                 .await?;
                 guard.disarm_and_clear();
-
-                // Switch branch to target_id first
-                self.session.branch_from(target_id)?;
-                // Append BranchSummary on top of target branch
-                let from_id = old_leaf_id.unwrap_or_else(|| "root".to_string());
-                self.session
-                    .append_entry(crate::session::SessionEntryKind::BranchSummary {
-                        from_id,
-                        summary: sum.clone(),
-                    })?;
                 Some(sum)
             } else {
-                self.session.branch_from(target_id)?;
                 None
             }
         } else {
-            self.session.branch_from(target_id)?;
             None
         };
+
+        self.apply_tree_navigation_async(target_id, old_leaf_id, summary.clone())
+            .await?;
 
         Ok(summary)
     }

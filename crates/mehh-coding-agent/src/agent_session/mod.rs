@@ -6,6 +6,9 @@ mod tools;
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
+pub(crate) use prompt::last_working_checklist_in_messages;
+
 use anyhow::Result;
 use std::collections::VecDeque;
 use std::path::PathBuf;

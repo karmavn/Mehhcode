@@ -5546,3 +5546,181 @@ fn session_init_options_pre_resolved_worker_and_deferred_system_prompt_build_onc
     );
     assert_eq!(session.system_prompt, eager.system_prompt);
 }
+
+#[tokio::test]
+async fn truncate_oversized_kept_tool_results_batches_context_edits_in_single_append() {
+    let dir = crate::TempTestDir::new("truncate_batch_edits");
+    let session_path = dir.path().join("session.jsonl");
+    let mut model = faux_model();
+    model.context_window = 4_000;
+
+    let mut sm = SessionManager::open_file(&session_path, dir.path()).unwrap();
+    sm.append_message(Message::User(UserMessage {
+        content: UserContent::Text("check 3 oversized logs".to_string()),
+        timestamp: now_ms(),
+    }))
+    .unwrap();
+
+    let calls: Vec<mehh_ai::ToolCall> = (1..=3)
+        .map(|i| mehh_ai::ToolCall {
+            id: format!("call_big_{i}"),
+            name: "read".to_string(),
+            arguments: [("path".to_string(), serde_json::json!(format!("big_{i}.log")))]
+                .into_iter()
+                .collect(),
+            arguments_error: None,
+            thought_signature: None,
+        })
+        .collect();
+    let mut ast_msg = mehh_ai::faux_assistant_message("reading files");
+    ast_msg
+        .content
+        .extend(calls.into_iter().map(mehh_ai::AssistantContentBlock::ToolCall));
+    sm.append_message(Message::Assistant(ast_msg)).unwrap();
+
+    let mut tr_ids = Vec::new();
+    for i in 1..=3 {
+        let id = sm
+            .append_message(Message::ToolResult(mehh_ai::ToolResultMessage {
+                tool_call_id: format!("call_big_{i}"),
+                tool_name: "read".to_string(),
+                content: vec![mehh_ai::ToolResultContentBlock::Text(mehh_ai::TextContent {
+                    text: format!("HEAD_{i}\n{}\nTAIL_{i}", "x".repeat(20_000)),
+                    text_signature: None,
+                })],
+                details: None,
+                is_error: false,
+                duration_ms: None,
+                usage: None,
+                timestamp: now_ms(),
+            }))
+            .unwrap();
+        tr_ids.push(id);
+    }
+
+    let mut session = AgentSession::new_with_trust(
+        dir.path().to_path_buf(),
+        model,
+        Arc::new(FauxProvider::new()),
+        sm,
+        Settings::default(),
+        false,
+    );
+    assert!(
+        session.session().estimate_effective_context_tokens(0) >= 4_000,
+        "precondition: 3 oversized tool results must exceed context window"
+    );
+
+    let truncated = session
+        .truncate_oversized_kept_tool_results_async()
+        .await
+        .unwrap();
+    assert!(truncated, "must truncate oversized kept tool results");
+
+    let tokens_after = session.session().estimate_effective_context_tokens(0);
+    assert!(
+        tokens_after < 4_000,
+        "estimate_effective_context_tokens after batch truncation must drop below 4000, got {tokens_after}"
+    );
+
+    let reopened = SessionManager::open_file(&session_path, dir.path()).unwrap();
+    let persisted_targets: Vec<String> = reopened
+        .entries()
+        .iter()
+        .filter_map(|e| match &e.kind {
+            SessionEntryKind::ContextEdit {
+                target_id,
+                replacement: Some(_),
+            } => Some(target_id.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        persisted_targets, tr_ids,
+        "all 3 ContextEdit entries must be persisted on disk in order"
+    );
+
+    let second = session
+        .truncate_oversized_kept_tool_results_async()
+        .await
+        .unwrap();
+    assert!(!second, "subsequent call when already below budget must be a no-op");
+}
+
+#[tokio::test]
+async fn persist_working_checklist_after_compaction_async_respects_trust_and_persists_edit() {
+    let dir = crate::TempTestDir::new("moim_async_trust");
+    std::fs::create_dir_all(dir.path().join(".mehh")).unwrap();
+    std::fs::write(dir.path().join(".mehh").join("MOIM.md"), "Secret MOIM Goal").unwrap();
+
+    let session_path = dir.path().join("session.jsonl");
+    let mut sm = SessionManager::open_file(&session_path, dir.path()).unwrap();
+    let _u1 = sm
+        .append_message(Message::User(UserMessage {
+            content: UserContent::Text("old prompt".to_string()),
+            timestamp: now_ms(),
+        }))
+        .unwrap();
+    let u2 = sm
+        .append_message(Message::User(UserMessage {
+            content: UserContent::Text("kept prompt".to_string()),
+            timestamp: now_ms(),
+        }))
+        .unwrap();
+    sm.append_entry(SessionEntryKind::Compaction {
+        summary: "compacted".to_string(),
+        first_kept_entry_id: u2,
+        tokens_before: 500,
+    })
+    .unwrap();
+
+    // Untrusted session must NOT read MOIM.md or persist a ContextEdit when todo_state is empty.
+    let mut untrusted = AgentSession::new_with_trust(
+        dir.path().to_path_buf(),
+        faux_model(),
+        Arc::new(FauxProvider::new()),
+        sm,
+        Settings::default(),
+        false,
+    );
+    untrusted
+        .persist_working_checklist_after_compaction_async()
+        .await
+        .unwrap();
+    assert!(
+        !untrusted.session().active_context_has_working_checklist(),
+        "untrusted session must not read .mehh/MOIM.md"
+    );
+    let reopened_untrusted = SessionManager::open_file(&session_path, dir.path()).unwrap();
+    assert!(
+        !reopened_untrusted
+            .entries()
+            .iter()
+            .any(|e| matches!(e.kind, SessionEntryKind::ContextEdit { .. })),
+        "untrusted session must not persist a MOIM ContextEdit"
+    );
+
+    // Trusted session reads .mehh/MOIM.md via spawn_blocking and persists ContextEdit via async append.
+    let mut trusted = AgentSession::new_with_trust(
+        dir.path().to_path_buf(),
+        faux_model(),
+        Arc::new(FauxProvider::new()),
+        reopened_untrusted,
+        Settings::default(),
+        true,
+    );
+    trusted
+        .persist_working_checklist_after_compaction_async()
+        .await
+        .unwrap();
+    assert!(
+        trusted.session().active_context_has_working_checklist(),
+        "trusted session must attach MOIM checklist after compaction"
+    );
+    let reopened_trusted = SessionManager::open_file(&session_path, dir.path()).unwrap();
+    let ctx_json = serde_json::to_string(&reopened_trusted.build_context_messages()).unwrap();
+    assert!(
+        ctx_json.contains("Secret MOIM Goal"),
+        "persisted MOIM ContextEdit must survive reload: {ctx_json}"
+    );
+}
