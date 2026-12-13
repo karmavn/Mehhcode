@@ -11976,3 +11976,487 @@ async fn interactive_submit_prunes_old_tool_results_before_start_turn_preparatio
         "old oversized tool result must receive a ContextEdit before start_turn_preparation"
     );
 }
+
+#[test]
+fn incremental_streaming_markdown_falls_back_when_ref_link_arrives_in_tail() {
+    let dark = Theme::load(Some("dark"));
+    let prefix_doc = format!(
+        "Paragraph one uses [link][r1] and continues with enough prose to exceed the incremental split threshold cleanly.\n\n{}",
+        "Filler prose sentence for paragraph two. ".repeat(14)
+    );
+    assert!(prefix_doc.len() > 512);
+
+    let mut cache: Option<super::state::StreamingMarkdownPrefix> = None;
+    let mut pos = 48usize;
+    while pos <= prefix_doc.len() {
+        while pos < prefix_doc.len() && !prefix_doc.is_char_boundary(pos) {
+            pos += 1;
+        }
+        let partial = &prefix_doc[..pos];
+        let (lines, next_cache) = super::render::render_markdown_incremental_streaming(
+            partial,
+            &dark,
+            72,
+            cache.as_ref(),
+            1,
+        );
+        assert_eq!(
+            lines,
+            mehh_tui::render_markdown(partial, &dark, 72),
+            "streaming prefix mismatch at byte {pos}"
+        );
+        cache = next_cache;
+        if pos == prefix_doc.len() {
+            break;
+        }
+        pos = (pos + 64).min(prefix_doc.len());
+    }
+    let cached = cache.as_ref().expect("prefix lines must be cached before ref link arrives");
+    assert!(cached.prefix_byte_len > 0);
+    assert!(!cached.prefix_lines.is_empty());
+
+    let full = format!("{prefix_doc}\n\n[r1]: https://example.com\n");
+    let (final_lines, final_cache) = super::render::render_markdown_incremental_streaming(
+        &full,
+        &dark,
+        72,
+        cache.as_ref(),
+        1,
+    );
+    assert!(
+        final_cache.is_none(),
+        "tail reference-link definition must invalidate split cache"
+    );
+    assert_eq!(final_lines, mehh_tui::render_markdown(&full, &dark, 72));
+
+    // Verify end-to-end through apply_agent_event(TextDelta) + render_interactive_frame.
+    let dir = crate::TempTestDir::new("ref_link_tail_e2e");
+    let session = make_test_session_in(dir.path().to_path_buf());
+    let mut state = make_test_state();
+    let editor = Editor::new();
+    let dummy_ast_msg = mehh_ai::faux_assistant_message("");
+
+    apply_agent_event(
+        &mut state,
+        &AgentEvent::MessageStart {
+            message: Message::Assistant(dummy_ast_msg.clone()),
+        },
+    );
+    apply_agent_event(
+        &mut state,
+        &AgentEvent::MessageUpdate {
+            message: dummy_ast_msg.clone(),
+            assistant_message_event: AssistantMessageEvent::TextDelta {
+                content_index: 0,
+                delta: prefix_doc,
+                partial: dummy_ast_msg.clone(),
+            },
+        },
+    );
+    let _ = render_interactive_frame(&state, &editor, &session, 80, 24);
+    assert!(state.streaming_append_only.is_some());
+
+    apply_agent_event(
+        &mut state,
+        &AgentEvent::MessageUpdate {
+            message: dummy_ast_msg.clone(),
+            assistant_message_event: AssistantMessageEvent::TextDelta {
+                content_index: 0,
+                delta: "\n\n[r1]: https://example.com\n".to_string(),
+                partial: dummy_ast_msg,
+            },
+        },
+    );
+    let _ = render_interactive_frame(&state, &editor, &session, 80, 24);
+    let cache_guard = state.transcript_cache.lock().unwrap();
+    let entry = cache_guard[0].as_ref().expect("cached assistant entry");
+    assert!(entry.streaming_md.is_none());
+    let mut rendered_text_lines = entry.text_prefix_lines.to_vec();
+    if entry.text_needs_sep {
+        rendered_text_lines.push(String::new());
+    }
+    rendered_text_lines.extend(entry.text_tail_lines.iter().cloned());
+    assert_eq!(rendered_text_lines, mehh_tui::render_markdown(&full, &dark, 79));
+}
+
+#[test]
+fn incremental_streaming_markdown_handles_shortened_or_mutated_prefix_safely() {
+    let dark = Theme::load(Some("dark"));
+    let long_doc = format!(
+        "# Heading\n\n{}\n\n{}\n\n{}\n",
+        "First paragraph content with words. ".repeat(8),
+        "Second paragraph content with words. ".repeat(8),
+        "Third paragraph trailing words. ".repeat(4)
+    );
+    assert!(long_doc.len() >= 600);
+
+    let (initial_lines, prev_cache) =
+        super::render::render_markdown_incremental_streaming(&long_doc, &dark, 72, None, 1);
+    assert_eq!(initial_lines, mehh_tui::render_markdown(&long_doc, &dark, 72));
+    let prev = prev_cache.expect("600+ B doc must populate prefix cache");
+    assert!(prev.prefix_byte_len > 200);
+
+    // 1. Shortened 400 B string reusing previous StreamingMarkdownPrefix (both untrusted and streaming).
+    let mut cut = 400.min(long_doc.len());
+    while cut > 0 && !long_doc.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    let shorter = &long_doc[..cut];
+    let (short_untrusted, _) =
+        super::render::render_markdown_incremental(shorter, &dark, 72, Some(&prev), 1);
+    assert_eq!(short_untrusted, mehh_tui::render_markdown(shorter, &dark, 72));
+    let (short_streaming, _) =
+        super::render::render_markdown_incremental_streaming(shorter, &dark, 72, Some(&prev), 1);
+    assert_eq!(short_streaming, mehh_tui::render_markdown(shorter, &dark, 72));
+
+    // 2. Shorter 120 B string (below split threshold).
+    let tiny = &long_doc[..120];
+    let (tiny_lines, tiny_cache) =
+        super::render::render_markdown_incremental_streaming(tiny, &dark, 72, Some(&prev), 1);
+    assert!(tiny_cache.is_none());
+    assert_eq!(tiny_lines, mehh_tui::render_markdown(tiny, &dark, 72));
+
+    // 3. Mutated early prefix of >= 600 B reusing previous StreamingMarkdownPrefix.
+    let mutated = format!("MUTATED PREFIX! {}", &long_doc[16..]);
+    let (mut_lines, _) =
+        super::render::render_markdown_incremental(&mutated, &dark, 72, Some(&prev), 1);
+    assert_eq!(mut_lines, mehh_tui::render_markdown(&mutated, &dark, 72));
+
+    // 4. Non-char-boundary stale prefix_byte_len on streaming helper must not panic.
+    let mut non_boundary = format!(
+        "{}ế boundary test\n\n{}",
+        "a".repeat(prev.prefix_byte_len.saturating_sub(1)),
+        "Tail words here. ".repeat(20)
+    );
+    while non_boundary.len() <= prev.prefix_byte_len {
+        non_boundary.push_str(" extra");
+    }
+    assert!(!non_boundary.is_char_boundary(prev.prefix_byte_len));
+    let (utf8_lines, _) = super::render::render_markdown_incremental_streaming(
+        &non_boundary,
+        &dark,
+        72,
+        Some(&prev),
+        1,
+    );
+    assert_eq!(utf8_lines, mehh_tui::render_markdown(&non_boundary, &dark, 72));
+}
+
+#[test]
+fn incremental_streaming_markdown_advances_boundary_across_code_fence_and_html_block() {
+    let dark = Theme::load(Some("dark"));
+    let doc = concat!(
+        "Introductory paragraph with plenty of words so the first safe boundary activates before the fenced block.\n\n",
+        "Second introductory paragraph pushing the byte length well beyond two hundred fifty six bytes cleanly.\n\n",
+        "```rust\n",
+        "fn demo() {\n\n",
+        "    // [not_a_ref]: https://ignored.example.com\n",
+        "    println!(\"inside code fence\");\n",
+        "}\n",
+        "```\n\n",
+        "Post-fence paragraph before a raw HTML block.\n\n",
+        "<pre>\n",
+        "raw html line one\n\n",
+        "raw html line two\n",
+        "</pre>\n\n",
+        "Paragraph between raw HTML and CommonMark HTML block.\n\n",
+        "<div>\n",
+        "commonmark html block line\n",
+        "</div>\n\n",
+        "Trailing paragraph one after HTML block.\n\n",
+        "Final trailing paragraph at the end of the stream.\n"
+    );
+    assert!(doc.len() > 512);
+
+    let mut cache: Option<super::state::StreamingMarkdownPrefix> = None;
+    let mut max_prefix_byte_len = 0usize;
+    let mut saw_html_true = false;
+    let mut saw_html_false_after_true = false;
+
+    let mut step = 19usize;
+    while step <= doc.len() {
+        while step < doc.len() && !doc.is_char_boundary(step) {
+            step += 1;
+        }
+        let partial = &doc[..step];
+        let (inc_lines, next_cache) = super::render::render_markdown_incremental_streaming(
+            partial,
+            &dark,
+            72,
+            cache.as_ref(),
+            1,
+        );
+        let full_lines = mehh_tui::render_markdown(partial, &dark, 72);
+        assert_eq!(
+            inc_lines, full_lines,
+            "streaming mismatch at byte {step}:\npartial={partial:?}"
+        );
+        if let Some(ref c) = next_cache {
+            assert!(
+                c.prefix_byte_len >= max_prefix_byte_len,
+                "prefix_byte_len regressed from {max_prefix_byte_len} to {} at step {step}",
+                c.prefix_byte_len
+            );
+            max_prefix_byte_len = c.prefix_byte_len;
+            if c.ends_with_html_block {
+                saw_html_true = true;
+            } else if saw_html_true {
+                saw_html_false_after_true = true;
+            }
+        }
+        cache = next_cache;
+        if step == doc.len() {
+            break;
+        }
+        step = (step + 23).min(doc.len());
+    }
+
+    assert!(max_prefix_byte_len > 300);
+    assert!(saw_html_true, "must cross HTML block boundary");
+    assert!(
+        saw_html_false_after_true,
+        "must advance past HTML block into trailing paragraphs"
+    );
+}
+
+#[test]
+fn incremental_streaming_markdown_hasher_matches_oneshot_across_arbitrary_splits() {
+    let payload = b"0123456789abcdef-Vietnamese:\xE1\xBA\xBF-\n\n```rust\nfn f() {}\n```\n";
+    let mut oneshot = super::render::IncrementalHasher128::new();
+    oneshot.absorb(payload);
+    let expected = oneshot.finish();
+
+    for chunk_size in [1usize, 2, 3, 5, 7, 8, 9, 13, 17, 32] {
+        let mut inc = super::render::IncrementalHasher128::new();
+        for chunk in payload.chunks(chunk_size) {
+            inc.absorb(chunk);
+        }
+        assert_eq!(
+            inc.finish(),
+            expected,
+            "chunk size {chunk_size} hash diverged from one-shot"
+        );
+    }
+}
+
+#[test]
+fn find_safe_markdown_split_from_returns_absolute_offsets_for_short_tails() {
+    use super::render::SplitScanResult;
+
+    let short = "Alpha.\n\nBeta.\n\nGamma.";
+    assert!(short.len() < 256);
+    assert_eq!(
+        super::render::find_safe_markdown_split_from(short, 0),
+        SplitScanResult::Clean(None),
+        "start_byte == 0 must keep < 256 bailout"
+    );
+
+    let p1 = "First paragraph with enough padding words to exceed two hundred fifty six bytes easily. ".repeat(4);
+    let doc_prefix = format!("{p1}\n\nSecond short.");
+    let first_split = match super::render::find_safe_markdown_split_from(&doc_prefix, 0) {
+        SplitScanResult::Clean(Some((idx, _))) => idx,
+        other => panic!("expected first split, got {other:?}"),
+    };
+    let doc = format!("{doc_prefix}\n\nThird short.");
+    assert!(doc[first_split..].len() < 256);
+    let second_split = match super::render::find_safe_markdown_split_from(&doc, first_split) {
+        SplitScanResult::Clean(Some((idx, _))) => idx,
+        other => panic!("expected second split in short tail, got {other:?}"),
+    };
+    assert!(
+        second_split > first_split,
+        "split offset {second_split} must be absolute and > {first_split}"
+    );
+    assert_eq!(
+        super::render::find_safe_markdown_split_from(&doc, 0),
+        SplitScanResult::Clean(Some((second_split, false)))
+    );
+
+    let with_short_ref = format!("{doc_prefix}\n\n[id]: https://example.com\n");
+    assert!(with_short_ref[first_split..].len() < 256);
+    assert_eq!(
+        super::render::find_safe_markdown_split_from(&with_short_ref, first_split),
+        SplitScanResult::SawRefLinkDef
+    );
+}
+
+#[test]
+fn incremental_streaming_markdown_live_stream_never_freezes_on_none_hash_and_thinking_toggle() {
+    let dir = crate::TempTestDir::new("live_stream_none_hash");
+    let session = make_test_session_in(dir.path().to_path_buf());
+    let mut state = make_test_state();
+    let editor = Editor::new();
+    let dummy_ast_msg = mehh_ai::faux_assistant_message("");
+
+    apply_agent_event(
+        &mut state,
+        &AgentEvent::MessageStart {
+            message: Message::Assistant(dummy_ast_msg.clone()),
+        },
+    );
+    apply_agent_event(
+        &mut state,
+        &AgentEvent::MessageUpdate {
+            message: dummy_ast_msg.clone(),
+            assistant_message_event: AssistantMessageEvent::ThinkingDelta {
+                content_index: 0,
+                delta: "reasoning step one\nreasoning step two".to_string(),
+                partial: dummy_ast_msg.clone(),
+            },
+        },
+    );
+
+    let chunks = [
+        (
+            "CHUNK_ONE_MARKER_GAMMA",
+            format!("CHUNK_ONE_MARKER_GAMMA {}\n\n", "Streamed paragraph one. ".repeat(14)),
+        ),
+        ("CHUNK_TWO_MARKER_ALPHA", "CHUNK_TWO_MARKER_ALPHA\n\n".to_string()),
+        ("CHUNK_THREE_MARKER_BETA", "CHUNK_THREE_MARKER_BETA".to_string()),
+    ];
+    let mut prev_frame: Option<Vec<String>> = None;
+    for (marker, chunk) in &chunks {
+        apply_agent_event(
+            &mut state,
+            &AgentEvent::MessageUpdate {
+                message: dummy_ast_msg.clone(),
+                assistant_message_event: AssistantMessageEvent::TextDelta {
+                    content_index: 0,
+                    delta: chunk.clone(),
+                    partial: dummy_ast_msg.clone(),
+                },
+            },
+        );
+        let frame = render_interactive_frame(&state, &editor, &session, 80, 40);
+        let plain = mehh_tui::strip_ansi(&frame.join("\n"));
+        assert!(plain.contains(marker), "frame missing marker {marker:?}:\n{plain}");
+        if let Some(prev) = prev_frame.take() {
+            assert_ne!(frame, prev, "live stream frame must not freeze when text_hash is None");
+        }
+        prev_frame = Some(frame);
+        let cache = state.transcript_cache.lock().unwrap();
+        assert!(
+            cache[0].as_ref().unwrap().text_hash.is_none(),
+            "busy streaming item must skip full text hashing"
+        );
+    }
+
+    // Toggling thinking_expanded mid-stream preserves text without freezing or dropping content.
+    state.thinking_expanded = true;
+    let expanded_frame = render_interactive_frame(&state, &editor, &session, 80, 40);
+    let expanded_plain = mehh_tui::strip_ansi(&expanded_frame.join("\n"));
+    assert!(expanded_plain.contains("reasoning step two"));
+    assert!(expanded_plain.contains("CHUNK_THREE_MARKER_BETA"));
+
+    // Turning off busy populates text_hash & item_hash cleanly.
+    apply_agent_event(&mut state, &AgentEvent::AgentEnd { messages: Vec::new() });
+    let _ = render_interactive_frame(&state, &editor, &session, 80, 24);
+    let cache = state.transcript_cache.lock().unwrap();
+    let entry = cache[0].as_ref().unwrap();
+    assert!(entry.text_hash.is_some());
+    assert!(entry.item_hash.is_some());
+}
+
+#[test]
+fn incremental_streaming_markdown_unclosed_osc_escape_bypasses_fast_path() {
+    let dir = crate::TempTestDir::new("osc_escape_fast_path");
+    let session = make_test_session_in(dir.path().to_path_buf());
+    let mut state = make_test_state();
+    let editor = Editor::new();
+    let dummy_ast_msg = mehh_ai::faux_assistant_message("");
+
+    let clean_prefix = format!("{}\n\n", "Clean paragraph text before escape. ".repeat(14));
+    apply_agent_event(
+        &mut state,
+        &AgentEvent::MessageStart {
+            message: Message::Assistant(dummy_ast_msg.clone()),
+        },
+    );
+    apply_agent_event(
+        &mut state,
+        &AgentEvent::MessageUpdate {
+            message: dummy_ast_msg.clone(),
+            assistant_message_event: AssistantMessageEvent::TextDelta {
+                content_index: 0,
+                delta: clean_prefix.clone(),
+                partial: dummy_ast_msg.clone(),
+            },
+        },
+    );
+    let _ = render_interactive_frame(&state, &editor, &session, 80, 24);
+
+    // Append an unclosed OSC escape, then close it in a subsequent delta.
+    apply_agent_event(
+        &mut state,
+        &AgentEvent::MessageUpdate {
+            message: dummy_ast_msg.clone(),
+            assistant_message_event: AssistantMessageEvent::TextDelta {
+                content_index: 0,
+                delta: "Visible \x1b]8;;https://evil.example".to_string(),
+                partial: dummy_ast_msg.clone(),
+            },
+        },
+    );
+    let _ = render_interactive_frame(&state, &editor, &session, 80, 24);
+
+    apply_agent_event(
+        &mut state,
+        &AgentEvent::MessageUpdate {
+            message: dummy_ast_msg.clone(),
+            assistant_message_event: AssistantMessageEvent::TextDelta {
+                content_index: 0,
+                delta: "\x07link\x1b]8;;\x07 end.".to_string(),
+                partial: dummy_ast_msg,
+            },
+        },
+    );
+    let _ = render_interactive_frame(&state, &editor, &session, 80, 24);
+
+    let full_raw = match &state.items[0] {
+        TranscriptItem::Assistant { text, .. } => text.clone(),
+        other => panic!("expected Assistant item, got {other:?}"),
+    };
+    let clean_full = mehh_tui::sanitize_terminal_text(&full_raw, true);
+    let expected = mehh_tui::render_markdown(&clean_full, &state.theme, 79);
+
+    let cache = state.transcript_cache.lock().unwrap();
+    let entry = cache[0].as_ref().unwrap();
+    let mut got = entry.text_prefix_lines.to_vec();
+    if entry.text_needs_sep {
+        got.push(String::new());
+    }
+    got.extend(entry.text_tail_lines.iter().cloned());
+    assert_eq!(got, expected);
+}
+
+#[test]
+fn compact_cwd_cache_tracks_cwd_changes_and_sanitizes() {
+    let dir1 = crate::TempTestDir::new("cwd_cache_one");
+    let dir2 = crate::TempTestDir::new("cwd_cache_two");
+    let mut session = make_test_session_in(dir1.path().to_path_buf());
+    let mut state = make_test_state();
+    state.push_item(TranscriptItem::User("hello".to_string()));
+    let editor = Editor::new();
+
+    let frame1 = render_interactive_frame(&state, &editor, &session, 80, 24);
+    let first_cached = state.cached_compact_cwd.lock().unwrap().clone().expect("cwd cached");
+    assert_eq!(first_cached.0, dir1.path());
+    assert_eq!(first_cached.1, 14);
+    assert_eq!(
+        first_cached.2,
+        mehh_tui::sanitize_terminal_text(&super::compact_path(&session.cwd, 14), false)
+    );
+    let header1_plain = mehh_tui::strip_ansi(&frame1[0]);
+    assert!(header1_plain.contains(&first_cached.2));
+
+    session.cwd = dir2.path().to_path_buf();
+    let frame2 = render_interactive_frame(&state, &editor, &session, 80, 24);
+    let second_cached = state.cached_compact_cwd.lock().unwrap().clone().expect("cwd updated");
+    assert_eq!(second_cached.0, dir2.path());
+    assert_eq!(
+        second_cached.2,
+        mehh_tui::sanitize_terminal_text(&super::compact_path(&session.cwd, 14), false)
+    );
+    let header2_plain = mehh_tui::strip_ansi(&frame2[0]);
+    assert!(header2_plain.contains(&second_cached.2));
+}

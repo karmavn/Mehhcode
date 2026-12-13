@@ -120,7 +120,7 @@ pub struct Selector {
 #[derive(Clone)]
 pub(super) struct StreamingMarkdownPrefix {
     pub(super) prefix_byte_len: usize,
-    pub(super) prefix_hash: [u8; 16],
+    pub(super) prefix_hasher: super::render::IncrementalHasher128,
     pub(super) prefix_lines: Arc<[String]>,
     pub(super) ends_with_html_block: bool,
     pub(super) width: usize,
@@ -138,10 +138,10 @@ pub(super) struct CachedTranscriptEntry {
     pub(super) theme_name_hash: u64,
     pub(super) theme_generation: u64,
     pub(super) item_rev: Option<u64>,
-    pub(super) item_hash: [u8; 16],
+    pub(super) item_hash: Option<[u8; 16]>,
     pub(super) thinking_hash: [u8; 16],
     pub(super) thinking_lines: Arc<[String]>,
-    pub(super) text_hash: [u8; 16],
+    pub(super) text_hash: Option<[u8; 16]>,
     pub(super) text_prefix_lines: Arc<[String]>,
     pub(super) text_needs_sep: bool,
     pub(super) text_tail_lines: Arc<[String]>,
@@ -441,6 +441,8 @@ pub struct InteractiveState {
     pub(in crate::interactive) cached_available_themes: Option<Vec<String>>,
     pub(crate) item_revisions: Vec<u64>,
     pub(in crate::interactive) next_item_revision: u64,
+    pub(in crate::interactive) streaming_append_only: Option<(usize, u64)>,
+    pub(super) cached_compact_cwd: Mutex<Option<(PathBuf, usize, String)>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -569,6 +571,8 @@ impl InteractiveState {
             cached_available_themes: None,
             item_revisions: Vec::new(),
             next_item_revision: 1,
+            streaming_append_only: None,
+            cached_compact_cwd: Mutex::new(None),
         }
     }
 
@@ -596,6 +600,7 @@ impl InteractiveState {
 
     pub(crate) fn pop_item(&mut self) -> Option<TranscriptItem> {
         let popped = self.items.pop()?;
+        self.streaming_append_only = None;
         if self.item_revisions.len() > self.items.len() {
             self.item_revisions.truncate(self.items.len());
         }
@@ -605,6 +610,7 @@ impl InteractiveState {
 
     pub(crate) fn truncate_items(&mut self, len: usize) {
         self.items.truncate(len);
+        self.streaming_append_only = None;
         if self.item_revisions.len() > len {
             self.item_revisions.truncate(len);
         }
@@ -614,12 +620,14 @@ impl InteractiveState {
     pub(crate) fn clear_items(&mut self) {
         self.items.clear();
         self.item_revisions.clear();
+        self.streaming_append_only = None;
         mehh_ai::lock_recover(&self.transcript_cache).clear();
     }
 
     pub(crate) fn replace_items(&mut self, items: Vec<TranscriptItem>) {
         self.items = items;
         self.item_revisions.clear();
+        self.streaming_append_only = None;
         self.sync_item_revisions_len();
         mehh_ai::lock_recover(&self.transcript_cache).clear();
     }
@@ -628,14 +636,31 @@ impl InteractiveState {
         if idx >= self.items.len() {
             return;
         }
+        self.streaming_append_only = None;
+        if let Some(Some(entry)) = mehh_ai::lock_recover(&self.transcript_cache).get_mut(idx) {
+            entry.streaming_md = None;
+        }
         self.sync_item_revisions_len();
         self.item_revisions[idx] = self.alloc_item_revision();
+    }
+
+    /// Bumps revision for strict `TextDelta` append-only updates while keeping
+    /// `streaming_md` intact and recording `(idx, rev)` provenance.
+    pub(crate) fn bump_item_revision_text_append(&mut self, idx: usize) {
+        if idx >= self.items.len() {
+            return;
+        }
+        self.sync_item_revisions_len();
+        let rev = self.alloc_item_revision();
+        self.item_revisions[idx] = rev;
+        self.streaming_append_only = Some((idx, rev));
     }
 
     pub(crate) fn bound_items_after_compaction(&mut self) {
         if self.items.len() <= MAX_POST_COMPACTION_ITEMS {
             return;
         }
+        self.streaming_append_only = None;
         let excess = self.items.len() - MAX_POST_COMPACTION_ITEMS;
         self.items.drain(..excess);
         if self.item_revisions.len() >= excess {
@@ -800,6 +825,7 @@ impl InteractiveState {
         self.pending_startup_prompt = None;
         self.approval_first_rendered_at = None;
         self.item_revisions.clear();
+        self.streaming_append_only = None;
         mehh_ai::lock_recover(&self.transcript_cache).clear();
         self.invalidate_context_tokens();
     }

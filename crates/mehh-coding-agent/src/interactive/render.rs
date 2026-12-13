@@ -677,6 +677,85 @@ impl FastHasher128 {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct IncrementalHasher128 {
+    h1: u64,
+    h2: u64,
+    rem: [u8; 8],
+    rem_len: u8,
+    total_len: u64,
+}
+
+impl IncrementalHasher128 {
+    pub(super) fn new() -> Self {
+        Self {
+            h1: 0x243f_6a88_85a3_08d3,
+            h2: 0x1319_8a2e_0370_7344,
+            rem: [0u8; 8],
+            rem_len: 0,
+            total_len: 0,
+        }
+    }
+
+    #[inline]
+    fn mix_chunk(h1: &mut u64, h2: &mut u64, v: u64) {
+        *h1 = FastHasher128::mix64(*h1 ^ v);
+        *h2 = FastHasher128::mix64(h2.rotate_left(17) ^ v.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+    }
+
+    #[inline]
+    pub(super) fn absorb(&mut self, mut data: &[u8]) {
+        if data.is_empty() {
+            return;
+        }
+        self.total_len = self.total_len.wrapping_add(data.len() as u64);
+        if self.rem_len > 0 {
+            let cur = self.rem_len as usize;
+            let need = 8 - cur;
+            if data.len() < need {
+                self.rem[cur..cur + data.len()].copy_from_slice(data);
+                self.rem_len += data.len() as u8;
+                return;
+            }
+            self.rem[cur..8].copy_from_slice(&data[..need]);
+            Self::mix_chunk(&mut self.h1, &mut self.h2, u64::from_le_bytes(self.rem));
+            self.rem = [0u8; 8];
+            self.rem_len = 0;
+            data = &data[need..];
+        }
+        let (chunks, tail) = data.as_chunks::<8>();
+        for chunk in chunks {
+            Self::mix_chunk(&mut self.h1, &mut self.h2, u64::from_le_bytes(*chunk));
+        }
+        if !tail.is_empty() {
+            self.rem[..tail.len()].copy_from_slice(tail);
+            self.rem_len = tail.len() as u8;
+        }
+    }
+
+    pub(super) fn finish(&self) -> [u8; 16] {
+        let mut h1 = self.h1;
+        let mut h2 = self.h2;
+        if self.rem_len > 0 {
+            let mut tail = [0u8; 8];
+            tail[..self.rem_len as usize].copy_from_slice(&self.rem[..self.rem_len as usize]);
+            let v = u64::from_le_bytes(tail);
+            h1 = FastHasher128::mix64(h1 ^ v ^ u64::from(self.rem_len));
+            h2 = FastHasher128::mix64(h2.rotate_left(13) ^ v);
+        }
+        h1 = FastHasher128::mix64(h1 ^ self.total_len);
+        h2 = FastHasher128::mix64(
+            h2.rotate_left(19) ^ self.total_len.wrapping_mul(0x9e37_79b9_7f4a_7c15),
+        );
+        let a = FastHasher128::mix64(h1 ^ h2.rotate_left(29));
+        let b = FastHasher128::mix64(h2 ^ a.rotate_left(31));
+        let mut out = [0u8; 16];
+        out[..8].copy_from_slice(&a.to_le_bytes());
+        out[8..].copy_from_slice(&b.to_le_bytes());
+        out
+    }
+}
+
 pub(super) fn hash_str_128(s: &str) -> [u8; 16] {
     let mut h = FastHasher128::new();
     h.write_str(s);
@@ -952,10 +1031,23 @@ fn is_commonmark_html_block_start(trimmed: &str) -> bool {
     false
 }
 
-#[cfg_attr(test, allow(dead_code))]
-pub(super) fn find_safe_markdown_split_with_html(src: &str) -> Option<(usize, bool)> {
-    if src.len() < 256 {
-        return None;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SplitScanResult {
+    Clean(Option<(usize, bool)>),
+    SawRefLinkDef,
+}
+
+/// Scans `src[start_byte..]` for top-level block split boundaries and reference link
+/// definitions, returning **absolute** byte offsets into `src` (`split_byte > start_byte`).
+///
+/// The `src.len() < 256` threshold bailout applies ONLY when `start_byte == 0`; for
+/// `start_byte > 0`, the tail is always scanned for `SawRefLinkDef` and new splits.
+pub(super) fn find_safe_markdown_split_from(src: &str, start_byte: usize) -> SplitScanResult {
+    if start_byte > src.len() || !src.is_char_boundary(start_byte) {
+        return SplitScanResult::Clean(None);
+    }
+    if start_byte == 0 && src.len() < 256 {
+        return SplitScanResult::Clean(None);
     }
 
     let mut fence: Option<(char, usize)> = None;
@@ -967,8 +1059,8 @@ pub(super) fn find_safe_markdown_split_with_html(src: &str) -> Option<(usize, bo
     let mut pending_blank: Option<(usize, bool)> = None;
     let mut last_safe: Option<(usize, bool)> = None;
 
-    let mut offset = 0usize;
-    for chunk in src.split('\n') {
+    let mut offset = start_byte;
+    for chunk in src[start_byte..].split('\n') {
         let len = chunk.len();
         let line_start = offset;
         offset += len + 1;
@@ -984,7 +1076,7 @@ pub(super) fn find_safe_markdown_split_with_html(src: &str) -> Option<(usize, bo
 
         if fence.is_some() || closing_fence {
             if let Some(blank) = pending_blank.take() {
-                if starts_fence {
+                if starts_fence && (start_byte == 0 || blank.0 > start_byte) {
                     last_safe = Some(blank);
                 }
             }
@@ -995,7 +1087,7 @@ pub(super) fn find_safe_markdown_split_with_html(src: &str) -> Option<(usize, bo
         }
 
         if t_start.starts_with('[') && line.contains("]:") {
-            return None;
+            return SplitScanResult::SawRefLinkDef;
         }
 
         if let Some(close_tag) = html_raw_close {
@@ -1032,7 +1124,7 @@ pub(super) fn find_safe_markdown_split_with_html(src: &str) -> Option<(usize, bo
                 && leading < 4
                 && (trimmed.starts_with('#')
                     || !is_unsafe_markdown_boundary_line(trimmed, leading));
-            if next_ok {
+            if next_ok && (start_byte == 0 || blank_start > start_byte) {
                 last_safe = Some((blank_start, blank_after_html));
             }
         }
@@ -1077,7 +1169,15 @@ pub(super) fn find_safe_markdown_split_with_html(src: &str) -> Option<(usize, bo
         prev_was_html = false;
     }
 
-    last_safe
+    SplitScanResult::Clean(last_safe)
+}
+
+#[cfg(test)]
+pub(super) fn find_safe_markdown_split_with_html(src: &str) -> Option<(usize, bool)> {
+    match find_safe_markdown_split_from(src, 0) {
+        SplitScanResult::Clean(split) => split,
+        SplitScanResult::SawRefLinkDef => None,
+    }
 }
 
 /// Finds the byte index (at the start of a trailing blank-line separator) of the last
@@ -1106,82 +1206,203 @@ fn md_blocks_need_blank_sep(
         && !tail_lines.first().is_some_and(|l| l.is_empty())
 }
 
+fn append_markdown_prefix_mid(
+    cached: &super::state::StreamingMarkdownPrefix,
+    mid: &str,
+    new_ends_with_html_block: bool,
+    theme: &Theme,
+    width: usize,
+) -> (Arc<[String]>, bool) {
+    if mid.trim().is_empty() {
+        return (Arc::clone(&cached.prefix_lines), cached.ends_with_html_block);
+    }
+    let mid_lines = mehh_tui::render_markdown(mid, theme, width);
+    let add_sep = md_blocks_need_blank_sep(
+        &cached.prefix_lines,
+        &mid_lines,
+        cached.ends_with_html_block,
+    );
+    let mut combined = Vec::with_capacity(
+        cached.prefix_lines.len() + mid_lines.len() + usize::from(add_sep),
+    );
+    combined.extend(cached.prefix_lines.iter().cloned());
+    if add_sep {
+        combined.push(String::new());
+    }
+    combined.extend(mid_lines);
+    (Arc::from(combined), new_ends_with_html_block)
+}
+
 pub(super) fn render_markdown_incremental_parts(
-    clean_text: &str,
+    clean_text: Cow<'_, str>,
     theme: &Theme,
     width: usize,
     prev: Option<&super::state::StreamingMarkdownPrefix>,
     theme_generation: u64,
+    trusted_append_only: bool,
 ) -> IncrementalMarkdownParts {
-    let Some((split_byte, ends_with_html_block)) = find_safe_markdown_split_with_html(clean_text)
+    let text: &str = clean_text.as_ref();
+    let is_borrowed_clean = matches!(clean_text, Cow::Borrowed(_));
+    let theme_name_hash = hash_theme_name(&theme.name);
+    let compatible_prev = prev.filter(|p| {
+        p.width == width
+            && p.theme_name_hash == theme_name_hash
+            && p.theme_generation == theme_generation
+    });
+
+    if trusted_append_only && is_borrowed_clean {
+        if let Some(cached) = compatible_prev {
+            if text.len() >= cached.prefix_byte_len
+                && text.is_char_boundary(cached.prefix_byte_len)
+                && !text[cached.prefix_byte_len..].trim().is_empty()
+            {
+                match find_safe_markdown_split_from(text, cached.prefix_byte_len) {
+                    SplitScanResult::SawRefLinkDef => {
+                        return (
+                            Arc::from([]),
+                            false,
+                            Arc::from(mehh_tui::render_markdown(text, theme, width)),
+                            None,
+                        );
+                    }
+                    SplitScanResult::Clean(None) => {
+                        let tail = text[cached.prefix_byte_len..].trim_start_matches(['\r', '\n']);
+                        let prefix_lines = Arc::clone(&cached.prefix_lines);
+                        let tail_lines: Arc<[String]> =
+                            Arc::from(mehh_tui::render_markdown(tail, theme, width));
+                        let needs_sep = md_blocks_need_blank_sep(
+                            &prefix_lines,
+                            &tail_lines,
+                            cached.ends_with_html_block,
+                        );
+                        let next_cache = super::state::StreamingMarkdownPrefix {
+                            prefix_byte_len: cached.prefix_byte_len,
+                            prefix_hasher: cached.prefix_hasher,
+                            prefix_lines: Arc::clone(&prefix_lines),
+                            ends_with_html_block: cached.ends_with_html_block,
+                            width,
+                            theme_name_hash,
+                            theme_generation,
+                        };
+                        return (prefix_lines, needs_sep, tail_lines, Some(next_cache));
+                    }
+                    SplitScanResult::Clean(Some((split_byte, new_ends_with_html_block))) => {
+                        let new_tail = text[split_byte..].trim_start_matches(['\r', '\n']);
+                        if new_tail.trim().is_empty() {
+                            return (
+                                Arc::from([]),
+                                false,
+                                Arc::from(mehh_tui::render_markdown(text, theme, width)),
+                                None,
+                            );
+                        }
+                        let mid = text[cached.prefix_byte_len..split_byte]
+                            .trim_start_matches(['\r', '\n']);
+                        let (prefix_lines, stored_ends_with_html) = append_markdown_prefix_mid(
+                            cached,
+                            mid,
+                            new_ends_with_html_block,
+                            theme,
+                            width,
+                        );
+                        let mut next_hasher = cached.prefix_hasher;
+                        next_hasher
+                            .absorb(&text.as_bytes()[cached.prefix_byte_len..split_byte]);
+                        let tail_lines: Arc<[String]> =
+                            Arc::from(mehh_tui::render_markdown(new_tail, theme, width));
+                        let needs_sep = md_blocks_need_blank_sep(
+                            &prefix_lines,
+                            &tail_lines,
+                            stored_ends_with_html,
+                        );
+                        let next_cache = super::state::StreamingMarkdownPrefix {
+                            prefix_byte_len: split_byte,
+                            prefix_hasher: next_hasher,
+                            prefix_lines: Arc::clone(&prefix_lines),
+                            ends_with_html_block: stored_ends_with_html,
+                            width,
+                            theme_name_hash,
+                            theme_generation,
+                        };
+                        return (prefix_lines, needs_sep, tail_lines, Some(next_cache));
+                    }
+                }
+            }
+        }
+    }
+
+    let SplitScanResult::Clean(Some((split_byte, ends_with_html_block))) =
+        find_safe_markdown_split_from(text, 0)
     else {
         return (
             Arc::from([]),
             false,
-            Arc::from(mehh_tui::render_markdown(clean_text, theme, width)),
+            Arc::from(mehh_tui::render_markdown(text, theme, width)),
             None,
         );
     };
-    let tail = clean_text[split_byte..].trim_start_matches(['\r', '\n']);
+    let tail = text[split_byte..].trim_start_matches(['\r', '\n']);
     if tail.trim().is_empty() {
         return (
             Arc::from([]),
             false,
-            Arc::from(mehh_tui::render_markdown(clean_text, theme, width)),
+            Arc::from(mehh_tui::render_markdown(text, theme, width)),
             None,
         );
     }
 
-    let prefix_src = &clean_text[..split_byte];
-    let prefix_hash = hash_str_128(prefix_src);
-    let theme_name_hash = hash_theme_name(&theme.name);
-
-    let prefix_lines: Arc<[String]> = if let Some(cached) = prev.filter(|p| {
-        p.width == width
-            && p.theme_name_hash == theme_name_hash
-            && p.theme_generation == theme_generation
-    }) {
-        if cached.prefix_byte_len == split_byte && cached.prefix_hash == prefix_hash {
-            Arc::clone(&cached.prefix_lines)
-        } else if cached.prefix_byte_len < split_byte
-            && clean_text.is_char_boundary(cached.prefix_byte_len)
-            && hash_str_128(&clean_text[..cached.prefix_byte_len]) == cached.prefix_hash
-        {
-            let mid = clean_text[cached.prefix_byte_len..split_byte].trim_start_matches(['\r', '\n']);
-            if mid.trim().is_empty() {
-                Arc::clone(&cached.prefix_lines)
+    let prefix_src = &text[..split_byte];
+    let mut prefix_hasher = IncrementalHasher128::new();
+    let (prefix_lines, stored_ends_with_html) = if let Some(cached) = compatible_prev {
+        if cached.prefix_byte_len == split_byte {
+            prefix_hasher.absorb(prefix_src.as_bytes());
+            if prefix_hasher.finish() == cached.prefix_hasher.finish() {
+                (Arc::clone(&cached.prefix_lines), cached.ends_with_html_block)
             } else {
-                let mid_lines = mehh_tui::render_markdown(mid, theme, width);
-                let add_sep = md_blocks_need_blank_sep(
-                    &cached.prefix_lines,
-                    &mid_lines,
-                    cached.ends_with_html_block,
-                );
-                let mut combined = Vec::with_capacity(
-                    cached.prefix_lines.len() + mid_lines.len() + usize::from(add_sep),
-                );
-                combined.extend(cached.prefix_lines.iter().cloned());
-                if add_sep {
-                    combined.push(String::new());
-                }
-                combined.extend(mid_lines);
-                Arc::from(combined)
+                (
+                    Arc::from(mehh_tui::render_markdown(prefix_src, theme, width)),
+                    ends_with_html_block,
+                )
+            }
+        } else if cached.prefix_byte_len < split_byte
+            && text.is_char_boundary(cached.prefix_byte_len)
+        {
+            prefix_hasher.absorb(&text.as_bytes()[..cached.prefix_byte_len]);
+            let prefix_matches = prefix_hasher.finish() == cached.prefix_hasher.finish();
+            prefix_hasher.absorb(&text.as_bytes()[cached.prefix_byte_len..split_byte]);
+            if prefix_matches {
+                let mid =
+                    text[cached.prefix_byte_len..split_byte].trim_start_matches(['\r', '\n']);
+                append_markdown_prefix_mid(cached, mid, ends_with_html_block, theme, width)
+            } else {
+                (
+                    Arc::from(mehh_tui::render_markdown(prefix_src, theme, width)),
+                    ends_with_html_block,
+                )
             }
         } else {
-            Arc::from(mehh_tui::render_markdown(prefix_src, theme, width))
+            prefix_hasher.absorb(prefix_src.as_bytes());
+            (
+                Arc::from(mehh_tui::render_markdown(prefix_src, theme, width)),
+                ends_with_html_block,
+            )
         }
     } else {
-        Arc::from(mehh_tui::render_markdown(prefix_src, theme, width))
+        prefix_hasher.absorb(prefix_src.as_bytes());
+        (
+            Arc::from(mehh_tui::render_markdown(prefix_src, theme, width)),
+            ends_with_html_block,
+        )
     };
 
     let tail_lines: Arc<[String]> = Arc::from(mehh_tui::render_markdown(tail, theme, width));
-    let needs_sep = md_blocks_need_blank_sep(&prefix_lines, &tail_lines, ends_with_html_block);
+    let needs_sep = md_blocks_need_blank_sep(&prefix_lines, &tail_lines, stored_ends_with_html);
 
     let next_cache = super::state::StreamingMarkdownPrefix {
         prefix_byte_len: split_byte,
-        prefix_hash,
+        prefix_hasher,
         prefix_lines: Arc::clone(&prefix_lines),
-        ends_with_html_block,
+        ends_with_html_block: stored_ends_with_html,
         width,
         theme_name_hash,
         theme_generation,
@@ -1190,15 +1411,10 @@ pub(super) fn render_markdown_incremental_parts(
 }
 
 #[cfg(test)]
-pub(super) fn render_markdown_incremental(
-    clean_text: &str,
-    theme: &Theme,
-    width: usize,
-    prev: Option<&super::state::StreamingMarkdownPrefix>,
-    theme_generation: u64,
+fn collect_incremental_markdown_lines(
+    parts: IncrementalMarkdownParts,
 ) -> (Vec<String>, Option<super::state::StreamingMarkdownPrefix>) {
-    let (prefix_lines, needs_sep, tail_lines, next_cache) =
-        render_markdown_incremental_parts(clean_text, theme, width, prev, theme_generation);
+    let (prefix_lines, needs_sep, tail_lines, next_cache) = parts;
     if prefix_lines.is_empty() && !needs_sep {
         return (tail_lines.to_vec(), next_cache);
     }
@@ -1211,6 +1427,43 @@ pub(super) fn render_markdown_incremental(
     }
     full.extend(tail_lines.iter().cloned());
     (full, next_cache)
+}
+
+#[cfg(test)]
+pub(super) fn render_markdown_incremental(
+    clean_text: &str,
+    theme: &Theme,
+    width: usize,
+    prev: Option<&super::state::StreamingMarkdownPrefix>,
+    theme_generation: u64,
+) -> (Vec<String>, Option<super::state::StreamingMarkdownPrefix>) {
+    collect_incremental_markdown_lines(render_markdown_incremental_parts(
+        Cow::Borrowed(clean_text),
+        theme,
+        width,
+        prev,
+        theme_generation,
+        false,
+    ))
+}
+
+#[cfg(test)]
+pub(super) fn render_markdown_incremental_streaming(
+    text: &str,
+    theme: &Theme,
+    width: usize,
+    prev: Option<&super::state::StreamingMarkdownPrefix>,
+    theme_generation: u64,
+) -> (Vec<String>, Option<super::state::StreamingMarkdownPrefix>) {
+    let clean_text = mehh_tui::sanitize_terminal_text_cow(text, true);
+    collect_incremental_markdown_lines(render_markdown_incremental_parts(
+        clean_text,
+        theme,
+        width,
+        prev,
+        theme_generation,
+        true,
+    ))
 }
 
 
@@ -1377,9 +1630,23 @@ pub fn render_interactive_frame(
             );
             right.push_plain(" ");
             right.push_clickable(&theme.accent, "[+ new]", ClickAction::NewSession);
-            let cwd_compact_raw = compact_path(&session.cwd, 14);
-            let cwd_compact =
-                mehh_tui::sanitize_terminal_text_cow(&cwd_compact_raw, false);
+            let cwd_compact = {
+                const CWD_MAX_LEN: usize = 14;
+                let mut guard = mehh_ai::lock_recover(&state.cached_compact_cwd);
+                match guard.as_ref() {
+                    Some((cached_cwd, cached_max_len, cached_text))
+                        if *cached_max_len == CWD_MAX_LEN && cached_cwd == &session.cwd =>
+                    {
+                        cached_text.clone()
+                    }
+                    _ => {
+                        let raw = compact_path(&session.cwd, CWD_MAX_LEN);
+                        let sanitized = mehh_tui::sanitize_terminal_text(&raw, false);
+                        *guard = Some((session.cwd.clone(), CWD_MAX_LEN, sanitized.clone()));
+                        sanitized
+                    }
+                }
+            };
             right.push_styled(
                 &theme.dim,
                 &format!(" · {cwd_compact}"),
@@ -2197,6 +2464,9 @@ pub fn render_interactive_frame(
                 }
             }
         }
+        let skip_text_hash = is_current_item
+            && item_rev.is_some()
+            && cache[item_idx].as_ref().is_none_or(|e| e.item_rev != item_rev);
         let (pre_thinking_hash, pre_text_hash, item_hash) = match item {
             TranscriptItem::Assistant { thinking, text } => {
                 let th = if thinking.is_empty() {
@@ -2204,14 +2474,17 @@ pub fn render_interactive_frame(
                 } else {
                     hash_str_128(thinking)
                 };
-                let tx = if text.is_empty() {
-                    [0u8; 16]
+                if text.is_empty() {
+                    let tx = [0u8; 16];
+                    (th, Some(tx), Some(hash_assistant_item_from_parts(&th, &tx)))
+                } else if skip_text_hash {
+                    (th, None, None)
                 } else {
-                    hash_str_128(text)
-                };
-                (th, tx, hash_assistant_item_from_parts(&th, &tx))
+                    let tx = hash_str_128(text);
+                    (th, Some(tx), Some(hash_assistant_item_from_parts(&th, &tx)))
+                }
             }
-            _ => ([0u8; 16], [0u8; 16], hash_transcript_item(item)),
+            _ => ([0u8; 16], None, Some(hash_transcript_item(item))),
         };
         if let Some(ref entry) = cache[item_idx] {
             if entry.width == transcript_width
@@ -2220,7 +2493,7 @@ pub fn render_interactive_frame(
                 && entry.thinking_elapsed == effective_elapsed_tenths
                 && entry.theme_name_hash == theme_name_hash
                 && entry.theme_generation == state.theme_generation
-                && entry.item_hash == item_hash
+                && matches!((entry.item_hash, item_hash), (Some(a), Some(b)) if a == b)
             {
                 total_transcript_lines += push_entry_segments(entry, &mut segments);
                 continue;
@@ -2228,7 +2501,7 @@ pub fn render_interactive_frame(
         }
         let mut thinking_hash = [0u8; 16];
         let mut thinking_lines: Arc<[String]> = Arc::from([]);
-        let mut text_hash = [0u8; 16];
+        let mut text_hash: Option<[u8; 16]> = None;
         let mut text_prefix_lines: Arc<[String]> = Arc::from([]);
         let mut text_needs_sep = false;
         let mut text_tail_lines: Arc<[String]> = Arc::from([]);
@@ -2275,7 +2548,10 @@ pub fn render_interactive_frame(
                         prev.width == transcript_width
                             && prev.theme_name_hash == theme_name_hash
                             && prev.theme_generation == state.theme_generation
-                            && prev.text_hash == text_hash
+                            && (matches!(
+                                (prev.text_hash, text_hash),
+                                (Some(a), Some(b)) if a == b
+                            ) || (prev.item_rev.is_some() && prev.item_rev == item_rev))
                     });
                     if reuse_text {
                         if let Some(prev) = prev_entry {
@@ -2286,12 +2562,16 @@ pub fn render_interactive_frame(
                         }
                     } else {
                         let clean_text = mehh_tui::sanitize_terminal_text_cow(text, true);
+                        let trusted_append_only = item_rev.is_some_and(|rev| {
+                            state.streaming_append_only == Some((item_idx, rev))
+                        });
                         let (pfx, sep, tail, md_cache) = render_markdown_incremental_parts(
-                            &clean_text,
+                            clean_text,
                             theme,
                             transcript_width,
                             prev_entry.and_then(|prev| prev.streaming_md.as_ref()),
                             state.theme_generation,
+                            trusted_append_only,
                         );
                         text_prefix_lines = pfx;
                         text_needs_sep = sep;
@@ -2573,7 +2853,13 @@ pub fn render_interactive_frame(
                 out.push_str(colored);
                 *line = out;
             } else {
-                let base = truncate_to_width(line, transcript_width, "...", true);
+                let base = mehh_tui::truncate_to_width_known(
+                    line,
+                    line_w,
+                    transcript_width,
+                    "...",
+                    true,
+                );
                 let mut out = String::with_capacity(base.len() + colored.len());
                 out.push_str(&base);
                 out.push_str(colored);

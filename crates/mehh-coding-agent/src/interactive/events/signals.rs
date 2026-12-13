@@ -158,7 +158,7 @@ pub fn apply_agent_event(state: &mut InteractiveState, event: &AgentEvent) {
                 if let Some(idx) = trailing_active_assistant_idx(&state.items) {
                     if let TranscriptItem::Assistant { text, .. } = &mut state.items[idx] {
                         text.push_str(delta);
-                        state.bump_item_revision(idx);
+                        state.bump_item_revision_text_append(idx);
                     }
                 } else {
                     state.push_item(TranscriptItem::Assistant {
