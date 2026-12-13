@@ -12658,7 +12658,15 @@ fn w0_3_untrusted_session_hides_auto_mode_from_settings_and_mode_autocomplete() 
 async fn ui_affordance_runtime_contract_slash_args_hotkeys_and_approvals() {
     // (a) Every command with argument autocomplete behaves differently with an arg vs no-arg.
     let dir = crate::TempTestDir::new("ui_affordance_contract");
-    let mut session = make_test_session_in(dir.path().to_path_buf());
+    let home = dir.path().join("home");
+    let ws = home.join("ws");
+    std::fs::create_dir_all(ws.join(".git")).unwrap();
+    let _env_lock = crate::ENV_MUTEX.lock().await;
+    let _home = crate::HomeGuard::enter(&home, &_env_lock);
+
+    let settings_file = home.join(".mehh").join("agent").join("settings.json");
+    let auth_file = home.join(".mehh").join("agent").join("auth.json");
+    let mut session = make_test_session_in(ws.clone());
     session
         .session_mut()
         .append_message(mehh_ai::Message::User(mehh_ai::UserMessage {
@@ -12667,6 +12675,8 @@ async fn ui_affordance_runtime_contract_slash_args_hotkeys_and_approvals() {
         }))
         .unwrap();
     let mut state = make_test_state();
+    state.settings_file = Some(settings_file.clone());
+    state.auth_file = Some(auth_file.clone());
 
     // Record a drifted edit transaction so `/undo` (blocked by drift) differs from `/undo --force` (reverts).
     let write_tool = session.tools().iter().find(|t| t.name() == "write").unwrap().clone();
@@ -12682,7 +12692,7 @@ async fn ui_affordance_runtime_contract_slash_args_hotkeys_and_approvals() {
         )
         .await
         .unwrap();
-    std::fs::write(dir.path().join("drift_contract.txt"), "external_drift").unwrap();
+    std::fs::write(ws.join("drift_contract.txt"), "external_drift").unwrap();
 
     for (cmd, sample_arg) in [
         ("/thinking", "off"),
@@ -12704,8 +12714,12 @@ async fn ui_affordance_runtime_contract_slash_args_hotkeys_and_approvals() {
         assert!(ac.is_some(), "expected slash_argument_candidates for {cmd}");
 
         let mut st_noarg = make_test_state();
+        st_noarg.settings_file = Some(settings_file.clone());
+        st_noarg.auth_file = Some(auth_file.clone());
         let out_noarg = super::commands::handle_slash_command(cmd, &mut session, &mut st_noarg, None, false).await;
         let mut st_arg = make_test_state();
+        st_arg.settings_file = Some(settings_file.clone());
+        st_arg.auth_file = Some(auth_file.clone());
         let out_arg = super::commands::handle_slash_command(&format!("{cmd} {sample_arg}"), &mut session, &mut st_arg, None, false).await;
         assert!(
             out_noarg != out_arg
@@ -12717,6 +12731,12 @@ async fn ui_affordance_runtime_contract_slash_args_hotkeys_and_approvals() {
             "command {cmd} ignored argument '{sample_arg}'"
         );
     }
+
+    assert!(settings_file.is_file(), "settings writes must target isolated temp HOME");
+    assert_eq!(
+        SettingsManager::load_file(&settings_file).unwrap().theme.as_deref(),
+        Some("light")
+    );
 
     // (b) ToolApprovalRequest shows `always_allow` iff `build_scoped_approval_rule` succeeds.
     let mut cases: Vec<(&str, serde_json::Map<String, serde_json::Value>)> = Vec::new();
@@ -12742,6 +12762,8 @@ async fn ui_affordance_runtime_contract_slash_args_hotkeys_and_approvals() {
     }
     for (tool_name, args) in cases {
         let mut st = make_test_state();
+        st.settings_file = Some(settings_file.clone());
+        st.auth_file = Some(auth_file.clone());
         let (tx, _rx) = tokio::sync::oneshot::channel();
         super::events::apply_agent_signal(
             super::events::AgentSignal::ToolApprovalRequest(Box::new(PendingApproval {
