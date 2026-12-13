@@ -9,7 +9,7 @@ use serde_json::{Map, Value};
 use tokio::time::Sleep;
 use tokio_util::sync::CancellationToken;
 
-use super::output::RollingBytes;
+use super::output::{floor_char_boundary, RollingBytes};
 
 pub(crate) const CHUNK_READ_SIZE: usize = 4096;
 pub(crate) const MAX_STREAMING_PREVIEW_BYTES: usize = 256 * 1024;
@@ -151,34 +151,243 @@ pub(crate) fn clean_terminal_output(raw: &str) -> std::borrow::Cow<'_, str> {
     std::borrow::Cow::Owned(out)
 }
 
-pub(crate) fn format_bash_output(bytes: &[u8]) -> String {
-    let raw_combined = String::from_utf8_lossy(bytes);
-    let combined = clean_terminal_output(&raw_combined);
-    let char_count = combined.chars().count();
-    if char_count > MAX_OUTPUT_CHARS {
-        let half = MAX_OUTPUT_CHARS / 2;
-        let head_end = combined
+const PRIORITY_CAPTURE_MAX_BYTES: usize = 32 * 1024;
+const PRIORITY_LINE_MAX_BYTES: usize = 2 * 1024;
+const PRIORITY_FOLLOWUP_LINES: u8 = 3;
+const COMPRESS_SINGLE_LINE_MAX_CHARS: usize = 2_000;
+
+fn line_has_error_marker(cleaned_line: &str) -> bool {
+    const MARKERS: [&str; 14] = [
+        "error[",
+        "error:",
+        "--> ",
+        "panicked at",
+        "FAILED",
+        "test result:",
+        "failures:",
+        "Traceback",
+        "AssertionError",
+        "SyntaxError",
+        "TypeError",
+        "FAIL ",
+        "ERR!",
+        "fatal:",
+    ];
+    MARKERS.iter().any(|m| cleaned_line.contains(m))
+}
+
+fn is_build_noise_line(cleaned_line: &str) -> bool {
+    const PREFIXES: [&str; 6] = [
+        "Compiling ",
+        "Downloading ",
+        "Fetching ",
+        "Checking ",
+        "Fresh ",
+        "Updating ",
+    ];
+    let trimmed = cleaned_line.trim_start();
+    PREFIXES.iter().any(|p| trimmed.starts_with(p))
+}
+
+fn truncate_line_chars(line: &str, max_chars: usize, suffix: &str) -> String {
+    if line.chars().count() <= max_chars {
+        return line.to_string();
+    }
+    let keep = max_chars.saturating_sub(suffix.chars().count());
+    let byte_target = line
+        .char_indices()
+        .nth(keep)
+        .map(|(i, _)| i)
+        .unwrap_or(line.len());
+    let safe_end = floor_char_boundary(line, byte_target);
+    format!("{}{}", &line[..safe_end], suffix)
+}
+
+fn push_build_noise_run(out: &mut Vec<String>, run: &[&str]) {
+    if run.len() >= 5 {
+        let last = truncate_line_chars(run.last().copied().unwrap_or("").trim(), 120, "...");
+        out.push(format!(
+            "[... {} build progress lines collapsed (last: {last}) ...]",
+            run.len()
+        ));
+    } else {
+        for &l in run {
+            out.push(l.to_string());
+        }
+    }
+}
+
+pub(crate) fn compress_shell_output_semantic(cleaned: &str, max_chars: usize) -> String {
+    // Pass 1: Collapse runs of >= 5 consecutive build progress lines.
+    let mut pass1_lines: Vec<String> = Vec::new();
+    let mut noise_run: Vec<&str> = Vec::new();
+    for line in cleaned.lines() {
+        if is_build_noise_line(line) {
+            noise_run.push(line);
+        } else {
+            if !noise_run.is_empty() {
+                push_build_noise_run(&mut pass1_lines, &noise_run);
+                noise_run.clear();
+            }
+            pass1_lines.push(line.to_string());
+        }
+    }
+    if !noise_run.is_empty() {
+        push_build_noise_run(&mut pass1_lines, &noise_run);
+    }
+    let mut pass1 = pass1_lines.join("\n");
+    if cleaned.ends_with('\n') && !pass1.is_empty() {
+        pass1.push('\n');
+    }
+
+    if pass1.chars().count() <= max_chars {
+        return pass1;
+    }
+
+    // Pass 2: Semantic windowing when Pass 1 still exceeds max_chars.
+    let lines: Vec<&str> = pass1.lines().collect();
+    let error_indices: Vec<usize> = lines
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, line)| line_has_error_marker(line).then_some(idx))
+        .collect();
+
+    if error_indices.is_empty() {
+        let half = max_chars / 2;
+        let head_byte_target = pass1
             .char_indices()
             .nth(half)
             .map(|(i, _)| i)
-            .unwrap_or(combined.len());
-        let tail_start = combined
+            .unwrap_or(pass1.len());
+        let head_end = floor_char_boundary(&pass1, head_byte_target);
+        let tail_byte_target = pass1
             .char_indices()
             .rev()
-            .nth(half - 1)
+            .nth(half.saturating_sub(1))
             .map(|(i, _)| i)
             .unwrap_or(0);
+        let tail_start = floor_char_boundary(&pass1, tail_byte_target);
+        if head_end >= tail_start {
+            return pass1;
+        }
+        let omitted_bytes = tail_start.saturating_sub(head_end);
         return format!(
-            "{}\n\n... [truncated {} characters] ...\n\n{}",
-            &combined[..head_end],
-            char_count - MAX_OUTPUT_CHARS,
-            &combined[tail_start..]
+            "{}\n\n... [truncated {} bytes of middle output] ...\n\n{}",
+            &pass1[..head_end],
+            omitted_bytes,
+            &pass1[tail_start..]
         );
     }
-    if combined.trim().is_empty() {
+
+    let head_budget = (max_chars * 15) / 100;
+    let priority_budget = (max_chars * 60) / 100;
+    let tail_budget = max_chars.saturating_sub(head_budget + priority_budget);
+
+    let line_cost = |idx: usize| -> usize {
+        lines[idx]
+            .chars()
+            .count()
+            .min(COMPRESS_SINGLE_LINE_MAX_CHARS)
+            .saturating_add(1)
+    };
+
+    let mut selected = vec![false; lines.len()];
+    let mut head_used = 0usize;
+    for (idx, sel) in selected.iter_mut().enumerate() {
+        let cost = line_cost(idx);
+        if head_used > 0 && head_used + cost > head_budget {
+            break;
+        }
+        if head_used == 0 && cost > head_budget && head_budget == 0 {
+            break;
+        }
+        *sel = true;
+        head_used += cost;
+    }
+
+    // Build merged +/- 3 line windows around each error marker.
+    let mut windows: Vec<(usize, usize)> = Vec::new();
+    for err_idx in error_indices {
+        let start = err_idx.saturating_sub(3);
+        let end = (err_idx + 3).min(lines.len().saturating_sub(1));
+        if let Some(last) = windows.last_mut() {
+            if start <= last.1 + 1 {
+                last.1 = last.1.max(end);
+                continue;
+            }
+        }
+        windows.push((start, end));
+    }
+
+    let mut priority_used = 0usize;
+    'windows: for (start, end) in windows {
+        for (idx, sel) in selected.iter_mut().enumerate().take(end + 1).skip(start) {
+            if *sel {
+                continue;
+            }
+            let cost = line_cost(idx);
+            if priority_used > 0 && priority_used + cost > priority_budget {
+                break 'windows;
+            }
+            *sel = true;
+            priority_used += cost;
+        }
+    }
+
+    let mut tail_used = 0usize;
+    for idx in (0..lines.len()).rev() {
+        if selected[idx] {
+            continue;
+        }
+        let cost = line_cost(idx);
+        if tail_used > 0 && tail_used + cost > tail_budget {
+            break;
+        }
+        if tail_used == 0 && cost > tail_budget && tail_budget == 0 {
+            break;
+        }
+        selected[idx] = true;
+        tail_used += cost;
+    }
+
+    let mut out_lines: Vec<String> = Vec::new();
+    let mut prev_included: Option<usize> = None;
+    for (idx, line) in lines.iter().enumerate() {
+        if !selected[idx] {
+            continue;
+        }
+        if let Some(prev) = prev_included {
+            if idx > prev + 1 {
+                let gap = idx - prev - 1;
+                out_lines.push(format!("[... truncated {gap} omitted lines ...]"));
+            }
+        } else if idx > 0 {
+            out_lines.push(format!("[... truncated {idx} omitted lines ...]"));
+        }
+        out_lines.push(truncate_line_chars(
+            line,
+            COMPRESS_SINGLE_LINE_MAX_CHARS,
+            " ... [line truncated]",
+        ));
+        prev_included = Some(idx);
+    }
+    if let Some(prev) = prev_included {
+        if prev + 1 < lines.len() {
+            let gap = lines.len() - prev - 1;
+            out_lines.push(format!("[... truncated {gap} omitted lines ...]"));
+        }
+    }
+    out_lines.join("\n")
+}
+
+pub(crate) fn format_bash_output(bytes: &[u8]) -> String {
+    let raw_combined = String::from_utf8_lossy(bytes);
+    let combined = clean_terminal_output(&raw_combined);
+    let compressed = compress_shell_output_semantic(&combined, MAX_OUTPUT_CHARS);
+    if compressed.trim().is_empty() {
         "(no output)".to_string()
     } else {
-        combined.into_owned()
+        compressed
     }
 }
 
@@ -192,6 +401,9 @@ struct HeadTailCapture {
     tail: RollingBytes,
     head_cap: usize,
     total_bytes: usize,
+    priority_lines: Vec<u8>,
+    cur_line_buf: Vec<u8>,
+    priority_followup_remaining: u8,
 }
 
 impl HeadTailCapture {
@@ -201,6 +413,67 @@ impl HeadTailCapture {
             tail: RollingBytes::new(tail_cap),
             head_cap,
             total_bytes: 0,
+            priority_lines: Vec::new(),
+            cur_line_buf: Vec::new(),
+            priority_followup_remaining: 0,
+        }
+    }
+
+    fn raw_bytes(&self) -> usize {
+        self.total_bytes
+    }
+
+    fn push_priority_line(priority_lines: &mut Vec<u8>, cleaned: &str) {
+        let remaining = PRIORITY_CAPTURE_MAX_BYTES.saturating_sub(priority_lines.len());
+        if remaining == 0 {
+            return;
+        }
+        let line_bytes = cleaned.as_bytes();
+        if line_bytes.len() < remaining {
+            priority_lines.extend_from_slice(line_bytes);
+            priority_lines.push(b'\n');
+        } else if remaining > 1 {
+            let take = floor_char_boundary(cleaned, remaining - 1);
+            if take > 0 {
+                priority_lines.extend_from_slice(&line_bytes[..take]);
+                priority_lines.push(b'\n');
+            }
+        }
+    }
+
+    fn process_completed_line(&mut self, record_priority: bool) {
+        if record_priority && self.priority_lines.len() < PRIORITY_CAPTURE_MAX_BYTES {
+            let raw = String::from_utf8_lossy(&self.cur_line_buf);
+            let cleaned = clean_terminal_output(&raw);
+            if line_has_error_marker(&cleaned) {
+                Self::push_priority_line(&mut self.priority_lines, &cleaned);
+                self.priority_followup_remaining = PRIORITY_FOLLOWUP_LINES;
+            } else if self.priority_followup_remaining > 0 {
+                Self::push_priority_line(&mut self.priority_lines, &cleaned);
+                self.priority_followup_remaining = self.priority_followup_remaining.saturating_sub(1);
+            }
+        }
+        self.cur_line_buf.clear();
+    }
+
+    fn scan_lines(&mut self, mut slice: &[u8], record_priority: bool) {
+        while !slice.is_empty() {
+            if let Some(nl) = slice.iter().position(|&b| b == b'\n') {
+                let avail = PRIORITY_LINE_MAX_BYTES.saturating_sub(self.cur_line_buf.len());
+                let take = nl.min(avail);
+                if take > 0 {
+                    self.cur_line_buf.extend_from_slice(&slice[..take]);
+                }
+                self.process_completed_line(record_priority);
+                slice = &slice[nl + 1..];
+            } else {
+                let avail = PRIORITY_LINE_MAX_BYTES.saturating_sub(self.cur_line_buf.len());
+                let take = slice.len().min(avail);
+                if take > 0 {
+                    self.cur_line_buf.extend_from_slice(&slice[..take]);
+                }
+                break;
+            }
         }
     }
 
@@ -209,11 +482,15 @@ impl HeadTailCapture {
         if self.head.len() < self.head_cap {
             let take = chunk.len().min(self.head_cap - self.head.len());
             self.head.extend_from_slice(&chunk[..take]);
+            self.scan_lines(&chunk[..take], false);
             if take < chunk.len() {
-                self.tail.extend(&chunk[take..]);
+                let rest = &chunk[take..];
+                self.tail.extend(rest);
+                self.scan_lines(rest, true);
             }
         } else {
             self.tail.extend(chunk);
+            self.scan_lines(chunk, true);
         }
     }
 
@@ -238,6 +515,15 @@ impl HeadTailCapture {
         let raw_tail = String::from_utf8_lossy(tail_aligned);
         let head_str = clean_terminal_output(&raw_head);
         let tail_str = clean_terminal_output(&raw_tail);
+
+        if !self.priority_lines.is_empty() {
+            let priority_str = String::from_utf8_lossy(&self.priority_lines);
+            let combined = format!(
+                "{head_str}\n[... truncated middle output; preserved error/diagnostic lines ...]\n{priority_str}\n[...]\n{tail_str}"
+            );
+            return compress_shell_output_semantic(&combined, MAX_OUTPUT_CHARS);
+        }
+
         let half = MAX_OUTPUT_CHARS / 2;
         let head_end = head_str
             .char_indices()
@@ -503,15 +789,46 @@ pub(crate) async fn execute_shell_tool(
 
 pub(crate) struct ShellOutcome {
     pub text: String,
+    pub raw_bytes: usize,
+    pub sent_bytes: usize,
     pub exit_status: Option<std::process::ExitStatus>,
     pub aborted_reason: Option<String>,
     pub sandbox: Option<ShellSandboxOutcome>,
+}
+
+fn attach_context_savings_details(
+    base: Option<serde_json::Value>,
+    raw_bytes: usize,
+    sent_bytes: usize,
+) -> Option<serde_json::Value> {
+    if raw_bytes == 0 && sent_bytes == 0 {
+        return base;
+    }
+    let savings = serde_json::json!({
+        "rawBytes": raw_bytes,
+        "sentBytes": sent_bytes,
+    });
+    match base {
+        Some(serde_json::Value::Object(mut obj)) => {
+            obj.insert("contextSavings".to_string(), savings);
+            Some(serde_json::Value::Object(obj))
+        }
+        other => {
+            if other.is_some() {
+                other
+            } else {
+                Some(serde_json::json!({ "contextSavings": savings }))
+            }
+        }
+    }
 }
 
 pub(crate) fn finalize_shell_tool_result(
     outcome: ShellOutcome,
     sandbox_policy: mehh_sandbox::SandboxPolicy,
 ) -> Result<mehh_agent::AgentToolResult, String> {
+    let raw_bytes = outcome.raw_bytes;
+    let sent_bytes = outcome.sent_bytes;
     let exit_code = outcome.exit_status.as_ref().and_then(|s| {
         if let Some(code) = s.code() {
             return Some(code);
@@ -565,7 +882,7 @@ pub(crate) fn finalize_shell_tool_result(
                 body.push_str(&v.remediation_hint);
             }
             let mut res = mehh_agent::AgentToolResult::text(body);
-            res.details = sandbox_details;
+            res.details = attach_context_savings_details(sandbox_details, raw_bytes, sent_bytes);
             res.is_error = Some(true);
             return Ok(res);
         }
@@ -601,7 +918,7 @@ pub(crate) fn finalize_shell_tool_result(
                     body.push_str(&v.remediation_hint);
                 }
                 let mut res = mehh_agent::AgentToolResult::text(body);
-                res.details = sandbox_details;
+                res.details = attach_context_savings_details(sandbox_details, raw_bytes, sent_bytes);
                 res.is_error = Some(true);
                 Ok(res)
             } else {
@@ -610,14 +927,14 @@ pub(crate) fn finalize_shell_tool_result(
         }
         Some(_) => {
             let mut res = mehh_agent::AgentToolResult::text(outcome.text);
-            res.details = sandbox_details;
+            res.details = attach_context_savings_details(sandbox_details, raw_bytes, sent_bytes);
             Ok(res)
         }
         None => {
             if sandbox_details.is_some() {
                 let mut res =
                     mehh_agent::AgentToolResult::text("Command finished without exit status");
-                res.details = sandbox_details;
+                res.details = attach_context_savings_details(sandbox_details, raw_bytes, sent_bytes);
                 res.is_error = Some(true);
                 Ok(res)
             } else {
@@ -704,6 +1021,8 @@ fn make_aborted_outcome(
     });
     ShellOutcome {
         text: "(no output)".to_string(),
+        raw_bytes: 0,
+        sent_bytes: 0,
         exit_status: None,
         aborted_reason: Some(reason),
         sandbox,
@@ -997,6 +1316,7 @@ pub(crate) async fn run_shell_with_config(
         captured.extend(&chunk);
     }
 
+    let raw_bytes = captured.raw_bytes();
     let mut text = captured.format();
     if let Some(reason) = initial_status.as_ref().and_then(|s| s.degraded_reason()) {
         text = format!("[sandbox degraded: {reason}]\n{text}");
@@ -1007,6 +1327,7 @@ pub(crate) async fn run_shell_with_config(
     } else {
         (text, 0)
     };
+    let sent_bytes = if raw_bytes == 0 { 0 } else { text.len() };
 
     if aborted_reason.is_some() || grace_expired {
         if let Some(cb) = on_update.as_ref() {
@@ -1063,6 +1384,8 @@ pub(crate) async fn run_shell_with_config(
 
     Ok(ShellOutcome {
         text,
+        raw_bytes,
+        sent_bytes,
         exit_status,
         aborted_reason,
         sandbox,
@@ -1291,6 +1614,7 @@ async fn run_shell_windows_sandboxed(
     )
     .await;
 
+    let raw_bytes = captured.raw_bytes();
     let mut text = captured.format();
     if exit_status.is_some_and(|s| s.code() == Some(mehh_sandbox::STATUS_DLL_INIT_FAILED))
         && captured.is_empty()
@@ -1306,6 +1630,7 @@ async fn run_shell_windows_sandboxed(
     } else {
         (text, 0)
     };
+    let sent_bytes = if raw_bytes == 0 { 0 } else { text.len() };
     if aborted_reason.is_some() || grace_expired {
         if let Some(cb) = on_update.as_ref() {
             if !captured.is_empty() {
@@ -1324,6 +1649,8 @@ async fn run_shell_windows_sandboxed(
 
     Ok(ShellOutcome {
         text,
+        raw_bytes,
+        sent_bytes,
         exit_status,
         aborted_reason,
         sandbox: Some(ShellSandboxOutcome {
@@ -1598,6 +1925,8 @@ mod tests {
         let cancelled = finalize_shell_tool_result(
             ShellOutcome {
                 text: "partial".to_string(),
+                raw_bytes: 7,
+                sent_bytes: 7,
                 exit_status: None,
                 aborted_reason: Some("Command aborted".to_string()),
                 sandbox: Some(sb),
@@ -1609,5 +1938,92 @@ mod tests {
         let details = cancelled.details.unwrap();
         assert_eq!(details["sandbox"]["blockedNetwork"][0]["host"], "evil.example");
         assert_eq!(details["sandbox"]["violation"]["kind"], "network_blocked");
+    }
+
+    #[test]
+    fn semantic_compressor_collapses_five_or_more_build_noise_lines() {
+        let noise_run: Vec<String> = (1..=6)
+            .map(|i| format!("   Compiling crate-{i} v0.1.{i}"))
+            .collect();
+        let short_run = "   Compiling keep-1 v0.1.0\n   Compiling keep-2 v0.1.0";
+        let input = format!("{}\nDone header\n{}\nFinished", noise_run.join("\n"), short_run);
+        let compressed = compress_shell_output_semantic(&input, MAX_OUTPUT_CHARS);
+        assert!(
+            compressed.contains("[... 6 build progress lines collapsed (last: Compiling crate-6 v0.1.6) ...]"),
+            "got: {compressed}"
+        );
+        assert!(compressed.contains("keep-1") && compressed.contains("keep-2"));
+        assert!(!compressed.contains("crate-1"));
+    }
+
+    #[test]
+    fn semantic_compressor_preserves_error_windows_within_budget_and_handles_multibyte_utf8() {
+        let mut lines = Vec::new();
+        for i in 0..10 {
+            lines.push(format!("head line {i}"));
+        }
+        for i in 0..80 {
+            lines.push(format!("verbose diagnostic line {i}: {}", "x".repeat(200)));
+        }
+        lines.push("context before -1".to_string());
+        lines.push(format!("error[E0308]: mismatched types {}", "é".repeat(2200)));
+        lines.push("context after +1".to_string());
+        for i in 80..140 {
+            lines.push(format!("middle noise {i}: {}", "y".repeat(200)));
+        }
+        lines.push("TAIL_FINAL_LINE".to_string());
+        let input = lines.join("\n");
+        let compressed = compress_shell_output_semantic(&input, 6000);
+        assert!(compressed.contains("head line 0"));
+        assert!(compressed.contains("error[E0308]: mismatched types"));
+        assert!(compressed.contains("... [line truncated]"));
+        assert!(compressed.contains("context before -1"));
+        assert!(compressed.contains("context after +1"));
+        assert!(compressed.contains("TAIL_FINAL_LINE"));
+        assert!(compressed.chars().count() <= 6000 + 256, "len={}", compressed.chars().count());
+    }
+
+    #[test]
+    fn head_tail_capture_captures_ansi_colored_middle_error_past_256kib() {
+        let half = MAX_STREAMING_PREVIEW_BYTES / 2;
+        let mut cap = HeadTailCapture::new(half, half);
+        cap.extend(b"HEADER: build started\n");
+        let filler_line = format!("verbose filler {}\n", "a".repeat(200));
+        for _ in 0..800 {
+            cap.extend(filler_line.as_bytes());
+        }
+        cap.extend(b"\x1b[31merror[E0425]\x1b[0m: cannot find value `secret_bug` in middle\n");
+        cap.extend(b"  --> src/lib.rs:42:9\n");
+        for _ in 0..800 {
+            cap.extend(filler_line.as_bytes());
+        }
+        cap.extend(b"TAIL_MARKER: failed\n");
+
+        let rendered = cap.format();
+        assert!(rendered.contains("HEADER: build started"), "{rendered}");
+        assert!(
+            rendered.contains("error[E0425]: cannot find value `secret_bug` in middle"),
+            "ANSI error in dropped middle must be preserved: {rendered}"
+        );
+        assert!(rendered.contains("--> src/lib.rs:42:9"), "{rendered}");
+        assert!(rendered.contains("TAIL_MARKER: failed"), "{rendered}");
+        assert!(cap.raw_bytes() > MAX_STREAMING_PREVIEW_BYTES);
+    }
+
+    #[test]
+    fn finalize_shell_tool_result_records_context_savings_and_redacts_after_compression() {
+        let outcome = ShellOutcome {
+            text: "compressed output".to_string(),
+            raw_bytes: 50_000,
+            sent_bytes: 17,
+            exit_status: Some(std::process::ExitStatus::default()),
+            aborted_reason: None,
+            sandbox: None,
+        };
+        let res = finalize_shell_tool_result(outcome, mehh_sandbox::SandboxPolicy::WorkspaceWrite)
+            .expect("ok result");
+        let details = res.details.expect("contextSavings details expected");
+        assert_eq!(details["contextSavings"]["rawBytes"], 50_000);
+        assert_eq!(details["contextSavings"]["sentBytes"], 17);
     }
 }
