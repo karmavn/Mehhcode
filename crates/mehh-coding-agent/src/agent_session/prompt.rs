@@ -213,6 +213,51 @@ fn append_text_to_tool_result(tr: &mut mehh_ai::ToolResultMessage, block: &str) 
     }
 }
 
+/// Replaces a trailing system-generated `<working_checklist>` block on `tr` in-place
+/// (preserving active TODOs via `combined_block` and leaving literal user-pasted tags
+/// untouched), or appends `file_block` when none exists. Returns `true` if `tr` changed.
+fn replace_or_append_moim_in_tool_result(
+    tr: &mut mehh_ai::ToolResultMessage,
+    file_block: &str,
+    combined_block: Option<&str>,
+) -> bool {
+    let target = tr
+        .content
+        .iter()
+        .enumerate()
+        .rev()
+        .find_map(|(idx, b)| match b {
+            mehh_ai::ToolResultContentBlock::Text(t) => {
+                let spans = trailing_generated_moim_spans(&t.text);
+                if !spans.is_empty() {
+                    Some(Some((idx, spans)))
+                } else if !t.text.trim().is_empty() {
+                    Some(None)
+                } else {
+                    None
+                }
+            }
+            mehh_ai::ToolResultContentBlock::Image(_) => Some(None),
+        })
+        .flatten();
+
+    if let Some((idx, spans)) = target {
+        let replacement = combined_block.unwrap_or(file_block);
+        if let (Some(&(first_start, _)), Some(&(_, last_end))) = (spans.first(), spans.last()) {
+            if let Some(mehh_ai::ToolResultContentBlock::Text(t)) = tr.content.get_mut(idx) {
+                if spans.len() == 1 && &t.text[first_start..last_end] == replacement {
+                    return false;
+                }
+                t.text.replace_range(first_start..last_end, replacement);
+                return true;
+            }
+        }
+    }
+
+    append_text_to_tool_result(tr, file_block);
+    true
+}
+
 fn is_non_empty_user_content(content: &UserContent) -> bool {
     match content {
         UserContent::Text(t) => !t.is_empty(),
@@ -303,7 +348,10 @@ impl AgentSession {
         let mut initial_moim_file_hash = None;
         let mut initial_injected_block: Option<String> = None;
         if has_input {
-            let moim_raw = self.trusted.then(|| read_bounded_moim(&self.cwd)).flatten();
+            let moim_raw = self
+                .trusted
+                .then(|| mehh_ai::lock_recover(&self.moim_file_cache).read_cached(&self.cwd))
+                .flatten();
             if let Ok(guard) = self.todo_state.try_read() {
                 let (current_block, moim_file_opt) =
                     guard.format_blocks_from_moim(moim_raw.as_deref());
@@ -445,7 +493,7 @@ impl AgentSession {
         let session_cwd_moim = self.cwd.clone();
         let session_trusted = self.trusted;
         let last_moim_file_hash = Arc::new(std::sync::Mutex::new(initial_moim_file_hash));
-        let moim_file_cache = Arc::new(std::sync::Mutex::new(crate::todo::MoimFileCache::new()));
+        let moim_file_cache = Arc::clone(&self.moim_file_cache);
         let checked_post_compaction = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let tracked_user_tail = Arc::new(std::sync::Mutex::new(initial_tracked_tail));
 
@@ -505,8 +553,13 @@ impl AgentSession {
                                     if let Some(Message::ToolResult(mut tr)) =
                                         ctx.messages.last().cloned()
                                     {
-                                        append_text_to_tool_result(&mut tr, file_block);
-                                        tail_replacement = Some(Message::ToolResult(tr));
+                                        if replace_or_append_moim_in_tool_result(
+                                            &mut tr,
+                                            file_block,
+                                            block_opt.as_deref(),
+                                        ) {
+                                            tail_replacement = Some(Message::ToolResult(tr));
+                                        }
                                     }
                                 }
                             } else {
@@ -587,17 +640,10 @@ impl AgentSession {
                                 *mehh_ai::lock_recover(&last_moim_file_hash) =
                                     moim_file_opt.as_ref().map(|(_, h)| *h);
                                 let messages = Arc::make_mut(&mut ctx.messages);
-                                let insert_idx = messages
-                                    .iter()
-                                    .position(|m| !matches!(m, Message::System(_)))
-                                    .unwrap_or(messages.len());
-                                messages.insert(
-                                    insert_idx,
-                                    Message::User(UserMessage {
-                                        content: UserContent::Text(block.clone()),
-                                        timestamp: now_ms(),
-                                    }),
-                                );
+                                messages.push(Message::User(UserMessage {
+                                    content: UserContent::Text(block.clone()),
+                                    timestamp: now_ms(),
+                                }));
                                 changed = true;
                             }
                         }

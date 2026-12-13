@@ -1392,7 +1392,7 @@ async fn reload_preserves_session_rules_and_strict_active_mode() {
 }
 
 #[tokio::test]
-async fn prepare_request_inserts_fallback_moim_user_after_leading_system_messages() {
+async fn prepare_request_appends_fallback_moim_user_at_tail_to_preserve_prefix_cache() {
     let dir = crate::TempTestDir::new("moim_after_sys");
     let session = AgentSession::new_with_trust(
         dir.path().to_path_buf(),
@@ -1415,9 +1415,10 @@ async fn prepare_request_inserts_fallback_moim_user_after_leading_system_message
         timestamp: now_ms(),
     });
     let ast = Message::Assistant(mehh_ai::faux_assistant_message("earlier assistant"));
+    let prefix = vec![sys.clone(), ast.clone()];
     let ctx = mehh_agent::types::PrepareRequestContext {
         context: mehh_agent::types::AgentContext {
-            messages: Arc::new(vec![sys, ast]),
+            messages: Arc::new(prefix.clone()),
             tools: None,
         },
         model: faux_model(),
@@ -1426,15 +1427,342 @@ async fn prepare_request_inserts_fallback_moim_user_after_leading_system_message
     let update = hook(ctx, CancellationToken::new()).await.expect("update");
     let out_msgs = update.context.expect("context").messages;
     assert_eq!(out_msgs.len(), 3);
+    assert_eq!(
+        &out_msgs[..2],
+        prefix.as_slice(),
+        "Prefix [System, Assistant] must remain byte-identical: {out_msgs:?}"
+    );
+    match &out_msgs[2] {
+        Message::User(u) => {
+            let text = u.content.text();
+            assert!(
+                text.contains("<working_checklist>") && text.contains("active task"),
+                "Tail fallback User must carry active checklist: {text}"
+            );
+        }
+        other => panic!("Fallback MOIM User must be appended at tail, got {other:?}"),
+    }
+
+    let ctx_sys_only = mehh_agent::types::PrepareRequestContext {
+        context: mehh_agent::types::AgentContext {
+            messages: Arc::new(vec![sys.clone()]),
+            tools: None,
+        },
+        model: faux_model(),
+        thinking_level: None,
+    };
+    let update_sys_only = hook(ctx_sys_only, CancellationToken::new())
+        .await
+        .expect("update for [System]");
+    let out_sys_only = update_sys_only.context.expect("context").messages;
+    assert_eq!(out_sys_only.len(), 2);
+    assert_eq!(out_sys_only[0], sys);
     assert!(
-        matches!(out_msgs[0], Message::System(_)),
-        "System summary must stay at index 0: {out_msgs:?}"
+        matches!(&out_sys_only[1], Message::User(u) if u.content.text().contains("active task")),
+        "Fallback MOIM User must follow System-only history at tail: {out_sys_only:?}"
+    );
+}
+
+#[tokio::test]
+async fn prepare_request_replaces_existing_moim_delta_on_same_tool_result() {
+    let dir = crate::TempTestDir::new("moim_tr_dedup");
+    std::fs::create_dir_all(dir.path().join(".mehh")).unwrap();
+    let moim_path = dir.path().join(".mehh").join("MOIM.md");
+
+    let session = AgentSession::new_with_trust(
+        dir.path().to_path_buf(),
+        faux_model(),
+        Arc::new(FauxProvider::new()),
+        SessionManager::in_memory(dir.path()),
+        Settings::default(),
+        true,
+    );
+
+    let todo_tool = crate::todo::TodoTool::new(session.todo_state.clone());
+    let mut args = serde_json::Map::new();
+    args.insert("action".to_string(), serde_json::json!("add"));
+    args.insert("content".to_string(), serde_json::json!("Active task 1"));
+    let todo_res = todo_tool
+        .execute("tc_todo_1", args, CancellationToken::new(), None)
+        .await
+        .expect("todo add");
+    let todo_tr = Message::ToolResult(mehh_ai::ToolResultMessage {
+        tool_call_id: "tc_todo_1".to_string(),
+        tool_name: "todo".to_string(),
+        content: todo_res.content,
+        details: todo_res.details,
+        is_error: false,
+        timestamp: now_ms(),
+        duration_ms: None,
+        usage: None,
+    });
+
+    let (user, _h, config) = session.prepare_prompt("start");
+    let hook = config.prepare_request.expect("prepare hook");
+    let ast = Message::Assistant(mehh_ai::faux_assistant_message("calling todo"));
+
+    let extract_tr_text = |msg: &Message| -> String {
+        match msg {
+            Message::ToolResult(tr) => tr
+                .content
+                .iter()
+                .filter_map(|b| match b {
+                    mehh_ai::ToolResultContentBlock::Text(t) => Some(t.text.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n"),
+            other => panic!("expected ToolResult, got {other:?}"),
+        }
+    };
+
+    // 1. Mutate MOIM.md and run prepare_request against TodoTool's ToolResult:
+    //    must replace its trailing generated <working_checklist> in-place with combined block.
+    std::fs::write(&moim_path, "Goal B").unwrap();
+    let base1 = vec![user.clone(), ast.clone(), todo_tr];
+    let upd1 = hook(
+        mehh_agent::types::PrepareRequestContext {
+            context: mehh_agent::types::AgentContext {
+                messages: Arc::new(base1.clone()),
+                tools: None,
+            },
+            model: faux_model(),
+            thinking_level: None,
+        },
+        CancellationToken::new(),
+    )
+    .await
+    .expect("first MOIM delta update");
+    let out1 = apply_test_request_update(base1, upd1);
+    let text1 = extract_tr_text(out1.last().unwrap());
+    assert_eq!(
+        text1.matches("<working_checklist>").count(),
+        1,
+        "must not stack duplicate <working_checklist> blocks on same ToolResult: {text1}"
     );
     assert!(
-        matches!(out_msgs[1], Message::User(_)),
-        "Fallback MOIM User must be inserted after leading System message: {out_msgs:?}"
+        text1.contains("Active task 1"),
+        "active TODOs must survive MOIM delta replacement: {text1}"
     );
-    assert!(matches!(out_msgs[2], Message::Assistant(_)));
+    assert!(text1.contains("Goal B"), "updated MOIM.md missing: {text1}");
+
+    // 2. Mutate MOIM.md again and re-run on the same updated ToolResult:
+    //    must still collapse to 1 block with Goal C + active TODOs.
+    std::fs::write(&moim_path, "Goal C").unwrap();
+    let base2 = out1;
+    let upd2 = hook(
+        mehh_agent::types::PrepareRequestContext {
+            context: mehh_agent::types::AgentContext {
+                messages: Arc::new(base2.clone()),
+                tools: None,
+            },
+            model: faux_model(),
+            thinking_level: None,
+        },
+        CancellationToken::new(),
+    )
+    .await
+    .expect("second MOIM delta update");
+    let out2 = apply_test_request_update(base2, upd2);
+    let text2 = extract_tr_text(out2.last().unwrap());
+    assert_eq!(
+        text2.matches("<working_checklist>").count(),
+        1,
+        "repeated MOIM edits must not stack blocks on same ToolResult: {text2}"
+    );
+    assert!(
+        text2.contains("Active task 1"),
+        "active TODOs must survive repeated MOIM delta updates: {text2}"
+    );
+    assert!(text2.contains("Goal C"), "latest MOIM.md missing: {text2}");
+    assert!(!text2.contains("Goal B"), "stale MOIM.md must be replaced: {text2}");
+
+    // 3. Literal user-pasted <working_checklist> on a ToolResult must be preserved intact.
+    std::fs::write(&moim_path, "Goal D").unwrap();
+    let literal_tr = Message::ToolResult(mehh_ai::ToolResultMessage {
+        tool_call_id: "tc_read_lit".to_string(),
+        tool_name: "read".to_string(),
+        content: vec![mehh_ai::ToolResultContentBlock::Text(mehh_ai::TextContent {
+            text: "file snippet:\n<working_checklist>\nuser pasted example\n</working_checklist>"
+                .to_string(),
+            text_signature: None,
+        })],
+        details: None,
+        is_error: false,
+        timestamp: now_ms(),
+        duration_ms: None,
+        usage: None,
+    });
+    let base3 = vec![user.clone(), ast.clone(), literal_tr];
+    let upd3 = hook(
+        mehh_agent::types::PrepareRequestContext {
+            context: mehh_agent::types::AgentContext {
+                messages: Arc::new(base3.clone()),
+                tools: None,
+            },
+            model: faux_model(),
+            thinking_level: None,
+        },
+        CancellationToken::new(),
+    )
+    .await
+    .expect("literal ToolResult must append MOIM delta after user-pasted tag");
+    let out3 = apply_test_request_update(base3, upd3);
+    let text3 = extract_tr_text(out3.last().unwrap());
+    assert!(
+        text3.contains("<working_checklist>\nuser pasted example\n</working_checklist>"),
+        "literal user-pasted tag must not be overwritten: {text3}"
+    );
+    assert!(text3.contains("Goal D"), "MOIM delta must be appended: {text3}");
+
+    // 4. Literal user-pasted block followed by a trailing generated block:
+    //    only the trailing generated block is replaced; literal block stays untouched.
+    std::fs::write(&moim_path, "Goal E").unwrap();
+    let mixed_tr = Message::ToolResult(mehh_ai::ToolResultMessage {
+        tool_call_id: "tc_mixed".to_string(),
+        tool_name: "todo".to_string(),
+        content: vec![mehh_ai::ToolResultContentBlock::Text(mehh_ai::TextContent {
+            text: "snippet:\n<working_checklist>\nuser pasted example\n</working_checklist>\n\n<working_checklist>\nActive tasks:\n[ ] #1 Active task 1 (pending)\n</working_checklist>".to_string(),
+            text_signature: None,
+        })],
+        details: None,
+        is_error: false,
+        timestamp: now_ms(),
+        duration_ms: None,
+        usage: None,
+    });
+    let base4 = vec![user, ast, mixed_tr];
+    let upd4 = hook(
+        mehh_agent::types::PrepareRequestContext {
+            context: mehh_agent::types::AgentContext {
+                messages: Arc::new(base4.clone()),
+                tools: None,
+            },
+            model: faux_model(),
+            thinking_level: None,
+        },
+        CancellationToken::new(),
+    )
+    .await
+    .expect("mixed literal+generated ToolResult must update generated block in-place");
+    let out4 = apply_test_request_update(base4, upd4);
+    let text4 = extract_tr_text(out4.last().unwrap());
+    assert_eq!(
+        text4.matches("<working_checklist>").count(),
+        2,
+        "expected 1 literal + 1 replaced generated block: {text4}"
+    );
+    assert!(
+        text4.contains("<working_checklist>\nuser pasted example\n</working_checklist>"),
+        "literal user-pasted tag must survive in-place replacement of trailing generated block: {text4}"
+    );
+    assert!(text4.contains("Active task 1"), "{text4}");
+    assert!(text4.contains("Goal E"), "{text4}");
+}
+
+#[tokio::test]
+async fn prepare_prompt_reuses_session_moim_file_cache_across_turns() {
+    let dir = crate::TempTestDir::new("moim_session_cache");
+    let mehh_dir = dir.path().join(".mehh");
+    std::fs::create_dir_all(&mehh_dir).unwrap();
+    let moim_path = mehh_dir.join("MOIM.md");
+    std::fs::write(&moim_path, "Persistent Goal").unwrap();
+    // Age MOIM.md strictly beyond MOIM_RACY_CLEAN_WINDOW (2s) so cached hits skip disk reads.
+    let aged_mtime = std::time::SystemTime::now() - std::time::Duration::from_secs(10);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&moim_path)
+        .unwrap()
+        .set_modified(aged_mtime)
+        .unwrap();
+
+    let mut session = AgentSession::new_with_trust(
+        dir.path().to_path_buf(),
+        faux_model(),
+        Arc::new(FauxProvider::new()),
+        SessionManager::in_memory(dir.path()),
+        Settings::default(),
+        true,
+    );
+
+    let (user1, _h1, config1) = session.prepare_prompt("hi");
+    let user1_text = match &user1 {
+        Message::User(u) => u.content.text(),
+        other => panic!("expected User, got {other:?}"),
+    };
+    assert!(
+        user1_text.contains("Persistent Goal"),
+        "turn 1 user prompt must include MOIM.md: {user1_text}"
+    );
+    assert_eq!(
+        mehh_ai::lock_recover(&session.moim_file_cache).read_count,
+        1,
+        "prepare_prompt must populate session moim_file_cache with 1 read"
+    );
+
+    let hook1 = config1.prepare_request.expect("prepare hook");
+    let upd1 = hook1(
+        mehh_agent::types::PrepareRequestContext {
+            context: mehh_agent::types::AgentContext {
+                messages: Arc::new(vec![user1.clone()]),
+                tools: None,
+            },
+            model: faux_model(),
+            thinking_level: None,
+        },
+        CancellationToken::new(),
+    )
+    .await;
+    assert!(upd1.is_none());
+    assert_eq!(
+        mehh_ai::lock_recover(&session.moim_file_cache).read_count,
+        1,
+        "turn 1 prepare_request must reuse session moim_file_cache without a second disk read"
+    );
+
+    // Persist Turn 1 messages into session history so Turn 2 sees prior MOIM in history.
+    let ast1 = Message::Assistant(mehh_ai::faux_assistant_message("a1"));
+    session.session_mut().append_message(user1.clone()).unwrap();
+    session.session_mut().append_message(ast1.clone()).unwrap();
+
+    // Turn 2 with unchanged aged MOIM.md must also reuse the cached content.
+    let (user2, _h2, config2) = session.prepare_prompt("turn 2");
+    let hook2 = config2.prepare_request.expect("prepare hook 2");
+    let upd2 = hook2(
+        mehh_agent::types::PrepareRequestContext {
+            context: mehh_agent::types::AgentContext {
+                messages: Arc::new(vec![user1, ast1, user2]),
+                tools: None,
+            },
+            model: faux_model(),
+            thinking_level: None,
+        },
+        CancellationToken::new(),
+    )
+    .await;
+    assert!(upd2.is_none());
+    assert_eq!(
+        mehh_ai::lock_recover(&session.moim_file_cache).read_count,
+        1,
+        "turn 2 must keep reusing session moim_file_cache for unchanged aged MOIM.md"
+    );
+
+    // Mutating MOIM.md on disk invalidates the cache and triggers a fresh disk read.
+    std::fs::write(&moim_path, "Updated Goal").unwrap();
+    let (user3, _h3, _config3) = session.prepare_prompt("turn 3");
+    let user3_text = match &user3 {
+        Message::User(u) => u.content.text(),
+        other => panic!("expected User, got {other:?}"),
+    };
+    assert!(
+        user3_text.contains("Updated Goal"),
+        "turn 3 user prompt must pick up mutated MOIM.md: {user3_text}"
+    );
+    assert_eq!(
+        mehh_ai::lock_recover(&session.moim_file_cache).read_count,
+        2,
+        "mutated MOIM.md must increment read_count"
+    );
 }
 
 #[test]

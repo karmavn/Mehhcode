@@ -228,6 +228,7 @@ pub struct AgentSession {
     /// Tracks whether this session was initialized with default tools (including web tools).
     initial_web_tools_eligible: bool,
     pub todo_state: Arc<tokio::sync::RwLock<crate::todo::TodoState>>,
+    pub(super) moim_file_cache: Arc<Mutex<crate::todo::MoimFileCache>>,
     pub lead_worker: Arc<Mutex<crate::lead_worker::LeadWorkerManager>>,
     pub subagent_control: Arc<SubagentControl>,
     /// Custom child toolset set by CLI (`--tools subagent`); preserved across
@@ -558,6 +559,7 @@ impl AgentSession {
 
         let subagent_control = Arc::new(SubagentControl::new(DEFAULT_MAX_CONCURRENT_SUBAGENTS));
         let todo_state = Arc::new(tokio::sync::RwLock::new(crate::todo::TodoState::default()));
+        let moim_file_cache = Arc::new(Mutex::new(crate::todo::MoimFileCache::new()));
         let undo_store = Arc::new(mehh_tools::EditUndoStore::new());
         inspection_manager.set_undo_store(undo_store.clone());
         let approval_handler_slot = Arc::new(RwLock::new(None));
@@ -619,6 +621,7 @@ impl AgentSession {
             subagent_api_key_cache,
             initial_web_tools_eligible: !options.skip_default_tools,
             todo_state,
+            moim_file_cache,
             lead_worker,
             subagent_control,
             subagent_child_tools: None,
