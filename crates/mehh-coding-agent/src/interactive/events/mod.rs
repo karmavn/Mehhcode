@@ -4,6 +4,9 @@ mod input;
 mod signals;
 mod tasks;
 
+#[cfg(test)]
+pub(super) use input::build_scoped_approval_rule;
+
 pub use signals::apply_agent_event;
 pub(crate) use signals::AgentSignal;
 #[cfg(test)]

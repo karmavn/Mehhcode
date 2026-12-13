@@ -2565,3 +2565,178 @@ panic = "deny"
         &["unwrap_used", "expect_used", "panic"]
     ));
 }
+
+fn find_blocking_calls_in_async_ui_hot_paths(rel_path: &str, raw_src: &str) -> Vec<String> {
+    let is_target = rel_path.starts_with("crates/mehh-coding-agent/src/interactive/events/")
+        || rel_path == "crates/mehh-coding-agent/src/interactive/commands/autocomplete.rs";
+    if !is_target || is_pure_test_module_path(rel_path) {
+        return Vec::new();
+    }
+    let stripped = strip_non_code_and_cfg_test(raw_src);
+    let bytes = stripped.as_bytes();
+    let n = bytes.len();
+    let mut violations = Vec::new();
+    let mut i = 0usize;
+
+    let find_matching_delim = |start: usize, open: u8, close: u8| -> Option<usize> {
+        let mut depth = 0usize;
+        let mut idx = start;
+        while idx < n {
+            if bytes[idx] == open {
+                depth += 1;
+            } else if bytes[idx] == close {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(idx);
+                }
+            }
+            idx += 1;
+        }
+        None
+    };
+
+    while i < n {
+        if let Some(rel_off) = stripped[i..].find("async fn ") {
+            let fn_start = i + rel_off;
+            // Find the opening `{` of the function body (after parameters and optional `-> ReturnType`)
+            let mut cur = fn_start + "async fn ".len();
+            let mut paren_depth = 0usize;
+            let mut body_open = None;
+            while cur < n {
+                match bytes[cur] {
+                    b'(' => paren_depth += 1,
+                    b')' => paren_depth = paren_depth.saturating_sub(1),
+                    b'{' if paren_depth == 0 => {
+                        body_open = Some(cur);
+                        break;
+                    }
+                    b';' if paren_depth == 0 => break,
+                    _ => {}
+                }
+                cur += 1;
+            }
+            let Some(open_idx) = body_open else {
+                i = fn_start + "async fn ".len();
+                continue;
+            };
+            let Some(close_idx) = find_matching_delim(open_idx, b'{', b'}') else {
+                break;
+            };
+            let mut body_buf = stripped[open_idx..=close_idx].as_bytes().to_vec();
+            // Blank out any `spawn_blocking(...)` call bodies inside this async fn.
+            let body_str = std::str::from_utf8(&stripped.as_bytes()[open_idx..=close_idx]).unwrap_or("");
+            let mut sb_pos = 0usize;
+            while let Some(sb_rel) = body_str[sb_pos..].find("spawn_blocking(") {
+                let paren_open = sb_pos + sb_rel + "spawn_blocking".len();
+                let mut depth = 0usize;
+                let mut j = paren_open;
+                while j < body_buf.len() {
+                    if body_buf[j] == b'(' {
+                        depth += 1;
+                    } else if body_buf[j] == b')' {
+                        depth = depth.saturating_sub(1);
+                        if depth == 0 {
+                            for b in &mut body_buf[paren_open..=j] {
+                                if *b != b'\n' {
+                                    *b = b' ';
+                                }
+                            }
+                            sb_pos = j + 1;
+                            break;
+                        }
+                    }
+                    j += 1;
+                }
+                if j >= body_buf.len() {
+                    break;
+                }
+            }
+            let masked_body = String::from_utf8_lossy(&body_buf);
+            let forbidden = [
+                "std::fs::read_dir",
+                "list_sessions(",
+                "ModelRegistry::load_or_default",
+                ".finish_prompt(",
+                ".apply_tree_navigation(",
+            ];
+            for (line_off, line) in masked_body.lines().enumerate() {
+                for pat in forbidden {
+                    if line.contains(pat) {
+                        let base_line = stripped[..open_idx].lines().count();
+                        violations.push(format!(
+                            "{rel_path}:{}: forbidden blocking call `{pat}` inside async fn",
+                            base_line + line_off + 1
+                        ));
+                    }
+                }
+            }
+            i = close_idx + 1;
+        } else {
+            break;
+        }
+    }
+
+    violations
+}
+
+#[test]
+fn async_ui_hot_paths_do_not_call_blocking_apis_outside_spawn_blocking() {
+    let root = workspace_root();
+    let mut violations = Vec::new();
+    for (rel, abs) in collect_crate_production_rs_files(&root) {
+        let src = fs::read_to_string(&abs).expect("readable source");
+        violations.extend(find_blocking_calls_in_async_ui_hot_paths(&rel, &src));
+    }
+    assert!(
+        violations.is_empty(),
+        "Blocking sync calls detected inside async UI hot-paths:\n{}",
+        violations.join("\n")
+    );
+
+    // Detector self-tests:
+    let bad_async = r#"
+pub async fn ui_handler(session: &mut Session) {
+    let _ = std::fs::read_dir(".");
+    let _ = list_sessions(&session.cwd);
+    let _ = ModelRegistry::load_or_default(None);
+    let _ = session.finish_prompt(&[]);
+    let _ = session.apply_tree_navigation("e1", None, None);
+}
+"#;
+    assert_eq!(
+        find_blocking_calls_in_async_ui_hot_paths(
+            "crates/mehh-coding-agent/src/interactive/events/mod.rs",
+            bad_async
+        )
+        .len(),
+        5,
+        "all 5 blocking patterns inside async fn must be caught"
+    );
+
+    let safe_spawn_blocking = r#"
+pub async fn ui_handler(cwd: std::path::PathBuf) {
+    let _ = tokio::task::spawn_blocking(move || {
+        let _ = std::fs::read_dir(&cwd);
+        let _ = list_sessions(&cwd);
+        let _ = ModelRegistry::load_or_default(None);
+    }).await;
+}
+pub fn sync_helper(cwd: &std::path::Path) {
+    let _ = list_sessions(cwd);
+}
+#[cfg(test)]
+mod tests {
+    async fn ok_in_tests() {
+        let _ = std::fs::read_dir(".");
+    }
+}
+"#;
+    assert!(
+        find_blocking_calls_in_async_ui_hot_paths(
+            "crates/mehh-coding-agent/src/interactive/events/tasks.rs",
+            safe_spawn_blocking
+        )
+        .is_empty(),
+        "spawn_blocking, sync fn, and #[cfg(test)] must be allowed"
+    );
+}

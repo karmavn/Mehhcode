@@ -48,9 +48,7 @@ impl RpcEventQueue {
             {
                 self.events.remove(idx);
                 self.events.push_back(ev);
-            } else if matches!(ev, AgentEvent::MessageUpdate { .. }) {
-                return;
-            } else {
+            } else if !matches!(ev, AgentEvent::MessageUpdate { .. }) {
                 self.events.push_back(ev);
             }
         } else {

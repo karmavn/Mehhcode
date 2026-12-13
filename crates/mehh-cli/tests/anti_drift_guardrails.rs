@@ -3067,3 +3067,130 @@ fn stop_wiring_guard_python_self_test_passes() {
         failures.join("\n")
     );
 }
+
+#[test]
+fn schema_enums_have_production_producers_and_no_dead_variants() {
+    let root = workspace_root();
+
+    let session_types_src =
+        fs::read_to_string(root.join("crates/mehh-coding-agent/src/session/types.rs"))
+            .expect("session/types.rs readable");
+    let session_types_code = extract_production_views(&session_types_src).code_only;
+    let entry_variants = extract_pub_enum_variants(&session_types_code, "SessionEntryKind");
+    assert!(
+        entry_variants.len() >= 10,
+        "expected >= 10 SessionEntryKind variants, got {entry_variants:?}"
+    );
+
+    let state_src =
+        fs::read_to_string(root.join("crates/mehh-coding-agent/src/interactive/state.rs"))
+            .expect("interactive/state.rs readable");
+    let state_code = extract_production_views(&state_src).code_only;
+    let outcome_variants = extract_pub_enum_variants(&state_code, "SlashCommandOutcome");
+    assert!(
+        outcome_variants.len() >= 8,
+        "expected >= 8 SlashCommandOutcome variants, got {outcome_variants:?}"
+    );
+
+    let mut prod_corpus = String::new();
+    for (rel, abs) in collect_crate_rs_files(&root) {
+        if is_pure_test_module(&rel) {
+            continue;
+        }
+        let src = fs::read_to_string(&abs).expect("readable source");
+        prod_corpus.push_str(&extract_production_views(&src).code_only);
+        prod_corpus.push('\n');
+    }
+
+    const LEGACY_READ_ONLY_VARIANTS: &[&str] = &[];
+    const PUBLIC_API_EXTENSION_VARIANTS: &[&str] = &["Usage", "Custom", "CustomMessage", "Label"];
+
+    let has_constructor = |enum_name: &str, variant: &str| -> bool {
+        let qualified = format!("{enum_name}::{variant}");
+        let mut search_from = 0usize;
+        while let Some(rel_idx) = prod_corpus[search_from..].find(&qualified) {
+            let abs_idx = search_from + rel_idx;
+            let after_idx = abs_idx + qualified.len();
+            let next_byte = prod_corpus.as_bytes().get(after_idx).copied();
+            if next_byte.is_some_and(is_ident_byte) {
+                search_from = after_idx;
+                continue;
+            }
+            let prefix = prod_corpus[..abs_idx].trim_end();
+            let prev_is_match_or_param = prefix.ends_with("matches!(")
+                || prefix.ends_with("if let")
+                || prefix.ends_with("while let");
+            // Check after the variant (skipping optional `{ ... }` or `( ... )`) for `=>` (match arm) vs constructor.
+            let rest_trimmed = prod_corpus[after_idx..].trim_start();
+            let after_delims = if rest_trimmed.starts_with('{') {
+                if let Some((_, close)) = extract_brace_span(rest_trimmed, 0) {
+                    rest_trimmed[close + 1..].trim_start()
+                } else {
+                    rest_trimmed
+                }
+            } else if rest_trimmed.starts_with('(') {
+                let bytes = rest_trimmed.as_bytes();
+                let mut depth = 0usize;
+                let mut end = 0usize;
+                for (i, &b) in bytes.iter().enumerate() {
+                    if b == b'(' {
+                        depth += 1;
+                    } else if b == b')' {
+                        depth -= 1;
+                        if depth == 0 {
+                            end = i + 1;
+                            break;
+                        }
+                    }
+                }
+                rest_trimmed[end..].trim_start()
+            } else {
+                rest_trimmed
+            };
+            let is_match_arm = after_delims.starts_with("=>") || after_delims.starts_with("if ") || after_delims.starts_with('|');
+            let is_enum_decl = prefix.ends_with("enum");
+            if !prev_is_match_or_param && !is_match_arm && !is_enum_decl {
+                return true;
+            }
+            search_from = after_idx;
+        }
+        false
+    };
+
+    let mut missing = Vec::new();
+    for v in &entry_variants {
+        if LEGACY_READ_ONLY_VARIANTS.contains(&v.as_str())
+            || PUBLIC_API_EXTENSION_VARIANTS.contains(&v.as_str())
+        {
+            continue;
+        }
+        if !has_constructor("SessionEntryKind", v) {
+            missing.push(format!("SessionEntryKind::{v} has no production constructor"));
+        }
+    }
+
+    let events_mod_src =
+        fs::read_to_string(root.join("crates/mehh-coding-agent/src/interactive/events/mod.rs"))
+            .expect("interactive/events/mod.rs readable");
+    let events_mod_code = extract_production_views(&events_mod_src).code_only;
+
+    for v in &outcome_variants {
+        if !has_constructor("SlashCommandOutcome", v) {
+            missing.push(format!("SlashCommandOutcome::{v} has no production constructor"));
+        }
+    }
+    for v in &outcome_variants {
+        let arm_pat = format!("SlashCommandOutcome::{v}");
+        if events_mod_code.contains(&arm_pat) && !has_constructor("SlashCommandOutcome", v) {
+            missing.push(format!(
+                "interactive/events/mod.rs handles {arm_pat} which has no production producer"
+            ));
+        }
+    }
+
+    assert!(
+        missing.is_empty(),
+        "Schema enum production producer audit failed:\n{}",
+        missing.join("\n")
+    );
+}

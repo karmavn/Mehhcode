@@ -12637,3 +12637,120 @@ fn w0_3_untrusted_session_hides_auto_mode_from_settings_and_mode_autocomplete() 
         "/mode autocomplete must hide 'auto' when untrusted"
     );
 }
+
+#[tokio::test]
+async fn ui_affordance_runtime_contract_slash_args_hotkeys_and_approvals() {
+    // (a) Every command with argument autocomplete behaves differently with an arg vs no-arg.
+    let dir = crate::TempTestDir::new("ui_affordance_contract");
+    let mut session = make_test_session_in(dir.path().to_path_buf());
+    session
+        .session_mut()
+        .append_message(mehh_ai::Message::User(mehh_ai::UserMessage {
+            content: mehh_ai::UserContent::Text("hi".into()),
+            timestamp: mehh_ai::now_ms(),
+        }))
+        .unwrap();
+    let mut state = make_test_state();
+
+    // Record a drifted edit transaction so `/undo` (blocked by drift) differs from `/undo --force` (reverts).
+    let write_tool = session.tools().iter().find(|t| t.name() == "write").unwrap().clone();
+    write_tool
+        .execute(
+            "w_contract",
+            serde_json::json!({ "path": "drift_contract.txt", "content": "v1" })
+                .as_object()
+                .unwrap()
+                .clone(),
+            CancellationToken::new(),
+            None,
+        )
+        .await
+        .unwrap();
+    std::fs::write(dir.path().join("drift_contract.txt"), "external_drift").unwrap();
+
+    for (cmd, sample_arg) in [
+        ("/thinking", "off"),
+        ("/theme", "light"),
+        ("/settings", "auto_compact off"),
+        ("/model", "nonexistent-model-xyz"),
+        ("/resume", "nonexistent-session-xyz"),
+        ("/tree", "nonexistent-entry-xyz"),
+        ("/mcp", "resources"),
+        ("/connect", "openai"),
+        ("/login", "openai sk-test-key"),
+        ("/logout", "openai"),
+        ("/undo", "--force"),
+        ("/sandbox", "policy read-only"),
+        ("/mode", "chat"),
+    ] {
+        // Check autocomplete produces candidates for this command
+        let ac = super::commands::slash_argument_candidates(cmd, " ", cmd.len() + 1, Some(&session), Some("dark"));
+        assert!(ac.is_some(), "expected slash_argument_candidates for {cmd}");
+
+        let mut st_noarg = make_test_state();
+        let out_noarg = super::commands::handle_slash_command(cmd, &mut session, &mut st_noarg, None, false).await;
+        let mut st_arg = make_test_state();
+        let out_arg = super::commands::handle_slash_command(&format!("{cmd} {sample_arg}"), &mut session, &mut st_arg, None, false).await;
+        assert!(
+            out_noarg != out_arg
+                || st_noarg.selector.as_ref().map(|s| s.kind)
+                    != st_arg.selector.as_ref().map(|s| s.kind)
+                || st_noarg.connect_provider_target != st_arg.connect_provider_target
+                || st_noarg.items.len() != st_arg.items.len()
+                || st_noarg.items.last() != st_arg.items.last(),
+            "command {cmd} ignored argument '{sample_arg}'"
+        );
+    }
+
+    // (b) ToolApprovalRequest shows `always_allow` iff `build_scoped_approval_rule` succeeds.
+    let mut cases: Vec<(&str, serde_json::Map<String, serde_json::Value>)> = Vec::new();
+    for (name, json_args) in [
+        ("bash", serde_json::json!({"command": "cargo test"})),
+        ("bash", serde_json::json!({"command": "echo hi && rm -rf /tmp/x"})),
+        ("powershell", serde_json::json!({"command": "Get-ChildItem"})),
+        ("read", serde_json::json!({"path": "."})),
+        ("write", serde_json::json!({"path": "out.txt", "content": "x"})),
+        ("edit", serde_json::json!({"path": "out.txt", "oldText": "a", "newText": "b"})),
+        ("ls", serde_json::json!({})),
+        ("find", serde_json::json!({"pattern": "*.rs"})),
+        ("grep", serde_json::json!({"pattern": "fn"})),
+        ("analyze", serde_json::json!({"path": "."})),
+        ("undo_edit", serde_json::json!({})),
+        ("web_fetch", serde_json::json!({"url": "https://example.com/page"})),
+        ("web_search", serde_json::json!({"query": "rust"})),
+        ("apply_patch", serde_json::json!({"patch": "*** Begin Patch\n*** End Patch\n"})),
+        ("codemode", serde_json::json!({"code": "1+1"})),
+        ("subagent", serde_json::json!({"task": "hi"})),
+    ] {
+        cases.push((name, json_args.as_object().unwrap().clone()));
+    }
+    for (tool_name, args) in cases {
+        let mut st = make_test_state();
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        super::events::apply_agent_signal(
+            super::events::AgentSignal::ToolApprovalRequest(Box::new(PendingApproval {
+                tool_name: tool_name.to_string(),
+                args: args.clone(),
+                reason: "test".to_string(),
+                preview: None,
+                reply_tx: tx,
+            })),
+            &mut session,
+            &mut st,
+        );
+        let sel = st.selector.as_ref().expect("approval selector");
+        let offers_always = sel.list.items.iter().any(|i| i.id == "always_allow");
+        let rule_res = super::events::build_scoped_approval_rule(tool_name, &args, &session.cwd, true);
+        assert_eq!(
+            offers_always,
+            rule_res.is_ok(),
+            "ToolApprovalRequest always_allow ({offers_always}) diverged from build_scoped_approval_rule ({rule_res:?}) for {tool_name} args={args:?}"
+        );
+    }
+
+    // (c) format_hotkeys advertises Alt+M and Ctrl+T.
+    let hotkeys = super::commands::format_hotkeys(&Keybindings::default_bindings());
+    assert!(hotkeys.contains("alt+m"), "{hotkeys}");
+    assert!(hotkeys.contains("ctrl+t"), "{hotkeys}");
+    let _ = &mut state;
+}
