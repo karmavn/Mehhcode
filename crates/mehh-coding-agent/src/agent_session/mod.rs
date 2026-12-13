@@ -185,6 +185,14 @@ pub struct SessionInitOptions {
     pub defer_system_prompt: bool,
 }
 
+/// Optional lightweight auxiliary target (`auxiliary_model`) for summarization.
+#[derive(Clone)]
+pub(crate) struct AuxiliaryTarget {
+    pub model: Model,
+    pub provider: Arc<dyn LlmProvider>,
+    pub api_key: Option<String>,
+}
+
 /// High-level agent session that pairs conversation history, model configuration,
 /// system prompt assembly, tools, skills, and prompt templates.
 pub struct AgentSession {
@@ -231,6 +239,7 @@ pub struct AgentSession {
     pub todo_state: Arc<tokio::sync::RwLock<crate::todo::TodoState>>,
     pub(super) moim_file_cache: Arc<Mutex<crate::todo::MoimFileCache>>,
     pub lead_worker: Arc<Mutex<crate::lead_worker::LeadWorkerManager>>,
+    auxiliary_target: Option<AuxiliaryTarget>,
     pub subagent_control: Arc<SubagentControl>,
     /// Custom child toolset set by CLI (`--tools subagent`); preserved across
     /// `refresh_subagent_tool` (e.g. `set_tools`, `sync_mcp_tools`, `reload`).
@@ -523,6 +532,7 @@ impl AgentSession {
             ),
         );
 
+        let mut startup_registry: Option<crate::models_config::ModelRegistry> = None;
         let (worker_model, worker_provider, worker_api_key) = match options.worker_model_resolved {
             Some(Some((m, key))) => {
                 let p = Self::default_provider_for_model(&m);
@@ -536,12 +546,16 @@ impl AgentSession {
                             None, None,
                         )
                     {
-                        if let Some((m, key)) = Self::resolve_worker_model_from_registry(wm, &reg) {
+                        let res = if let Some((m, key)) =
+                            Self::resolve_worker_model_from_registry(wm, &reg)
+                        {
                             let p = Self::default_provider_for_model(&m);
                             (Some(m), Some(p), key)
                         } else {
                             (None, None, None)
-                        }
+                        };
+                        startup_registry = Some(reg);
+                        res
                     } else {
                         (None, None, None)
                     }
@@ -549,6 +563,36 @@ impl AgentSession {
                     (None, None, None)
                 }
             }
+        };
+
+        let auxiliary_target = if let Some(ref aux_spec) = settings.auxiliary_model {
+            let reg = match startup_registry {
+                Some(ref r) => Some(r),
+                None => {
+                    if let Ok((r, _)) =
+                        crate::models_config::ModelRegistry::load_with_discovered_or_default(
+                            None, None,
+                        )
+                    {
+                        startup_registry = Some(r);
+                    }
+                    startup_registry.as_ref()
+                }
+            };
+            reg.and_then(|r| {
+                Self::resolve_auxiliary_from_registry(
+                    aux_spec,
+                    r,
+                    &model.provider,
+                    &None,
+                    false,
+                    None,
+                )
+                .ok()
+                .flatten()
+            })
+        } else {
+            None
         };
 
         let mut lw_mgr = crate::lead_worker::LeadWorkerManager::new(
@@ -628,6 +672,7 @@ impl AgentSession {
             todo_state,
             moim_file_cache,
             lead_worker,
+            auxiliary_target,
             subagent_control,
             subagent_child_tools: None,
             tool_reload_filter: None,
@@ -1522,7 +1567,102 @@ impl AgentSession {
     pub fn set_config_paths(&mut self, auth_file: Option<PathBuf>, models_file: Option<PathBuf>) {
         self.auth_file = auth_file;
         self.models_file = models_file;
+        self.refresh_auxiliary_target();
         self.refresh_subagent_tool();
+    }
+
+    pub(crate) fn auxiliary_target(&self) -> Option<&AuxiliaryTarget> {
+        self.auxiliary_target.as_ref()
+    }
+
+    /// Updates `settings.auxiliary_model` and re-resolves the summarization auxiliary target.
+    pub fn set_auxiliary_model_setting(&mut self, value: Option<String>) {
+        self.settings.auxiliary_model = value.and_then(|v| {
+            let trimmed = v.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        });
+        self.refresh_auxiliary_target();
+    }
+
+    fn resolve_target_api_key_from_registry(
+        target_model: &Model,
+        reg: &crate::models_config::ModelRegistry,
+        lead_provider: &str,
+        lead_api_key: &Option<String>,
+        has_explicit_api_key: bool,
+        auth_file: Option<&std::path::Path>,
+    ) -> Result<Option<String>> {
+        if target_model.provider == "faux" || target_model.api == "faux" {
+            Ok(None)
+        } else if has_explicit_api_key && target_model.provider.eq_ignore_ascii_case(lead_provider)
+        {
+            Ok(lead_api_key.clone())
+        } else {
+            Ok(crate::auth::try_resolve_api_key(
+                &target_model.provider,
+                None,
+                auth_file,
+            )?
+            .or_else(|| reg.provider_api_key(&target_model.provider).map(str::to_string))
+            .or_else(|| {
+                if target_model.provider.eq_ignore_ascii_case(lead_provider) {
+                    lead_api_key.clone()
+                } else {
+                    None
+                }
+            }))
+        }
+    }
+
+    fn resolve_auxiliary_from_registry(
+        spec: &str,
+        reg: &crate::models_config::ModelRegistry,
+        lead_provider: &str,
+        lead_api_key: &Option<String>,
+        has_explicit_api_key: bool,
+        auth_file: Option<&std::path::Path>,
+    ) -> Result<Option<AuxiliaryTarget>> {
+        let Some(m) = reg.resolve(spec, None) else {
+            return Ok(None);
+        };
+        let p = Self::default_provider_for_model(&m);
+        let key = Self::resolve_target_api_key_from_registry(
+            &m,
+            reg,
+            lead_provider,
+            lead_api_key,
+            has_explicit_api_key,
+            auth_file,
+        )?;
+        Ok(Some(AuxiliaryTarget {
+            model: m,
+            provider: p,
+            api_key: key,
+        }))
+    }
+
+    fn refresh_auxiliary_target(&mut self) {
+        let Some(ref aux_spec) = self.settings.auxiliary_model else {
+            self.auxiliary_target = None;
+            return;
+        };
+        if let Ok((reg, _)) = crate::models_config::ModelRegistry::load_with_discovered_or_default(
+            self.models_file.as_deref(),
+            None,
+        ) {
+            if let Ok(resolved) = Self::resolve_auxiliary_from_registry(
+                aux_spec,
+                &reg,
+                &self.model.provider,
+                &self.api_key,
+                self.has_explicit_api_key,
+                self.auth_file.as_deref(),
+            ) {
+                self.auxiliary_target = resolved;
+                return;
+            }
+        }
+        self.auxiliary_target = None;
     }
 
     /// Returns the configured custom `auth.json` override, if any.
@@ -1626,7 +1766,7 @@ impl AgentSession {
             self.cached_context_files = None;
         }
         self.system_prompt =
-            crate::system_prompt::build_system_prompt_with_skills_and_preloaded_context_and_date(
+            crate::system_prompt::build_system_prompt_with_profile(
                 &self.cwd,
                 self.custom_system_prompt.as_deref(),
                 self.append_system_prompt.as_deref(),
@@ -1634,6 +1774,7 @@ impl AgentSession {
                 &self.skills,
                 self.cached_context_files.as_deref().unwrap_or(&[]),
                 &self.session_date,
+                self.settings.harness_profile.unwrap_or_default(),
             );
         self.cached_prompt_and_tools_tokens = self.system_prompt.chars().count().div_ceil(4)
             + crate::compaction::estimate_tool_definitions_tokens(&self.tools);
@@ -1665,17 +1806,18 @@ impl AgentSession {
         if let Some(ref th) = self.cli_session_overrides.theme {
             settings.theme = Some(th.clone());
         }
-        let worker_registry = if settings.worker_model.is_some() {
-            Some(
-                crate::models_config::ModelRegistry::load_with_discovered_or_default(
-                    self.models_file.as_deref(),
-                    None,
-                )?
-                .0,
-            )
-        } else {
-            None
-        };
+        let worker_registry =
+            if settings.worker_model.is_some() || settings.auxiliary_model.is_some() {
+                Some(
+                    crate::models_config::ModelRegistry::load_with_discovered_or_default(
+                        self.models_file.as_deref(),
+                        None,
+                    )?
+                    .0,
+                )
+            } else {
+                None
+            };
 
         let prev_default_thinking = self.settings.default_thinking_level;
         let (prev_base_sb, prev_base_explicit_net_off) =
@@ -1870,27 +2012,14 @@ impl AgentSession {
             ) {
                 if let Some(m) = reg.resolve(wm, None) {
                     let p = Self::default_provider_for_model(&m);
-                    let key = if m.provider == "faux" || m.api == "faux" {
-                        None
-                    } else if self.has_explicit_api_key
-                        && m.provider.eq_ignore_ascii_case(&self.model.provider)
-                    {
-                        self.api_key.clone()
-                    } else {
-                        crate::auth::try_resolve_api_key(
-                            &m.provider,
-                            None,
-                            self.auth_file.as_deref(),
-                        )?
-                        .or_else(|| reg.provider_api_key(&m.provider).map(str::to_string))
-                            .or_else(|| {
-                                if m.provider.eq_ignore_ascii_case(&self.model.provider) {
-                                    self.api_key.clone()
-                                } else {
-                                    None
-                                }
-                            })
-                    };
+                    let key = Self::resolve_target_api_key_from_registry(
+                        &m,
+                        reg,
+                        &self.model.provider,
+                        &self.api_key,
+                        self.has_explicit_api_key,
+                        self.auth_file.as_deref(),
+                    )?;
                     lw.worker_model = Some(m);
                     lw.worker_provider = Some(p);
                     lw.worker_api_key = key;
@@ -1905,6 +2034,22 @@ impl AgentSession {
                 lw.worker_api_key = None;
             }
         }
+
+        self.auxiliary_target = if let (Some(aux_spec), Some(reg)) = (
+            self.settings.auxiliary_model.as_deref(),
+            worker_registry.as_ref(),
+        ) {
+            Self::resolve_auxiliary_from_registry(
+                aux_spec,
+                reg,
+                &self.model.provider,
+                &self.api_key,
+                self.has_explicit_api_key,
+                self.auth_file.as_deref(),
+            )?
+        } else {
+            None
+        };
 
         self.refresh_web_tools();
         Ok(())

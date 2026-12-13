@@ -160,6 +160,7 @@ pub(crate) fn is_default_preamble(preamble: &str) -> bool {
     trimmed == DEFAULT_PREAMBLE_BASIC || trimmed == DEFAULT_PREAMBLE_WEB
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_system_prompt_with_context_slice(
     cwd: &Path,
     custom_prompt: Option<&str>,
@@ -168,6 +169,7 @@ fn build_system_prompt_with_context_slice(
     context_files: &[(PathBuf, String)],
     skills: &[Skill],
     date: &str,
+    harness_profile: crate::settings::HarnessProfile,
 ) -> String {
     let mut sections = Vec::new();
 
@@ -207,6 +209,11 @@ fn build_system_prompt_with_context_slice(
         };
         rules.insert(0, rule);
     }
+    if has_bash || has_ps {
+        rules.push(
+            "Shell commands support a `timeout` parameter up to 600000ms (10m); pass a generous timeout for long builds or tests instead of polling loops",
+        );
+    }
     match (has_web_search, has_web_fetch) {
         (true, true) => rules.push(
             "You have live internet access via web_search and web_fetch. Do not claim you lack internet access; use web_search for external/current queries and web_fetch for URLs.",
@@ -219,8 +226,21 @@ fn build_system_prompt_with_context_slice(
         ),
         (false, false) => {}
     }
-    if tool_names.contains(&"apply_patch") {
-        rules.push("Prefer apply_patch for multi-file edits, renames, or deletions");
+    match harness_profile {
+        crate::settings::HarnessProfile::Minimal => {}
+        crate::settings::HarnessProfile::Auto => {
+            if tool_names.contains(&"apply_patch") {
+                rules.push("Prefer apply_patch for multi-file edits, renames, or deletions");
+            }
+        }
+        crate::settings::HarnessProfile::Guided => {
+            if tool_names.contains(&"apply_patch") {
+                rules.push("Prefer apply_patch for multi-file edits, renames, or deletions");
+            }
+            rules.push(
+                "Inspect relevant files before editing, plan non-trivial multi-step changes carefully, and verify every change with targeted tests",
+            );
+        }
     }
 
     let mut rules_sec = String::from("<rules>\n");
@@ -286,6 +306,31 @@ fn build_system_prompt_inner(
         &context_files,
         skills,
         &date,
+        crate::settings::HarnessProfile::Auto,
+    )
+}
+
+/// Variant accepting pre-discovered project context files, caller-pinned date, and harness profile.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_system_prompt_with_profile(
+    cwd: &Path,
+    custom_prompt: Option<&str>,
+    append_prompt: Option<&str>,
+    tool_names: &[&str],
+    skills: &[Skill],
+    context_files: &[(PathBuf, String)],
+    date: &str,
+    harness_profile: crate::settings::HarnessProfile,
+) -> String {
+    build_system_prompt_with_context_slice(
+        cwd,
+        custom_prompt,
+        append_prompt,
+        tool_names,
+        context_files,
+        skills,
+        date,
+        harness_profile,
     )
 }
 
@@ -307,6 +352,7 @@ pub(crate) fn build_system_prompt_with_skills_and_preloaded_context_and_date(
         context_files,
         skills,
         date,
+        crate::settings::HarnessProfile::Auto,
     )
 }
 
@@ -606,5 +652,48 @@ mod tests {
             prompt.contains("<current_date>\n2026-01-01\n</current_date>"),
             "expected pinned date section, got: {prompt}"
         );
+    }
+
+    #[test]
+    fn system_prompt_documents_shell_timeout_and_varies_with_harness_profile() {
+        let minimal = build_system_prompt_with_profile(
+            Path::new("/tmp/ws"),
+            None,
+            None,
+            &["bash", "apply_patch"],
+            &[],
+            &[],
+            "2026-01-01",
+            crate::settings::HarnessProfile::Minimal,
+        );
+        let auto = build_system_prompt_with_profile(
+            Path::new("/tmp/ws"),
+            None,
+            None,
+            &["bash", "apply_patch"],
+            &[],
+            &[],
+            "2026-01-01",
+            crate::settings::HarnessProfile::Auto,
+        );
+        let guided = build_system_prompt_with_profile(
+            Path::new("/tmp/ws"),
+            None,
+            None,
+            &["bash", "apply_patch"],
+            &[],
+            &[],
+            "2026-01-01",
+            crate::settings::HarnessProfile::Guided,
+        );
+
+        assert!(minimal.contains("600000ms"), "{minimal}");
+        assert!(auto.contains("600000ms"), "{auto}");
+        assert!(guided.contains("600000ms"), "{guided}");
+        assert!(!minimal.contains("Prefer apply_patch"));
+        assert!(auto.contains("Prefer apply_patch"));
+        assert!(guided.contains("Prefer apply_patch"));
+        assert!(guided.contains("verify every change with targeted tests"));
+        assert!(!auto.contains("verify every change with targeted tests"));
     }
 }

@@ -213,6 +213,37 @@ fn append_text_to_tool_result(tr: &mut mehh_ai::ToolResultMessage, block: &str) 
     }
 }
 
+/// Inserts a `[meter: ...]` telemetry line on `tr` before any trailing system-generated
+/// `<working_checklist>...</working_checklist>` block so MOIM detection remains intact.
+pub(crate) fn insert_meter_before_trailing_moim(
+    tr: &mut mehh_ai::ToolResultMessage,
+    meter_line: &str,
+) {
+    if let Some(mehh_ai::ToolResultContentBlock::Text(t)) = tr
+        .content
+        .iter_mut()
+        .rev()
+        .find(|b| matches!(b, mehh_ai::ToolResultContentBlock::Text(_)))
+    {
+        let spans = trailing_generated_moim_spans(&t.text);
+        if let Some((start, _)) = spans.first() {
+            t.text.insert_str(*start, &format!("{meter_line}\n\n"));
+        } else {
+            if !t.text.is_empty() {
+                t.text.push('\n');
+            }
+            t.text.push_str(meter_line);
+        }
+    } else {
+        tr.content.push(mehh_ai::ToolResultContentBlock::Text(
+            mehh_ai::TextContent {
+                text: meter_line.to_string(),
+                text_signature: None,
+            },
+        ));
+    }
+}
+
 /// Replaces a trailing system-generated `<working_checklist>` block on `tr` in-place
 /// (preserving active TODOs via `combined_block` and leaving literal user-pasted tags
 /// untouched), or appends `file_block` when none exists. Returns `true` if `tr` changed.
@@ -552,6 +583,15 @@ impl AgentSession {
         let moim_file_cache = Arc::clone(&self.moim_file_cache);
         let checked_post_compaction = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let tracked_user_tail = Arc::new(std::sync::Mutex::new(initial_tracked_tail));
+        let prompt_started = std::time::Instant::now();
+        let meter_max_turns = config.max_turns.unwrap_or(DEFAULT_MAX_AGENT_TURNS);
+        let initial_assistant_count = history
+            .iter()
+            .filter(|m| matches!(m, Message::Assistant(_)))
+            .count();
+        let meter_overhead_tokens = self.effective_overhead_tokens();
+        let last_metered_tool_call_id: Arc<std::sync::Mutex<Option<String>>> =
+            Arc::new(std::sync::Mutex::new(None));
 
         config.prepare_request = Some(Arc::new(move |req_ctx, _cancel| {
             let todo_state = todo_state.clone();
@@ -560,6 +600,7 @@ impl AgentSession {
             let moim_file_cache = moim_file_cache.clone();
             let checked_post_compaction = checked_post_compaction.clone();
             let tracked_user_tail = tracked_user_tail.clone();
+            let last_metered_tool_call_id = last_metered_tool_call_id.clone();
 
             Box::pin(async move {
                 let moim_raw = if session_trusted {
@@ -702,6 +743,63 @@ impl AgentSession {
                                 }));
                                 changed = true;
                             }
+                        }
+                    }
+                }
+
+                let tail_tool_call_id = match tail_replacement.as_ref().or_else(|| ctx.messages.last()) {
+                    Some(Message::ToolResult(tr)) => Some(tr.tool_call_id.clone()),
+                    _ => None,
+                };
+                if let Some(tc_id) = tail_tool_call_id {
+                    let should_meter = {
+                        let mut guard = mehh_ai::lock_recover(&last_metered_tool_call_id);
+                        if guard.as_deref() != Some(tc_id.as_str()) {
+                            *guard = Some(tc_id);
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if should_meter {
+                        let turn_num = ctx
+                            .messages
+                            .iter()
+                            .filter(|m| matches!(m, Message::Assistant(_)))
+                            .count()
+                            .saturating_sub(initial_assistant_count)
+                            .saturating_add(1);
+                        let ctx_tokens = crate::compaction::estimate_context_tokens(&ctx.messages)
+                            .saturating_add(meter_overhead_tokens);
+                        let ctx_window = req_ctx.model.context_window.max(1) as usize;
+                        let pct = ((ctx_tokens as u128 * 100) / ctx_window as u128).min(999);
+                        let used_k = ctx_tokens / 1000;
+                        let win_k = ctx_window / 1000;
+                        let elapsed_s = prompt_started.elapsed().as_secs();
+                        let cost: f64 = ctx
+                            .messages
+                            .iter()
+                            .filter_map(|m| match m {
+                                Message::Assistant(a) => Some(a.usage.cost.total),
+                                _ => None,
+                            })
+                            .sum();
+                        let meter_line = format!(
+                            "[meter: turn {turn_num}/{meter_max_turns} | ctx {pct}% ({used_k}k/{win_k}k) | elapsed {elapsed_s}s | ${cost:.2}]"
+                        );
+                        let tail_tr = match tail_replacement.take() {
+                            Some(Message::ToolResult(tr)) => Some(tr),
+                            other => {
+                                tail_replacement = other;
+                                match ctx.messages.last() {
+                                    Some(Message::ToolResult(tr)) => Some(tr.clone()),
+                                    _ => None,
+                                }
+                            }
+                        };
+                        if let Some(mut tr) = tail_tr {
+                            insert_meter_before_trailing_moim(&mut tr, &meter_line);
+                            tail_replacement = Some(Message::ToolResult(tr));
                         }
                     }
                 }

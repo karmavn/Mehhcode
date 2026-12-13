@@ -134,6 +134,7 @@ struct SummarizationTargetSnapshot {
     lead_provider: Arc<dyn mehh_ai::LlmProvider>,
     lead_existing_key: Option<String>,
     has_explicit_key: bool,
+    auxiliary: Option<WorkerTargetSnapshot>,
     worker: Option<WorkerTargetSnapshot>,
     estimated_input_tokens: usize,
     auth_file: Option<PathBuf>,
@@ -154,17 +155,102 @@ impl SummarizationTargetSnapshot {
             .map(Path::to_path_buf)
             .or_else(|| session.auth_file().map(Path::to_path_buf));
         let models_file = session.models_file().map(Path::to_path_buf);
+        let auxiliary = session.auxiliary_target().map(|aux| {
+            let is_same_provider = aux.model.provider.eq_ignore_ascii_case(&lead_model.provider);
+            let existing_key = aux
+                .api_key
+                .clone()
+                .or_else(|| is_same_provider.then(|| lead_existing_key.clone()).flatten());
+            WorkerTargetSnapshot {
+                model: aux.model.clone(),
+                provider: Arc::clone(&aux.provider),
+                existing_key,
+                is_same_provider,
+            }
+        });
         let worker = snapshot_worker_target(session, &lead_model.provider, &lead_existing_key);
         Self {
             lead_model,
             lead_provider,
             lead_existing_key,
             has_explicit_key,
+            auxiliary,
             worker,
             estimated_input_tokens,
             auth_file,
             models_file,
         }
+    }
+
+    async fn resolve_candidate_target(
+        candidate: &WorkerTargetSnapshot,
+        estimated_input_tokens: usize,
+        has_explicit_key: bool,
+        auth_file: Option<&Path>,
+        models_file: Option<&Path>,
+        cancel: &CancellationToken,
+    ) -> Result<
+        Option<(
+            mehh_ai::Model,
+            Arc<dyn mehh_ai::LlmProvider>,
+            Option<String>,
+            Option<(String, Option<String>)>,
+        )>,
+        String,
+    > {
+        if usize::try_from(candidate.model.context_window).unwrap_or(usize::MAX)
+            < estimated_input_tokens.saturating_add(8192)
+        {
+            return Ok(None);
+        }
+        let key_outcome = tokio::select! {
+            _ = cancel.cancelled() => return Err("Operation aborted".to_string()),
+            res = AgentSession::refresh_resolved_api_key_outcome(
+                &candidate.model.provider,
+                &candidate.model.api,
+                has_explicit_key && candidate.is_same_provider,
+                auth_file,
+                models_file,
+            ) => res,
+        };
+        if cancel.is_cancelled() {
+            return Err("Operation aborted".to_string());
+        }
+        if let Ok(outcome) = key_outcome {
+            match outcome {
+                crate::agent_session::ApiKeyRefreshOutcome::Resolved(Some(k)) => {
+                    return Ok(Some((
+                        candidate.model.clone(),
+                        Arc::clone(&candidate.provider),
+                        Some(k.clone()),
+                        Some((candidate.model.provider.clone(), Some(k))),
+                    )));
+                }
+                crate::agent_session::ApiKeyRefreshOutcome::Resolved(None) => {
+                    if crate::agent_session::provider_allows_missing_api_key(&candidate.model) {
+                        return Ok(Some((
+                            candidate.model.clone(),
+                            Arc::clone(&candidate.provider),
+                            None,
+                            Some((candidate.model.provider.clone(), None)),
+                        )));
+                    }
+                }
+                crate::agent_session::ApiKeyRefreshOutcome::Skip => {
+                    if candidate.existing_key.is_some()
+                        || crate::agent_session::provider_allows_missing_api_key(&candidate.model)
+                    {
+                        return Ok(Some((
+                            candidate.model.clone(),
+                            Arc::clone(&candidate.provider),
+                            candidate.existing_key.clone(),
+                            None,
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(None)
     }
 
     async fn resolve(
@@ -179,56 +265,21 @@ impl SummarizationTargetSnapshot {
         ),
         String,
     > {
-        if let Some(w) = self.worker.as_ref().filter(|w| {
-            usize::try_from(w.model.context_window).unwrap_or(usize::MAX)
-                >= self.estimated_input_tokens.saturating_add(8192)
-        }) {
-            let w_key_outcome = tokio::select! {
-                _ = cancel.cancelled() => return Err("Operation aborted".to_string()),
-                res = AgentSession::refresh_resolved_api_key_outcome(
-                    &w.model.provider,
-                    &w.model.api,
-                    self.has_explicit_key && w.is_same_provider,
-                    self.auth_file.as_deref(),
-                    self.models_file.as_deref(),
-                ) => res,
-            };
-            if cancel.is_cancelled() {
-                return Err("Operation aborted".to_string());
-            }
-            if let Ok(outcome) = w_key_outcome {
-                match outcome {
-                    crate::agent_session::ApiKeyRefreshOutcome::Resolved(Some(k)) => {
-                        return Ok((
-                            w.model.clone(),
-                            Arc::clone(&w.provider),
-                            Some(k.clone()),
-                            Some((w.model.provider.clone(), Some(k))),
-                        ));
-                    }
-                    crate::agent_session::ApiKeyRefreshOutcome::Resolved(None) => {
-                        if crate::agent_session::provider_allows_missing_api_key(&w.model) {
-                            return Ok((
-                                w.model.clone(),
-                                Arc::clone(&w.provider),
-                                None,
-                                Some((w.model.provider.clone(), None)),
-                            ));
-                        }
-                    }
-                    crate::agent_session::ApiKeyRefreshOutcome::Skip => {
-                        if w.existing_key.is_some()
-                            || crate::agent_session::provider_allows_missing_api_key(&w.model)
-                        {
-                            return Ok((
-                                w.model.clone(),
-                                Arc::clone(&w.provider),
-                                w.existing_key.clone(),
-                                None,
-                            ));
-                        }
-                    }
-                }
+        for candidate in [self.auxiliary.as_ref(), self.worker.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            if let Some(chosen) = Self::resolve_candidate_target(
+                candidate,
+                self.estimated_input_tokens,
+                self.has_explicit_key,
+                self.auth_file.as_deref(),
+                self.models_file.as_deref(),
+                cancel,
+            )
+            .await?
+            {
+                return Ok(chosen);
             }
         }
 

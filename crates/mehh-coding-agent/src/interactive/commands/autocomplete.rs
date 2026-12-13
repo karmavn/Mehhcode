@@ -153,6 +153,9 @@ pub(super) fn settings_key_autocomplete_items() -> Vec<SelectItem> {
         ("steering_mode", "Mid-turn messages (one-at-a-time / all)"),
         ("follow_up_mode", "Follow-up queue (one-at-a-time / all)"),
         ("cache_retention", "Prompt cache retention (short / long / none)"),
+        ("harness_profile", "Harness discipline profile (auto / minimal / guided)"),
+        ("sticky_lead_worker", "Lock Lead after Worker escalation (on / off)"),
+        ("auxiliary_model", "Model ID for compaction summaries (or none)"),
         ("sandbox_policy", "Sandbox filesystem policy (read-only / workspace-write / full-access)"),
         ("sandbox_network", "Sandbox network mode (off / allowlist / full)"),
         ("sandbox_strict", "Fail closed when native sandbox is degraded (on / off)"),
@@ -167,6 +170,8 @@ fn settings_value_autocomplete_items_cached(
     session: Option<&AgentSession>,
     current_theme: Option<&str>,
     cached_themes: Option<&mut Option<Vec<String>>>,
+    effective_models_file: Option<&Path>,
+    cached_models: Option<&mut Option<(std::time::Instant, Vec<SelectItem>)>>,
 ) -> Vec<SelectItem> {
     match canonical_setting_key(key) {
         Some("permission_mode") => mode_autocomplete_items(session),
@@ -274,6 +279,68 @@ fn settings_value_autocomplete_items_cached(
                 SelectItem::new(val, val).with_description(d)
             })
             .collect()
+        }
+        Some("harness_profile") => {
+            let cur = session.map(|s| s.settings.harness_profile.unwrap_or_default());
+            [
+                (
+                    "auto",
+                    crate::settings::HarnessProfile::Auto,
+                    "Balanced default rules and standard context budget",
+                ),
+                (
+                    "minimal",
+                    crate::settings::HarnessProfile::Minimal,
+                    "Compact system rules",
+                ),
+                (
+                    "guided",
+                    crate::settings::HarnessProfile::Guided,
+                    "Explicit edit/verification rules and earlier pruning",
+                ),
+            ]
+            .iter()
+            .map(|&(val, p, desc)| {
+                let d = if cur == Some(p) {
+                    format!("{desc} (current)")
+                } else {
+                    desc.to_string()
+                };
+                SelectItem::new(val, val).with_description(d)
+            })
+            .collect()
+        }
+        Some("sticky_lead_worker") => {
+            let cur = session.map(|s| s.settings.sticky_lead_worker.unwrap_or(true));
+            [
+                ("on", true, "Lock Lead after Worker escalation"),
+                ("off", false, "Return to Worker after rescue window"),
+            ]
+            .iter()
+            .map(|&(val, b, desc)| {
+                let d = if cur == Some(b) {
+                    format!("{desc} (current)")
+                } else {
+                    desc.to_string()
+                };
+                SelectItem::new(val, val).with_description(d)
+            })
+            .collect()
+        }
+        Some("auxiliary_model") => {
+            let cur_is_none = session.is_some_and(|s| s.settings.auxiliary_model.is_none());
+            let mut items = vec![SelectItem::new("none", "none").with_description(
+                if cur_is_none {
+                    "Use Worker or Lead model for summarization (current)"
+                } else {
+                    "Clear auxiliary summarization model override"
+                },
+            )];
+            items.extend(model_autocomplete_items_cached(
+                effective_models_file,
+                cached_models,
+            ));
+            items
         }
         Some("sandbox_policy") => {
             let cur = session.map(|s| s.sandbox_config_snapshot().policy);
@@ -489,11 +556,16 @@ fn slash_argument_candidates_cached(
                     });
                 }
                 let replace_start = total_chars.saturating_sub(val_trimmed.chars().count());
+                let effective_models_file = caches
+                    .models_file
+                    .or_else(|| session.and_then(|s| s.models_file()));
                 let items = settings_value_autocomplete_items_cached(
                     key_tok,
                     session,
                     current_theme,
                     caches.available_themes.take(),
+                    effective_models_file,
+                    caches.models.take(),
                 );
                 Some(ArgAutocompletePlan {
                     candidates: items,

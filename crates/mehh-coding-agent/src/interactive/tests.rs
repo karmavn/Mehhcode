@@ -7663,15 +7663,18 @@ async fn sandbox_command_and_settings_rows_preserve_indices_and_enforce_trust() 
     };
     assert!(audit_out.contains("Security Audit:"));
 
-    // Settings rows: 0..7 unchanged (theme at 3, steering_mode at 5); sandbox appended at 8..10.
+    // Settings rows: 0..7 unchanged (theme at 3, steering_mode at 5); sandbox at 8..10; wave1 perf at 11..13.
     let list = build_settings_list(&session.settings);
     let items = &list.items;
-    assert_eq!(items.len(), 11);
+    assert_eq!(items.len(), 14);
     assert_eq!(items[3].id, "theme");
     assert_eq!(items[5].id, "steering_mode");
     assert_eq!(items[8].id, "sandbox_policy");
     assert_eq!(items[9].id, "sandbox_network");
     assert_eq!(items[10].id, "sandbox_strict");
+    assert_eq!(items[11].id, "harness_profile");
+    assert_eq!(items[12].id, "sticky_lead_worker");
+    assert_eq!(items[13].id, "auxiliary_model");
 
     // copy_toggle updates only the targeted sandbox subfield while preserving domains/roots.
     let mut target = Settings {
@@ -12847,4 +12850,56 @@ async fn w1_1a_autocomplete_cache_ttl_invalidation_and_async_history() {
         tokio::time::sleep(std::time::Duration::from_millis(15)).await;
     }
     assert_eq!(loaded, vec!["cargo check -p mehh-cli".to_string()]);
+}
+
+#[tokio::test]
+async fn w1_1d_meter_filtered_from_error_preview_and_settings_keys_work() {
+    let preview = super::events::extract_tool_error_preview_and_hint(
+        &[mehh_ai::ToolResultContentBlock::Text(mehh_ai::TextContent {
+            text: "error: compilation failed\n[meter: turn 2/50 | ctx 12% (3k/25k) | elapsed 4s | $0.01]\nhelp: check line 10".to_string(),
+            text_signature: None,
+        })],
+        None,
+        true,
+    );
+    assert_eq!(
+        preview,
+        vec![
+            "error: compilation failed".to_string(),
+            "help: check line 10".to_string()
+        ]
+    );
+
+    let tmp = crate::TempTestDir::new("w1_1d_settings_keys");
+    std::fs::create_dir_all(tmp.path().join(".git")).unwrap();
+    let mut session = make_test_session_in(tmp.path().to_path_buf());
+    let mut state = make_test_state();
+
+    let (k1, _) = super::commands::apply_setting_value("harness_profile", "minimal", &mut session, &mut state)
+        .await
+        .unwrap();
+    assert_eq!(k1, "harness_profile");
+    assert_eq!(
+        session.settings.harness_profile,
+        Some(crate::settings::HarnessProfile::Minimal)
+    );
+    assert!(!session.system_prompt.contains("Prefer apply_patch"));
+
+    let _ = super::commands::apply_setting_cycle_dir("harness_profile", true, &mut session, &mut state).unwrap();
+    assert_eq!(
+        session.settings.harness_profile,
+        Some(crate::settings::HarnessProfile::Guided)
+    );
+
+    let (k2, _) = super::commands::apply_setting_value("sticky_lead_worker", "off", &mut session, &mut state)
+        .await
+        .unwrap();
+    assert_eq!(k2, "sticky_lead_worker");
+    assert_eq!(session.settings.sticky_lead_worker, Some(false));
+    assert!(!mehh_ai::lock_recover(&session.lead_worker).sticky);
+
+    let _ = super::commands::apply_setting_value("auxiliary_model", "none", &mut session, &mut state)
+        .await
+        .unwrap();
+    assert_eq!(session.settings.auxiliary_model, None);
 }

@@ -433,7 +433,11 @@ pub fn apply_agent_event(state: &mut InteractiveState, event: &AgentEvent) {
                     *status = "running".to_string();
                     for block in &partial_result.content {
                         if let mehh_ai::ToolResultContentBlock::Text(ref tc) = block {
-                            for line in tc.text.lines().filter(|l| !l.trim().is_empty()) {
+                            for line in tc
+                    .text
+                    .lines()
+                    .filter(|l| !l.trim().is_empty() && !l.trim_start().starts_with("[meter: "))
+                {
                                 output_preview.push(line.to_string());
                                 if output_preview.len() > 8 {
                                     output_preview.remove(0);
@@ -541,7 +545,11 @@ pub(in crate::interactive) fn extract_tool_error_preview_and_hint(
     if is_error {
         'blocks: for block in content {
             if let mehh_ai::ToolResultContentBlock::Text(ref tc) = block {
-                for line in tc.text.lines().filter(|l| !l.trim().is_empty()) {
+                for line in tc
+                    .text
+                    .lines()
+                    .filter(|l| !l.trim().is_empty() && !l.trim_start().starts_with("[meter: "))
+                {
                     if output_preview.len() >= 8 {
                         break 'blocks;
                     }

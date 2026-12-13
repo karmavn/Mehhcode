@@ -11,9 +11,9 @@ use mehh_agent::AgentTool;
 use mehh_cli::CliArgs;
 use mehh_coding_agent::{
     copy_toggle, unwrap_deferred_call_target, AgentSession, DeferredCallTool, DeferredToolCatalog,
-    InspectionVerdict, NetworkMode, PermissionInspector, PermissionMode, SandboxBackendPreference,
-    SandboxPolicy, SessionInitOptions, SessionManager, Settings, SettingsManager, SubagentTool,
-    TodoState, TodoTool, ToolInspectionContext, ToolSearchTool,
+    HarnessProfile, InspectionVerdict, NetworkMode, PermissionInspector, PermissionMode,
+    SandboxBackendPreference, SandboxPolicy, SessionInitOptions, SessionManager, Settings,
+    SettingsManager, SubagentTool, TodoState, TodoTool, ToolInspectionContext, ToolSearchTool,
 };
 
 static TEMP_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -575,6 +575,9 @@ fn interactive_settings_keys_round_trip_copy_toggle_without_panic() {
         hide_thinking_block: Some(true),
         auto_compact: Some(false),
         cache_retention: Some(mehh_ai::CacheRetention::Long),
+        harness_profile: Some(HarnessProfile::Guided),
+        sticky_lead_worker: Some(false),
+        auxiliary_model: Some("gpt-4.1-mini".to_string()),
         ..Default::default()
     };
     let sb = source.sandbox.get_or_insert_with(Default::default);
@@ -593,6 +596,9 @@ fn interactive_settings_keys_round_trip_copy_toggle_without_panic() {
         "hide_thinking_block",
         "auto_compact",
         "cache_retention",
+        "harness_profile",
+        "sticky_lead_worker",
+        "auxiliary_model",
         "sandbox_policy",
         "sandbox_network",
         "sandbox_strict",
@@ -615,6 +621,11 @@ fn interactive_settings_keys_round_trip_copy_toggle_without_panic() {
             }
             "auto_compact" => assert_eq!(target.auto_compact, source.auto_compact),
             "cache_retention" => assert_eq!(target.cache_retention, source.cache_retention),
+            "harness_profile" => assert_eq!(target.harness_profile, source.harness_profile),
+            "sticky_lead_worker" => {
+                assert_eq!(target.sticky_lead_worker, source.sticky_lead_worker)
+            }
+            "auxiliary_model" => assert_eq!(target.auxiliary_model, source.auxiliary_model),
             "sandbox_policy" => assert_eq!(
                 target.sandbox.as_ref().and_then(|s| s.policy),
                 Some(SandboxPolicy::ReadOnly)

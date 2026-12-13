@@ -3172,9 +3172,33 @@ async fn prepare_request_appends_moim_file_delta_at_tail_when_disk_changes() {
     };
     assert!(tr1_text.contains("Goal B"), "got: {tr1_text}");
 
-    // Unchanged MOIM.md on next tool iteration: returns None.
+    // Unchanged MOIM.md on next tool iteration: must not inject MOIM delta (only per-tool-call meter).
     let tr2 = mk_tr("t2", "ok2");
     let update3 = hook(
+        mehh_agent::types::PrepareRequestContext {
+            context: mehh_agent::types::AgentContext {
+                messages: Arc::new(vec![out2[0].clone(), ast.clone(), tr2.clone()]),
+                tools: None,
+            },
+            model: faux_model(),
+            thinking_level: None,
+        },
+        CancellationToken::new(),
+    )
+    .await;
+    if let Some(upd) = update3 {
+        let out3 = apply_test_request_update(vec![out2[0].clone(), ast.clone(), tr2.clone()], upd);
+        let text3 = match out3.last().unwrap() {
+            Message::ToolResult(tr) => match &tr.content[0] {
+                mehh_ai::ToolResultContentBlock::Text(t) => t.text.clone(),
+                _ => panic!("expected text"),
+            },
+            other => panic!("expected ToolResult, got {other:?}"),
+        };
+        assert!(!text3.contains("Goal B"), "unchanged MOIM must not re-deliver Goal B: {text3}");
+        assert!(!text3.contains("<working_checklist>"), "{text3}");
+    }
+    let update3_repeat = hook(
         mehh_agent::types::PrepareRequestContext {
             context: mehh_agent::types::AgentContext {
                 messages: Arc::new(vec![out2[0].clone(), ast.clone(), tr2]),
@@ -3186,15 +3210,15 @@ async fn prepare_request_appends_moim_file_delta_at_tail_when_disk_changes() {
         CancellationToken::new(),
     )
     .await;
-    assert!(update3.is_none(), "unchanged MOIM.md must return None");
+    assert!(update3_repeat.is_none(), "unchanged MOIM.md on same tool_call_id must return None");
 
-    // Delete MOIM.md: resets hash to None without mutating prefix or emitting update.
+    // Delete MOIM.md: resets hash to None without mutating prefix or emitting MOIM update.
     std::fs::remove_file(&moim_path).unwrap();
     let tr3 = mk_tr("t3", "ok3");
     let update4 = hook(
         mehh_agent::types::PrepareRequestContext {
             context: mehh_agent::types::AgentContext {
-                messages: Arc::new(vec![out2[0].clone(), ast.clone(), tr3]),
+                messages: Arc::new(vec![out2[0].clone(), ast.clone(), tr3.clone()]),
                 tools: None,
             },
             model: faux_model(),
@@ -3203,7 +3227,17 @@ async fn prepare_request_appends_moim_file_delta_at_tail_when_disk_changes() {
         CancellationToken::new(),
     )
     .await;
-    assert!(update4.is_none(), "deleted MOIM.md must reset hash cleanly");
+    if let Some(upd) = update4 {
+        let out4 = apply_test_request_update(vec![out2[0].clone(), ast.clone(), tr3], upd);
+        let text4 = match out4.last().unwrap() {
+            Message::ToolResult(tr) => match &tr.content[0] {
+                mehh_ai::ToolResultContentBlock::Text(t) => t.text.clone(),
+                _ => panic!("expected text"),
+            },
+            other => panic!("expected ToolResult, got {other:?}"),
+        };
+        assert!(!text4.contains("<working_checklist>"), "deleted MOIM must not emit checklist: {text4}");
+    }
 
     // Recreate MOIM.md with original "Goal A": delivers again because hash was reset.
     std::fs::write(&moim_path, "Goal A").unwrap();
@@ -3339,7 +3373,7 @@ async fn prepare_request_reattaches_checklist_after_mid_turn_compaction() {
     let second = hook(
         mehh_agent::types::PrepareRequestContext {
             context: mehh_agent::types::AgentContext {
-                messages: Arc::new(second_ctx),
+                messages: Arc::new(second_ctx.clone()),
                 tools: None,
             },
             model: faux_model(),
@@ -3348,10 +3382,20 @@ async fn prepare_request_reattaches_checklist_after_mid_turn_compaction() {
         CancellationToken::new(),
     )
     .await;
-    assert!(
-        second.is_none(),
-        "post-compaction re-attach must happen at most once"
-    );
+    if let Some(upd) = second {
+        let out_second = apply_test_request_update(second_ctx, upd);
+        let text_second = match out_second.last().unwrap() {
+            Message::ToolResult(tr) => match &tr.content[0] {
+                mehh_ai::ToolResultContentBlock::Text(t) => t.text.clone(),
+                _ => panic!("expected text"),
+            },
+            other => panic!("expected ToolResult, got {other:?}"),
+        };
+        assert!(
+            !text_second.contains("<working_checklist>"),
+            "post-compaction re-attach must happen at most once: {text_second}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -6848,4 +6892,165 @@ async fn w1_1c_cache_invariant_deferred_dispatch_and_unwrapped_audit() {
         "audit log must record unwrapped target tool name, got: {:?}",
         stats.recent
     );
+}
+
+#[tokio::test]
+async fn w1_1d_summarization_target_prefers_auxiliary_over_worker_and_lead_with_key_isolation() {
+    let dir = crate::TempTestDir::new("w1_1d_aux_summarization");
+    let home = dir.path().join("home");
+    let ws = dir.path().join("ws");
+    let ws_mehh = ws.join(".mehh");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(ws.join(".git")).unwrap();
+    std::fs::create_dir_all(&ws_mehh).unwrap();
+
+    let _env_lock = crate::ENV_MUTEX.lock().await;
+    let _home = crate::HomeGuard::enter(&home, &_env_lock);
+
+    let models_file = dir.path().join("models.json");
+    let auth_file = dir.path().join("auth.json");
+    std::fs::write(
+        &models_file,
+        serde_json::json!({
+            "providers": {
+                "openai": {
+                    "api": "openai-responses",
+                    "apiKey": "sk-aux-openai",
+                    "models": [
+                        { "id": "aux-mini", "name": "Aux Mini", "contextWindow": 64000, "maxTokens": 4096 },
+                        { "id": "worker-nano", "name": "Worker Nano", "contextWindow": 64000, "maxTokens": 4096 }
+                    ]
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(&auth_file, "{}").unwrap();
+    std::fs::write(
+        ws_mehh.join("settings.json"),
+        r#"{ "auxiliaryModel": "openai/aux-mini", "workerModel": "openai/worker-nano" }"#,
+    )
+    .unwrap();
+
+    let mut lead = faux_model();
+    lead.provider = "anthropic".to_string();
+    let mut session = AgentSession::new_with_trust(
+        ws,
+        lead,
+        Arc::new(FauxProvider::new()),
+        SessionManager::in_memory(dir.path()),
+        Settings::default(),
+        true,
+    );
+    session.set_api_key(Some("sk-lead-ant".to_string()));
+    session.set_config_paths(Some(auth_file), Some(models_file));
+
+    // Reloading with auxiliary_model & worker_model loads registry and sets precedence.
+    session.reload().unwrap();
+    let (chosen_model, _prov, chosen_key) = session.summarization_target(1000);
+    assert_eq!(chosen_model.id, "aux-mini");
+    assert_eq!(chosen_key.as_deref(), Some("sk-aux-openai"));
+
+    // Clearing auxiliary_model falls back to worker_model, then to Lead if tokens exceed worker window.
+    session.set_auxiliary_model_setting(None);
+    let (worker_chosen, _prov, _) = session.summarization_target(1000);
+    assert_eq!(worker_chosen.id, "worker-nano");
+
+    let (lead_fallback, _prov, lead_key) = session.summarization_target(60_000);
+    assert_eq!(lead_fallback.id, "faux-1");
+    assert_eq!(lead_key.as_deref(), Some("sk-lead-ant"));
+}
+
+#[tokio::test]
+async fn w1_1d_turn_meter_injects_once_per_tool_call_before_trailing_moim() {
+    let mut tr_msg = mehh_ai::ToolResultMessage {
+        tool_call_id: "tc_moim".to_string(),
+        tool_name: "read".to_string(),
+        content: vec![mehh_ai::ToolResultContentBlock::Text(mehh_ai::TextContent {
+            text: "file body\n\n<working_checklist>\nActive tasks:\n[ ] #1 keep alive\n</working_checklist>".to_string(),
+            text_signature: None,
+        })],
+        details: None,
+        is_error: false,
+        timestamp: now_ms(),
+        duration_ms: None,
+        usage: None,
+    };
+    super::prompt::insert_meter_before_trailing_moim(
+        &mut tr_msg,
+        "[meter: turn 1/50 | ctx 10% (2k/20k) | elapsed 0s | $0.00]",
+    );
+    let inserted = match &tr_msg.content[0] {
+        mehh_ai::ToolResultContentBlock::Text(t) => t.text.as_str(),
+        _ => panic!("expected text"),
+    };
+    assert!(inserted.contains("[meter: turn 1/50 |"), "{inserted}");
+    assert!(
+        !crate::todo::trailing_generated_moim_spans(inserted).is_empty(),
+        "trailing <working_checklist> must remain trailing after meter insert: {inserted}"
+    );
+
+    let dir = crate::TempTestDir::new("w1_1d_meter_hook");
+    let session = AgentSession::new_with_trust(
+        dir.path().to_path_buf(),
+        faux_model(),
+        Arc::new(FauxProvider::new()),
+        SessionManager::in_memory(dir.path()),
+        Settings::default(),
+        true,
+    );
+    let (user, _h, cfg) = session.prepare_prompt("run");
+    let hook = cfg.prepare_request.expect("prepare_request hook");
+    let ast = Message::Assistant(mehh_ai::faux_assistant_message("a1"));
+    let tr = Message::ToolResult(mehh_ai::ToolResultMessage {
+        tool_call_id: "tc_1".to_string(),
+        tool_name: "read".to_string(),
+        content: vec![mehh_ai::ToolResultContentBlock::Text(mehh_ai::TextContent {
+            text: "output".to_string(),
+            text_signature: None,
+        })],
+        details: None,
+        is_error: false,
+        timestamp: now_ms(),
+        duration_ms: None,
+        usage: None,
+    });
+
+    let upd1 = hook(
+        mehh_agent::types::PrepareRequestContext {
+            context: mehh_agent::types::AgentContext {
+                messages: Arc::new(vec![user.clone(), ast.clone(), tr.clone()]),
+                tools: None,
+            },
+            model: faux_model(),
+            thinking_level: None,
+        },
+        tokio_util::sync::CancellationToken::new(),
+    )
+    .await
+    .expect("first evaluation of tc_1 must inject meter via tail_replacement");
+    let tail_text = match upd1.tail_replacement.expect("tail_replacement") {
+        Message::ToolResult(t) => match &t.content[0] {
+            mehh_ai::ToolResultContentBlock::Text(c) => c.text.clone(),
+            _ => panic!("expected text"),
+        },
+        _ => panic!("expected ToolResult"),
+    };
+    assert!(tail_text.contains("[meter: turn "), "{tail_text}");
+
+    // Second prepare_request call for the SAME tool_call_id must NOT re-inject.
+    let upd2 = hook(
+        mehh_agent::types::PrepareRequestContext {
+            context: mehh_agent::types::AgentContext {
+                messages: Arc::new(vec![user, ast, tr]),
+                tools: None,
+            },
+            model: faux_model(),
+            thinking_level: None,
+        },
+        tokio_util::sync::CancellationToken::new(),
+    )
+    .await;
+    assert!(upd2.is_none(), "same tool_call_id must not be metered twice");
 }

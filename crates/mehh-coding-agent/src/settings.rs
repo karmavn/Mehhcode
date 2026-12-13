@@ -371,6 +371,41 @@ pub struct SandboxSettings {
     pub backend: Option<mehh_sandbox::SandboxBackendPreference>,
 }
 
+/// Behavioral profile for harness instructions and compaction thresholds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HarnessProfile {
+    #[default]
+    Auto,
+    Minimal,
+    Guided,
+}
+
+impl HarnessProfile {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Minimal => "minimal",
+            Self::Guided => "guided",
+        }
+    }
+}
+
+impl std::str::FromStr for HarnessProfile {
+    type Err = String;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" | "default" => Ok(Self::Auto),
+            "minimal" | "min" => Ok(Self::Minimal),
+            "guided" | "strict" => Ok(Self::Guided),
+            other => Err(format!(
+                "Invalid harness_profile '{other}'. Choose: auto, minimal, guided"
+            )),
+        }
+    }
+}
+
 /// Application and session settings.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -400,9 +435,13 @@ pub struct Settings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker_model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auxiliary_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lead_turns: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sticky_lead_worker: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness_profile: Option<HarnessProfile>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub web: Option<WebSettings>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -562,8 +601,10 @@ impl SettingsManager {
             hide_thinking_block: overlay.hide_thinking_block.or(base.hide_thinking_block),
             permission_mode: overlay.permission_mode.or(base.permission_mode),
             worker_model: overlay.worker_model.or(base.worker_model),
+            auxiliary_model: overlay.auxiliary_model.or(base.auxiliary_model),
             lead_turns: overlay.lead_turns.or(base.lead_turns),
             sticky_lead_worker: overlay.sticky_lead_worker.or(base.sticky_lead_worker),
+            harness_profile: overlay.harness_profile.or(base.harness_profile),
             web: merge_web_settings(base.web, overlay.web),
             cache_retention: overlay.cache_retention.or(base.cache_retention),
             sandbox: merge_sandbox_settings(base.sandbox, overlay.sandbox),
@@ -876,8 +917,10 @@ mod tests {
             hide_thinking_block: Some(true),
             permission_mode: Some(crate::tool_inspection::PermissionMode::SmartApprove),
             worker_model: None,
+            auxiliary_model: Some("openai/gpt-4.1-mini".to_string()),
             lead_turns: None,
             sticky_lead_worker: Some(false),
+            harness_profile: Some(HarnessProfile::Guided),
             web: None,
             cache_retention: None,
             sandbox: None,
@@ -907,8 +950,10 @@ mod tests {
             hide_thinking_block: Some(false),
             permission_mode: Some(crate::tool_inspection::PermissionMode::SmartApprove),
             worker_model: Some("gemini-2.5-flash".to_string()),
+            auxiliary_model: Some("claude-3-5-haiku".to_string()),
             lead_turns: Some(2),
             sticky_lead_worker: Some(false),
+            harness_profile: Some(HarnessProfile::Minimal),
             web: None,
             cache_retention: None,
             sandbox: None,
@@ -927,8 +972,10 @@ mod tests {
             hide_thinking_block: Some(true),
             permission_mode: Some(crate::tool_inspection::PermissionMode::Auto),
             worker_model: None,
+            auxiliary_model: None,
             lead_turns: None,
             sticky_lead_worker: None,
+            harness_profile: Some(HarnessProfile::Guided),
             web: None,
             cache_retention: None,
             sandbox: None,
@@ -950,8 +997,10 @@ mod tests {
             Some(crate::tool_inspection::PermissionMode::Auto)
         );
         assert_eq!(merged.worker_model.as_deref(), Some("gemini-2.5-flash"));
+        assert_eq!(merged.auxiliary_model.as_deref(), Some("claude-3-5-haiku"));
         assert_eq!(merged.lead_turns, Some(2));
         assert_eq!(merged.sticky_lead_worker, Some(false));
+        assert_eq!(merged.harness_profile, Some(HarnessProfile::Guided));
     }
 
     #[test]
@@ -1470,5 +1519,32 @@ mod tests {
             merged_cfg.denied_domains,
             vec!["bad.example".to_string(), "extra.bad.example".to_string()]
         );
+    }
+
+    #[test]
+    fn harness_profile_parse_and_serde_roundtrip() {
+        assert_eq!("auto".parse::<HarnessProfile>().unwrap(), HarnessProfile::Auto);
+        assert_eq!(
+            "minimal".parse::<HarnessProfile>().unwrap(),
+            HarnessProfile::Minimal
+        );
+        assert_eq!(
+            "guided".parse::<HarnessProfile>().unwrap(),
+            HarnessProfile::Guided
+        );
+        assert!("unknown".parse::<HarnessProfile>().is_err());
+
+        let json = serde_json::json!({
+            "harnessProfile": "guided",
+            "auxiliaryModel": "anthropic/claude-haiku",
+            "stickyLeadWorker": false
+        });
+        let parsed: Settings = serde_json::from_value(json).unwrap();
+        assert_eq!(parsed.harness_profile, Some(HarnessProfile::Guided));
+        assert_eq!(
+            parsed.auxiliary_model.as_deref(),
+            Some("anthropic/claude-haiku")
+        );
+        assert_eq!(parsed.sticky_lead_worker, Some(false));
     }
 }

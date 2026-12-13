@@ -16,6 +16,9 @@ pub fn copy_toggle(target: &mut Settings, source: &Settings, key: &str) {
         "hide_thinking_block" => target.hide_thinking_block = source.hide_thinking_block,
         "auto_compact" => target.auto_compact = source.auto_compact,
         "cache_retention" => target.cache_retention = source.cache_retention,
+        "harness_profile" => target.harness_profile = source.harness_profile,
+        "sticky_lead_worker" => target.sticky_lead_worker = source.sticky_lead_worker,
+        "auxiliary_model" => target.auxiliary_model = source.auxiliary_model.clone(),
         "sandbox_policy" => {
             if let Some(p) = source.sandbox.as_ref().and_then(|s| s.policy) {
                 target.sandbox.get_or_insert_with(Default::default).policy = Some(p);
@@ -747,6 +750,74 @@ pub(in crate::interactive) fn build_settings_list_with_themes(
                 "Block execution if full native isolation is unavailable".to_string(),
             ),
         ]),
+        SettingItem::new(
+            "harness_profile",
+            "Harness profile",
+            settings.harness_profile.unwrap_or_default().as_str(),
+        )
+        .with_category("PERFORMANCE")
+        .with_values(vec![
+            "auto".to_string(),
+            "minimal".to_string(),
+            "guided".to_string(),
+        ])
+        .with_description("Prompt verbosity and harness discipline profile")
+        .with_value_descriptions(vec![
+            (
+                "auto".to_string(),
+                "Balanced default rules and standard context budget".to_string(),
+            ),
+            (
+                "minimal".to_string(),
+                "Compact system rules for experienced workflows".to_string(),
+            ),
+            (
+                "guided".to_string(),
+                "Explicit edit planning, verification, and earlier pruning guardrails".to_string(),
+            ),
+        ]),
+        SettingItem::new(
+            "sticky_lead_worker",
+            "Sticky lead/worker",
+            if settings.sticky_lead_worker.unwrap_or(true) {
+                "on"
+            } else {
+                "off"
+            },
+        )
+        .with_category("PERFORMANCE")
+        .with_values(vec!["on".to_string(), "off".to_string()])
+        .with_description("Lock routing to Lead after a Worker escalation")
+        .with_value_descriptions(vec![
+            (
+                "on".to_string(),
+                "Keep Lead active once Worker escalates (prevents oscillation)".to_string(),
+            ),
+            (
+                "off".to_string(),
+                "Return to Worker after a bounded Lead rescue window".to_string(),
+            ),
+        ]),
+        {
+            let current_aux = settings.auxiliary_model.as_deref().unwrap_or("none");
+            let mut aux_values = vec!["none".to_string()];
+            for candidate in [
+                settings.auxiliary_model.as_deref(),
+                settings.worker_model.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                let trimmed = candidate.trim();
+                if !trimmed.is_empty() && !aux_values.iter().any(|v| v == trimmed) {
+                    aux_values.push(trimmed.to_string());
+                }
+            }
+            SettingItem::new("auxiliary_model", "Auxiliary model", current_aux)
+                .with_category("PERFORMANCE")
+                .with_values(aux_values)
+                .with_description("Dedicated cheap model for compaction summaries (/settings auxiliary_model <id>)")
+        },
     ];
     SettingsList::new(items, 7)
 }
@@ -1008,6 +1079,40 @@ pub(in crate::interactive) fn apply_setting_cycle_dir(
             session.set_cache_retention(Some(next));
             Ok(format!("Prompt cache → {}", cache_retention_label(next)))
         }
+        "harness_profile" => {
+            let order = [
+                crate::settings::HarnessProfile::Auto,
+                crate::settings::HarnessProfile::Minimal,
+                crate::settings::HarnessProfile::Guided,
+            ];
+            let current = session.settings.harness_profile.unwrap_or_default();
+            let curr_idx = order.iter().position(|&p| p == current).unwrap_or(0);
+            let next = order[cycle_index(order.len(), curr_idx, forward)];
+            session.settings.harness_profile = Some(next);
+            session.rebuild_system_prompt();
+            Ok(format!("Harness profile → {}", next.as_str()))
+        }
+        "sticky_lead_worker" => {
+            let next = !session.settings.sticky_lead_worker.unwrap_or(true);
+            session.settings.sticky_lead_worker = Some(next);
+            mehh_ai::lock_recover(&session.lead_worker).sticky = next;
+            Ok(if next {
+                "Sticky lead/worker → on".to_string()
+            } else {
+                "Sticky lead/worker → off".to_string()
+            })
+        }
+        "auxiliary_model" => {
+            if session.settings.auxiliary_model.is_some() {
+                session.set_auxiliary_model_setting(None);
+                Ok("Auxiliary model → none".to_string())
+            } else if let Some(wm) = session.settings.worker_model.clone() {
+                session.set_auxiliary_model_setting(Some(wm.clone()));
+                Ok(format!("Auxiliary model → {wm}"))
+            } else {
+                Ok("Auxiliary model → none (use /settings auxiliary_model <model> to set)".to_string())
+            }
+        }
         "sandbox_policy" => {
             if !session.trusted || session.no_approve() {
                 anyhow::bail!(
@@ -1077,6 +1182,9 @@ pub(super) fn canonical_setting_key(raw: &str) -> Option<&'static str> {
         "steering_mode" | "steering" | "mid_turn" => Some("steering_mode"),
         "follow_up_mode" | "follow_up" | "followup" => Some("follow_up_mode"),
         "cache_retention" | "cache" | "prompt_cache" => Some("cache_retention"),
+        "harness_profile" | "profile" => Some("harness_profile"),
+        "sticky_lead_worker" | "sticky_worker" => Some("sticky_lead_worker"),
+        "auxiliary_model" | "aux_model" => Some("auxiliary_model"),
         "sandbox_policy" | "sandbox" => Some("sandbox_policy"),
         "sandbox_network" | "sandbox_net" => Some("sandbox_network"),
         "sandbox_strict" | "strict" => Some("sandbox_strict"),
@@ -1145,7 +1253,7 @@ pub(in crate::interactive) async fn apply_setting_value(
 ) -> anyhow::Result<(String, String)> {
     let Some(key) = canonical_setting_key(raw_key) else {
         anyhow::bail!(
-            "Unknown setting '{raw_key}'. Available: permission_mode, thinking, auto_compact, theme, thinking_blocks, steering_mode, follow_up_mode, cache_retention, sandbox_policy, sandbox_network, sandbox_strict"
+            "Unknown setting '{raw_key}'. Available: permission_mode, thinking, auto_compact, theme, thinking_blocks, steering_mode, follow_up_mode, cache_retention, harness_profile, sticky_lead_worker, auxiliary_model, sandbox_policy, sandbox_network, sandbox_strict"
         );
     };
     let val = raw_value.trim();
@@ -1228,6 +1336,39 @@ pub(in crate::interactive) async fn apply_setting_value(
             let retention = parse_cache_retention(val)?;
             session.set_cache_retention(Some(retention));
             format!("Prompt cache → {}", cache_retention_label(retention))
+        }
+        "harness_profile" => {
+            let profile = val
+                .parse::<crate::settings::HarnessProfile>()
+                .map_err(|e| anyhow::anyhow!(e))?;
+            session.settings.harness_profile = Some(profile);
+            session.rebuild_system_prompt();
+            format!("Harness profile → {}", profile.as_str())
+        }
+        "sticky_lead_worker" => {
+            let enabled = parse_bool_toggle(
+                val,
+                &["on", "true", "yes", "1"],
+                &["off", "false", "no", "0"],
+                "on, off",
+            )?;
+            session.settings.sticky_lead_worker = Some(enabled);
+            mehh_ai::lock_recover(&session.lead_worker).sticky = enabled;
+            if enabled {
+                "Sticky lead/worker → on".to_string()
+            } else {
+                "Sticky lead/worker → off".to_string()
+            }
+        }
+        "auxiliary_model" => {
+            let lower = val.to_ascii_lowercase();
+            if matches!(lower.as_str(), "none" | "off" | "clear" | "default" | "") {
+                session.set_auxiliary_model_setting(None);
+                "Auxiliary model → none".to_string()
+            } else {
+                session.set_auxiliary_model_setting(Some(val.to_string()));
+                format!("Auxiliary model → {val}")
+            }
         }
         "sandbox_policy" => {
             if !session.trusted || session.no_approve() {

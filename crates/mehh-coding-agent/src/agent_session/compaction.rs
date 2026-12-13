@@ -171,30 +171,60 @@ fn truncate_tool_result_blocks_for_proactive_prune(
 }
 
 impl AgentSession {
-    /// Selects the Worker model/provider/key for summarization when configured with valid auth
-    /// and sufficient context window (`>= estimated_input_tokens + 8192`), else falls back to Lead.
+    fn pick_eligible_summarization_candidate(
+        &self,
+        candidate_model: &Model,
+        candidate_provider: &Arc<dyn LlmProvider>,
+        candidate_key: Option<&String>,
+        estimated_input_tokens: usize,
+    ) -> Option<(Model, Arc<dyn LlmProvider>, Option<String>)> {
+        let is_same_provider = candidate_model
+            .provider
+            .eq_ignore_ascii_case(&self.model.provider);
+        let key = candidate_key
+            .cloned()
+            .or_else(|| is_same_provider.then(|| self.api_key.clone()).flatten());
+        if (key.is_some() || provider_allows_missing_api_key(candidate_model))
+            && usize::try_from(candidate_model.context_window).unwrap_or(usize::MAX)
+                >= estimated_input_tokens.saturating_add(8192)
+        {
+            Some((
+                candidate_model.clone(),
+                Arc::clone(candidate_provider),
+                key,
+            ))
+        } else {
+            None
+        }
+    }
+
+    /// Selects the summarization target (`auxiliary_model -> worker_model -> self.model`) when
+    /// configured with valid auth and sufficient context window (`>= estimated_input_tokens + 8192`).
     pub(crate) fn summarization_target(
         &self,
         estimated_input_tokens: usize,
     ) -> (Model, Arc<dyn LlmProvider>, Option<String>) {
+        if let Some(ref aux) = self.auxiliary_target {
+            if let Some(chosen) = self.pick_eligible_summarization_candidate(
+                &aux.model,
+                &aux.provider,
+                aux.api_key.as_ref(),
+                estimated_input_tokens,
+            ) {
+                return chosen;
+            }
+        }
         let lw = mehh_ai::lock_recover(&self.lead_worker);
         if let (Some(worker_model), Some(worker_provider)) =
             (lw.worker_model(), lw.worker_provider())
         {
-            let is_same_provider = worker_model.provider.eq_ignore_ascii_case(&self.model.provider);
-            let worker_key = lw
-                .worker_api_key
-                .clone()
-                .or_else(|| is_same_provider.then(|| self.api_key.clone()).flatten());
-            if (worker_key.is_some() || provider_allows_missing_api_key(worker_model))
-                && usize::try_from(worker_model.context_window).unwrap_or(usize::MAX)
-                    >= estimated_input_tokens.saturating_add(8192)
-            {
-                return (
-                    worker_model.clone(),
-                    Arc::clone(worker_provider),
-                    worker_key,
-                );
+            if let Some(chosen) = self.pick_eligible_summarization_candidate(
+                worker_model,
+                worker_provider,
+                lw.worker_api_key.as_ref(),
+                estimated_input_tokens,
+            ) {
+                return chosen;
             }
         }
         (
