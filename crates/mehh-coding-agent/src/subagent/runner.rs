@@ -728,13 +728,17 @@ impl SubagentTool {
             let verify_cwd = self.cwd.clone();
             let verify_insp = self.inspection_manager.clone();
             let child_sid = format!("subagent:{}", identity.agent_id);
-            base_config.after_tool_call = Some(Arc::new(move |mut after_ctx, _cancel| {
+            let turn_modified = Arc::new(std::sync::Mutex::new(
+                crate::post_edit_check::TurnModifiedFiles::default(),
+            ));
+            base_config.after_tool_call = Some(Arc::new(move |mut after_ctx, cancel| {
                 let lw = lw.clone();
                 let sb = sb.clone();
                 let audit = audit.clone();
                 let verify_cwd = verify_cwd.clone();
                 let verify_insp = verify_insp.clone();
                 let child_sid = child_sid.clone();
+                let turn_modified = turn_modified.clone();
                 Box::pin(async move {
                     if let Some(ref lw) = lw {
                         lw.lock()
@@ -754,6 +758,9 @@ impl SubagentTool {
                                 rt,
                                 sb.as_ref(),
                                 verify_insp.as_deref(),
+                                &turn_modified,
+                                cancel,
+                                None,
                             )
                             .await
                             {

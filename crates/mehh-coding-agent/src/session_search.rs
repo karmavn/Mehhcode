@@ -3,6 +3,7 @@
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
 use std::time::SystemTime;
 
 use async_trait::async_trait;
@@ -27,11 +28,25 @@ const MAX_READ_TOTAL_CHARS: usize = 16000;
 /// Read-only tool for browsing, reading, and BM25-searching past workspace sessions and spill files.
 pub struct SessionSearchTool {
     cwd: PathBuf,
+    session_dir_slot: Arc<RwLock<Option<PathBuf>>>,
 }
 
 impl SessionSearchTool {
     pub fn new(cwd: PathBuf) -> Self {
-        Self { cwd }
+        Self {
+            cwd,
+            session_dir_slot: Arc::new(RwLock::new(None)),
+        }
+    }
+
+    pub fn with_session_dir_slot(
+        cwd: PathBuf,
+        session_dir_slot: Arc<RwLock<Option<PathBuf>>>,
+    ) -> Self {
+        Self {
+            cwd,
+            session_dir_slot,
+        }
     }
 }
 
@@ -190,9 +205,19 @@ fn inspect_header(path: &Path) -> Option<(String, String)> {
     Some((header.id, header.timestamp))
 }
 
-fn list_safe_session_files(cwd: &Path) -> Result<Vec<SafeSessionFile>, String> {
-    let dir = crate::session::session_dir_for_cwd(cwd)
-        .map_err(|e| format!("Failed to resolve session directory: {e}"))?;
+fn list_safe_session_files(
+    cwd: &Path,
+    active_session_dir: Option<&Path>,
+    cancel: &CancellationToken,
+) -> Result<Vec<SafeSessionFile>, String> {
+    if cancel.is_cancelled() {
+        return Err("Operation cancelled".to_string());
+    }
+    let dir = match active_session_dir {
+        Some(custom) => custom.to_path_buf(),
+        None => crate::session::session_dir_for_cwd(cwd)
+            .map_err(|e| format!("Failed to resolve session directory: {e}"))?,
+    };
     if !dir.exists() {
         return Ok(Vec::new());
     }
@@ -210,6 +235,9 @@ fn list_safe_session_files(cwd: &Path) -> Result<Vec<SafeSessionFile>, String> {
         .map_err(|e| format!("Failed reading session directory '{}': {e}", dir.display()))?;
     let mut files = Vec::new();
     for entry in entries.flatten() {
+        if cancel.is_cancelled() {
+            return Err("Operation cancelled".to_string());
+        }
         let path = entry.path();
         if crate::skills::is_link_entry(&path) {
             continue;
@@ -375,13 +403,22 @@ fn parse_session_file(
     (overview, records)
 }
 
-fn execute_browse(cwd: &Path, limit: usize, offset: usize) -> Result<AgentToolResult, String> {
-    let files = list_safe_session_files(cwd)?;
+fn execute_browse(
+    cwd: &Path,
+    active_session_dir: Option<&Path>,
+    limit: usize,
+    offset: usize,
+    cancel: &CancellationToken,
+) -> Result<AgentToolResult, String> {
+    let files = list_safe_session_files(cwd, active_session_dir, cancel)?;
     let total = files.len();
     let page: Vec<&SafeSessionFile> = files.iter().skip(offset).take(limit).collect();
     let mut budget = 0usize;
     let mut rows = Vec::with_capacity(page.len());
     for sf in page {
+        if cancel.is_cancelled() {
+            return Err("Operation cancelled".to_string());
+        }
         let (overview, _) = parse_session_file(sf, &mut budget);
         rows.push(overview);
     }
@@ -429,13 +466,18 @@ fn execute_browse(cwd: &Path, limit: usize, offset: usize) -> Result<AgentToolRe
 
 fn execute_read(
     cwd: &Path,
+    active_session_dir: Option<&Path>,
     session_id: &str,
     limit: usize,
     offset: usize,
+    cancel: &CancellationToken,
 ) -> Result<AgentToolResult, String> {
-    let files = list_safe_session_files(cwd)?;
+    let files = list_safe_session_files(cwd, active_session_dir, cancel)?;
     let sf = resolve_safe_session(&files, session_id)
         .ok_or_else(|| format!("Session '{session_id}' not found in workspace session store"))?;
+    if cancel.is_cancelled() {
+        return Err("Operation cancelled".to_string());
+    }
     let mut budget = 0usize;
     let (overview, records) = parse_session_file(sf, &mut budget);
     let total = records.len();
@@ -476,11 +518,13 @@ fn execute_read(
 
 fn execute_search(
     cwd: &Path,
+    active_session_dir: Option<&Path>,
     query: &str,
     session_filter: Option<&str>,
     limit: usize,
+    cancel: &CancellationToken,
 ) -> Result<AgentToolResult, String> {
-    let files = list_safe_session_files(cwd)?;
+    let files = list_safe_session_files(cwd, active_session_dir, cancel)?;
     let target_files: Vec<&SafeSessionFile> = if let Some(filter_id) = session_filter {
         let sf = resolve_safe_session(&files, filter_id)
             .ok_or_else(|| format!("Session '{filter_id}' not found in workspace session store"))?;
@@ -492,6 +536,9 @@ fn execute_search(
     let mut budget = 0usize;
     let mut records = Vec::new();
     for sf in target_files {
+        if cancel.is_cancelled() {
+            return Err("Operation cancelled".to_string());
+        }
         if budget >= MAX_TOTAL_BYTES {
             break;
         }
@@ -604,7 +651,11 @@ fn execute_search_spill(
     spill_file: &str,
     query: &str,
     limit: usize,
+    cancel: &CancellationToken,
 ) -> Result<AgentToolResult, String> {
+    if cancel.is_cancelled() {
+        return Err("Operation cancelled".to_string());
+    }
     let trimmed = spill_file.trim();
     if trimmed.is_empty() || trimmed.contains('\0') {
         return Err("Invalid 'spill_file' parameter: expected a non-empty file name or path".to_string());
@@ -763,9 +814,12 @@ impl AgentTool for SessionSearchTool {
         &self,
         _tool_call_id: &str,
         params: Map<String, Value>,
-        _cancel: CancellationToken,
+        cancel: CancellationToken,
         _on_update: Option<AgentToolUpdateCallback>,
     ) -> Result<AgentToolResult, String> {
+        if cancel.is_cancelled() {
+            return Err("Operation cancelled".to_string());
+        }
         let mode = params
             .get("mode")
             .and_then(|v| v.as_str())
@@ -790,10 +844,13 @@ impl AgentTool for SessionSearchTool {
         };
 
         let cwd = self.cwd.clone();
+        let active_dir = mehh_ai::read_recover(&self.session_dir_slot).clone();
         match mode.as_str() {
-            "browse" => tokio::task::spawn_blocking(move || execute_browse(&cwd, limit, offset))
-                .await
-                .map_err(|e| format!("session_search browse task failed: {e}"))?,
+            "browse" => tokio::task::spawn_blocking(move || {
+                execute_browse(&cwd, active_dir.as_deref(), limit, offset, &cancel)
+            })
+            .await
+            .map_err(|e| format!("session_search browse task failed: {e}"))?,
             "read" => {
                 let sid = params
                     .get("session_id")
@@ -802,9 +859,11 @@ impl AgentTool for SessionSearchTool {
                     .filter(|s| !s.is_empty())
                     .ok_or_else(|| "Mode 'read' requires 'session_id'".to_string())?
                     .to_string();
-                tokio::task::spawn_blocking(move || execute_read(&cwd, &sid, limit, offset))
-                    .await
-                    .map_err(|e| format!("session_search read task failed: {e}"))?
+                tokio::task::spawn_blocking(move || {
+                    execute_read(&cwd, active_dir.as_deref(), &sid, limit, offset, &cancel)
+                })
+                .await
+                .map_err(|e| format!("session_search read task failed: {e}"))?
             }
             "search" => {
                 let query = params
@@ -821,7 +880,14 @@ impl AgentTool for SessionSearchTool {
                     .filter(|s| !s.is_empty())
                     .map(str::to_string);
                 tokio::task::spawn_blocking(move || {
-                    execute_search(&cwd, &query, session_filter.as_deref(), limit)
+                    execute_search(
+                        &cwd,
+                        active_dir.as_deref(),
+                        &query,
+                        session_filter.as_deref(),
+                        limit,
+                        &cancel,
+                    )
                 })
                 .await
                 .map_err(|e| format!("session_search search task failed: {e}"))?
@@ -841,9 +907,11 @@ impl AgentTool for SessionSearchTool {
                     .filter(|s| !s.is_empty())
                     .ok_or_else(|| "Mode 'search_spill' requires 'spill_file'".to_string())?
                     .to_string();
-                tokio::task::spawn_blocking(move || execute_search_spill(&spill_file, &query, limit))
-                    .await
-                    .map_err(|e| format!("session_search search_spill task failed: {e}"))?
+                tokio::task::spawn_blocking(move || {
+                    execute_search_spill(&spill_file, &query, limit, &cancel)
+                })
+                .await
+                .map_err(|e| format!("session_search search_spill task failed: {e}"))?
             }
             other => Err(format!(
                 "Invalid mode '{other}'; expected 'search', 'browse', 'read', or 'search_spill'"
@@ -1058,5 +1126,73 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.contains("outside canonical spill directory"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn active_session_dir_slot_overrides_default_dir_and_cancel_aborts() {
+        let dir = crate::TempTestDir::new("session_search_custom_dir");
+        let custom_dir = dir.path().join("custom_sessions");
+        std::fs::create_dir_all(&custom_dir).unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let header = SessionHeader {
+            kind: "session".to_string(),
+            version: 3,
+            id: "sess-custom".to_string(),
+            timestamp: "2026-12-13T10:00:00.000Z".to_string(),
+            cwd: ws.to_string_lossy().to_string(),
+            parent_session: None,
+        };
+        let custom_id = header.id.clone();
+        let sess_path = custom_dir.join("custom.jsonl");
+        let entry = SessionEntry {
+            id: "e1".to_string(),
+            parent_id: None,
+            timestamp: "2026-12-13T10:00:00Z".to_string(),
+            kind: SessionEntryKind::Message {
+                message: Message::User(UserMessage {
+                    content: UserContent::Text("custom_session_dir_marker_xyz".to_string()),
+                    timestamp: 1000,
+                }),
+            },
+        };
+        std::fs::write(
+            &sess_path,
+            format!(
+                "{}\n{}\n",
+                serde_json::to_string(&header).unwrap(),
+                serde_json::to_string(&entry).unwrap(),
+            ),
+        )
+        .unwrap();
+
+        let slot = Arc::new(RwLock::new(Some(custom_dir.clone())));
+        let tool = SessionSearchTool::with_session_dir_slot(ws.clone(), slot);
+
+        let mut browse_args = Map::new();
+        browse_args.insert("mode".into(), json!("browse"));
+        let res = tool
+            .execute("cb1", browse_args, CancellationToken::new(), None)
+            .await
+            .expect("browse custom dir");
+        assert!(result_text(&res).contains(&custom_id));
+
+        let mut search_args = Map::new();
+        search_args.insert("mode".into(), json!("search"));
+        search_args.insert("query".into(), json!("custom_session_dir_marker_xyz"));
+        let res_s = tool
+            .execute("cs1", search_args.clone(), CancellationToken::new(), None)
+            .await
+            .expect("search custom dir");
+        assert!(result_text(&res_s).contains(&custom_id));
+
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        let err = tool
+            .execute("cc1", search_args, cancelled, None)
+            .await
+            .unwrap_err();
+        assert!(err.to_ascii_lowercase().contains("cancel"), "{err}");
     }
 }

@@ -611,6 +611,7 @@ type SpeculativeMeta = (
     String,
     serde_json::Map<String, serde_json::Value>,
     crate::types::SpeculativeApproval,
+    CancellationToken,
 );
 
 enum SpeculativeOutcome {
@@ -623,7 +624,17 @@ struct SpeculativeEntry {
     name: String,
     arguments: serde_json::Map<String, serde_json::Value>,
     approval: crate::types::SpeculativeApproval,
-    outcome: SpeculativeOutcome,
+    cancel: CancellationToken,
+    consumed: bool,
+    outcome: Option<SpeculativeOutcome>,
+}
+
+impl Drop for SpeculativeEntry {
+    fn drop(&mut self) {
+        if !self.consumed {
+            self.cancel.cancel();
+        }
+    }
 }
 
 struct SpeculativePool {
@@ -752,6 +763,7 @@ fn maybe_spawn_speculative(
     let tool_owned = Arc::clone(tool);
     let id_owned = tc.id.clone();
     let spec_cancel = pool.cancel.child_token();
+    let spec_cancel_meta = spec_cancel.clone();
     let fut: futures::future::BoxFuture<'static, (Result<AgentToolResult, String>, u64)> =
         Box::pin(async move {
             let start = std::time::Instant::now();
@@ -764,7 +776,12 @@ fn maybe_spawn_speculative(
 
     pool.metas.insert(
         tc.id.clone(),
-        (tc.name.clone(), tc.arguments.clone(), approval),
+        (
+            tc.name.clone(),
+            tc.arguments.clone(),
+            approval,
+            spec_cancel_meta,
+        ),
     );
     pool.in_flight.push((tc.id.clone(), fut));
 }
@@ -774,7 +791,7 @@ fn pop_matching_speculative(
     tc: &ToolCall,
 ) -> Option<SpeculativeEntry> {
     let pool = pool?;
-    let (name, arguments, approval) = pool.metas.remove(&tc.id)?;
+    let (name, arguments, approval, cancel) = pool.metas.remove(&tc.id)?;
     let outcome = if let Some(ready) = pool.ready.remove(&tc.id) {
         SpeculativeOutcome::Ready(ready)
     } else {
@@ -788,9 +805,12 @@ fn pop_matching_speculative(
             name,
             arguments,
             approval,
-            outcome,
+            cancel,
+            consumed: false,
+            outcome: Some(outcome),
         })
     } else {
+        cancel.cancel();
         None
     }
 }
@@ -1273,18 +1293,21 @@ async fn execute_single_tool(
     // canonical target paths for `tool.execute`.
     let args_for_after = config.after_tool_call.as_ref().map(|_| validated_args.clone());
     let mut used_speculative = None;
-    if let Some(entry) = spec_entry {
+    if let Some(mut entry) = spec_entry {
         if entry.id == tool_call.id
             && entry.name == tool_call.name
             && entry.arguments == tool_call.arguments
             && entry.approval.approved_path == approved_path
             && entry.approval.approved_paths == approved_paths
         {
-            let (res, dur) = match entry.outcome {
-                SpeculativeOutcome::Ready(pair) => pair,
-                SpeculativeOutcome::Pending(fut) => fut.await,
-            };
-            used_speculative = Some((res, Some(dur)));
+            if let Some(outcome) = entry.outcome.take() {
+                let (res, dur) = match outcome {
+                    SpeculativeOutcome::Ready(pair) => pair,
+                    SpeculativeOutcome::Pending(fut) => fut.await,
+                };
+                entry.consumed = true;
+                used_speculative = Some((res, Some(dur)));
+            }
         }
     }
     let (exec_res, duration_ms) = match used_speculative {
@@ -4271,5 +4294,44 @@ mod tests {
         .await;
         assert!(!msgs3.iter().any(|m| format!("{m:?}").contains("spec-read:")));
         assert!(msgs3.iter().any(|m| format!("{m:?}").contains("blocked by policy")));
+    }
+
+    #[test]
+    fn dropped_unconsumed_speculative_entry_cancels_token_immediately() {
+        let cancel = CancellationToken::new();
+        let entry = SpeculativeEntry {
+            id: "s1".to_string(),
+            name: "read".to_string(),
+            arguments: serde_json::Map::new(),
+            approval: crate::types::SpeculativeApproval::default(),
+            cancel: cancel.clone(),
+            consumed: false,
+            outcome: Some(SpeculativeOutcome::Ready((
+                Ok(AgentToolResult::text("ok")),
+                1,
+            ))),
+        };
+        assert!(!cancel.is_cancelled());
+        drop(entry);
+        assert!(
+            cancel.is_cancelled(),
+            "discarded SpeculativeEntry must immediately cancel its per-task token"
+        );
+
+        let cancel_ok = CancellationToken::new();
+        let entry_ok = SpeculativeEntry {
+            id: "s2".to_string(),
+            name: "read".to_string(),
+            arguments: serde_json::Map::new(),
+            approval: crate::types::SpeculativeApproval::default(),
+            cancel: cancel_ok.clone(),
+            consumed: true,
+            outcome: None,
+        };
+        drop(entry_ok);
+        assert!(
+            !cancel_ok.is_cancelled(),
+            "consumed SpeculativeEntry must not spurious-cancel on drop"
+        );
     }
 }

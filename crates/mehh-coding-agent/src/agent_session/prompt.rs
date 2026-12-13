@@ -570,7 +570,11 @@ impl AgentSession {
         let after_auto_verify = self.auto_verify_runtime();
         let after_cwd = self.cwd.clone();
         let after_inspection = self.inspection_manager.clone();
-        config.after_tool_call = Some(Arc::new(move |after_ctx, _cancel| {
+        let after_proxy_pool = self.proxy_pool.clone();
+        let after_turn_modified = Arc::new(std::sync::Mutex::new(
+            crate::post_edit_check::TurnModifiedFiles::default(),
+        ));
+        config.after_tool_call = Some(Arc::new(move |after_ctx, cancel| {
             mehh_ai::lock_recover(&lead_worker_outcomes).record_tool_outcome(after_ctx.is_error);
             if let Some(savings) = after_ctx
                 .result
@@ -591,6 +595,8 @@ impl AgentSession {
             let after_deferred_catalog = after_deferred_catalog.clone();
             let after_cwd = after_cwd.clone();
             let after_inspection = after_inspection.clone();
+            let after_proxy_pool = after_proxy_pool.clone();
+            let after_turn_modified = after_turn_modified.clone();
             Box::pin(async move {
                 let mut unwrapped_ctx_opt = None;
                 if after_ctx.tool_call.name == "call_deferred_tool" {
@@ -617,6 +623,9 @@ impl AgentSession {
                         after_auto_verify,
                         Some(&after_sb),
                         Some(&after_inspection),
+                        &after_turn_modified,
+                        cancel,
+                        Some(&after_proxy_pool),
                     )
                     .await
                     {

@@ -748,9 +748,8 @@ fn try_build_windows_direct_exec_spec_with_path(
     }
 
     let args: Vec<String> = parts.map(str::to_string).collect();
-    let canon_cwd_norm = std::fs::canonicalize(cwd)
-        .ok()
-        .map(|p| crate::core::context::normalize_path_for_comparison(&p));
+    let canon_cwd = std::fs::canonicalize(cwd).ok()?;
+    let canon_cwd_norm = crate::core::context::normalize_path_for_comparison(&canon_cwd);
     let target_exe = format!("{base}.exe");
     let path_var = path_var?;
 
@@ -759,11 +758,12 @@ fn try_build_windows_direct_exec_spec_with_path(
         if dir.as_os_str().is_empty() || !dir.is_absolute() {
             continue;
         }
-        if let (Some(ref cwd_norm), Ok(canon_dir)) = (&canon_cwd_norm, std::fs::canonicalize(&dir)) {
-            let dir_norm = crate::core::context::normalize_path_for_comparison(&canon_dir);
-            if dir_norm.starts_with(cwd_norm) {
-                continue;
-            }
+        let Ok(canon_dir) = std::fs::canonicalize(&dir) else {
+            continue;
+        };
+        let dir_norm = crate::core::context::normalize_path_for_comparison(&canon_dir);
+        if dir_norm.starts_with(&canon_cwd_norm) {
+            continue;
         }
         let candidate = dir.join(&target_exe);
         if std::fs::symlink_metadata(&candidate)
@@ -773,13 +773,12 @@ fn try_build_windows_direct_exec_spec_with_path(
                 .and_then(|e| e.to_str())
                 .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
         {
-            if let (Some(ref cwd_norm), Ok(canon_cand)) =
-                (&canon_cwd_norm, std::fs::canonicalize(&candidate))
-            {
-                let cand_norm = crate::core::context::normalize_path_for_comparison(&canon_cand);
-                if cand_norm.starts_with(cwd_norm) {
-                    continue;
-                }
+            let Ok(canon_cand) = std::fs::canonicalize(&candidate) else {
+                continue;
+            };
+            let cand_norm = crate::core::context::normalize_path_for_comparison(&canon_cand);
+            if cand_norm.starts_with(&canon_cwd_norm) {
+                continue;
             }
             resolved_program = Some(
                 crate::core::context::strip_verbatim_prefix_cow(&candidate.to_string_lossy())
@@ -1182,7 +1181,10 @@ pub(crate) async fn run_shell_with_config_and_pool(
     proxy_pool: Option<&std::sync::Arc<mehh_sandbox::ProxyPool>>,
 ) -> Result<ShellOutcome, String> {
     #[cfg(windows)]
-    let spec = if matches!(kind, ShellKind::WindowsPowerShellCompat) {
+    let spec = if matches!(
+        kind,
+        ShellKind::WindowsPowerShellCompat | ShellKind::WindowsPowerShell
+    ) {
         try_build_windows_direct_exec_spec(command, cwd)
             .unwrap_or_else(|| build_command_spec(kind, command))
     } else {
@@ -1211,13 +1213,23 @@ pub async fn run_program_sandboxed(
     timeout_ms: u64,
     cancel: CancellationToken,
     sandbox_config: Option<&mehh_sandbox::SandboxConfig>,
+    proxy_pool: Option<&std::sync::Arc<mehh_sandbox::ProxyPool>>,
 ) -> Result<ShellOutcome, String> {
     let spec = CommandSpec {
         program: program.to_string(),
         args: args.to_vec(),
         extra_env: Vec::new(),
     };
-    run_command_spec_with_config(spec, cwd, timeout_ms, cancel, None, sandbox_config, None).await
+    run_command_spec_with_config(
+        spec,
+        cwd,
+        timeout_ms,
+        cancel,
+        None,
+        sandbox_config,
+        proxy_pool,
+    )
+    .await
 }
 
 async fn run_command_spec_with_config(
@@ -2298,5 +2310,13 @@ mod tests {
                 "must fall back to PowerShell for `{blocked}`"
             );
         }
+
+        // Fail closed when cwd cannot be canonicalized.
+        let missing_cwd = dir.path().join("does_not_exist");
+        assert!(
+            try_build_windows_direct_exec_spec_with_path("git status -s", &missing_cwd, path_os)
+                .is_none(),
+            "must fail closed when cwd does not exist"
+        );
     }
 }

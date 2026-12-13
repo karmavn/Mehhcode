@@ -380,7 +380,7 @@ impl AgentTool for ContextPruneTool {
                     })?;
 
                 let mut guard = lock_recover(&self.state);
-                let mut queued = 0usize;
+                let mut staged = Vec::with_capacity(targets.len());
                 let mut total_raw_bytes = 0usize;
 
                 for (idx, item) in targets.iter().enumerate() {
@@ -408,17 +408,20 @@ impl AgentTool for ContextPruneTool {
                             format!(
                                 "Unknown tool_call_id '{tc_id}' in targets[{idx}]. Call context_prune(action=\"inspect\") first."
                             )
-                        })?
-                        .clone();
+                        })?;
 
                     let clipped_summary = clip_chars(raw_summary, MAX_PRUNE_SUMMARY_CHARS);
                     total_raw_bytes = total_raw_bytes.saturating_add(live.size_bytes);
-                    guard.enqueue_prune(PendingContextPrune {
+                    staged.push(PendingContextPrune {
                         tool_call_id: tc_id.to_string(),
                         summary: clipped_summary,
                         original_bytes: live.size_bytes,
                     });
-                    queued += 1;
+                }
+
+                let queued = staged.len();
+                for item in staged {
+                    guard.enqueue_prune(item);
                 }
 
                 Ok(AgentToolResult {
@@ -538,5 +541,38 @@ mod tests {
         };
         assert!(t.text.starts_with("[pruned by context_prune: cargo test passed cleanly]"));
         assert!(t.text.contains("<working_checklist>\n- [ ] keep this\n</working_checklist>"));
+    }
+
+    #[tokio::test]
+    async fn prune_rejects_invalid_batch_atomically_without_partial_mutation() {
+        let state = Arc::new(Mutex::new(ContextPruneState::default()));
+        let msgs = vec![make_tool_result_msg("tc1", "bash", &"x".repeat(512), false)];
+        lock_recover(&state).refresh_live_from_messages(&msgs);
+
+        let tool = ContextPruneTool::new(state.clone());
+        let err = tool
+            .execute(
+                "cp_bad",
+                json!({
+                    "action": "prune",
+                    "targets": [
+                        { "tool_call_id": "tc1", "summary": "valid first entry" },
+                        { "tool_call_id": "missing_tc", "summary": "invalid second entry" }
+                    ]
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+                CancellationToken::new(),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(err.contains("missing_tc"), "{err}");
+        let g = lock_recover(&state);
+        assert!(
+            g.pending_in_memory.is_empty() && g.pending_to_persist.is_empty(),
+            "failed multi-target prune must not partially enqueue earlier valid targets"
+        );
     }
 }

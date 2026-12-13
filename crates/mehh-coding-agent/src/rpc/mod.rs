@@ -32,6 +32,22 @@ impl Drop for SlotResetGuard {
     }
 }
 
+struct RpcDrainGuard {
+    queue_state: Arc<(StdMutex<RpcEventQueue>, Notify)>,
+    armed: bool,
+}
+
+impl Drop for RpcDrainGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut q = mehh_ai::lock_recover(&self.queue_state.0);
+            q.closed = true;
+            drop(q);
+            self.queue_state.1.notify_one();
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct RpcEventQueue {
     pub(crate) events: VecDeque<AgentEvent>,
@@ -254,6 +270,10 @@ where
                         }
                     }
                 });
+                let mut drain_guard = RpcDrainGuard {
+                    queue_state: Arc::clone(&queue_state),
+                    armed: true,
+                };
 
                 let queue_push = Arc::clone(&queue_state);
                 let on_event: Arc<dyn Fn(AgentEvent) + Send + Sync> = Arc::new(move |ev| {
@@ -288,6 +308,7 @@ where
                 .await?;
 
                 // Signal EOF before awaiting drain task so it exits cleanly after flushing buffered events.
+                drain_guard.armed = false;
                 {
                     let mut q = mehh_ai::lock_recover(&queue_state.0);
                     q.closed = true;

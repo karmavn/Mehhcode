@@ -9,7 +9,7 @@ use async_trait::async_trait;
 use serde_json::{json, Map, Value};
 use tokio_util::sync::CancellationToken;
 
-use mehh_agent::{AgentTool, AgentToolResult, AgentToolUpdateCallback};
+use mehh_agent::{AgentTool, AgentToolResult, AgentToolUpdateCallback, ToolExecutionMode};
 use mehh_sandbox::SandboxPolicy;
 
 pub const MAX_MOIM_BYTES: usize = 8192;
@@ -344,7 +344,7 @@ impl AgentTool for MemorySkillTool {
     }
 
     fn description(&self) -> &str {
-        "Persist evidence-backed project conventions/notes to `<cwd>/.mehh/MOIM.md` (`save_memory`, capped at 8192 bytes) or save reusable skills to `SKILL.md` (`save_skill`). Requires trusted workspace and non-ReadOnly sandbox."
+        "Persist evidence-backed project conventions/notes to `<cwd>/.mehh/MOIM.md` (`save_memory`, capped at 8192 bytes) or save reusable skills to `SKILL.md` (`save_skill`). Requires trusted workspace and non-ReadOnly sandbox (`scope: \"global\"` requires `DangerFullAccess`)."
     }
 
     fn parameters(&self) -> Value {
@@ -390,7 +390,7 @@ impl AgentTool for MemorySkillTool {
                 "scope": {
                     "type": "string",
                     "enum": ["project", "global"],
-                    "description": "For save_skill: 'project' (default, .mehh/skills/<name>/SKILL.md) or 'global' (~/.mehh/agent/skills/<name>/SKILL.md)."
+                    "description": "For save_skill: 'project' (default, .mehh/skills/<name>/SKILL.md) or 'global' (~/.mehh/agent/skills/<name>/SKILL.md, requires DangerFullAccess sandbox)."
                 }
             },
             "required": ["operation"]
@@ -399,6 +399,10 @@ impl AgentTool for MemorySkillTool {
 
     fn is_read_only(&self) -> Option<bool> {
         Some(false)
+    }
+
+    fn execution_mode(&self) -> ToolExecutionMode {
+        ToolExecutionMode::Sequential
     }
 
     async fn execute(
@@ -549,6 +553,12 @@ impl AgentTool for MemorySkillTool {
                         "Invalid 'scope' '{scope}'; expected 'project' or 'global'"
                     ));
                 }
+                if scope == "global" && policy != SandboxPolicy::DangerFullAccess {
+                    return Err(
+                        "Sandbox policy restricts writes to the workspace: memory_skill save_skill(scope=\"global\") requires DangerFullAccess; use scope=\"project\" instead."
+                            .to_string(),
+                    );
+                }
 
                 let name_label = name.clone();
                 let scope_label = scope.clone();
@@ -601,6 +611,7 @@ mod tests {
         let dir = crate::TempTestDir::new("mem_skill_schema");
         let (tool, _, _) = make_tool(dir.path(), true, SandboxPolicy::WorkspaceWrite);
         assert_eq!(tool.is_read_only(), Some(false));
+        assert_eq!(tool.execution_mode(), ToolExecutionMode::Sequential);
         let schema = tool.parameters();
         assert!(schema["properties"].get("path").is_none());
     }
@@ -766,5 +777,38 @@ mod tests {
         assert_eq!(skills.len(), 1);
         assert_eq!(skills[0].name, "verify-build");
         assert_eq!(skills[0].description, "Run fast build verification");
+    }
+
+    #[tokio::test]
+    async fn save_skill_global_requires_danger_full_access() {
+        let env_lock = crate::ENV_MUTEX.lock().await;
+        let dir = crate::TempTestDir::new("mem_skill_global_sb");
+        let home = dir.path().join("home");
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+        let _home_guard = crate::HomeGuard::enter(&home, &env_lock);
+
+        let (ws_tool, _, _) = make_tool(&ws, true, SandboxPolicy::WorkspaceWrite);
+        let mut args = Map::new();
+        args.insert("operation".into(), json!("save_skill"));
+        args.insert("name".into(), json!("global-helper"));
+        args.insert("description".into(), json!("Helps everywhere"));
+        args.insert("body".into(), json!("1. Check things."));
+        args.insert("scope".into(), json!("global"));
+        let err = ws_tool
+            .execute("sk_glob_ws", args.clone(), CancellationToken::new(), None)
+            .await
+            .unwrap_err();
+        assert!(err.contains("DangerFullAccess"), "{err}");
+        assert!(!home.join(".mehh/agent/skills/global-helper/SKILL.md").exists());
+
+        let (full_tool, _, dirty_full) = make_tool(&ws, true, SandboxPolicy::DangerFullAccess);
+        full_tool
+            .execute("sk_glob_full", args, CancellationToken::new(), None)
+            .await
+            .expect("global save_skill must succeed under DangerFullAccess");
+        assert!(home.join(".mehh/agent/skills/global-helper/SKILL.md").is_file());
+        assert!(dirty_full.load(Ordering::Acquire));
     }
 }

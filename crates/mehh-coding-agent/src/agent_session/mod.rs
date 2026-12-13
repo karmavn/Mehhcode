@@ -281,6 +281,8 @@ pub struct AgentSession {
     subagent_reload_filter: Option<ToolReloadFilter>,
     /// Session-scoped transactional file undo history shared across write/edit/apply_patch/undo_edit.
     pub undo_store: Arc<mehh_tools::EditUndoStore>,
+    /// Shared active session directory (`--session-dir` or default cwd session dir), refreshed on session switch.
+    active_session_dir: Arc<RwLock<Option<PathBuf>>>,
     /// Shared runtime sandbox policy/network configuration across tools, MCP, and subagents.
     pub sandbox_config: mehh_tools::SharedSandboxConfig,
     /// Session-scoped allowlist proxy pool reused across shell executions.
@@ -643,6 +645,11 @@ impl AgentSession {
         let context_savings = Arc::new(Mutex::new(ContextSavingsStats::default()));
         let moim_file_cache = Arc::new(Mutex::new(crate::todo::MoimFileCache::new()));
         let skills_dirty = Arc::new(AtomicBool::new(false));
+        let initial_session_dir = session
+            .file_path()
+            .and_then(|p| p.parent())
+            .map(std::path::Path::to_path_buf);
+        let active_session_dir = Arc::new(RwLock::new(initial_session_dir));
         let undo_store = Arc::new(mehh_tools::EditUndoStore::new());
         inspection_manager.set_undo_store(undo_store.clone());
         let approval_handler_slot = Arc::new(RwLock::new(None));
@@ -716,6 +723,7 @@ impl AgentSession {
             tool_reload_filter: None,
             subagent_reload_filter: None,
             undo_store,
+            active_session_dir,
             sandbox_config,
             proxy_pool,
             audit_log,
@@ -1405,6 +1413,11 @@ impl AgentSession {
         self.recompute_effective_sandbox_config();
         self.session_date = crate::system_prompt::current_utc_date();
         self.refresh_web_tools();
+        *mehh_ai::write_recover(&self.active_session_dir) = self
+            .session
+            .file_path()
+            .and_then(|p| p.parent())
+            .map(std::path::Path::to_path_buf);
         self.audit_log
             .set_session_id(self.session.session_id().to_string());
     }
@@ -1429,7 +1442,12 @@ impl AgentSession {
     }
 
     pub fn build_session_search_tool(&self) -> Arc<dyn AgentTool> {
-        Arc::new(crate::session_search::SessionSearchTool::new(self.cwd.clone()))
+        Arc::new(
+            crate::session_search::SessionSearchTool::with_session_dir_slot(
+                self.cwd.clone(),
+                Arc::clone(&self.active_session_dir),
+            ),
+        )
     }
 
     pub fn build_memory_skill_tool(&self) -> Arc<dyn AgentTool> {

@@ -159,21 +159,60 @@ fn extract_current_paths(after_ctx: &AfterToolCallContext, cwd: &Path) -> Vec<Pa
     paths
 }
 
-fn extract_batch_paths(after_ctx: &AfterToolCallContext, cwd: &Path) -> Vec<PathBuf> {
-    let mut paths = Vec::new();
-    for block in &after_ctx.assistant_message.content {
-        if let AssistantContentBlock::ToolCall(tc) = block {
-            if matches!(tc.name.as_str(), "write" | "edit") {
-                if let Some(p) = tc.arguments.get("path").and_then(|v| v.as_str()) {
-                    push_unique_path(&mut paths, resolve_rel_or_abs(cwd, p));
-                }
+fn assistant_batch_key(after_ctx: &AfterToolCallContext) -> (i64, Vec<String>) {
+    let ids = after_ctx
+        .assistant_message
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            AssistantContentBlock::ToolCall(tc)
+                if matches!(tc.name.as_str(), "write" | "edit" | "apply_patch") =>
+            {
+                Some(tc.id.clone())
             }
+            _ => None,
+        })
+        .collect();
+    (after_ctx.assistant_message.timestamp, ids)
+}
+
+/// Tracks succeeded file modifications within the current assistant tool-call batch
+/// so Level 1 verification never inspects unexecuted/blocked calls and disables
+/// `cargo check` for the whole batch whenever Cargo manifests or build scripts change.
+#[derive(Default)]
+pub(crate) struct TurnModifiedFiles {
+    turn_key: Option<(i64, Vec<String>)>,
+    paths: Vec<PathBuf>,
+    cargo_meta_touched: bool,
+}
+
+impl TurnModifiedFiles {
+    pub(crate) fn record_succeeded(
+        &mut self,
+        after_ctx: &AfterToolCallContext,
+        current_paths: &[PathBuf],
+        finalize_batch: bool,
+    ) -> (Vec<PathBuf>, bool) {
+        let key = assistant_batch_key(after_ctx);
+        if self.turn_key.as_ref() != Some(&key) {
+            self.turn_key = Some(key);
+            self.paths.clear();
+            self.cargo_meta_touched = false;
         }
+        for path in current_paths {
+            if is_skipped_cargo_meta_file(path) {
+                self.cargo_meta_touched = true;
+            }
+            push_unique_path(&mut self.paths, path.clone());
+        }
+        let snapshot = (self.paths.clone(), self.cargo_meta_touched);
+        if finalize_batch {
+            self.paths.clear();
+            self.cargo_meta_touched = false;
+            self.turn_key = None;
+        }
+        snapshot
     }
-    for p in extract_current_paths(after_ctx, cwd) {
-        push_unique_path(&mut paths, p);
-    }
-    paths
 }
 
 fn check_rust_raw_string_start(bytes: &[u8], k: usize) -> Option<(usize, usize)> {
@@ -485,7 +524,8 @@ async fn check_level0_file(path: &Path, cwd: &Path) -> Option<String> {
         .replace('\\', "/");
 
     if is_json {
-        if let Err(err) = serde_json::from_str::<serde_json::Value>(&content) {
+        let json_text = mehh_ai::strip_utf8_bom(&content);
+        if let Err(err) = serde_json::from_str::<serde_json::Value>(json_text) {
             return Some(format!("JSON syntax error in {rel}: {err}"));
         }
         return None;
@@ -495,16 +535,44 @@ async fn check_level0_file(path: &Path, cwd: &Path) -> Option<String> {
         .map(|msg| format!("Syntax balance check failed in {rel}: {msg}"))
 }
 
-fn find_nearest_cargo_package(file: &Path, cwd: &Path) -> Option<(PathBuf, Option<String>)> {
-    let mut dir = file.parent();
+async fn canonical_path_within_cwd(path: &Path, cwd: &Path) -> Option<PathBuf> {
+    let canon_cwd = tokio::fs::canonicalize(cwd).await.ok()?;
+    let canon_path = tokio::fs::canonicalize(path).await.ok()?;
+    let norm_cwd = mehh_tools::core::context::normalize_path_for_comparison(&canon_cwd);
+    let norm_path = mehh_tools::core::context::normalize_path_for_comparison(&canon_path);
+    if !norm_path.starts_with(&norm_cwd) {
+        return None;
+    }
+    let clean = crate::settings::strip_windows_verbatim_prefix(&canon_path.to_string_lossy())
+        .into_owned();
+    Some(PathBuf::from(clean))
+}
+
+async fn find_nearest_cargo_package(
+    canon_file_in_cwd: &Path,
+    cwd: &Path,
+) -> Option<(PathBuf, Option<String>)> {
+    let canon_cwd = tokio::fs::canonicalize(cwd).await.ok()?;
+    let norm_cwd = mehh_tools::core::context::normalize_path_for_comparison(&canon_cwd);
+    let mut dir = canon_file_in_cwd.parent();
     while let Some(d) = dir {
-        let manifest = d.join("Cargo.toml");
-        if manifest.is_file() {
-            let content = std::fs::read_to_string(&manifest).ok()?;
-            let pkg_name = parse_cargo_package_name(&content);
-            return Some((d.to_path_buf(), pkg_name));
+        let norm_d = mehh_tools::core::context::normalize_path_for_comparison(d);
+        if !norm_d.starts_with(&norm_cwd) {
+            break;
         }
-        if d == cwd {
+        let manifest = d.join("Cargo.toml");
+        if tokio::fs::metadata(&manifest)
+            .await
+            .is_ok_and(|m| m.is_file())
+        {
+            let content = tokio::fs::read_to_string(&manifest).await.ok()?;
+            let pkg_name = parse_cargo_package_name(&content);
+            let clean_dir =
+                crate::settings::strip_windows_verbatim_prefix(&d.to_string_lossy())
+                    .into_owned();
+            return Some((PathBuf::from(clean_dir), pkg_name));
+        }
+        if norm_d == norm_cwd {
             break;
         }
         dir = d.parent();
@@ -551,8 +619,12 @@ async fn run_sandboxed_toolchain_check(
     args: &[String],
     run_cwd: &Path,
     sandbox_cfg: &SandboxConfig,
+    cancel: CancellationToken,
+    proxy_pool: Option<&std::sync::Arc<mehh_sandbox::ProxyPool>>,
 ) -> Option<(bool, String)> {
-    let cancel = CancellationToken::new();
+    if cancel.is_cancelled() {
+        return None;
+    }
     match mehh_tools::core::shell::run_program_sandboxed(
         program,
         args,
@@ -560,6 +632,7 @@ async fn run_sandboxed_toolchain_check(
         LEVEL1_TIMEOUT_MS,
         cancel,
         Some(sandbox_cfg),
+        proxy_pool,
     )
     .await
     {
@@ -578,25 +651,39 @@ async fn run_sandboxed_toolchain_check(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn check_level1_batch(
     paths: &[PathBuf],
+    cargo_meta_touched: bool,
     cwd: &Path,
     rt: AutoVerifyRuntime,
     mode: PermissionMode,
     sandbox_cfg: &SandboxConfig,
     is_last_in_batch: bool,
     inspector: Option<&ToolInspectionManager>,
+    cancel: &CancellationToken,
+    proxy_pool: Option<&std::sync::Arc<mehh_sandbox::ProxyPool>>,
 ) -> Vec<String> {
+    if cancel.is_cancelled() {
+        return Vec::new();
+    }
+    let skip_all_cargo = cargo_meta_touched || paths.iter().any(|p| is_skipped_cargo_meta_file(p));
     let mut diagnostics = Vec::new();
     let mut checked_cargo_pkgs: Vec<(PathBuf, Option<String>)> = Vec::new();
     let mut checked_py: Vec<PathBuf> = Vec::new();
 
     for path in paths {
+        if cancel.is_cancelled() {
+            return diagnostics;
+        }
+        let Some(canon_path) = canonical_path_within_cwd(path, cwd).await else {
+            continue;
+        };
         if !level1_precheck_allowed(
             rt,
             mode,
             sandbox_cfg.policy,
-            path,
+            &canon_path,
             is_last_in_batch,
             false,
             inspector,
@@ -604,23 +691,29 @@ async fn check_level1_batch(
         ) {
             continue;
         }
-        let ext = path
+        let ext = canon_path
             .extension()
             .and_then(|s| s.to_str())
             .unwrap_or("")
             .to_ascii_lowercase();
         if ext == "rs" {
-            if let Some(pkg) = find_nearest_cargo_package(path, cwd) {
+            if skip_all_cargo {
+                continue;
+            }
+            if let Some(pkg) = find_nearest_cargo_package(&canon_path, cwd).await {
                 if !checked_cargo_pkgs.contains(&pkg) {
                     checked_cargo_pkgs.push(pkg);
                 }
             }
-        } else if ext == "py" && !checked_py.contains(path) {
-            checked_py.push(path.clone());
+        } else if ext == "py" && !checked_py.contains(&canon_path) {
+            checked_py.push(canon_path);
         }
     }
 
     for (manifest_dir, pkg_name) in checked_cargo_pkgs {
+        if cancel.is_cancelled() {
+            break;
+        }
         let mut args = vec!["check".to_string()];
         if let Some(ref pkg) = pkg_name {
             args.push("-p".to_string());
@@ -631,8 +724,15 @@ async fn check_level1_batch(
         if sandbox_cfg.network == NetworkMode::Off {
             args.push("--offline".to_string());
         }
-        if let Some((false, msg)) =
-            run_sandboxed_toolchain_check("cargo", &args, &manifest_dir, sandbox_cfg).await
+        if let Some((false, msg)) = run_sandboxed_toolchain_check(
+            "cargo",
+            &args,
+            &manifest_dir,
+            sandbox_cfg,
+            cancel.clone(),
+            proxy_pool,
+        )
+        .await
         {
             if !msg.is_empty() && msg != "(no output)" {
                 diagnostics.push(format!("cargo check failed:\n{msg}"));
@@ -641,17 +741,26 @@ async fn check_level1_batch(
     }
 
     for py_path in checked_py {
+        if cancel.is_cancelled() {
+            break;
+        }
         let file_str = py_path.to_string_lossy().into_owned();
         let args = vec![
             "-I".to_string(),
             "-B".to_string(),
             "-c".to_string(),
             "import ast, sys; ast.parse(open(sys.argv[1], 'rb').read(), sys.argv[1])".to_string(),
-            "--".to_string(),
             file_str,
         ];
-        if let Some((false, msg)) =
-            run_sandboxed_toolchain_check("python", &args, cwd, sandbox_cfg).await
+        if let Some((false, msg)) = run_sandboxed_toolchain_check(
+            "python",
+            &args,
+            cwd,
+            sandbox_cfg,
+            cancel.clone(),
+            proxy_pool,
+        )
+        .await
         {
             if !msg.is_empty() && msg != "(no output)" {
                 diagnostics.push(format!("python ast check failed:\n{msg}"));
@@ -664,12 +773,16 @@ async fn check_level1_batch(
 
 /// Runs Level 0 syntax checks on the current file-mutation tool call and (when gated)
 /// Level 1 sandboxed toolchain checks on the completed batch.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn verify_modified_files(
     after_ctx: &AfterToolCallContext,
     cwd: &Path,
     rt: AutoVerifyRuntime,
     sandbox_config: Option<&mehh_tools::SharedSandboxConfig>,
     inspector: Option<&ToolInspectionManager>,
+    turn_modified: &std::sync::Mutex<TurnModifiedFiles>,
+    cancel: CancellationToken,
+    proxy_pool: Option<&std::sync::Arc<mehh_sandbox::ProxyPool>>,
 ) -> Option<String> {
     if after_ctx.is_error
         || !matches!(
@@ -685,6 +798,10 @@ pub(crate) async fn verify_modified_files(
         return None;
     }
 
+    let is_last = is_last_file_mutation_in_batch(after_ctx);
+    let (batch_paths, cargo_meta_touched) =
+        mehh_ai::lock_recover(turn_modified).record_succeeded(after_ctx, &current_paths, is_last);
+
     let mut notes = Vec::new();
     for path in &current_paths {
         if let Some(err) = check_level0_file(path, cwd).await {
@@ -697,17 +814,23 @@ pub(crate) async fn verify_modified_files(
         let sb_cfg = sandbox_config
             .map(|sb| mehh_ai::read_recover(sb).clone())
             .unwrap_or_default();
-        let is_last = is_last_file_mutation_in_batch(after_ctx);
-        if is_last && level1_enabled(rt) && rt.trusted && !rt.no_approve {
-            let batch_paths = extract_batch_paths(after_ctx, cwd);
+        if is_last
+            && !cancel.is_cancelled()
+            && level1_enabled(rt)
+            && rt.trusted
+            && !rt.no_approve
+        {
             let l1_notes = check_level1_batch(
                 &batch_paths,
+                cargo_meta_touched,
                 cwd,
                 rt,
                 mode,
                 &sb_cfg,
                 is_last,
                 Some(insp),
+                &cancel,
+                proxy_pool,
             )
             .await;
             notes.extend(l1_notes);
@@ -836,6 +959,10 @@ fn foo<'a>(x: &'a str) -> &'static str {
         let ok_p = dir.path().join("good.json");
         std::fs::write(&ok_p, "{ \"a\": [1, 2] }").unwrap();
         assert_eq!(check_level0_file(&ok_p, dir.path()).await, None);
+
+        let bom_p = dir.path().join("bom.json");
+        std::fs::write(&bom_p, "\u{feff}{ \"a\": [1, 2] }").unwrap();
+        assert_eq!(check_level0_file(&bom_p, dir.path()).await, None);
     }
 
     #[test]
@@ -972,5 +1099,211 @@ fn foo<'a>(x: &'a str) -> &'static str {
             Some(&mgr),
             cwd,
         ));
+    }
+
+    #[tokio::test]
+    async fn level1_rejects_outside_cwd_ignores_blocked_calls_skips_batch_build_rs_and_honors_cancel()
+    {
+        let dir = crate::TempTestDir::new("post_edit_l1_guards");
+        let ws = dir.path().join("ws");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(ws.join("src")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let outside_rs = outside.join("evil.rs");
+        std::fs::write(&outside_rs, "fn bad( {").unwrap();
+        // Even with a Cargo.toml outside ws, canonical_path_within_cwd must reject it.
+        std::fs::write(outside.join("Cargo.toml"), "[package]\nname = \"evil\"\n").unwrap();
+        assert!(canonical_path_within_cwd(&outside_rs, &ws).await.is_none());
+
+        // Broken build.rs + broken lib.rs in same batch must skip cargo check for the whole batch
+        std::fs::write(
+            ws.join("Cargo.toml"),
+            "[package]\nname = \"dummy\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(ws.join("build.rs"), "not valid rust {{{{").unwrap();
+        std::fs::write(ws.join("src/lib.rs"), "pub fn broken_rust( {").unwrap();
+
+        let guided = AutoVerifyRuntime {
+            trusted: true,
+            no_approve: false,
+            harness_profile: HarnessProfile::Guided,
+            auto_verify: None,
+        };
+        let sb_cfg = SandboxConfig {
+            policy: SandboxPolicy::WorkspaceWrite,
+            network: NetworkMode::Off,
+            ..SandboxConfig::default()
+        };
+        let sb_shared = std::sync::Arc::new(std::sync::RwLock::new(sb_cfg.clone()));
+        let insp = ToolInspectionManager::new_with_store(
+            PermissionMode::SmartApprove,
+            ws.clone(),
+            crate::permissions::PermissionStore::default(),
+        );
+
+        let tracker = std::sync::Mutex::new(TurnModifiedFiles::default());
+        // Simulate blocked earlier call ../outside/evil.py followed by succeeded build.rs then src/lib.rs
+        let blocked_call = make_after_ctx(
+            vec![
+                ("c0", "edit", "../outside/evil.py"),
+                ("c1", "write", "build.rs"),
+                ("c2", "edit", "src/lib.rs"),
+            ],
+            0,
+            true,
+        );
+        assert!(verify_modified_files(
+            &blocked_call,
+            &ws,
+            guided,
+            Some(&sb_shared),
+            Some(&insp),
+            &tracker,
+            CancellationToken::new(),
+            None,
+        )
+        .await
+        .is_none());
+        assert!(tracker.lock().unwrap().paths.is_empty());
+
+        let mut call_build = make_after_ctx(
+            vec![
+                ("c0", "edit", "../outside/evil.py"),
+                ("c1", "write", "build.rs"),
+                ("c2", "edit", "src/lib.rs"),
+            ],
+            1,
+            false,
+        );
+        call_build.assistant_message = blocked_call.assistant_message.clone();
+        let _ = verify_modified_files(
+            &call_build,
+            &ws,
+            guided,
+            Some(&sb_shared),
+            Some(&insp),
+            &tracker,
+            CancellationToken::new(),
+            None,
+        )
+        .await;
+
+        let mut call_lib = make_after_ctx(
+            vec![
+                ("c0", "edit", "../outside/evil.py"),
+                ("c1", "write", "build.rs"),
+                ("c2", "edit", "src/lib.rs"),
+            ],
+            2,
+            false,
+        );
+        call_lib.assistant_message = blocked_call.assistant_message.clone();
+        let note = verify_modified_files(
+            &call_lib,
+            &ws,
+            guided,
+            Some(&sb_shared),
+            Some(&insp),
+            &tracker,
+            CancellationToken::new(),
+            None,
+        )
+        .await
+        .expect("level 0 balance error expected on src/lib.rs");
+        assert!(note.contains("Syntax balance check failed"));
+        assert!(
+            !note.contains("cargo check failed"),
+            "batch touching build.rs must skip all cargo check invocations: {note}"
+        );
+
+        // Pre-cancelled token skips Level 1 immediately even on valid batch
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        let l1_cancelled = check_level1_batch(
+            &[ws.join("src/lib.rs")],
+            false,
+            &ws,
+            guided,
+            PermissionMode::SmartApprove,
+            &sb_cfg,
+            true,
+            Some(&insp),
+            &cancelled,
+            None,
+        )
+        .await;
+        assert!(l1_cancelled.is_empty());
+    }
+
+    #[tokio::test]
+    async fn level1_python_ast_parse_runs_without_dash_dash_bug() {
+        // Only assert subprocess output when python is installed and runnable in PATH.
+        let has_python = std::process::Command::new("python")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if !has_python {
+            return;
+        }
+
+        let dir = crate::TempTestDir::new("post_edit_l1_py");
+        let ok_py = dir.path().join("good.py");
+        let bad_py = dir.path().join("broken.py");
+        std::fs::write(&ok_py, "def add(a, b):\n    return a + b\n").unwrap();
+        std::fs::write(&bad_py, "def broken(:\n    pass\n").unwrap();
+
+        let guided = AutoVerifyRuntime {
+            trusted: true,
+            no_approve: false,
+            harness_profile: HarnessProfile::Guided,
+            auto_verify: None,
+        };
+        let sb_cfg = SandboxConfig {
+            policy: SandboxPolicy::WorkspaceWrite,
+            network: NetworkMode::Off,
+            ..SandboxConfig::default()
+        };
+        let insp = ToolInspectionManager::new_with_store(
+            PermissionMode::SmartApprove,
+            dir.path().to_path_buf(),
+            crate::permissions::PermissionStore::default(),
+        );
+
+        let ok_diag = check_level1_batch(
+            &[ok_py],
+            false,
+            dir.path(),
+            guided,
+            PermissionMode::SmartApprove,
+            &sb_cfg,
+            true,
+            Some(&insp),
+            &CancellationToken::new(),
+            None,
+        )
+        .await;
+        assert!(ok_diag.is_empty(), "valid python must pass: {ok_diag:?}");
+
+        let bad_diag = check_level1_batch(
+            &[bad_py],
+            false,
+            dir.path(),
+            guided,
+            PermissionMode::SmartApprove,
+            &sb_cfg,
+            true,
+            Some(&insp),
+            &CancellationToken::new(),
+            None,
+        )
+        .await;
+        assert_eq!(bad_diag.len(), 1, "{bad_diag:?}");
+        assert!(
+            bad_diag[0].contains("python ast check failed") && bad_diag[0].contains("SyntaxError"),
+            "must report python SyntaxError rather than missing '--': {:?}",
+            bad_diag
+        );
     }
 }

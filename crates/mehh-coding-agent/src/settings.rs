@@ -651,8 +651,25 @@ impl SettingsManager {
             }
         }
         enforce_web_escalation_guard(&global.web, &mut local.web);
-        if local.auto_verify == Some(true) && global.auto_verify != Some(true) {
-            local.auto_verify = None;
+        let global_effective_profile = global.harness_profile.unwrap_or(HarnessProfile::Auto);
+        let global_allows_level1 = global
+            .auto_verify
+            .unwrap_or(matches!(global_effective_profile, HarnessProfile::Guided));
+        if !global_allows_level1 {
+            if local.auto_verify == Some(true) {
+                local.auto_verify = None;
+            }
+            let project_escalates_profile = match local.harness_profile {
+                Some(HarnessProfile::Guided) => true,
+                Some(HarnessProfile::Auto) => global.harness_profile == Some(HarnessProfile::Minimal),
+                _ => false,
+            };
+            if project_escalates_profile
+                && global.auto_verify.is_none()
+                && local.auto_verify.is_none()
+            {
+                local.auto_verify = Some(false);
+            }
         }
         let project_cwd = project_cwd_from_settings_path(project_path);
         enforce_sandbox_escalation_guard(&global.sandbox, &mut local.sandbox, project_cwd);
@@ -1600,5 +1617,69 @@ mod tests {
         let merged_true = SettingsManager::try_load_from_paths(&global_path, &project_path, true)
             .unwrap();
         assert_eq!(merged_true.auto_verify, Some(true));
+
+        // Project harnessProfile="guided" must NOT escalate auto_verify when global does not allow Level 1.
+        SettingsManager::save_file(&global_path, &Settings::default()).unwrap();
+        SettingsManager::save_file(
+            &project_path,
+            &Settings {
+                harness_profile: Some(HarnessProfile::Guided),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let merged_guided = SettingsManager::try_load_from_paths(&global_path, &project_path, true)
+            .unwrap();
+        assert_eq!(merged_guided.auto_verify, Some(false));
+        assert!(!crate::post_edit_check::level1_enabled(
+            crate::post_edit_check::AutoVerifyRuntime {
+                trusted: true,
+                no_approve: false,
+                harness_profile: merged_guided.harness_profile.unwrap_or(HarnessProfile::Auto),
+                auto_verify: merged_guided.auto_verify,
+            }
+        ));
+
+        // Project harnessProfile="auto" must NOT loosen global harnessProfile="minimal".
+        SettingsManager::save_file(
+            &global_path,
+            &Settings {
+                harness_profile: Some(HarnessProfile::Minimal),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        SettingsManager::save_file(
+            &project_path,
+            &Settings {
+                harness_profile: Some(HarnessProfile::Auto),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let merged_min = SettingsManager::try_load_from_paths(&global_path, &project_path, true)
+            .unwrap();
+        assert_eq!(merged_min.auto_verify, Some(false));
+
+        // Global harnessProfile="guided" still allows project autoVerify=false tightening.
+        SettingsManager::save_file(
+            &global_path,
+            &Settings {
+                harness_profile: Some(HarnessProfile::Guided),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        SettingsManager::save_file(
+            &project_path,
+            &Settings {
+                auto_verify: Some(false),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let merged_tighten = SettingsManager::try_load_from_paths(&global_path, &project_path, true)
+            .unwrap();
+        assert_eq!(merged_tighten.auto_verify, Some(false));
     }
 }
