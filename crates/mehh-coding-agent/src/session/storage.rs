@@ -162,7 +162,7 @@ pub fn list_sessions_in_dir(dir: &Path) -> Result<Vec<SessionSummary>> {
             Ok(f) => f,
             Err(_) => continue,
         };
-        let mut reader = BufReader::new(file);
+        let mut reader = BufReader::with_capacity(64 * 1024, file);
 
         let mut header: Option<SessionHeader> = None;
         let mut entry_count = 0usize;
@@ -237,14 +237,21 @@ pub fn list_sessions_in_dir(dir: &Path) -> Result<Vec<SessionSummary>> {
                         _ => {}
                     }
                 }
+            } else if let Some((id, parent_id)) = parse_fast_session_prefix(trimmed) {
+                entry_count += 1;
+                persisted_leaf_id = None;
+                let id_owned = id.to_string();
+                last_entry_id = Some(id_owned.clone());
+                parent_map.insert(id_owned, parent_id.map(str::to_string));
             } else {
                 #[derive(serde::Deserialize)]
                 struct FastSessionLine<'a> {
-                    id: Option<&'a str>,
-                    #[serde(rename = "parentId")]
-                    parent_id: Option<&'a str>,
-                    #[serde(rename = "type")]
-                    kind: Option<&'a str>,
+                    #[serde(borrow)]
+                    id: Option<std::borrow::Cow<'a, str>>,
+                    #[serde(borrow, rename = "parentId")]
+                    parent_id: Option<std::borrow::Cow<'a, str>>,
+                    #[serde(borrow, rename = "type")]
+                    kind: Option<std::borrow::Cow<'a, str>>,
                     // A renamed session can contain escaped quotes/backslashes;
                     // serde cannot hand those back as a borrowed &str.
                     name: Option<String>,
@@ -255,10 +262,10 @@ pub fn list_sessions_in_dir(dir: &Path) -> Result<Vec<SessionSummary>> {
                         if !id.is_empty() {
                             entry_count += 1;
                             persisted_leaf_id = None;
-                            let id_owned = id.to_string();
+                            let id_owned = id.into_owned();
                             last_entry_id = Some(id_owned.clone());
                             parent_map
-                                .insert(id_owned.clone(), fast.parent_id.map(str::to_string));
+                                .insert(id_owned.clone(), fast.parent_id.map(|p| p.into_owned()));
                             if kind == "session_info" {
                                 let clean_name = fast
                                     .name
@@ -308,6 +315,231 @@ pub fn list_sessions_in_dir(dir: &Path) -> Result<Vec<SessionSummary>> {
 
     summaries.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
     Ok(summaries)
+}
+
+fn skip_json_ws(bytes: &[u8], pos: &mut usize) {
+    while *pos < bytes.len() && bytes[*pos].is_ascii_whitespace() {
+        *pos += 1;
+    }
+}
+
+fn parse_unescaped_json_str<'a>(
+    prefix: &'a str,
+    bytes: &[u8],
+    pos: &mut usize,
+) -> Option<&'a str> {
+    if bytes.get(*pos) != Some(&b'"') {
+        return None;
+    }
+    *pos += 1;
+    let start = *pos;
+    while *pos < bytes.len() {
+        let b = bytes[*pos];
+        if b == b'"' {
+            let val = prefix.get(start..*pos)?;
+            *pos += 1;
+            return Some(val);
+        }
+        if b == b'\\' || b < 0x20 {
+            return None;
+        }
+        *pos += 1;
+    }
+    None
+}
+
+fn skip_json_value_in_prefix(bytes: &[u8], pos: &mut usize) -> bool {
+    let Some(&first) = bytes.get(*pos) else {
+        return false;
+    };
+    match first {
+        b'"' => {
+            *pos += 1;
+            while *pos < bytes.len() {
+                let b = bytes[*pos];
+                if b == b'\\' {
+                    *pos += 2;
+                    if *pos > bytes.len() {
+                        return false;
+                    }
+                } else if b == b'"' {
+                    *pos += 1;
+                    return true;
+                } else if b < 0x20 {
+                    return false;
+                } else {
+                    *pos += 1;
+                }
+            }
+            false
+        }
+        b'{' | b'[' => {
+            let mut depth = 0usize;
+            let mut in_str = false;
+            while *pos < bytes.len() {
+                let b = bytes[*pos];
+                if in_str {
+                    if b == b'\\' {
+                        *pos += 2;
+                        if *pos > bytes.len() {
+                            return false;
+                        }
+                        continue;
+                    }
+                    if b == b'"' {
+                        in_str = false;
+                    } else if b < 0x20 {
+                        return false;
+                    }
+                } else {
+                    match b {
+                        b'"' => in_str = true,
+                        b'{' | b'[' => depth += 1,
+                        b'}' | b']' => {
+                            depth = depth.saturating_sub(1);
+                            if depth == 0 {
+                                *pos += 1;
+                                return true;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                *pos += 1;
+            }
+            false
+        }
+        b't' => {
+            if bytes[*pos..].starts_with(b"true") {
+                *pos += 4;
+                true
+            } else {
+                false
+            }
+        }
+        b'f' => {
+            if bytes[*pos..].starts_with(b"false") {
+                *pos += 5;
+                true
+            } else {
+                false
+            }
+        }
+        b'n' => {
+            if bytes[*pos..].starts_with(b"null") {
+                *pos += 4;
+                true
+            } else {
+                false
+            }
+        }
+        b'-' | b'0'..=b'9' => {
+            *pos += 1;
+            while *pos < bytes.len() {
+                let b = bytes[*pos];
+                if b.is_ascii_digit() || matches!(b, b'.' | b'e' | b'E' | b'+' | b'-') {
+                    *pos += 1;
+                } else {
+                    break;
+                }
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Extracts `(id, parentId)` from the bounded leading JSON prefix of large (>4 KiB)
+/// session lines when `"id"`, `"parentId"`, and `"type"` appear unescaped before byte 512
+/// and `"type" != "session_info"`. Returns `None` to fall back to `FastSessionLine`.
+pub(super) fn parse_fast_session_prefix(trimmed: &str) -> Option<(&str, Option<&str>)> {
+    if trimmed.len() <= 4096 || !trimmed.starts_with('{') || !trimmed.ends_with('}') {
+        return None;
+    }
+    let mut end = trimmed.len().min(512);
+    while end > 0 && !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    let prefix = &trimmed[..end];
+    let bytes = prefix.as_bytes();
+    let mut pos = 1usize;
+    skip_json_ws(bytes, &mut pos);
+    if bytes.get(pos) == Some(&b'}') {
+        return None;
+    }
+
+    let mut id: Option<&str> = None;
+    let mut parent_id_seen = false;
+    let mut parent_id: Option<&str> = None;
+    let mut kind: Option<&str> = None;
+
+    loop {
+        let key = parse_unescaped_json_str(prefix, bytes, &mut pos)?;
+        skip_json_ws(bytes, &mut pos);
+        if bytes.get(pos) != Some(&b':') {
+            return None;
+        }
+        pos += 1;
+        skip_json_ws(bytes, &mut pos);
+
+        match key {
+            "id" => {
+                if id.is_some() {
+                    return None;
+                }
+                let val = parse_unescaped_json_str(prefix, bytes, &mut pos)?;
+                if val.is_empty() {
+                    return None;
+                }
+                id = Some(val);
+            }
+            "parentId" => {
+                if parent_id_seen {
+                    return None;
+                }
+                parent_id_seen = true;
+                if bytes.get(pos) == Some(&b'n') && bytes[pos..].starts_with(b"null") {
+                    pos += 4;
+                    parent_id = None;
+                } else {
+                    parent_id = Some(parse_unescaped_json_str(prefix, bytes, &mut pos)?);
+                }
+            }
+            "type" => {
+                if kind.is_some() {
+                    return None;
+                }
+                let val = parse_unescaped_json_str(prefix, bytes, &mut pos)?;
+                if val == "session_info" {
+                    return None;
+                }
+                kind = Some(val);
+            }
+            _ => {
+                if !skip_json_value_in_prefix(bytes, &mut pos) {
+                    return None;
+                }
+            }
+        }
+
+        skip_json_ws(bytes, &mut pos);
+        match bytes.get(pos) {
+            Some(&b',') => {
+                pos += 1;
+                if let (Some(id_val), true, Some(_)) = (id, parent_id_seen, kind) {
+                    return Some((id_val, parent_id));
+                }
+                skip_json_ws(bytes, &mut pos);
+            }
+            Some(&b'}') => {
+                if let (Some(id_val), true, Some(_)) = (id, parent_id_seen, kind) {
+                    return Some((id_val, parent_id));
+                }
+                return None;
+            }
+            _ => return None,
+        }
+    }
 }
 
 /// Returns the path of the most recent session file (by header timestamp) for `cwd`

@@ -1910,3 +1910,216 @@ fn shared_projection_helpers_match_compaction_and_branch_edits() {
         Some((1, "fallback summary", 0))
     );
 }
+
+#[test]
+fn list_sessions_handles_large_tool_result_subsequent_rename_branch_and_reordered_keys() {
+    let dir = crate::TempTestDir::new("list_sessions_r7_edge_cases");
+    let sess_dir = dir.path().join("sessions");
+    create_dir_all(&sess_dir).unwrap();
+    let sess_file = sess_dir.join("r7_session.jsonl");
+
+    let header = SessionHeader {
+        kind: "session".to_string(),
+        version: 3,
+        id: "sess-r7-1".to_string(),
+        timestamp: "2026-12-13T00:00:00.000Z".to_string(),
+        cwd: dir.path().display().to_string(),
+        parent_session: None,
+    };
+    let u1 = SessionEntry {
+        id: "u1".to_string(),
+        parent_id: None,
+        timestamp: "2026-12-13T00:00:01.000Z".to_string(),
+        kind: SessionEntryKind::Message {
+            message: Message::User(UserMessage {
+                content: UserContent::Text("First user prompt for R7".to_string()),
+                timestamp: 1,
+            }),
+        },
+    };
+    let a1 = SessionEntry {
+        id: "a1".to_string(),
+        parent_id: Some("u1".to_string()),
+        timestamp: "2026-12-13T00:00:02.000Z".to_string(),
+        kind: SessionEntryKind::Message {
+            message: Message::Assistant(mehh_ai::faux_tool_call_message(vec![
+                mehh_ai::faux_tool_call("c1", "read", serde_json::json!({ "path": "big.log" })),
+            ])),
+        },
+    };
+
+    // Construct a >100 KiB ToolResult line where a 3-byte Vietnamese UTF-8 char ('\u{1ec7}')
+    // straddles byte offset 512 so naive `&trimmed[..512]` slicing would panic.
+    let probe = SessionEntry {
+        id: "tr1".to_string(),
+        parent_id: Some("a1".to_string()),
+        timestamp: "2026-12-13T00:00:03.000Z".to_string(),
+        kind: SessionEntryKind::Message {
+            message: Message::ToolResult(mehh_ai::ToolResultMessage {
+                tool_call_id: "c1".to_string(),
+                tool_name: "read".to_string(),
+                content: vec![mehh_ai::ToolResultContentBlock::Text(
+                    mehh_ai::TextContent {
+                        text: "__MARKER__".to_string(),
+                        text_signature: None,
+                    },
+                )],
+                details: None,
+                is_error: false,
+                timestamp: 3,
+                duration_ms: None,
+                usage: None,
+            }),
+        },
+    };
+    let probe_json = serde_json::to_string(&probe).unwrap();
+    let marker_pos = probe_json.find("__MARKER__").unwrap();
+    assert!(marker_pos < 511, "test marker must sit before byte 512");
+    let pad_to_511 = "a".repeat(511 - marker_pos);
+    let big_viet = "Ti\u{1ebf}ng Vi\u{1ec7}t d\u{1eef} li\u{1ec7}u l\u{1edb}n ".repeat(4500);
+    let tr_text = format!("{pad_to_511}\u{1ec7}{big_viet}");
+    let tr1 = SessionEntry {
+        id: "tr1".to_string(),
+        parent_id: Some("a1".to_string()),
+        timestamp: "2026-12-13T00:00:03.000Z".to_string(),
+        kind: SessionEntryKind::Message {
+            message: Message::ToolResult(mehh_ai::ToolResultMessage {
+                tool_call_id: "c1".to_string(),
+                tool_name: "read".to_string(),
+                content: vec![mehh_ai::ToolResultContentBlock::Text(
+                    mehh_ai::TextContent {
+                        text: tr_text,
+                        text_signature: None,
+                    },
+                )],
+                details: None,
+                is_error: false,
+                timestamp: 3,
+                duration_ms: None,
+                usage: None,
+            }),
+        },
+    };
+    let tr1_line = serde_json::to_string(&tr1).unwrap();
+    assert!(tr1_line.len() > 100 * 1024);
+    assert!(
+        !tr1_line.is_char_boundary(512),
+        "byte 512 must straddle multi-byte UTF-8 character"
+    );
+
+    // Branch A rename (not selected by trailing PersistedBranchSelection)
+    let info_a = SessionEntry {
+        id: "info_a".to_string(),
+        parent_id: Some("tr1".to_string()),
+        timestamp: "2026-12-13T00:00:04.000Z".to_string(),
+        kind: SessionEntryKind::SessionInfo {
+            name: Some("Old Branch Name".to_string()),
+        },
+    };
+    // Branch B rename appearing after the >100 KiB ToolResult line
+    let info_y = SessionEntry {
+        id: "y".to_string(),
+        parent_id: Some("tr1".to_string()),
+        timestamp: "2026-12-13T00:00:05.000Z".to_string(),
+        kind: SessionEntryKind::SessionInfo {
+            name: Some("Renamed After Big Tool".to_string()),
+        },
+    };
+    let info_y_line = serde_json::to_string(&info_y).unwrap();
+
+    // Reordered-key entry > 4096 bytes so keys ("type","id","parentId") sit beyond prefix 512
+    let reordered_x_line = format!(
+        r#"{{"message":{{"role":"user","content":"{}","timestamp":6}},"timestamp":"2026-12-13T00:00:06.000Z","type":"message","id":"x","parentId":"y"}}"#,
+        "r".repeat(4500)
+    );
+    // Later entry on Branch A (>4096 bytes) that would win if trailing PersistedBranchSelection were ignored
+    let later_branch_a = SessionEntry {
+        id: "leaf_a".to_string(),
+        parent_id: Some("info_a".to_string()),
+        timestamp: "2026-12-13T00:00:07.000Z".to_string(),
+        kind: SessionEntryKind::Message {
+            message: Message::User(UserMessage {
+                content: UserContent::Text("a".repeat(4500)),
+                timestamp: 7,
+            }),
+        },
+    };
+    let branch_sel_line = serde_json::to_string(&PersistedBranchSelection::new("x")).unwrap();
+    let corrupt_trailing = r#"{"id":"trunc","parentId":"x","timestamp":"2026-12-13T00:00:08.000Z","type":"message","message":"#;
+
+    // Verify fast prefix scanner invariants directly
+    assert_eq!(
+        super::storage::parse_fast_session_prefix(&tr1_line),
+        Some(("tr1", Some("a1")))
+    );
+    assert_eq!(
+        super::storage::parse_fast_session_prefix(&info_y_line),
+        None,
+        "session_info must fall back to FastSessionLine"
+    );
+    assert_eq!(
+        super::storage::parse_fast_session_prefix(&reordered_x_line),
+        None,
+        "reordered JSON keys beyond 512B prefix must fall back to FastSessionLine"
+    );
+    let escaped_id_line = format!(
+        r#"{{"id":"esc\\id","parentId":"x","timestamp":"2026-12-13T00:00:08.000Z","type":"message","pad":"{}"}}"#,
+        "p".repeat(4500)
+    );
+    assert_eq!(
+        super::storage::parse_fast_session_prefix(&escaped_id_line),
+        None,
+        "escaped backslash in id must fall back to FastSessionLine"
+    );
+    let short_line = serde_json::to_string(&a1).unwrap();
+    assert!(short_line.len() <= 4096);
+    assert_eq!(
+        super::storage::parse_fast_session_prefix(&short_line),
+        None,
+        "lines <= 4096 bytes must bypass fast prefix scanner"
+    );
+
+    let contents = [
+        serde_json::to_string(&header).unwrap(),
+        serde_json::to_string(&u1).unwrap(),
+        serde_json::to_string(&a1).unwrap(),
+        tr1_line,
+        serde_json::to_string(&info_a).unwrap(),
+        info_y_line,
+        reordered_x_line,
+        serde_json::to_string(&later_branch_a).unwrap(),
+        branch_sel_line,
+        corrupt_trailing.to_string(),
+    ]
+    .join("\n");
+    std::fs::write(&sess_file, contents).unwrap();
+
+    let listed = list_sessions_in_dir(&sess_dir).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].entry_count, 7);
+    assert_eq!(listed[0].name.as_deref(), Some("Renamed After Big Tool"));
+    assert_eq!(
+        listed[0].first_prompt.as_deref(),
+        Some("First user prompt for R7")
+    );
+
+    // Also verify short malformed `{...}` lines and >4096 malformed lines without `}` are rejected.
+    let malformed_dir = dir.path().join("malformed");
+    create_dir_all(&malformed_dir).unwrap();
+    let short_malformed = r#"{"id":"bad_short","parentId":null,"type":"message","broken":invalid}"#;
+    let long_no_close = format!(
+        r#"{{"id":"bad_long","parentId":null,"type":"message","pad":"{}"#,
+        "q".repeat(4500)
+    );
+    let malformed_contents = [
+        serde_json::to_string(&header).unwrap(),
+        serde_json::to_string(&u1).unwrap(),
+        short_malformed.to_string(),
+        long_no_close,
+    ]
+    .join("\n");
+    std::fs::write(malformed_dir.join("bad.jsonl"), malformed_contents).unwrap();
+    let listed_bad = list_sessions_in_dir(&malformed_dir).unwrap();
+    assert_eq!(listed_bad.len(), 1);
+    assert_eq!(listed_bad[0].entry_count, 1);
+}

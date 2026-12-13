@@ -287,6 +287,9 @@ impl AgentSession {
     }
 
     pub(super) fn build_subagent_tool(&self, child_tools: Vec<Arc<dyn AgentTool>>) -> Arc<dyn AgentTool> {
+        #[cfg(test)]
+        self.subagent_build_count
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let filtered: Vec<Arc<dyn AgentTool>> = child_tools
             .into_iter()
             .filter(|t| {
@@ -363,6 +366,7 @@ impl AgentSession {
         child_tools: Vec<Arc<dyn AgentTool>>,
         filter: Option<super::ToolReloadFilter>,
     ) {
+        self.deferred_default_subagent = false;
         self.subagent_reload_filter = filter;
         self.subagent_child_tools = Some(child_tools.clone());
         let updated = self.build_subagent_tool(child_tools);
@@ -383,6 +387,9 @@ impl AgentSession {
     }
 
     pub(super) fn refresh_subagent_tool_only(&mut self) {
+        if !self.tools.iter().any(|t| t.name() == "subagent") {
+            return;
+        }
         let child_tools = self
             .subagent_child_tools
             .clone()

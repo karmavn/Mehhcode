@@ -6561,3 +6561,163 @@ async fn proactive_pruning_truncates_old_large_tool_results_but_protects_last_4_
         "re-running pruning when all eligible old results are already < 12 KiB must be idempotent"
     );
 }
+
+#[test]
+fn bootstrap_with_mcp_or_codemode_does_not_build_subagent_before_finish_when_deferred() {
+    let dir = crate::TempTestDir::new("deferred_subagent_once");
+
+    // 1. refresh_subagent_tool_only() must be a no-op when "subagent" is absent from self.tools.
+    let mut no_sub_session = AgentSession::new_with_options(
+        dir.path().to_path_buf(),
+        faux_model(),
+        Arc::new(FauxProvider::new()),
+        SessionManager::in_memory(dir.path()),
+        Settings::default(),
+        false,
+        SessionInitOptions {
+            skip_default_tools: true,
+            skip_skills: true,
+            skip_prompt_templates: true,
+            no_context_files: true,
+            ..SessionInitOptions::default()
+        },
+    );
+    no_sub_session.set_tools(vec![Arc::new(MockTool {
+        name: "read".to_string(),
+    })]);
+    let count_before = no_sub_session.subagent_build_count_for_test();
+    no_sub_session.refresh_subagent_tool_only();
+    assert_eq!(
+        no_sub_session.subagent_build_count_for_test(),
+        count_before,
+        "refresh_subagent_tool_only must not build SubagentTool when \"subagent\" is absent"
+    );
+    assert!(!no_sub_session.tools().iter().any(|t| t.name() == "subagent"));
+
+    // 2. With defer_system_prompt=true and !skip_default_tools, SubagentTool is deferred until
+    // finish_bootstrap_system_prompt(), built once with final API key + MCP/codemode tools.
+    let mut deferred = AgentSession::new_with_options(
+        dir.path().to_path_buf(),
+        faux_model(),
+        Arc::new(FauxProvider::new()),
+        SessionManager::in_memory(dir.path()),
+        Settings::default(),
+        false,
+        SessionInitOptions {
+            skip_default_tools: false,
+            skip_skills: true,
+            skip_prompt_templates: true,
+            no_context_files: true,
+            defer_system_prompt: true,
+            ..SessionInitOptions::default()
+        },
+    );
+    assert_eq!(
+        deferred.subagent_build_count_for_test(),
+        0,
+        "SubagentTool must not be built during new_with_options when defer_system_prompt=true"
+    );
+    assert!(!deferred.tools().iter().any(|t| t.name() == "subagent"));
+    assert!(deferred.tools().iter().any(|t| t.name() == "todo"));
+
+    deferred.set_api_key(Some("final-bootstrap-key".to_string()));
+    deferred.enable_mcp_and_codemode(
+        vec![
+            Arc::new(MockTool {
+                name: "mcp__srv__ping".to_string(),
+            }),
+            Arc::new(MockTool {
+                name: "list_mcp_resources".to_string(),
+            }),
+        ],
+        true,
+    );
+    assert_eq!(
+        deferred.subagent_build_count_for_test(),
+        0,
+        "enable_mcp_and_codemode must not build SubagentTool before finish_bootstrap_system_prompt"
+    );
+    assert!(!deferred.tools().iter().any(|t| t.name() == "subagent"));
+    let codemode_before = deferred.codemode_tool().expect("codemode must be enabled");
+    assert!(
+        !codemode_before
+            .tools()
+            .iter()
+            .any(|t| t.name() == "subagent"),
+        "codemode backing tools must not include subagent before finish_bootstrap_system_prompt"
+    );
+
+    deferred.finish_bootstrap_system_prompt();
+    assert_eq!(
+        deferred.subagent_build_count_for_test(),
+        1,
+        "SubagentTool must be built exactly once during deferred bootstrap"
+    );
+
+    let sub_idx = deferred
+        .tools()
+        .iter()
+        .position(|t| t.name() == "subagent")
+        .expect("subagent must be attached by finish_bootstrap_system_prompt");
+    let todo_idx = deferred
+        .tools()
+        .iter()
+        .position(|t| t.name() == "todo")
+        .expect("todo must remain present");
+    assert_eq!(
+        sub_idx + 1,
+        todo_idx,
+        "subagent must be inserted immediately before todo"
+    );
+    assert!(deferred.system_prompt.contains("subagent"));
+
+    let codemode_after = deferred.codemode_tool().expect("codemode must remain enabled");
+    let backing_names: Vec<String> = codemode_after
+        .tools()
+        .iter()
+        .map(|t| t.name().to_string())
+        .collect();
+    assert!(
+        backing_names.iter().any(|n| n == "subagent"),
+        "codemode backing tools must include subagent after finish_bootstrap_system_prompt: {backing_names:?}"
+    );
+    assert!(backing_names.iter().any(|n| n == "mcp__srv__ping"));
+    assert!(backing_names.iter().any(|n| n == "list_mcp_resources"));
+
+    // Calling finish_bootstrap_system_prompt again must be idempotent (no duplicate/rebuild).
+    deferred.finish_bootstrap_system_prompt();
+    assert_eq!(deferred.subagent_build_count_for_test(), 1);
+    assert_eq!(
+        deferred
+            .tools()
+            .iter()
+            .filter(|t| t.name() == "subagent")
+            .count(),
+        1
+    );
+
+    // 3. Explicit tool setters clear deferred_default_subagent so finish_bootstrap_system_prompt
+    // never injects a default subagent over a custom toolset.
+    let mut replaced = AgentSession::new_with_options(
+        dir.path().to_path_buf(),
+        faux_model(),
+        Arc::new(FauxProvider::new()),
+        SessionManager::in_memory(dir.path()),
+        Settings::default(),
+        false,
+        SessionInitOptions {
+            skip_default_tools: false,
+            skip_skills: true,
+            skip_prompt_templates: true,
+            no_context_files: true,
+            defer_system_prompt: true,
+            ..SessionInitOptions::default()
+        },
+    );
+    replaced.set_tools(vec![Arc::new(MockTool {
+        name: "read".to_string(),
+    })]);
+    replaced.finish_bootstrap_system_prompt();
+    assert_eq!(replaced.subagent_build_count_for_test(), 0);
+    assert!(!replaced.tools().iter().any(|t| t.name() == "subagent"));
+}

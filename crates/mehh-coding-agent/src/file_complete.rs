@@ -14,7 +14,7 @@ const WALK_CACHE_TTL: Duration = Duration::from_secs(15);
 struct CachedWalkEntry {
     rel_str: String,
     rel_lower: String,
-    file_name_lower: String,
+    file_name_start: usize,
 }
 
 struct CachedWalk {
@@ -138,16 +138,11 @@ fn build_walk_entries(cwd: &Path) -> Vec<CachedWalkEntry> {
             continue;
         }
         let rel_lower = rel_str.to_ascii_lowercase();
-        let file_name_lower = entry
-            .path()
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("")
-            .to_ascii_lowercase();
+        let file_name_start = rel_lower.rfind('/').map_or(0, |i| i + 1);
         entries.push(CachedWalkEntry {
             rel_str,
             rel_lower,
-            file_name_lower,
+            file_name_start,
         });
     }
 
@@ -253,7 +248,7 @@ fn filter_walk_entries(entries: &[CachedWalkEntry], prefix: &str, limit: usize) 
 
     for entry in entries.iter() {
         if entry.rel_lower.starts_with(&query_lower)
-            || entry.file_name_lower.starts_with(&query_lower)
+            || entry.rel_lower[entry.file_name_start..].starts_with(&query_lower)
         {
             prefix_matches.push(entry.rel_str.clone());
             if prefix_matches.len() >= limit {
@@ -571,5 +566,56 @@ mod tests {
         let len = walk_cache().lock().unwrap_or_else(|e| e.into_inner()).len();
         assert!(len <= 64, "walk_cache must be capped at 64 entries, got {len}");
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn cached_walk_entry_file_name_slice_matches_nested_and_root_paths() {
+        let dir = std::env::temp_dir().join(format!("mehh_fc_slice_{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(dir.join("src").join("nested")).unwrap();
+        std::fs::write(dir.join("Cargo.toml"), "[package]").unwrap();
+        std::fs::write(dir.join("src").join("nested").join("Mod.rs"), "pub fn m() {}").unwrap();
+
+        let entries = build_walk_entries(&dir);
+        assert_eq!(entries.len(), 2);
+
+        let root_entry = entries.iter().find(|e| e.rel_str == "Cargo.toml").unwrap();
+        assert_eq!(root_entry.file_name_start, 0);
+        assert_eq!(
+            &root_entry.rel_lower[root_entry.file_name_start..],
+            "cargo.toml"
+        );
+
+        let nested_entry = entries
+            .iter()
+            .find(|e| e.rel_str == "src/nested/Mod.rs")
+            .unwrap();
+        assert_eq!(nested_entry.file_name_start, "src/nested/".len());
+        assert_eq!(
+            &nested_entry.rel_lower[nested_entry.file_name_start..],
+            "mod.rs"
+        );
+
+        assert_eq!(
+            complete_file_paths(&dir, "cargo", 10),
+            vec!["Cargo.toml".to_string()]
+        );
+        assert_eq!(
+            complete_file_paths(&dir, "Cargo", 10),
+            vec!["Cargo.toml".to_string()]
+        );
+        assert_eq!(
+            complete_file_paths(&dir, "mod", 10),
+            vec!["src/nested/Mod.rs".to_string()]
+        );
+        assert_eq!(
+            complete_file_paths(&dir, "Mod", 10),
+            vec!["src/nested/Mod.rs".to_string()]
+        );
+        assert_eq!(
+            complete_file_paths(&dir, "src/nested/mod", 10),
+            vec!["src/nested/Mod.rs".to_string()]
+        );
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

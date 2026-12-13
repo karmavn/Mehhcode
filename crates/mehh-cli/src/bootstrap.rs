@@ -1377,4 +1377,168 @@ pub(crate) mod tests {
             Some(true)
         );
     }
+
+    #[tokio::test]
+    async fn bootstrap_with_mcp_or_codemode_does_not_build_subagent_before_finish_when_deferred() {
+        let _lock = ENV_LOCK.lock().await;
+        let script = serde_json::json!([
+            {
+                "tool_calls": [{
+                    "id": "call_sub_boot",
+                    "name": "subagent",
+                    "arguments": {
+                        "mode": "research",
+                        "prompt": "check deferred bootstrap"
+                    }
+                }]
+            },
+            { "text": "SUBAGENT_CHILD_OK" },
+            { "text": "BOOTSTRAP_CODEMODE_SUBAGENT_OK" }
+        ])
+        .to_string();
+        let env = TempEnv::new("deferred_subagent_codemode", Some(&script));
+        let registry = ModelRegistry::builtin_only();
+
+        // 1. Direct deferred AgentSession + enable_mcp_and_codemode must keep subagent absent
+        // until finish_bootstrap_system_prompt(), then attach it before todo and update codemode.
+        let mut session = AgentSession::new_with_options(
+            env.cwd.clone(),
+            mehh_ai::faux::faux_model(),
+            Arc::new(mehh_ai::faux::FauxProvider::new()),
+            mehh_coding_agent::SessionManager::in_memory(&env.cwd),
+            Settings::default(),
+            false,
+            mehh_coding_agent::SessionInitOptions {
+                skip_default_tools: false,
+                skip_skills: true,
+                skip_prompt_templates: true,
+                no_context_files: true,
+                defer_system_prompt: true,
+                ..Default::default()
+            },
+        );
+        assert!(
+            !session.tools().iter().any(|t| t.name() == "subagent"),
+            "subagent must be deferred before finish_bootstrap_system_prompt"
+        );
+        session.enable_mcp_and_codemode(Vec::new(), true);
+        assert!(
+            !session.tools().iter().any(|t| t.name() == "subagent"),
+            "enable_mcp_and_codemode must not attach subagent while deferred"
+        );
+        let cm_before = session.codemode_tool().expect("codemode tool present");
+        assert!(
+            !cm_before.tools().iter().any(|t| t.name() == "subagent"),
+            "codemode backing tools must not include subagent before finish_bootstrap_system_prompt"
+        );
+
+        session.finish_bootstrap_system_prompt();
+        let sub_pos = session
+            .tools()
+            .iter()
+            .position(|t| t.name() == "subagent")
+            .expect("subagent attached at finish_bootstrap_system_prompt");
+        let todo_pos = session
+            .tools()
+            .iter()
+            .position(|t| t.name() == "todo")
+            .expect("todo present");
+        assert_eq!(sub_pos + 1, todo_pos);
+        let cm_after = session.codemode_tool().expect("codemode tool still present");
+        assert!(
+            cm_after.tools().iter().any(|t| t.name() == "subagent"),
+            "codemode backing tools must include subagent after finish_bootstrap_system_prompt"
+        );
+
+        // 2. Full bootstrap_session with --codemode produces subagent before todo, includes
+        // subagent in codemode backing tools, and executes subagent cleanly.
+        let args = CliArgs::try_parse_from([
+            "mehh",
+            "--provider",
+            "faux",
+            "--codemode",
+            "--no-mcp",
+            "--no-session",
+        ])
+        .unwrap();
+        let mut boot = bootstrap_session(
+            &args,
+            CliMode::Text,
+            None,
+            env.cwd.clone(),
+            &registry,
+            false,
+        )
+        .await
+        .unwrap();
+
+        let boot_sub_pos = boot
+            .session
+            .tools()
+            .iter()
+            .position(|t| t.name() == "subagent")
+            .expect("bootstrap_session with --codemode must attach subagent");
+        let boot_todo_pos = boot
+            .session
+            .tools()
+            .iter()
+            .position(|t| t.name() == "todo")
+            .expect("bootstrap_session must include todo");
+        assert_eq!(boot_sub_pos + 1, boot_todo_pos);
+        let boot_cm = boot
+            .session
+            .codemode_tool()
+            .expect("bootstrap_session --codemode must create CodemodeTool");
+        assert!(
+            boot_cm.tools().iter().any(|t| t.name() == "subagent"),
+            "bootstrap_session --codemode backing tools must include subagent"
+        );
+
+        let reply = boot.session.prompt("run subagent", None).await.unwrap();
+        let serialized = serde_json::to_string(&reply).unwrap();
+        assert!(
+            !serialized.contains("\"isError\":true"),
+            "subagent execution must succeed: {serialized}"
+        );
+        assert!(
+            serialized.contains("SUBAGENT_CHILD_OK")
+                && serialized.contains("BOOTSTRAP_CODEMODE_SUBAGENT_OK"),
+            "bootstrapped session must complete subagent call: {serialized}"
+        );
+
+        // 3. Explicit --tools read,subagent --codemode also keeps subagent in tools and codemode.
+        let filtered_args = CliArgs::try_parse_from([
+            "mehh",
+            "--provider",
+            "faux",
+            "--tools",
+            "read,subagent",
+            "--codemode",
+            "--no-mcp",
+            "--no-session",
+        ])
+        .unwrap();
+        let boot_filtered = bootstrap_session(
+            &filtered_args,
+            CliMode::Text,
+            None,
+            env.cwd.clone(),
+            &registry,
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(boot_filtered
+            .session
+            .tools()
+            .iter()
+            .any(|t| t.name() == "subagent"));
+        assert!(boot_filtered
+            .session
+            .codemode_tool()
+            .expect("codemode must be enabled")
+            .tools()
+            .iter()
+            .any(|t| t.name() == "subagent"));
+    }
 }

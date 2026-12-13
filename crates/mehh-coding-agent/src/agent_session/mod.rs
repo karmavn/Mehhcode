@@ -180,7 +180,8 @@ pub struct SessionInitOptions {
     /// Pre-resolved worker `(Model, api_key)` reused from an existing `ModelRegistry`.
     /// `None` resolves from disk if `settings.worker_model` is set; `Some(None)` skips loading.
     pub worker_model_resolved: Option<Option<(Model, Option<String>)>>,
-    /// When true, skips building `system_prompt` until `finish_bootstrap_system_prompt()`.
+    /// When true, skips building `system_prompt` (and initial default `subagent` tool
+    /// when `!skip_default_tools`) until `finish_bootstrap_system_prompt()`.
     pub defer_system_prompt: bool,
 }
 
@@ -266,6 +267,9 @@ pub struct AgentSession {
     /// CLI session overrides (permission mode, worker model, lead turns, theme, skip flags) preserved across `reload()`.
     pub cli_session_overrides: CliSessionOverrides,
     system_prompt_deferred: bool,
+    deferred_default_subagent: bool,
+    #[cfg(test)]
+    subagent_build_count: std::sync::atomic::AtomicUsize,
     /// UTC date (`YYYY-MM-DD`) pinned at session creation/switch for prompt cache stability.
     session_date: String,
     /// Non-fatal warnings recorded during the most recent prompt turn (e.g. proactive compaction failure).
@@ -644,6 +648,9 @@ impl AgentSession {
                 ..CliSessionOverrides::default()
             },
             system_prompt_deferred: options.defer_system_prompt,
+            deferred_default_subagent: options.defer_system_prompt && !options.skip_default_tools,
+            #[cfg(test)]
+            subagent_build_count: std::sync::atomic::AtomicUsize::new(0),
             session_date: crate::system_prompt::current_utc_date(),
             pending_warnings: Vec::new(),
         };
@@ -653,8 +660,10 @@ impl AgentSession {
                 agent.cwd.clone(),
                 agent.tool_runtime_options(),
             );
-            let subagent = agent.build_subagent_tool(base_tools.clone());
-            base_tools.push(subagent);
+            if !options.defer_system_prompt {
+                let subagent = agent.build_subagent_tool(base_tools.clone());
+                base_tools.push(subagent);
+            }
             base_tools.push(Arc::new(crate::todo::TodoTool::new(agent.todo_state.clone())));
             agent.tools = base_tools;
         }
@@ -1199,6 +1208,11 @@ impl AgentSession {
         (len, len)
     }
 
+    #[cfg(test)]
+    pub(crate) fn subagent_build_count_for_test(&self) -> usize {
+        self.subagent_build_count.load(Ordering::Relaxed)
+    }
+
     /// Revokes a domain from session allowlist grants and enforces `denied_domains`
     /// in active sandbox policy (taking precedence over wildcard allowlists).
     pub fn deny_session_domain(&mut self, raw: &str) -> anyhow::Result<bool> {
@@ -1542,6 +1556,7 @@ impl AgentSession {
         self.tools = tools;
         self.subagent_child_tools = None;
         self.subagent_reload_filter = None;
+        self.deferred_default_subagent = false;
         if !self.tools.iter().any(|t| t.name() == "codemode") {
             self.codemode_tool = None;
             self.codemode_deferred_tools.clear();
@@ -1574,9 +1589,22 @@ impl AgentSession {
         }
     }
 
-    /// Marks deferred bootstrap setup complete and builds `system_prompt` once.
+    /// Marks deferred bootstrap setup complete, attaches any deferred default `subagent` tool,
+    /// refreshes `codemode` backing tools if enabled, and builds `system_prompt` once.
     pub fn finish_bootstrap_system_prompt(&mut self) {
         self.system_prompt_deferred = false;
+        if std::mem::take(&mut self.deferred_default_subagent) {
+            let subagent = self.build_subagent_tool(self.tools.clone());
+            let insert_pos = self
+                .tools
+                .iter()
+                .position(|t| t.name() == "todo")
+                .unwrap_or(self.tools.len());
+            self.tools.insert(insert_pos, subagent);
+            if let Some(ref codemode) = self.codemode_tool {
+                codemode.replace_tools(self.codemode_backing_tools());
+            }
+        }
         self.rebuild_system_prompt();
     }
 
