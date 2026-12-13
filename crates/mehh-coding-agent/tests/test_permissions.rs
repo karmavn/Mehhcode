@@ -1,3 +1,4 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use mehh_coding_agent::permissions::{PermissionAction, PermissionRule, PermissionStore};
 use mehh_coding_agent::tool_inspection::{InspectionVerdict, ToolInspectionContext};
 use std::path::PathBuf;

@@ -1,3 +1,4 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use std::sync::Arc;
 use mehh_tools::{EditTool, EditUndoStore, UndoEditTool};
 use mehh_agent::AgentTool;

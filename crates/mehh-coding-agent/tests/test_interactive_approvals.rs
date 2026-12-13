@@ -1,3 +1,4 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use mehh_ai::{faux_model, FauxProvider};
 use mehh_coding_agent::agent_session::AgentSession;
 use mehh_coding_agent::interactive::{

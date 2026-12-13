@@ -1,16 +1,11 @@
 //! Azure OpenAI Responses API client, URL builder, and SSE event processing.
 
-use futures::StreamExt;
-
 use crate::oauth::redact_error_body_with_limit;
 #[cfg(test)]
 use crate::openai_responses::build_openai_responses_request;
 use crate::openai_responses::{build_openai_responses_request_ref, OpenAiResponsesStreamState};
-use crate::retry::{
-    default_http_client, retry_failure_event, send_with_retry_with_secrets, RetryPolicy,
-    DEFAULT_STREAM_CHUNK_TIMEOUT,
-};
-use crate::sse::SseParser;
+use crate::retry::default_http_client;
+use crate::sse_driver::{run_sse_http_stream, SseStreamRequest};
 use crate::stream::{create_event_stream, AssistantEventStream, LlmProvider};
 use crate::types::*;
 
@@ -438,115 +433,16 @@ impl LlmProvider for AzureOpenAiResponsesProvider {
                 return;
             }
 
-            let resp = match send_with_retry_with_secrets(
-                || {
-                    client
-                        .post(&url)
-                        .headers(header_map.clone())
-                        .body(body_bytes.clone())
-                },
-                &RetryPolicy::default(),
-                &cancel,
-                &secret_refs,
-            )
-            .await
-            {
-                Ok(r) => r,
-                Err(failure) => {
-                    sender.send(retry_failure_event(failure, &model)).await;
-                    return;
-                }
-            };
-
-            let mut byte_stream = resp.bytes_stream();
-            let mut sse_parser = SseParser::new();
             let mut state = OpenAiResponsesStreamState::new(&model);
             state.set_secrets(secrets_owned.clone());
-
-            loop {
-                tokio::select! {
-                    _ = cancel.cancelled() => {
-                        state.mark_aborted("Request was cancelled");
-                        let mut batch = Vec::new();
-                        state.finish_into(&mut batch);
-                        sender.send_batch(batch).await;
-                        return;
-                    }
-                    chunk_opt = tokio::time::timeout(DEFAULT_STREAM_CHUNK_TIMEOUT, byte_stream.next()) => {
-                        match chunk_opt {
-                            Ok(Some(Ok(bytes))) => {
-                                let events = sse_parser.feed_bytes(&bytes);
-                                if sse_parser.has_overflowed() {
-                                    state.mark_error("SSE event exceeded maximum buffer size (16 MiB)");
-                                    let mut batch = Vec::new();
-                                    state.finish_into(&mut batch);
-                                    sender.send_batch(batch).await;
-                                    return;
-                                }
-                                let mut batch = Vec::new();
-                                for ev in events {
-                                    state.process_chunk_into(&ev.data, &mut batch);
-                                }
-                                if !sender.send_batch(batch).await {
-                                    return;
-                                }
-                                if state.done {
-                                    drop(sender);
-                                    crate::retry::drain_stream_for_keepalive(&mut byte_stream)
-                                        .await;
-                                    return;
-                                }
-                            }
-                            Ok(Some(Err(e))) => {
-                                state.mark_error(redact_error_body_with_limit(
-                                    &e.without_url().to_string(),
-                                    &secret_refs,
-                                    4096,
-                                ));
-                                let mut batch = Vec::new();
-                                state.finish_into(&mut batch);
-                                sender.send_batch(batch).await;
-                                return;
-                            }
-                            Err(_) => {
-                                state.mark_error(format!(
-                                    "Stream read timed out after {} seconds",
-                                    DEFAULT_STREAM_CHUNK_TIMEOUT.as_secs()
-                                ));
-                                let mut batch = Vec::new();
-                                state.finish_into(&mut batch);
-                                sender.send_batch(batch).await;
-                                return;
-                            }
-                            Ok(None) => break,
-                        }
-                    }
-                }
-            }
-
-            if sse_parser.has_overflowed() {
-                state.mark_error("SSE event exceeded maximum buffer size (16 MiB)");
-                let mut batch = Vec::new();
-                state.finish_into(&mut batch);
-                sender.send_batch(batch).await;
-                return;
-            }
-            let remaining = sse_parser.finish();
-            let mut batch = Vec::new();
-            if sse_parser.has_overflowed() {
-                state.mark_error("SSE event exceeded maximum buffer size (16 MiB)");
-            } else if sse_parser.has_pending_bytes() {
-                state.mark_error("Stream ended prematurely before Azure OpenAI Responses completion");
-            } else {
-                for ev in remaining {
-                    state.process_chunk_into(&ev.data, &mut batch);
-                }
-                if !state.received_terminal {
-                    state.mark_error("Stream ended prematurely before Azure OpenAI Responses completion");
-                }
-            }
-            state.finish_into(&mut batch);
-            sender.send_batch(batch).await;
+            let req = SseStreamRequest {
+                url,
+                headers: header_map,
+                body: body_bytes,
+                secret_values: &secrets_owned,
+                model: &model,
+            };
+            run_sse_http_stream(&client, req, &mut state, sender, cancel).await;
         });
 
         stream

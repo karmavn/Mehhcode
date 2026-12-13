@@ -1,3 +1,4 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use mehh_ai::StopReason;
 use mehh_coding_agent::lead_worker::LeadWorkerManager;
 

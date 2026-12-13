@@ -1845,32 +1845,6 @@ mod tests {
     #[tokio::test]
     async fn permission_store_workspace_cannot_override_global_never_allow_and_corrupt_file_fails_closed() {
         let _env_lock = crate::ENV_MUTEX.lock().await;
-        struct HomeGuard {
-            prev_up: Option<std::ffi::OsString>,
-            prev_home: Option<std::ffi::OsString>,
-        }
-        impl HomeGuard {
-            fn set(home: &std::path::Path) -> Self {
-                let prev_up = std::env::var_os("USERPROFILE");
-                let prev_home = std::env::var_os("HOME");
-                std::env::set_var("USERPROFILE", home);
-                std::env::set_var("HOME", home);
-                Self { prev_up, prev_home }
-            }
-        }
-        impl Drop for HomeGuard {
-            fn drop(&mut self) {
-                match &self.prev_up {
-                    Some(v) => std::env::set_var("USERPROFILE", v),
-                    None => std::env::remove_var("USERPROFILE"),
-                }
-                match &self.prev_home {
-                    Some(v) => std::env::set_var("HOME", v),
-                    None => std::env::remove_var("HOME"),
-                }
-            }
-        }
-
         let dir = crate::TempTestDir::new("perm_escalation");
         let home = dir.path().join("home");
         let agent_dir = home.join(".mehh").join("agent");
@@ -1895,7 +1869,7 @@ mod tests {
         )
         .unwrap();
 
-        let _home = HomeGuard::set(&home);
+        let _home = crate::HomeGuard::enter(&home, &_env_lock);
 
         let store = PermissionStore::load(&cwd, true).unwrap();
         assert!(
@@ -3175,29 +3149,12 @@ mod tests {
     #[tokio::test]
     async fn i15_deny_all_surfaces_load_error_and_wildcard_validation_allows_url_path() {
         let _env_lock = crate::ENV_MUTEX.lock().await;
-        struct HomeGuard(Option<std::ffi::OsString>, Option<std::ffi::OsString>);
-        impl Drop for HomeGuard {
-            fn drop(&mut self) {
-                match &self.0 {
-                    Some(v) => std::env::set_var("USERPROFILE", v),
-                    None => std::env::remove_var("USERPROFILE"),
-                }
-                match &self.1 {
-                    Some(v) => std::env::set_var("HOME", v),
-                    None => std::env::remove_var("HOME"),
-                }
-            }
-        }
-        let prev_up = std::env::var_os("USERPROFILE");
-        let prev_home = std::env::var_os("HOME");
         let dir = crate::TempTestDir::new("perm_i15");
         let agent_dir = dir.path().join(".mehh").join("agent");
         std::fs::create_dir_all(&agent_dir).unwrap();
         let corrupt = agent_dir.join("permissions.json");
         std::fs::write(&corrupt, "{not valid json").unwrap();
-        std::env::set_var("USERPROFILE", dir.path());
-        std::env::set_var("HOME", dir.path());
-        let _guard = HomeGuard(prev_up, prev_home);
+        let _guard = crate::HomeGuard::enter(dir.path(), &_env_lock);
 
         let store = PermissionStore::load_fail_closed(dir.path(), false);
         let ctx = make_ctx("read", None, Some("notes.txt"));

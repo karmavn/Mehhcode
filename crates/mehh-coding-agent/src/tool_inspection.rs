@@ -1181,6 +1181,7 @@ pub(crate) fn is_protected_resolved_path(resolved_str: &str) -> bool {
         .any(is_protected_path_component)
 }
 
+#[expect(clippy::expect_used, reason = "compile-time constant regex set")]
 static DANGEROUS_PATTERN_SET: std::sync::LazyLock<regex::RegexSet> =
     std::sync::LazyLock::new(|| {
         regex::RegexSet::new(DANGEROUS_SHELL_PATTERNS.iter().map(|&(pat, _)| pat))
@@ -1205,6 +1206,7 @@ static SAFE_COMMAND_PATTERNS: &[(&str, &str)] = &[
     ("Get-Location", r"^Get-Location(\s+.*)?$"),
 ];
 
+#[expect(clippy::expect_used, reason = "compile-time constant regex set")]
 static SAFE_COMMAND_SET: std::sync::LazyLock<regex::RegexSet> = std::sync::LazyLock::new(|| {
     regex::RegexSet::new(SAFE_COMMAND_PATTERNS.iter().map(|&(_, pat)| pat))
         .expect("safe command patterns remain valid in RegexSet")
@@ -1844,8 +1846,7 @@ impl PermissionInspector {
                     let cwd_clean =
                         PathBuf::from(crate::settings::strip_windows_verbatim_prefix(cwd_str).as_ref());
                     let norm = normalize_path_for_check(&cwd_clean, "");
-                    cwd_norm_cache = Some((cwd_clean, norm));
-                    cwd_norm_cache.as_ref().expect("just inserted")
+                    cwd_norm_cache.insert((cwd_clean, norm))
                 }
             };
             let Some(target_real) = resolve_existing_path(cwd, raw_val) else {

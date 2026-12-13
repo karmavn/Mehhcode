@@ -1,3 +1,4 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use mehh_agent::{AgentContext, BeforeToolCallContext};
 use mehh_ai::{faux_model, AssistantMessage, FauxProvider, ToolCall};
 use mehh_coding_agent::agent_session::AgentSession;

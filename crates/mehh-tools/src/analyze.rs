@@ -17,26 +17,31 @@ const MAX_FOCUS_LINES: usize = 250;
 const MAX_ANALYZE_FILE_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_WALK_ENTRIES: usize = 5_000;
 
+#[expect(clippy::expect_used, reason = "compile-time constant regex")]
 static RUST_SYMBOL_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"^[ \t]*(?:pub(?:\([^)]+\))?[ \t]+)?(?:(?:const[ \t]+)?(?:async[ \t]+)?(?:unsafe[ \t]+)?(?:extern[ \t]+(?:\x22[^\x22]+\x22[ \t]+)?)?(fn)|(?:unsafe[ \t]+)?(trait|impl)|(struct|enum|type|const|static))\b(?:[ \t]+([A-Za-z0-9_]+))?",
     )
     .expect("valid static regex")
 });
+#[expect(clippy::expect_used, reason = "compile-time constant regex")]
 static TS_SYMBOL_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"^[ \t]*(?:export[ \t]+)?(?:default[ \t]+)?(?:async[ \t]+)?(function\*?|class|interface|type|const|let|var)\b(?:[ \t]+([A-Za-z0-9_]+))?",
     )
     .expect("valid static regex")
 });
+#[expect(clippy::expect_used, reason = "compile-time constant regex")]
 static PY_SYMBOL_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^([ \t]*)(?:async[ \t]+)?(def|class)[ \t]+([A-Za-z0-9_]+)")
         .expect("valid static regex")
 });
+#[expect(clippy::expect_used, reason = "compile-time constant regex")]
 static GO_FUNC_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^[ \t]*func\b(?:[ \t]+\([^)]+\))?[ \t]+([A-Za-z0-9_]+)")
         .expect("valid static regex")
 });
+#[expect(clippy::expect_used, reason = "compile-time constant regex")]
 static GO_TYPE_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^[ \t]*type[ \t]+([A-Za-z0-9_]+)[ \t]+(struct|interface)")
         .expect("valid static regex")

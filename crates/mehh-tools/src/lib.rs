@@ -65,6 +65,7 @@ pub fn create_coding_tools(cwd: PathBuf) -> Vec<Arc<dyn AgentTool>> {
 }
 
 pub fn create_coding_tools_with_web(cwd: PathBuf, web: WebConfig) -> Vec<Arc<dyn AgentTool>> {
+    #[expect(clippy::expect_used, reason = "built-in tool list is statically valid")]
     select_coding_tools_with_options(
         cwd,
         None,
@@ -83,11 +84,13 @@ pub fn create_coding_tools_with_options(
     cwd: PathBuf,
     options: ToolRuntimeOptions,
 ) -> Vec<Arc<dyn AgentTool>> {
+    #[expect(clippy::expect_used, reason = "built-in tool list is statically valid")]
     select_coding_tools_with_options(cwd, None, &[], options).expect("built-in tool list is valid")
 }
 
 pub fn create_all_tools(cwd: PathBuf) -> Vec<Arc<dyn AgentTool>> {
     let all: Vec<String> = ALL_TOOL_NAMES.iter().map(|s| (*s).to_string()).collect();
+    #[expect(clippy::expect_used, reason = "ALL_TOOL_NAMES contains only valid built-in tools")]
     select_coding_tools(cwd, Some(&all), &[]).expect("built-in tool list is valid")
 }
 

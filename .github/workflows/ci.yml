@@ -51,9 +51,6 @@ jobs:
       - name: Cargo clippy
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
-      - name: Cargo clippy (workspace production unwrap/panic guard)
-        run: cargo clippy --locked --workspace --no-deps --lib --bins -- -D clippy::unwrap_used -D clippy::panic
-
       - name: Cargo test
         run: cargo test --locked --workspace
 

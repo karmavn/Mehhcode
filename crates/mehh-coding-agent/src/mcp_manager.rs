@@ -318,9 +318,7 @@ fn effective_mcp_http_sandbox_config_opt(
             let is_explicit_off = explicit_network_off
                 .is_none_or(|f| f.load(std::sync::atomic::Ordering::Acquire));
             if base.network == mehh_sandbox::NetworkMode::Off && !is_explicit_off {
-                if srv.allowed_domains.is_some() {
-                    let mut cfg = effective_mcp_http_sandbox_config_opt(None, None, true, srv)
-                        .expect("srv.allowed_domains=Some produces Some");
+                if let Some(mut cfg) = effective_mcp_http_sandbox_config_opt(None, None, true, srv) {
                     if base.policy != mehh_sandbox::SandboxPolicy::DangerFullAccess {
                         cfg.policy = base.policy.stricter(cfg.policy);
                     }

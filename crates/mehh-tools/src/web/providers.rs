@@ -316,6 +316,7 @@ fn parse_exa_blocks(text: &str) -> Vec<SearchHit> {
 
 fn exa_origin_status(text: &str) -> Option<u16> {
     static RE: OnceLock<Regex> = OnceLock::new();
+    #[expect(clippy::expect_used, reason = "compile-time constant regex")]
     let re = RE.get_or_init(|| {
         Regex::new(r"\bCRAWL_(?:HTTP_(\d{3})|(NOT_FOUND))\b")
             .expect("valid Exa crawl status regex")

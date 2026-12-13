@@ -55,6 +55,9 @@ dbg_macro = "deny"
 todo = "deny"
 unimplemented = "deny"
 await_holding_lock = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
 
 [profile.release]
 lto = "thin"

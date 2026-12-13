@@ -2256,6 +2256,8 @@ mod tests {
     use super::*;
     use std::io::Cursor;
 
+    static TEST_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     #[tokio::test]
     async fn test_read_bounded_line_rejects_oversized_before_eof() {
         let oversized = vec![b'a'; 200];
@@ -2281,20 +2283,27 @@ mod tests {
 
     #[tokio::test]
     async fn stdio_transport_scrubs_secret_env_vars_unless_explicitly_configured() {
-        struct EnvGuard(Vec<(&'static str, Option<std::ffi::OsString>)>);
-        impl EnvGuard {
-            fn set(entries: &[(&'static str, &str)]) -> Self {
+        let _env_lock = TEST_ENV_LOCK.lock().await;
+        struct EnvGuard<'a> {
+            prev: Vec<(&'static str, Option<std::ffi::OsString>)>,
+            _lock: &'a tokio::sync::MutexGuard<'a, ()>,
+        }
+        impl<'a> EnvGuard<'a> {
+            fn set(
+                entries: &[(&'static str, &str)],
+                lock: &'a tokio::sync::MutexGuard<'a, ()>,
+            ) -> Self {
                 let mut prev = Vec::new();
                 for (k, v) in entries {
                     prev.push((*k, std::env::var_os(k)));
                     std::env::set_var(k, v);
                 }
-                Self(prev)
+                Self { prev, _lock: lock }
             }
         }
-        impl Drop for EnvGuard {
+        impl Drop for EnvGuard<'_> {
             fn drop(&mut self) {
-                for (k, prev) in &self.0 {
+                for (k, prev) in &self.prev {
                     match prev {
                         Some(v) => std::env::set_var(k, v),
                         None => std::env::remove_var(k),
@@ -2313,7 +2322,7 @@ mod tests {
             ("REDIS_URL", "LEAK_REDIS_URL"),
             ("GOOGLE_APPLICATION_CREDENTIALS", "LEAK_GOOGLE_CREDS"),
             ("CONNECTION_STRING", "LEAK_CONN_STR"),
-        ]);
+        ], &_env_lock);
 
         let mut cfg_env = HashMap::new();
         cfg_env.insert(

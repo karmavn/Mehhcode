@@ -372,10 +372,9 @@ fn redact_secret_shaped_values(text: &str) -> String {
                 continue;
             }
         }
-        let ch = text[i..]
-            .chars()
-            .next()
-            .expect("index is always a char boundary");
+        let Some(ch) = text[i..].chars().next() else {
+            break;
+        };
         out.push(ch);
         i += ch.len_utf8();
     }
