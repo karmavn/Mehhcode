@@ -602,19 +602,26 @@ pub fn build_bedrock_request(
     context: &Context,
     options: &StreamOptions,
 ) -> serde_json::Value {
+    build_bedrock_request_ref(model, ContextRef::from(context), options)
+}
+
+pub(crate) fn build_bedrock_request_ref(
+    model: &Model,
+    context: ContextRef<'_>,
+    options: &StreamOptions,
+) -> serde_json::Value {
     use crate::transform_messages::{split_error_tool_result_images, transform_messages_cow};
     use crate::unicode::sanitize_surrogates_cow;
 
     let base_system_text = context
         .system_prompt
-        .as_deref()
         .map(sanitize_surrogates_cow)
         .filter(|s| !s.trim().is_empty())
         .map(|s| s.into_owned());
     let mut extra_system_texts = Vec::new();
 
     let transformed_messages = transform_messages_cow(
-        &context.messages,
+        context.messages,
         model,
         Some(|id: &str, _m: &Model, _a: &AssistantMessage| normalize_bedrock_tool_call_id(id)),
     );
@@ -922,7 +929,7 @@ pub fn build_bedrock_request(
         );
     }
 
-    let has_declared_tools = context.tools.as_ref().is_some_and(|t| !t.is_empty())
+    let has_declared_tools = context.tools.is_some_and(|t| !t.is_empty())
         && options.tool_choice != Some(ToolChoice::None);
     let forces_tool_use = has_declared_tools
         && matches!(
@@ -1033,7 +1040,6 @@ pub fn build_bedrock_request(
     let mut tool_specs: Vec<serde_json::Value> = if has_declared_tools {
         context
             .tools
-            .as_ref()
             .map(|tools| {
                 tools
                     .iter()
@@ -1858,11 +1864,21 @@ impl LlmProvider for BedrockProvider {
         options: &StreamOptions,
         cancel: tokio_util::sync::CancellationToken,
     ) -> AssistantEventStream {
+        self.stream_borrowed(model, ContextRef::from(context), options, cancel)
+    }
+
+    fn stream_borrowed(
+        &self,
+        model: &Model,
+        context: ContextRef<'_>,
+        options: &StreamOptions,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> AssistantEventStream {
         let (sender, stream) = create_event_stream();
         let client = self.client.clone();
         let model = model.clone();
         let options = options.clone();
-        let body_res = serde_json::to_vec(&build_bedrock_request(&model, context, &options))
+        let body_res = serde_json::to_vec(&build_bedrock_request_ref(&model, context, &options))
             .map_err(|e| format!("Failed to serialize Bedrock request body: {e}"));
 
         tokio::spawn(async move {

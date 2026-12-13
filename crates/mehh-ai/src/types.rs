@@ -453,6 +453,35 @@ pub struct Context {
     pub tools: Option<Vec<ToolDefinition>>,
 }
 
+/// Borrowed view of [`Context`] for zero-clone provider request building.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ContextRef<'a> {
+    pub system_prompt: Option<&'a str>,
+    pub messages: &'a [Message],
+    pub tools: Option<&'a [ToolDefinition]>,
+}
+
+impl<'a> ContextRef<'a> {
+    /// Materializes an owned [`Context`] by cloning the borrowed fields.
+    pub fn to_owned_context(&self) -> Context {
+        Context {
+            system_prompt: self.system_prompt.map(str::to_string),
+            messages: self.messages.to_vec(),
+            tools: self.tools.map(<[ToolDefinition]>::to_vec),
+        }
+    }
+}
+
+impl<'a> From<&'a Context> for ContextRef<'a> {
+    fn from(ctx: &'a Context) -> Self {
+        Self {
+            system_prompt: ctx.system_prompt.as_deref(),
+            messages: &ctx.messages,
+            tools: ctx.tools.as_deref(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelCompat {

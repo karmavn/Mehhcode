@@ -1,8 +1,8 @@
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, RwLock};
 use tokio_util::sync::CancellationToken;
 use mehh_ai::{
-    now_ms, AssistantMessage, AssistantMessageEvent, Context, LlmProvider,
+    now_ms, AssistantMessage, AssistantMessageEvent, ContextRef, LlmProvider,
     Message, Model, StopReason, StreamOptions, ToolCall, ToolDefinition,
     ToolResultMessage,
 };
@@ -626,35 +626,41 @@ async fn stream_assistant_response(
         }
     };
 
-    let tool_definitions: Vec<ToolDefinition> = match static_tool_defs {
-        Some(base) if tools.len() >= base.len() => {
+    let owned_tool_defs: Vec<ToolDefinition>;
+    let tool_defs_slice: Option<&[ToolDefinition]> = match static_tool_defs {
+        Some(base) if tools.len() == base.len() => (!base.is_empty()).then_some(base),
+        Some(base) if tools.len() > base.len() => {
             let mut defs = Vec::with_capacity(tools.len());
             defs.extend_from_slice(base);
             for t in &tools[base.len()..] {
                 defs.push(tool_to_definition(t.as_ref()));
             }
-            defs
+            owned_tool_defs = defs;
+            Some(&owned_tool_defs)
         }
-        _ => tools.iter().map(|t| tool_to_definition(t.as_ref())).collect(),
+        _ => {
+            if tools.is_empty() {
+                None
+            } else {
+                owned_tool_defs = tools.iter().map(|t| tool_to_definition(t.as_ref())).collect();
+                Some(&owned_tool_defs)
+            }
+        }
     };
 
-    let context = Context {
-        system_prompt: config.system_prompt.clone(),
-        messages: messages.to_vec(),
-        tools: if tool_definitions.is_empty() {
-            None
-        } else {
-            Some(tool_definitions)
-        },
+    let ctx_ref = ContextRef {
+        system_prompt: config.system_prompt.as_deref(),
+        messages,
+        tools: tool_defs_slice,
     };
 
     let mut stream_opts = config.stream_options.clone();
     stream_opts.reasoning = thinking_level;
     stream_opts.api_key = api_key.map(str::to_string);
 
-    let mut stream = provider.stream(
+    let mut stream = provider.stream_borrowed(
         model,
-        &context,
+        ctx_ref,
         &stream_opts,
         config.cancel.clone(),
     );
@@ -847,10 +853,26 @@ fn aborted_tool_outcome(
     }
 }
 
+fn find_tool_with_index<'a>(
+    name: &str,
+    tools: &'a [Arc<dyn AgentTool>],
+    tool_index: Option<&HashMap<&str, usize>>,
+) -> Option<(usize, &'a Arc<dyn AgentTool>)> {
+    if let Some(map) = tool_index {
+        return map
+            .get(name)
+            .copied()
+            .and_then(|idx| tools.get(idx).map(|t| (idx, t)));
+    }
+    tools.iter().enumerate().find(|(_, t)| t.name() == name)
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn execute_single_tool(
     assistant_message: &AssistantMessage,
     tool_call: &ToolCall,
     tools: &[Arc<dyn AgentTool>],
+    tool_index: Option<&HashMap<&str, usize>>,
     static_tool_defs: Option<&[ToolDefinition]>,
     shared_messages: Option<&Arc<Vec<Message>>>,
     config: &AgentLoopConfig,
@@ -866,20 +888,8 @@ async fn execute_single_tool(
         return aborted_tool_outcome(tool_call, on_event);
     }
 
-    let agent_ctx = if config.before_tool_call.is_some() || config.after_tool_call.is_some() {
-        Some(crate::types::AgentContext {
-            messages: shared_messages
-                .map(Arc::clone)
-                .unwrap_or_else(|| Arc::new(Vec::new())),
-            tools: Some(tools.to_vec()),
-        })
-    } else {
-        None
-    };
-
-    let tool_opt = tools.iter().find(|t| t.name() == tool_call.name);
-    let tool = match tool_opt {
-        Some(t) => t,
+    let (tool_idx, tool) = match find_tool_with_index(&tool_call.name, tools, tool_index) {
+        Some(found) => found,
         None => {
             let res = AgentToolResult::text(format!("Tool {} not found", tool_call.name));
             emit(AgentEvent::ToolExecutionEnd {
@@ -906,7 +916,11 @@ async fn execute_single_tool(
     };
 
     let owned_def;
-    let tool_def = match static_tool_defs.and_then(|defs| defs.iter().find(|d| d.name == tool.name())) {
+    let tool_def = match static_tool_defs.and_then(|defs| {
+        defs.get(tool_idx)
+            .filter(|d| d.name == tool.name())
+            .or_else(|| defs.iter().find(|d| d.name == tool.name()))
+    }) {
         Some(d) => d,
         None => {
             owned_def = tool_to_definition(tool.as_ref());
@@ -941,15 +955,30 @@ async fn execute_single_tool(
     };
     crate::types::strip_inspected_target_args(&mut validated_args);
 
+    let make_agent_context = || crate::types::AgentContext {
+        messages: shared_messages
+            .map(Arc::clone)
+            .unwrap_or_else(|| Arc::new(Vec::new())),
+        tools: Some(tools.to_vec()),
+    };
+    let mut reusable_agent_ctx: Option<crate::types::AgentContext> = None;
+
     let mut terminate = false;
     let mut approved_path = None;
     let mut approved_paths = None;
     if let Some(ref hook) = config.before_tool_call {
+        let context = if config.after_tool_call.is_some() {
+            let ctx = make_agent_context();
+            reusable_agent_ctx = Some(ctx.clone());
+            ctx
+        } else {
+            make_agent_context()
+        };
         let before_ctx = BeforeToolCallContext {
             assistant_message: assistant_message.clone(),
             tool_call: tool_call.clone(),
             args: validated_args.clone(),
-            context: agent_ctx.clone().expect("agent context required by before_tool_call"),
+            context,
         };
         let before_res = hook(before_ctx, config.cancel.clone()).await;
         if before_res.block {
@@ -1043,7 +1072,7 @@ async fn execute_single_tool(
             result: result.clone(),
             is_error,
             duration_ms,
-            context: agent_ctx.expect("agent context required by after_tool_call"),
+            context: reusable_agent_ctx.unwrap_or_else(make_agent_context),
         };
         let after_res = hook(after_ctx, config.cancel.clone()).await;
         let content_replaced = after_res.content.is_some();
@@ -1093,10 +1122,12 @@ async fn execute_single_tool(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn execute_tool_calls_sequential(
     assistant_message: &AssistantMessage,
     tool_calls: &[ToolCall],
     tools: &[Arc<dyn AgentTool>],
+    tool_index: Option<&HashMap<&str, usize>>,
     static_tool_defs: Option<&[ToolDefinition]>,
     current_messages: &Arc<Vec<Message>>,
     config: &AgentLoopConfig,
@@ -1134,6 +1165,7 @@ async fn execute_tool_calls_sequential(
             assistant_message,
             tc,
             tools,
+            tool_index,
             static_tool_defs,
             shared_messages.as_ref(),
             config,
@@ -1174,10 +1206,12 @@ async fn execute_tool_calls_sequential(
     (messages, terminate)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn execute_tool_calls_parallel(
     assistant_message: &AssistantMessage,
     tool_calls: &[ToolCall],
     tools: &[Arc<dyn AgentTool>],
+    tool_index: Option<&HashMap<&str, usize>>,
     static_tool_defs: Option<&[ToolDefinition]>,
     current_messages: &Arc<Vec<Message>>,
     config: &AgentLoopConfig,
@@ -1204,6 +1238,7 @@ async fn execute_tool_calls_parallel(
             assistant_message,
             tc,
             tools,
+            tool_index,
             static_tool_defs,
             shared_messages.as_ref(),
             config,
@@ -1228,11 +1263,13 @@ async fn execute_tool_calls_parallel(
     (messages, terminate)
 }
 
-fn is_tool_sequential(tc: &ToolCall, tools: &[Arc<dyn AgentTool>]) -> bool {
-    tools
-        .iter()
-        .find(|t| t.name() == tc.name)
-        .is_some_and(|t| t.execution_mode() == ToolExecutionMode::Sequential)
+fn is_tool_sequential(
+    tc: &ToolCall,
+    tools: &[Arc<dyn AgentTool>],
+    tool_index: Option<&HashMap<&str, usize>>,
+) -> bool {
+    find_tool_with_index(&tc.name, tools, tool_index)
+        .is_some_and(|(_, t)| t.execution_mode() == ToolExecutionMode::Sequential)
 }
 
 async fn execute_tool_calls(
@@ -1244,6 +1281,15 @@ async fn execute_tool_calls(
     config: &AgentLoopConfig,
     on_event: &Option<Arc<dyn Fn(AgentEvent) + Send + Sync>>,
 ) -> (Vec<ToolResultMessage>, bool) {
+    let tool_index_storage = (tools.len() > 16).then(|| {
+        let mut map = HashMap::with_capacity(tools.len());
+        for (idx, t) in tools.iter().enumerate() {
+            map.entry(t.name()).or_insert(idx);
+        }
+        map
+    });
+    let tool_index = tool_index_storage.as_ref();
+
     let mut messages = Vec::with_capacity(tool_calls.len());
     let mut terminate = false;
     let mut idx = 0usize;
@@ -1259,48 +1305,52 @@ async fn execute_tool_calls(
             break;
         }
 
-        let (batch, batch_terminate, next_idx) = if is_tool_sequential(&tool_calls[idx], tools) {
-            let next_idx = idx + 1;
-            let (batch, batch_terminate) = execute_tool_calls_sequential(
-                assistant_message,
-                &tool_calls[idx..next_idx],
-                tools,
-                static_tool_defs,
-                current_messages,
-                config,
-                on_event,
-            )
-            .await;
-            (batch, batch_terminate, next_idx)
-        } else {
-            let end = (idx + 1..tool_calls.len())
-                .find(|&i| is_tool_sequential(&tool_calls[i], tools))
-                .unwrap_or(tool_calls.len());
-            let (batch, batch_terminate) = if end - idx == 1 {
-                execute_tool_calls_sequential(
+        let (batch, batch_terminate, next_idx) =
+            if is_tool_sequential(&tool_calls[idx], tools, tool_index) {
+                let next_idx = idx + 1;
+                let (batch, batch_terminate) = execute_tool_calls_sequential(
                     assistant_message,
-                    &tool_calls[idx..end],
+                    &tool_calls[idx..next_idx],
                     tools,
+                    tool_index,
                     static_tool_defs,
                     current_messages,
                     config,
                     on_event,
                 )
-                .await
+                .await;
+                (batch, batch_terminate, next_idx)
             } else {
-                execute_tool_calls_parallel(
-                    assistant_message,
-                    &tool_calls[idx..end],
-                    tools,
-                    static_tool_defs,
-                    current_messages,
-                    config,
-                    on_event,
-                )
-                .await
+                let end = (idx + 1..tool_calls.len())
+                    .find(|&i| is_tool_sequential(&tool_calls[i], tools, tool_index))
+                    .unwrap_or(tool_calls.len());
+                let (batch, batch_terminate) = if end - idx == 1 {
+                    execute_tool_calls_sequential(
+                        assistant_message,
+                        &tool_calls[idx..end],
+                        tools,
+                        tool_index,
+                        static_tool_defs,
+                        current_messages,
+                        config,
+                        on_event,
+                    )
+                    .await
+                } else {
+                    execute_tool_calls_parallel(
+                        assistant_message,
+                        &tool_calls[idx..end],
+                        tools,
+                        tool_index,
+                        static_tool_defs,
+                        current_messages,
+                        config,
+                        on_event,
+                    )
+                    .await
+                };
+                (batch, batch_terminate, end)
             };
-            (batch, batch_terminate, end)
-        };
 
         messages.extend(batch);
         terminate |= batch_terminate;
@@ -1330,8 +1380,8 @@ async fn execute_tool_calls(
 mod tests {
     use super::*;
     use mehh_ai::{
-        faux_assistant_message, faux_model, faux_tool_call, faux_tool_call_message, FauxProvider,
-        ToolResultContentBlock, UserContent, UserMessage,
+        faux_assistant_message, faux_model, faux_tool_call, faux_tool_call_message, Context,
+        FauxProvider, ToolResultContentBlock, UserContent, UserMessage,
     };
 
     struct DummyTool {
@@ -2194,6 +2244,7 @@ mod tests {
             &config.tools,
             None,
             None,
+            None,
             &config,
             &None,
         )
@@ -2268,6 +2319,7 @@ mod tests {
             &assistant,
             &calls,
             &config.tools,
+            None,
             Some(&[]),
             &empty_messages,
             &config,
@@ -2283,6 +2335,7 @@ mod tests {
             &assistant,
             &calls,
             &config.tools,
+            None,
             Some(&[]),
             &empty_messages,
             &config,
@@ -2358,6 +2411,7 @@ mod tests {
             &config.tools,
             None,
             None,
+            None,
             &config,
             &None,
         )
@@ -2388,6 +2442,7 @@ mod tests {
             &assistant,
             &forged_call,
             &config.tools,
+            None,
             None,
             None,
             &config,
@@ -2486,6 +2541,7 @@ mod tests {
             &config.tools,
             None,
             None,
+            None,
             &config,
             &None,
         )
@@ -2548,6 +2604,7 @@ mod tests {
             &config.tools,
             None,
             None,
+            None,
             &config,
             &None,
         )
@@ -2572,6 +2629,7 @@ mod tests {
             &config.tools,
             None,
             None,
+            None,
             &config,
             &None,
         )
@@ -2592,6 +2650,7 @@ mod tests {
             &assistant,
             &forged_call,
             &config.tools,
+            None,
             None,
             None,
             &config,
@@ -3258,5 +3317,376 @@ mod tests {
             }
             other => panic!("expected rewritten user message, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn execute_tool_calls_with_over_16_tools_dispatches_and_respects_sequential_barrier() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct TaggedBarrierTool {
+            tool_name: String,
+            tag: String,
+            mode: ToolExecutionMode,
+            active_par: Arc<AtomicUsize>,
+            max_par: Arc<AtomicUsize>,
+            log: Arc<Mutex<Vec<String>>>,
+            barrier: Option<Arc<tokio::sync::Barrier>>,
+        }
+
+        #[async_trait::async_trait]
+        impl AgentTool for TaggedBarrierTool {
+            fn name(&self) -> &str {
+                &self.tool_name
+            }
+            fn description(&self) -> &str {
+                "Tagged barrier tool"
+            }
+            fn parameters(&self) -> serde_json::Value {
+                serde_json::json!({ "type": "object", "properties": {} })
+            }
+            fn execution_mode(&self) -> ToolExecutionMode {
+                self.mode
+            }
+            async fn execute(
+                &self,
+                tool_call_id: &str,
+                _params: serde_json::Map<String, serde_json::Value>,
+                _cancel: CancellationToken,
+                _on_update: Option<AgentToolUpdateCallback>,
+            ) -> Result<AgentToolResult, String> {
+                if self.mode == ToolExecutionMode::Parallel {
+                    let cur = self.active_par.fetch_add(1, Ordering::SeqCst) + 1;
+                    self.max_par.fetch_max(cur, Ordering::SeqCst);
+                    if let Some(ref b) = self.barrier {
+                        b.wait().await;
+                    }
+                    self.active_par.fetch_sub(1, Ordering::SeqCst);
+                } else {
+                    assert_eq!(
+                        self.active_par.load(Ordering::SeqCst),
+                        0,
+                        "sequential tool must not overlap with parallel tools"
+                    );
+                }
+                self.log
+                    .lock()
+                    .unwrap()
+                    .push(format!("{tool_call_id}:{}", self.tag));
+                Ok(AgentToolResult::text(format!("ok:{}", self.tag)))
+            }
+        }
+
+        let active_par = Arc::new(AtomicUsize::new(0));
+        let max_par = Arc::new(AtomicUsize::new(0));
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let barrier_pre = Arc::new(tokio::sync::Barrier::new(2));
+        let barrier_post = Arc::new(tokio::sync::Barrier::new(2));
+
+        // Register 24 tools (> 16 threshold), mixing Parallel and Sequential,
+        // plus a duplicate tool name ("dup_tool") where index 1 is Sequential ("first")
+        // and index 23 is Parallel ("second") to assert first-match semantics.
+        let mut tools: Vec<Arc<dyn AgentTool>> = Vec::with_capacity(24);
+        tools.push(Arc::new(TaggedBarrierTool {
+            tool_name: "par_0".to_string(),
+            tag: "par_0".to_string(),
+            mode: ToolExecutionMode::Parallel,
+            active_par: active_par.clone(),
+            max_par: max_par.clone(),
+            log: log.clone(),
+            barrier: Some(barrier_pre.clone()),
+        }));
+        tools.push(Arc::new(TaggedBarrierTool {
+            tool_name: "dup_tool".to_string(),
+            tag: "first".to_string(),
+            mode: ToolExecutionMode::Sequential,
+            active_par: active_par.clone(),
+            max_par: max_par.clone(),
+            log: log.clone(),
+            barrier: None,
+        }));
+        tools.push(Arc::new(TaggedBarrierTool {
+            tool_name: "par_2".to_string(),
+            tag: "par_2".to_string(),
+            mode: ToolExecutionMode::Parallel,
+            active_par: active_par.clone(),
+            max_par: max_par.clone(),
+            log: log.clone(),
+            barrier: Some(barrier_pre),
+        }));
+        for idx in 3..21 {
+            let mode = if idx % 5 == 0 {
+                ToolExecutionMode::Sequential
+            } else {
+                ToolExecutionMode::Parallel
+            };
+            tools.push(Arc::new(TaggedBarrierTool {
+                tool_name: format!("tool_{idx}"),
+                tag: format!("tool_{idx}"),
+                mode,
+                active_par: active_par.clone(),
+                max_par: max_par.clone(),
+                log: log.clone(),
+                barrier: None,
+            }));
+        }
+        tools.push(Arc::new(TaggedBarrierTool {
+            tool_name: "par_21".to_string(),
+            tag: "par_21".to_string(),
+            mode: ToolExecutionMode::Parallel,
+            active_par: active_par.clone(),
+            max_par: max_par.clone(),
+            log: log.clone(),
+            barrier: Some(barrier_post.clone()),
+        }));
+        tools.push(Arc::new(TaggedBarrierTool {
+            tool_name: "par_22".to_string(),
+            tag: "par_22".to_string(),
+            mode: ToolExecutionMode::Parallel,
+            active_par: active_par.clone(),
+            max_par: max_par.clone(),
+            log: log.clone(),
+            barrier: Some(barrier_post),
+        }));
+        tools.push(Arc::new(TaggedBarrierTool {
+            tool_name: "dup_tool".to_string(),
+            tag: "second".to_string(),
+            mode: ToolExecutionMode::Parallel,
+            active_par: active_par.clone(),
+            max_par: max_par.clone(),
+            log: log.clone(),
+            barrier: None,
+        }));
+        assert_eq!(tools.len(), 24);
+        let static_defs: Vec<ToolDefinition> = tools
+            .iter()
+            .map(|t| tool_to_definition(t.as_ref()))
+            .collect();
+
+        let assistant = faux_assistant_message("dispatch 24");
+        let calls = vec![
+            faux_tool_call("c1", "par_0", serde_json::json!({})),
+            faux_tool_call("c2", "par_2", serde_json::json!({})),
+            faux_tool_call("c3", "dup_tool", serde_json::json!({})),
+            faux_tool_call("c4", "par_21", serde_json::json!({})),
+            faux_tool_call("c5", "par_22", serde_json::json!({})),
+            faux_tool_call("c6", "tool_15", serde_json::json!({})),
+            faux_tool_call("c7", "missing_tool", serde_json::json!({})),
+        ];
+        let empty_messages = Arc::new(Vec::new());
+
+        // 1. Both before_tool_call and after_tool_call hooks present.
+        let before_count = Arc::new(AtomicUsize::new(0));
+        let after_count = Arc::new(AtomicUsize::new(0));
+        let mut config_both = AgentLoopConfig::new(faux_model(), Arc::new(FauxProvider::new()));
+        config_both.tools = tools.clone();
+        let bc1 = before_count.clone();
+        config_both.before_tool_call = Some(Arc::new(move |ctx, _cancel| {
+            let bc = bc1.clone();
+            Box::pin(async move {
+                assert_eq!(ctx.context.tools.as_ref().map(Vec::len), Some(24));
+                bc.fetch_add(1, Ordering::SeqCst);
+                crate::types::BeforeToolCallResult::default()
+            })
+        }));
+        let ac1 = after_count.clone();
+        config_both.after_tool_call = Some(Arc::new(move |ctx, _cancel| {
+            let ac = ac1.clone();
+            Box::pin(async move {
+                assert_eq!(ctx.context.tools.as_ref().map(Vec::len), Some(24));
+                ac.fetch_add(1, Ordering::SeqCst);
+                crate::types::AfterToolCallResult::default()
+            })
+        }));
+
+        let (msgs_both, term_both) = execute_tool_calls(
+            &assistant,
+            &calls,
+            &config_both.tools,
+            Some(&static_defs),
+            &empty_messages,
+            &config_both,
+            &None,
+        )
+        .await;
+        assert!(!term_both);
+        assert_eq!(max_par.load(Ordering::SeqCst), 2);
+        assert_eq!(before_count.load(Ordering::SeqCst), 6);
+        assert_eq!(after_count.load(Ordering::SeqCst), 6);
+        assert_eq!(msgs_both.len(), 7);
+        assert!(!msgs_both[2].is_error);
+        assert_eq!(msgs_both[2].content, vec![ToolResultContentBlock::Text(mehh_ai::TextContent {
+            text: "ok:first".to_string(),
+            text_signature: None,
+        })]);
+        assert!(msgs_both[6].is_error);
+
+        let recorded = log.lock().unwrap().clone();
+        assert_eq!(recorded.len(), 6);
+        assert_eq!(recorded[2], "c3:first");
+        assert!(recorded[..2].contains(&"c1:par_0".to_string()));
+        assert!(recorded[..2].contains(&"c2:par_2".to_string()));
+        assert!(recorded[3..5].contains(&"c4:par_21".to_string()));
+        assert!(recorded[3..5].contains(&"c5:par_22".to_string()));
+        assert_eq!(recorded[5], "c6:tool_15");
+
+        // 2. Only before_tool_call present (and no Barrier wait needed for non-barrier tools).
+        let simple_calls = vec![
+            faux_tool_call("s1", "dup_tool", serde_json::json!({})),
+            faux_tool_call("s2", "tool_4", serde_json::json!({})),
+        ];
+        let mut config_before_only = AgentLoopConfig::new(faux_model(), Arc::new(FauxProvider::new()));
+        config_before_only.tools = tools.clone();
+        let bc2 = before_count.clone();
+        config_before_only.before_tool_call = Some(Arc::new(move |ctx, _cancel| {
+            let bc = bc2.clone();
+            Box::pin(async move {
+                assert_eq!(ctx.context.tools.as_ref().map(Vec::len), Some(24));
+                bc.fetch_add(1, Ordering::SeqCst);
+                crate::types::BeforeToolCallResult::default()
+            })
+        }));
+        let (msgs_before_only, _) = execute_tool_calls(
+            &assistant,
+            &simple_calls,
+            &config_before_only.tools,
+            Some(&static_defs),
+            &empty_messages,
+            &config_before_only,
+            &None,
+        )
+        .await;
+        assert_eq!(msgs_before_only.len(), 2);
+        assert_eq!(before_count.load(Ordering::SeqCst), 8);
+
+        // 3. Only after_tool_call present.
+        let mut config_after_only = AgentLoopConfig::new(faux_model(), Arc::new(FauxProvider::new()));
+        config_after_only.tools = tools;
+        let ac2 = after_count.clone();
+        config_after_only.after_tool_call = Some(Arc::new(move |ctx, _cancel| {
+            let ac = ac2.clone();
+            Box::pin(async move {
+                assert_eq!(ctx.context.tools.as_ref().map(Vec::len), Some(24));
+                ac.fetch_add(1, Ordering::SeqCst);
+                crate::types::AfterToolCallResult::default()
+            })
+        }));
+        let (msgs_after_only, _) = execute_tool_calls(
+            &assistant,
+            &simple_calls,
+            &config_after_only.tools,
+            Some(&static_defs),
+            &empty_messages,
+            &config_after_only,
+            &None,
+        )
+        .await;
+        assert_eq!(msgs_after_only.len(), 2);
+        assert_eq!(after_count.load(Ordering::SeqCst), 8);
+    }
+
+    #[tokio::test]
+    async fn stream_assistant_response_uses_stream_borrowed_with_static_tool_slice() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct BorrowedOnlyProvider {
+            stream_called: AtomicBool,
+            borrowed_called: AtomicBool,
+            expected_tool_ptr: usize,
+            expected_msg_ptr: usize,
+            expected_sys_ptr: usize,
+        }
+
+        impl LlmProvider for BorrowedOnlyProvider {
+            fn stream(
+                &self,
+                model: &Model,
+                _context: &Context,
+                _options: &StreamOptions,
+                _cancel: CancellationToken,
+            ) -> mehh_ai::AssistantEventStream {
+                self.stream_called.store(true, Ordering::SeqCst);
+                let (sender, stream) = mehh_ai::create_event_stream();
+                let _ = sender.push(AssistantMessageEvent::Done {
+                    reason: StopReason::Stop,
+                    message: AssistantMessage::empty_for_model(model),
+                });
+                stream
+            }
+
+            fn stream_borrowed(
+                &self,
+                model: &Model,
+                context: ContextRef<'_>,
+                _options: &StreamOptions,
+                _cancel: CancellationToken,
+            ) -> mehh_ai::AssistantEventStream {
+                self.borrowed_called.store(true, Ordering::SeqCst);
+                assert_eq!(
+                    context.tools.map(|t| t.as_ptr() as usize),
+                    Some(self.expected_tool_ptr),
+                    "static_tool_defs slice must be borrowed directly without cloning"
+                );
+                assert_eq!(
+                    context.messages.as_ptr() as usize,
+                    self.expected_msg_ptr,
+                    "messages slice must be borrowed directly without cloning"
+                );
+                assert_eq!(
+                    context.system_prompt.map(|s| s.as_ptr() as usize),
+                    Some(self.expected_sys_ptr),
+                    "system_prompt must be borrowed directly without cloning"
+                );
+                let (sender, stream) = mehh_ai::create_event_stream();
+                let _ = sender.push(AssistantMessageEvent::Done {
+                    reason: StopReason::Stop,
+                    message: AssistantMessage::empty_for_model(model),
+                });
+                stream
+            }
+        }
+
+        let tool: Arc<dyn AgentTool> = Arc::new(DummyTool {
+            tool_name: "ping".to_string(),
+            mode: ToolExecutionMode::Parallel,
+            on_exec: None,
+        });
+        let cached_defs: Arc<[ToolDefinition]> = vec![tool_to_definition(tool.as_ref())].into();
+        let sys_prompt = "borrowed system prompt".to_string();
+        let messages = vec![Message::User(UserMessage {
+            content: UserContent::Text("hi".to_string()),
+            timestamp: 1,
+        })];
+        let provider = Arc::new(BorrowedOnlyProvider {
+            stream_called: AtomicBool::new(false),
+            borrowed_called: AtomicBool::new(false),
+            expected_tool_ptr: cached_defs.as_ptr() as usize,
+            expected_msg_ptr: messages.as_ptr() as usize,
+            expected_sys_ptr: sys_prompt.as_ptr() as usize,
+        });
+
+        let mut config = AgentLoopConfig::new(faux_model(), provider.clone());
+        config.system_prompt = Some(sys_prompt);
+        config.tools = vec![tool];
+        config.cached_tool_defs = Some(Arc::clone(&cached_defs));
+        let provider_dyn: Arc<dyn LlmProvider> = provider.clone();
+        let model = config.model.clone();
+
+        let msg = stream_assistant_response(
+            StreamRequest {
+                messages: &messages,
+                tools: &config.tools,
+                static_tool_defs: Some(&cached_defs),
+                model: &model,
+                provider: &provider_dyn,
+                api_key: None,
+                thinking_level: None,
+            },
+            &config,
+            &None,
+        )
+        .await;
+        assert_eq!(msg.stop_reason, StopReason::Stop);
+        assert!(!provider.stream_called.load(Ordering::SeqCst));
+        assert!(provider.borrowed_called.load(Ordering::SeqCst));
     }
 }

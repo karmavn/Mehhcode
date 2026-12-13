@@ -48,11 +48,21 @@ impl LlmProvider for GoogleProvider {
         options: &StreamOptions,
         cancel: tokio_util::sync::CancellationToken,
     ) -> AssistantEventStream {
+        self.stream_borrowed(model, ContextRef::from(context), options, cancel)
+    }
+
+    fn stream_borrowed(
+        &self,
+        model: &Model,
+        context: ContextRef<'_>,
+        options: &StreamOptions,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> AssistantEventStream {
         let (sender, stream) = create_event_stream();
         let client = self.client.clone();
         let model = model.clone();
         let options = options.clone();
-        let body_res = serde_json::to_vec(&build_google_request(&model, context, &options))
+        let body_res = serde_json::to_vec(&build_google_request_ref(&model, context, &options))
             .map_err(|e| format!("Failed to serialize request body: {e}"));
 
         let is_vertex_oauth = |tok: &str| -> bool {
@@ -635,6 +645,14 @@ pub fn build_google_request(
     context: &Context,
     options: &StreamOptions,
 ) -> serde_json::Value {
+    build_google_request_ref(model, ContextRef::from(context), options)
+}
+
+pub(crate) fn build_google_request_ref(
+    model: &Model,
+    context: ContextRef<'_>,
+    options: &StreamOptions,
+) -> serde_json::Value {
     use crate::transform_messages::transform_messages_cow;
     use crate::unicode::sanitize_surrogates_cow;
 
@@ -647,12 +665,12 @@ pub fn build_google_request(
             system_text.push_str(&sanitize_surrogates_cow(s));
         }
     };
-    if let Some(sys) = &context.system_prompt {
+    if let Some(sys) = context.system_prompt {
         push_sys(sys);
     }
 
     let transformed_messages = transform_messages_cow(
-        &context.messages,
+        context.messages,
         model,
         Some(|id: &str, m: &Model, _a: &AssistantMessage| normalize_google_tool_call_id(id, m)),
     );
@@ -884,7 +902,7 @@ pub fn build_google_request(
 
     req_map.insert("contents".to_string(), serde_json::Value::Array(contents));
 
-    if let Some(tools) = &context.tools {
+    if let Some(tools) = context.tools {
         if !tools.is_empty() {
             let decls: Vec<serde_json::Value> = tools
                 .iter()

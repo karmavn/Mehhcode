@@ -3,7 +3,9 @@
 use futures::StreamExt;
 
 use crate::oauth::redact_error_body_with_limit;
-use crate::openai_responses::{build_openai_responses_request, OpenAiResponsesStreamState};
+#[cfg(test)]
+use crate::openai_responses::build_openai_responses_request;
+use crate::openai_responses::{build_openai_responses_request_ref, OpenAiResponsesStreamState};
 use crate::retry::{
     default_http_client, retry_failure_event, send_with_retry_with_secrets, RetryPolicy,
     DEFAULT_STREAM_CHUNK_TIMEOUT,
@@ -293,12 +295,23 @@ impl LlmProvider for AzureOpenAiResponsesProvider {
         options: &StreamOptions,
         cancel: tokio_util::sync::CancellationToken,
     ) -> AssistantEventStream {
+        self.stream_borrowed(model, ContextRef::from(context), options, cancel)
+    }
+
+    fn stream_borrowed(
+        &self,
+        model: &Model,
+        context: ContextRef<'_>,
+        options: &StreamOptions,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> AssistantEventStream {
         let (sender, stream) = create_event_stream();
         let client = self.client.clone();
         let model = model.clone();
         let options = options.clone();
-        let body_res = serde_json::to_vec(&build_openai_responses_request(&model, context, &options))
-            .map_err(|e| format!("Failed to serialize request body: {e}"));
+        let body_res =
+            serde_json::to_vec(&build_openai_responses_request_ref(&model, context, &options))
+                .map_err(|e| format!("Failed to serialize request body: {e}"));
 
         tokio::spawn(async move {
             let body_bytes = match body_res {

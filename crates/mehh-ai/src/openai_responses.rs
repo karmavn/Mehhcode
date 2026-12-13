@@ -61,12 +61,23 @@ impl LlmProvider for OpenAiResponsesProvider {
         options: &StreamOptions,
         cancel: tokio_util::sync::CancellationToken,
     ) -> AssistantEventStream {
+        self.stream_borrowed(model, ContextRef::from(context), options, cancel)
+    }
+
+    fn stream_borrowed(
+        &self,
+        model: &Model,
+        context: ContextRef<'_>,
+        options: &StreamOptions,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> AssistantEventStream {
         let (sender, stream) = create_event_stream();
         let client = self.client.clone();
         let model = model.clone();
         let options = options.clone();
-        let body_res = serde_json::to_vec(&build_openai_responses_request(&model, context, &options))
-            .map_err(|e| format!("Failed to serialize request body: {e}"));
+        let body_res =
+            serde_json::to_vec(&build_openai_responses_request_ref(&model, context, &options))
+                .map_err(|e| format!("Failed to serialize request body: {e}"));
 
         tokio::spawn(async move {
             let body_bytes = match body_res {
@@ -251,6 +262,14 @@ pub fn build_openai_responses_request(
     context: &Context,
     options: &StreamOptions,
 ) -> serde_json::Value {
+    build_openai_responses_request_ref(model, ContextRef::from(context), options)
+}
+
+pub(crate) fn build_openai_responses_request_ref(
+    model: &Model,
+    context: ContextRef<'_>,
+    options: &StreamOptions,
+) -> serde_json::Value {
     use crate::transform_messages::transform_messages_cow;
     use crate::unicode::sanitize_surrogates_cow;
 
@@ -263,12 +282,12 @@ pub fn build_openai_responses_request(
             instructions.push_str(&sanitize_surrogates_cow(s));
         }
     };
-    if let Some(sys) = &context.system_prompt {
+    if let Some(sys) = context.system_prompt {
         push_inst(sys);
     }
 
     let transformed_messages = transform_messages_cow(
-        &context.messages,
+        context.messages,
         model,
         Some(|id: &str, m: &Model, a: &AssistantMessage| normalize_responses_tool_call_id(id, m, a)),
     );
@@ -499,7 +518,7 @@ pub fn build_openai_responses_request(
 
     req_map.insert("input".to_string(), serde_json::Value::Array(input_items));
 
-    if let Some(tools) = &context.tools {
+    if let Some(tools) = context.tools {
         if !tools.is_empty() {
             let strict_tools = model
                 .compat
@@ -3009,6 +3028,39 @@ mod tests {
         assert_eq!(
             mapped_off_req["include"],
             serde_json::json!(["reasoning.encrypted_content"])
+        );
+    }
+
+    #[test]
+    fn build_openai_responses_request_ref_matches_build_openai_responses_request() {
+        let model = Model {
+            id: "gpt-4.1".to_string(),
+            name: "GPT-4.1".to_string(),
+            api: "openai-responses".to_string(),
+            provider: "openai".to_string(),
+            base_url: "https://api.openai.com/v1".to_string(),
+            ..Default::default()
+        };
+        let ctx = Context {
+            system_prompt: Some("System rules".to_string()),
+            messages: vec![Message::User(UserMessage {
+                content: UserContent::Text("hello".to_string()),
+                timestamp: 1,
+            })],
+            tools: Some(vec![ToolDefinition {
+                name: "read".to_string(),
+                description: "Read file".to_string(),
+                parameters: serde_json::json!({"type": "object"}),
+            }]),
+        };
+        let opts = StreamOptions {
+            temperature: Some(0.3),
+            max_tokens: Some(1024),
+            ..Default::default()
+        };
+        assert_eq!(
+            build_openai_responses_request_ref(&model, ContextRef::from(&ctx), &opts),
+            build_openai_responses_request(&model, &ctx, &opts)
         );
     }
 }

@@ -1,5 +1,5 @@
 use crate::types::{
-    AssistantMessage, AssistantMessageEvent, Context, Model, StopReason, StreamOptions,
+    AssistantMessage, AssistantMessageEvent, Context, ContextRef, Model, StopReason, StreamOptions,
 };
 use anyhow::{anyhow, Result};
 use tokio::sync::mpsc::{channel, Receiver, Sender};
@@ -122,6 +122,16 @@ pub trait LlmProvider: Send + Sync {
         options: &StreamOptions,
         cancel: tokio_util::sync::CancellationToken,
     ) -> AssistantEventStream;
+
+    fn stream_borrowed(
+        &self,
+        model: &Model,
+        context: ContextRef<'_>,
+        options: &StreamOptions,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> AssistantEventStream {
+        self.stream(model, &context.to_owned_context(), options, cancel)
+    }
 }
 
 #[cfg(test)]
@@ -264,5 +274,71 @@ mod tests {
         assert!(batch.is_empty());
         assert_eq!(batch.capacity(), cap_before);
         assert_eq!(batch.as_ptr(), ptr_before);
+    }
+
+    #[tokio::test]
+    async fn stream_borrowed_default_delegates_to_stream_with_identical_context() {
+        use std::sync::{Arc, Mutex};
+
+        struct StreamOnlyProvider {
+            recorded: Arc<Mutex<Vec<Context>>>,
+        }
+
+        impl LlmProvider for StreamOnlyProvider {
+            fn stream(
+                &self,
+                model: &Model,
+                context: &Context,
+                _options: &StreamOptions,
+                _cancel: tokio_util::sync::CancellationToken,
+            ) -> AssistantEventStream {
+                crate::lock_recover(&self.recorded).push(context.clone());
+                let (sender, stream) = create_event_stream();
+                let msg = AssistantMessage::empty_for_model(model);
+                let _ = sender.push(AssistantMessageEvent::Done {
+                    reason: StopReason::Stop,
+                    message: msg,
+                });
+                stream
+            }
+        }
+
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let provider = StreamOnlyProvider {
+            recorded: Arc::clone(&recorded),
+        };
+        let model = crate::faux::faux_model();
+        let expected_ctx = Context {
+            system_prompt: Some("system instructions".to_string()),
+            messages: vec![
+                crate::types::Message::User(crate::types::UserMessage {
+                    content: crate::types::UserContent::Text("hello".to_string()),
+                    timestamp: 1,
+                }),
+            ],
+            tools: Some(vec![crate::types::ToolDefinition {
+                name: "read".to_string(),
+                description: "Read a file".to_string(),
+                parameters: serde_json::json!({
+                    "type": "object",
+                    "properties": { "path": { "type": "string" } },
+                    "required": ["path"]
+                }),
+            }]),
+        };
+
+        let ctx_ref = crate::types::ContextRef::from(&expected_ctx);
+        let mut stream = provider.stream_borrowed(
+            &model,
+            ctx_ref,
+            &StreamOptions::default(),
+            tokio_util::sync::CancellationToken::new(),
+        );
+        let final_msg = stream.collect_final_message().await.unwrap();
+        assert_eq!(final_msg.stop_reason, StopReason::Stop);
+
+        let seen = crate::lock_recover(&recorded);
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0], expected_ctx);
     }
 }

@@ -36,6 +36,16 @@ impl LlmProvider for AnthropicProvider {
         options: &StreamOptions,
         cancel: tokio_util::sync::CancellationToken,
     ) -> AssistantEventStream {
+        self.stream_borrowed(model, ContextRef::from(context), options, cancel)
+    }
+
+    fn stream_borrowed(
+        &self,
+        model: &Model,
+        context: ContextRef<'_>,
+        options: &StreamOptions,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> AssistantEventStream {
         let (sender, stream) = create_event_stream();
         let client = self.client.clone();
         let model = model.clone();
@@ -47,7 +57,7 @@ impl LlmProvider for AnthropicProvider {
             .filter(|s| !s.is_empty())
             .map(str::to_string);
         let is_oauth = api_key.as_deref().map(is_oauth_token).unwrap_or(false);
-        let req_val = build_anthropic_request(&model, context, &options, is_oauth);
+        let req_val = build_anthropic_request_ref(&model, context, &options, is_oauth);
         let has_tools = req_val
             .get("tools")
             .and_then(|t| t.as_array())
@@ -55,7 +65,7 @@ impl LlmProvider for AnthropicProvider {
         let body_res = serde_json::to_vec(&req_val)
             .map_err(|e| format!("Failed to serialize request body: {e}"));
         let declared_tools = if is_oauth {
-            context.tools.clone()
+            context.tools.map(<[ToolDefinition]>::to_vec)
         } else {
             None
         };
@@ -617,6 +627,15 @@ pub fn build_anthropic_request(
     options: &StreamOptions,
     is_oauth: bool,
 ) -> serde_json::Value {
+    build_anthropic_request_ref(model, ContextRef::from(context), options, is_oauth)
+}
+
+pub(crate) fn build_anthropic_request_ref(
+    model: &Model,
+    context: ContextRef<'_>,
+    options: &StreamOptions,
+    is_oauth: bool,
+) -> serde_json::Value {
     use crate::transform_messages::{split_error_tool_result_images, transform_messages_cow};
 
     let trimmed_base = model.base_url.trim();
@@ -652,7 +671,6 @@ pub fn build_anthropic_request(
     let oauth_tool_names: HashMap<String, String> = if is_oauth {
         context
             .tools
-            .as_deref()
             .map(|tools| build_oauth_tool_name_maps(tools).0)
             .unwrap_or_default()
     } else {
@@ -660,7 +678,7 @@ pub fn build_anthropic_request(
     };
 
     let mut base_system_text = String::new();
-    if let Some(sp) = &context.system_prompt {
+    if let Some(sp) = context.system_prompt {
         let sanitized = crate::unicode::sanitize_surrogates_cow(sp);
         if !sanitized.trim().is_empty() {
             base_system_text.push_str(&sanitized);
@@ -669,7 +687,7 @@ pub fn build_anthropic_request(
     let mut extra_system_text = String::new();
 
     let transformed_messages = transform_messages_cow(
-        &context.messages,
+        context.messages,
         model,
         Some(|id: &str, _m: &Model, _a: &AssistantMessage| normalize_anthropic_tool_call_id(id)),
     );
@@ -1051,7 +1069,7 @@ pub fn build_anthropic_request(
         None
     };
 
-    if let Some(tools) = &context.tools {
+    if let Some(tools) = context.tools {
         if !tools.is_empty() {
             let tool_vals: Vec<serde_json::Value> = tools
                 .iter()
@@ -1123,7 +1141,7 @@ pub fn build_anthropic_request(
         .as_ref()
         .and_then(|c| c.supports_temperature)
         .unwrap_or(true);
-    let has_tools = context.tools.as_ref().is_some_and(|t| !t.is_empty());
+    let has_tools = context.tools.is_some_and(|t| !t.is_empty());
     let thinking_plan = resolve_anthropic_thinking_plan(model, has_tools, options);
     let forces_tool_use = thinking_plan.forces_tool_use;
     let is_reasoning_off = options.reasoning == Some(ThinkingLevel::Off)
@@ -4239,6 +4257,43 @@ event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,
         assert_eq!(
             st.resolve_oauth_tool_name("unknown_tool"),
             from_claude_code_name("unknown_tool", &declared)
+        );
+    }
+
+    #[test]
+    fn build_anthropic_request_ref_matches_build_anthropic_request() {
+        let model = Model {
+            id: "claude-sonnet-4-5".to_string(),
+            name: "Claude Sonnet 4.5".to_string(),
+            api: "anthropic-messages".to_string(),
+            provider: "anthropic".to_string(),
+            base_url: "https://api.anthropic.com".to_string(),
+            ..Default::default()
+        };
+        let ctx = Context {
+            system_prompt: Some("System rules".to_string()),
+            messages: vec![Message::User(UserMessage {
+                content: UserContent::Text("hello".to_string()),
+                timestamp: 1,
+            })],
+            tools: Some(vec![ToolDefinition {
+                name: "read".to_string(),
+                description: "Read file".to_string(),
+                parameters: serde_json::json!({"type": "object"}),
+            }]),
+        };
+        let opts = StreamOptions {
+            cache_retention: Some(CacheRetention::Short),
+            max_tokens: Some(1024),
+            ..Default::default()
+        };
+        assert_eq!(
+            build_anthropic_request_ref(&model, ContextRef::from(&ctx), &opts, false),
+            build_anthropic_request(&model, &ctx, &opts, false)
+        );
+        assert_eq!(
+            build_anthropic_request_ref(&model, ContextRef::from(&ctx), &opts, true),
+            build_anthropic_request(&model, &ctx, &opts, true)
         );
     }
 }
