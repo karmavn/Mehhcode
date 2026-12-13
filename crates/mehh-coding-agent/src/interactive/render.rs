@@ -1467,202 +1467,203 @@ pub(super) fn render_markdown_incremental_streaming(
 }
 
 
-/// Renders a full-screen frame with header, scrollable transcript tail, bottom controls/editor, and footer.
-pub fn render_interactive_frame(
+fn render_header(
     state: &InteractiveState,
     editor: &Editor,
     session: &AgentSession,
     width: usize,
     height: usize,
-) -> Vec<String> {
-    let width = width.max(1);
-    let height = height.max(1);
+    no_provider: bool,
+) -> Vec<RenderedLine> {
     let theme = &state.theme;
-    let is_faux = session.model.provider.eq_ignore_ascii_case("faux");
-    let no_provider = state.connected_provider_count == 0 && !is_faux;
-
     // 1. Header — a welcome card replaces the status strip on an empty session when space permits.
     let model_name = mehh_tui::sanitize_terminal_text_cow(&session.model.name, false);
     let model_provider = mehh_tui::sanitize_terminal_text_cow(&session.model.provider, false);
-    let header_lines: Vec<RenderedLine> =
-        if state.items.is_empty()
-            && editor.autocomplete.is_none()
-            && state.selector.is_none()
-            && height >= 12
-            && width >= 36
-        {
-            let cwd_raw = session.cwd.to_string_lossy();
-            let cwd_str = mehh_tui::sanitize_terminal_text_cow(&cwd_raw, false);
-            let rule = horizontal_rule(width.saturating_sub(4).max(1));
+    if state.items.is_empty()
+        && editor.autocomplete.is_none()
+        && state.selector.is_none()
+        && height >= 12
+        && width >= 36
+    {
+        let cwd_raw = session.cwd.to_string_lossy();
+        let cwd_str = mehh_tui::sanitize_terminal_text_cow(&cwd_raw, false);
+        let rule = horizontal_rule(width.saturating_sub(4).max(1));
 
-            let mut row1 = SpanLineBuilder::new();
-            row1.push_plain("  ");
-            row1.push_styled(&theme.accent, "mehh");
-            row1.push_plain(&format!(" v{}", env!("CARGO_PKG_VERSION")));
+        let mut row1 = SpanLineBuilder::new();
+        row1.push_plain("  ");
+        row1.push_styled(&theme.accent, "mehh");
+        row1.push_plain(&format!(" v{}", env!("CARGO_PKG_VERSION")));
 
-            let mut row2 = SpanLineBuilder::new();
-            row2.push_plain("  ");
-            if no_provider {
-                row2.push_clickable(
-                    &theme.warning,
-                    "No provider connected",
-                    ClickAction::OpenConnectProvider,
-                );
-            } else {
-                row2.push_clickable(
-                    &theme.text,
-                    &model_name,
-                    ClickAction::OpenModelPicker,
-                );
-            }
-            row2.push_plain(" ");
-            row2.push_clickable_prestyled(
-                &permission_badge(effective_permission_mode(session), theme),
-                ClickAction::OpenModePicker,
-            );
-            row2.push_styled(&theme.dim, &format!(" · {cwd_str}"));
-
-            let mut rows = vec![
-                RenderedLine::plain(String::new()),
-                row1.finish(width),
-                row2.finish(width),
-            ];
-
-            if no_provider {
-                let mut cta = SpanLineBuilder::new();
-                cta.push_plain("  ");
-                cta.push_styled(&theme.warning, "No provider connected · click ");
-                cta.push_clickable(
-                    &theme.accent,
-                    "[Connect Provider]",
-                    ClickAction::OpenConnectProvider,
-                );
-                cta.push_styled(&theme.dim, " or run /connect");
-                rows.push(cta.finish(width));
-            } else {
-                rows.push(RenderedLine::plain(String::new()));
-            }
-
-            let mut quick = SpanLineBuilder::new();
-            quick.push_plain("  ");
-            quick.push_clickable(
-                &theme.accent,
-                "[Connect]",
-                ClickAction::OpenConnectProvider,
-            );
-            quick.push_styled(&theme.dim, " · ");
-            quick.push_clickable(&theme.accent, "[Models]", ClickAction::OpenModelPicker);
-            quick.push_styled(&theme.dim, " · ");
-            quick.push_clickable(
-                &theme.accent,
-                "[Sessions]",
-                ClickAction::OpenSessionSwitcher,
-            );
-            quick.push_styled(&theme.dim, " · ");
-            quick.push_clickable(
-                &theme.accent,
-                "[Settings]",
-                ClickAction::OpenSettings,
-            );
-            quick.push_styled(&theme.dim, " · ");
-            quick.push_clickable(&theme.dim, "/help", ClickAction::OpenHelp);
-            quick.push_styled(&theme.dim, "   @file attach   Shift+Enter newline");
-            rows.push(quick.finish(width));
-
-            rows.push(RenderedLine::plain(truncate_to_width(
-                &theme.fg(&theme.border_muted, &format!("  {rule}")),
-                width,
-                "...",
-                false,
-            )));
-            rows
-        } else {
-            let clean_session_id =
-                mehh_tui::sanitize_terminal_text_cow(session.session().session_id(), false);
-            let short_id: String = clean_session_id.chars().take(8).collect();
-            let sess_label = session
-                .session()
-                .session_name()
-                .map(|n| {
-                    let clean_name = mehh_tui::sanitize_terminal_text_cow(&n, false);
-                    let truncated = mehh_tui::truncate_to_width(&clean_name, 16, "…", false);
-                    format!("session: {truncated} ▾")
-                })
-                .unwrap_or_else(|| format!("session: {short_id} ▾"));
-
-            let mut left = SpanLineBuilder::new();
-            left.push_styled(&theme.accent, "mehh");
-            left.push_plain(" ");
-            if no_provider {
-                left.push_clickable(
-                    &theme.warning,
-                    "No provider connected",
-                    ClickAction::OpenConnectProvider,
-                );
-            } else {
-                left.push_clickable(
-                    &theme.text,
-                    &model_name,
-                    ClickAction::OpenModelPicker,
-                );
-                left.push_styled(
-                    &theme.dim,
-                    &format!(" ({model_provider})"),
-                );
-            }
-            left.push_plain(" ");
-            left.push_clickable_prestyled(
-                &permission_badge(effective_permission_mode(session), theme),
-                ClickAction::OpenModePicker,
-            );
-            left.push_plain(" ");
-            left.push_clickable(
-                &theme.accent,
-                "[+ connect]",
-                ClickAction::OpenConnectProvider,
-            );
-
-            let mut right = SpanLineBuilder::new();
-            right.push_clickable(
+        let mut row2 = SpanLineBuilder::new();
+        row2.push_plain("  ");
+        if no_provider {
+            row2.push_clickable(
                 &theme.warning,
-                &sess_label,
-                ClickAction::OpenSessionSwitcher,
+                "No provider connected",
+                ClickAction::OpenConnectProvider,
             );
-            right.push_plain(" ");
-            right.push_clickable(&theme.accent, "[+ new]", ClickAction::NewSession);
-            let cwd_compact = {
-                const CWD_MAX_LEN: usize = 14;
-                let mut guard = mehh_ai::lock_recover(&state.cached_compact_cwd);
-                match guard.as_ref() {
-                    Some((cached_cwd, cached_max_len, cached_text))
-                        if *cached_max_len == CWD_MAX_LEN && cached_cwd == &session.cwd =>
-                    {
-                        cached_text.clone()
-                    }
-                    _ => {
-                        let raw = compact_path(&session.cwd, CWD_MAX_LEN);
-                        let sanitized = mehh_tui::sanitize_terminal_text(&raw, false);
-                        *guard = Some((session.cwd.clone(), CWD_MAX_LEN, sanitized.clone()));
-                        sanitized
-                    }
-                }
-            };
-            right.push_styled(
-                &theme.dim,
-                &format!(" · {cwd_compact}"),
+        } else {
+            row2.push_clickable(
+                &theme.text,
+                &model_name,
+                ClickAction::OpenModelPicker,
             );
+        }
+        row2.push_plain(" ");
+        row2.push_clickable_prestyled(
+            &permission_badge(effective_permission_mode(session), theme),
+            ClickAction::OpenModePicker,
+        );
+        row2.push_styled(&theme.dim, &format!(" · {cwd_str}"));
 
-            if height <= 6 {
-                vec![left_right_rendered(left, right, width)]
-            } else {
-                let sep_line = theme.fg(&theme.border_muted, &horizontal_rule(width));
-                vec![
-                    left_right_rendered(left, right, width),
-                    RenderedLine::plain(truncate_to_width(&sep_line, width, "", false)),
-                ]
+        let mut rows = vec![
+            RenderedLine::plain(String::new()),
+            row1.finish(width),
+            row2.finish(width),
+        ];
+
+        if no_provider {
+            let mut cta = SpanLineBuilder::new();
+            cta.push_plain("  ");
+            cta.push_styled(&theme.warning, "No provider connected · click ");
+            cta.push_clickable(
+                &theme.accent,
+                "[Connect Provider]",
+                ClickAction::OpenConnectProvider,
+            );
+            cta.push_styled(&theme.dim, " or run /connect");
+            rows.push(cta.finish(width));
+        } else {
+            rows.push(RenderedLine::plain(String::new()));
+        }
+
+        let mut quick = SpanLineBuilder::new();
+        quick.push_plain("  ");
+        quick.push_clickable(
+            &theme.accent,
+            "[Connect]",
+            ClickAction::OpenConnectProvider,
+        );
+        quick.push_styled(&theme.dim, " · ");
+        quick.push_clickable(&theme.accent, "[Models]", ClickAction::OpenModelPicker);
+        quick.push_styled(&theme.dim, " · ");
+        quick.push_clickable(
+            &theme.accent,
+            "[Sessions]",
+            ClickAction::OpenSessionSwitcher,
+        );
+        quick.push_styled(&theme.dim, " · ");
+        quick.push_clickable(
+            &theme.accent,
+            "[Settings]",
+            ClickAction::OpenSettings,
+        );
+        quick.push_styled(&theme.dim, " · ");
+        quick.push_clickable(&theme.dim, "/help", ClickAction::OpenHelp);
+        quick.push_styled(&theme.dim, "   @file attach   Shift+Enter newline");
+        rows.push(quick.finish(width));
+
+        rows.push(RenderedLine::plain(truncate_to_width(
+            &theme.fg(&theme.border_muted, &format!("  {rule}")),
+            width,
+            "...",
+            false,
+        )));
+        rows
+    } else {
+        let clean_session_id =
+            mehh_tui::sanitize_terminal_text_cow(session.session().session_id(), false);
+        let short_id: String = clean_session_id.chars().take(8).collect();
+        let sess_label = session
+            .session()
+            .session_name()
+            .map(|n| {
+                let clean_name = mehh_tui::sanitize_terminal_text_cow(&n, false);
+                let truncated = mehh_tui::truncate_to_width(&clean_name, 16, "…", false);
+                format!("session: {truncated} ▾")
+            })
+            .unwrap_or_else(|| format!("session: {short_id} ▾"));
+
+        let mut left = SpanLineBuilder::new();
+        left.push_styled(&theme.accent, "mehh");
+        left.push_plain(" ");
+        if no_provider {
+            left.push_clickable(
+                &theme.warning,
+                "No provider connected",
+                ClickAction::OpenConnectProvider,
+            );
+        } else {
+            left.push_clickable(
+                &theme.text,
+                &model_name,
+                ClickAction::OpenModelPicker,
+            );
+            left.push_styled(
+                &theme.dim,
+                &format!(" ({model_provider})"),
+            );
+        }
+        left.push_plain(" ");
+        left.push_clickable_prestyled(
+            &permission_badge(effective_permission_mode(session), theme),
+            ClickAction::OpenModePicker,
+        );
+        left.push_plain(" ");
+        left.push_clickable(
+            &theme.accent,
+            "[+ connect]",
+            ClickAction::OpenConnectProvider,
+        );
+
+        let mut right = SpanLineBuilder::new();
+        right.push_clickable(
+            &theme.warning,
+            &sess_label,
+            ClickAction::OpenSessionSwitcher,
+        );
+        right.push_plain(" ");
+        right.push_clickable(&theme.accent, "[+ new]", ClickAction::NewSession);
+        let cwd_compact = {
+            const CWD_MAX_LEN: usize = 14;
+            let mut guard = mehh_ai::lock_recover(&state.cached_compact_cwd);
+            match guard.as_ref() {
+                Some((cached_cwd, cached_max_len, cached_text))
+                    if *cached_max_len == CWD_MAX_LEN && cached_cwd == &session.cwd =>
+                {
+                    cached_text.clone()
+                }
+                _ => {
+                    let raw = compact_path(&session.cwd, CWD_MAX_LEN);
+                    let sanitized = mehh_tui::sanitize_terminal_text(&raw, false);
+                    *guard = Some((session.cwd.clone(), CWD_MAX_LEN, sanitized.clone()));
+                    sanitized
+                }
             }
         };
+        right.push_styled(
+            &theme.dim,
+            &format!(" · {cwd_compact}"),
+        );
 
+        if height <= 6 {
+            vec![left_right_rendered(left, right, width)]
+        } else {
+            let sep_line = theme.fg(&theme.border_muted, &horizontal_rule(width));
+            vec![
+                left_right_rendered(left, right, width),
+                RenderedLine::plain(truncate_to_width(&sep_line, width, "", false)),
+            ]
+        }
+    }
+}
+
+fn render_footer(
+    state: &InteractiveState,
+    session: &AgentSession,
+    width: usize,
+) -> Vec<RenderedLine> {
+    let theme = &state.theme;
     // 2. Footer with a live context-window meter and clickable controls.
     let thinking_profile = mehh_ai::model_thinking_profile(&session.model);
     let effective_thinking = session.effective_thinking_level();
@@ -1773,9 +1774,15 @@ pub fn render_interactive_frame(
         }
     }
 
-    let footer_lines = vec![left_right_rendered(f_left, f_right, width)];
+    vec![left_right_rendered(f_left, f_right, width)]
+}
 
-    // 3. Bottom controls — allocate height budgets before rendering so borders and primary actions never tear.
+fn render_busy_and_queue_lines(
+    state: &InteractiveState,
+    session: &AgentSession,
+    width: usize,
+) -> (Vec<RenderedLine>, Option<RenderedLine>) {
+    let theme = &state.theme;
     let mut busy_lines = Vec::new();
     if state.is_busy {
         let spinner = mehh_tui::BRAILLE_FRAMES[state.loader.frame % mehh_tui::BRAILLE_FRAMES.len()];
@@ -1840,8 +1847,497 @@ pub fn render_interactive_frame(
         ))
     });
 
+    (busy_lines, queue_line)
+}
+
+fn render_tool_approval_preview(
+    pending: &PendingApproval,
+    width: usize,
+    non_pill_budget: usize,
+    choices_floor: usize,
+    theme: &Theme,
+) -> Vec<String> {
+    let preview_budget_rows = non_pill_budget.saturating_sub(choices_floor.min(non_pill_budget));
+    if preview_budget_rows < 3 {
+        return Vec::new();
+    }
+    let inner_preview_max = preview_budget_rows - 2;
+    let clean_tool = mehh_tui::sanitize_terminal_text_cow(&pending.tool_name, false);
+    let clean_reason = mehh_tui::sanitize_terminal_text_cow(&pending.reason, true);
+    let wrap_w = width.saturating_sub(4).max(1);
+    let mut detail_lines = Vec::with_capacity(inner_preview_max);
+    detail_lines.push(truncate_to_width(
+        &format!(
+            "{}  {}",
+            theme.fg(&theme.accent, "tool"),
+            theme.fg(&theme.text, &clean_tool),
+        ),
+        wrap_w,
+        "...",
+        false,
+    ));
+    if inner_preview_max >= 2 {
+        let reason_styled = theme.fg(&theme.muted, &clean_reason);
+        if inner_preview_max == 2 || pending.preview.is_some() {
+            detail_lines.push(truncate_to_width(&reason_styled, wrap_w, "...", false));
+        } else {
+            for rl in wrap_text_with_ansi(&reason_styled, wrap_w) {
+                if detail_lines.len() >= inner_preview_max {
+                    break;
+                }
+                detail_lines.push(rl);
+            }
+        }
+    }
+    if inner_preview_max >= 3 {
+        if let Some(ref preview) = pending.preview {
+            let clean_preview = mehh_tui::sanitize_terminal_text_cow(preview, true);
+            let cmd_budget = (inner_preview_max - detail_lines.len()).clamp(1, 6);
+            let max_wrap_collect = 256usize;
+            let mut wrapped: Vec<String> = Vec::with_capacity(cmd_budget + 8);
+            let mut total_lines = 0usize;
+            let mut raw_iter = clean_preview.lines();
+            while let Some(line) = raw_iter.next() {
+                let wlines = wrap_text_with_ansi(line, wrap_w);
+                total_lines += wlines.len();
+                if wrapped.len() < max_wrap_collect {
+                    let room = max_wrap_collect - wrapped.len();
+                    wrapped.extend(wlines.into_iter().take(room));
+                } else {
+                    total_lines += raw_iter.count();
+                    break;
+                }
+            }
+            if total_lines <= cmd_budget {
+                detail_lines.extend(wrapped);
+            } else if cmd_budget >= 2 {
+                let shown = cmd_budget - 1;
+                let hidden = total_lines - shown;
+                detail_lines.extend(wrapped.into_iter().take(shown));
+                detail_lines.push(truncate_to_width(
+                    &format!("… (+{hidden} more lines)"),
+                    wrap_w,
+                    "...",
+                    false,
+                ));
+            } else if let Some(first) = wrapped.into_iter().next() {
+                let hidden = total_lines.saturating_sub(1);
+                detail_lines.push(truncate_to_width(
+                    &format!("{first} … (+{hidden} more lines)"),
+                    wrap_w,
+                    "...",
+                    false,
+                ));
+            }
+        }
+    }
+    let panel = BorderedBox::new(Box::new(mehh_tui::RawLines {
+        lines: detail_lines,
+    }))
+    .with_title("Command preview · verify before approving")
+    .with_style(BorderStyle::Rounded)
+    .with_border_color(&theme.warning)
+    .with_title_color(&theme.warning);
+    panel.render(width)
+}
+
+fn render_connect_input_modal(
+    state: &InteractiveState,
+    width: usize,
+    inner_modal_budget: usize,
+    theme: &Theme,
+) -> Vec<RenderedLine> {
+    let input_state = state.connect_input.as_ref();
+    let (title, field_label, placeholder) = match input_state.map(|i| &i.kind) {
+        Some(ConnectInputKind::ApiKey { display_name, .. }) => (
+            format!(
+                "Connect {} · API Key",
+                mehh_tui::sanitize_terminal_text_cow(display_name, false)
+            ),
+            "API Key:",
+            "Paste or type your API key...",
+        ),
+        Some(ConnectInputKind::CustomProviderId) => (
+            "Custom Provider · Step 1/3".to_string(),
+            "Provider ID:",
+            "e.g. ollama, vllm, lmstudio",
+        ),
+        Some(ConnectInputKind::CustomBaseUrl { provider_id }) => (
+            format!(
+                "Custom Provider ({}) · Step 2/3",
+                mehh_tui::sanitize_terminal_text_cow(provider_id, false)
+            ),
+            "Base URL:",
+            "e.g. http://localhost:11434/v1",
+        ),
+        Some(ConnectInputKind::CustomApiKey { provider_id, .. }) => (
+            format!(
+                "Custom Provider ({}) · Step 3/3",
+                mehh_tui::sanitize_terminal_text_cow(provider_id, false)
+            ),
+            "API Key (optional):",
+            "Leave blank for keyless local endpoint",
+        ),
+        None => (
+            "Connect Provider".to_string(),
+            "Input:",
+            "Type value...",
+        ),
+    };
+    let display_val = if let Some(inp) = input_state {
+        if inp.value.is_empty() {
+            theme.fg(&theme.dim, &format!("{placeholder}▌"))
+        } else if inp.masked {
+            let count = inp.value.chars().count().min(48);
+            theme.fg(&theme.text, &format!("{}▌", "•".repeat(count)))
+        } else {
+            let clean_val = mehh_tui::sanitize_terminal_text_cow(&inp.value, false);
+            theme.fg(&theme.text, &format!("{clean_val}▌"))
+        }
+    } else {
+        theme.fg(&theme.dim, "▌")
+    };
+    let inner_w = width.saturating_sub(4).max(1);
+    let mut body_lines = Vec::with_capacity(6);
+    body_lines.push(truncate_to_width(
+        &theme.fg(&theme.muted, field_label),
+        inner_w,
+        "...",
+        false,
+    ));
+    if inner_modal_budget >= 2 {
+        body_lines.push(truncate_to_width(
+            &format!("  {display_val}"),
+            inner_w,
+            "...",
+            false,
+        ));
+    }
+    if let Some(err) = input_state.and_then(|i| i.error.as_deref()) {
+        let clean_err = mehh_tui::sanitize_terminal_text_cow(err, false);
+        let err_line = truncate_to_width(
+            &theme.fg(&theme.error, &format!("✗ {clean_err}")),
+            inner_w,
+            "...",
+            false,
+        );
+        if body_lines.len() + 2 <= inner_modal_budget {
+            body_lines.push(String::new());
+            body_lines.push(err_line);
+        } else if body_lines.len() < inner_modal_budget {
+            body_lines.push(err_line);
+        }
+    }
+    if body_lines.len() + 2 <= inner_modal_budget {
+        body_lines.push(String::new());
+        body_lines.push(truncate_to_width(
+            &theme.fg(
+                &theme.dim,
+                "Paste or type · Enter Confirm · Ctrl+U Clear · Esc Back",
+            ),
+            inner_w,
+            "...",
+            false,
+        ));
+    }
+    let boxed = BorderedBox::new(Box::new(mehh_tui::RawLines { lines: body_lines }))
+        .with_title(title)
+        .with_style(BorderStyle::Rounded)
+        .with_border_color(&theme.border_accent)
+        .with_title_color(&theme.text);
+    boxed.render(width).into_iter().map(RenderedLine::plain).collect()
+}
+
+fn render_selector_modal(
+    selector: &Selector,
+    width: usize,
+    inner_modal_budget: usize,
+    theme: &Theme,
+) -> Vec<RenderedLine> {
+    let title = match selector.kind {
+        SelectorKind::Model => "Select Model",
+        SelectorKind::Mode => "Permission Mode",
+        SelectorKind::Thinking => "Thinking Effort",
+        SelectorKind::Theme => "Color Theme · live preview",
+        SelectorKind::Tree => "Session Branches",
+        SelectorKind::Resume => "Sessions",
+        SelectorKind::Settings => "Settings",
+        SelectorKind::Login => "Connect Provider",
+        SelectorKind::ConnectMethod => "Connection Method",
+        SelectorKind::ConnectInput => "Connect Provider",
+        SelectorKind::ToolApproval => {
+            "Tool Approval Required (y/Enter: allow · a: session · A: always · n/Esc: deny)"
+        }
+    };
+    let selector_border = if selector.kind == SelectorKind::ToolApproval {
+        &theme.warning
+    } else {
+        &theme.border_accent
+    };
+    let show_search = selector.kind != SelectorKind::ToolApproval
+        && selector.kind != SelectorKind::ConnectMethod
+        && inner_modal_budget >= 3;
+    let footer_hint = if !show_search || selector.kind == SelectorKind::Settings {
+        None
+    } else if !selector.list.filter.is_empty() {
+        Some("↑↓ Move · Enter Select · Backspace · Esc Clear filter")
+    } else if selector.kind == SelectorKind::Theme {
+        Some("↑↓ Preview · Enter Apply · Type to filter · Esc Cancel")
+    } else {
+        Some("↑↓ Move · Enter Select · Type to filter · Esc Close")
+    };
+
+    let search_rows = usize::from(show_search) * 2;
+    let footer_hint = if inner_modal_budget >= search_rows + 3 {
+        footer_hint
+    } else {
+        None
+    };
+    let inner_width = width.saturating_sub(2);
+    let mut row_actions: Vec<(usize, ClickAction)> = Vec::new();
+    let body_start_row = 1 + search_rows;
+
+    let (shown, total, body): (usize, usize, Box<dyn Component>) =
+        if selector.kind == SelectorKind::Settings {
+            if let Some(ref sl) = selector.settings_list {
+                let max_h = Some(inner_modal_budget.saturating_sub(search_rows).max(1));
+                let (settings_lines, row_map, shown) =
+                    sl.render_with_row_map_themed(inner_width, theme, max_h);
+                let total = sl.items.len();
+                for (i, mapping) in row_map.into_iter().enumerate() {
+                    if let Some((filtered_idx, setting_id)) = mapping {
+                        row_actions.push((
+                            body_start_row + i,
+                            ClickAction::ClickSettingsRow {
+                                filtered_idx,
+                                setting_id,
+                            },
+                        ));
+                    }
+                }
+                (shown, total, Box::new(mehh_tui::RawLines { lines: settings_lines }))
+            } else {
+                let filtered = selector.list.filtered_indices();
+                let shown = filtered.len();
+                let total = selector.list.items.len();
+                let max_vis = selector
+                    .list
+                    .max_visible
+                    .min(inner_modal_budget.saturating_sub(search_rows).max(1));
+                let (list_lines, vis_start, vis_end) = selector.list.render_with_filtered(
+                    inner_width,
+                    theme,
+                    max_vis,
+                    &filtered,
+                );
+                for (i, pos) in (vis_start..vis_end).enumerate() {
+                    row_actions.push((
+                        body_start_row + i,
+                        ClickAction::ClickSettingsRow {
+                            filtered_idx: pos,
+                            setting_id: selector.list.items[filtered[pos]].id.clone(),
+                        },
+                    ));
+                }
+                (shown, total, Box::new(mehh_tui::RawLines { lines: list_lines }))
+            }
+        } else {
+            let filtered = selector.list.filtered_indices();
+            let shown = filtered.len();
+            let total = selector.list.items.len();
+            let overhead = search_rows + usize::from(footer_hint.is_some()) * 2;
+            let cap = if show_search {
+                inner_modal_budget.saturating_sub(overhead).clamp(1, 10)
+            } else {
+                inner_modal_budget.saturating_sub(overhead).max(1)
+            };
+            let max_vis = selector.list.max_visible.min(cap);
+            let (list_lines, vis_start, vis_end) =
+                selector.list.render_with_filtered(inner_width, theme, max_vis, &filtered);
+            for (i, pos) in (vis_start..vis_end).enumerate() {
+                let action = if selector.kind == SelectorKind::ToolApproval {
+                    ClickAction::ApproveToolChoice(
+                        selector.list.items[filtered[pos]].id.clone(),
+                    )
+                } else {
+                    ClickAction::SelectModalRow(pos)
+                };
+                row_actions.push((body_start_row + i, action));
+            }
+            (shown, total, Box::new(mehh_tui::RawLines { lines: list_lines }))
+        };
+
+    let modal = ModalPanel {
+        search_bar: show_search.then_some((selector.list.filter.as_str(), shown, total)),
+        body,
+        footer_hint,
+        max_height: Some(inner_modal_budget),
+        theme,
+    };
+    let boxed = BorderedBox::new(Box::new(mehh_tui::RawLines {
+        lines: modal.render_inner(inner_width),
+    }))
+        .with_title(title)
+        .with_style(BorderStyle::Rounded)
+        .with_border_color(selector_border)
+        .with_title_color(&theme.text);
+    let rendered_box = boxed.render(width);
+    let mut box_rows: Vec<RenderedLine> =
+        rendered_box.into_iter().map(RenderedLine::plain).collect();
+    let col_end = width.saturating_sub(1);
+    let search_chrome = if show_search { search_rows } else { 0 };
+    let hint_chrome = usize::from(footer_hint.is_some()) * 2;
+    let total_chrome = search_chrome + hint_chrome;
+    let max_body_rows = if total_chrome >= inner_modal_budget {
+        inner_modal_budget.saturating_sub(search_chrome)
+    } else {
+        inner_modal_budget.saturating_sub(total_chrome)
+    };
+    for (rel_row, action) in row_actions {
+        if rel_row < body_start_row + max_body_rows
+            && rel_row + 1 < box_rows.len()
+            && col_end > 1
+        {
+            box_rows[rel_row]
+                .regions
+                .push((1, col_end, action));
+        }
+    }
+    box_rows
+}
+
+fn render_prompt_dock(
+    state: &InteractiveState,
+    editor: &Editor,
+    width: usize,
+    height: usize,
+    non_pill_budget: usize,
+    busy_lines: Vec<RenderedLine>,
+    queue_line: Option<RenderedLine>,
+) -> Vec<RenderedLine> {
+    let theme = &state.theme;
+    // Prompt dock has highest priority when no modal is open:
+    // Dock > Autocomplete > Queue > Busy status.
+    let inner_dock_w = width.saturating_sub(2);
+    let dock_target = (height / 3).clamp(1, 8);
+    let dock_inner_max = dock_target.min(non_pill_budget.saturating_sub(2).max(1));
+    let mut dock_title = if state.is_busy {
+        "Steer (Enter) · Follow-up (Alt+Enter) · Cancel (Esc)".to_string()
+    } else {
+        "Prompt".to_string()
+    };
+    if editor.lines.len() > 1 {
+        dock_title.push_str(&format!(
+            " · Ln {}/{}",
+            editor.cursor_row + 1,
+            editor.lines.len()
+        ));
+    }
+    let dock_border = if state.is_busy {
+        theme.warning.as_str()
+    } else {
+        theme.border.as_str()
+    };
+    let dock_lines = editor.render_with_options(inner_dock_w, theme, dock_inner_max);
+    let dock = BorderedBox::new(Box::new(mehh_tui::RawLines { lines: dock_lines }))
+        .with_style(BorderStyle::Single)
+        .with_border_color(dock_border)
+        .with_title_color(theme.text.as_str())
+        .with_title(dock_title);
+    let dock_box: Vec<RenderedLine> = dock
+        .render(width)
+        .into_iter()
+        .map(RenderedLine::plain)
+        .collect();
+
+    let mut rem = non_pill_budget.saturating_sub(dock_box.len());
+    let mut ac_box: Vec<RenderedLine> = Vec::new();
+    if rem >= 3 {
+        if let Some(ref ac) = editor.autocomplete {
+            let ac_max_vis = ac.max_visible.min((rem - 2).min(7));
+            let filtered = ac.filtered_indices();
+            let ac_total = filtered.len();
+            let (ac_lines, vis_start, vis_end) =
+                ac.render_with_filtered(inner_dock_w, theme, ac_max_vis, &filtered);
+            if !ac_lines.is_empty() {
+                let pos = if ac_total == 0 {
+                    0
+                } else {
+                    ac.selected.min(ac_total - 1) + 1
+                };
+                let ac_title = if width >= 56 && ac_total > 0 {
+                    format!("Suggestions ({pos}/{ac_total}) · ↑↓ Move · Tab/Enter Accept")
+                } else if width >= 26 && ac_total > 0 {
+                    format!("Suggestions ({pos}/{ac_total})")
+                } else {
+                    "Suggestions".to_string()
+                };
+                let panel = BorderedBox::new(Box::new(mehh_tui::RawLines { lines: ac_lines }))
+                    .with_title(ac_title)
+                    .with_style(BorderStyle::Single)
+                    .with_border_color(theme.border_accent.as_str())
+                    .with_title_color(theme.text.as_str());
+                ac_box = panel
+                    .render(width)
+                    .into_iter()
+                    .map(RenderedLine::plain)
+                    .collect();
+                let col_end = width.saturating_sub(1);
+                for (i, pos) in (vis_start..vis_end).enumerate() {
+                    let rel_row = 1 + i;
+                    if rel_row + 1 < ac_box.len() && col_end > 1 {
+                        ac_box[rel_row]
+                            .regions
+                            .push((1, col_end, ClickAction::SelectAutocompleteRow(pos)));
+                    }
+                }
+                rem = rem.saturating_sub(ac_box.len());
+            }
+        } else if let Some(ref status) = editor.autocomplete_status {
+            let clean_status = mehh_tui::sanitize_terminal_text_cow(status, false);
+            ac_box.push(RenderedLine::plain(truncate_to_width(
+                &format!("  {}", theme.fg(&theme.dim, &clean_status)),
+                width,
+                "...",
+                false,
+            )));
+            rem = rem.saturating_sub(1);
+        }
+    }
+
+    let mut fitted_busy = Vec::new();
+    for bl in busy_lines {
+        if rem == 0 {
+            break;
+        }
+        fitted_busy.push(bl);
+        rem -= 1;
+    }
+    let fitted_queue = queue_line.filter(|_| rem > 0);
+
+    let mut bottom_lines = Vec::new();
+    bottom_lines.extend(fitted_busy);
+    if let Some(q_line) = fitted_queue {
+        bottom_lines.push(q_line);
+    }
+    bottom_lines.extend(ac_box);
+    bottom_lines.extend(dock_box);
+    bottom_lines
+}
+
+fn render_bottom_modal_or_dock(
+    state: &InteractiveState,
+    editor: &Editor,
+    session: &AgentSession,
+    width: usize,
+    height: usize,
+    fixed_chrome: usize,
+) -> Vec<RenderedLine> {
+    let theme = &state.theme;
+    // 3. Bottom controls — allocate height budgets before rendering so borders and primary actions never tear.
+    let (busy_lines, queue_line) = render_busy_and_queue_lines(state, session, width);
+
     let has_tool_approval_early = state.has_tool_approval();
-    let fixed_chrome = header_lines.len() + footer_lines.len();
     let min_transcript = if !state.items.is_empty() && height >= fixed_chrome + 4 {
         1
     } else {
@@ -1853,8 +2349,8 @@ pub fn render_interactive_frame(
     );
     let non_pill_budget = max_bottom.saturating_sub(scroll_pill_reserve).max(1);
 
-    let mut bottom_lines: Vec<RenderedLine> = Vec::new();
     if let Some(ref selector) = state.selector {
+        let mut bottom_lines: Vec<RenderedLine> = Vec::new();
         let mut preview_lines: Vec<String> = Vec::new();
         let choices_floor = if selector.kind == SelectorKind::ToolApproval {
             selector.list.filtered_indices().len().clamp(1, 2) + 2
@@ -1863,87 +2359,13 @@ pub fn render_interactive_frame(
         };
         if selector.kind == SelectorKind::ToolApproval {
             if let Some(ref pending) = state.pending_approval {
-                let preview_budget_rows = non_pill_budget.saturating_sub(choices_floor.min(non_pill_budget));
-                if preview_budget_rows >= 3 {
-                    let inner_preview_max = preview_budget_rows - 2;
-                    let clean_tool = mehh_tui::sanitize_terminal_text_cow(&pending.tool_name, false);
-                    let clean_reason = mehh_tui::sanitize_terminal_text_cow(&pending.reason, true);
-                    let wrap_w = width.saturating_sub(4).max(1);
-                    let mut detail_lines = Vec::with_capacity(inner_preview_max);
-                    detail_lines.push(truncate_to_width(
-                        &format!(
-                            "{}  {}",
-                            theme.fg(&theme.accent, "tool"),
-                            theme.fg(&theme.text, &clean_tool),
-                        ),
-                        wrap_w,
-                        "...",
-                        false,
-                    ));
-                    if inner_preview_max >= 2 {
-                        let reason_styled = theme.fg(&theme.muted, &clean_reason);
-                        if inner_preview_max == 2 || pending.preview.is_some() {
-                            detail_lines.push(truncate_to_width(&reason_styled, wrap_w, "...", false));
-                        } else {
-                            for rl in wrap_text_with_ansi(&reason_styled, wrap_w) {
-                                if detail_lines.len() >= inner_preview_max {
-                                    break;
-                                }
-                                detail_lines.push(rl);
-                            }
-                        }
-                    }
-                    if inner_preview_max >= 3 {
-                        if let Some(ref preview) = pending.preview {
-                            let clean_preview = mehh_tui::sanitize_terminal_text_cow(preview, true);
-                            let cmd_budget = (inner_preview_max - detail_lines.len()).clamp(1, 6);
-                            let max_wrap_collect = 256usize;
-                            let mut wrapped: Vec<String> = Vec::with_capacity(cmd_budget + 8);
-                            let mut total_lines = 0usize;
-                            let mut raw_iter = clean_preview.lines();
-                            while let Some(line) = raw_iter.next() {
-                                let wlines = wrap_text_with_ansi(line, wrap_w);
-                                total_lines += wlines.len();
-                                if wrapped.len() < max_wrap_collect {
-                                    let room = max_wrap_collect - wrapped.len();
-                                    wrapped.extend(wlines.into_iter().take(room));
-                                } else {
-                                    total_lines += raw_iter.count();
-                                    break;
-                                }
-                            }
-                            if total_lines <= cmd_budget {
-                                detail_lines.extend(wrapped);
-                            } else if cmd_budget >= 2 {
-                                let shown = cmd_budget - 1;
-                                let hidden = total_lines - shown;
-                                detail_lines.extend(wrapped.into_iter().take(shown));
-                                detail_lines.push(truncate_to_width(
-                                    &format!("… (+{hidden} more lines)"),
-                                    wrap_w,
-                                    "...",
-                                    false,
-                                ));
-                            } else if let Some(first) = wrapped.into_iter().next() {
-                                let hidden = total_lines.saturating_sub(1);
-                                detail_lines.push(truncate_to_width(
-                                    &format!("{first} … (+{hidden} more lines)"),
-                                    wrap_w,
-                                    "...",
-                                    false,
-                                ));
-                            }
-                        }
-                    }
-                    let panel = BorderedBox::new(Box::new(mehh_tui::RawLines {
-                        lines: detail_lines,
-                    }))
-                    .with_title("Command preview · verify before approving")
-                    .with_style(BorderStyle::Rounded)
-                    .with_border_color(&theme.warning)
-                    .with_title_color(&theme.warning);
-                    preview_lines = panel.render(width);
-                }
+                preview_lines = render_tool_approval_preview(
+                    pending,
+                    width,
+                    non_pill_budget,
+                    choices_floor,
+                    theme,
+                );
             }
         }
 
@@ -1965,256 +2387,19 @@ pub fn render_interactive_frame(
         bottom_lines.extend(preview_lines.into_iter().map(RenderedLine::plain));
 
         if selector.kind == SelectorKind::ConnectInput {
-            let input_state = state.connect_input.as_ref();
-            let (title, field_label, placeholder) = match input_state.map(|i| &i.kind) {
-                Some(ConnectInputKind::ApiKey { display_name, .. }) => (
-                    format!(
-                        "Connect {} · API Key",
-                        mehh_tui::sanitize_terminal_text_cow(display_name, false)
-                    ),
-                    "API Key:",
-                    "Paste or type your API key...",
-                ),
-                Some(ConnectInputKind::CustomProviderId) => (
-                    "Custom Provider · Step 1/3".to_string(),
-                    "Provider ID:",
-                    "e.g. ollama, vllm, lmstudio",
-                ),
-                Some(ConnectInputKind::CustomBaseUrl { provider_id }) => (
-                    format!(
-                        "Custom Provider ({}) · Step 2/3",
-                        mehh_tui::sanitize_terminal_text_cow(provider_id, false)
-                    ),
-                    "Base URL:",
-                    "e.g. http://localhost:11434/v1",
-                ),
-                Some(ConnectInputKind::CustomApiKey { provider_id, .. }) => (
-                    format!(
-                        "Custom Provider ({}) · Step 3/3",
-                        mehh_tui::sanitize_terminal_text_cow(provider_id, false)
-                    ),
-                    "API Key (optional):",
-                    "Leave blank for keyless local endpoint",
-                ),
-                None => (
-                    "Connect Provider".to_string(),
-                    "Input:",
-                    "Type value...",
-                ),
-            };
-            let display_val = if let Some(inp) = input_state {
-                if inp.value.is_empty() {
-                    theme.fg(&theme.dim, &format!("{placeholder}▌"))
-                } else if inp.masked {
-                    let count = inp.value.chars().count().min(48);
-                    theme.fg(&theme.text, &format!("{}▌", "•".repeat(count)))
-                } else {
-                    let clean_val = mehh_tui::sanitize_terminal_text_cow(&inp.value, false);
-                    theme.fg(&theme.text, &format!("{clean_val}▌"))
-                }
-            } else {
-                theme.fg(&theme.dim, "▌")
-            };
-            let inner_w = width.saturating_sub(4).max(1);
-            let mut body_lines = Vec::with_capacity(6);
-            body_lines.push(truncate_to_width(
-                &theme.fg(&theme.muted, field_label),
-                inner_w,
-                "...",
-                false,
-            ));
-            if inner_modal_budget >= 2 {
-                body_lines.push(truncate_to_width(
-                    &format!("  {display_val}"),
-                    inner_w,
-                    "...",
-                    false,
-                ));
-            }
-            if let Some(err) = input_state.and_then(|i| i.error.as_deref()) {
-                let clean_err = mehh_tui::sanitize_terminal_text_cow(err, false);
-                let err_line = truncate_to_width(
-                    &theme.fg(&theme.error, &format!("✗ {clean_err}")),
-                    inner_w,
-                    "...",
-                    false,
-                );
-                if body_lines.len() + 2 <= inner_modal_budget {
-                    body_lines.push(String::new());
-                    body_lines.push(err_line);
-                } else if body_lines.len() < inner_modal_budget {
-                    body_lines.push(err_line);
-                }
-            }
-            if body_lines.len() + 2 <= inner_modal_budget {
-                body_lines.push(String::new());
-                body_lines.push(truncate_to_width(
-                    &theme.fg(
-                        &theme.dim,
-                        "Paste or type · Enter Confirm · Ctrl+U Clear · Esc Back",
-                    ),
-                    inner_w,
-                    "...",
-                    false,
-                ));
-            }
-            let boxed = BorderedBox::new(Box::new(mehh_tui::RawLines { lines: body_lines }))
-                .with_title(title)
-                .with_style(BorderStyle::Rounded)
-                .with_border_color(&theme.border_accent)
-                .with_title_color(&theme.text);
-            bottom_lines.extend(boxed.render(width).into_iter().map(RenderedLine::plain));
-        } else {
-            let title = match selector.kind {
-                SelectorKind::Model => "Select Model",
-                SelectorKind::Mode => "Permission Mode",
-                SelectorKind::Thinking => "Thinking Effort",
-                SelectorKind::Theme => "Color Theme · live preview",
-                SelectorKind::Tree => "Session Branches",
-                SelectorKind::Resume => "Sessions",
-                SelectorKind::Settings => "Settings",
-                SelectorKind::Login => "Connect Provider",
-                SelectorKind::ConnectMethod => "Connection Method",
-                SelectorKind::ConnectInput => "Connect Provider",
-                SelectorKind::ToolApproval => {
-                    "Tool Approval Required (y/Enter: allow · a: session · A: always · n/Esc: deny)"
-                }
-            };
-            let selector_border = if selector.kind == SelectorKind::ToolApproval {
-                &theme.warning
-            } else {
-                &theme.border_accent
-            };
-            let show_search = selector.kind != SelectorKind::ToolApproval
-                && selector.kind != SelectorKind::ConnectMethod
-                && inner_modal_budget >= 3;
-            let footer_hint = if !show_search || selector.kind == SelectorKind::Settings {
-                None
-            } else if !selector.list.filter.is_empty() {
-                Some("↑↓ Move · Enter Select · Backspace · Esc Clear filter")
-            } else if selector.kind == SelectorKind::Theme {
-                Some("↑↓ Preview · Enter Apply · Type to filter · Esc Cancel")
-            } else {
-                Some("↑↓ Move · Enter Select · Type to filter · Esc Close")
-            };
-
-            let search_rows = usize::from(show_search) * 2;
-            let footer_hint = if inner_modal_budget >= search_rows + 3 {
-                footer_hint
-            } else {
-                None
-            };
-            let inner_width = width.saturating_sub(2);
-            let mut row_actions: Vec<(usize, ClickAction)> = Vec::new();
-            let body_start_row = 1 + search_rows;
-
-            let (shown, total, body): (usize, usize, Box<dyn Component>) =
-                if selector.kind == SelectorKind::Settings {
-                    if let Some(ref sl) = selector.settings_list {
-                        let max_h = Some(inner_modal_budget.saturating_sub(search_rows).max(1));
-                        let (settings_lines, row_map, shown) =
-                            sl.render_with_row_map_themed(inner_width, theme, max_h);
-                        let total = sl.items.len();
-                        for (i, mapping) in row_map.into_iter().enumerate() {
-                            if let Some((filtered_idx, setting_id)) = mapping {
-                                row_actions.push((
-                                    body_start_row + i,
-                                    ClickAction::ClickSettingsRow {
-                                        filtered_idx,
-                                        setting_id,
-                                    },
-                                ));
-                            }
-                        }
-                        (shown, total, Box::new(mehh_tui::RawLines { lines: settings_lines }))
-                    } else {
-                        let filtered = selector.list.filtered_indices();
-                        let shown = filtered.len();
-                        let total = selector.list.items.len();
-                        let max_vis = selector
-                            .list
-                            .max_visible
-                            .min(inner_modal_budget.saturating_sub(search_rows).max(1));
-                        let (list_lines, vis_start, vis_end) = selector.list.render_with_filtered(
-                            inner_width,
-                            theme,
-                            max_vis,
-                            &filtered,
-                        );
-                        for (i, pos) in (vis_start..vis_end).enumerate() {
-                            row_actions.push((
-                                body_start_row + i,
-                                ClickAction::ClickSettingsRow {
-                                    filtered_idx: pos,
-                                    setting_id: selector.list.items[filtered[pos]].id.clone(),
-                                },
-                            ));
-                        }
-                        (shown, total, Box::new(mehh_tui::RawLines { lines: list_lines }))
-                    }
-                } else {
-                    let filtered = selector.list.filtered_indices();
-                    let shown = filtered.len();
-                    let total = selector.list.items.len();
-                    let overhead = search_rows + usize::from(footer_hint.is_some()) * 2;
-                    let cap = if show_search {
-                        inner_modal_budget.saturating_sub(overhead).clamp(1, 10)
-                    } else {
-                        inner_modal_budget.saturating_sub(overhead).max(1)
-                    };
-                    let max_vis = selector.list.max_visible.min(cap);
-                    let (list_lines, vis_start, vis_end) =
-                        selector.list.render_with_filtered(inner_width, theme, max_vis, &filtered);
-                    for (i, pos) in (vis_start..vis_end).enumerate() {
-                        let action = if selector.kind == SelectorKind::ToolApproval {
-                            ClickAction::ApproveToolChoice(
-                                selector.list.items[filtered[pos]].id.clone(),
-                            )
-                        } else {
-                            ClickAction::SelectModalRow(pos)
-                        };
-                        row_actions.push((body_start_row + i, action));
-                    }
-                    (shown, total, Box::new(mehh_tui::RawLines { lines: list_lines }))
-                };
-
-            let modal = ModalPanel {
-                search_bar: show_search.then_some((selector.list.filter.as_str(), shown, total)),
-                body,
-                footer_hint,
-                max_height: Some(inner_modal_budget),
+            bottom_lines.extend(render_connect_input_modal(
+                state,
+                width,
+                inner_modal_budget,
                 theme,
-            };
-            let boxed = BorderedBox::new(Box::new(mehh_tui::RawLines {
-                lines: modal.render_inner(inner_width),
-            }))
-                .with_title(title)
-                .with_style(BorderStyle::Rounded)
-                .with_border_color(selector_border)
-                .with_title_color(&theme.text);
-            let rendered_box = boxed.render(width);
-            let mut box_rows: Vec<RenderedLine> =
-                rendered_box.into_iter().map(RenderedLine::plain).collect();
-            let col_end = width.saturating_sub(1);
-            let search_chrome = if show_search { search_rows } else { 0 };
-            let hint_chrome = usize::from(footer_hint.is_some()) * 2;
-            let total_chrome = search_chrome + hint_chrome;
-            let max_body_rows = if total_chrome >= inner_modal_budget {
-                inner_modal_budget.saturating_sub(search_chrome)
-            } else {
-                inner_modal_budget.saturating_sub(total_chrome)
-            };
-            for (rel_row, action) in row_actions {
-                if rel_row < body_start_row + max_body_rows
-                    && rel_row + 1 < box_rows.len()
-                    && col_end > 1
-                {
-                    box_rows[rel_row]
-                        .regions
-                        .push((1, col_end, action));
-                }
-            }
-            bottom_lines.extend(box_rows);
+            ));
+        } else {
+            bottom_lines.extend(render_selector_modal(
+                selector,
+                width,
+                inner_modal_budget,
+                theme,
+            ));
         }
 
         for bl in busy_lines {
@@ -2228,118 +2413,109 @@ pub fn render_interactive_frame(
                 bottom_lines.push(q_line);
             }
         }
+        bottom_lines
     } else {
-        // Prompt dock has highest priority when no modal is open:
-        // Dock > Autocomplete > Queue > Busy status.
-        let inner_dock_w = width.saturating_sub(2);
-        let dock_target = (height / 3).clamp(1, 8);
-        let dock_inner_max = dock_target.min(non_pill_budget.saturating_sub(2).max(1));
-        let mut dock_title = if state.is_busy {
-            "Steer (Enter) · Follow-up (Alt+Enter) · Cancel (Esc)".to_string()
-        } else {
-            "Prompt".to_string()
-        };
-        if editor.lines.len() > 1 {
-            dock_title.push_str(&format!(
-                " · Ln {}/{}",
-                editor.cursor_row + 1,
-                editor.lines.len()
-            ));
-        }
-        let dock_border = if state.is_busy {
-            theme.warning.as_str()
-        } else {
-            theme.border.as_str()
-        };
-        let dock_lines = editor.render_with_options(inner_dock_w, theme, dock_inner_max);
-        let dock = BorderedBox::new(Box::new(mehh_tui::RawLines { lines: dock_lines }))
-            .with_style(BorderStyle::Single)
-            .with_border_color(dock_border)
-            .with_title_color(theme.text.as_str())
-            .with_title(dock_title);
-        let dock_box: Vec<RenderedLine> = dock
-            .render(width)
-            .into_iter()
-            .map(RenderedLine::plain)
-            .collect();
-
-        let mut rem = non_pill_budget.saturating_sub(dock_box.len());
-        let mut ac_box: Vec<RenderedLine> = Vec::new();
-        if rem >= 3 {
-            if let Some(ref ac) = editor.autocomplete {
-                let ac_max_vis = ac.max_visible.min((rem - 2).min(7));
-                let filtered = ac.filtered_indices();
-                let ac_total = filtered.len();
-                let (ac_lines, vis_start, vis_end) =
-                    ac.render_with_filtered(inner_dock_w, theme, ac_max_vis, &filtered);
-                if !ac_lines.is_empty() {
-                    let pos = if ac_total == 0 {
-                        0
-                    } else {
-                        ac.selected.min(ac_total - 1) + 1
-                    };
-                    let ac_title = if width >= 56 && ac_total > 0 {
-                        format!("Suggestions ({pos}/{ac_total}) · ↑↓ Move · Tab/Enter Accept")
-                    } else if width >= 26 && ac_total > 0 {
-                        format!("Suggestions ({pos}/{ac_total})")
-                    } else {
-                        "Suggestions".to_string()
-                    };
-                    let panel = BorderedBox::new(Box::new(mehh_tui::RawLines { lines: ac_lines }))
-                        .with_title(ac_title)
-                        .with_style(BorderStyle::Single)
-                        .with_border_color(theme.border_accent.as_str())
-                        .with_title_color(theme.text.as_str());
-                    ac_box = panel
-                        .render(width)
-                        .into_iter()
-                        .map(RenderedLine::plain)
-                        .collect();
-                    let col_end = width.saturating_sub(1);
-                    for (i, pos) in (vis_start..vis_end).enumerate() {
-                        let rel_row = 1 + i;
-                        if rel_row + 1 < ac_box.len() && col_end > 1 {
-                            ac_box[rel_row]
-                                .regions
-                                .push((1, col_end, ClickAction::SelectAutocompleteRow(pos)));
-                        }
-                    }
-                    rem = rem.saturating_sub(ac_box.len());
-                }
-            } else if let Some(ref status) = editor.autocomplete_status {
-                let clean_status = mehh_tui::sanitize_terminal_text_cow(status, false);
-                ac_box.push(RenderedLine::plain(truncate_to_width(
-                    &format!("  {}", theme.fg(&theme.dim, &clean_status)),
-                    width,
-                    "...",
-                    false,
-                )));
-                rem = rem.saturating_sub(1);
-            }
-        }
-
-        let mut fitted_busy = Vec::new();
-        for bl in busy_lines {
-            if rem == 0 {
-                break;
-            }
-            fitted_busy.push(bl);
-            rem -= 1;
-        }
-        let fitted_queue = queue_line.filter(|_| rem > 0);
-
-        bottom_lines.extend(fitted_busy);
-        if let Some(q_line) = fitted_queue {
-            bottom_lines.push(q_line);
-        }
-        bottom_lines.extend(ac_box);
-        bottom_lines.extend(dock_box);
+        render_prompt_dock(
+            state,
+            editor,
+            width,
+            height,
+            non_pill_budget,
+            busy_lines,
+            queue_line,
+        )
     }
+}
 
+fn push_entry_segments(
+    entry: &super::state::CachedTranscriptEntry,
+    blank_sep: &Arc<[String]>,
+    segments: &mut Vec<Arc<[String]>>,
+) -> usize {
+    let mut count = 0usize;
+    if !entry.lines.is_empty() {
+        count += entry.lines.len();
+        segments.push(Arc::clone(&entry.lines));
+        return count;
+    }
+    if !entry.thinking_lines.is_empty() {
+        count += entry.thinking_lines.len();
+        segments.push(Arc::clone(&entry.thinking_lines));
+    }
+    if !entry.text_prefix_lines.is_empty() {
+        count += entry.text_prefix_lines.len();
+        segments.push(Arc::clone(&entry.text_prefix_lines));
+    }
+    if entry.text_needs_sep {
+        count += 1;
+        segments.push(Arc::clone(blank_sep));
+    }
+    if !entry.text_tail_lines.is_empty() {
+        count += entry.text_tail_lines.len();
+        segments.push(Arc::clone(&entry.text_tail_lines));
+    }
+    count
+}
+
+fn render_tool_call_diff_lines(
+    diff_str: &str,
+    transcript_width: usize,
+    theme: &Theme,
+    item_lines: &mut Vec<String>,
+) {
+    let clean_diff = mehh_tui::sanitize_terminal_text_cow(diff_str, true);
+    let (visible, hidden) = diff_visible_lines(&clean_diff);
+    let diff_inner_w = transcript_width.saturating_sub(4).max(1);
+    for line in visible {
+        let line_expanded = expand_tabs_cow(line);
+        let (color, bg): (&str, &str) =
+            if line_expanded.starts_with('+') && !line_expanded.starts_with("+++") {
+                (theme.tool_success.as_str(), theme.diff_add_bg.as_str())
+            } else if line_expanded.starts_with('-') && !line_expanded.starts_with("---") {
+                (theme.tool_error.as_str(), theme.diff_del_bg.as_str())
+            } else if line_expanded.starts_with("@@") {
+                (theme.accent.as_str(), "")
+            } else {
+                (theme.dim.as_str(), "")
+            };
+        let colorized = format!("{color}{bg}{line_expanded}");
+        for wrapped in wrap_text_with_ansi(&colorized, diff_inner_w) {
+            if bg.is_empty() {
+                item_lines.push(format!("    {wrapped}{}", theme.reset()));
+            } else {
+                let body_w = mehh_tui::visible_width(&wrapped);
+                let pad = transcript_width.saturating_sub(4 + body_w);
+                let mut row = String::with_capacity(
+                    4 + bg.len() * 2 + wrapped.len() + pad + 8,
+                );
+                row.push_str(bg);
+                row.push_str("    ");
+                row.push_str(&wrapped);
+                if pad > 0 {
+                    row.push_str(bg);
+                    row.extend(std::iter::repeat_n(' ', pad));
+                }
+                row.push_str(theme.reset());
+                item_lines.push(row);
+            }
+        }
+    }
+    if hidden > 0 {
+        item_lines.push(format!(
+            "    {}",
+            theme.fg(&theme.dim, &format!("… (+{hidden} more lines)"))
+        ));
+    }
+}
+
+fn render_transcript_segments(
+    state: &InteractiveState,
+    transcript_width: usize,
+    hide_thinking: bool,
+) -> (Vec<Arc<[String]>>, usize) {
+    let theme = &state.theme;
     // 4. Transcript — store cached Arc<[String]> segments and materialize only
     //    visible viewport lines so off-screen history does not clone strings every tick.
-    let transcript_width = if width > 1 { width - 1 } else { width.max(1) };
-    let hide_thinking = session.settings.hide_thinking_block.unwrap_or(false);
     let mut segments: Vec<Arc<[String]>> = Vec::with_capacity(state.items.len().saturating_mul(2));
     let mut total_transcript_lines = 0usize;
     let blank_sep: Arc<[String]> = Arc::from([String::new()]);
@@ -2368,33 +2544,7 @@ pub fn render_interactive_frame(
         .iter()
         .rposition(|i| matches!(i, TranscriptItem::Assistant { .. }))
         .filter(|&a_idx| last_user_idx.is_none_or(|u_idx| a_idx > u_idx));
-    let push_entry_segments = |entry: &super::state::CachedTranscriptEntry,
-                               segments: &mut Vec<Arc<[String]>>|
-     -> usize {
-        let mut count = 0usize;
-        if !entry.lines.is_empty() {
-            count += entry.lines.len();
-            segments.push(Arc::clone(&entry.lines));
-            return count;
-        }
-        if !entry.thinking_lines.is_empty() {
-            count += entry.thinking_lines.len();
-            segments.push(Arc::clone(&entry.thinking_lines));
-        }
-        if !entry.text_prefix_lines.is_empty() {
-            count += entry.text_prefix_lines.len();
-            segments.push(Arc::clone(&entry.text_prefix_lines));
-        }
-        if entry.text_needs_sep {
-            count += 1;
-            segments.push(Arc::clone(&blank_sep));
-        }
-        if !entry.text_tail_lines.is_empty() {
-            count += entry.text_tail_lines.len();
-            segments.push(Arc::clone(&entry.text_tail_lines));
-        }
-        count
-    };
+
     for (item_idx, item) in state.items.iter().enumerate() {
         // Breathing room between turns; the transcript is a timeline, not a log dump.
         if item_idx > 0 {
@@ -2459,7 +2609,7 @@ pub fn render_interactive_frame(
                     && entry.theme_generation == state.theme_generation
                     && entry.item_rev == Some(rev)
                 {
-                    total_transcript_lines += push_entry_segments(entry, &mut segments);
+                    total_transcript_lines += push_entry_segments(entry, &blank_sep, &mut segments);
                     continue;
                 }
             }
@@ -2495,7 +2645,7 @@ pub fn render_interactive_frame(
                 && entry.theme_generation == state.theme_generation
                 && matches!((entry.item_hash, item_hash), (Some(a), Some(b)) if a == b)
             {
-                total_transcript_lines += push_entry_segments(entry, &mut segments);
+                total_transcript_lines += push_entry_segments(entry, &blank_sep, &mut segments);
                 continue;
             }
         }
@@ -2618,54 +2768,7 @@ pub fn render_interactive_frame(
                 }
 
                 if let Some(diff_str) = diff {
-                    let clean_diff = mehh_tui::sanitize_terminal_text_cow(diff_str, true);
-                    let (visible, hidden) = diff_visible_lines(&clean_diff);
-                    let diff_inner_w = transcript_width.saturating_sub(4).max(1);
-                    for line in visible {
-                        let line_expanded = expand_tabs_cow(line);
-                        let (color, bg): (&str, &str) =
-                            if line_expanded.starts_with('+') && !line_expanded.starts_with("+++") {
-                                (theme.tool_success.as_str(), theme.diff_add_bg.as_str())
-                            } else if line_expanded.starts_with('-')
-                                && !line_expanded.starts_with("---")
-                            {
-                                (theme.tool_error.as_str(), theme.diff_del_bg.as_str())
-                            } else if line_expanded.starts_with("@@") {
-                                (theme.accent.as_str(), "")
-                            } else {
-                                (theme.dim.as_str(), "")
-                            };
-                        let colorized = format!("{color}{bg}{line_expanded}");
-                        for wrapped in wrap_text_with_ansi(&colorized, diff_inner_w) {
-                            if bg.is_empty() {
-                                item_lines.push(format!("    {wrapped}{}", theme.reset()));
-                            } else {
-                                let body_w = mehh_tui::visible_width(&wrapped);
-                                let pad = transcript_width.saturating_sub(4 + body_w);
-                                let mut row = String::with_capacity(
-                                    4 + bg.len() * 2 + wrapped.len() + pad + 8,
-                                );
-                                row.push_str(bg);
-                                row.push_str("    ");
-                                row.push_str(&wrapped);
-                                if pad > 0 {
-                                    row.push_str(bg);
-                                    row.extend(std::iter::repeat_n(' ', pad));
-                                }
-                                row.push_str(theme.reset());
-                                item_lines.push(row);
-                            }
-                        }
-                    }
-                    if hidden > 0 {
-                        item_lines.push(format!(
-                            "    {}",
-                            theme.fg(
-                                &theme.dim,
-                                &format!("… (+{hidden} more lines)")
-                            )
-                        ));
-                    }
+                    render_tool_call_diff_lines(diff_str, transcript_width, theme, &mut item_lines);
                 }
             }
             TranscriptItem::Subagent {
@@ -2739,11 +2842,71 @@ pub fn render_interactive_frame(
             streaming_md,
             lines: Arc::from(item_lines),
         };
-        total_transcript_lines += push_entry_segments(&entry, &mut segments);
+        total_transcript_lines += push_entry_segments(&entry, &blank_sep, &mut segments);
         cache[item_idx] = Some(entry);
     }
-    drop(cache);
-    drop(thinking_elapsed_map);
+
+    (segments, total_transcript_lines)
+}
+
+struct FrameCompositionInput<'a> {
+    state: &'a InteractiveState,
+    width: usize,
+    height: usize,
+    transcript_width: usize,
+    hide_thinking: bool,
+    header_lines: Vec<RenderedLine>,
+    bottom_lines: Vec<RenderedLine>,
+    footer_lines: Vec<RenderedLine>,
+    segments: &'a [Arc<[String]>],
+    total_transcript_lines: usize,
+}
+
+fn push_chrome_lines(
+    lines: Vec<RenderedLine>,
+    frame: &mut Vec<String>,
+    regions: &mut Vec<ClickRegion>,
+    width: usize,
+    has_modal: bool,
+    has_dismissable_modal: bool,
+) {
+    for line in lines {
+        let row = frame.len();
+        if !has_modal {
+            for (col_start, col_end, action) in line.regions {
+                regions.push(ClickRegion {
+                    row,
+                    col_start,
+                    col_end,
+                    action,
+                });
+            }
+        } else if has_dismissable_modal {
+            regions.push(ClickRegion {
+                row,
+                col_start: 0,
+                col_end: width,
+                action: ClickAction::CloseModal,
+            });
+        }
+        frame.push(line.text);
+    }
+}
+
+fn compose_frame_with_regions(input: FrameCompositionInput<'_>) -> Vec<String> {
+    let FrameCompositionInput {
+        state,
+        width,
+        height,
+        transcript_width,
+        hide_thinking,
+        header_lines,
+        mut bottom_lines,
+        footer_lines,
+        segments,
+        total_transcript_lines,
+    } = input;
+    let theme = &state.theme;
 
     let layout_sig = (width << 2)
         | (usize::from(state.thinking_expanded) << 1)
@@ -2770,7 +2933,8 @@ pub fn render_interactive_frame(
     let has_dismissable_modal = state.selector.is_some() && !has_tool_approval;
 
     // 5. Fit transcript into remaining vertical space and compute scroll pill against exact available height.
-    let avail_no_pill = height.saturating_sub(header_lines.len() + footer_lines.len() + bottom_lines.len());
+    let avail_no_pill =
+        height.saturating_sub(header_lines.len() + footer_lines.len() + bottom_lines.len());
     let show_scroll_pill = state.scroll_offset > 0
         && avail_no_pill >= 2
         && total_transcript_lines > avail_no_pill;
@@ -2818,10 +2982,10 @@ pub fn render_interactive_frame(
         let offset = anchored.min(max_scroll);
         let end = total_transcript_lines - offset;
         let start = end.saturating_sub(available_height);
-        slice_transcript_segments(&segments, start, end)
+        slice_transcript_segments(segments, start, end)
     } else {
         state.last_max_scroll.store(0, Ordering::Relaxed);
-        slice_transcript_segments(&segments, 0, total_transcript_lines)
+        slice_transcript_segments(segments, 0, total_transcript_lines)
     };
 
     if total_transcript_lines > available_height && available_height > 0 && width > 1 {
@@ -2875,27 +3039,14 @@ pub fn render_interactive_frame(
     let mut frame = Vec::with_capacity(height);
     let mut regions = Vec::new();
 
-    for hl in header_lines {
-        let row = frame.len();
-        if !has_modal {
-            for (col_start, col_end, action) in hl.regions {
-                regions.push(ClickRegion {
-                    row,
-                    col_start,
-                    col_end,
-                    action,
-                });
-            }
-        } else if has_dismissable_modal {
-            regions.push(ClickRegion {
-                row,
-                col_start: 0,
-                col_end: width,
-                action: ClickAction::CloseModal,
-            });
-        }
-        frame.push(hl.text);
-    }
+    push_chrome_lines(
+        header_lines,
+        &mut frame,
+        &mut regions,
+        width,
+        has_modal,
+        has_dismissable_modal,
+    );
 
     for line in visible_transcript {
         let row = frame.len();
@@ -2940,27 +3091,14 @@ pub fn render_interactive_frame(
         frame.push(bl.text);
     }
 
-    for fl in footer_lines {
-        let row = frame.len();
-        if !has_modal {
-            for (col_start, col_end, action) in fl.regions {
-                regions.push(ClickRegion {
-                    row,
-                    col_start,
-                    col_end,
-                    action,
-                });
-            }
-        } else if has_dismissable_modal {
-            regions.push(ClickRegion {
-                row,
-                col_start: 0,
-                col_end: width,
-                action: ClickAction::CloseModal,
-            });
-        }
-        frame.push(fl.text);
-    }
+    push_chrome_lines(
+        footer_lines,
+        &mut frame,
+        &mut regions,
+        width,
+        has_modal,
+        has_dismissable_modal,
+    );
 
     frame.truncate(height);
     regions.retain(|r| r.row < frame.len());
@@ -2973,6 +3111,43 @@ pub fn render_interactive_frame(
         .store(state.autocomplete_generation, Ordering::Relaxed);
 
     frame
+}
+
+/// Renders a full-screen frame with header, scrollable transcript tail, bottom controls/editor, and footer.
+pub fn render_interactive_frame(
+    state: &InteractiveState,
+    editor: &Editor,
+    session: &AgentSession,
+    width: usize,
+    height: usize,
+) -> Vec<String> {
+    let width = width.max(1);
+    let height = height.max(1);
+    let is_faux = session.model.provider.eq_ignore_ascii_case("faux");
+    let no_provider = state.connected_provider_count == 0 && !is_faux;
+
+    let header_lines = render_header(state, editor, session, width, height, no_provider);
+    let footer_lines = render_footer(state, session, width);
+    let fixed_chrome = header_lines.len() + footer_lines.len();
+    let bottom_lines = render_bottom_modal_or_dock(state, editor, session, width, height, fixed_chrome);
+
+    let transcript_width = if width > 1 { width - 1 } else { width.max(1) };
+    let hide_thinking = session.settings.hide_thinking_block.unwrap_or(false);
+    let (segments, total_transcript_lines) =
+        render_transcript_segments(state, transcript_width, hide_thinking);
+
+    compose_frame_with_regions(FrameCompositionInput {
+        state,
+        width,
+        height,
+        transcript_width,
+        hide_thinking,
+        header_lines,
+        bottom_lines,
+        footer_lines,
+        segments: &segments,
+        total_transcript_lines,
+    })
 }
 
 
@@ -3010,5 +3185,82 @@ pub(super) fn render_now(
     // The renderer positions changed rows absolutely, so no homing or reset is
     // needed here. A software cursor marks the input position.
     let _ = renderer.render_frame(&mut *terminal, lines, false);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session::SessionManager;
+    use crate::settings::Settings;
+    use mehh_ai::{FauxProvider, Model, ModelCost};
+
+    fn make_render_test_session() -> (PathBuf, AgentSession) {
+        let cwd = std::env::temp_dir().join(format!("mehh_render_unit_{}", uuid::Uuid::now_v7()));
+        let _ = std::fs::create_dir_all(&cwd);
+        let session_mgr = SessionManager::in_memory(&cwd);
+        let faux = FauxProvider::new();
+        let model = Model {
+            id: "test-model".to_string(),
+            name: "Test Model".to_string(),
+            api: "faux".to_string(),
+            provider: "faux".to_string(),
+            base_url: "http://localhost".to_string(),
+            reasoning: true,
+            input: vec!["text".to_string()],
+            cost: ModelCost::default(),
+            context_window: 100_000,
+            max_tokens: 4096,
+            headers: None,
+            ..Default::default()
+        };
+        let session = AgentSession::new(
+            cwd.clone(),
+            model,
+            Arc::new(faux),
+            session_mgr,
+            Settings::default(),
+        );
+        (cwd, session)
+    }
+
+    #[test]
+    fn decomposed_frame_helpers_compose_identically_to_render_interactive_frame() {
+        let (cwd, session) = make_render_test_session();
+        let mut state = InteractiveState::new(Vec::new(), &Settings::default());
+        state.items.push(TranscriptItem::User("hello".into()));
+        state.items.push(TranscriptItem::Assistant {
+            thinking: "pondering".into(),
+            text: "world\n\nmore text".into(),
+        });
+        let mut editor = Editor::new();
+        editor.set_text("draft");
+
+        let width = 80usize;
+        let height = 24usize;
+        let header_lines = render_header(&state, &editor, &session, width, height, false);
+        let footer_lines = render_footer(&state, &session, width);
+        let fixed_chrome = header_lines.len() + footer_lines.len();
+        let bottom_lines =
+            render_bottom_modal_or_dock(&state, &editor, &session, width, height, fixed_chrome);
+        let transcript_width = width - 1;
+        let (segments, total_transcript_lines) =
+            render_transcript_segments(&state, transcript_width, false);
+
+        let composed = compose_frame_with_regions(FrameCompositionInput {
+            state: &state,
+            width,
+            height,
+            transcript_width,
+            hide_thinking: false,
+            header_lines,
+            bottom_lines,
+            footer_lines,
+            segments: &segments,
+            total_transcript_lines,
+        });
+        let expected = render_interactive_frame(&state, &editor, &session, width, height);
+        assert_eq!(composed, expected);
+        let _ = std::fs::remove_dir_all(&cwd);
+    }
 }
 

@@ -421,37 +421,744 @@ fn push_blockquote_lines_with_list(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn reapply_active_styles(
-    out: &mut String,
-    theme: &Theme,
-    active_heading_style: Option<&str>,
+struct MarkdownRenderState<'a> {
+    theme: &'a Theme,
+    width: usize,
+    reset: &'static str,
+    border_color: &'a str,
+    code_color: &'a str,
+    output_lines: Vec<(String, bool)>,
+    current_line: String,
+    in_code_block: bool,
+    code_block_lang: String,
+    code_block_buf: String,
+    in_table: bool,
     in_table_head: bool,
+    table_has_header: bool,
+    table_alignments: Vec<Alignment>,
+    table_rows: Vec<Vec<String>>,
+    table_current_row: Vec<String>,
+    blockquote_depth: usize,
+    list_stack: Vec<Option<u64>>,
+    pending_list_marker: bool,
+    pending_list_prefix: Option<(String, usize)>,
+    link_style_stack: Vec<(Option<String>, String)>,
+    image_start_lens: Vec<(usize, Option<String>)>,
+    active_heading_style: Option<String>,
     strong_depth: usize,
     italic_depth: usize,
     strike_depth: usize,
-    link_style_stack: &[(Option<String>, String)],
-    reopen_osc8: bool,
-) {
-    if let Some(h_style) = active_heading_style {
-        out.push_str(h_style);
+    active_heading_is_h1: bool,
+    quote_cache: BlockquotePrefixCache<'a>,
+}
+
+impl<'a> MarkdownRenderState<'a> {
+    fn new(theme: &'a Theme, width: usize) -> Self {
+        let reset = theme.reset();
+        let quote_color = if !theme.md_quote.is_empty() {
+            theme.md_quote.as_str()
+        } else {
+            theme.dim_open()
+        };
+        let border_color = if !theme.border_muted.is_empty() {
+            theme.border_muted.as_str()
+        } else {
+            theme.dim_open()
+        };
+        let code_color = if !theme.md_code.is_empty() {
+            theme.md_code.as_str()
+        } else {
+            theme.text.as_str()
+        };
+        Self {
+            theme,
+            width,
+            reset,
+            border_color,
+            code_color,
+            output_lines: Vec::new(),
+            current_line: String::new(),
+            in_code_block: false,
+            code_block_lang: String::new(),
+            code_block_buf: String::new(),
+            in_table: false,
+            in_table_head: false,
+            table_has_header: false,
+            table_alignments: Vec::new(),
+            table_rows: Vec::new(),
+            table_current_row: Vec::new(),
+            blockquote_depth: 0,
+            list_stack: Vec::new(),
+            pending_list_marker: false,
+            pending_list_prefix: None,
+            link_style_stack: Vec::new(),
+            image_start_lens: Vec::new(),
+            active_heading_style: None,
+            strong_depth: 0,
+            italic_depth: 0,
+            strike_depth: 0,
+            active_heading_is_h1: false,
+            quote_cache: BlockquotePrefixCache::new(quote_color, reset),
+        }
     }
-    if in_table_head || strong_depth > 0 {
-        out.push_str(theme.bold_open());
+
+    fn flush_current_line(&mut self) {
+        self.pending_list_marker = false;
+        if !self.current_line.is_empty() {
+            let line_content = std::mem::take(&mut self.current_line);
+            if visible_width(&line_content) == 0 {
+                return;
+            }
+            push_blockquote_line_with_list(
+                &mut self.output_lines,
+                line_content,
+                self.blockquote_depth,
+                &mut self.quote_cache,
+                self.width,
+                false,
+                &mut self.pending_list_prefix,
+            );
+        }
     }
-    if italic_depth > 0 {
-        out.push_str(theme.italic_open());
+
+    fn flush_or_capture_list_prefix(&mut self) {
+        if self.pending_list_marker {
+            self.pending_list_prefix =
+                Some((std::mem::take(&mut self.current_line), self.blockquote_depth));
+            self.pending_list_marker = false;
+        } else {
+            self.flush_current_line();
+        }
     }
-    if strike_depth > 0 {
-        out.push_str(theme.strike_open());
+
+    fn effective_block_width(&self) -> usize {
+        let eff_depth = effective_quote_depth(self.blockquote_depth, self.width);
+        let list_indent = self
+            .pending_list_prefix
+            .as_ref()
+            .map_or(0, |(s, _)| visible_width(s));
+        self.width.saturating_sub(eff_depth * 2 + list_indent).max(1)
     }
-    if let Some((ref outer_url, ref outer_style)) = link_style_stack.last() {
-        if reopen_osc8 {
-            if let Some(url) = outer_url {
-                let _ = write!(out, "\x1b]8;;{url}\x07");
+
+    fn reapply_active_styles(&mut self, reopen_osc8: bool) {
+        if let Some(ref h_style) = self.active_heading_style {
+            self.current_line.push_str(h_style);
+        }
+        if self.in_table_head || self.strong_depth > 0 {
+            self.current_line.push_str(self.theme.bold_open());
+        }
+        if self.italic_depth > 0 {
+            self.current_line.push_str(self.theme.italic_open());
+        }
+        if self.strike_depth > 0 {
+            self.current_line.push_str(self.theme.strike_open());
+        }
+        if let Some((ref outer_url, ref outer_style)) = self.link_style_stack.last() {
+            if reopen_osc8 {
+                if let Some(url) = outer_url {
+                    let _ = write!(self.current_line, "\x1b]8;;{url}\x07");
+                }
+            }
+            self.current_line.push_str(outer_style);
+        }
+    }
+
+    fn resolve_link_style_and_url(&self, dest_url: &str) -> (&'a str, Option<String>) {
+        let link_style = if !self.theme.md_link.is_empty() {
+            self.theme.md_link.as_str()
+        } else {
+            self.theme.link_fallback()
+        };
+        let safe_url = if self.theme.color_profile == crate::ColorProfile::None {
+            None
+        } else {
+            sanitize_osc8_url(dest_url)
+        };
+        (link_style, safe_url)
+    }
+
+    fn close_link_or_image(&mut self) {
+        let popped = self.link_style_stack.pop();
+        if popped.as_ref().and_then(|(u, _)| u.as_ref()).is_some() {
+            self.current_line.push_str("\x1b]8;;\x07");
+        }
+        self.current_line.push_str(self.reset);
+        self.reapply_active_styles(true);
+    }
+
+    fn handle_code_block_event<'e>(&mut self, event: Event<'e>) -> Option<Event<'e>> {
+        match event {
+            Event::Start(Tag::CodeBlock(kind)) => {
+                self.flush_or_capture_list_prefix();
+                self.in_code_block = true;
+                self.code_block_lang = match kind {
+                    CodeBlockKind::Fenced(lang) => sanitize_markdown_text(&lang, false).into_owned(),
+                    CodeBlockKind::Indented => String::new(),
+                };
+                self.code_block_buf.clear();
+                None
+            }
+            Event::End(TagEnd::CodeBlock) => {
+                self.in_code_block = false;
+                let clean_code = sanitize_markdown_text(&self.code_block_buf, true);
+                let effective_w = self.effective_block_width();
+                let mut block_lines = Vec::new();
+                let mut raw_iter = clean_code.lines();
+                let mut first_or_empty = raw_iter.next().or(Some(""));
+
+                if effective_w < 5 {
+                    while let Some(line) = first_or_empty {
+                        for wrapped in wrap_text_with_ansi(line, effective_w) {
+                            block_lines.push(format!(
+                                "{}{wrapped}{}",
+                                self.code_color, self.reset
+                            ));
+                        }
+                        first_or_empty = raw_iter.next();
+                    }
+                } else {
+                    let middle_w = effective_w - 2;
+                    let inner_w = effective_w - 4;
+                    let (lang_tag, lang_w) = if self.code_block_lang.trim().is_empty() {
+                        (String::new(), 0)
+                    } else {
+                        crate::ansi::truncate_to_width_with_width(
+                            &format!(" {} ", self.code_block_lang.trim()),
+                            middle_w.saturating_sub(1),
+                            "…",
+                            false,
+                        )
+                    };
+                    let right_dashes = middle_w.saturating_sub(1 + lang_w);
+                    let mut top = String::with_capacity(
+                        self.border_color.len() + lang_tag.len() + right_dashes * 3 + 12,
+                    );
+                    top.push_str(self.border_color);
+                    top.push_str("┌─");
+                    top.push_str(&lang_tag);
+                    top.extend(std::iter::repeat_n('─', right_dashes));
+                    top.push('┐');
+                    top.push_str(self.reset);
+                    block_lines.push(top);
+
+                    while let Some(line) = first_or_empty {
+                        let line_w = visible_width(line);
+                        if line_w <= inner_w
+                            && !line.as_bytes().iter().any(|&b| b == b'\n' || b == b'\r')
+                        {
+                            let pad = inner_w - line_w;
+                            let mut row = String::with_capacity(
+                                self.border_color.len() * 2
+                                    + self.code_color.len()
+                                    + line.len()
+                                    + pad
+                                    + 24,
+                            );
+                            row.push_str(self.border_color);
+                            row.push('│');
+                            row.push_str(self.reset);
+                            row.push(' ');
+                            row.push_str(self.code_color);
+                            row.push_str(line);
+                            row.extend(std::iter::repeat_n(' ', pad));
+                            row.push_str(self.reset);
+                            row.push(' ');
+                            row.push_str(self.border_color);
+                            row.push('│');
+                            row.push_str(self.reset);
+                            block_lines.push(row);
+                        } else {
+                            let wrapped = wrap_text_with_ansi(line, inner_w);
+                            for wline in wrapped {
+                                let fitted =
+                                    crate::ansi::truncate_to_width(&wline, inner_w, "", true);
+                                block_lines.push(format!(
+                                    "{}│{} {}{fitted}{} {}│{}",
+                                    self.border_color,
+                                    self.reset,
+                                    self.code_color,
+                                    self.reset,
+                                    self.border_color,
+                                    self.reset
+                                ));
+                            }
+                        }
+                        first_or_empty = raw_iter.next();
+                    }
+
+                    let mut bottom =
+                        String::with_capacity(self.border_color.len() + middle_w * 3 + 12);
+                    bottom.push_str(self.border_color);
+                    bottom.push('└');
+                    bottom.extend(std::iter::repeat_n('─', middle_w));
+                    bottom.push('┘');
+                    bottom.push_str(self.reset);
+                    block_lines.push(bottom);
+                }
+
+                drop(clean_code);
+                self.code_block_buf.clear();
+
+                push_blockquote_lines_with_list(
+                    &mut self.output_lines,
+                    block_lines,
+                    self.blockquote_depth,
+                    &mut self.quote_cache,
+                    self.width,
+                    &mut self.pending_list_prefix,
+                );
+                self.output_lines.push((String::new(), true));
+                None
+            }
+            Event::Code(text) | Event::Text(text) | Event::Html(text) | Event::InlineHtml(text)
+                if self.in_code_block =>
+            {
+                self.code_block_buf.push_str(&text);
+                None
+            }
+            Event::SoftBreak | Event::HardBreak if self.in_code_block => None,
+            other => Some(other),
+        }
+    }
+
+    fn handle_table_event<'e>(&mut self, event: Event<'e>) -> Option<Event<'e>> {
+        match event {
+            Event::Start(Tag::Table(alignments)) => {
+                self.flush_or_capture_list_prefix();
+                self.in_table = true;
+                self.in_table_head = false;
+                self.table_has_header = false;
+                self.table_alignments = alignments;
+                self.table_rows.clear();
+                self.table_current_row.clear();
+                None
+            }
+            Event::End(TagEnd::Table) => {
+                self.in_table = false;
+                self.in_table_head = false;
+                let effective_w = self.effective_block_width();
+                let table_lines = format_markdown_table_with_styles(
+                    &self.table_rows,
+                    &self.table_alignments,
+                    self.table_has_header,
+                    effective_w,
+                    self.border_color,
+                    self.reset,
+                    self.theme.bold_open(),
+                );
+                push_blockquote_lines_with_list(
+                    &mut self.output_lines,
+                    table_lines,
+                    self.blockquote_depth,
+                    &mut self.quote_cache,
+                    self.width,
+                    &mut self.pending_list_prefix,
+                );
+                self.output_lines.push((String::new(), true));
+                self.table_rows.clear();
+                self.table_current_row.clear();
+                self.table_alignments.clear();
+                None
+            }
+            Event::Start(Tag::TableHead) => {
+                self.in_table_head = true;
+                self.table_current_row.clear();
+                None
+            }
+            Event::End(TagEnd::TableHead) => {
+                self.in_table_head = false;
+                self.table_has_header = true;
+                self.table_rows
+                    .push(std::mem::take(&mut self.table_current_row));
+                None
+            }
+            Event::Start(Tag::TableRow) => {
+                self.table_current_row.clear();
+                None
+            }
+            Event::End(TagEnd::TableRow) => {
+                self.table_rows
+                    .push(std::mem::take(&mut self.table_current_row));
+                None
+            }
+            Event::Start(Tag::TableCell) => {
+                self.current_line.clear();
+                None
+            }
+            Event::End(TagEnd::TableCell) => {
+                self.table_current_row
+                    .push(std::mem::take(&mut self.current_line).trim().to_string());
+                None
+            }
+            other => Some(other),
+        }
+    }
+
+    fn handle_link_or_image_event<'e>(&mut self, event: Event<'e>) -> Option<Event<'e>> {
+        match event {
+            Event::Start(Tag::Link { dest_url, .. }) => {
+                let (link_style, safe_url) = self.resolve_link_style_and_url(&dest_url);
+                if let Some(ref url) = safe_url {
+                    let _ = write!(self.current_line, "\x1b]8;;{url}\x07{link_style}");
+                } else {
+                    self.current_line.push_str(link_style);
+                }
+                self.link_style_stack
+                    .push((safe_url, link_style.to_string()));
+                None
+            }
+            Event::End(TagEnd::Link) => {
+                self.close_link_or_image();
+                None
+            }
+            Event::Start(Tag::Image { dest_url, .. }) => {
+                let (link_style, safe_url) = self.resolve_link_style_and_url(&dest_url);
+                self.current_line.push_str("![");
+                if let Some(ref url) = safe_url {
+                    let _ = write!(self.current_line, "\x1b]8;;{url}\x07{link_style}");
+                } else {
+                    self.current_line.push_str(link_style);
+                }
+                self.image_start_lens
+                    .push((self.current_line.len(), safe_url.clone()));
+                self.link_style_stack
+                    .push((safe_url, link_style.to_string()));
+                None
+            }
+            Event::End(TagEnd::Image) => {
+                if let Some((start_len, fallback_url)) = self.image_start_lens.pop() {
+                    if self.current_line.len() == start_len {
+                        self.current_line
+                            .push_str(fallback_url.as_deref().unwrap_or("image"));
+                    }
+                }
+                self.close_link_or_image();
+                self.current_line.push(']');
+                None
+            }
+            other => Some(other),
+        }
+    }
+
+    fn handle_list_event<'e>(&mut self, event: Event<'e>) -> Option<Event<'e>> {
+        match event {
+            Event::Start(Tag::List(first_num)) => {
+                self.flush_or_capture_list_prefix();
+                self.list_stack.push(first_num);
+                None
+            }
+            Event::End(TagEnd::List(_)) => {
+                self.flush_current_line();
+                self.list_stack.pop();
+                if self.list_stack.is_empty() {
+                    self.output_lines.push((String::new(), true));
+                }
+                None
+            }
+            Event::Start(Tag::Item) => {
+                self.flush_current_line();
+                if let Some((outer_pfx, _)) = self.pending_list_prefix.take() {
+                    self.current_line.push_str(&outer_pfx);
+                } else {
+                    let depth = self.list_stack.len().saturating_sub(1);
+                    for _ in 0..depth {
+                        self.current_line.push_str("  ");
+                    }
+                }
+                if let Some(Some(ref mut n)) = self.list_stack.last_mut() {
+                    let _ = write!(self.current_line, "{n}. ");
+                    *n += 1;
+                } else {
+                    self.current_line.push_str("- ");
+                }
+                self.pending_list_marker = true;
+                None
+            }
+            Event::End(TagEnd::Item) => {
+                self.flush_current_line();
+                if let Some((pfx, list_qd)) = self.pending_list_prefix.take() {
+                    push_blockquote_line_with_list(
+                        &mut self.output_lines,
+                        pfx,
+                        list_qd,
+                        &mut self.quote_cache,
+                        self.width,
+                        false,
+                        &mut self.pending_list_prefix,
+                    );
+                }
+                None
+            }
+            Event::TaskListMarker(checked) => {
+                let (color, marker) = if checked {
+                    (&self.theme.success, "[x]")
+                } else {
+                    (&self.theme.dim, "[ ]")
+                };
+                let _ = write!(self.current_line, "{color}{marker}{} ", self.reset);
+                None
+            }
+            other => Some(other),
+        }
+    }
+
+    fn handle_other_event(&mut self, event: Event<'_>) {
+        match event {
+            Event::Start(Tag::Heading { level, .. }) => {
+                if !self.pending_list_marker {
+                    self.flush_current_line();
+                }
+                self.pending_list_marker = false;
+                let prefix = match level {
+                    HeadingLevel::H1 => "# ",
+                    HeadingLevel::H2 => "## ",
+                    HeadingLevel::H3 => "### ",
+                    HeadingLevel::H4 => "#### ",
+                    HeadingLevel::H5 => "##### ",
+                    HeadingLevel::H6 => "###### ",
+                };
+                self.active_heading_is_h1 = matches!(level, HeadingLevel::H1);
+                let heading_style = match level {
+                    HeadingLevel::H1 | HeadingLevel::H2 => {
+                        if !self.theme.md_heading.is_empty() {
+                            self.theme.md_heading.clone()
+                        } else {
+                            self.theme.heading_primary_fallback().to_string()
+                        }
+                    }
+                    _ => format!("{}{}", self.theme.bold_open(), self.theme.text),
+                };
+                self.current_line.push_str(&heading_style);
+                self.current_line.push_str(prefix);
+                self.active_heading_style = Some(heading_style);
+            }
+            Event::End(TagEnd::Heading(_)) => {
+                self.active_heading_style = None;
+                self.current_line.push_str(self.reset);
+                self.flush_current_line();
+                if self.active_heading_is_h1 {
+                    let eff_depth = effective_quote_depth(self.blockquote_depth, self.width);
+                    let hline_w = self.width.saturating_sub(eff_depth * 2).clamp(1, 40);
+                    let mut hline =
+                        String::with_capacity(self.border_color.len() + hline_w * 3 + 4);
+                    hline.push_str(self.border_color);
+                    hline.extend(std::iter::repeat_n('─', hline_w));
+                    hline.push_str(self.reset);
+                    push_blockquote_line_with_list(
+                        &mut self.output_lines,
+                        hline,
+                        self.blockquote_depth,
+                        &mut self.quote_cache,
+                        self.width,
+                        true,
+                        &mut self.pending_list_prefix,
+                    );
+                    self.active_heading_is_h1 = false;
+                }
+                self.output_lines.push((String::new(), true));
+            }
+            Event::Start(Tag::Paragraph) => {
+                if !self.pending_list_marker {
+                    self.flush_current_line();
+                }
+                self.pending_list_marker = false;
+            }
+            Event::End(TagEnd::Paragraph) => {
+                self.flush_current_line();
+                self.output_lines.push((String::new(), true));
+            }
+            Event::Start(Tag::BlockQuote(_)) => {
+                self.flush_or_capture_list_prefix();
+                self.blockquote_depth += 1;
+            }
+            Event::End(TagEnd::BlockQuote(_)) => {
+                self.flush_current_line();
+                self.blockquote_depth = self.blockquote_depth.saturating_sub(1);
+                self.output_lines.push((String::new(), true));
+            }
+            Event::Start(Tag::Emphasis) => {
+                if self.italic_depth == 0 {
+                    self.current_line.push_str(self.theme.italic_open());
+                }
+                self.italic_depth += 1;
+            }
+            Event::End(TagEnd::Emphasis) => {
+                self.italic_depth = self.italic_depth.saturating_sub(1);
+                if self.italic_depth == 0 {
+                    self.current_line.push_str(self.theme.italic_close());
+                }
+            }
+            Event::Start(Tag::Strong) => {
+                if self.strong_depth == 0 {
+                    self.current_line.push_str(self.theme.bold_open());
+                }
+                self.strong_depth += 1;
+            }
+            Event::End(TagEnd::Strong) => {
+                self.strong_depth = self.strong_depth.saturating_sub(1);
+                if self.strong_depth == 0 {
+                    self.current_line.push_str(self.theme.bold_close());
+                    if let Some(ref h_style) = self.active_heading_style {
+                        self.current_line.push_str(h_style);
+                    }
+                    if self.in_table_head {
+                        self.current_line.push_str(self.theme.bold_open());
+                    }
+                    if let Some((_, ref link_style)) = self.link_style_stack.last() {
+                        self.current_line.push_str(link_style);
+                    }
+                }
+            }
+            Event::Start(Tag::Strikethrough) => {
+                if self.strike_depth == 0 {
+                    self.current_line.push_str(self.theme.strike_open());
+                }
+                self.strike_depth += 1;
+            }
+            Event::End(TagEnd::Strikethrough) => {
+                self.strike_depth = self.strike_depth.saturating_sub(1);
+                if self.strike_depth == 0 {
+                    self.current_line.push_str(self.theme.strike_close());
+                }
+            }
+            Event::Code(text) if !self.in_code_block => {
+                let clean = sanitize_markdown_text(&text, false);
+                let _ = write!(
+                    self.current_line,
+                    "{}{}{clean}{}",
+                    self.theme.surface_elevated, self.code_color, self.reset
+                );
+                self.reapply_active_styles(false);
+            }
+            Event::Text(text) if !self.in_code_block => {
+                self.current_line
+                    .push_str(&sanitize_markdown_text(&text, false));
+            }
+            Event::Html(html) if !self.in_code_block => {
+                self.flush_or_capture_list_prefix();
+                let clean = sanitize_markdown_text(&html, true);
+                let trimmed = clean.trim_end_matches(['\r', '\n']);
+                if !trimmed.is_empty() {
+                    for line in trimmed.split('\n') {
+                        let line = line.trim_end_matches('\r');
+                        push_blockquote_line_with_list(
+                            &mut self.output_lines,
+                            line.to_string(),
+                            self.blockquote_depth,
+                            &mut self.quote_cache,
+                            self.width,
+                            false,
+                            &mut self.pending_list_prefix,
+                        );
+                    }
+                }
+            }
+            Event::InlineHtml(html) if !self.in_code_block => {
+                if self.in_table
+                    && matches!(
+                        html.trim().to_ascii_lowercase().as_str(),
+                        "<br>" | "<br/>" | "<br />"
+                    )
+                {
+                    if !self.current_line.is_empty() && !self.current_line.ends_with(' ') {
+                        self.current_line.push(' ');
+                    }
+                } else {
+                    self.current_line
+                        .push_str(&sanitize_markdown_text(&html, false));
+                }
+            }
+            Event::Rule => {
+                self.flush_or_capture_list_prefix();
+                let rule_w = self.effective_block_width().min(40);
+                let mut rule = String::with_capacity(self.border_color.len() + rule_w * 3 + 4);
+                rule.push_str(self.border_color);
+                rule.extend(std::iter::repeat_n('─', rule_w));
+                rule.push_str(self.reset);
+                push_blockquote_line_with_list(
+                    &mut self.output_lines,
+                    rule,
+                    self.blockquote_depth,
+                    &mut self.quote_cache,
+                    self.width,
+                    true,
+                    &mut self.pending_list_prefix,
+                );
+                self.output_lines.push((String::new(), true));
+            }
+            Event::SoftBreak if !self.in_code_block => {
+                self.current_line.push(' ');
+            }
+            Event::HardBreak if !self.in_code_block && self.in_table => {
+                self.current_line.push(' ');
+            }
+            Event::HardBreak if !self.in_code_block && !self.in_table => {
+                let has_osc8 = self.link_style_stack.iter().any(|(u, _)| u.is_some());
+                let has_styles = self.active_heading_style.is_some()
+                    || self.strong_depth > 0
+                    || self.italic_depth > 0
+                    || self.strike_depth > 0
+                    || !self.link_style_stack.is_empty();
+                if has_osc8 {
+                    self.current_line.push_str("\x1b]8;;\x07");
+                }
+                if has_styles {
+                    self.current_line.push_str(self.reset);
+                }
+                self.flush_current_line();
+                self.reapply_active_styles(true);
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_event(&mut self, event: Event<'_>) {
+        let Some(event) = self.handle_code_block_event(event) else {
+            return;
+        };
+        let Some(event) = self.handle_table_event(event) else {
+            return;
+        };
+        let Some(event) = self.handle_link_or_image_event(event) else {
+            return;
+        };
+        let Some(event) = self.handle_list_event(event) else {
+            return;
+        };
+        self.handle_other_event(event);
+    }
+
+    fn finish(mut self) -> Vec<String> {
+        self.flush_current_line();
+
+        // Strip trailing empty lines
+        while self
+            .output_lines
+            .last()
+            .map(|(l, _)| l.is_empty())
+            .unwrap_or(false)
+        {
+            self.output_lines.pop();
+        }
+
+        // Clean wrap to target terminal width
+        let mut final_lines = Vec::with_capacity(self.output_lines.len());
+        for (line, pre_fitted) in self.output_lines {
+            if line.is_empty() {
+                final_lines.push(String::new());
+            } else if pre_fitted
+                || (!line.as_bytes().iter().any(|&b| b == b'\n' || b == b'\r')
+                    && visible_width(&line) <= self.width)
+            {
+                final_lines.push(line);
+            } else {
+                for wrapped in wrap_text_with_ansi(&line, self.width) {
+                    final_lines.push(wrapped);
+                }
             }
         }
-        out.push_str(outer_style);
+
+        final_lines
     }
 }
 
@@ -473,787 +1180,11 @@ pub fn render_markdown(source: &str, theme: &Theme, width: usize) -> Vec<String>
     };
     let parser = Parser::new_ext(&clean_source, options);
 
-    let mut output_lines: Vec<(String, bool)> = Vec::new();
-    let mut current_line = String::new();
-
-    let mut in_code_block = false;
-    let mut code_block_lang = String::new();
-    let mut code_block_buf = String::new();
-
-    let mut in_table = false;
-    let mut in_table_head = false;
-    let mut table_has_header = false;
-    let mut table_alignments: Vec<Alignment> = Vec::new();
-    let mut table_rows: Vec<Vec<String>> = Vec::new();
-    let mut table_current_row: Vec<String> = Vec::new();
-
-    let mut blockquote_depth = 0usize;
-    let mut list_stack: Vec<Option<u64>> = Vec::new();
-    let mut pending_list_marker = false;
-    let mut pending_list_prefix: Option<(String, usize)> = None;
-    let mut link_style_stack: Vec<(Option<String>, String)> = Vec::new();
-    let mut image_start_lens: Vec<(usize, Option<String>)> = Vec::new();
-    let mut active_heading_style: Option<String> = None;
-    let mut strong_depth = 0usize;
-    let mut italic_depth = 0usize;
-    let mut strike_depth = 0usize;
-    let mut active_heading_is_h1 = false;
-
-    let reset = theme.reset();
-    let quote_color = if !theme.md_quote.is_empty() {
-        &theme.md_quote
-    } else {
-        theme.dim_open()
-    };
-    let border_color = if !theme.border_muted.is_empty() {
-        &theme.border_muted
-    } else {
-        theme.dim_open()
-    };
-    let code_color = if !theme.md_code.is_empty() {
-        &theme.md_code
-    } else {
-        &theme.text
-    };
-    let mut quote_cache = BlockquotePrefixCache::new(quote_color, reset);
-
-    let flush_current_line =
-        |current: &mut String,
-         lines: &mut Vec<(String, bool)>,
-         quote_depth: usize,
-         quote_cache: &mut BlockquotePrefixCache<'_>,
-         pending_marker: &mut bool,
-         pending_prefix: &mut Option<(String, usize)>| {
-            *pending_marker = false;
-            if !current.is_empty() {
-                let line_content = std::mem::take(current);
-                if visible_width(&line_content) == 0 {
-                    return;
-                }
-                push_blockquote_line_with_list(
-                    lines,
-                    line_content,
-                    quote_depth,
-                    quote_cache,
-                    width,
-                    false,
-                    pending_prefix,
-                );
-            }
-        };
-
+    let mut state = MarkdownRenderState::new(theme, width);
     for event in parser {
-        match event {
-            Event::Start(Tag::Heading { level, .. }) => {
-                if !pending_list_marker {
-                    flush_current_line(
-                        &mut current_line,
-                        &mut output_lines,
-                        blockquote_depth,
-                        &mut quote_cache,
-                        &mut pending_list_marker,
-                        &mut pending_list_prefix,
-                    );
-                }
-                pending_list_marker = false;
-                let prefix = match level {
-                    HeadingLevel::H1 => "# ",
-                    HeadingLevel::H2 => "## ",
-                    HeadingLevel::H3 => "### ",
-                    HeadingLevel::H4 => "#### ",
-                    HeadingLevel::H5 => "##### ",
-                    HeadingLevel::H6 => "###### ",
-                };
-                active_heading_is_h1 = matches!(level, HeadingLevel::H1);
-                let heading_style = match level {
-                    HeadingLevel::H1 | HeadingLevel::H2 => {
-                        if !theme.md_heading.is_empty() {
-                            theme.md_heading.clone()
-                        } else {
-                            theme.heading_primary_fallback().to_string()
-                        }
-                    }
-                    _ => format!("{}{}", theme.bold_open(), theme.text),
-                };
-                current_line.push_str(&heading_style);
-                current_line.push_str(prefix);
-                active_heading_style = Some(heading_style);
-            }
-            Event::End(TagEnd::Heading(_)) => {
-                active_heading_style = None;
-                current_line.push_str(reset);
-                flush_current_line(
-                    &mut current_line,
-                    &mut output_lines,
-                    blockquote_depth,
-                    &mut quote_cache,
-                    &mut pending_list_marker,
-                    &mut pending_list_prefix,
-                );
-                if active_heading_is_h1 {
-                    let eff_depth = effective_quote_depth(blockquote_depth, width);
-                    let hline_w = width.saturating_sub(eff_depth * 2).clamp(1, 40);
-                    let mut hline = String::with_capacity(border_color.len() + hline_w * 3 + 4);
-                    hline.push_str(border_color);
-                    hline.extend(std::iter::repeat_n('─', hline_w));
-                    hline.push_str(reset);
-                    push_blockquote_line_with_list(
-                        &mut output_lines,
-                        hline,
-                        blockquote_depth,
-                        &mut quote_cache,
-                        width,
-                        true,
-                        &mut pending_list_prefix,
-                    );
-                    active_heading_is_h1 = false;
-                }
-                output_lines.push((String::new(), true));
-            }
-            Event::Start(Tag::Paragraph) => {
-                if !pending_list_marker {
-                    flush_current_line(
-                        &mut current_line,
-                        &mut output_lines,
-                        blockquote_depth,
-                        &mut quote_cache,
-                        &mut pending_list_marker,
-                        &mut pending_list_prefix,
-                    );
-                }
-                pending_list_marker = false;
-            }
-            Event::End(TagEnd::Paragraph) => {
-                flush_current_line(
-                    &mut current_line,
-                    &mut output_lines,
-                    blockquote_depth,
-                    &mut quote_cache,
-                    &mut pending_list_marker,
-                    &mut pending_list_prefix,
-                );
-                output_lines.push((String::new(), true));
-            }
-            Event::Start(Tag::BlockQuote(_)) => {
-                if pending_list_marker {
-                    pending_list_prefix = Some((std::mem::take(&mut current_line), blockquote_depth));
-                    pending_list_marker = false;
-                } else {
-                    flush_current_line(
-                        &mut current_line,
-                        &mut output_lines,
-                        blockquote_depth,
-                        &mut quote_cache,
-                        &mut pending_list_marker,
-                        &mut pending_list_prefix,
-                    );
-                }
-                blockquote_depth += 1;
-            }
-            Event::End(TagEnd::BlockQuote(_)) => {
-                flush_current_line(
-                    &mut current_line,
-                    &mut output_lines,
-                    blockquote_depth,
-                    &mut quote_cache,
-                    &mut pending_list_marker,
-                    &mut pending_list_prefix,
-                );
-                blockquote_depth = blockquote_depth.saturating_sub(1);
-                output_lines.push((String::new(), true));
-            }
-            Event::Start(Tag::CodeBlock(kind)) => {
-                if pending_list_marker {
-                    pending_list_prefix = Some((std::mem::take(&mut current_line), blockquote_depth));
-                    pending_list_marker = false;
-                } else {
-                    flush_current_line(
-                        &mut current_line,
-                        &mut output_lines,
-                        blockquote_depth,
-                        &mut quote_cache,
-                        &mut pending_list_marker,
-                        &mut pending_list_prefix,
-                    );
-                }
-                in_code_block = true;
-                code_block_lang = match kind {
-                    CodeBlockKind::Fenced(lang) => sanitize_markdown_text(&lang, false).into_owned(),
-                    CodeBlockKind::Indented => String::new(),
-                };
-                code_block_buf.clear();
-            }
-            Event::End(TagEnd::CodeBlock) => {
-                in_code_block = false;
-                let clean_code = sanitize_markdown_text(&code_block_buf, true);
-
-                let eff_depth = effective_quote_depth(blockquote_depth, width);
-                let list_indent = pending_list_prefix
-                    .as_ref()
-                    .map_or(0, |(s, _)| visible_width(s));
-                let effective_w = width.saturating_sub(eff_depth * 2 + list_indent).max(1);
-                let mut block_lines = Vec::new();
-                let mut raw_iter = clean_code.lines();
-                let mut first_or_empty = raw_iter.next().or(Some(""));
-
-                if effective_w < 5 {
-                    while let Some(line) = first_or_empty {
-                        for wrapped in wrap_text_with_ansi(line, effective_w) {
-                            block_lines.push(format!("{code_color}{wrapped}{reset}"));
-                        }
-                        first_or_empty = raw_iter.next();
-                    }
-                } else {
-                    let middle_w = effective_w - 2;
-                    let inner_w = effective_w - 4;
-                    let (lang_tag, lang_w) = if code_block_lang.trim().is_empty() {
-                        (String::new(), 0)
-                    } else {
-                        crate::ansi::truncate_to_width_with_width(
-                            &format!(" {} ", code_block_lang.trim()),
-                            middle_w.saturating_sub(1),
-                            "…",
-                            false,
-                        )
-                    };
-                    let right_dashes = middle_w.saturating_sub(1 + lang_w);
-                    let mut top = String::with_capacity(border_color.len() + lang_tag.len() + right_dashes * 3 + 12);
-                    top.push_str(border_color);
-                    top.push_str("┌─");
-                    top.push_str(&lang_tag);
-                    top.extend(std::iter::repeat_n('─', right_dashes));
-                    top.push('┐');
-                    top.push_str(reset);
-                    block_lines.push(top);
-
-                    while let Some(line) = first_or_empty {
-                        let line_w = visible_width(line);
-                        if line_w <= inner_w && !line.as_bytes().iter().any(|&b| b == b'\n' || b == b'\r') {
-                            let pad = inner_w - line_w;
-                            let mut row = String::with_capacity(
-                                border_color.len() * 2 + code_color.len() + line.len() + pad + 24,
-                            );
-                            row.push_str(border_color);
-                            row.push('│');
-                            row.push_str(reset);
-                            row.push(' ');
-                            row.push_str(code_color);
-                            row.push_str(line);
-                            row.extend(std::iter::repeat_n(' ', pad));
-                            row.push_str(reset);
-                            row.push(' ');
-                            row.push_str(border_color);
-                            row.push('│');
-                            row.push_str(reset);
-                            block_lines.push(row);
-                        } else {
-                            let wrapped = wrap_text_with_ansi(line, inner_w);
-                            for wline in wrapped {
-                                let fitted =
-                                    crate::ansi::truncate_to_width(&wline, inner_w, "", true);
-                                block_lines.push(format!(
-                                    "{border_color}│{reset} {code_color}{fitted}{reset} {border_color}│{reset}"
-                                ));
-                            }
-                        }
-                        first_or_empty = raw_iter.next();
-                    }
-
-                    let mut bottom = String::with_capacity(border_color.len() + middle_w * 3 + 12);
-                    bottom.push_str(border_color);
-                    bottom.push('└');
-                    bottom.extend(std::iter::repeat_n('─', middle_w));
-                    bottom.push('┘');
-                    bottom.push_str(reset);
-                    block_lines.push(bottom);
-                }
-
-                drop(clean_code);
-                code_block_buf.clear();
-
-                push_blockquote_lines_with_list(
-                    &mut output_lines,
-                    block_lines,
-                    blockquote_depth,
-                    &mut quote_cache,
-                    width,
-                    &mut pending_list_prefix,
-                );
-                output_lines.push((String::new(), true));
-            }
-            Event::Start(Tag::Table(alignments)) => {
-                if pending_list_marker {
-                    pending_list_prefix = Some((std::mem::take(&mut current_line), blockquote_depth));
-                    pending_list_marker = false;
-                } else {
-                    flush_current_line(
-                        &mut current_line,
-                        &mut output_lines,
-                        blockquote_depth,
-                        &mut quote_cache,
-                        &mut pending_list_marker,
-                        &mut pending_list_prefix,
-                    );
-                }
-                in_table = true;
-                in_table_head = false;
-                table_has_header = false;
-                table_alignments = alignments;
-                table_rows.clear();
-                table_current_row.clear();
-            }
-            Event::End(TagEnd::Table) => {
-                in_table = false;
-                in_table_head = false;
-                let eff_depth = effective_quote_depth(blockquote_depth, width);
-                let list_indent = pending_list_prefix
-                    .as_ref()
-                    .map_or(0, |(s, _)| visible_width(s));
-                let effective_w = width.saturating_sub(eff_depth * 2 + list_indent).max(1);
-                let table_lines = format_markdown_table_with_styles(
-                    &table_rows,
-                    &table_alignments,
-                    table_has_header,
-                    effective_w,
-                    border_color,
-                    reset,
-                    theme.bold_open(),
-                );
-                push_blockquote_lines_with_list(
-                    &mut output_lines,
-                    table_lines,
-                    blockquote_depth,
-                    &mut quote_cache,
-                    width,
-                    &mut pending_list_prefix,
-                );
-                output_lines.push((String::new(), true));
-                table_rows.clear();
-                table_current_row.clear();
-                table_alignments.clear();
-            }
-            Event::Start(Tag::TableHead) => {
-                in_table_head = true;
-                table_current_row.clear();
-            }
-            Event::End(TagEnd::TableHead) => {
-                in_table_head = false;
-                table_has_header = true;
-                table_rows.push(std::mem::take(&mut table_current_row));
-            }
-            Event::Start(Tag::TableRow) => {
-                table_current_row.clear();
-            }
-            Event::End(TagEnd::TableRow) => {
-                table_rows.push(std::mem::take(&mut table_current_row));
-            }
-            Event::Start(Tag::TableCell) => {
-                current_line.clear();
-            }
-            Event::End(TagEnd::TableCell) => {
-                table_current_row.push(std::mem::take(&mut current_line).trim().to_string());
-            }
-            Event::Start(Tag::List(first_num)) => {
-                if pending_list_marker {
-                    pending_list_prefix = Some((std::mem::take(&mut current_line), blockquote_depth));
-                    pending_list_marker = false;
-                } else {
-                    flush_current_line(
-                        &mut current_line,
-                        &mut output_lines,
-                        blockquote_depth,
-                        &mut quote_cache,
-                        &mut pending_list_marker,
-                        &mut pending_list_prefix,
-                    );
-                }
-                list_stack.push(first_num);
-            }
-            Event::End(TagEnd::List(_)) => {
-                flush_current_line(
-                    &mut current_line,
-                    &mut output_lines,
-                    blockquote_depth,
-                    &mut quote_cache,
-                    &mut pending_list_marker,
-                    &mut pending_list_prefix,
-                );
-                list_stack.pop();
-                if list_stack.is_empty() {
-                    output_lines.push((String::new(), true));
-                }
-            }
-            Event::Start(Tag::Item) => {
-                flush_current_line(
-                    &mut current_line,
-                    &mut output_lines,
-                    blockquote_depth,
-                    &mut quote_cache,
-                    &mut pending_list_marker,
-                    &mut pending_list_prefix,
-                );
-                if let Some((outer_pfx, _)) = pending_list_prefix.take() {
-                    current_line.push_str(&outer_pfx);
-                } else {
-                    let depth = list_stack.len().saturating_sub(1);
-                    for _ in 0..depth {
-                        current_line.push_str("  ");
-                    }
-                }
-                if let Some(Some(ref mut n)) = list_stack.last_mut() {
-                    let _ = write!(current_line, "{n}. ");
-                    *n += 1;
-                } else {
-                    current_line.push_str("- ");
-                }
-                pending_list_marker = true;
-            }
-            Event::End(TagEnd::Item) => {
-                flush_current_line(
-                    &mut current_line,
-                    &mut output_lines,
-                    blockquote_depth,
-                    &mut quote_cache,
-                    &mut pending_list_marker,
-                    &mut pending_list_prefix,
-                );
-                if let Some((pfx, list_qd)) = pending_list_prefix.take() {
-                    push_blockquote_line_with_list(
-                        &mut output_lines,
-                        pfx,
-                        list_qd,
-                        &mut quote_cache,
-                        width,
-                        false,
-                        &mut pending_list_prefix,
-                    );
-                }
-            }
-            Event::TaskListMarker(checked) => {
-                let (color, marker) = if checked {
-                    (&theme.success, "[x]")
-                } else {
-                    (&theme.dim, "[ ]")
-                };
-                let _ = write!(current_line, "{color}{marker}{reset} ");
-            }
-            Event::Start(Tag::Emphasis) => {
-                if italic_depth == 0 {
-                    current_line.push_str(theme.italic_open());
-                }
-                italic_depth += 1;
-            }
-            Event::End(TagEnd::Emphasis) => {
-                italic_depth = italic_depth.saturating_sub(1);
-                if italic_depth == 0 {
-                    current_line.push_str(theme.italic_close());
-                }
-            }
-            Event::Start(Tag::Strong) => {
-                if strong_depth == 0 {
-                    current_line.push_str(theme.bold_open());
-                }
-                strong_depth += 1;
-            }
-            Event::End(TagEnd::Strong) => {
-                strong_depth = strong_depth.saturating_sub(1);
-                if strong_depth == 0 {
-                    current_line.push_str(theme.bold_close());
-                    if let Some(ref h_style) = active_heading_style {
-                        current_line.push_str(h_style);
-                    }
-                    if in_table_head {
-                        current_line.push_str(theme.bold_open());
-                    }
-                    if let Some((_, ref link_style)) = link_style_stack.last() {
-                        current_line.push_str(link_style);
-                    }
-                }
-            }
-            Event::Start(Tag::Strikethrough) => {
-                if strike_depth == 0 {
-                    current_line.push_str(theme.strike_open());
-                }
-                strike_depth += 1;
-            }
-            Event::End(TagEnd::Strikethrough) => {
-                strike_depth = strike_depth.saturating_sub(1);
-                if strike_depth == 0 {
-                    current_line.push_str(theme.strike_close());
-                }
-            }
-            Event::Start(Tag::Link { dest_url, .. }) => {
-                let link_style = if !theme.md_link.is_empty() {
-                    &theme.md_link
-                } else {
-                    theme.link_fallback()
-                };
-                let safe_url = if theme.color_profile == crate::ColorProfile::None {
-                    None
-                } else {
-                    sanitize_osc8_url(&dest_url)
-                };
-                if let Some(ref url) = safe_url {
-                    let _ = write!(current_line, "\x1b]8;;{url}\x07{link_style}");
-                } else {
-                    current_line.push_str(link_style);
-                }
-                link_style_stack.push((safe_url, link_style.to_string()));
-            }
-            Event::End(TagEnd::Link) => {
-                let popped = link_style_stack.pop();
-                if popped.as_ref().and_then(|(u, _)| u.as_ref()).is_some() {
-                    current_line.push_str("\x1b]8;;\x07");
-                }
-                current_line.push_str(reset);
-                reapply_active_styles(
-                    &mut current_line,
-                    theme,
-                    active_heading_style.as_deref(),
-                    in_table_head,
-                    strong_depth,
-                    italic_depth,
-                    strike_depth,
-                    &link_style_stack,
-                    true,
-                );
-            }
-            Event::Start(Tag::Image { dest_url, .. }) => {
-                let link_style = if !theme.md_link.is_empty() {
-                    &theme.md_link
-                } else {
-                    theme.link_fallback()
-                };
-                let safe_url = if theme.color_profile == crate::ColorProfile::None {
-                    None
-                } else {
-                    sanitize_osc8_url(&dest_url)
-                };
-                current_line.push_str("![");
-                if let Some(ref url) = safe_url {
-                    let _ = write!(current_line, "\x1b]8;;{url}\x07{link_style}");
-                } else {
-                    current_line.push_str(link_style);
-                }
-                image_start_lens.push((current_line.len(), safe_url.clone()));
-                link_style_stack.push((safe_url, link_style.to_string()));
-            }
-            Event::End(TagEnd::Image) => {
-                if let Some((start_len, fallback_url)) = image_start_lens.pop() {
-                    if current_line.len() == start_len {
-                        current_line.push_str(fallback_url.as_deref().unwrap_or("image"));
-                    }
-                }
-                let popped = link_style_stack.pop();
-                if popped.as_ref().and_then(|(u, _)| u.as_ref()).is_some() {
-                    current_line.push_str("\x1b]8;;\x07");
-                }
-                current_line.push_str(reset);
-                reapply_active_styles(
-                    &mut current_line,
-                    theme,
-                    active_heading_style.as_deref(),
-                    in_table_head,
-                    strong_depth,
-                    italic_depth,
-                    strike_depth,
-                    &link_style_stack,
-                    true,
-                );
-                current_line.push(']');
-            }
-            Event::Code(text) => {
-                if in_code_block {
-                    code_block_buf.push_str(&text);
-                } else {
-                    let clean = sanitize_markdown_text(&text, false);
-                    let _ = write!(
-                        current_line,
-                        "{}{}{clean}{reset}",
-                        theme.surface_elevated, code_color
-                    );
-                    reapply_active_styles(
-                        &mut current_line,
-                        theme,
-                        active_heading_style.as_deref(),
-                        in_table_head,
-                        strong_depth,
-                        italic_depth,
-                        strike_depth,
-                        &link_style_stack,
-                        false,
-                    );
-                }
-            }
-            Event::Text(text) => {
-                if in_code_block {
-                    code_block_buf.push_str(&text);
-                } else {
-                    current_line.push_str(&sanitize_markdown_text(&text, false));
-                }
-            }
-            Event::Html(html) => {
-                if in_code_block {
-                    code_block_buf.push_str(&html);
-                } else {
-                    if pending_list_marker {
-                        pending_list_prefix = Some((std::mem::take(&mut current_line), blockquote_depth));
-                        pending_list_marker = false;
-                    } else {
-                        flush_current_line(
-                            &mut current_line,
-                            &mut output_lines,
-                            blockquote_depth,
-                            &mut quote_cache,
-                            &mut pending_list_marker,
-                            &mut pending_list_prefix,
-                        );
-                    }
-                    let clean = sanitize_markdown_text(&html, true);
-                    let trimmed = clean.trim_end_matches(['\r', '\n']);
-                    if !trimmed.is_empty() {
-                        for line in trimmed.split('\n') {
-                            let line = line.trim_end_matches('\r');
-                            push_blockquote_line_with_list(
-                                &mut output_lines,
-                                line.to_string(),
-                                blockquote_depth,
-                                &mut quote_cache,
-                                width,
-                                false,
-                                &mut pending_list_prefix,
-                            );
-                        }
-                    }
-                }
-            }
-            Event::InlineHtml(html) => {
-                if in_code_block {
-                    code_block_buf.push_str(&html);
-                } else if in_table
-                    && matches!(
-                        html.trim().to_ascii_lowercase().as_str(),
-                        "<br>" | "<br/>" | "<br />"
-                    )
-                {
-                    if !current_line.is_empty() && !current_line.ends_with(' ') {
-                        current_line.push(' ');
-                    }
-                } else {
-                    current_line.push_str(&sanitize_markdown_text(&html, false));
-                }
-            }
-            Event::Rule => {
-                if pending_list_marker {
-                    pending_list_prefix = Some((std::mem::take(&mut current_line), blockquote_depth));
-                    pending_list_marker = false;
-                } else {
-                    flush_current_line(
-                        &mut current_line,
-                        &mut output_lines,
-                        blockquote_depth,
-                        &mut quote_cache,
-                        &mut pending_list_marker,
-                        &mut pending_list_prefix,
-                    );
-                }
-                let eff_depth = effective_quote_depth(blockquote_depth, width);
-                let list_indent = pending_list_prefix
-                    .as_ref()
-                    .map_or(0, |(s, _)| visible_width(s));
-                let rule_w = width
-                    .saturating_sub(eff_depth * 2 + list_indent)
-                    .clamp(1, 40);
-                let mut rule = String::with_capacity(border_color.len() + rule_w * 3 + 4);
-                rule.push_str(border_color);
-                rule.extend(std::iter::repeat_n('─', rule_w));
-                rule.push_str(reset);
-                push_blockquote_line_with_list(
-                    &mut output_lines,
-                    rule,
-                    blockquote_depth,
-                    &mut quote_cache,
-                    width,
-                    true,
-                    &mut pending_list_prefix,
-                );
-                output_lines.push((String::new(), true));
-            }
-            Event::SoftBreak if !in_code_block => {
-                current_line.push(' ');
-            }
-            Event::HardBreak if !in_code_block && in_table => {
-                current_line.push(' ');
-            }
-            Event::HardBreak if !in_code_block && !in_table => {
-                let has_osc8 = link_style_stack.iter().any(|(u, _)| u.is_some());
-                let has_styles = active_heading_style.is_some()
-                    || strong_depth > 0
-                    || italic_depth > 0
-                    || strike_depth > 0
-                    || !link_style_stack.is_empty();
-                if has_osc8 {
-                    current_line.push_str("\x1b]8;;\x07");
-                }
-                if has_styles {
-                    current_line.push_str(reset);
-                }
-                flush_current_line(
-                    &mut current_line,
-                    &mut output_lines,
-                    blockquote_depth,
-                    &mut quote_cache,
-                    &mut pending_list_marker,
-                    &mut pending_list_prefix,
-                );
-                reapply_active_styles(
-                    &mut current_line,
-                    theme,
-                    active_heading_style.as_deref(),
-                    in_table_head,
-                    strong_depth,
-                    italic_depth,
-                    strike_depth,
-                    &link_style_stack,
-                    true,
-                );
-            }
-            _ => {}
-        }
+        state.handle_event(event);
     }
-
-    flush_current_line(
-        &mut current_line,
-        &mut output_lines,
-        blockquote_depth,
-        &mut quote_cache,
-        &mut pending_list_marker,
-        &mut pending_list_prefix,
-    );
-
-    // Strip trailing empty lines
-    while output_lines.last().map(|(l, _)| l.is_empty()).unwrap_or(false) {
-        output_lines.pop();
-    }
-
-    // Clean wrap to target terminal width
-    let mut final_lines = Vec::with_capacity(output_lines.len());
-    for (line, pre_fitted) in output_lines {
-        if line.is_empty() {
-            final_lines.push(String::new());
-        } else if pre_fitted
-            || (!line.as_bytes().iter().any(|&b| b == b'\n' || b == b'\r')
-                && visible_width(&line) <= width)
-        {
-            final_lines.push(line);
-        } else {
-            for wrapped in wrap_text_with_ansi(&line, width) {
-                final_lines.push(wrapped);
-            }
-        }
-    }
-
-    final_lines
+    state.finish()
 }
 
 impl Component for MarkdownView {
@@ -1672,5 +1603,29 @@ mod tests {
         let (outer, inner) = cache.get_pair(2, 1);
         assert_eq!(outer, unit.repeat(2));
         assert_eq!(inner, unit);
+    }
+
+    #[test]
+    fn markdown_render_state_handles_code_table_link_and_list_events() {
+        let theme = Theme::dark();
+        let md = "- [x] task with [link](https://example.com) and ![img](https://example.com/a.png)\n\n```rust\nlet x = 1;\n```\n\n| A | B |\n| - | - |\n| 1 | 2 |\n";
+        let mut options = Options::empty();
+        options.insert(Options::ENABLE_STRIKETHROUGH);
+        options.insert(Options::ENABLE_TABLES);
+        options.insert(Options::ENABLE_TASKLISTS);
+
+        let mut st = MarkdownRenderState::new(&theme, 40);
+        for ev in Parser::new_ext(md, options) {
+            if let Some(ev) = st.handle_code_block_event(ev) {
+                if let Some(ev) = st.handle_table_event(ev) {
+                    if let Some(ev) = st.handle_link_or_image_event(ev) {
+                        if let Some(ev) = st.handle_list_event(ev) {
+                            st.handle_other_event(ev);
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(st.finish(), render_markdown(md, &theme, 40));
     }
 }
