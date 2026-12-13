@@ -230,9 +230,10 @@ pub enum TuiAction {
     ScrollBottom,
     ToggleThinking,
     HistorySearch,
+    CycleModel,
 }
 
-const ALL_TUI_ACTIONS: [TuiAction; 29] = [
+const ALL_TUI_ACTIONS: [TuiAction; 30] = [
     TuiAction::CursorLeft,
     TuiAction::CursorRight,
     TuiAction::CursorUp,
@@ -262,9 +263,10 @@ const ALL_TUI_ACTIONS: [TuiAction; 29] = [
     TuiAction::ScrollBottom,
     TuiAction::ToggleThinking,
     TuiAction::HistorySearch,
+    TuiAction::CycleModel,
 ];
 
-const _: () = assert!((TuiAction::HistorySearch as u32) < 64);
+const _: () = assert!((TuiAction::CycleModel as u32) < 64);
 
 impl TuiAction {
     #[inline]
@@ -386,6 +388,7 @@ impl KeybindingsInner {
         );
         set(TuiAction::ToggleThinking, vec!["ctrl+t".into()]);
         set(TuiAction::HistorySearch, vec!["ctrl+r".into()]);
+        set(TuiAction::CycleModel, vec!["alt+m".into()]);
 
         let compiled = std::array::from_fn(|idx| {
             raw[idx].iter().map(|p| CompiledKey::from_raw(p)).collect()
@@ -795,6 +798,15 @@ mod tests {
         assert_ne!(mask & TuiAction::Submit.bit(), 0);
         assert_eq!(mask & TuiAction::Undo.bit(), 0);
         assert!(kb.matches("u", TuiAction::Undo));
+    }
+
+    #[test]
+    fn cycle_model_action_binds_alt_m_and_not_ctrl_p() {
+        let kb = Keybindings::default_bindings();
+        assert!(kb.matches("alt+m", TuiAction::CycleModel));
+        assert!(kb.matches("ctrl+p", TuiAction::HistoryPrev));
+        assert!(!kb.matches("ctrl+p", TuiAction::CycleModel));
+        assert!(ALL_TUI_ACTIONS.contains(&TuiAction::CycleModel));
     }
 }
 

@@ -798,6 +798,8 @@ impl AgentSession {
     }
 
     /// Completes branching to `target_id` and optionally appends a precomputed `BranchSummary`.
+    #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) fn apply_tree_navigation(
         &mut self,
         target_id: &str,

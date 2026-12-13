@@ -651,6 +651,49 @@ pub(crate) enum AgentSignal {
 ///
 /// Returns true when the signal ends the turn, so the caller can stop routing
 /// user input into the finished turn.
+fn apply_finished_ui_cleanup(
+    session: &mut AgentSession,
+    state: &mut InteractiveState,
+    messages: &[Message],
+) {
+    if let Some(pending) = state.pending_approval.take() {
+        let _ = pending.reply_tx.send(false);
+    }
+    state.approval_first_rendered_at = None;
+    if state.selector.as_ref().map(|s| s.kind) == Some(SelectorKind::ToolApproval) {
+        state.selector = None;
+        state.bump_modal_generation();
+    }
+    state.is_busy = false;
+    state.status = None;
+    *mehh_ai::lock_recover(&session.active_cancel_slot()) = None;
+    if let Some(Message::Assistant(a)) = messages
+        .iter()
+        .rev()
+        .find(|m| matches!(m, Message::Assistant(_)))
+    {
+        if a.stop_reason.is_terminal_failure() {
+            let notice = format_assistant_stop_notice(a);
+            push_turn_error_once(state, notice);
+        }
+    }
+}
+
+async fn finish_turn_signal_async(
+    session: &mut AgentSession,
+    state: &mut InteractiveState,
+    messages: &[Message],
+) -> SignalOutcome {
+    apply_finished_ui_cleanup(session, state, messages);
+    if let Err(e) = session.finish_prompt_async(messages).await {
+        state.push_item(TranscriptItem::System(format!(
+            "Failed to persist turn: {e}"
+        )));
+    }
+    state.invalidate_context_tokens();
+    SignalOutcome::TurnEnded
+}
+
 pub(in crate::interactive) fn apply_agent_signal(
     signal: AgentSignal,
     session: &mut AgentSession,
@@ -665,20 +708,34 @@ pub(in crate::interactive) fn apply_agent_signal(
             // inside a list row where truncate_to_width would cut the command.
             let allow_color = state.theme.success.clone();
             let deny_color = state.theme.error.clone();
-            let items = vec![
+            let mut items = vec![
                 SelectItem::new("allow_once", "Allow once (y/Enter)")
                     .with_description("Approve this tool call once")
                     .with_label_color(allow_color.clone()),
-                SelectItem::new("allow_session", "Allow for session (a)")
-                    .with_description("Auto-approve this tool until session ends")
-                    .with_label_color(allow_color.clone()),
-                SelectItem::new("always_allow", "Always allow (A)")
-                    .with_description("Persist always-allow rule to ~/.mehh/agent/permissions.json")
-                    .with_label_color(allow_color),
+            ];
+            if super::input::can_auto_scope_approval(
+                &pending.tool_name,
+                &pending.args,
+                &session.cwd,
+            ) {
+                items.push(
+                    SelectItem::new("allow_session", "Allow for session (a)")
+                        .with_description("Auto-approve this tool until session ends")
+                        .with_label_color(allow_color.clone()),
+                );
+                items.push(
+                    SelectItem::new("always_allow", "Always allow (A)")
+                        .with_description(
+                            "Persist always-allow rule to ~/.mehh/agent/permissions.json",
+                        )
+                        .with_label_color(allow_color),
+                );
+            }
+            items.push(
                 SelectItem::new("deny", "Deny (n/Esc)")
                     .with_description("Block this tool call")
                     .with_label_color(deny_color),
-            ];
+            );
             state.pending_approval = Some(*pending);
             state.approval_first_rendered_at = None;
             state.selector = Some(Selector {
@@ -699,32 +756,18 @@ pub(in crate::interactive) fn apply_agent_signal(
             false
         }
         AgentSignal::Finished(messages) => {
-            if let Some(pending) = state.pending_approval.take() {
-                let _ = pending.reply_tx.send(false);
-            }
-            state.approval_first_rendered_at = None;
-            if state.selector.as_ref().map(|s| s.kind) == Some(SelectorKind::ToolApproval) {
-                state.selector = None;
-                state.bump_modal_generation();
-            }
-            state.is_busy = false;
-            state.status = None;
-            *mehh_ai::lock_recover(&session.active_cancel_slot()) = None;
-            if let Some(Message::Assistant(a)) = messages
-                .iter()
-                .rev()
-                .find(|m| matches!(m, Message::Assistant(_)))
-            {
-                if a.stop_reason.is_terminal_failure() {
-                    let notice = format_assistant_stop_notice(a);
-                    push_turn_error_once(state, notice);
-                }
-            }
+            apply_finished_ui_cleanup(session, state, &messages);
+            #[cfg(test)]
             if let Err(e) = session.finish_prompt(&messages) {
                 state.push_item(TranscriptItem::System(format!(
                     "Failed to persist turn: {e}"
                 )));
             }
+            #[cfg(not(test))]
+            debug_assert!(
+                false,
+                "AgentSignal::Finished must use finish_turn_signal_async in production"
+            );
             // finish_prompt appends the turn's messages to the session. A render
             // between MessageEnd and this point may have cached the old transcript,
             // so invalidate after the mutation, not before it.
@@ -888,6 +931,7 @@ pub(in crate::interactive) async fn handle_agent_signal_async(
                 {
                     Ok(warn) => {
                         state.invalidate_context_tokens();
+                        state.bound_items_after_compaction();
                         if let Some(w) = warn {
                             state.push_item(TranscriptItem::System(w));
                         }
@@ -1005,15 +1049,7 @@ pub(in crate::interactive) async fn handle_agent_signal_async(
                                 }
                             }
                             let trailing = messages[messages.len() - 1..].to_vec();
-                            return if apply_agent_signal(
-                                AgentSignal::Finished(trailing),
-                                session,
-                                state,
-                            ) {
-                                SignalOutcome::TurnEnded
-                            } else {
-                                SignalOutcome::Continuing
-                            };
+                            return finish_turn_signal_async(session, state, &trailing).await;
                         }
                         Err(e) => {
                             state.push_item(TranscriptItem::System(format!(
@@ -1023,11 +1059,7 @@ pub(in crate::interactive) async fn handle_agent_signal_async(
                     }
                 }
             }
-            if apply_agent_signal(AgentSignal::Finished(messages), session, state) {
-                SignalOutcome::TurnEnded
-            } else {
-                SignalOutcome::Continuing
-            }
+            finish_turn_signal_async(session, state, &messages).await
         }
         AgentSignal::OverflowCompacted(payload) => {
             let OverflowCompactedPayload {
@@ -1144,11 +1176,7 @@ pub(in crate::interactive) async fn handle_agent_signal_async(
             } else {
                 original_messages
             };
-            if apply_agent_signal(AgentSignal::Finished(finalize_messages), session, state) {
-                SignalOutcome::TurnEnded
-            } else {
-                SignalOutcome::Continuing
-            }
+            finish_turn_signal_async(session, state, &finalize_messages).await
         }
         AgentSignal::ManualCompacted(payload) => {
             let ManualCompactedPayload {
@@ -1574,13 +1602,10 @@ pub(in crate::interactive) fn preprocess_prep_signal(
                 state.fg_op_handle = None;
                 state.fg_prep_had_mcp_refresh = false;
                 if let Some(orig) = restore_editor_text.take() {
-                    if state
-                        .items
-                        .last()
-                        .is_some_and(|it| matches!(it, TranscriptItem::User(u) if Some(u.as_str()) == state.last_prompt_text.as_deref()))
-                    {
-                        state.pop_item();
-                    }
+                    let expected_user = state.last_prompt_text.clone();
+                    let _ = state.pop_last_matching_item(|it| {
+                        matches!(it, TranscriptItem::User(u) if Some(u.as_str()) == expected_user.as_deref())
+                    });
                     state.pending_restore_editor_text = Some(orig);
                 }
             }

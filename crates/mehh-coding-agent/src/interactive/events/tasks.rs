@@ -322,6 +322,8 @@ pub(in crate::interactive) fn start_turn_preparation(
         .filter(|w| !w.is_same_provider)
         .map(|w| (w.model.provider.clone(), w.model.api.clone()));
     let proactive_prep = session.prepare_proactive_compaction();
+    let moim_cache = session.moim_file_cache();
+    let moim_trusted = session.trusted;
     let tx = agent_tx.clone();
     let tx_panic = agent_tx.clone();
 
@@ -379,6 +381,24 @@ pub(in crate::interactive) fn start_turn_preparation(
                     return;
                 }
             };
+
+            if moim_trusted {
+                let cwd_for_moim = cwd.clone();
+                let cache_for_moim = Arc::clone(&moim_cache);
+                let warm_fut = tokio::task::spawn_blocking(move || {
+                    let _ = mehh_ai::lock_recover(&cache_for_moim).read_cached(&cwd_for_moim);
+                });
+                tokio::select! {
+                    _ = cancel.cancelled() => {
+                        let _ = tx.send(AgentSignal::PrepAborted {
+                            op_generation,
+                            had_mcp_refresh,
+                        });
+                        return;
+                    }
+                    _ = warm_fut => {}
+                }
+            }
 
             let key_res = tokio::select! {
                 _ = cancel.cancelled() => {
@@ -1394,7 +1414,13 @@ pub(in crate::interactive) async fn cycle_active_setting_and_refresh(
         Err(e) => (format!("Failed: {e}"), true),
     };
     let snapshot = effective_settings_snapshot(session).await;
-    refresh_settings_selector_with_status(state, &snapshot, Some(id), Some(status));
+    refresh_settings_selector_with_status(
+        state,
+        &snapshot,
+        Some(id),
+        Some(status),
+        session.trusted && !session.no_approve(),
+    );
 }
 
 /// Spawns background live model discovery for one provider and delivers [`AgentSignal::ModelsDiscovered`].

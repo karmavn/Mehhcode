@@ -1304,6 +1304,10 @@ impl AgentSession {
         self.undo_store.clone()
     }
 
+    pub(crate) fn moim_file_cache(&self) -> Arc<Mutex<crate::todo::MoimFileCache>> {
+        Arc::clone(&self.moim_file_cache)
+    }
+
     /// Reverts the last recorded edit transaction using the session's shared undo store.
     pub async fn undo_last_edit(
         &self,

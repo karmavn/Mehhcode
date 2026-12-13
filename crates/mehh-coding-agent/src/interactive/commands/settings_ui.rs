@@ -105,11 +105,23 @@ pub(in crate::interactive) fn permission_rule_status_message(
     persist_rule: bool,
     tool_name: &str,
     save_result: Option<&anyhow::Result<()>>,
+    rule: Option<&crate::permissions::PermissionRule>,
 ) -> String {
     let scope = if persist_rule { "Rule" } else { "Session rule" };
     match save_result {
         Some(Err(e)) => format!("Could not save rule: {e}"),
-        Some(Ok(())) | None => format!("{scope} added: always allow tool '{tool_name}'"),
+        Some(Ok(())) | None => {
+            let detail = rule.and_then(|r| {
+                r.arg_prefix
+                    .as_deref()
+                    .map(|p| format!(" (arg_prefix: '{p}')"))
+                    .or_else(|| r.path_glob.as_deref().map(|g| format!(" (path: '{g}')")))
+            });
+            format!(
+                "{scope} added: allow '{tool_name}'{}",
+                detail.unwrap_or_default()
+            )
+        }
     }
 }
 
@@ -253,7 +265,9 @@ pub(super) fn available_themes_cached(state: &mut InteractiveState, current: &st
 }
 
 pub(in crate::interactive) fn set_session_thinking_level(session: &mut AgentSession, level: ThinkingLevel) {
+    let prev = session.effective_thinking_level();
     session.set_thinking_level_explicit(level);
+    session.record_thinking_level_change(prev);
 }
 
 pub(super) fn thinking_levels_for_model(model: &mehh_ai::Model, current: ThinkingLevel) -> Vec<ThinkingLevel> {
@@ -462,13 +476,19 @@ pub(in crate::interactive) fn settings_selector_items(settings: &Settings) -> Ve
 pub(in crate::interactive) fn build_settings_list_with_themes(
     settings: &Settings,
     cached_themes: Option<&[String]>,
+    allow_auto_mode: bool,
 ) -> SettingsList {
     let current_mode = settings.permission_mode.unwrap_or_default();
-    let mode_values: Vec<String> = PERMISSION_MODES
+    let visible_modes: Vec<crate::tool_inspection::PermissionMode> = PERMISSION_MODES
+        .iter()
+        .copied()
+        .filter(|&m| allow_auto_mode || m != crate::tool_inspection::PermissionMode::Auto)
+        .collect();
+    let mode_values: Vec<String> = visible_modes
         .iter()
         .map(|&m| permission_mode_label(m).to_string())
         .collect();
-    let mode_descs: Vec<(String, String)> = PERMISSION_MODES
+    let mode_descs: Vec<(String, String)> = visible_modes
         .iter()
         .map(|&m| {
             (
@@ -733,8 +753,9 @@ pub(in crate::interactive) fn build_settings_list_with_themes(
 
 /// Builds the two-column settings list component for the settings screen.
 #[cfg(test)]
+#[cfg(test)]
 pub(in crate::interactive) fn build_settings_list(settings: &Settings) -> SettingsList {
-    build_settings_list_with_themes(settings, None)
+    build_settings_list_with_themes(settings, None, true)
 }
 
 /// Returns the setting ID currently focused in `SelectorKind::Settings`.
@@ -772,6 +793,7 @@ pub(in crate::interactive) fn refresh_settings_selector_with_status(
     settings: &Settings,
     focus_id: Option<&str>,
     status: Option<(String, bool)>,
+    allow_auto_mode: bool,
 ) {
     let prev = state
         .selector
@@ -794,7 +816,7 @@ pub(in crate::interactive) fn refresh_settings_selector_with_status(
     let themes = available_themes_cached(state, &current_theme);
     if let Some(sel) = state.selector.as_mut() {
         let filter = sel.list.filter.clone();
-        let mut detail = build_settings_list_with_themes(settings, Some(&themes));
+        let mut detail = build_settings_list_with_themes(settings, Some(&themes), allow_auto_mode);
         sel.list.set_items(settings_selector_items_from_list(&detail));
         sel.list.set_filter(&filter);
         detail.set_filter(&filter);
@@ -820,7 +842,7 @@ pub(in crate::interactive) fn refresh_settings_selector_with_status(
 /// `SelectList::set_items` resets selection to zero, so restore it explicitly.
 #[cfg(test)]
 pub(in crate::interactive) fn refresh_settings_selector(state: &mut InteractiveState, settings: &Settings) {
-    refresh_settings_selector_with_status(state, settings, None, None);
+    refresh_settings_selector_with_status(state, settings, None, None, true);
 }
 
 /// Feed a typed character or Backspace into a picker's fuzzy filter.
@@ -1273,8 +1295,10 @@ pub(in crate::interactive) fn cycle_session_thinking(session: &mut AgentSession,
         .iter()
         .position(|&lvl| lvl == current)
         .unwrap_or(0);
+    let prev = session.effective_thinking_level();
     let next = profile.levels[(idx + 1) % profile.levels.len()];
     session.set_thinking_level_explicit(next);
+    session.record_thinking_level_change(prev);
     let label = thinking_level_label(next);
     let msg = if next == ThinkingLevel::Off {
         "Thinking disabled for this session.".to_string()

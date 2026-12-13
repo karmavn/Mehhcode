@@ -1,7 +1,7 @@
 use super::*;
 use super::tasks::{cycle_active_setting_and_refresh, spawn_oauth_login, trigger_model_refresh};
 
-fn build_scoped_approval_rule(
+pub(in crate::interactive) fn build_scoped_approval_rule(
     tool_name: &str,
     args: &serde_json::Map<String, serde_json::Value>,
     cwd: &std::path::Path,
@@ -115,6 +115,14 @@ fn build_scoped_approval_rule(
     ))
 }
 
+pub(in crate::interactive) fn can_auto_scope_approval(
+    tool_name: &str,
+    args: &serde_json::Map<String, serde_json::Value>,
+    cwd: &std::path::Path,
+) -> bool {
+    build_scoped_approval_rule(tool_name, args, cwd, false).is_ok()
+}
+
 pub(super) async fn apply_tool_approval_decision(
     decision: ToolApprovalDecision,
     session: &mut AgentSession,
@@ -140,11 +148,11 @@ pub(super) async fn apply_tool_approval_decision(
                 }
                 Ok(rule) => {
                     let save_result = if decision.persist_rule {
-                        session.inspection_manager.add_permission_rule(rule).await
+                        session.inspection_manager.add_permission_rule(rule.clone()).await
                     } else {
                         session
                             .inspection_manager
-                            .try_add_session_permission_rule(rule)
+                            .try_add_session_permission_rule(rule.clone())
                             .await
                     };
                     state.push_item(TranscriptItem::System(
@@ -152,6 +160,7 @@ pub(super) async fn apply_tool_approval_decision(
                             decision.persist_rule,
                             &pending.tool_name,
                             Some(&save_result),
+                            Some(&rule),
                         ),
                     ));
                 }

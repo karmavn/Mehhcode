@@ -664,6 +664,8 @@ pub(in crate::interactive) async fn apply_interactive_resolved_model(
         None
     };
 
+    let prev_provider = session.model.provider.clone();
+    let prev_model_id = session.model.id.clone();
     let provider_changed = !session.model.provider.eq_ignore_ascii_case(&m.provider);
     let prov = AgentSession::default_provider_for_model(&m);
     session.set_model(m.clone(), prov);
@@ -673,6 +675,7 @@ pub(in crate::interactive) async fn apply_interactive_resolved_model(
         }
     }
     session.sync_thinking_for_model(true);
+    session.record_model_change(&prev_provider, &prev_model_id);
     refresh_connected_state(session, state);
 
     if !m.provider.eq_ignore_ascii_case("faux") {

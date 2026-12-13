@@ -6,9 +6,12 @@ use super::settings_ui::{
 
 pub(super) fn mode_autocomplete_items(session: Option<&AgentSession>) -> Vec<SelectItem> {
     let current = session.map(effective_permission_mode);
+    let allow_auto = session.is_none_or(|s| s.trusted && !s.no_approve());
     PERMISSION_MODES
         .iter()
-        .map(|&mode| {
+        .copied()
+        .filter(|&mode| allow_auto || mode != crate::tool_inspection::PermissionMode::Auto)
+        .map(|mode| {
             let key = permission_mode_label(mode);
             let desc = if current == Some(mode) {
                 format!("{} (current)", permission_mode_description(mode))

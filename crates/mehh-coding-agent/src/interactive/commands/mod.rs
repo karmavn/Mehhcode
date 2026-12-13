@@ -29,10 +29,13 @@ pub(super) use settings_ui::{
 };
 #[cfg(test)]
 pub(super) use settings_ui::{
-    apply_setting_cycle, build_settings_list, refresh_settings_selector, settings_selector_items,
+    apply_setting_cycle, build_settings_list, build_settings_list_with_themes,
+    refresh_settings_selector, settings_selector_items,
 };
+#[cfg(not(test))]
+use settings_ui::build_settings_list_with_themes;
 use settings_ui::{
-    available_themes_cached, available_themes_with_current, build_settings_list_with_themes,
+    available_themes_cached, available_themes_with_current,
     select_list_preselected, theme_description, thinking_levels_for_model,
 };
 
@@ -524,6 +527,7 @@ pub fn format_hotkeys(keybindings: &Keybindings) -> String {
         (TuiAction::ScrollDown, "Scroll down"),
         (TuiAction::ScrollBottom, "Jump to bottom"),
         (TuiAction::ToggleThinking, "Toggle thinking expansion"),
+        (TuiAction::CycleModel, "Cycle scoped models"),
         (TuiAction::HistoryPrev, "Previous history item"),
         (TuiAction::HistoryNext, "Next history item"),
         (TuiAction::HistorySearch, "Reverse search history"),
@@ -623,6 +627,7 @@ Keybindings:
   Ctrl+W         Delete word backward (Ctrl+K kill end, Ctrl+U kill start, Ctrl+Y yank)
   Ctrl+Z         Undo last edit
   Ctrl+T         Expand / collapse thinking block
+  Alt+M          Cycle through scoped models (--models)
   Ctrl+C         Interrupt the turn, clear the input, or exit on an empty prompt
   Esc            Interrupt the turn, clear the input, or close active picker
   Up / Down      Navigate history (Alt+P / Alt+N), Ctrl+R search, picker, or autocomplete";
@@ -1036,12 +1041,14 @@ Keybindings:
                 return SlashCommandOutcome::Handled;
             }
             let snapshot = effective_settings_snapshot(session).await;
+            let allow_auto_mode = session.trusted && !session.no_approve();
             let theme_name = snapshot.theme.as_deref().unwrap_or("dark").to_string();
             let themes = available_themes_cached(state, &theme_name);
             if let Some(first) = arg {
                 let value_part = rest.trim();
                 if value_part.is_empty() {
-                    let mut sl = build_settings_list_with_themes(&snapshot, Some(&themes));
+                    let mut sl =
+                        build_settings_list_with_themes(&snapshot, Some(&themes), allow_auto_mode);
                     let mut list = SelectList::new(settings_selector_items_from_list(&sl), 8);
                     list.set_filter(first);
                     sl.set_filter(first);
@@ -1079,7 +1086,8 @@ Keybindings:
                     }
                 }
             } else {
-                let sl = build_settings_list_with_themes(&snapshot, Some(&themes));
+                let sl =
+                    build_settings_list_with_themes(&snapshot, Some(&themes), allow_auto_mode);
                 let items = settings_selector_items_from_list(&sl);
                 state.open_modal(Selector {
                     kind: SelectorKind::Settings,
@@ -1387,7 +1395,77 @@ Keybindings:
             SlashCommandOutcome::Handled
         }
         "/sessions" | "/resume" => {
-            open_session_switcher(session, state);
+            if let Some(spec) = full_arg {
+                let trimmed = spec.trim();
+                let active_dir = session
+                    .session()
+                    .file_path()
+                    .and_then(Path::parent)
+                    .map(Path::to_path_buf);
+                let mut candidates = active_dir
+                    .as_deref()
+                    .and_then(|d| crate::session::list_sessions_in_dir(d).ok())
+                    .unwrap_or_default();
+                if candidates.is_empty() {
+                    candidates = crate::session::list_sessions(&session.cwd).unwrap_or_default();
+                } else if let Ok(cwd_list) = crate::session::list_sessions(&session.cwd) {
+                    for s in cwd_list {
+                        if !candidates.iter().any(|c| c.path == s.path) {
+                            candidates.push(s);
+                        }
+                    }
+                }
+                let lower = trimmed.to_ascii_lowercase();
+                let exact = candidates
+                    .iter()
+                    .find(|s| s.id.to_ascii_lowercase() == lower);
+                let target_path = if let Some(found) = exact {
+                    Ok(found.path.clone())
+                } else {
+                    let prefixed: Vec<_> = candidates
+                        .iter()
+                        .filter(|s| s.id.to_ascii_lowercase().starts_with(&lower))
+                        .collect();
+                    match prefixed.len() {
+                        1 => Ok(prefixed[0].path.clone()),
+                        0 => Ok(PathBuf::from(trimmed)),
+                        n => Err(format!(
+                            "Session id '{trimmed}' is ambiguous ({n} sessions match)"
+                        )),
+                    }
+                };
+                match target_path {
+                    Err(msg) => {
+                        state.push_item(TranscriptItem::System(msg));
+                    }
+                    Ok(path) => {
+                        match SessionManager::open_session_checked(
+                            &path,
+                            &session.cwd,
+                            active_dir.as_deref(),
+                            &session.path_policy(),
+                            session.trusted,
+                        ) {
+                            Ok(new_session) => {
+                                let id = new_session.session_id().to_string();
+                                session.session = new_session;
+                                finish_interactive_session_switch(session, state).await;
+                                super::state::sync_state_from_session(state, session);
+                                state.push_item(TranscriptItem::System(format!(
+                                    "Resumed session {id}"
+                                )));
+                            }
+                            Err(e) => {
+                                state.push_item(TranscriptItem::System(format!(
+                                    "Failed to resume session: {e}"
+                                )));
+                            }
+                        }
+                    }
+                }
+            } else {
+                open_session_switcher(session, state);
+            }
             SlashCommandOutcome::Handled
         }
         "/login" => {
@@ -1821,44 +1899,25 @@ Keybindings:
         "/import" => {
             match full_arg {
                 Some(file_path_str) => {
-                    let raw = PathBuf::from(file_path_str.trim());
-                    let path = if raw.is_relative() {
-                        session.cwd.join(raw)
-                    } else {
-                        raw
-                    };
+                    let active_dir = session
+                        .session()
+                        .file_path()
+                        .and_then(Path::parent)
+                        .map(Path::to_path_buf);
                     let read_policy = session.path_policy();
-                    if let Err(e) = read_policy.validate(&path) {
-                        state.push_item(TranscriptItem::System(format!(
-                            "Failed to import session: {e}"
-                        )));
-                        return SlashCommandOutcome::Handled;
-                    }
-                    let norm_in = mehh_tools::core::context::normalize_path_for_comparison(
-                        &mehh_tools::core::context::canonicalize_lossy(&path),
-                    );
-                    if (!session.trusted
-                        || matches!(
-                            read_policy,
-                            mehh_tools::core::context::PathPolicy::WorkspaceOnly(_)
-                        ))
-                        && crate::tool_inspection::is_protected_resolved_path(
-                            &norm_in.to_string_lossy(),
-                        )
-                    {
-                        state.push_item(TranscriptItem::System(
-                            "Failed to import session: source path points to a protected file"
-                                .to_string(),
-                        ));
-                        return SlashCommandOutcome::Handled;
-                    }
-                    match SessionManager::open_existing_file(&path, &session.cwd) {
+                    match SessionManager::open_session_checked(
+                        Path::new(file_path_str.trim()),
+                        &session.cwd,
+                        active_dir.as_deref(),
+                        &read_policy,
+                        session.trusted,
+                    ) {
                         Ok(new_session) => {
                             let id = new_session.session_id().to_string();
                             let display_path = new_session
                                 .file_path()
                                 .map(|p| p.display().to_string())
-                                .unwrap_or_else(|| path.display().to_string());
+                                .unwrap_or_else(|| file_path_str.trim().to_string());
                             session.session = new_session;
                             finish_interactive_session_switch(session, state).await;
                             super::state::sync_state_from_session(state, session);

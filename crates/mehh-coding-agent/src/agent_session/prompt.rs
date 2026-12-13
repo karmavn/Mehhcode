@@ -783,7 +783,8 @@ impl AgentSession {
         self.prepare_prompt_content(UserContent::Text(text.to_string()))
     }
 
-    /// Appends new messages from an agent turn to the session manager.
+    /// Appends new messages from an agent turn to the session manager (test-only sync helper).
+    #[cfg(test)]
     pub fn finish_prompt(&mut self, new_messages: &[Message]) -> Result<()> {
         *mehh_ai::lock_recover(&self.active_cancel) = None;
         self.session

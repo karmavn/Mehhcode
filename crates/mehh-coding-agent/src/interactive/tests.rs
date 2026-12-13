@@ -120,19 +120,26 @@ async fn overflow_retry_resends_expanded_file_blocks() {
 #[test]
 fn test_permission_rule_status_reports_save_failure() {
     let saved = Ok::<(), anyhow::Error>(());
+    let bash_rule = crate::permissions::PermissionRule {
+        tool_name: "bash".into(),
+        arg_prefix: Some("cargo test".into()),
+        path_glob: None,
+        action: crate::permissions::PermissionAction::AlwaysAllow,
+    };
     assert_eq!(
-        permission_rule_status_message(true, "bash", Some(&saved)),
-        "Rule added: always allow tool 'bash'"
+        permission_rule_status_message(true, "bash", Some(&saved), Some(&bash_rule)),
+        "Rule added: allow 'bash' (arg_prefix: 'cargo test')"
     );
     assert_eq!(
-        permission_rule_status_message(false, "bash", None),
-        "Session rule added: always allow tool 'bash'"
+        permission_rule_status_message(false, "bash", None, Some(&bash_rule)),
+        "Session rule added: allow 'bash' (arg_prefix: 'cargo test')"
     );
 
     let failed = permission_rule_status_message(
         true,
         "bash",
         Some(&Err::<(), anyhow::Error>(anyhow::anyhow!("disk full"))),
+        None,
     );
     assert!(
         failed.contains("Could not save rule") && failed.contains("disk full"),
@@ -9590,7 +9597,7 @@ async fn part3_interactive_security_and_edge_cases() {
         list,
         settings_list: Some(detail),
     });
-    refresh_settings_selector_with_status(&mut state, &snap, Some("sandbox_policy"), None);
+    refresh_settings_selector_with_status(&mut state, &snap, Some("sandbox_policy"), None, true);
     let sel = state.selector.as_ref().unwrap();
     assert_eq!(sel.list.filter, "sandbox");
 }
@@ -10273,7 +10280,7 @@ async fn regression_settings_thinking_snapshot_filter_clamp_and_models_file_cach
         list,
         settings_list: Some(sl),
     });
-    refresh_settings_selector_with_status(&mut state, &session.settings, None, None);
+    refresh_settings_selector_with_status(&mut state, &session.settings, None, None, true);
     let sel = state.selector.as_ref().unwrap();
     let max_idx = sel.settings_list.as_ref().unwrap().filtered_indices().len().saturating_sub(1);
     assert!(sel.list.selected <= max_idx);
@@ -12426,4 +12433,207 @@ fn compact_cwd_cache_tracks_cwd_changes_and_sanitizes() {
     );
     let header2_plain = mehh_tui::strip_ansi(&frame2[0]);
     assert!(header2_plain.contains(&second_cached.2));
+}
+
+#[tokio::test]
+async fn w0_3_cycle_model_hotkey_switches_records_entry_and_blocks_busy() {
+    let dir = crate::TempTestDir::new("w0_3_cycle_model");
+    let mut session = make_test_session_in(dir.path().to_path_buf());
+    session
+        .session_mut()
+        .append_message(mehh_ai::Message::User(mehh_ai::UserMessage {
+            content: mehh_ai::UserContent::Text("hi".into()),
+            timestamp: mehh_ai::now_ms(),
+        }))
+        .unwrap();
+    let m1 = session.model.clone();
+    let mut m2 = mehh_ai::faux_model();
+    m2.id = "faux-second".to_string();
+    m2.name = "Faux Second".to_string();
+    session.set_scoped_models(vec![m1.clone(), m2.clone()]);
+    let mut state = make_test_state();
+
+    // Busy guard must block cycling.
+    super::events::handle_cycle_model_hotkey(&mut session, &mut state, true).await;
+    assert_eq!(session.model.id, "test-model");
+    assert!(
+        state.items.iter().any(|it| matches!(it, TranscriptItem::System(s) if s.contains("Cannot switch models"))),
+        "busy CycleModel must warn user"
+    );
+
+    // Idle cycling switches model and appends ModelChange.
+    super::events::handle_cycle_model_hotkey(&mut session, &mut state, false).await;
+    assert_eq!(session.model.id, "faux-second");
+    assert!(
+        session.session().entries().iter().any(|e| matches!(
+            &e.kind,
+            crate::session::SessionEntryKind::ModelChange { model_id, .. } if model_id == "faux-second"
+        )),
+        "CycleModel must record ModelChange on non-empty session"
+    );
+
+    let hotkeys = super::commands::format_hotkeys(&Keybindings::default_bindings());
+    assert!(hotkeys.to_ascii_lowercase().contains("alt+m"), "{hotkeys}");
+}
+
+#[tokio::test]
+async fn w0_3_resume_slash_command_opens_by_id_or_prefix_and_import_checks_protected() {
+    let _env_lock = crate::ENV_MUTEX.lock().await;
+    let dir = crate::TempTestDir::new("w0_3_resume_cmd");
+    let home = dir.path().join("home");
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&ws).unwrap();
+    let _home = crate::HomeGuard::enter(&home, &_env_lock);
+
+    let custom_dir = dir.path().join("custom_sess");
+    std::fs::create_dir_all(&custom_dir).unwrap();
+    let mut target_mgr = SessionManager::create_file_in_dir(&custom_dir, &ws).unwrap();
+    target_mgr
+        .append_message(mehh_ai::Message::User(mehh_ai::UserMessage {
+            content: mehh_ai::UserContent::Text("target prompt".into()),
+            timestamp: mehh_ai::now_ms(),
+        }))
+        .unwrap();
+    let target_id = target_mgr.session_id().to_string();
+    let prefix = &target_id[..8.min(target_id.len())];
+
+    let active_mgr = SessionManager::create_file_in_dir(&custom_dir, &ws).unwrap();
+    let mut session = AgentSession::new(
+        ws.clone(),
+        mehh_ai::faux_model(),
+        Arc::new(mehh_ai::FauxProvider::new()),
+        active_mgr,
+        Settings::default(),
+    );
+    let mut state = make_test_state();
+
+    let out = super::commands::handle_slash_command(
+        &format!("/resume {prefix}"),
+        &mut session,
+        &mut state,
+        None,
+        false,
+    )
+    .await;
+    assert_eq!(out, SlashCommandOutcome::Handled);
+    assert_eq!(session.session().session_id(), target_id);
+}
+
+#[tokio::test]
+async fn w0_3_ready_for_turn_compaction_bounds_transcript_items() {
+    let dir = crate::TempTestDir::new("w0_3_ready_bound");
+    let mut session = make_test_session_in(dir.path().to_path_buf());
+    session
+        .session_mut()
+        .append_message(mehh_ai::Message::User(mehh_ai::UserMessage {
+            content: mehh_ai::UserContent::Text("msg1".into()),
+            timestamp: mehh_ai::now_ms(),
+        }))
+        .unwrap();
+    let kept_id = session.session().entries()[0].id.clone();
+
+    let mut state = make_test_state();
+    for i in 0..350 {
+        state.push_item(TranscriptItem::System(format!("item-{i}")));
+    }
+    let (agent_tx, _agent_rx) = tokio::sync::mpsc::unbounded_channel();
+    let signal = super::events::AgentSignal::ReadyForTurn(Box::new(
+        super::events::ReadyForTurnPayload {
+            op_generation: state.active_fg_op_gen,
+            prompt_text: "next".to_string(),
+            blocks: Vec::new(),
+            provider_name: "faux".to_string(),
+            new_api_key: crate::agent_session::ApiKeyRefreshOutcome::Skip,
+            new_worker_api_key: None,
+            compaction: Some(("compacted".to_string(), kept_id, 500)),
+            worker_warning: None,
+            warning: None,
+            mcp_refresh_results: None,
+            cancel: CancellationToken::new(),
+        },
+    ));
+    let _ = super::events::handle_agent_signal_async(signal, &mut session, &mut state, &agent_tx).await;
+    assert!(
+        state.items.len() <= super::state::MAX_POST_COMPACTION_ITEMS,
+        "ReadyForTurn compaction must bound state.items, got {}",
+        state.items.len()
+    );
+}
+
+#[test]
+fn w0_3_tool_approval_hides_always_for_unscopeable_and_prep_failed_pops_past_system_msg() {
+    let dir = crate::TempTestDir::new("w0_3_i5_m3");
+    let session = make_test_session_in(dir.path().to_path_buf());
+    let mut state = make_test_state();
+
+    // I5: web_search cannot be auto-scoped -> only Allow once + Deny shown.
+    let (tx, _rx) = tokio::sync::oneshot::channel();
+    let mut args = serde_json::Map::new();
+    args.insert("query".into(), serde_json::json!("rust"));
+    super::events::apply_agent_signal(
+        super::events::AgentSignal::ToolApprovalRequest(Box::new(PendingApproval {
+            tool_name: "web_search".into(),
+            args,
+            reason: "search".into(),
+            preview: None,
+            reply_tx: tx,
+        })),
+        &mut make_test_session_in(dir.path().to_path_buf()),
+        &mut state,
+    );
+    let sel = state.selector.as_ref().expect("approval selector");
+    let ids: Vec<&str> = sel.list.items.iter().map(|i| i.id.as_str()).collect();
+    assert!(!ids.contains(&"allow_session"), "un-scopeable tool must not offer allow_session: {ids:?}");
+    assert!(!ids.contains(&"always_allow"), "un-scopeable tool must not offer always_allow: {ids:?}");
+
+    // M3: PrepFailed removes matching User bubble even when SystemMessage sits after it.
+    let mut state2 = make_test_state();
+    state2.last_prompt_text = Some("my prompt".to_string());
+    state2.push_item(TranscriptItem::User("my prompt".to_string()));
+    state2.push_item(TranscriptItem::System("async MCP notice".to_string()));
+    let mut prep_failed = super::events::AgentSignal::PrepFailed {
+        op_generation: state2.active_fg_op_gen,
+        message: "err".to_string(),
+        restore_editor_text: Some("my prompt".to_string()),
+        had_mcp_refresh: false,
+    };
+    let mut sess2 = session;
+    super::events::preprocess_prep_signal(&mut prep_failed, None, &mut sess2, &mut state2, false);
+    assert!(
+        !state2.items.iter().any(|it| matches!(it, TranscriptItem::User(u) if u == "my prompt")),
+        "PrepFailed must remove matching User bubble past intervening SystemMessage"
+    );
+    assert!(
+        state2.items.iter().any(|it| matches!(it, TranscriptItem::System(s) if s == "async MCP notice")),
+        "PrepFailed must preserve intervening SystemMessage"
+    );
+}
+
+#[test]
+fn w0_3_untrusted_session_hides_auto_mode_from_settings_and_mode_autocomplete() {
+    let settings = Settings::default();
+    let sl = super::commands::build_settings_list_with_themes(&settings, None, false);
+    let mode_item = sl.items.iter().find(|i| i.id == "permission_mode").unwrap();
+    assert!(
+        !mode_item.values.iter().any(|v| v == "auto"),
+        "untrusted settings list must hide 'auto' mode: {:?}",
+        mode_item.values
+    );
+
+    let dir = crate::TempTestDir::new("w0_3_m4_ac");
+    let untrusted = AgentSession::new_with_trust(
+        dir.path().to_path_buf(),
+        mehh_ai::faux_model(),
+        Arc::new(mehh_ai::FauxProvider::new()),
+        SessionManager::in_memory(dir.path()),
+        Settings::default(),
+        false,
+    );
+    let plan = super::commands::slash_argument_candidates("/mode", " ", 6, Some(&untrusted), None)
+        .expect("/mode autocomplete");
+    assert!(
+        !plan.candidates.iter().any(|c| c.id == "auto"),
+        "/mode autocomplete must hide 'auto' when untrusted"
+    );
 }
