@@ -1704,3 +1704,209 @@ async fn branch_from_async_persists_lazy_and_hot_paths_and_leaves_leaf_unchanged
     assert_eq!(hot.leaf_id(), Some(m1.as_str()));
     assert!(hot.needs_leading_newline);
 }
+
+#[test]
+fn shared_projection_helpers_match_compaction_and_branch_edits() {
+    use std::collections::HashSet;
+
+    let mut sm = SessionManager::in_memory(std::env::temp_dir());
+    let _u0 = sm
+        .append_message(Message::User(UserMessage {
+            content: UserContent::Text("pre-compaction dropped".to_string()),
+            timestamp: 1,
+        }))
+        .unwrap();
+    let u1 = sm
+        .append_message(Message::User(UserMessage {
+            content: UserContent::Text("kept user original".to_string()),
+            timestamp: 2,
+        }))
+        .unwrap();
+
+    let mut a1_ast = mehh_ai::faux_tool_call_message(vec![
+        mehh_ai::faux_tool_call("tc_keep", "read", serde_json::json!({ "path": "a.rs" })),
+        mehh_ai::faux_tool_call("tc_drop_result", "read", serde_json::json!({ "path": "b.rs" })),
+    ]);
+    a1_ast.timestamp = 3;
+    let _a1 = sm.append_message(Message::Assistant(a1_ast)).unwrap();
+
+    let mk_tool_result = |call_id: &str, text: &str, ts: i64| {
+        Message::ToolResult(mehh_ai::ToolResultMessage {
+            tool_call_id: call_id.to_string(),
+            tool_name: "read".to_string(),
+            content: vec![mehh_ai::ToolResultContentBlock::Text(mehh_ai::TextContent {
+                text: text.to_string(),
+                text_signature: None,
+            })],
+            details: None,
+            is_error: false,
+            timestamp: ts,
+            duration_ms: None,
+            usage: None,
+        })
+    };
+
+    let _tr_keep = sm
+        .append_message(mk_tool_result("tc_keep", "kept result", 4))
+        .unwrap();
+    let tr_drop = sm
+        .append_message(mk_tool_result("tc_drop_result", "dropped result", 5))
+        .unwrap();
+
+    let mut a2_ast = mehh_ai::faux_tool_call_message(vec![mehh_ai::faux_tool_call(
+        "tc_orphan_only",
+        "read",
+        serde_json::json!({ "path": "c.rs" }),
+    )]);
+    a2_ast.content.retain(|b| {
+        matches!(b, mehh_ai::AssistantContentBlock::ToolCall(_))
+    });
+    a2_ast.timestamp = 6;
+    let _a2 = sm.append_message(Message::Assistant(a2_ast)).unwrap();
+    let tr_orphan_only = sm
+        .append_message(mk_tool_result("tc_orphan_only", "orphan only result", 7))
+        .unwrap();
+
+    let _c1 = sm
+        .append_entry(SessionEntryKind::Compaction {
+            summary: "checkpoint summary".to_string(),
+            first_kept_entry_id: u1.clone(),
+            tokens_before: 400,
+        })
+        .unwrap();
+
+    let mut a_removed_ast = mehh_ai::faux_tool_call_message(vec![mehh_ai::faux_tool_call(
+        "tc_removed_ast",
+        "read",
+        serde_json::json!({ "path": "d.rs" }),
+    )]);
+    a_removed_ast.timestamp = 8;
+    let a_removed = sm
+        .append_message(Message::Assistant(a_removed_ast))
+        .unwrap();
+    let _tr_orphaned_by_ast = sm
+        .append_message(mk_tool_result("tc_removed_ast", "result orphaned by ast", 9))
+        .unwrap();
+
+    let _cm1 = sm
+        .append_custom_message(
+            "notice",
+            UserContent::Text("custom notice".to_string()),
+            Some(true),
+            None,
+        )
+        .unwrap();
+    let _bs1 = sm
+        .append_entry(SessionEntryKind::BranchSummary {
+            from_id: "old_leaf".to_string(),
+            summary: "branch notes".to_string(),
+        })
+        .unwrap();
+
+    // Context edits: overwrite u1 twice (latest must win), hide tr_drop, tr_orphan_only, and a_removed.
+    sm.append_context_edit(
+        &u1,
+        Some(ContextEditReplacement {
+            content: ContextEditableContent::Text("stale replacement".to_string()),
+        }),
+    )
+    .unwrap();
+    sm.append_context_edit(
+        &u1,
+        Some(ContextEditReplacement {
+            content: ContextEditableContent::Text("kept user replaced".to_string()),
+        }),
+    )
+    .unwrap();
+    sm.append_context_edit(&tr_drop, None).unwrap();
+    sm.append_context_edit(&tr_orphan_only, None).unwrap();
+    sm.append_context_edit(&a_removed, None).unwrap();
+
+    let owned_entries: Vec<SessionEntry> = sm.entries().to_vec();
+    let ref_entries: Vec<&SessionEntry> = sm.active_path_entries();
+
+    let edits_owned = super::collect_context_edits(&owned_entries);
+    let edits_refs = super::collect_context_edits(&ref_entries);
+    assert_eq!(edits_owned.len(), edits_refs.len());
+    assert_eq!(
+        edits_owned.get(u1.as_str()).and_then(|r| r.as_ref()).map(|r| r.content.to_text()),
+        Some("kept user replaced".to_string())
+    );
+    assert_eq!(edits_owned.get(tr_drop.as_str()).copied(), Some(&None));
+
+    let win_owned = super::find_compaction_window(&owned_entries).expect("compaction window");
+    let win_refs = super::find_compaction_window(&ref_entries).expect("compaction window refs");
+    assert_eq!(win_owned, win_refs);
+    let (comp_pos, summary, first_kept_pos) = win_refs;
+    assert_eq!(summary, "checkpoint summary");
+    assert_eq!(ref_entries[first_kept_pos].id, u1);
+    assert!(comp_pos > first_kept_pos);
+
+    let mut removed_result_ids = HashSet::new();
+    let mut projected = Vec::new();
+    projected.push(Message::System(mehh_ai::SystemMessage {
+        content: summary.to_string(),
+        timestamp: parse_iso8601_or_now(&ref_entries[comp_pos].timestamp),
+    }));
+    for &entry in ref_entries[first_kept_pos..comp_pos]
+        .iter()
+        .chain(ref_entries[comp_pos + 1..].iter())
+    {
+        if let Some(msg) = super::project_entry_with_edits(entry, &edits_refs, &mut removed_result_ids) {
+            projected.push(msg);
+        }
+    }
+    super::clean_orphaned_tool_pairs(&mut projected, &removed_result_ids);
+
+    assert_eq!(projected, sm.build_context_messages());
+
+    // Verify expected surviving messages:
+    // 0: System("checkpoint summary")
+    // 1: User("kept user replaced")
+    // 2: Assistant with only tc_keep (tc_drop_result cleaned)
+    // 3: ToolResult(tc_keep)
+    // 4: User("custom notice")
+    // 5: User(<summary>\nbranch notes\n</summary>)
+    assert_eq!(projected.len(), 6);
+    assert!(matches!(&projected[0], Message::System(s) if s.content == "checkpoint summary"));
+    assert!(matches!(&projected[1], Message::User(u) if u.content.text() == "kept user replaced"));
+    match &projected[2] {
+        Message::Assistant(a) => {
+            let call_ids: Vec<&str> = a
+                .content
+                .iter()
+                .filter_map(|b| match b {
+                    mehh_ai::AssistantContentBlock::ToolCall(tc) => Some(tc.id.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(call_ids, vec!["tc_keep"]);
+        }
+        other => panic!("expected assistant message, got {other:?}"),
+    }
+    assert!(matches!(&projected[3], Message::ToolResult(tr) if tr.tool_call_id == "tc_keep"));
+    assert!(matches!(&projected[4], Message::User(u) if u.content.text() == "custom notice"));
+    assert!(matches!(
+        &projected[5],
+        Message::User(u) if u.content.text().contains("<summary>\nbranch notes\n</summary>")
+    ));
+
+    // Missing first_kept_entry_id falls back to 0 in find_compaction_window.
+    let missing_kept_entries = vec![
+        owned_entries[0].clone(),
+        SessionEntry {
+            id: "c_missing".to_string(),
+            parent_id: Some(owned_entries[0].id.clone()),
+            timestamp: "2026-11-15T12:00:00.000Z".to_string(),
+            kind: SessionEntryKind::Compaction {
+                summary: "fallback summary".to_string(),
+                first_kept_entry_id: "nonexistent".to_string(),
+                tokens_before: 100,
+            },
+        },
+    ];
+    assert_eq!(
+        super::find_compaction_window(&missing_kept_entries),
+        Some((1, "fallback summary", 0))
+    );
+}

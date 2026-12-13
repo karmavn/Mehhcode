@@ -1,3 +1,4 @@
+use std::borrow::Borrow;
 use std::collections::{HashMap, HashSet};
 
 use mehh_ai::{Message, SystemMessage, UserMessage};
@@ -38,146 +39,38 @@ impl SessionManager {
 
     /// Projects active messages from `leaf_id` back to root, taking compactions into account.
     pub fn build_context_messages(&self) -> Vec<Message> {
-        let path_indices = self.collect_path_indices(self.leaf_id.as_deref());
-
-        // Collect context edits along the active path
-        let mut edits: HashMap<&str, &Option<ContextEditReplacement>> = HashMap::new();
-        for &idx in &path_indices {
-            if let SessionEntryKind::ContextEdit {
-                target_id,
-                replacement,
-            } = &self.entries[idx].kind
-            {
-                edits.insert(target_id.as_str(), replacement);
-            }
-        }
-
+        let active_entries = self.active_path_entries();
+        let edits = collect_context_edits(&active_entries);
         let mut edited_removed_result_ids: HashSet<String> = HashSet::new();
-        let project_entry = |entry: &SessionEntry,
-                             removed_results: &mut HashSet<String>|
-         -> Option<Message> {
-            if let Some(edit) = edits.get(entry.id.as_str()) {
-                if edit.is_none() {
-                    // Omitted from context; track removed ToolResult IDs so matching ToolCalls are cleaned up.
-                    if let SessionEntryKind::Message {
-                        message: Message::ToolResult(tr),
-                    } = &entry.kind
-                    {
-                        removed_results.insert(tr.tool_call_id.clone());
-                    }
-                    return None;
-                }
-            }
-            let replacement = edits.get(entry.id.as_str()).and_then(|r| r.as_ref());
+        let compaction_window = find_compaction_window(&active_entries);
 
-            match &entry.kind {
-                SessionEntryKind::Message { message } => {
-                    if let Some(rep) = replacement {
-                        let mut msg = message.clone();
-                        match &mut msg {
-                            Message::User(u) => {
-                                u.content = rep.content.to_user_content();
-                            }
-                            Message::Assistant(a) => {
-                                a.content = rep.content.to_assistant_content();
-                            }
-                            Message::ToolResult(tr) => {
-                                tr.content = rep.content.to_tool_result_content();
-                            }
-                            Message::System(s) => {
-                                s.content = rep.content.to_text();
-                            }
-                        }
-                        Some(msg)
-                    } else {
-                        Some(message.clone())
-                    }
-                }
-                SessionEntryKind::CustomMessage { content, .. } => {
-                    let effective_content = if let Some(rep) = replacement {
-                        rep.content.to_user_content()
-                    } else {
-                        content.clone()
-                    };
-                    let ts = parse_iso8601_or_now(&entry.timestamp);
-                    Some(Message::User(UserMessage {
-                        content: effective_content,
-                        timestamp: ts,
-                    }))
-                }
-                SessionEntryKind::BranchSummary { summary, .. } => {
-                    const BRANCH_SUMMARY_PREFIX: &str =
-                        "The following is a summary of a branch that this conversation came back from:\n\n<summary>\n";
-                    const BRANCH_SUMMARY_SUFFIX: &str = "\n</summary>";
-                    let ts = parse_iso8601_or_now(&entry.timestamp);
-                    Some(Message::User(UserMessage {
-                        content: mehh_ai::UserContent::Text(format!(
-                            "{BRANCH_SUMMARY_PREFIX}{summary}{BRANCH_SUMMARY_SUFFIX}"
-                        )),
-                        timestamp: ts,
-                    }))
-                }
-                _ => None,
-            }
-        };
+        let mut messages = if let Some((comp_pos, summary, first_kept_pos)) = compaction_window {
+            let comp_ts = parse_iso8601_or_now(&active_entries[comp_pos].timestamp);
+            let cap = 1 + (comp_pos - first_kept_pos) + (active_entries.len() - comp_pos - 1);
+            let mut msgs = Vec::with_capacity(cap);
+            msgs.push(Message::System(SystemMessage {
+                content: summary.to_string(),
+                timestamp: comp_ts,
+            }));
 
-        // Check if there is a Compaction entry on the active path
-        let last_compaction_pos = path_indices.iter().rposition(|&idx| {
-            matches!(&self.entries[idx].kind, SessionEntryKind::Compaction { .. })
-        });
-
-        let mut messages = if let Some(comp_pos) = last_compaction_pos {
-            let comp_idx = path_indices[comp_pos];
-            if let SessionEntryKind::Compaction {
-                summary,
-                first_kept_entry_id,
-                ..
-            } = &self.entries[comp_idx].kind
+            for &entry in active_entries[first_kept_pos..comp_pos]
+                .iter()
+                .chain(active_entries[comp_pos + 1..].iter())
             {
-                let comp_ts = parse_iso8601_or_now(&self.entries[comp_idx].timestamp);
-
-                // Find first kept entry on active path before compaction
-                let first_kept_pos = path_indices[..comp_pos]
-                    .iter()
-                    .position(|&idx| self.entries[idx].id == *first_kept_entry_id)
-                    .unwrap_or(0);
-
-                let cap = 1 + (comp_pos - first_kept_pos) + (path_indices.len() - comp_pos - 1);
-                let mut msgs = Vec::with_capacity(cap);
-                msgs.push(Message::System(SystemMessage {
-                    content: summary.clone(),
-                    timestamp: comp_ts,
-                }));
-
-                for &idx in &path_indices[first_kept_pos..comp_pos] {
-                    if let Some(m) = project_entry(
-                        &self.entries[idx],
-                        &mut edited_removed_result_ids,
-                    ) {
-                        msgs.push(m);
-                    }
+                if let Some(m) =
+                    project_entry_with_edits(entry, &edits, &mut edited_removed_result_ids)
+                {
+                    msgs.push(m);
                 }
-
-                for &idx in &path_indices[comp_pos + 1..] {
-                    if let Some(m) = project_entry(
-                        &self.entries[idx],
-                        &mut edited_removed_result_ids,
-                    ) {
-                        msgs.push(m);
-                    }
-                }
-
-                msgs
-            } else {
-                Vec::new()
             }
+
+            msgs
         } else {
-            let mut msgs = Vec::with_capacity(path_indices.len());
-            for &idx in &path_indices {
-                if let Some(m) = project_entry(
-                    &self.entries[idx],
-                    &mut edited_removed_result_ids,
-                ) {
+            let mut msgs = Vec::with_capacity(active_entries.len());
+            for &entry in &active_entries {
+                if let Some(m) =
+                    project_entry_with_edits(entry, &edits, &mut edited_removed_result_ids)
+                {
                     msgs.push(m);
                 }
             }
@@ -186,12 +79,12 @@ impl SessionManager {
 
         clean_orphaned_tool_pairs(&mut messages, &edited_removed_result_ids);
 
-        if let Some(comp_idx) = last_compaction_pos.map(|pos| path_indices[pos]) {
+        if let Some((comp_pos, _, _)) = compaction_window {
             if let Some(first_non_sys_idx) =
                 messages.iter().position(|m| !matches!(m, Message::System(_)))
             {
                 if matches!(messages[first_non_sys_idx], Message::Assistant(_)) {
-                    let bridge_ts = parse_iso8601_or_now(&self.entries[comp_idx].timestamp);
+                    let bridge_ts = parse_iso8601_or_now(&active_entries[comp_pos].timestamp);
                     messages.insert(
                         first_non_sys_idx,
                         Message::User(UserMessage {
@@ -298,49 +191,22 @@ impl SessionManager {
             }
         }
 
-        let path_indices = self.collect_path_indices(self.leaf_id.as_deref());
-        let mut edits: HashMap<&str, &Option<ContextEditReplacement>> = HashMap::new();
-        for &idx in &path_indices {
-            if let SessionEntryKind::ContextEdit {
-                target_id,
-                replacement,
-            } = &self.entries[idx].kind
-            {
-                edits.insert(target_id.as_str(), replacement);
-            }
-        }
+        let active_entries = self.active_path_entries();
+        let edits = collect_context_edits(&active_entries);
 
-        let last_compaction_pos = path_indices.iter().rposition(|&idx| {
-            matches!(&self.entries[idx].kind, SessionEntryKind::Compaction { .. })
-        });
-
-        let (kept_pre_comp, post_comp): (&[usize], &[usize]) =
-            if let Some(comp_pos) = last_compaction_pos {
-                let comp_idx = path_indices[comp_pos];
-                if let SessionEntryKind::Compaction {
-                    first_kept_entry_id,
-                    ..
-                } = &self.entries[comp_idx].kind
-                {
-                    let first_kept_pos = path_indices[..comp_pos]
-                        .iter()
-                        .position(|&idx| self.entries[idx].id == *first_kept_entry_id)
-                        .unwrap_or(0);
-                    (
-                        &path_indices[first_kept_pos..comp_pos],
-                        &path_indices[comp_pos + 1..],
-                    )
-                } else {
-                    (&[], &[])
-                }
+        let (kept_pre_comp, post_comp): (&[&SessionEntry], &[&SessionEntry]) =
+            if let Some((comp_pos, _, first_kept_pos)) = find_compaction_window(&active_entries) {
+                (
+                    &active_entries[first_kept_pos..comp_pos],
+                    &active_entries[comp_pos + 1..],
+                )
             } else {
-                (&path_indices[..], &[])
+                (&active_entries[..], &[])
             };
 
         let collect_present_call_ids = || {
             let mut call_ids: HashSet<Cow<'_, str>> = HashSet::new();
-            for &idx in kept_pre_comp.iter().chain(post_comp.iter()) {
-                let entry = &self.entries[idx];
+            for &entry in kept_pre_comp.iter().chain(post_comp.iter()) {
                 if edits.get(entry.id.as_str()).is_some_and(|rep| rep.is_none()) {
                     continue;
                 }
@@ -390,8 +256,7 @@ impl SessionManager {
 
         let mut present_call_ids: Option<HashSet<Cow<'_, str>>> = None;
 
-        for &idx in post_comp.iter().rev().chain(kept_pre_comp.iter().rev()) {
-            let entry = &self.entries[idx];
+        for &entry in post_comp.iter().rev().chain(kept_pre_comp.iter().rev()) {
             if edits.get(entry.id.as_str()).is_some_and(|rep| rep.is_none()) {
                 continue;
             }
@@ -559,68 +424,39 @@ impl SessionManager {
             }
         }
 
-        let path_indices = self.collect_path_indices(self.leaf_id.as_deref());
-        let mut edits: HashMap<&str, &Option<ContextEditReplacement>> = HashMap::new();
-        for &idx in &path_indices {
-            if let SessionEntryKind::ContextEdit {
-                target_id,
-                replacement,
-            } = &self.entries[idx].kind
-            {
-                edits.insert(target_id.as_str(), replacement);
-            }
-        }
-
-        let last_compaction_pos = path_indices.iter().rposition(|&idx| {
-            matches!(&self.entries[idx].kind, SessionEntryKind::Compaction { .. })
-        });
+        let active_entries = self.active_path_entries();
+        let edits = collect_context_edits(&active_entries);
+        let compaction_window = find_compaction_window(&active_entries);
+        let has_compaction = compaction_window.is_some();
 
         let mut edited_removed_result_ids: HashSet<&str> = HashSet::new();
         let mut slots: Vec<SlotKind<'_>> = Vec::new();
         let mut present_call_ids: HashSet<&str> = HashSet::new();
         let mut present_result_ids: HashSet<&str> = HashSet::new();
 
-        if let Some(comp_pos) = last_compaction_pos {
-            let comp_idx = path_indices[comp_pos];
-            if let SessionEntryKind::Compaction {
-                summary,
-                first_kept_entry_id,
-                ..
-            } = &self.entries[comp_idx].kind
+        if let Some((comp_pos, summary, first_kept_pos)) = compaction_window {
+            let cap = 1 + (comp_pos - first_kept_pos) + (active_entries.len() - comp_pos - 1);
+            slots.reserve(cap);
+            slots.push(SlotKind::System(crate::compaction::estimate_chars_tokens(
+                summary.chars().count(),
+            )));
+            for &entry in active_entries[first_kept_pos..comp_pos]
+                .iter()
+                .chain(active_entries[comp_pos + 1..].iter())
             {
-                let first_kept_pos = path_indices[..comp_pos]
-                    .iter()
-                    .position(|&idx| self.entries[idx].id == *first_kept_entry_id)
-                    .unwrap_or(0);
-                let cap = 1 + (comp_pos - first_kept_pos) + (path_indices.len() - comp_pos - 1);
-                slots.reserve(cap);
-                slots.push(SlotKind::System(crate::compaction::estimate_chars_tokens(
-                    summary.chars().count(),
-                )));
-                for &idx in &path_indices[first_kept_pos..comp_pos] {
-                    push_entry_slot(
-                        &self.entries[idx],
-                        &edits,
-                        &mut edited_removed_result_ids,
-                        &mut present_result_ids,
-                        &mut slots,
-                    );
-                }
-                for &idx in &path_indices[comp_pos + 1..] {
-                    push_entry_slot(
-                        &self.entries[idx],
-                        &edits,
-                        &mut edited_removed_result_ids,
-                        &mut present_result_ids,
-                        &mut slots,
-                    );
-                }
+                push_entry_slot(
+                    entry,
+                    &edits,
+                    &mut edited_removed_result_ids,
+                    &mut present_result_ids,
+                    &mut slots,
+                );
             }
         } else {
-            slots.reserve(path_indices.len());
-            for &idx in &path_indices {
+            slots.reserve(active_entries.len());
+            for &entry in &active_entries {
                 push_entry_slot(
-                    &self.entries[idx],
+                    entry,
                     &edits,
                     &mut edited_removed_result_ids,
                     &mut present_result_ids,
@@ -696,7 +532,7 @@ impl SessionManager {
             });
         }
 
-        if last_compaction_pos.is_some() {
+        if has_compaction {
             if let Some((insert_idx, true)) = first_non_sys_is_assistant {
                 let bridge_tokens = crate::compaction::estimate_chars_tokens(
                     COMPACTION_BRIDGE_TEXT.chars().count(),
@@ -710,18 +546,18 @@ impl SessionManager {
         let message_count = retained_tokens.len();
 
         let effective_tokens = if let Some(overhead) = overhead_tokens {
-            let last_boundary = path_indices.iter().rposition(|&idx| {
+            let last_boundary = active_entries.iter().rposition(|e| {
                 matches!(
-                    self.entries[idx].kind,
+                    e.kind,
                     SessionEntryKind::Compaction { .. } | SessionEntryKind::ContextEdit { .. }
                 )
             });
             let mut anchor_pos: Option<(usize, u64)> = None;
             if let Some(boundary_pos) = last_boundary {
-                for &idx in path_indices[boundary_pos + 1..].iter().rev() {
+                for &entry in active_entries[boundary_pos + 1..].iter().rev() {
                     if let SessionEntryKind::Message {
                         message: Message::Assistant(a),
-                    } = &self.entries[idx].kind
+                    } = &entry.kind
                     {
                         if a.stop_reason.is_terminal_failure() {
                             continue;
@@ -927,9 +763,123 @@ impl SessionManager {
     }
 }
 
+/// Collects active-path `ContextEdit` overrides keyed by `target_id` (latest wins).
+pub(crate) fn collect_context_edits<'a, E: Borrow<SessionEntry>>(
+    entries: &'a [E],
+) -> HashMap<&'a str, &'a Option<ContextEditReplacement>> {
+    let mut edits: HashMap<&'a str, &'a Option<ContextEditReplacement>> = HashMap::new();
+    for entry in entries {
+        if let SessionEntryKind::ContextEdit {
+            target_id,
+            replacement,
+        } = &entry.borrow().kind
+        {
+            edits.insert(target_id.as_str(), replacement);
+        }
+    }
+    edits
+}
+
+/// Locates the latest `Compaction` entry in `entries`, returning
+/// `(compaction_pos, summary, first_kept_pos)` with `first_kept_pos` falling back to `0`
+/// if `first_kept_entry_id` is absent before `compaction_pos`.
+pub(crate) fn find_compaction_window<E: Borrow<SessionEntry>>(
+    entries: &[E],
+) -> Option<(usize, &str, usize)> {
+    let comp_pos = entries
+        .iter()
+        .rposition(|e| matches!(&e.borrow().kind, SessionEntryKind::Compaction { .. }))?;
+    let SessionEntryKind::Compaction {
+        summary,
+        first_kept_entry_id,
+        ..
+    } = &entries[comp_pos].borrow().kind
+    else {
+        return None;
+    };
+    let first_kept_pos = entries[..comp_pos]
+        .iter()
+        .position(|e| e.borrow().id == *first_kept_entry_id)
+        .unwrap_or(0);
+    Some((comp_pos, summary.as_str(), first_kept_pos))
+}
+
+/// Projects a `Message`, `CustomMessage`, or `BranchSummary` entry into an LLM `Message`
+/// after applying `ContextEdit` omissions/replacements, recording omitted `ToolResult` IDs.
+pub(crate) fn project_entry_with_edits(
+    entry: &SessionEntry,
+    edits: &HashMap<&str, &Option<ContextEditReplacement>>,
+    removed_result_ids: &mut HashSet<String>,
+) -> Option<Message> {
+    let replacement = match edits.get(entry.id.as_str()) {
+        Some(None) => {
+            // Omitted from context; track removed ToolResult IDs so matching ToolCalls are cleaned up.
+            if let SessionEntryKind::Message {
+                message: Message::ToolResult(tr),
+            } = &entry.kind
+            {
+                removed_result_ids.insert(tr.tool_call_id.clone());
+            }
+            return None;
+        }
+        Some(Some(rep)) => Some(rep),
+        None => None,
+    };
+
+    match &entry.kind {
+        SessionEntryKind::Message { message } => {
+            if let Some(rep) = replacement {
+                let mut msg = message.clone();
+                match &mut msg {
+                    Message::User(u) => {
+                        u.content = rep.content.to_user_content();
+                    }
+                    Message::Assistant(a) => {
+                        a.content = rep.content.to_assistant_content();
+                    }
+                    Message::ToolResult(tr) => {
+                        tr.content = rep.content.to_tool_result_content();
+                    }
+                    Message::System(s) => {
+                        s.content = rep.content.to_text();
+                    }
+                }
+                Some(msg)
+            } else {
+                Some(message.clone())
+            }
+        }
+        SessionEntryKind::CustomMessage { content, .. } => {
+            let effective_content = if let Some(rep) = replacement {
+                rep.content.to_user_content()
+            } else {
+                content.clone()
+            };
+            let ts = parse_iso8601_or_now(&entry.timestamp);
+            Some(Message::User(UserMessage {
+                content: effective_content,
+                timestamp: ts,
+            }))
+        }
+        SessionEntryKind::BranchSummary { summary, .. } => {
+            const BRANCH_SUMMARY_PREFIX: &str =
+                "The following is a summary of a branch that this conversation came back from:\n\n<summary>\n";
+            const BRANCH_SUMMARY_SUFFIX: &str = "\n</summary>";
+            let ts = parse_iso8601_or_now(&entry.timestamp);
+            Some(Message::User(UserMessage {
+                content: mehh_ai::UserContent::Text(format!(
+                    "{BRANCH_SUMMARY_PREFIX}{summary}{BRANCH_SUMMARY_SUFFIX}"
+                )),
+                timestamp: ts,
+            }))
+        }
+        _ => None,
+    }
+}
+
 /// Removes orphaned `ToolResult` messages (whose matching `ToolCall` was hidden or edited out)
 /// and orphaned `ToolCall` blocks (whose `ToolResult` was explicitly hidden by `ContextEdit`).
-fn clean_orphaned_tool_pairs(
+pub(crate) fn clean_orphaned_tool_pairs(
     messages: &mut Vec<Message>,
     edited_removed_result_ids: &HashSet<String>,
 ) {

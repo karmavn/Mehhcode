@@ -769,33 +769,22 @@ impl AgentSession {
         block: &str,
     ) -> Option<(String, crate::session::ContextEditReplacement)> {
         let active = self.session.active_path_entries();
-        let compact_pos = active
-            .iter()
-            .rposition(|e| matches!(e.kind, crate::session::SessionEntryKind::Compaction { .. }))?;
-        let crate::session::SessionEntryKind::Compaction {
-            first_kept_entry_id,
-            ..
-        } = &active[compact_pos].kind
-        else {
-            return None;
-        };
-        let first_kept_pos = active[..compact_pos]
-            .iter()
-            .position(|e| e.id == *first_kept_entry_id)?;
-
-        let mut edits: std::collections::HashMap<
-            &str,
-            &Option<crate::session::ContextEditReplacement>,
-        > = std::collections::HashMap::new();
-        for entry in &active {
-            if let crate::session::SessionEntryKind::ContextEdit {
-                target_id,
-                replacement,
-            } = &entry.kind
+        let (compact_pos, _, first_kept_pos) = crate::session::find_compaction_window(&active)?;
+        // `find_compaction_window` falls back to `0` when `first_kept_entry_id` is absent;
+        // never attach a ContextEdit to a pre-compaction entry unless entry 0 actually matched.
+        if first_kept_pos == 0 {
+            if let crate::session::SessionEntryKind::Compaction {
+                first_kept_entry_id,
+                ..
+            } = &active[compact_pos].kind
             {
-                edits.insert(target_id.as_str(), replacement);
+                if active.first().is_none_or(|e| e.id != *first_kept_entry_id) {
+                    return None;
+                }
             }
         }
+
+        let edits = crate::session::collect_context_edits(&active);
 
         for entry in active[first_kept_pos..compact_pos].iter().rev() {
             if edits.get(entry.id.as_str()).is_some_and(|rep| rep.is_none()) {

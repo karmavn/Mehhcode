@@ -411,63 +411,6 @@ pub fn estimate_tool_definitions_tokens(tools: &[Arc<dyn AgentTool>]) -> usize {
         .div_ceil(4)
 }
 
-/// Projects the entry kinds that `SessionManager::build_context_messages` sends to the LLM,
-/// applying any active-path `ContextEdit` omissions or replacements.
-fn messages_for_entry_with_edits(
-    entry: &SessionEntry,
-    edits: &HashMap<&str, &Option<ContextEditReplacement>>,
-) -> Option<Message> {
-    if let Some(edit) = edits.get(entry.id.as_str()) {
-        if edit.is_none() {
-            return None;
-        }
-    }
-    let replacement = edits.get(entry.id.as_str()).and_then(|r| r.as_ref());
-
-    match &entry.kind {
-        SessionEntryKind::Message { message } => {
-            if let Some(rep) = replacement {
-                let mut msg = message.clone();
-                match &mut msg {
-                    Message::User(u) => {
-                        u.content = rep.content.to_user_content();
-                    }
-                    Message::Assistant(a) => {
-                        a.content = rep.content.to_assistant_content();
-                    }
-                    Message::ToolResult(tr) => {
-                        tr.content = rep.content.to_tool_result_content();
-                    }
-                    Message::System(s) => {
-                        s.content = rep.content.to_text();
-                    }
-                }
-                Some(msg)
-            } else {
-                Some(message.clone())
-            }
-        }
-        SessionEntryKind::CustomMessage { content, .. } => {
-            let effective_content = if let Some(rep) = replacement {
-                rep.content.to_user_content()
-            } else {
-                content.clone()
-            };
-            Some(Message::User(UserMessage {
-                content: effective_content,
-                timestamp: now_ms(),
-            }))
-        }
-        SessionEntryKind::BranchSummary { summary, .. } => Some(Message::User(UserMessage {
-            content: UserContent::Text(format!(
-                "The following is a summary of a branch that this conversation came back from:\n\n<summary>\n{summary}\n</summary>"
-            )),
-            timestamp: now_ms(),
-        })),
-        _ => None,
-    }
-}
-
 /// Prepared compaction payload containing the cut point, messages to summarize,
 /// token estimates, and touched file lists.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -636,7 +579,10 @@ fn entry_stats_with_edits(
             return (0, false, false, false);
         }
         if edit.is_some() {
-            if let Some(msg) = messages_for_entry_with_edits(entry, edits) {
+            let mut ignored_removed = HashSet::new();
+            if let Some(msg) =
+                crate::session::project_entry_with_edits(entry, edits, &mut ignored_removed)
+            {
                 return (
                     estimate_message_tokens(&msg),
                     is_cut_point_message(&msg),
@@ -702,30 +648,8 @@ fn prepare_compaction_with<E: std::borrow::Borrow<SessionEntry>>(
     }
 
     // Locate latest compaction boundary
-    let last_compaction_pos = entries
-        .iter()
-        .rposition(|e| matches!(&e.borrow().kind, SessionEntryKind::Compaction { .. }));
-
-    let (boundary_start, previous_summary) = match last_compaction_pos {
-        Some(pos) => {
-            if let SessionEntryKind::Compaction {
-                summary,
-                first_kept_entry_id,
-                ..
-            } = &entries[pos].borrow().kind
-            {
-                // Entries kept by the previous compaction are still live context; the
-                // next summary must cover them too. Match `SessionManager::build_context_messages()`
-                // fallback to `0` when `first_kept_entry_id` cannot be found.
-                let prev_kept_pos = entries[..pos]
-                    .iter()
-                    .position(|e| e.borrow().id == *first_kept_entry_id)
-                    .unwrap_or(0);
-                (prev_kept_pos, Some(summary.clone()))
-            } else {
-                (0, None)
-            }
-        }
+    let (boundary_start, previous_summary) = match crate::session::find_compaction_window(entries) {
+        Some((_, summary, first_kept_pos)) => (first_kept_pos, Some(summary.to_string())),
         None => (0, None),
     };
 
@@ -735,17 +659,7 @@ fn prepare_compaction_with<E: std::borrow::Borrow<SessionEntry>>(
 
     // Collect context edits across the active branch so hidden/replaced entries
     // are accurately reflected in token estimates, cut points, and summaries.
-    let mut edits: HashMap<&str, &Option<ContextEditReplacement>> = HashMap::new();
-    for entry in entries {
-        let entry = entry.borrow();
-        if let SessionEntryKind::ContextEdit {
-            target_id,
-            replacement,
-        } = &entry.kind
-        {
-            edits.insert(target_id.as_str(), replacement);
-        }
-    }
+    let edits = crate::session::collect_context_edits(entries);
 
     // Precompute per-entry token counts and message roles in one borrow pass without cloning Messages.
     let tail_len = entries.len() - boundary_start;
@@ -812,7 +726,7 @@ fn prepare_compaction_with<E: std::borrow::Borrow<SessionEntry>>(
                 break;
             }
         }
-        let can_rewind_to_turn_start = turn_start.is_some_and(|ts| {
+        let rewound_turn_start = turn_start.filter(|&ts| {
             if ts <= first_cut_candidate {
                 return false;
             }
@@ -822,8 +736,8 @@ fn prepare_compaction_with<E: std::borrow::Borrow<SessionEntry>>(
                 .sum();
             rewind_extra_tokens <= keep_recent_tokens
         });
-        if can_rewind_to_turn_start {
-            turn_start.expect("turn_start checked above")
+        if let Some(ts) = rewound_turn_start {
+            ts
         } else {
             stats[(cut_index + 1 - boundary_start)..]
                 .iter()
@@ -843,8 +757,13 @@ fn prepare_compaction_with<E: std::borrow::Borrow<SessionEntry>>(
     }
 
     let mut messages_to_summarize = Vec::new();
+    let mut ignored_removed = HashSet::new();
     for entry in &entries[boundary_start..first_kept_index] {
-        if let Some(m) = messages_for_entry_with_edits(entry.borrow(), &edits) {
+        if let Some(m) = crate::session::project_entry_with_edits(
+            entry.borrow(),
+            &edits,
+            &mut ignored_removed,
+        ) {
             messages_to_summarize.push(m);
         }
     }
@@ -1014,17 +933,31 @@ pub(crate) fn collect_read_and_modified_files<'a>(
     (read_files, modified_files)
 }
 
-/// Calls an LLM provider to produce a structured summary of the prepared messages,
-/// appending `<read-files>` and `<modified-files>` metadata blocks.
-pub async fn compact_with_provider(
-    prep: &CompactionPreparation,
+/// Shared request parameters for LLM-based compaction and branch summarization.
+pub(crate) struct SummarizationRequest<'a> {
+    pub serialized_conv: String,
+    pub previous_summary: Option<&'a str>,
+    pub prompt_template: &'a str,
+    pub wrap_conversation_tag: bool,
+    pub custom_instructions: Option<&'a str>,
+    pub custom_instructions_prefix: &'a str,
+    pub read_files: &'a [String],
+    pub modified_files: &'a [String],
+    pub summary_preamble: Option<&'a str>,
+    pub empty_summary_error: &'static str,
+    pub error_prefix: &'static str,
+    pub max_tokens: Option<u64>,
+}
+
+/// Executes a bounded, reasoning-disabled, cacheless summarization request against `provider`
+/// and formats the response with optional preamble and `<read-files>` / `<modified-files>` blocks.
+pub(crate) async fn run_summarization_request(
+    req: SummarizationRequest<'_>,
     model: &Model,
     provider: &dyn LlmProvider,
     api_key: Option<&str>,
-    custom_instructions: Option<&str>,
     cancel: CancellationToken,
 ) -> Result<String> {
-    let mut serialized_conv = serialize_conversation(&prep.messages_to_summarize);
     // A reactive overflow compaction starts from a context that is already too
     // large. Clamp the summarization payload (including previous summary and
     // custom instructions) so the summary request itself cannot overflow.
@@ -1038,24 +971,25 @@ pub async fn compact_with_provider(
         .saturating_mul(3)
         .max(4096);
 
-    let prev_summary_capped: Option<String> = prep.previous_summary.as_ref().map(|prev| {
+    let prev_summary_capped: Option<String> = req.previous_summary.map(|prev| {
         let max_prev_chars = total_budget_chars.saturating_mul(2) / 5;
         if prev.chars().count() > max_prev_chars {
             let mut clipped = prev
                 .char_indices()
                 .nth(max_prev_chars)
                 .map(|(idx, _)| prev[..idx].to_string())
-                .unwrap_or_else(|| prev.clone());
+                .unwrap_or_else(|| prev.to_string());
             clipped.push_str("\n[... previous summary truncated]");
             clipped
         } else {
-            prev.clone()
+            prev.to_string()
         }
     });
 
     const MAX_CUSTOM_INSTRUCTIONS_CHARS: usize = 4_000;
     let max_instr_chars = MAX_CUSTOM_INSTRUCTIONS_CHARS.min((total_budget_chars / 5).max(256));
-    let instructions_capped: Option<String> = custom_instructions
+    let instructions_capped: Option<String> = req
+        .custom_instructions
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|s| {
@@ -1070,23 +1004,26 @@ pub async fn compact_with_provider(
             }
         });
     let instructions_text = instructions_capped.as_deref();
-    let prompt_template = if prev_summary_capped.is_some() {
-        UPDATE_SUMMARIZATION_PROMPT
-    } else {
-        SUMMARIZATION_PROMPT
-    };
     let overhead_chars = SUMMARIZATION_SYSTEM_PROMPT.chars().count()
-        + prompt_template.chars().count()
+        + req.prompt_template.chars().count()
         + prev_summary_capped
             .as_ref()
             .map_or(0, |s| s.chars().count() + 48)
-        + instructions_text.map_or(0, |s| s.chars().count() + 32);
+        + instructions_text.map_or(0, |s| {
+            req.custom_instructions_prefix.chars().count() + s.chars().count() + 16
+        })
+        + if req.wrap_conversation_tag { 36 } else { 0 };
     let conv_budget_chars = total_budget_chars.saturating_sub(overhead_chars).max(1024);
 
+    let mut serialized_conv = req.serialized_conv;
     if serialized_conv.chars().count() > conv_budget_chars {
         // Keep the newest tail: a chronological transcript truncated at the head
         // would drop the most recent context while claiming to drop the oldest.
-        if let Some((byte_start, _)) = serialized_conv.char_indices().rev().nth(conv_budget_chars - 1) {
+        if let Some((byte_start, _)) = serialized_conv
+            .char_indices()
+            .rev()
+            .nth(conv_budget_chars - 1)
+        {
             let newest = serialized_conv[byte_start..].to_string();
             serialized_conv =
                 format!("[... older history truncated for summarization]\n\n{newest}");
@@ -1100,12 +1037,19 @@ pub async fn compact_with_provider(
         ));
     }
 
-    user_prompt.push_str(&serialized_conv);
+    if req.wrap_conversation_tag {
+        user_prompt.push_str("<conversation>\n");
+        user_prompt.push_str(&serialized_conv);
+        user_prompt.push_str("\n</conversation>");
+    } else {
+        user_prompt.push_str(&serialized_conv);
+    }
     user_prompt.push_str("\n\n");
-    user_prompt.push_str(prompt_template);
+    user_prompt.push_str(req.prompt_template);
 
     if let Some(ci) = instructions_text {
-        user_prompt.push_str(&format!("\n\nCustom Instructions:\n{ci}"));
+        user_prompt.push_str(req.custom_instructions_prefix);
+        user_prompt.push_str(ci);
     }
 
     let context = Context {
@@ -1118,7 +1062,8 @@ pub async fn compact_with_provider(
     };
 
     let options = StreamOptions {
-        api_key: api_key.map(|s| s.to_string()),
+        api_key: api_key.map(str::to_string),
+        max_tokens: req.max_tokens,
         reasoning: mehh_ai::model_thinking_profile(model)
             .can_disable
             .then_some(mehh_ai::ThinkingLevel::Off),
@@ -1130,30 +1075,74 @@ pub async fn compact_with_provider(
     let final_msg = stream.collect_final_message().await?;
 
     if final_msg.stop_reason.is_terminal_failure() {
-        let err = final_msg
-            .error_message
-            .unwrap_or_else(|| format!("Compaction stopped with {:?}", final_msg.stop_reason));
-        return Err(anyhow!("Compaction model stream failed: {err}"));
+        let err = final_msg.error_message.unwrap_or_else(|| {
+            format!("{} stopped with {:?}", req.error_prefix, final_msg.stop_reason)
+        });
+        return Err(anyhow!("{} model stream failed: {err}", req.error_prefix));
     }
 
-    let mut summary = final_msg.text_content().trim().to_string();
-    if summary.is_empty() {
-        return Err(anyhow!("Compaction model returned an empty summary"));
+    let trimmed = final_msg.text_content().trim().to_string();
+    if trimmed.is_empty() {
+        return Err(anyhow!("{}", req.empty_summary_error));
     }
 
-    if !prep.read_files.is_empty() {
+    let mut summary = match req.summary_preamble {
+        Some(preamble) => format!("{preamble}{trimmed}"),
+        None => trimmed,
+    };
+
+    if !req.read_files.is_empty() {
         summary.push_str("\n\n<read-files>\n");
-        summary.push_str(&prep.read_files.join("\n"));
+        summary.push_str(&req.read_files.join("\n"));
         summary.push_str("\n</read-files>");
     }
 
-    if !prep.modified_files.is_empty() {
+    if !req.modified_files.is_empty() {
         summary.push_str("\n\n<modified-files>\n");
-        summary.push_str(&prep.modified_files.join("\n"));
+        summary.push_str(&req.modified_files.join("\n"));
         summary.push_str("\n</modified-files>");
     }
 
     Ok(summary)
+}
+
+/// Calls an LLM provider to produce a structured summary of the prepared messages,
+/// appending `<read-files>` and `<modified-files>` metadata blocks.
+pub async fn compact_with_provider(
+    prep: &CompactionPreparation,
+    model: &Model,
+    provider: &dyn LlmProvider,
+    api_key: Option<&str>,
+    custom_instructions: Option<&str>,
+    cancel: CancellationToken,
+) -> Result<String> {
+    let serialized_conv = serialize_conversation(&prep.messages_to_summarize);
+    let prompt_template = if prep.previous_summary.is_some() {
+        UPDATE_SUMMARIZATION_PROMPT
+    } else {
+        SUMMARIZATION_PROMPT
+    };
+    run_summarization_request(
+        SummarizationRequest {
+            serialized_conv,
+            previous_summary: prep.previous_summary.as_deref(),
+            prompt_template,
+            wrap_conversation_tag: false,
+            custom_instructions,
+            custom_instructions_prefix: "\n\nCustom Instructions:\n",
+            read_files: &prep.read_files,
+            modified_files: &prep.modified_files,
+            summary_preamble: None,
+            empty_summary_error: "Compaction model returned an empty summary",
+            error_prefix: "Compaction",
+            max_tokens: None,
+        },
+        model,
+        provider,
+        api_key,
+        cancel,
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -2556,5 +2545,89 @@ mod tests {
             prompt_len <= 6_000,
             "custom_instructions must be bounded so prompt stays compact, got {prompt_len} chars"
         );
+    }
+
+    #[tokio::test]
+    async fn run_summarization_request_forwards_max_tokens_and_prompt_wrappers() {
+        let faux = FauxProvider::with_responses(vec![mehh_ai::faux_assistant_message(
+            "  Summary body  ",
+        )]);
+        let model = make_test_model();
+        let read_files = vec!["src/read.rs".to_string()];
+        let modified_files = vec!["src/mod.rs".to_string()];
+
+        let out = run_summarization_request(
+            SummarizationRequest {
+                serialized_conv: "[User]: hello".to_string(),
+                previous_summary: Some("prior checkpoint"),
+                prompt_template: "PROMPT_BODY",
+                wrap_conversation_tag: true,
+                custom_instructions: Some("  focus on tests  "),
+                custom_instructions_prefix: "\n\nAdditional focus: ",
+                read_files: &read_files,
+                modified_files: &modified_files,
+                summary_preamble: Some("PREAMBLE:\n"),
+                empty_summary_error: "Empty test error",
+                error_prefix: "CustomPrefix",
+                max_tokens: Some(777),
+            },
+            &model,
+            &faux,
+            Some("test-key"),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            out,
+            "PREAMBLE:\nSummary body\n\n<read-files>\nsrc/read.rs\n</read-files>\n\n<modified-files>\nsrc/mod.rs\n</modified-files>"
+        );
+        let reqs = faux.recorded_requests();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0].options.max_tokens, Some(777));
+        assert_eq!(reqs[0].options.api_key.as_deref(), Some("test-key"));
+        let prompt = match &reqs[0].context.messages[0] {
+            Message::User(u) => u.content.text(),
+            _ => panic!("expected user prompt"),
+        };
+        assert!(prompt.starts_with("<previous-summary>\nprior checkpoint\n</previous-summary>\n\n<conversation>\n[User]: hello\n</conversation>\n\nPROMPT_BODY\n\nAdditional focus: focus on tests"));
+
+        let err_faux = FauxProvider::with_responses(vec![AssistantMessage {
+            content: Vec::new(),
+            api: "faux".to_string(),
+            provider: "faux".to_string(),
+            model: "faux-test".to_string(),
+            response_id: None,
+            usage: Usage::default(),
+            stop_reason: StopReason::Error,
+            error_message: None,
+            timestamp: now_ms(),
+        }]);
+        let err = run_summarization_request(
+            SummarizationRequest {
+                serialized_conv: "[User]: hi".to_string(),
+                previous_summary: None,
+                prompt_template: "PROMPT",
+                wrap_conversation_tag: false,
+                custom_instructions: None,
+                custom_instructions_prefix: "\n\nCustom Instructions:\n",
+                read_files: &[],
+                modified_files: &[],
+                summary_preamble: None,
+                empty_summary_error: "Empty test error",
+                error_prefix: "CustomPrefix",
+                max_tokens: None,
+            },
+            &model,
+            &err_faux,
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("terminal failure must propagate error_prefix");
+        assert!(err
+            .to_string()
+            .contains("CustomPrefix model stream failed: CustomPrefix stopped with"));
     }
 }

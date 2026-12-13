@@ -1,6 +1,6 @@
 //! Session management with JSONL v3 format, tree branching, and compaction.
 
-mod projection;
+pub(crate) mod projection;
 mod storage;
 mod types;
 #[cfg(test)]
@@ -16,6 +16,11 @@ pub use types::{
     RpcSessionTreeNode, SessionEntry, SessionEntryKind, SessionHeader, SessionSummary,
     SessionTreeNode,
 };
+pub(crate) use projection::{
+    collect_context_edits, find_compaction_window, project_entry_with_edits,
+};
+#[cfg(test)]
+use projection::clean_orphaned_tool_pairs;
 pub(crate) use types::civil_date_from_unix_days;
 #[cfg(test)]
 use types::PersistedBranchSelection;

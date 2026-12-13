@@ -168,36 +168,9 @@ impl AgentSession {
             return Vec::new();
         }
         let active_entries = self.session.active_path_entries();
-
-        let kept_start = active_entries
-            .iter()
-            .rposition(|e| matches!(e.kind, crate::session::SessionEntryKind::Compaction { .. }))
-            .and_then(|compact_pos| {
-                if let crate::session::SessionEntryKind::Compaction {
-                    first_kept_entry_id,
-                    ..
-                } = &active_entries[compact_pos].kind
-                {
-                    active_entries[..compact_pos]
-                        .iter()
-                        .position(|e| e.id == *first_kept_entry_id)
-                } else {
-                    None
-                }
-            })
-            .unwrap_or(0);
-
-        let mut edits: std::collections::HashMap<&str, &Option<crate::session::ContextEditReplacement>> =
-            std::collections::HashMap::new();
-        for entry in &active_entries {
-            if let crate::session::SessionEntryKind::ContextEdit {
-                target_id,
-                replacement,
-            } = &entry.kind
-            {
-                edits.insert(target_id.as_str(), replacement);
-            }
-        }
+        let kept_start = crate::session::find_compaction_window(&active_entries)
+            .map_or(0, |(_, _, first_kept_pos)| first_kept_pos);
+        let edits = crate::session::collect_context_edits(&active_entries);
 
         // Collect oversized kept ToolResult entries (> 1/4 context budget in chars, min 1024 chars).
         let max_tool_chars = context_window.clamp(1_024, 4_000);
