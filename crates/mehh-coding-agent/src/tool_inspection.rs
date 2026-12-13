@@ -2390,6 +2390,37 @@ impl ToolInspectionManager {
         *mehh_ai::write_recover(&self.undo_store) = Some(store);
     }
 
+    /// Returns the active [`PermissionMode`] synchronously (lock is never held across `.await`).
+    pub(crate) fn current_permission_mode(&self) -> PermissionMode {
+        mehh_ai::lock_recover(&self.permission).mode()
+    }
+
+    /// Returns `true` if `PermissionStore` explicitly denies executing `command_preview`
+    /// under either `bash` or `powershell`.
+    pub(crate) fn is_command_denied_by_rules(&self, command_preview: &str, cwd: &Path) -> bool {
+        let mut args = serde_json::Map::new();
+        args.insert(
+            "command".to_string(),
+            serde_json::Value::String(command_preview.to_string()),
+        );
+        let perm = mehh_ai::lock_recover(&self.permission);
+        let store = perm.store();
+        for tool_name in ["bash", "powershell"] {
+            let ctx = ToolInspectionContext {
+                tool_call_id: format!("post_edit_check_{tool_name}"),
+                tool_name: tool_name.to_string(),
+                args: args.clone(),
+                is_read_only: Some(false),
+                cwd: cwd.to_path_buf(),
+                origin: Some("post_edit_check".to_string()),
+            };
+            if matches!(store.evaluate(&ctx), Some(InspectionVerdict::Deny { .. })) {
+                return true;
+            }
+        }
+        false
+    }
+
     pub async fn add_permission_rule(
         &self,
         rule: crate::permissions::PermissionRule,

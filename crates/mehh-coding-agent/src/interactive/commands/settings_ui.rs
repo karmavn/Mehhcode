@@ -19,6 +19,7 @@ pub fn copy_toggle(target: &mut Settings, source: &Settings, key: &str) {
         "harness_profile" => target.harness_profile = source.harness_profile,
         "sticky_lead_worker" => target.sticky_lead_worker = source.sticky_lead_worker,
         "auxiliary_model" => target.auxiliary_model = source.auxiliary_model.clone(),
+        "auto_verify" => target.auto_verify = source.auto_verify,
         "sandbox_policy" => {
             if let Some(p) = source.sandbox.as_ref().and_then(|s| s.policy) {
                 target.sandbox.get_or_insert_with(Default::default).policy = Some(p);
@@ -818,6 +819,18 @@ pub(in crate::interactive) fn build_settings_list_with_themes(
                 .with_values(aux_values)
                 .with_description("Dedicated cheap model for compaction summaries (/settings auxiliary_model <id>)")
         },
+        SettingItem::new(
+            "auto_verify",
+            "Post-edit auto-verify",
+            match settings.auto_verify {
+                None => "auto",
+                Some(true) => "on",
+                Some(false) => "off",
+            },
+        )
+        .with_category("PERFORMANCE")
+        .with_values(vec!["auto".into(), "on".into(), "off".into()])
+        .with_description("Run fast syntax + sandboxed toolchain checks after file mutations (auto = guided only)"),
     ];
     SettingsList::new(items, 7)
 }
@@ -1113,6 +1126,21 @@ pub(in crate::interactive) fn apply_setting_cycle_dir(
                 Ok("Auxiliary model → none (use /settings auxiliary_model <model> to set)".to_string())
             }
         }
+        "auto_verify" => {
+            let order = [None, Some(true), Some(false)];
+            let curr_idx = order
+                .iter()
+                .position(|&v| v == session.settings.auto_verify)
+                .unwrap_or(0);
+            let next = order[cycle_index(order.len(), curr_idx, forward)];
+            session.settings.auto_verify = next;
+            let label = match next {
+                None => "auto",
+                Some(true) => "on",
+                Some(false) => "off",
+            };
+            Ok(format!("Post-edit auto-verify → {label}"))
+        }
         "sandbox_policy" => {
             if !session.trusted || session.no_approve() {
                 anyhow::bail!(
@@ -1185,6 +1213,7 @@ pub(super) fn canonical_setting_key(raw: &str) -> Option<&'static str> {
         "harness_profile" | "profile" => Some("harness_profile"),
         "sticky_lead_worker" | "sticky_worker" => Some("sticky_lead_worker"),
         "auxiliary_model" | "aux_model" => Some("auxiliary_model"),
+        "auto_verify" | "auto-verify" | "autoverify" => Some("auto_verify"),
         "sandbox_policy" | "sandbox" => Some("sandbox_policy"),
         "sandbox_network" | "sandbox_net" => Some("sandbox_network"),
         "sandbox_strict" | "strict" => Some("sandbox_strict"),
@@ -1253,7 +1282,7 @@ pub(in crate::interactive) async fn apply_setting_value(
 ) -> anyhow::Result<(String, String)> {
     let Some(key) = canonical_setting_key(raw_key) else {
         anyhow::bail!(
-            "Unknown setting '{raw_key}'. Available: permission_mode, thinking, auto_compact, theme, thinking_blocks, steering_mode, follow_up_mode, cache_retention, harness_profile, sticky_lead_worker, auxiliary_model, sandbox_policy, sandbox_network, sandbox_strict"
+            "Unknown setting '{raw_key}'. Available: permission_mode, thinking, auto_compact, theme, thinking_blocks, steering_mode, follow_up_mode, cache_retention, harness_profile, sticky_lead_worker, auxiliary_model, auto_verify, sandbox_policy, sandbox_network, sandbox_strict"
         );
     };
     let val = raw_value.trim();
@@ -1369,6 +1398,22 @@ pub(in crate::interactive) async fn apply_setting_value(
                 session.set_auxiliary_model_setting(Some(val.to_string()));
                 format!("Auxiliary model → {val}")
             }
+        }
+        "auto_verify" => {
+            let lower = val.to_ascii_lowercase();
+            let parsed = match lower.as_str() {
+                "auto" | "default" => None,
+                "on" | "true" | "yes" | "1" => Some(true),
+                "off" | "false" | "no" | "0" => Some(false),
+                _ => anyhow::bail!("Invalid auto_verify '{val}'. Choose: auto, on, off"),
+            };
+            session.settings.auto_verify = parsed;
+            let label = match parsed {
+                None => "auto",
+                Some(true) => "on",
+                Some(false) => "off",
+            };
+            format!("Post-edit auto-verify → {label}")
         }
         "sandbox_policy" => {
             if !session.trusted || session.no_approve() {

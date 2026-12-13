@@ -443,6 +443,8 @@ pub struct Settings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub harness_profile: Option<HarnessProfile>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_verify: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub web: Option<WebSettings>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_retention: Option<mehh_ai::CacheRetention>,
@@ -605,6 +607,7 @@ impl SettingsManager {
             lead_turns: overlay.lead_turns.or(base.lead_turns),
             sticky_lead_worker: overlay.sticky_lead_worker.or(base.sticky_lead_worker),
             harness_profile: overlay.harness_profile.or(base.harness_profile),
+            auto_verify: overlay.auto_verify.or(base.auto_verify),
             web: merge_web_settings(base.web, overlay.web),
             cache_retention: overlay.cache_retention.or(base.cache_retention),
             sandbox: merge_sandbox_settings(base.sandbox, overlay.sandbox),
@@ -648,6 +651,9 @@ impl SettingsManager {
             }
         }
         enforce_web_escalation_guard(&global.web, &mut local.web);
+        if local.auto_verify == Some(true) && global.auto_verify != Some(true) {
+            local.auto_verify = None;
+        }
         let project_cwd = project_cwd_from_settings_path(project_path);
         enforce_sandbox_escalation_guard(&global.sandbox, &mut local.sandbox, project_cwd);
         Ok(Self::merge(global, local))
@@ -921,6 +927,7 @@ mod tests {
             lead_turns: None,
             sticky_lead_worker: Some(false),
             harness_profile: Some(HarnessProfile::Guided),
+            auto_verify: Some(true),
             web: None,
             cache_retention: None,
             sandbox: None,
@@ -954,6 +961,7 @@ mod tests {
             lead_turns: Some(2),
             sticky_lead_worker: Some(false),
             harness_profile: Some(HarnessProfile::Minimal),
+            auto_verify: Some(false),
             web: None,
             cache_retention: None,
             sandbox: None,
@@ -976,6 +984,7 @@ mod tests {
             lead_turns: None,
             sticky_lead_worker: None,
             harness_profile: Some(HarnessProfile::Guided),
+            auto_verify: Some(true),
             web: None,
             cache_retention: None,
             sandbox: None,
@@ -1001,6 +1010,7 @@ mod tests {
         assert_eq!(merged.lead_turns, Some(2));
         assert_eq!(merged.sticky_lead_worker, Some(false));
         assert_eq!(merged.harness_profile, Some(HarnessProfile::Guided));
+        assert_eq!(merged.auto_verify, Some(true));
     }
 
     #[test]
@@ -1546,5 +1556,49 @@ mod tests {
             Some("anthropic/claude-haiku")
         );
         assert_eq!(parsed.sticky_lead_worker, Some(false));
+    }
+
+    #[test]
+    fn project_settings_cannot_enable_auto_verify_when_global_is_none_or_false() {
+        let dir = crate::TempTestDir::new("settings_auto_verify_clamp");
+        let global_path = dir.path().join("global.json");
+        let project_path = dir.path().join("project").join(".mehh").join("settings.json");
+
+        SettingsManager::save_file(&global_path, &Settings::default()).unwrap();
+        SettingsManager::save_file(
+            &project_path,
+            &Settings {
+                auto_verify: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let merged_none = SettingsManager::try_load_from_paths(&global_path, &project_path, true)
+            .unwrap();
+        assert_eq!(merged_none.auto_verify, None);
+
+        SettingsManager::save_file(
+            &global_path,
+            &Settings {
+                auto_verify: Some(false),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let merged_false = SettingsManager::try_load_from_paths(&global_path, &project_path, true)
+            .unwrap();
+        assert_eq!(merged_false.auto_verify, Some(false));
+
+        SettingsManager::save_file(
+            &global_path,
+            &Settings {
+                auto_verify: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let merged_true = SettingsManager::try_load_from_paths(&global_path, &project_path, true)
+            .unwrap();
+        assert_eq!(merged_true.auto_verify, Some(true));
     }
 }

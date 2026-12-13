@@ -553,6 +553,9 @@ impl AgentSession {
         let after_audit = self.audit_log.clone();
         let after_deferred_catalog = self.deferred_catalog.clone();
         let after_savings = self.context_savings.clone();
+        let after_auto_verify = self.auto_verify_runtime();
+        let after_cwd = self.cwd.clone();
+        let after_inspection = self.inspection_manager.clone();
         config.after_tool_call = Some(Arc::new(move |after_ctx, _cancel| {
             mehh_ai::lock_recover(&lead_worker_outcomes).record_tool_outcome(after_ctx.is_error);
             if let Some(savings) = after_ctx
@@ -569,26 +572,58 @@ impl AgentSession {
                         .record(raw as usize, sent as usize);
                 }
             }
-            let mut unwrapped_ctx_opt = None;
-            if after_ctx.tool_call.name == "call_deferred_tool" {
-                if let Some(Ok(target)) = after_deferred_catalog
-                    .as_deref()
-                    .map(|cat| crate::tool_search::unwrap_deferred_call_target(cat, &after_ctx.args))
-                {
-                    let mut cloned = after_ctx.clone();
-                    cloned.tool_call.name = target.name;
-                    cloned.args = target.args;
-                    unwrapped_ctx_opt = Some(cloned);
+            let after_sb = after_sb.clone();
+            let after_audit = after_audit.clone();
+            let after_deferred_catalog = after_deferred_catalog.clone();
+            let after_cwd = after_cwd.clone();
+            let after_inspection = after_inspection.clone();
+            Box::pin(async move {
+                let mut unwrapped_ctx_opt = None;
+                if after_ctx.tool_call.name == "call_deferred_tool" {
+                    if let Some(Ok(target)) = after_deferred_catalog
+                        .as_deref()
+                        .map(|cat| crate::tool_search::unwrap_deferred_call_target(cat, &after_ctx.args))
+                    {
+                        let mut cloned = after_ctx.clone();
+                        cloned.tool_call.name = target.name;
+                        cloned.args = target.args;
+                        unwrapped_ctx_opt = Some(cloned);
+                    }
                 }
-            }
-            let effective_after_ctx = unwrapped_ctx_opt.as_ref().unwrap_or(&after_ctx);
-            let outcome = crate::audit::apply_after_tool_security(
-                effective_after_ctx,
-                Some(&after_sb),
-                Some(&after_audit),
-                "",
-            );
-            Box::pin(async move { outcome })
+                let mut owned_ctx = unwrapped_ctx_opt.unwrap_or(after_ctx);
+                let mut attached_verify_content = None;
+                if matches!(
+                    owned_ctx.tool_call.name.as_str(),
+                    "write" | "edit" | "apply_patch"
+                ) && !owned_ctx.is_error
+                {
+                    if let Some(note) = crate::post_edit_check::verify_modified_files(
+                        &owned_ctx,
+                        &after_cwd,
+                        after_auto_verify,
+                        Some(&after_sb),
+                        Some(&after_inspection),
+                    )
+                    .await
+                    {
+                        crate::post_edit_check::append_verification_note_to_content(
+                            &mut owned_ctx.result.content,
+                            &note,
+                        );
+                        attached_verify_content = Some(owned_ctx.result.content.clone());
+                    }
+                }
+                let mut outcome = crate::audit::apply_after_tool_security(
+                    &owned_ctx,
+                    Some(&after_sb),
+                    Some(&after_audit),
+                    "",
+                );
+                if outcome.content.is_none() {
+                    outcome.content = attached_verify_content;
+                }
+                outcome
+            })
         }));
 
         let todo_state = self.todo_state.clone();

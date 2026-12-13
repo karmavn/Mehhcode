@@ -1353,6 +1353,15 @@ impl AgentSession {
         *mehh_ai::lock_recover(&self.context_savings)
     }
 
+    pub fn auto_verify_runtime(&self) -> crate::post_edit_check::AutoVerifyRuntime {
+        crate::post_edit_check::AutoVerifyRuntime {
+            trusted: self.trusted,
+            no_approve: self.cli_session_overrides.no_approve,
+            harness_profile: self.settings.harness_profile.unwrap_or_default(),
+            auto_verify: self.settings.auto_verify,
+        }
+    }
+
     pub fn record_context_savings(&self, raw_bytes: usize, sent_bytes: usize) {
         mehh_ai::lock_recover(&self.context_savings).record(raw_bytes, sent_bytes);
     }

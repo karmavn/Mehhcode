@@ -707,7 +707,7 @@ fn build_command_spec(kind: ShellKind, command: &str) -> CommandSpec {
     }
 }
 
-pub(crate) struct ShellSandboxOutcome {
+pub struct ShellSandboxOutcome {
     pub policy: mehh_sandbox::SandboxPolicy,
     pub network: mehh_sandbox::NetworkMode,
     pub status: Option<mehh_sandbox::SandboxStatus>,
@@ -789,7 +789,7 @@ pub(crate) async fn execute_shell_tool(
     finalize_shell_tool_result(outcome, sandbox_cfg.policy)
 }
 
-pub(crate) struct ShellOutcome {
+pub struct ShellOutcome {
     pub text: String,
     pub raw_bytes: usize,
     pub sent_bytes: usize,
@@ -1044,6 +1044,42 @@ pub(crate) async fn run_shell_with_config(
     sandbox_config: Option<&mehh_sandbox::SandboxConfig>,
 ) -> Result<ShellOutcome, String> {
     let spec = build_command_spec(kind, command);
+    run_command_spec_with_config(
+        spec,
+        cwd,
+        timeout_ms,
+        cancel,
+        on_update,
+        sandbox_config,
+    )
+    .await
+}
+
+/// Executes `(program, args)` directly without a shell wrapper under the active sandbox
+/// and `ProcessTreeGuard`. Used by internal host checks such as post-edit verification.
+pub async fn run_program_sandboxed(
+    program: &str,
+    args: &[String],
+    cwd: &Path,
+    timeout_ms: u64,
+    cancel: CancellationToken,
+    sandbox_config: Option<&mehh_sandbox::SandboxConfig>,
+) -> Result<ShellOutcome, String> {
+    let spec = CommandSpec {
+        program: program.to_string(),
+        args: args.to_vec(),
+    };
+    run_command_spec_with_config(spec, cwd, timeout_ms, cancel, None, sandbox_config).await
+}
+
+async fn run_command_spec_with_config(
+    spec: CommandSpec,
+    cwd: &Path,
+    timeout_ms: u64,
+    cancel: CancellationToken,
+    on_update: Option<AgentToolUpdateCallback>,
+    sandbox_config: Option<&mehh_sandbox::SandboxConfig>,
+) -> Result<ShellOutcome, String> {
     let mut active_proxy: Option<mehh_sandbox::SandboxNetworkProxy> = None;
     let deadline = tokio::time::sleep(Duration::from_millis(timeout_ms));
     tokio::pin!(deadline);

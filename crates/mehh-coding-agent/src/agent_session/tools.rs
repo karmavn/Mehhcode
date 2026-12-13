@@ -346,7 +346,8 @@ impl AgentSession {
             .with_temperature(self.settings.temperature)
             .with_max_tokens(self.settings.max_tokens)
             .with_sandbox_config(self.sandbox_config.clone())
-            .with_audit_log(self.audit_log.clone()),
+            .with_audit_log(self.audit_log.clone())
+            .with_auto_verify(self.auto_verify_runtime()),
         )
     }
 

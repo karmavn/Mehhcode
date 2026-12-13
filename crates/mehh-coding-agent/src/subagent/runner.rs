@@ -700,15 +700,24 @@ impl SubagentTool {
             }
         });
 
-        if lead_worker.is_some() || self.sandbox_config.is_some() || self.audit_log.is_some() {
+        if lead_worker.is_some()
+            || self.sandbox_config.is_some()
+            || self.audit_log.is_some()
+            || self.auto_verify.is_some()
+        {
             let lw = lead_worker.cloned();
             let sb = self.sandbox_config.clone();
             let audit = self.audit_log.clone();
+            let auto_verify = self.auto_verify;
+            let verify_cwd = self.cwd.clone();
+            let verify_insp = self.inspection_manager.clone();
             let child_sid = format!("subagent:{}", identity.agent_id);
-            base_config.after_tool_call = Some(Arc::new(move |after_ctx, _cancel| {
+            base_config.after_tool_call = Some(Arc::new(move |mut after_ctx, _cancel| {
                 let lw = lw.clone();
                 let sb = sb.clone();
                 let audit = audit.clone();
+                let verify_cwd = verify_cwd.clone();
+                let verify_insp = verify_insp.clone();
                 let child_sid = child_sid.clone();
                 Box::pin(async move {
                     if let Some(ref lw) = lw {
@@ -716,12 +725,40 @@ impl SubagentTool {
                             .unwrap_or_else(PoisonError::into_inner)
                             .record_tool_outcome(after_ctx.is_error);
                     }
-                    crate::audit::apply_after_tool_security(
+                    let mut attached_verify_content = None;
+                    if let Some(rt) = auto_verify {
+                        if matches!(
+                            after_ctx.tool_call.name.as_str(),
+                            "write" | "edit" | "apply_patch"
+                        ) && !after_ctx.is_error
+                        {
+                            if let Some(note) = crate::post_edit_check::verify_modified_files(
+                                &after_ctx,
+                                &verify_cwd,
+                                rt,
+                                sb.as_ref(),
+                                verify_insp.as_deref(),
+                            )
+                            .await
+                            {
+                                crate::post_edit_check::append_verification_note_to_content(
+                                    &mut after_ctx.result.content,
+                                    &note,
+                                );
+                                attached_verify_content = Some(after_ctx.result.content.clone());
+                            }
+                        }
+                    }
+                    let mut outcome = crate::audit::apply_after_tool_security(
                         &after_ctx,
                         sb.as_ref(),
                         audit.as_deref(),
                         &child_sid,
-                    )
+                    );
+                    if outcome.content.is_none() {
+                        outcome.content = attached_verify_content;
+                    }
+                    outcome
                 })
             }));
         }

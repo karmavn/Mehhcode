@@ -1,0 +1,976 @@
+//! Adaptive batch-aware post-edit verification (Level 0 instant syntax checks +
+//! Level 1 sandboxed toolchain checks with strict trust/mode/permission gating).
+
+use std::path::{Path, PathBuf};
+
+use mehh_agent::types::AfterToolCallContext;
+use mehh_ai::{AssistantContentBlock, ToolResultContentBlock};
+use mehh_sandbox::{NetworkMode, SandboxConfig, SandboxPolicy};
+use tokio_util::sync::CancellationToken;
+
+use crate::settings::HarnessProfile;
+use crate::tool_inspection::{PermissionMode, ToolInspectionManager};
+
+const LEVEL1_TIMEOUT_MS: u64 = 4_000;
+const MAX_VERIFY_OUTPUT_CHARS: usize = 1_500;
+const MAX_LEVEL0_FILE_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Compact runtime flags controlling post-edit auto-verification across parent and subagents.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AutoVerifyRuntime {
+    pub trusted: bool,
+    pub no_approve: bool,
+    pub harness_profile: HarnessProfile,
+    pub auto_verify: Option<bool>,
+}
+
+/// Returns whether Level 1 toolchain verification is enabled by policy (`auto_verify`
+/// explicit setting, or defaulting on only under [`HarnessProfile::Guided`]).
+pub fn level1_enabled(rt: AutoVerifyRuntime) -> bool {
+    rt.auto_verify
+        .unwrap_or(matches!(rt.harness_profile, HarnessProfile::Guided))
+}
+
+/// Returns `true` when `after_ctx` is `apply_patch` or the final file-mutation tool
+/// call (`write`/`edit`/`apply_patch`) emitted in the current `AssistantMessage`.
+pub fn is_last_file_mutation_in_batch(after_ctx: &AfterToolCallContext) -> bool {
+    if after_ctx.tool_call.name == "apply_patch" {
+        return true;
+    }
+    let last_id = after_ctx
+        .assistant_message
+        .content
+        .iter()
+        .rev()
+        .find_map(|block| match block {
+            AssistantContentBlock::ToolCall(tc)
+                if matches!(tc.name.as_str(), "write" | "edit" | "apply_patch") =>
+            {
+                Some(tc.id.as_str())
+            }
+            _ => None,
+        });
+    match last_id {
+        Some(id) => id == after_ctx.tool_call.id,
+        None => true,
+    }
+}
+
+fn is_skipped_cargo_meta_file(path: &Path) -> bool {
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    if file_name.eq_ignore_ascii_case("build.rs") || file_name.eq_ignore_ascii_case("Cargo.toml") {
+        return true;
+    }
+    path.components().any(|c| {
+        c.as_os_str()
+            .to_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case(".cargo"))
+    })
+}
+
+/// Evaluates whether Level 1 verification is permitted for `path` given trust, mode,
+/// sandbox policy, batch position, and explicit `NeverAllow` rules.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn level1_precheck_allowed(
+    rt: AutoVerifyRuntime,
+    mode: PermissionMode,
+    sandbox_policy: SandboxPolicy,
+    path: &Path,
+    is_last_in_batch: bool,
+    is_error: bool,
+    inspector: Option<&ToolInspectionManager>,
+    cwd: &Path,
+) -> bool {
+    if is_error || !rt.trusted || rt.no_approve || !level1_enabled(rt) || !is_last_in_batch {
+        return false;
+    }
+    if !matches!(mode, PermissionMode::SmartApprove | PermissionMode::Auto) {
+        return false;
+    }
+    if sandbox_policy == SandboxPolicy::ReadOnly {
+        return false;
+    }
+    if is_skipped_cargo_meta_file(path) {
+        return false;
+    }
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let cmd_preview = match ext.as_str() {
+        "rs" => "cargo check",
+        "py" => "python -I",
+        _ => return false,
+    };
+    if inspector.is_some_and(|mgr| mgr.is_command_denied_by_rules(cmd_preview, cwd)) {
+        return false;
+    }
+    true
+}
+
+fn resolve_rel_or_abs(cwd: &Path, raw: &str) -> PathBuf {
+    let p = Path::new(raw);
+    if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        cwd.join(p)
+    }
+}
+
+fn push_unique_path(out: &mut Vec<PathBuf>, candidate: PathBuf) {
+    if !out.contains(&candidate) {
+        out.push(candidate);
+    }
+}
+
+fn extract_current_paths(after_ctx: &AfterToolCallContext, cwd: &Path) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    match after_ctx.tool_call.name.as_str() {
+        "write" | "edit" => {
+            if let Some(p) = after_ctx.args.get("path").and_then(|v| v.as_str()) {
+                push_unique_path(&mut paths, resolve_rel_or_abs(cwd, p));
+            }
+        }
+        "apply_patch" => {
+            if let Some(files) = after_ctx
+                .result
+                .details
+                .as_ref()
+                .and_then(|d| d.get("files"))
+                .and_then(|v| v.as_array())
+            {
+                for item in files {
+                    let op = item.get("op").and_then(|v| v.as_str()).unwrap_or("");
+                    if op == "delete" {
+                        continue;
+                    }
+                    if let Some(p) = item.get("path").and_then(|v| v.as_str()) {
+                        push_unique_path(&mut paths, resolve_rel_or_abs(cwd, p));
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    paths
+}
+
+fn extract_batch_paths(after_ctx: &AfterToolCallContext, cwd: &Path) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    for block in &after_ctx.assistant_message.content {
+        if let AssistantContentBlock::ToolCall(tc) = block {
+            if matches!(tc.name.as_str(), "write" | "edit") {
+                if let Some(p) = tc.arguments.get("path").and_then(|v| v.as_str()) {
+                    push_unique_path(&mut paths, resolve_rel_or_abs(cwd, p));
+                }
+            }
+        }
+    }
+    for p in extract_current_paths(after_ctx, cwd) {
+        push_unique_path(&mut paths, p);
+    }
+    paths
+}
+
+fn check_rust_raw_string_start(bytes: &[u8], k: usize) -> Option<(usize, usize)> {
+    if k > 0 && (bytes[k - 1].is_ascii_alphanumeric() || bytes[k - 1] == b'_') {
+        return None;
+    }
+    let offset = match (bytes.get(k), bytes.get(k + 1)) {
+        (Some(&b'r'), _) => 1,
+        (Some(&(b'b' | b'c')), Some(&b'r')) => 2,
+        _ => return None,
+    };
+    let mut hashes = 0usize;
+    while bytes.get(k + offset + hashes) == Some(&b'#') {
+        hashes += 1;
+    }
+    if bytes.get(k + offset + hashes) == Some(&b'"') {
+        Some((offset + hashes + 1, hashes))
+    } else {
+        None
+    }
+}
+
+fn check_rust_char_literal_len(bytes: &[u8], start: usize) -> Option<usize> {
+    if bytes.get(start) != Some(&b'\'') {
+        return None;
+    }
+    let rest = std::str::from_utf8(bytes.get(start + 1..)?).ok()?;
+    let mut it = rest.chars();
+    let first = it.next()?;
+    let second = it.next()?;
+    if first != '\\' && second != '\'' {
+        return None;
+    }
+    let mut escaped = first == '\\';
+    for (char_offset, (rel_byte, ch)) in (2usize..).zip(rest.char_indices().skip(1)) {
+        if escaped {
+            escaped = false;
+        } else if ch == '\\' {
+            escaped = true;
+        } else if ch == '\'' {
+            return Some(1 + rel_byte + ch.len_utf8());
+        }
+        if char_offset > 12 {
+            return None;
+        }
+    }
+    None
+}
+
+/// Instant (<5ms) bracket/delimiter balance checker respecting comments, strings,
+/// Rust lifetimes/raw strings, and JS/TS template literals.
+pub(crate) fn check_balanced_delimiters(
+    source: &str,
+    is_rust: bool,
+    is_js_ts: bool,
+) -> Option<String> {
+    #[derive(Clone, Copy)]
+    enum State {
+        Code,
+        LineComment,
+        BlockComment(usize),
+        DoubleQuote { escaped: bool },
+        SingleQuote { escaped: bool },
+        RustRawString(usize),
+        TemplateLiteral { escaped: bool },
+    }
+
+    let bytes = source.as_bytes();
+    let mut i = 0usize;
+    let mut line = 1usize;
+    let mut state = State::Code;
+    let mut stack: Vec<(char, usize)> = Vec::new();
+    let mut template_expr_depths: Vec<usize> = Vec::new();
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        let next = bytes.get(i + 1).copied();
+
+        match state {
+            State::LineComment => {
+                if b == b'\n' {
+                    line += 1;
+                    state = State::Code;
+                }
+                i += 1;
+            }
+            State::BlockComment(mut depth) => {
+                if b == b'\n' {
+                    line += 1;
+                    i += 1;
+                } else if is_rust && b == b'/' && next == Some(b'*') {
+                    depth += 1;
+                    state = State::BlockComment(depth);
+                    i += 2;
+                } else if b == b'*' && next == Some(b'/') {
+                    depth -= 1;
+                    state = if depth == 0 {
+                        State::Code
+                    } else {
+                        State::BlockComment(depth)
+                    };
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            State::DoubleQuote { mut escaped } => {
+                if b == b'\n' {
+                    line += 1;
+                }
+                if escaped {
+                    escaped = false;
+                } else if b == b'\\' {
+                    escaped = true;
+                } else if b == b'"' {
+                    state = State::Code;
+                    i += 1;
+                    continue;
+                }
+                state = State::DoubleQuote { escaped };
+                i += 1;
+            }
+            State::SingleQuote { mut escaped } => {
+                if b == b'\n' {
+                    line += 1;
+                }
+                if escaped {
+                    escaped = false;
+                } else if b == b'\\' {
+                    escaped = true;
+                } else if b == b'\'' {
+                    state = State::Code;
+                    i += 1;
+                    continue;
+                }
+                state = State::SingleQuote { escaped };
+                i += 1;
+            }
+            State::RustRawString(hashes) => {
+                if b == b'\n' {
+                    line += 1;
+                    i += 1;
+                } else if b == b'"'
+                    && (1..=hashes).all(|h| bytes.get(i + h) == Some(&b'#'))
+                {
+                    state = State::Code;
+                    i += 1 + hashes;
+                } else {
+                    i += 1;
+                }
+            }
+            State::TemplateLiteral { mut escaped } => {
+                if b == b'\n' {
+                    line += 1;
+                }
+                if escaped {
+                    escaped = false;
+                    state = State::TemplateLiteral { escaped };
+                    i += 1;
+                } else if b == b'\\' {
+                    state = State::TemplateLiteral { escaped: true };
+                    i += 1;
+                } else if b == b'`' {
+                    state = State::Code;
+                    i += 1;
+                } else if b == b'$' && next == Some(b'{') {
+                    template_expr_depths.push(stack.len());
+                    stack.push(('{', line));
+                    state = State::Code;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            State::Code => {
+                if b == b'\n' {
+                    line += 1;
+                    i += 1;
+                } else if b == b'/' && next == Some(b'/') {
+                    state = State::LineComment;
+                    i += 2;
+                } else if b == b'/' && next == Some(b'*') {
+                    state = State::BlockComment(1);
+                    i += 2;
+                } else if is_rust {
+                    if let Some((prefix_len, hashes)) = check_rust_raw_string_start(bytes, i) {
+                        state = State::RustRawString(hashes);
+                        i += prefix_len;
+                    } else if b == b'\'' {
+                        if let Some(len) = check_rust_char_literal_len(bytes, i) {
+                            i += len;
+                        } else {
+                            // Rust lifetime `'a` or `'static` -> consume just `'`
+                            i += 1;
+                        }
+                    } else if b == b'"' {
+                        state = State::DoubleQuote { escaped: false };
+                        i += 1;
+                    } else {
+                        match b {
+                            b'(' | b'[' | b'{' => stack.push((b as char, line)),
+                            b')' | b']' | b'}' => {
+                                let expected = match b {
+                                    b')' => '(',
+                                    b']' => '[',
+                                    _ => '{',
+                                };
+                                match stack.pop() {
+                                    Some((open, _)) if open == expected => {}
+                                    Some((open, open_line)) => {
+                                        return Some(format!(
+                                            "Unbalanced delimiter: expected matching close for '{open}' (line {open_line}), found '{}' at line {line}",
+                                            b as char
+                                        ));
+                                    }
+                                    None => {
+                                        return Some(format!(
+                                            "Unexpected closing delimiter '{}' at line {line}",
+                                            b as char
+                                        ));
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                        i += 1;
+                    }
+                } else if b == b'"' {
+                    state = State::DoubleQuote { escaped: false };
+                    i += 1;
+                } else if b == b'\'' {
+                    state = State::SingleQuote { escaped: false };
+                    i += 1;
+                } else if is_js_ts && b == b'`' {
+                    state = State::TemplateLiteral { escaped: false };
+                    i += 1;
+                } else {
+                    match b {
+                        b'(' | b'[' | b'{' => stack.push((b as char, line)),
+                        b')' | b']' | b'}' => {
+                            let expected = match b {
+                                b')' => '(',
+                                b']' => '[',
+                                _ => '{',
+                            };
+                            match stack.pop() {
+                                Some((open, _)) if open == expected => {
+                                    if b == b'}' && template_expr_depths.last() == Some(&stack.len())
+                                    {
+                                        template_expr_depths.pop();
+                                        state = State::TemplateLiteral { escaped: false };
+                                    }
+                                }
+                                Some((open, open_line)) => {
+                                    return Some(format!(
+                                        "Unbalanced delimiter: expected matching close for '{open}' (line {open_line}), found '{}' at line {line}",
+                                        b as char
+                                    ));
+                                }
+                                None => {
+                                    return Some(format!(
+                                        "Unexpected closing delimiter '{}' at line {line}",
+                                        b as char
+                                    ));
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                    i += 1;
+                }
+            }
+        }
+    }
+
+    if let Some((open, open_line)) = stack.last() {
+        return Some(format!(
+            "Unclosed '{open}' opened at line {open_line}"
+        ));
+    }
+    None
+}
+
+async fn check_level0_file(path: &Path, cwd: &Path) -> Option<String> {
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let is_json = ext == "json";
+    let is_rust = ext == "rs";
+    let is_js_ts = matches!(ext.as_str(), "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs");
+    let is_brace_lang = is_rust
+        || is_js_ts
+        || matches!(ext.as_str(), "go" | "c" | "h" | "cpp" | "hpp" | "cc" | "java");
+    if !is_json && !is_brace_lang {
+        return None;
+    }
+
+    let meta = tokio::fs::metadata(path).await.ok()?;
+    if !meta.is_file() || meta.len() > MAX_LEVEL0_FILE_BYTES {
+        return None;
+    }
+    let content = tokio::fs::read_to_string(path).await.ok()?;
+    let rel = path
+        .strip_prefix(cwd)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .replace('\\', "/");
+
+    if is_json {
+        if let Err(err) = serde_json::from_str::<serde_json::Value>(&content) {
+            return Some(format!("JSON syntax error in {rel}: {err}"));
+        }
+        return None;
+    }
+
+    check_balanced_delimiters(&content, is_rust, is_js_ts)
+        .map(|msg| format!("Syntax balance check failed in {rel}: {msg}"))
+}
+
+fn find_nearest_cargo_package(file: &Path, cwd: &Path) -> Option<(PathBuf, Option<String>)> {
+    let mut dir = file.parent();
+    while let Some(d) = dir {
+        let manifest = d.join("Cargo.toml");
+        if manifest.is_file() {
+            let content = std::fs::read_to_string(&manifest).ok()?;
+            let pkg_name = parse_cargo_package_name(&content);
+            return Some((d.to_path_buf(), pkg_name));
+        }
+        if d == cwd {
+            break;
+        }
+        dir = d.parent();
+    }
+    None
+}
+
+fn parse_cargo_package_name(cargo_toml: &str) -> Option<String> {
+    let mut in_package = false;
+    for raw in cargo_toml.lines() {
+        let line = raw.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            in_package = line.eq_ignore_ascii_case("[package]");
+            continue;
+        }
+        if in_package {
+            if let Some((k, v)) = line.split_once('=') {
+                if k.trim() == "name" {
+                    let trimmed = v.trim().trim_matches(|c| c == '"' || c == '\'');
+                    if !trimmed.is_empty() {
+                        return Some(trimmed.to_string());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn clip_verify_output(s: &str) -> String {
+    let char_count = s.chars().count();
+    if char_count <= MAX_VERIFY_OUTPUT_CHARS {
+        return s.trim().to_string();
+    }
+    let clipped: String = s.chars().take(MAX_VERIFY_OUTPUT_CHARS).collect();
+    format!("{}\n... [verification output truncated]", clipped.trim_end())
+}
+
+async fn run_sandboxed_toolchain_check(
+    program: &str,
+    args: &[String],
+    run_cwd: &Path,
+    sandbox_cfg: &SandboxConfig,
+) -> Option<(bool, String)> {
+    let cancel = CancellationToken::new();
+    match mehh_tools::core::shell::run_program_sandboxed(
+        program,
+        args,
+        run_cwd,
+        LEVEL1_TIMEOUT_MS,
+        cancel,
+        Some(sandbox_cfg),
+    )
+    .await
+    {
+        Ok(outcome) => {
+            if outcome.aborted_reason.is_some() {
+                return None;
+            }
+            let status = outcome.exit_status?;
+            if status.success() {
+                None
+            } else {
+                Some((false, clip_verify_output(&outcome.text)))
+            }
+        }
+        Err(_) => None,
+    }
+}
+
+async fn check_level1_batch(
+    paths: &[PathBuf],
+    cwd: &Path,
+    rt: AutoVerifyRuntime,
+    mode: PermissionMode,
+    sandbox_cfg: &SandboxConfig,
+    is_last_in_batch: bool,
+    inspector: Option<&ToolInspectionManager>,
+) -> Vec<String> {
+    let mut diagnostics = Vec::new();
+    let mut checked_cargo_pkgs: Vec<(PathBuf, Option<String>)> = Vec::new();
+    let mut checked_py: Vec<PathBuf> = Vec::new();
+
+    for path in paths {
+        if !level1_precheck_allowed(
+            rt,
+            mode,
+            sandbox_cfg.policy,
+            path,
+            is_last_in_batch,
+            false,
+            inspector,
+            cwd,
+        ) {
+            continue;
+        }
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if ext == "rs" {
+            if let Some(pkg) = find_nearest_cargo_package(path, cwd) {
+                if !checked_cargo_pkgs.contains(&pkg) {
+                    checked_cargo_pkgs.push(pkg);
+                }
+            }
+        } else if ext == "py" && !checked_py.contains(path) {
+            checked_py.push(path.clone());
+        }
+    }
+
+    for (manifest_dir, pkg_name) in checked_cargo_pkgs {
+        let mut args = vec!["check".to_string()];
+        if let Some(ref pkg) = pkg_name {
+            args.push("-p".to_string());
+            args.push(pkg.clone());
+        }
+        args.push("--message-format=short".to_string());
+        args.push("--quiet".to_string());
+        if sandbox_cfg.network == NetworkMode::Off {
+            args.push("--offline".to_string());
+        }
+        if let Some((false, msg)) =
+            run_sandboxed_toolchain_check("cargo", &args, &manifest_dir, sandbox_cfg).await
+        {
+            if !msg.is_empty() && msg != "(no output)" {
+                diagnostics.push(format!("cargo check failed:\n{msg}"));
+            }
+        }
+    }
+
+    for py_path in checked_py {
+        let file_str = py_path.to_string_lossy().into_owned();
+        let args = vec![
+            "-I".to_string(),
+            "-B".to_string(),
+            "-c".to_string(),
+            "import ast, sys; ast.parse(open(sys.argv[1], 'rb').read(), sys.argv[1])".to_string(),
+            "--".to_string(),
+            file_str,
+        ];
+        if let Some((false, msg)) =
+            run_sandboxed_toolchain_check("python", &args, cwd, sandbox_cfg).await
+        {
+            if !msg.is_empty() && msg != "(no output)" {
+                diagnostics.push(format!("python ast check failed:\n{msg}"));
+            }
+        }
+    }
+
+    diagnostics
+}
+
+/// Runs Level 0 syntax checks on the current file-mutation tool call and (when gated)
+/// Level 1 sandboxed toolchain checks on the completed batch.
+pub(crate) async fn verify_modified_files(
+    after_ctx: &AfterToolCallContext,
+    cwd: &Path,
+    rt: AutoVerifyRuntime,
+    sandbox_config: Option<&mehh_tools::SharedSandboxConfig>,
+    inspector: Option<&ToolInspectionManager>,
+) -> Option<String> {
+    if after_ctx.is_error
+        || !matches!(
+            after_ctx.tool_call.name.as_str(),
+            "write" | "edit" | "apply_patch"
+        )
+    {
+        return None;
+    }
+
+    let current_paths = extract_current_paths(after_ctx, cwd);
+    if current_paths.is_empty() {
+        return None;
+    }
+
+    let mut notes = Vec::new();
+    for path in &current_paths {
+        if let Some(err) = check_level0_file(path, cwd).await {
+            notes.push(err);
+        }
+    }
+
+    if let Some(insp) = inspector {
+        let mode = insp.current_permission_mode();
+        let sb_cfg = sandbox_config
+            .map(|sb| mehh_ai::read_recover(sb).clone())
+            .unwrap_or_default();
+        let is_last = is_last_file_mutation_in_batch(after_ctx);
+        if is_last && level1_enabled(rt) && rt.trusted && !rt.no_approve {
+            let batch_paths = extract_batch_paths(after_ctx, cwd);
+            let l1_notes = check_level1_batch(
+                &batch_paths,
+                cwd,
+                rt,
+                mode,
+                &sb_cfg,
+                is_last,
+                Some(insp),
+            )
+            .await;
+            notes.extend(l1_notes);
+        }
+    }
+
+    if notes.is_empty() {
+        None
+    } else {
+        Some(notes.join("\n"))
+    }
+}
+
+/// Appends `[auto-verify]` diagnostics onto a tool result content block list before redaction/audit.
+pub(crate) fn append_verification_note_to_content(
+    content: &mut Vec<ToolResultContentBlock>,
+    note: &str,
+) {
+    let trimmed = note.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let formatted = format!("[auto-verify]\n{trimmed}");
+    if let Some(ToolResultContentBlock::Text(last_text)) = content.last_mut() {
+        if !last_text.text.is_empty() {
+            last_text.text.push_str("\n\n");
+        }
+        last_text.text.push_str(&formatted);
+    } else {
+        content.push(ToolResultContentBlock::Text(mehh_ai::TextContent {
+            text: formatted,
+            text_signature: None,
+        }));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mehh_agent::types::AgentContext;
+    use mehh_ai::ToolCall;
+    use std::sync::Arc;
+
+    fn make_after_ctx(
+        calls: Vec<(&str, &str, &str)>,
+        call_idx: usize,
+        is_error: bool,
+    ) -> AfterToolCallContext {
+        let mut assistant_message = mehh_ai::faux_assistant_message("");
+        assistant_message.content = calls
+            .iter()
+            .map(|(id, name, path)| {
+                AssistantContentBlock::ToolCall(ToolCall {
+                    id: (*id).to_string(),
+                    name: (*name).to_string(),
+                    arguments: serde_json::json!({ "path": path })
+                        .as_object()
+                        .unwrap()
+                        .clone(),
+                    arguments_error: None,
+                    thought_signature: None,
+                })
+            })
+            .collect();
+        let (id, name, path) = calls[call_idx];
+        let args = serde_json::json!({ "path": path })
+            .as_object()
+            .unwrap()
+            .clone();
+        AfterToolCallContext {
+            assistant_message,
+            tool_call: ToolCall {
+                id: id.to_string(),
+                name: name.to_string(),
+                arguments: args.clone(),
+                arguments_error: None,
+                thought_signature: None,
+            },
+            args,
+            result: mehh_agent::AgentToolResult::text("ok"),
+            is_error,
+            duration_ms: Some(1),
+            context: AgentContext {
+                messages: Arc::new(Vec::new()),
+                tools: None,
+            },
+        }
+    }
+
+    #[test]
+    fn level0_checks_json_and_balanced_delimiters_ignoring_strings_and_comments() {
+        // Valid Rust with lifetimes, raw strings containing unmatched `{`, comments, char literals.
+        let valid_rs = r##"
+// comment with { [ (
+fn foo<'a>(x: &'a str) -> &'static str {
+    /* nested /* { [ */ */
+    let raw = r#"{{(("unclosed"#;
+    let ch = '{';
+    let s = "}])";
+    let _ = (raw, ch, s);
+    x
+}
+"##;
+        assert_eq!(check_balanced_delimiters(valid_rs, true, false), None);
+
+        // Unbalanced Rust triggers diagnostic
+        let bad_rs = "fn foo() {\n  let v = vec![1, 2;\n}\n";
+        assert!(check_balanced_delimiters(bad_rs, true, false).is_some());
+
+        // Valid TS template literal interpolation with strings inside
+        let valid_ts = "const s = `hi ${obj['{'] + (() => '}')()}`;";
+        assert_eq!(check_balanced_delimiters(valid_ts, false, true), None);
+
+        // Unbalanced TS triggers diagnostic
+        assert!(check_balanced_delimiters("function f() { return [1, 2; }", false, true).is_some());
+    }
+
+    #[tokio::test]
+    async fn level0_runs_even_on_invalid_json_file() {
+        let dir = crate::TempTestDir::new("post_edit_l0_json");
+        let p = dir.path().join("bad.json");
+        std::fs::write(&p, "{ \"a\": [1, 2 }").unwrap();
+        let err = check_level0_file(&p, dir.path()).await.unwrap();
+        assert!(err.contains("JSON syntax error"), "{err}");
+
+        let ok_p = dir.path().join("good.json");
+        std::fs::write(&ok_p, "{ \"a\": [1, 2] }").unwrap();
+        assert_eq!(check_level0_file(&ok_p, dir.path()).await, None);
+    }
+
+    #[test]
+    fn batch_detection_and_level1_security_gates() {
+        // Two edits in one assistant message: first returns false, last returns true; apply_patch always true.
+        let first = make_after_ctx(
+            vec![("c1", "edit", "src/a.rs"), ("c2", "write", "src/b.rs")],
+            0,
+            false,
+        );
+        let second = make_after_ctx(
+            vec![("c1", "edit", "src/a.rs"), ("c2", "write", "src/b.rs")],
+            1,
+            false,
+        );
+        assert!(!is_last_file_mutation_in_batch(&first));
+        assert!(is_last_file_mutation_in_batch(&second));
+        let patch_ctx = make_after_ctx(vec![("p1", "apply_patch", "")], 0, false);
+        assert!(is_last_file_mutation_in_batch(&patch_ctx));
+
+        let guided = AutoVerifyRuntime {
+            trusted: true,
+            no_approve: false,
+            harness_profile: HarnessProfile::Guided,
+            auto_verify: None,
+        };
+        let rs_file = Path::new("src/lib.rs");
+        let cwd = Path::new(".");
+
+        assert!(level1_precheck_allowed(
+            guided,
+            PermissionMode::SmartApprove,
+            SandboxPolicy::WorkspaceWrite,
+            rs_file,
+            true,
+            false,
+            None,
+            cwd,
+        ));
+
+        // Forbidden modes, untrusted, no_approve, ReadOnly sandbox, skipped files, or NeverAllow rule:
+        assert!(!level1_precheck_allowed(
+            guided,
+            PermissionMode::Chat,
+            SandboxPolicy::WorkspaceWrite,
+            rs_file,
+            true,
+            false,
+            None,
+            cwd,
+        ));
+        assert!(!level1_precheck_allowed(
+            guided,
+            PermissionMode::Approve,
+            SandboxPolicy::WorkspaceWrite,
+            rs_file,
+            true,
+            false,
+            None,
+            cwd,
+        ));
+        assert!(!level1_precheck_allowed(
+            AutoVerifyRuntime { trusted: false, ..guided },
+            PermissionMode::SmartApprove,
+            SandboxPolicy::WorkspaceWrite,
+            rs_file,
+            true,
+            false,
+            None,
+            cwd,
+        ));
+        assert!(!level1_precheck_allowed(
+            AutoVerifyRuntime { no_approve: true, ..guided },
+            PermissionMode::SmartApprove,
+            SandboxPolicy::WorkspaceWrite,
+            rs_file,
+            true,
+            false,
+            None,
+            cwd,
+        ));
+        assert!(!level1_precheck_allowed(
+            guided,
+            PermissionMode::SmartApprove,
+            SandboxPolicy::ReadOnly,
+            rs_file,
+            true,
+            false,
+            None,
+            cwd,
+        ));
+        for skipped in [
+            Path::new("build.rs"),
+            Path::new("Cargo.toml"),
+            Path::new(".cargo/config.toml"),
+        ] {
+            assert!(
+                !level1_precheck_allowed(
+                    guided,
+                    PermissionMode::SmartApprove,
+                    SandboxPolicy::WorkspaceWrite,
+                    skipped,
+                    true,
+                    false,
+                    None,
+                    cwd,
+                ),
+                "must skip {}",
+                skipped.display()
+            );
+        }
+
+        let mut store = crate::permissions::PermissionStore::default();
+        store
+            .add_rule(crate::permissions::PermissionRule {
+                tool_name: "bash".to_string(),
+                arg_prefix: Some("cargo".to_string()),
+                path_glob: None,
+                action: crate::permissions::PermissionAction::NeverAllow,
+            })
+            .unwrap();
+        let mgr = ToolInspectionManager::new_with_store(
+            PermissionMode::SmartApprove,
+            cwd.to_path_buf(),
+            store,
+        );
+        assert!(!level1_precheck_allowed(
+            guided,
+            PermissionMode::SmartApprove,
+            SandboxPolicy::WorkspaceWrite,
+            rs_file,
+            true,
+            false,
+            Some(&mgr),
+            cwd,
+        ));
+    }
+}

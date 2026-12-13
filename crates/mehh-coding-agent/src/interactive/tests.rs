@@ -7675,10 +7675,10 @@ async fn sandbox_command_and_settings_rows_preserve_indices_and_enforce_trust() 
     };
     assert!(audit_out.contains("Security Audit:"));
 
-    // Settings rows: 0..7 unchanged (theme at 3, steering_mode at 5); sandbox at 8..10; wave1 perf at 11..13.
+    // Settings rows: 0..7 unchanged (theme at 3, steering_mode at 5); sandbox at 8..10; wave1..3 perf at 11..14.
     let list = build_settings_list(&session.settings);
     let items = &list.items;
-    assert_eq!(items.len(), 14);
+    assert_eq!(items.len(), 15);
     assert_eq!(items[3].id, "theme");
     assert_eq!(items[5].id, "steering_mode");
     assert_eq!(items[8].id, "sandbox_policy");
@@ -7687,6 +7687,7 @@ async fn sandbox_command_and_settings_rows_preserve_indices_and_enforce_trust() 
     assert_eq!(items[11].id, "harness_profile");
     assert_eq!(items[12].id, "sticky_lead_worker");
     assert_eq!(items[13].id, "auxiliary_model");
+    assert_eq!(items[14].id, "auto_verify");
 
     // copy_toggle updates only the targeted sandbox subfield while preserving domains/roots.
     let mut target = Settings {

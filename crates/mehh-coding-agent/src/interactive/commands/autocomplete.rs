@@ -156,6 +156,7 @@ pub(super) fn settings_key_autocomplete_items() -> Vec<SelectItem> {
         ("harness_profile", "Harness discipline profile (auto / minimal / guided)"),
         ("sticky_lead_worker", "Lock Lead after Worker escalation (on / off)"),
         ("auxiliary_model", "Model ID for compaction summaries (or none)"),
+        ("auto_verify", "Post-edit syntax & toolchain verification (auto / on / off)"),
         ("sandbox_policy", "Sandbox filesystem policy (read-only / workspace-write / full-access)"),
         ("sandbox_network", "Sandbox network mode (off / allowlist / full)"),
         ("sandbox_strict", "Fail closed when native sandbox is degraded (on / off)"),
@@ -341,6 +342,24 @@ fn settings_value_autocomplete_items_cached(
                 cached_models,
             ));
             items
+        }
+        Some("auto_verify") => {
+            let cur = session.and_then(|s| s.settings.auto_verify);
+            [
+                ("auto", None, "Enabled only under guided profile"),
+                ("on", Some(true), "Always run syntax + sandboxed toolchain verification"),
+                ("off", Some(false), "Run fast Level 0 syntax checks only"),
+            ]
+            .iter()
+            .map(|&(val, expected, desc)| {
+                let d = if cur == expected {
+                    format!("{desc} (current)")
+                } else {
+                    desc.to_string()
+                };
+                SelectItem::new(val, val).with_description(d)
+            })
+            .collect()
         }
         Some("sandbox_policy") => {
             let cur = session.map(|s| s.sandbox_config_snapshot().policy);

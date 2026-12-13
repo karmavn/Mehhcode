@@ -611,6 +611,7 @@ fn interactive_settings_keys_round_trip_copy_toggle_without_panic() {
         harness_profile: Some(HarnessProfile::Guided),
         sticky_lead_worker: Some(false),
         auxiliary_model: Some("gpt-4.1-mini".to_string()),
+        auto_verify: Some(true),
         ..Default::default()
     };
     let sb = source.sandbox.get_or_insert_with(Default::default);
@@ -632,6 +633,7 @@ fn interactive_settings_keys_round_trip_copy_toggle_without_panic() {
         "harness_profile",
         "sticky_lead_worker",
         "auxiliary_model",
+        "auto_verify",
         "sandbox_policy",
         "sandbox_network",
         "sandbox_strict",
@@ -659,6 +661,7 @@ fn interactive_settings_keys_round_trip_copy_toggle_without_panic() {
                 assert_eq!(target.sticky_lead_worker, source.sticky_lead_worker)
             }
             "auxiliary_model" => assert_eq!(target.auxiliary_model, source.auxiliary_model),
+            "auto_verify" => assert_eq!(target.auto_verify, source.auto_verify),
             "sandbox_policy" => assert_eq!(
                 target.sandbox.as_ref().and_then(|s| s.policy),
                 Some(SandboxPolicy::ReadOnly)

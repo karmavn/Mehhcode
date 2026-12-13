@@ -119,6 +119,8 @@ pub struct SubagentTool {
     pub sandbox_config: Option<mehh_tools::SharedSandboxConfig>,
     /// Security audit log shared with parent session.
     pub audit_log: Option<Arc<crate::audit::SecurityAuditLog>>,
+    /// Post-edit auto-verification settings inherited from parent session.
+    pub auto_verify: Option<crate::post_edit_check::AutoVerifyRuntime>,
 }
 
 impl SubagentTool {
@@ -153,6 +155,7 @@ impl SubagentTool {
             max_tokens: None,
             sandbox_config: None,
             audit_log: None,
+            auto_verify: None,
         }
     }
 
@@ -229,6 +232,14 @@ impl SubagentTool {
         self
     }
 
+    pub fn with_auto_verify(
+        mut self,
+        cfg: crate::post_edit_check::AutoVerifyRuntime,
+    ) -> Self {
+        self.auto_verify = Some(cfg);
+        self
+    }
+
     fn initial_model_id(&self, mode: &str, model_tier: Option<&str>) -> String {
         if let Some(ref lw) = self.lead_worker {
             let m = mehh_ai::lock_recover(lw);
@@ -269,6 +280,7 @@ impl SubagentTool {
             max_tokens: self.max_tokens,
             sandbox_config: self.sandbox_config.clone(),
             audit_log: self.audit_log.clone(),
+            auto_verify: self.auto_verify,
         }
     }
 
