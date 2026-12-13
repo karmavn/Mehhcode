@@ -11,6 +11,155 @@ pub(crate) struct MatchedReplacement {
 }
 
 const CLOSEST_HINT_MIN_SCORE: f64 = 0.4;
+const FNV1A_OFFSET_BASIS: u32 = 0x811c_9dc5;
+const FNV1A_PRIME: u32 = 0x0100_0193;
+const BASE36_CHARS: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+
+#[inline]
+fn fold_fnv1a_to_tag(hash: u32) -> [u8; 2] {
+    let v = (hash ^ (hash >> 16)) % (36 * 36);
+    [
+        BASE36_CHARS[(v / 36) as usize],
+        BASE36_CHARS[(v % 36) as usize],
+    ]
+}
+
+/// Computes a deterministic 2-character base36 FNV-1a tag for a single line,
+/// ignoring trailing ASCII spaces, tabs, and CR bytes.
+pub fn line_hash_tag(line: &str) -> [u8; 2] {
+    let trimmed = line.trim_end_matches([' ', '\t', '\r']);
+    let mut hash = FNV1A_OFFSET_BASIS;
+    for &b in trimmed.as_bytes() {
+        hash ^= u32::from(b);
+        hash = hash.wrapping_mul(FNV1A_PRIME);
+    }
+    fold_fnv1a_to_tag(hash)
+}
+
+/// Formats a 1-indexed anchored line as `{line_no}#{tag}|{text}`.
+pub fn format_anchored_line(line_no: usize, tag: [u8; 2], text: &str) -> String {
+    format!("{line_no}#{}{}|{text}", tag[0] as char, tag[1] as char)
+}
+
+/// Parses an anchor string of the form `{line_no}#{tag}` (1-indexed line number
+/// and 2 lowercase base36 characters).
+pub fn parse_line_anchor(s: &str) -> Option<(usize, [u8; 2])> {
+    let trimmed = s.trim();
+    let (line_str, tag_str) = trimmed.split_once('#')?;
+    if line_str.is_empty() || !line_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let line_no = line_str.parse::<usize>().ok()?;
+    if line_no == 0 {
+        return None;
+    }
+    let tag_bytes = tag_str.as_bytes();
+    if tag_bytes.len() != 2
+        || !tag_bytes
+            .iter()
+            .all(|b| b.is_ascii_digit() || b.is_ascii_lowercase())
+    {
+        return None;
+    }
+    Some((line_no, [tag_bytes[0], tag_bytes[1]]))
+}
+
+/// Streaming line hasher matching [`line_hash_tag`] across arbitrary chunk boundaries,
+/// including trailing horizontal whitespace/CR runs spanning 64 KiB read chunks.
+#[derive(Debug, Clone)]
+pub struct StreamingLineHasher {
+    hash: u32,
+    pending_ws: Vec<(u8, usize)>,
+}
+
+impl Default for StreamingLineHasher {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl StreamingLineHasher {
+    pub fn new() -> Self {
+        Self {
+            hash: FNV1A_OFFSET_BASIS,
+            pending_ws: Vec::new(),
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.hash = FNV1A_OFFSET_BASIS;
+        self.pending_ws.clear();
+    }
+
+    pub fn feed(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            if matches!(b, b' ' | b'\t' | b'\r') {
+                if let Some((last_b, count)) = self.pending_ws.last_mut() {
+                    if *last_b == b {
+                        *count += 1;
+                        continue;
+                    }
+                }
+                self.pending_ws.push((b, 1));
+            } else {
+                for (ws_b, count) in self.pending_ws.drain(..) {
+                    for _ in 0..count {
+                        self.hash ^= u32::from(ws_b);
+                        self.hash = self.hash.wrapping_mul(FNV1A_PRIME);
+                    }
+                }
+                self.hash ^= u32::from(b);
+                self.hash = self.hash.wrapping_mul(FNV1A_PRIME);
+            }
+        }
+    }
+
+    pub fn finish_line(&mut self) -> [u8; 2] {
+        let tag = fold_fnv1a_to_tag(self.hash);
+        self.reset();
+        tag
+    }
+}
+
+fn has_anchor_prefix(line: &str) -> bool {
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == 0 {
+        return false;
+    }
+    bytes.get(i) == Some(&b'#')
+        && bytes
+            .get(i + 1)
+            .is_some_and(|b| b.is_ascii_digit() || b.is_ascii_lowercase())
+        && bytes
+            .get(i + 2)
+            .is_some_and(|b| b.is_ascii_digit() || b.is_ascii_lowercase())
+        && bytes.get(i + 3) == Some(&b'|')
+}
+
+/// Returns true if `text` appears to contain echoed `N#xx|` prefixes copied from `ReadTool`,
+/// while allowing edits when `original_file` itself already uses that line-prefix format.
+pub(crate) fn looks_like_echoed_anchors(text: &str, original_file: &str) -> bool {
+    if text.is_empty() || original_file.lines().any(has_anchor_prefix) {
+        return false;
+    }
+    let non_empty: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    if non_empty.is_empty() {
+        return false;
+    }
+    let matched = non_empty.iter().filter(|&&l| has_anchor_prefix(l)).count();
+    if matched == 0 {
+        return false;
+    }
+    if non_empty.len() == 1 {
+        matched == 1
+    } else {
+        has_anchor_prefix(non_empty[0]) || matched.saturating_mul(2) >= non_empty.len()
+    }
+}
 
 pub(crate) fn split_bom(s: &str) -> (&str, &str) {
     mehh_ai::split_utf8_bom(s)
@@ -319,20 +468,31 @@ pub(crate) fn closest_line_hint(content: &str, old_norm: &str) -> Option<String>
     fill_char_bigrams(target, &mut target_chars, &mut target_bigrams);
     let mut b_chars = Vec::new();
     let mut b_bigrams = HashSet::new();
-    let mut best: Option<(usize, f64, &str)> = None;
-    for (idx, line) in content.lines().enumerate() {
+    let lines: Vec<&str> = content.lines().collect();
+    let mut best: Option<(usize, f64)> = None;
+    for (idx, line) in lines.iter().enumerate() {
         let candidate = line.trim();
         if candidate.is_empty() {
             continue;
         }
         let score = line_similarity(target, candidate, &target_bigrams, &mut b_chars, &mut b_bigrams);
-        if score >= CLOSEST_HINT_MIN_SCORE && best.is_none_or(|(_, best_s, _)| score > best_s) {
-            best = Some((idx + 1, score, candidate));
+        if score >= CLOSEST_HINT_MIN_SCORE && best.is_none_or(|(_, best_s)| score > best_s) {
+            best = Some((idx, score));
         }
     }
-    best.map(|(line_num, _, preview)| {
-        let clipped: String = preview.chars().take(120).collect();
-        format!("Closest match near line {line_num}: `{clipped}`")
+    best.map(|(best_idx, _)| {
+        let start = best_idx.saturating_sub(3);
+        let end = (best_idx + 4).min(lines.len());
+        let mut window = String::new();
+        for (i, &line) in lines[start..end].iter().enumerate() {
+            if i > 0 {
+                window.push('\n');
+            }
+            let tag = line_hash_tag(line);
+            let clipped: String = line.chars().take(200).collect();
+            window.push_str(&format_anchored_line(start + i + 1, tag, &clipped));
+        }
+        format!("Closest match near line {}:\n{window}", best_idx + 1)
     })
 }
 
@@ -591,5 +751,64 @@ mod tests {
         )
         .unwrap();
         assert_eq!(blk_edited, "// c1\n// c2\nTARGET = 1\r\n// tail\r\n");
+    }
+
+    #[test]
+    fn line_hash_and_streaming_hasher_match_across_chunk_boundaries() {
+        let samples = [
+            "",
+            "   ",
+            "fn main() {",
+            "  let x = 42;   \t\r",
+            &format!("{}   \t   {}", "x".repeat(70_000), "end\t "),
+            &format!("prefix\t   \t{}   ", " ".repeat(5000)),
+        ];
+        for sample in samples {
+            let expected = line_hash_tag(sample);
+            assert!(expected
+                .iter()
+                .all(|b| b.is_ascii_digit() || b.is_ascii_lowercase()));
+
+            // 1-byte chunks
+            let mut h1 = StreamingLineHasher::new();
+            for chunk in sample.as_bytes().chunks(1) {
+                h1.feed(chunk);
+            }
+            assert_eq!(h1.finish_line(), expected, "1-byte mismatch for {sample:?}");
+
+            // Arbitrary odd chunks
+            let mut h7 = StreamingLineHasher::new();
+            for chunk in sample.as_bytes().chunks(7) {
+                h7.feed(chunk);
+            }
+            assert_eq!(h7.finish_line(), expected, "7-byte mismatch for {sample:?}");
+        }
+        assert_eq!(line_hash_tag("let a = 1;  \t\r"), line_hash_tag("let a = 1;"));
+        assert_ne!(line_hash_tag("  let a = 1;"), line_hash_tag("let a = 1;"));
+    }
+
+    #[test]
+    fn parse_line_anchor_and_echoed_guard_and_closest_hint() {
+        assert_eq!(parse_line_anchor("12#k9"), Some((12, [b'k', b'9'])));
+        assert_eq!(parse_line_anchor(" 1#0z "), Some((1, [b'0', b'z'])));
+        assert_eq!(parse_line_anchor("0#ab"), None);
+        assert_eq!(parse_line_anchor("1#A0"), None);
+        assert_eq!(parse_line_anchor("1#abc"), None);
+        assert_eq!(parse_line_anchor("foo#ab"), None);
+
+        assert!(looks_like_echoed_anchors("12#k9|fn foo() {}\n13#m2|}", "fn foo() {}\n}\n"));
+        assert!(looks_like_echoed_anchors("4#0a|return 1;", "fn x() {\n  return 0;\n}"));
+        assert!(!looks_like_echoed_anchors(
+            "12#k9|example",
+            "12#k9|existing anchored doc line\n"
+        ));
+        assert!(!looks_like_echoed_anchors("fn foo() {}\n", "fn foo() {}\n"));
+
+        let body = "alpha\nbeta\ngamma\ntarget_function_name(x)\ndelta\nepsilon\nzeta\n";
+        let hint = closest_line_hint(body, "target_function_name(y)").unwrap();
+        assert!(hint.contains("Closest match near line 4:"));
+        assert!(hint.contains(&format_anchored_line(1, line_hash_tag("alpha"), "alpha")));
+        assert!(hint.contains(&format_anchored_line(4, line_hash_tag("target_function_name(x)"), "target_function_name(x)")));
+        assert!(hint.contains(&format_anchored_line(7, line_hash_tag("zeta"), "zeta")));
     }
 }

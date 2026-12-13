@@ -7,7 +7,7 @@ use mehh_ai::{sha256_bytes, TextContent, ToolResultContentBlock};
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
-use super::{apply_update_chunks, extract_patch_input, parse_patch, PatchHunk};
+use super::{apply_update_chunks, extract_patch_input, parse_patch, ChunkLineOp, PatchHunk, UpdateChunk};
 use crate::core::context::{self, PathPolicy};
 use crate::core::fs::{
     atomic_case_rename_with_bytes, atomic_write_checked, atomic_write_checked_with_permissions,
@@ -239,6 +239,23 @@ async fn ensure_absent_for_create(path: &Path, display_label: &str) -> Result<()
     }
 }
 
+fn chunks_look_like_echoed_anchors(chunks: &[UpdateChunk], original_file: &str) -> bool {
+    let mut hunk_lines = String::new();
+    for chunk in chunks {
+        for op in &chunk.ops {
+            let line = match op {
+                ChunkLineOp::Add(s) | ChunkLineOp::Remove(s) => s.as_str(),
+                ChunkLineOp::Keep(_) => continue,
+            };
+            if !hunk_lines.is_empty() {
+                hunk_lines.push('\n');
+            }
+            hunk_lines.push_str(line);
+        }
+    }
+    crate::core::text::looks_like_echoed_anchors(&hunk_lines, original_file)
+}
+
 async fn prepare_patch_hunks(
     resolved: Vec<ResolvedHunk>,
     locked_keys: &HashSet<String>,
@@ -264,6 +281,11 @@ async fn prepare_patch_hunks(
             } => {
                 let current_target = resolve_write_target_checked(&full_path).await?;
                 path_policy.validate(&current_target)?;
+                if crate::core::text::looks_like_echoed_anchors(&contents, "") {
+                    return Err(format!(
+                        "Add File hunk for '{raw_path}' appears to contain echoed ReadTool line-hash prefixes (`N#xx|...`). Strip `N#xx|` prefixes before adding the file."
+                    ));
+                }
                 let expected_target =
                     validate_inspected_path(inspected_targets, &raw_path, &current_target)?;
                 ensure_absent_for_create(&full_path, &raw_path).await?;
@@ -353,6 +375,11 @@ async fn prepare_patch_hunks(
                 }
                 let orig_text = std::str::from_utf8(&orig_bytes)
                     .map_err(|e| format!("File '{raw_path}' is not valid UTF-8: {e}"))?;
+                if chunks_look_like_echoed_anchors(&chunks, orig_text) {
+                    return Err(format!(
+                        "Update File hunk for '{raw_path}' appears to contain echoed ReadTool line-hash prefixes (`N#xx|...`). Strip `N#xx|` prefixes from patch lines."
+                    ));
+                }
                 let new_text = apply_update_chunks(orig_text, &raw_path, &chunks)?;
                 if new_text == orig_text {
                     return Err(format!(
@@ -462,6 +489,11 @@ async fn prepare_patch_hunks(
                 } else {
                     let orig_text = std::str::from_utf8(&orig_bytes)
                         .map_err(|e| format!("File '{raw_from}' is not valid UTF-8: {e}"))?;
+                    if chunks_look_like_echoed_anchors(&chunks, orig_text) {
+                        return Err(format!(
+                            "Update/Move hunk for '{raw_from}' appears to contain echoed ReadTool line-hash prefixes (`N#xx|...`). Strip `N#xx|` prefixes from patch lines."
+                        ));
+                    }
                     Arc::from(apply_update_chunks(orig_text, &raw_from, &chunks)?.into_bytes())
                 };
                 let post_hash = sha256_bytes(&new_bytes);
@@ -2097,5 +2129,61 @@ mod tests {
             let mode = std::fs::metadata(&dst).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o755, "cross-path move must preserve executable mode");
         }
+    }
+
+    #[tokio::test]
+    async fn apply_patch_rejects_echoed_read_anchors_on_normal_files() {
+        let dir = crate::TempTestDir::new("apply_patch_anchor_guard");
+        let existing = dir.path().join("src.rs");
+        std::fs::write(&existing, "fn a() {}\nfn b() {}\n").unwrap();
+
+        let tool = ApplyPatchTool::new(dir.path().to_path_buf());
+        // AddFile with echoed anchors
+        let add_patch = "*** Begin Patch\n*** Add File: new.rs\n+1#ab|fn hi() {}\n+2#cd|fn bye() {}\n*** End Patch\n";
+        let err_add = tool
+            .execute(
+                "tc_add",
+                json!({ "patch": add_patch }).as_object().unwrap().clone(),
+                CancellationToken::new(),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(err_add.contains("echoed ReadTool"), "got: {err_add}");
+        assert!(!dir.path().join("new.rs").exists());
+
+        // UpdateFile with echoed anchors
+        let upd_patch = "*** Begin Patch\n*** Update File: src.rs\n@@\n-1#ab|fn a() {}\n+1#ab|fn a2() {}\n*** End Patch\n";
+        let err_upd = tool
+            .execute(
+                "tc_upd",
+                json!({ "patch": upd_patch }).as_object().unwrap().clone(),
+                CancellationToken::new(),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(err_upd.contains("echoed ReadTool"), "got: {err_upd}");
+        assert_eq!(
+            std::fs::read_to_string(&existing).unwrap(),
+            "fn a() {}\nfn b() {}\n"
+        );
+
+        // Original file legitimately containing N#xx| format must still be patchable
+        let doc = dir.path().join("doc.txt");
+        std::fs::write(&doc, "1#ab|example anchored line\n").unwrap();
+        let doc_patch = "*** Begin Patch\n*** Update File: doc.txt\n@@\n-1#ab|example anchored line\n+1#ab|updated anchored line\n*** End Patch\n";
+        tool.execute(
+            "tc_doc",
+            json!({ "patch": doc_patch }).as_object().unwrap().clone(),
+            CancellationToken::new(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&doc).unwrap(),
+            "1#ab|updated anchored line\n"
+        );
     }
 }
