@@ -11,7 +11,8 @@ use crate::core::context::{self, PathPolicy};
 use crate::core::fs::{atomic_write_checked, read_file_bounded, MAX_DIFF_INPUT_BYTES};
 use crate::core::output::truncate_head;
 use crate::core::text::{
-    apply_replacements_to_original, closest_line_hint, normalize_crlf_cow, split_bom,
+    apply_replacements_to_original, closest_line_hint, format_anchored_line, line_hash_tag,
+    looks_like_echoed_anchors, normalize_crlf_cow, parse_line_anchor, split_bom,
     MatchedReplacement,
 };
 pub use crate::core::text::normalize_for_fuzzy_match;
@@ -56,8 +57,10 @@ impl EditTool {
 
 #[derive(Debug, Clone)]
 struct SingleEdit {
-    old_text: String,
+    old_text: Option<String>,
     new_text: String,
+    start_anchor: Option<String>,
+    end_anchor: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -80,6 +83,22 @@ fn required_string<'a>(
                 .and_then(|v| v.as_str())
         })
         .ok_or_else(|| format!("{label} must be a string"))
+}
+
+fn optional_item_string<'a>(
+    value: &'a serde_json::Value,
+    aliases: &[&str],
+    label: &str,
+) -> Result<Option<&'a str>, String> {
+    for key in aliases {
+        if let Some(v) = value.get(*key).filter(|v| !v.is_null()) {
+            let s = v
+                .as_str()
+                .ok_or_else(|| format!("{label} must be a string"))?;
+            return Ok(Some(s));
+        }
+    }
+    Ok(None)
 }
 
 fn optional_string_alias<'a>(
@@ -117,49 +136,80 @@ fn parse_edits(params: &serde_json::Map<String, serde_json::Value>) -> Result<Ve
             if !item.is_object() {
                 return Err(format!("edits[{i}] must be an object"));
             }
-            let old_text = required_string(
+            let old_text = optional_item_string(
                 item,
                 &["oldText", "old_text", "old_string"],
                 &format!("edits[{i}].oldText"),
-            )?;
+            )?
+            .map(str::to_string);
             let new_text = required_string(
                 item,
                 &["newText", "new_text", "new_string"],
                 &format!("edits[{i}].newText"),
-            )?;
+            )?
+            .to_string();
+            let start_anchor = optional_item_string(
+                item,
+                &["startAnchor", "start_anchor"],
+                &format!("edits[{i}].startAnchor"),
+            )?
+            .map(str::to_string);
+            let end_anchor = optional_item_string(
+                item,
+                &["endAnchor", "end_anchor"],
+                &format!("edits[{i}].endAnchor"),
+            )?
+            .map(str::to_string);
             edits.push(SingleEdit {
-                old_text: old_text.to_string(),
-                new_text: new_text.to_string(),
+                old_text,
+                new_text,
+                start_anchor,
+                end_anchor,
             });
         }
     }
 
     let old = optional_string_alias(params, &["oldText", "old_text", "old_string"], "oldText")?;
     let new = optional_string_alias(params, &["newText", "new_text", "new_string"], "newText")?;
+    let start_anchor =
+        optional_string_alias(params, &["startAnchor", "start_anchor"], "startAnchor")?;
+    let end_anchor = optional_string_alias(params, &["endAnchor", "end_anchor"], "endAnchor")?;
 
     if !edits.is_empty() {
-        if old.is_some() || new.is_some() {
+        if old.is_some() || new.is_some() || start_anchor.is_some() || end_anchor.is_some() {
             return Err(
-                "Cannot combine non-empty 'edits' array with top-level 'oldText'/'newText'"
+                "Cannot combine non-empty 'edits' array with top-level 'oldText'/'newText'/'startAnchor'/'endAnchor'"
                     .to_string(),
             );
         }
-    } else if let (Some(old), Some(new)) = (old, new) {
+    } else if let Some(new_str) = new {
         edits.push(SingleEdit {
-            old_text: old.to_string(),
-            new_text: new.to_string(),
+            old_text: old.map(str::to_string),
+            new_text: new_str.to_string(),
+            start_anchor: start_anchor.map(str::to_string),
+            end_anchor: end_anchor.map(str::to_string),
         });
-    } else if old.is_some() || new.is_some() {
-        return Err("Both 'oldText' and 'newText' are required for a single edit".to_string());
+    } else if old.is_some() || start_anchor.is_some() || end_anchor.is_some() {
+        return Err(
+            "Single edit requires 'newText' along with 'oldText' or 'startAnchor'".to_string(),
+        );
     }
 
     if edits.is_empty() {
-        return Err("Edit tool requires either 'edits' array or 'oldText' and 'newText' parameters.".to_string());
+        return Err(
+            "Edit tool requires either 'edits' array or 'newText' with 'oldText' or 'startAnchor' parameters."
+                .to_string(),
+        );
     }
 
     for (i, edit) in edits.iter().enumerate() {
-        if edit.old_text.is_empty() {
-            return Err(format!("edits[{}].oldText must not be empty.", i));
+        if edit.end_anchor.is_some() && edit.start_anchor.is_none() {
+            return Err(format!("edits[{i}].endAnchor requires startAnchor."));
+        }
+        if edit.old_text.as_deref().is_none_or(str::is_empty) && edit.start_anchor.is_none() {
+            return Err(format!(
+                "edits[{i}] requires non-empty oldText or startAnchor."
+            ));
         }
     }
 
@@ -267,6 +317,320 @@ fn find_fuzzy_matches(content: &str, old_norm: &str) -> Vec<(usize, usize)> {
     matches
 }
 
+fn anchored_context_window(lines: &[LineSpan<'_>], center_line_1based: usize) -> String {
+    if lines.is_empty() {
+        return "(file is empty)".to_string();
+    }
+    let center_idx = center_line_1based.saturating_sub(1).min(lines.len() - 1);
+    let lo = center_idx.saturating_sub(3);
+    let hi = (center_idx + 4).min(lines.len());
+    lines[lo..hi]
+        .iter()
+        .enumerate()
+        .map(|(offset, span)| {
+            let tag = line_hash_tag(span.text);
+            let clipped: String = span.text.chars().take(200).collect();
+            format_anchored_line(lo + offset + 1, tag, &clipped)
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn resolve_anchored_range(
+    normalized_content: &str,
+    start_anchor_str: &str,
+    end_anchor_opt: Option<&str>,
+    old_norm_opt: Option<&str>,
+    new_norm: String,
+    edit_idx: usize,
+    path_str: &str,
+) -> Result<(usize, usize, String), String> {
+    let (start_line, start_tag) = parse_line_anchor(start_anchor_str).ok_or_else(|| {
+        format!(
+            "Invalid edits[{edit_idx}].startAnchor '{start_anchor_str}': expected `{{line}}#{{tag}}` from ReadTool output."
+        )
+    })?;
+    let (end_line, end_tag) = match end_anchor_opt {
+        Some(raw) => parse_line_anchor(raw).ok_or_else(|| {
+            format!(
+                "Invalid edits[{edit_idx}].endAnchor '{raw}': expected `{{line}}#{{tag}}` from ReadTool output."
+            )
+        })?,
+        None => (start_line, start_tag),
+    };
+
+    let lines = split_lines_with_offsets(normalized_content);
+    if lines.is_empty() {
+        return Err(format!(
+            "Cannot apply anchored edit edits[{edit_idx}] to empty file {path_str}."
+        ));
+    }
+    if start_line > end_line {
+        return Err(format!(
+            "Invalid anchored range in edits[{edit_idx}] for {path_str}: startAnchor line {start_line} > endAnchor line {end_line}."
+        ));
+    }
+    if end_line > lines.len() {
+        let win = anchored_context_window(&lines, lines.len());
+        return Err(format!(
+            "Anchored range {start_line}..={end_line} in edits[{edit_idx}] exceeds {path_str} line count ({} lines). Current tail:\n{win}",
+            lines.len()
+        ));
+    }
+
+    let actual_start_tag = line_hash_tag(lines[start_line - 1].text);
+    if actual_start_tag != start_tag {
+        let win = anchored_context_window(&lines, start_line);
+        return Err(format!(
+            "Stale startAnchor `{start_anchor_str}` in edits[{edit_idx}] for {path_str} (expected {}, file changed). Current context:\n{win}",
+            format_anchored_line(start_line, actual_start_tag, lines[start_line - 1].text)
+        ));
+    }
+    let actual_end_tag = line_hash_tag(lines[end_line - 1].text);
+    if actual_end_tag != end_tag {
+        let win = anchored_context_window(&lines, end_line);
+        return Err(format!(
+            "Stale endAnchor `{}` in edits[{edit_idx}] for {path_str} (expected {}, file changed). Current context:\n{win}",
+            end_anchor_opt.unwrap_or(start_anchor_str),
+            format_anchored_line(end_line, actual_end_tag, lines[end_line - 1].text)
+        ));
+    }
+
+    let range_start = lines[start_line - 1].start;
+    let end_span = &lines[end_line - 1];
+    if let Some(old_norm) = old_norm_opt.filter(|s| !s.is_empty()) {
+        let search_end = if old_norm.ends_with('\n') {
+            end_span.end_incl_nl
+        } else {
+            end_span.end_excl_nl
+        };
+        let sub = &normalized_content[range_start..search_end];
+        let exact: Vec<(usize, usize)> = sub
+            .match_indices(old_norm)
+            .map(|(s, _)| (range_start + s, range_start + s + old_norm.len()))
+            .collect();
+        if exact.len() == 1 {
+            return Ok((exact[0].0, exact[0].1, new_norm));
+        }
+        if exact.len() > 1 {
+            return Err(format!(
+                "Found {} exact matches of oldText inside anchored range {start_line}..={end_line} of {path_str}.",
+                exact.len()
+            ));
+        }
+        let fuzzy = find_fuzzy_matches(sub, old_norm);
+        if fuzzy.len() == 1 {
+            return Ok((range_start + fuzzy[0].0, range_start + fuzzy[0].1, new_norm));
+        }
+        let win = anchored_context_window(&lines, start_line);
+        return Err(format!(
+            "oldText in edits[{edit_idx}] did not match inside anchored range {start_line}..={end_line} of {path_str}. Current context:\n{win}"
+        ));
+    }
+
+    // Whole anchored line-range replacement/deletion (when oldText was omitted).
+    if new_norm.is_empty() {
+        // Delete whole lines cleanly (including trailing newline when present,
+        // or preceding newline if deleting the final newline-less line after line 1).
+        if end_span.has_nl || start_line == 1 {
+            Ok((range_start, end_span.end_incl_nl, new_norm))
+        } else {
+            Ok((lines[start_line - 2].end_excl_nl, end_span.end_excl_nl, new_norm))
+        }
+    } else {
+        Ok((range_start, end_span.end_excl_nl, new_norm))
+    }
+}
+
+/// Leading whitespace analysis returning `(indent_char_if_any, count, rest)` while
+/// rejecting lines whose leading indentation mixes spaces and tabs.
+fn analyze_line_indent(line: &str) -> Option<(Option<char>, usize, &str)> {
+    let bytes = line.as_bytes();
+    let mut spaces = 0usize;
+    let mut tabs = 0usize;
+    let mut idx = 0usize;
+    while idx < bytes.len() {
+        match bytes[idx] {
+            b' ' => spaces += 1,
+            b'\t' => tabs += 1,
+            _ => break,
+        }
+        idx += 1;
+    }
+    if spaces > 0 && tabs > 0 {
+        return None;
+    }
+    let ch = if spaces > 0 {
+        Some(' ')
+    } else if tabs > 0 {
+        Some('\t')
+    } else {
+        None
+    };
+    Some((ch, idx, &line[idx..]))
+}
+
+fn reindent_new_text(new_norm: &str, delta: isize, indent_char: char) -> String {
+    if delta == 0 {
+        return new_norm.to_string();
+    }
+    let had_trailing_nl = new_norm.ends_with('\n');
+    let body = if had_trailing_nl {
+        &new_norm[..new_norm.len() - 1]
+    } else {
+        new_norm
+    };
+    let mut out = String::with_capacity(new_norm.len() + 32);
+    for (idx, line) in body.split('\n').enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        if line.trim().is_empty() {
+            out.push_str(line);
+            continue;
+        }
+        if delta > 0 {
+            for _ in 0..(delta as usize) {
+                out.push(indent_char);
+            }
+            out.push_str(line);
+        } else {
+            let mut to_strip = (-delta) as usize;
+            let bytes = line.as_bytes();
+            let mut skip = 0usize;
+            while skip < bytes.len() && to_strip > 0 && bytes[skip] == indent_char as u8 {
+                skip += 1;
+                to_strip -= 1;
+            }
+            out.push_str(&line[skip..]);
+        }
+    }
+    if had_trailing_nl {
+        out.push('\n');
+    }
+    out
+}
+
+/// Tier 3 fallback: matches multi-line (>= 2 non-empty lines) blocks differing only
+/// by a uniform leading indentation shift without mixed tabs/spaces, when unique.
+fn find_uniform_indent_unique_match(
+    content: &str,
+    old_norm: &str,
+    new_norm: &str,
+    edit_idx: usize,
+    path_str: &str,
+) -> Result<Option<(usize, usize, String)>, String> {
+    let had_trailing_nl = old_norm.ends_with('\n');
+    let pat_body = if had_trailing_nl {
+        &old_norm[..old_norm.len() - 1]
+    } else {
+        old_norm
+    };
+    let pat_lines: Vec<&str> = pat_body.split('\n').collect();
+    if pat_lines.len() < 2 {
+        return Ok(None);
+    }
+    let non_empty_pat_count = pat_lines.iter().filter(|l| !l.trim().is_empty()).count();
+    if non_empty_pat_count < 2 {
+        return Ok(None);
+    }
+
+    // Parse pattern line indents and reject mixed tab/space patterns.
+    let mut pat_parsed = Vec::with_capacity(pat_lines.len());
+    let mut pat_indent_char: Option<char> = None;
+    for &pl in &pat_lines {
+        if pl.trim().is_empty() {
+            pat_parsed.push((None, 0usize, ""));
+            continue;
+        }
+        let Some((ch_opt, len, rest)) = analyze_line_indent(pl) else {
+            return Ok(None);
+        };
+        if let Some(ch) = ch_opt {
+            if pat_indent_char.is_some_and(|prev| prev != ch) {
+                return Ok(None);
+            }
+            pat_indent_char = Some(ch);
+        }
+        pat_parsed.push((ch_opt, len, rest.trim_end_matches([' ', '\t'])));
+    }
+
+    let content_lines = split_lines_with_offsets(content);
+    if pat_lines.len() > content_lines.len() {
+        return Ok(None);
+    }
+
+    let mut matches: Vec<(usize, usize, usize, isize, char)> = Vec::new();
+    for r in 0..=content_lines.len() - pat_lines.len() {
+        let last_span = &content_lines[r + pat_lines.len() - 1];
+        if had_trailing_nl && !last_span.has_nl {
+            continue;
+        }
+        let mut window_delta: Option<isize> = None;
+        let mut window_char: Option<char> = pat_indent_char;
+        let mut ok = true;
+
+        for (k, &(_pat_ch, pat_len, pat_trimmed_rest)) in pat_parsed.iter().enumerate() {
+            let file_line = content_lines[r + k].text.trim_end_matches([' ', '\t']);
+            if pat_lines[k].trim().is_empty() {
+                if !file_line.trim().is_empty() {
+                    ok = false;
+                    break;
+                }
+                continue;
+            }
+            let Some((file_ch_opt, file_len, file_rest)) = analyze_line_indent(file_line) else {
+                ok = false;
+                break;
+            };
+            if file_rest.trim_end_matches([' ', '\t']) != pat_trimmed_rest {
+                ok = false;
+                break;
+            }
+            if let Some(fch) = file_ch_opt {
+                if window_char.is_some_and(|wch| wch != fch) {
+                    ok = false;
+                    break;
+                }
+                window_char = Some(fch);
+            }
+            let delta = file_len as isize - pat_len as isize;
+            match window_delta {
+                Some(prev) if prev != delta => {
+                    ok = false;
+                    break;
+                }
+                None => window_delta = Some(delta),
+                _ => {}
+            }
+        }
+
+        if ok {
+            if let Some(delta) = window_delta {
+                let start = content_lines[r].start;
+                let end = if had_trailing_nl {
+                    last_span.end_incl_nl
+                } else {
+                    last_span.end_excl_nl
+                };
+                matches.push((r + 1, start, end, delta, window_char.unwrap_or(' ')));
+            }
+        }
+    }
+
+    match matches.len() {
+        0 => Ok(None),
+        1 => {
+            let (_, start, end, delta, indent_ch) = matches[0];
+            Ok(Some((start, end, reindent_new_text(new_norm, delta, indent_ch))))
+        }
+        n => Err(format!(
+            "Found {n} uniform-indent matches for edits[{edit_idx}] in {path_str} (lines {}). Provide more context or startAnchor/endAnchor to disambiguate.",
+            matches.iter().map(|m| m.0.to_string()).collect::<Vec<_>>().join(", ")
+        )),
+    }
+}
+
 #[async_trait]
 impl AgentTool for EditTool {
     fn name(&self) -> &str {
@@ -274,7 +638,7 @@ impl AgentTool for EditTool {
     }
 
     fn description(&self) -> &str {
-        "Edit a file by replacing exact text (with trailing-whitespace fuzzy fallback). Every edits[].oldText must match a unique, non-overlapping region of the file."
+        "Edit a file by replacing unique text (3-tier match: exact, trailing-whitespace, or uniform-indent multi-line fallback) or using `ReadTool` hash anchors (`startAnchor`/`endAnchor`). Never echo `N#xx|` prefixes into oldText or newText."
     }
 
     fn parameters(&self) -> serde_json::Value {
@@ -287,11 +651,19 @@ impl AgentTool for EditTool {
                 },
                 "oldText": {
                     "type": "string",
-                    "description": "Exact text to replace (for single edit)"
+                    "description": "Exact text to replace (optional when using startAnchor)"
                 },
                 "newText": {
                     "type": "string",
                     "description": "Replacement text (for single edit)"
+                },
+                "startAnchor": {
+                    "type": "string",
+                    "description": "Optional ReadTool anchor (`{line}#{tag}`) for start of replacement range"
+                },
+                "endAnchor": {
+                    "type": "string",
+                    "description": "Optional ReadTool anchor (`{line}#{tag}`) for inclusive end of range (defaults to startAnchor)"
                 },
                 "edits": {
                     "type": "array",
@@ -301,14 +673,22 @@ impl AgentTool for EditTool {
                         "properties": {
                             "oldText": {
                                 "type": "string",
-                                "description": "Exact text to replace"
+                                "description": "Exact text to replace (optional when startAnchor is provided)"
                             },
                             "newText": {
                                 "type": "string",
                                 "description": "Replacement text"
+                            },
+                            "startAnchor": {
+                                "type": "string",
+                                "description": "Optional ReadTool anchor (`{line}#{tag}`) for start of range"
+                            },
+                            "endAnchor": {
+                                "type": "string",
+                                "description": "Optional ReadTool anchor (`{line}#{tag}`) for end of range"
                             }
                         },
-                        "required": ["oldText", "newText"]
+                        "required": ["newText"]
                     }
                 }
             },
@@ -422,42 +802,79 @@ impl AgentTool for EditTool {
             let mut matched_edits: Vec<MatchedEdit> = Vec::with_capacity(edits.len());
 
             for (i, edit) in edits.iter().enumerate() {
-                let old_norm = normalize_crlf_cow(&edit.old_text);
-                let new_norm = normalize_crlf_cow(&edit.new_text).into_owned();
+                let old_norm_opt = edit.old_text.as_deref().map(normalize_crlf_cow);
+                let mut new_norm = normalize_crlf_cow(&edit.new_text).into_owned();
 
-                let mut exact_count = 0usize;
-                let mut first_exact = (0usize, 0usize);
-                for (m_start, _) in normalized_content.match_indices(old_norm.as_ref()) {
-                    if exact_count == 0 {
-                        first_exact = (m_start, m_start + old_norm.len());
+                if looks_like_echoed_anchors(&new_norm, &normalized_content) {
+                    return Err(format!(
+                        "edits[{i}].newText in {path_str} appears to contain echoed ReadTool line-hash prefixes (`N#xx|...`). Strip the `N#xx|` prefixes before editing."
+                    ));
+                }
+                if let Some(ref old_norm) = old_norm_opt {
+                    if looks_like_echoed_anchors(old_norm.as_ref(), &normalized_content) {
+                        return Err(format!(
+                            "edits[{i}].oldText in {path_str} appears to contain echoed ReadTool line-hash prefixes (`N#xx|...`). Strip `N#xx|` prefixes or pass startAnchor/endAnchor instead."
+                        ));
                     }
-                    exact_count += 1;
                 }
 
-                let (start, end) = if exact_count == 1 {
-                    first_exact
-                } else if exact_count > 1 {
-                    return Err(format!(
-                        "Found {} occurrences of edits[{}] in {}. Each oldText must be unique. Please provide more context to make it unique.",
-                        exact_count, i, path_str
-                    ));
+                let (start, end) = if let Some(ref start_anchor) = edit.start_anchor {
+                    let (s, e, resolved_new) = resolve_anchored_range(
+                        &normalized_content,
+                        start_anchor,
+                        edit.end_anchor.as_deref(),
+                        old_norm_opt.as_deref(),
+                        new_norm,
+                        i,
+                        path_str,
+                    )?;
+                    new_norm = resolved_new;
+                    (s, e)
                 } else {
-                    let fuzzy_matches = find_fuzzy_matches(&normalized_content, &old_norm);
-                    if fuzzy_matches.len() == 1 {
-                        fuzzy_matches[0]
-                    } else if fuzzy_matches.len() > 1 {
+                    let old_norm = old_norm_opt.as_deref().unwrap_or("");
+                    let mut exact_count = 0usize;
+                    let mut first_exact = (0usize, 0usize);
+                    for (m_start, _) in normalized_content.match_indices(old_norm) {
+                        if exact_count == 0 {
+                            first_exact = (m_start, m_start + old_norm.len());
+                        }
+                        exact_count += 1;
+                    }
+
+                    if exact_count == 1 {
+                        first_exact
+                    } else if exact_count > 1 {
                         return Err(format!(
-                            "Found {} fuzzy matches for edits[{}] in {}. Each oldText must be unique. Please provide more context to make it unique.",
-                            fuzzy_matches.len(), i, path_str
+                            "Found {} occurrences of edits[{}] in {}. Each oldText must be unique. Please provide more context or startAnchor/endAnchor.",
+                            exact_count, i, path_str
                         ));
                     } else {
-                        let hint = closest_line_hint(&normalized_content, &old_norm)
-                            .map(|h| format!("\n{h}"))
-                            .unwrap_or_default();
-                        return Err(format!(
-                            "Could not find edits[{}] in {}. The oldText must match exact or trailing-whitespace-normalized text.{hint}",
-                            i, path_str
-                        ));
+                        let fuzzy_matches = find_fuzzy_matches(&normalized_content, old_norm);
+                        if fuzzy_matches.len() == 1 {
+                            fuzzy_matches[0]
+                        } else if fuzzy_matches.len() > 1 {
+                            return Err(format!(
+                                "Found {} fuzzy matches for edits[{}] in {}. Each oldText must be unique. Please provide more context or startAnchor/endAnchor.",
+                                fuzzy_matches.len(), i, path_str
+                            ));
+                        } else if let Some((s, e, reindented_new)) = find_uniform_indent_unique_match(
+                            &normalized_content,
+                            old_norm,
+                            &new_norm,
+                            i,
+                            path_str,
+                        )? {
+                            new_norm = reindented_new;
+                            (s, e)
+                        } else {
+                            let hint = closest_line_hint(&normalized_content, old_norm)
+                                .map(|h| format!("\n{h}"))
+                                .unwrap_or_default();
+                            return Err(format!(
+                                "Could not find edits[{}] in {}. The oldText must match exact, trailing-whitespace-normalized, or unique uniform-indent text (or use startAnchor/endAnchor).{hint}",
+                                i, path_str
+                            ));
+                        }
                     }
                 };
 
@@ -926,7 +1343,7 @@ mod tests {
 
         let parsed = parse_edits(&params).expect("null edits and aliases must fall back");
         assert_eq!(parsed.len(), 1);
-        assert_eq!(parsed[0].old_text, "before");
+        assert_eq!(parsed[0].old_text.as_deref(), Some("before"));
         assert_eq!(parsed[0].new_text, "after");
     }
 
@@ -974,5 +1391,172 @@ mod tests {
         assert!(err.contains("No changes made"), "got: {err}");
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "foo\nbar\n");
         assert!(!store.has_snapshot(&file), "no-op edit must not record undo snapshot");
+    }
+
+    #[tokio::test]
+    async fn edit_tier0_anchored_replace_delete_and_stale_window() {
+        let dir = crate::TempTestDir::new("edit_tier0_anchor");
+        let file = dir.path().join("code.rs");
+        std::fs::write(&file, "fn one() {}\nfn two() {\n    old_call();\n}\nfn three() {}\n")
+            .unwrap();
+
+        let tag2 = line_hash_tag("fn two() {");
+        let tag3 = line_hash_tag("    old_call();");
+        let tag4 = line_hash_tag("}");
+        let anchor2 = format!("2#{}{}", tag2[0] as char, tag2[1] as char);
+        let anchor3 = format!("3#{}{}", tag3[0] as char, tag3[1] as char);
+        let anchor4 = format!("4#{}{}", tag4[0] as char, tag4[1] as char);
+
+        let tool = EditTool::new(dir.path().to_path_buf());
+        // Range replace without oldText using startAnchor..endAnchor
+        let params = json!({
+            "path": "code.rs",
+            "startAnchor": anchor2,
+            "endAnchor": anchor4,
+            "newText": "fn two() {\n    new_call();\n}"
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        tool.execute("tc1", params, CancellationToken::new(), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "fn one() {}\nfn two() {\n    new_call();\n}\nfn three() {}\n"
+        );
+
+        // Using old stale tag on line 3 must fail closed and return ±3 anchored context window
+        let stale_params = json!({
+            "path": "code.rs",
+            "startAnchor": anchor3,
+            "newText": "    another();"
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let err = tool
+            .execute("tc2", stale_params, CancellationToken::new(), None)
+            .await
+            .unwrap_err();
+        assert!(err.contains("Stale startAnchor"), "got: {err}");
+        let fresh_tag3 = line_hash_tag("    new_call();");
+        assert!(
+            err.contains(&format_anchored_line(3, fresh_tag3, "    new_call();")),
+            "expected fresh anchored context in error: {err}"
+        );
+
+        // Deleting a single line via empty newText + anchor leaves no stray blank line
+        let tag1 = line_hash_tag("fn one() {}");
+        let del_params = json!({
+            "path": "code.rs",
+            "edits": [
+                {
+                    "startAnchor": format!("1#{}{}", tag1[0] as char, tag1[1] as char),
+                    "newText": ""
+                }
+            ]
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        tool.execute("tc3", del_params, CancellationToken::new(), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "fn two() {\n    new_call();\n}\nfn three() {}\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn edit_rejects_echoed_anchors_and_supports_tier3_uniform_indent() {
+        let dir = crate::TempTestDir::new("edit_tier3_indent");
+        let file = dir.path().join("bom_crlf.rs");
+        let raw = "\u{feff}fn outer() {\r\n        let a = 1;\r\n        let b = 2;\r\n}\r\n";
+        std::fs::write(&file, raw.as_bytes()).unwrap();
+
+        let tool = EditTool::new(dir.path().to_path_buf());
+        // Echoed ReadTool prefixes must be rejected cleanly
+        let echo_params = json!({
+            "path": "bom_crlf.rs",
+            "oldText": "2#ab|        let a = 1;",
+            "newText": "2#ab|        let a = 9;"
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let err = tool
+            .execute("tc_echo", echo_params, CancellationToken::new(), None)
+            .await
+            .unwrap_err();
+        assert!(err.contains("echoed ReadTool"), "got: {err}");
+
+        // Tier 3 uniform-indent unique match: model shifted 8 spaces -> 2 spaces
+        let tier3_params = json!({
+            "path": "bom_crlf.rs",
+            "oldText": "  let a = 1;\n  let b = 2;",
+            "newText": "  let a = 10;\n  let b = 20;"
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        tool.execute("tc_t3", tier3_params, CancellationToken::new(), None)
+            .await
+            .unwrap();
+        let after = std::fs::read_to_string(&file).unwrap();
+        assert_eq!(
+            after,
+            "\u{feff}fn outer() {\r\n        let a = 10;\r\n        let b = 20;\r\n}\r\n"
+        );
+
+        // Single-line indent shift (more spaces than the file line has) must NOT trigger Tier 3
+        let single_line = json!({
+            "path": "bom_crlf.rs",
+            "oldText": "            let a = 10;",
+            "newText": "            let a = 99;"
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        assert!(tool
+            .execute("tc_1l", single_line, CancellationToken::new(), None)
+            .await
+            .is_err());
+
+        // Mixed tabs/spaces must NOT trigger Tier 3
+        std::fs::write(&file, "fn outer() {\n\t  let x = 1;\n\t  let y = 2;\n}\n").unwrap();
+        let mixed = json!({
+            "path": "bom_crlf.rs",
+            "oldText": "  let x = 1;\n  let y = 2;",
+            "newText": "  let x = 2;\n  let y = 3;"
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        assert!(tool
+            .execute("tc_mix", mixed, CancellationToken::new(), None)
+            .await
+            .is_err());
+
+        // Ambiguous uniform-indent (>1 match) must fail closed
+        std::fs::write(
+            &file,
+            "fn f1() {\n    let x = 1;\n    let y = 2;\n}\nfn f2() {\n        let x = 1;\n        let y = 2;\n}\n",
+        )
+        .unwrap();
+        let ambig = json!({
+            "path": "bom_crlf.rs",
+            "oldText": "let x = 1;\nlet y = 2;",
+            "newText": "let x = 9;\nlet y = 8;"
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let err_ambig = tool
+            .execute("tc_amb", ambig, CancellationToken::new(), None)
+            .await
+            .unwrap_err();
+        assert!(err_ambig.contains("uniform-indent matches"), "got: {err_ambig}");
     }
 }

@@ -46,6 +46,7 @@ pub struct ToolRuntimeOptions {
     pub path_policy: crate::core::context::PathPolicy,
     pub sandbox_config: SharedSandboxConfig,
     pub sandbox_explicit_network_off: Arc<std::sync::atomic::AtomicBool>,
+    pub proxy_pool: Arc<mehh_sandbox::ProxyPool>,
 }
 
 impl Default for ToolRuntimeOptions {
@@ -56,6 +57,7 @@ impl Default for ToolRuntimeOptions {
             path_policy: crate::core::context::PathPolicy::Unrestricted,
             sandbox_config: Arc::new(RwLock::new(mehh_sandbox::SandboxConfig::default())),
             sandbox_explicit_network_off: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            proxy_pool: Arc::new(mehh_sandbox::ProxyPool::new()),
         }
     }
 }
@@ -133,6 +135,7 @@ pub fn select_coding_tools_with_options(
         path_policy,
         sandbox_config,
         sandbox_explicit_network_off,
+        proxy_pool,
     } = options;
     for name in include.into_iter().flatten().chain(exclude.iter()) {
         if !ALL_TOOL_NAMES.contains(&name.as_str()) {
@@ -214,7 +217,8 @@ pub fn select_coding_tools_with_options(
         selected.push(Arc::new(
             BashTool::new(cwd.clone())
                 .with_path_policy(path_policy.clone())
-                .with_sandbox_config(sandbox_config.clone()),
+                .with_sandbox_config(sandbox_config.clone())
+                .with_proxy_pool(Arc::clone(&proxy_pool)),
         ));
     }
     if wants("grep") {
@@ -242,7 +246,8 @@ pub fn select_coding_tools_with_options(
         selected.push(Arc::new(
             PowerShellTool::new(cwd.clone())
                 .with_path_policy(path_policy.clone())
-                .with_sandbox_config(sandbox_config.clone()),
+                .with_sandbox_config(sandbox_config.clone())
+                .with_proxy_pool(Arc::clone(&proxy_pool)),
         ));
     }
     if wants("analyze") {
@@ -365,7 +370,45 @@ mod tests {
             ToolResultContentBlock::Text(t) => t.text.clone(),
             _ => panic!("Expected text content"),
         };
-        assert_eq!(read_text, "line 1\nline 2\nline 3\nline 4");
+        let l1 = crate::core::text::format_anchored_line(
+            1,
+            crate::core::text::line_hash_tag("line 1"),
+            "line 1",
+        );
+        let l2 = crate::core::text::format_anchored_line(
+            2,
+            crate::core::text::line_hash_tag("line 2"),
+            "line 2",
+        );
+        let l3 = crate::core::text::format_anchored_line(
+            3,
+            crate::core::text::line_hash_tag("line 3"),
+            "line 3",
+        );
+        let l4 = crate::core::text::format_anchored_line(
+            4,
+            crate::core::text::line_hash_tag("line 4"),
+            "line 4",
+        );
+        assert_eq!(read_text, format!("{l1}\n{l2}\n{l3}\n{l4}"));
+
+        // 2b. Read with raw=true omits hash anchors
+        let raw_params = json!({
+            "path": "nested/sub/sample.txt",
+            "raw": true
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let raw_res = read_tool
+            .execute("tc2b", raw_params, cancel.clone(), None)
+            .await
+            .unwrap();
+        let raw_text = match &raw_res.content[0] {
+            ToolResultContentBlock::Text(t) => t.text.clone(),
+            _ => panic!("Expected text content"),
+        };
+        assert_eq!(raw_text, "line 1\nline 2\nline 3\nline 4");
 
         // 3. Read with offset and limit
         let offset_params = json!({
@@ -385,7 +428,7 @@ mod tests {
             ToolResultContentBlock::Text(t) => t.text.clone(),
             _ => panic!("Expected text content"),
         };
-        assert!(offset_text.contains("line 2\nline 3"));
+        assert!(offset_text.contains(&format!("{l2}\n{l3}")));
         assert!(offset_text.contains("[Showing lines 2-3 of 4. Use offset=4 to read more.]"));
 
         // 4. Test image reading
@@ -1069,6 +1112,7 @@ mod tests {
                 path_policy: crate::core::context::PathPolicy::Unrestricted,
                 sandbox_config: shared_sb.clone(),
                 sandbox_explicit_network_off: explicit_net_off.clone(),
+                proxy_pool: Arc::new(mehh_sandbox::ProxyPool::new()),
             },
         )
         .unwrap();
@@ -1085,6 +1129,7 @@ mod tests {
                 path_policy: crate::core::context::PathPolicy::Unrestricted,
                 sandbox_config: shared_sb.clone(),
                 sandbox_explicit_network_off: explicit_net_off.clone(),
+                proxy_pool: Arc::new(mehh_sandbox::ProxyPool::new()),
             },
         )
         .unwrap();

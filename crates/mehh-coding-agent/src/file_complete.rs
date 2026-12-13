@@ -5,8 +5,6 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use ignore::WalkBuilder;
-
 const MAX_WALKED_FILES: usize = 5_000;
 const WALK_CACHE_TTL: Duration = Duration::from_secs(15);
 
@@ -111,43 +109,18 @@ pub(crate) fn is_at_token_boundary(prev_ch: Option<char>) -> bool {
 }
 
 fn build_walk_entries(cwd: &Path) -> Vec<CachedWalkEntry> {
-    let walker = WalkBuilder::new(cwd)
-        .hidden(false)
-        .git_ignore(true)
-        .git_global(false)
-        .git_exclude(true)
-        .filter_entry(|entry| entry.file_name().to_str() != Some(".git"))
-        .build();
-
-    let mut entries = Vec::new();
-    let mut seen = 0usize;
-
-    for entry in walker.flatten() {
-        seen += 1;
-        if seen > MAX_WALKED_FILES {
-            break;
-        }
-        if !entry.file_type().is_some_and(|ft| ft.is_file()) {
-            continue;
-        }
-        let Ok(rel) = entry.path().strip_prefix(cwd) else {
-            continue;
-        };
-        let rel_str = rel.to_string_lossy().replace('\\', "/");
-        if rel_str.is_empty() {
-            continue;
-        }
-        let rel_lower = rel_str.to_ascii_lowercase();
-        let file_name_start = rel_lower.rfind('/').map_or(0, |i| i + 1);
-        entries.push(CachedWalkEntry {
-            rel_str,
-            rel_lower,
-            file_name_start,
-        });
-    }
-
-    entries.sort_by(|a, b| a.rel_str.cmp(&b.rel_str));
-    entries
+    let Ok(snap) = mehh_tools::core::index::get_or_build_workspace_index(cwd, false, None) else {
+        return Vec::new();
+    };
+    snap.entries
+        .iter()
+        .take(MAX_WALKED_FILES)
+        .map(|entry| CachedWalkEntry {
+            rel_str: entry.rel_path.clone(),
+            rel_lower: entry.rel_lower.clone(),
+            file_name_start: entry.file_name_start,
+        })
+        .collect()
 }
 
 /// Extracted `@<prefix>` query anchored at a char index on the active editor line.

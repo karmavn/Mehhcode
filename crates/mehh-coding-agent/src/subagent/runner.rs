@@ -112,6 +112,7 @@ pub(super) struct ChildOutcome {
     turns_used: usize,
     pub(super) usage: Usage,
     files_touched: Vec<String>,
+    files_read: Vec<String>,
 }
 
 impl ChildOutcome {
@@ -120,6 +121,7 @@ impl ChildOutcome {
             "summary": self.summary,
             "status": self.status,
             "files_touched": self.files_touched,
+            "files_read": self.files_read,
             "turns_used": self.turns_used,
             "usage": self.usage,
         })
@@ -275,6 +277,8 @@ pub(super) struct ChildRunParams<'a> {
     pub(super) model_tier: Option<&'a str>,
     pub(super) timeout: Duration,
     pub(super) steering_queue: Option<Arc<Mutex<VecDeque<Message>>>>,
+    pub(super) parent_handoff: Option<&'a str>,
+    pub(super) cache_session_id: Option<&'a str>,
 }
 
 /// Builds a lifecycle update, prefixing batch task identity into the text tag
@@ -326,6 +330,7 @@ struct ForceFinalizeInput {
     turns_used: usize,
     budget_reached: bool,
     files_touched: Vec<String>,
+    files_read: Vec<String>,
 }
 
 fn accumulate_assistant_usage(messages: &[Message], usage: &mut Usage) -> usize {
@@ -579,11 +584,22 @@ impl SubagentTool {
         if self.scratchpad.is_some() {
             sys.push_str(" You share a scratchpad with sibling tasks in this batch: publish short findings with note_write(key, value) and consume theirs with note_read(key) instead of re-reading the same files.");
         }
+        if let Some(handoff) = params.parent_handoff {
+            if !sys.is_empty() {
+                sys.push_str("\n\n");
+            }
+            sys.push_str(handoff);
+        }
 
         let mut base_config = AgentLoopConfig::new(self.model.clone(), Arc::clone(&self.provider));
         base_config.tools = child_tools;
         base_config.system_prompt = Some(sys);
-        base_config.stream_options.session_id = Some(child_agent_id.to_string());
+        base_config.stream_options.session_id = Some(
+            params
+                .cache_session_id
+                .unwrap_or(child_agent_id)
+                .to_string(),
+        );
         base_config.stream_options.cache_retention = Some(match self.cache_retention {
             Some(explicit) => explicit,
             None => match mehh_ai::resolve_cache_retention(None) {
@@ -700,15 +716,24 @@ impl SubagentTool {
             }
         });
 
-        if lead_worker.is_some() || self.sandbox_config.is_some() || self.audit_log.is_some() {
+        if lead_worker.is_some()
+            || self.sandbox_config.is_some()
+            || self.audit_log.is_some()
+            || self.auto_verify.is_some()
+        {
             let lw = lead_worker.cloned();
             let sb = self.sandbox_config.clone();
             let audit = self.audit_log.clone();
+            let auto_verify = self.auto_verify;
+            let verify_cwd = self.cwd.clone();
+            let verify_insp = self.inspection_manager.clone();
             let child_sid = format!("subagent:{}", identity.agent_id);
-            base_config.after_tool_call = Some(Arc::new(move |after_ctx, _cancel| {
+            base_config.after_tool_call = Some(Arc::new(move |mut after_ctx, _cancel| {
                 let lw = lw.clone();
                 let sb = sb.clone();
                 let audit = audit.clone();
+                let verify_cwd = verify_cwd.clone();
+                let verify_insp = verify_insp.clone();
                 let child_sid = child_sid.clone();
                 Box::pin(async move {
                     if let Some(ref lw) = lw {
@@ -716,12 +741,40 @@ impl SubagentTool {
                             .unwrap_or_else(PoisonError::into_inner)
                             .record_tool_outcome(after_ctx.is_error);
                     }
-                    crate::audit::apply_after_tool_security(
+                    let mut attached_verify_content = None;
+                    if let Some(rt) = auto_verify {
+                        if matches!(
+                            after_ctx.tool_call.name.as_str(),
+                            "write" | "edit" | "apply_patch"
+                        ) && !after_ctx.is_error
+                        {
+                            if let Some(note) = crate::post_edit_check::verify_modified_files(
+                                &after_ctx,
+                                &verify_cwd,
+                                rt,
+                                sb.as_ref(),
+                                verify_insp.as_deref(),
+                            )
+                            .await
+                            {
+                                crate::post_edit_check::append_verification_note_to_content(
+                                    &mut after_ctx.result.content,
+                                    &note,
+                                );
+                                attached_verify_content = Some(after_ctx.result.content.clone());
+                            }
+                        }
+                    }
+                    let mut outcome = crate::audit::apply_after_tool_security(
                         &after_ctx,
                         sb.as_ref(),
                         audit.as_deref(),
                         &child_sid,
-                    )
+                    );
+                    if outcome.content.is_none() {
+                        outcome.content = attached_verify_content;
+                    }
+                    outcome
                 })
             }));
         }
@@ -1197,6 +1250,7 @@ impl SubagentTool {
             turns_used,
             usage: usage.clone(),
             files_touched: input.files_touched,
+            files_read: input.files_read,
         })
     }
 
@@ -1283,6 +1337,8 @@ impl SubagentTool {
                 .await?;
 
             let files_touched = collect_files_touched(&attempt.messages);
+            let (files_read, _) =
+                crate::compaction::collect_read_and_modified_files(&attempt.messages);
             let budget_reached = attempt.turns_used >= params.max_turns;
             let final_ast = attempt.messages.iter().rev().find_map(|m| match m {
                 Message::Assistant(a) => Some(a),
@@ -1302,6 +1358,7 @@ impl SubagentTool {
                             turns_used: attempt.turns_used,
                             usage: usage.clone(),
                             files_touched,
+                            files_read,
                         })
                     } else {
                         // Force-finalize: the budget ended on a tool-call-only message.
@@ -1313,6 +1370,7 @@ impl SubagentTool {
                                 turns_used: attempt.turns_used,
                                 budget_reached,
                                 files_touched,
+                                files_read,
                             },
                             &attempt_ctx,
                             &mut base_config,

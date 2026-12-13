@@ -2147,7 +2147,7 @@ impl AgentTool for UndoEditTool {
             self.sandbox_config.as_ref(),
         )?;
 
-        match (path_arg, scope_arg) {
+        let res = match (path_arg, scope_arg) {
             (Some(_), Some(UndoScope::LastTx)) => Err(
                 "Conflicting arguments: 'path' cannot be set when scope is 'last_tx'".to_string(),
             ),
@@ -2199,7 +2199,11 @@ impl AgentTool for UndoEditTool {
                     ..Default::default()
                 })
             }
+        };
+        if res.is_ok() {
+            crate::core::index::invalidate_workspace_index_for_path(&self.cwd);
         }
+        res
     }
 }
 

@@ -41,6 +41,7 @@ pub struct AgentLoopConfig {
     pub steering_mode: QueueMode,
     pub follow_up_mode: QueueMode,
     pub before_tool_call: Option<BeforeToolCallHook>,
+    pub can_speculate_tool_call: Option<crate::types::CanSpeculateHook>,
     pub after_tool_call: Option<AfterToolCallHook>,
     pub prepare_request: Option<crate::types::PrepareRequestHook>,
     pub prepare_next_turn: Option<crate::types::PrepareNextTurnHook>,
@@ -65,6 +66,7 @@ impl AgentLoopConfig {
             steering_mode: QueueMode::OneAtATime,
             follow_up_mode: QueueMode::OneAtATime,
             before_tool_call: None,
+            can_speculate_tool_call: None,
             after_tool_call: None,
             prepare_request: None,
             prepare_next_turn: None,
@@ -339,7 +341,7 @@ pub async fn run_agent_loop(
                 }
             }
 
-            let assistant_message = stream_assistant_response(
+            let (assistant_message, mut spec_pool) = stream_assistant_response(
                 StreamRequest {
                     messages: &current_messages,
                     tools: &active_tools,
@@ -359,6 +361,7 @@ pub async fn run_agent_loop(
             new_messages.push(Message::Assistant(assistant_message.clone()));
 
             if assistant_message.stop_reason.is_terminal_failure() {
+                drop(spec_pool);
                 if let Some(ref hook) = config.finish_turn {
                     let turn_ctx = crate::types::AgentTurnContext {
                         turn_index: turns_completed,
@@ -393,6 +396,7 @@ pub async fn run_agent_loop(
             if !tool_calls.is_empty() {
                 consecutive_pause_turns = 0;
                 if is_truncated_tool_turn {
+                    drop(spec_pool);
                     let batch = fail_truncated_tool_calls(&tool_calls, &on_event);
                     let msgs_mut = Arc::make_mut(&mut current_messages);
                     for tr in &batch {
@@ -437,6 +441,8 @@ pub async fn run_agent_loop(
 
                     has_more_tool_calls = true;
                 } else {
+                    let spec_opt = (assistant_message.stop_reason == StopReason::ToolUse)
+                        .then_some(&mut spec_pool);
                     let (batch, terminate) = execute_tool_calls(
                         &assistant_message,
                         &tool_calls,
@@ -445,8 +451,10 @@ pub async fn run_agent_loop(
                         &current_messages,
                         &config,
                         &on_event,
+                        spec_opt,
                     )
                     .await;
+                    drop(spec_pool);
                     let msgs_mut = Arc::make_mut(&mut current_messages);
                     for tr in &batch {
                         msgs_mut.push(Message::ToolResult(tr.clone()));
@@ -596,6 +604,197 @@ pub async fn run_agent_loop(
     new_messages
 }
 
+const MAX_SPECULATIVE_TASKS: usize = 4;
+
+type SpeculativeFuture = futures::future::BoxFuture<'static, (Result<AgentToolResult, String>, u64)>;
+type SpeculativeMeta = (
+    String,
+    serde_json::Map<String, serde_json::Value>,
+    crate::types::SpeculativeApproval,
+);
+
+enum SpeculativeOutcome {
+    Ready((Result<AgentToolResult, String>, u64)),
+    Pending(SpeculativeFuture),
+}
+
+struct SpeculativeEntry {
+    id: String,
+    name: String,
+    arguments: serde_json::Map<String, serde_json::Value>,
+    approval: crate::types::SpeculativeApproval,
+    outcome: SpeculativeOutcome,
+}
+
+struct SpeculativePool {
+    cancel: CancellationToken,
+    metas: HashMap<String, SpeculativeMeta>,
+    in_flight: Vec<(String, SpeculativeFuture)>,
+    ready: HashMap<String, (Result<AgentToolResult, String>, u64)>,
+    seen_sequential_barrier: bool,
+}
+
+impl SpeculativePool {
+    fn new(parent_cancel: &CancellationToken) -> Self {
+        Self {
+            cancel: parent_cancel.child_token(),
+            metas: HashMap::new(),
+            in_flight: Vec::new(),
+            ready: HashMap::new(),
+            seen_sequential_barrier: false,
+        }
+    }
+
+    fn poll_in_flight(&mut self, cx: &mut std::task::Context<'_>) {
+        let mut i = 0;
+        while i < self.in_flight.len() {
+            match self.in_flight[i].1.as_mut().poll(cx) {
+                std::task::Poll::Ready(res) => {
+                    let (id, _) = self.in_flight.swap_remove(i);
+                    self.ready.insert(id, res);
+                }
+                std::task::Poll::Pending => {
+                    i += 1;
+                }
+            }
+        }
+    }
+
+    fn cancel_all(&mut self) {
+        self.cancel.cancel();
+        self.in_flight.clear();
+        self.ready.clear();
+        self.metas.clear();
+    }
+}
+
+impl Drop for SpeculativePool {
+    fn drop(&mut self) {
+        self.cancel_all();
+    }
+}
+
+fn find_tool_def<'a>(
+    tool: &Arc<dyn AgentTool>,
+    tool_idx: usize,
+    static_tool_defs: Option<&'a [ToolDefinition]>,
+    owned: &'a mut Option<ToolDefinition>,
+) -> &'a ToolDefinition {
+    match static_tool_defs.and_then(|defs| {
+        defs.get(tool_idx)
+            .filter(|d| d.name == tool.name())
+            .or_else(|| defs.iter().find(|d| d.name == tool.name()))
+    }) {
+        Some(d) => d,
+        None => {
+            *owned = Some(tool_to_definition(tool.as_ref()));
+            match owned.as_ref() {
+                Some(d) => d,
+                None => unreachable!(),
+            }
+        }
+    }
+}
+
+fn maybe_spawn_speculative(
+    pool: &mut SpeculativePool,
+    tc: &ToolCall,
+    tools: &[Arc<dyn AgentTool>],
+    static_tool_defs: Option<&[ToolDefinition]>,
+    config: &AgentLoopConfig,
+) {
+    if pool.seen_sequential_barrier {
+        return;
+    }
+    let Some((tool_idx, tool)) = tools.iter().enumerate().find(|(_, t)| t.name() == tc.name) else {
+        pool.seen_sequential_barrier = true;
+        return;
+    };
+    if tool.execution_mode() == ToolExecutionMode::Sequential || tool.is_read_only() != Some(true) {
+        pool.seen_sequential_barrier = true;
+        return;
+    }
+    if pool.metas.len() >= MAX_SPECULATIVE_TASKS
+        || pool.metas.contains_key(&tc.id)
+        || tc.arguments_error.is_some()
+        || !tool.is_speculatable()
+    {
+        return;
+    }
+
+    let mut owned_def = None;
+    let tool_def = find_tool_def(tool, tool_idx, static_tool_defs, &mut owned_def);
+    let Ok(mut validated_args) = mehh_ai::validation::validate_tool_arguments(tool_def, tc) else {
+        return;
+    };
+    crate::types::strip_inspected_target_args(&mut validated_args);
+    if tool.is_safe_for_auto_approve(&validated_args) != Some(true) {
+        return;
+    }
+
+    let approval = if let Some(ref hook) = config.can_speculate_tool_call {
+        match hook(tc, &validated_args, Some(true)) {
+            Some(a) => a,
+            None => return,
+        }
+    } else if config.before_tool_call.is_some() {
+        return;
+    } else {
+        crate::types::SpeculativeApproval::default()
+    };
+
+    crate::types::bind_inspected_target_args(
+        &mut validated_args,
+        approval.approved_path.clone(),
+        approval.approved_paths.clone(),
+    );
+
+    let tool_owned = Arc::clone(tool);
+    let id_owned = tc.id.clone();
+    let spec_cancel = pool.cancel.child_token();
+    let fut: futures::future::BoxFuture<'static, (Result<AgentToolResult, String>, u64)> =
+        Box::pin(async move {
+            let start = std::time::Instant::now();
+            let res = tool_owned
+                .execute(&id_owned, validated_args, spec_cancel, None)
+                .await;
+            let dur = start.elapsed().as_millis() as u64;
+            (res, dur)
+        });
+
+    pool.metas.insert(
+        tc.id.clone(),
+        (tc.name.clone(), tc.arguments.clone(), approval),
+    );
+    pool.in_flight.push((tc.id.clone(), fut));
+}
+
+fn pop_matching_speculative(
+    pool: Option<&mut SpeculativePool>,
+    tc: &ToolCall,
+) -> Option<SpeculativeEntry> {
+    let pool = pool?;
+    let (name, arguments, approval) = pool.metas.remove(&tc.id)?;
+    let outcome = if let Some(ready) = pool.ready.remove(&tc.id) {
+        SpeculativeOutcome::Ready(ready)
+    } else {
+        let pos = pool.in_flight.iter().position(|(id, _)| id == &tc.id)?;
+        let (_, fut) = pool.in_flight.swap_remove(pos);
+        SpeculativeOutcome::Pending(fut)
+    };
+    if name == tc.name && arguments == tc.arguments {
+        Some(SpeculativeEntry {
+            id: tc.id.clone(),
+            name,
+            arguments,
+            approval,
+            outcome,
+        })
+    } else {
+        None
+    }
+}
+
 struct StreamRequest<'a> {
     messages: &'a [Message],
     tools: &'a [Arc<dyn AgentTool>],
@@ -610,7 +809,7 @@ async fn stream_assistant_response(
     request: StreamRequest<'_>,
     config: &AgentLoopConfig,
     on_event: &Option<Arc<dyn Fn(AgentEvent) + Send + Sync>>,
-) -> AssistantMessage {
+) -> (AssistantMessage, SpeculativePool) {
     let StreamRequest {
         messages,
         tools,
@@ -667,8 +866,22 @@ async fn stream_assistant_response(
 
     let mut started = false;
     let mut final_message: Option<AssistantMessage> = None;
+    let mut spec_pool = SpeculativePool::new(&config.cancel);
 
-    while let Some(event) = stream.next().await {
+    loop {
+        let next_event = {
+            let mut next_fut = std::pin::pin!(stream.next());
+            futures::future::poll_fn(|cx| {
+                spec_pool.poll_in_flight(cx);
+                let res = std::future::Future::poll(next_fut.as_mut(), cx);
+                spec_pool.poll_in_flight(cx);
+                res
+            })
+            .await
+        };
+        let Some(event) = next_event else {
+            break;
+        };
         match event {
             AssistantMessageEvent::Start { partial } => {
                 started = true;
@@ -685,6 +898,11 @@ async fn stream_assistant_response(
             | AssistantMessageEvent::ToolCallStart { ref partial, .. }
             | AssistantMessageEvent::ToolCallDelta { ref partial, .. }
             | AssistantMessageEvent::ToolCallEnd { ref partial, .. } => {
+                let spec_tc = if let AssistantMessageEvent::ToolCallEnd { ref tool_call, .. } = event {
+                    Some(tool_call.clone())
+                } else {
+                    None
+                };
                 let partial = partial.clone();
                 if !started {
                     started = true;
@@ -696,6 +914,9 @@ async fn stream_assistant_response(
                     message: partial,
                     assistant_message_event: event,
                 });
+                if let Some(ref tc) = spec_tc {
+                    maybe_spawn_speculative(&mut spec_pool, tc, tools, static_tool_defs, config);
+                }
             }
             AssistantMessageEvent::Done { message, .. } => {
                 if !started {
@@ -725,8 +946,12 @@ async fn stream_assistant_response(
     }
 
     if let Some(msg) = final_message {
-        msg
+        if msg.stop_reason != StopReason::ToolUse || config.cancel.is_cancelled() {
+            spec_pool.cancel_all();
+        }
+        (msg, spec_pool)
     } else {
+        spec_pool.cancel_all();
         let mut fallback = AssistantMessage::empty_for_model(model);
         let aborted = config.cancel.is_cancelled();
         fallback.stop_reason = if aborted {
@@ -747,7 +972,7 @@ async fn stream_assistant_response(
         emit(AgentEvent::MessageEnd {
             message: Message::Assistant(fallback.clone()),
         });
-        fallback
+        (fallback, spec_pool)
     }
 }
 
@@ -877,6 +1102,7 @@ async fn execute_single_tool(
     shared_messages: Option<&Arc<Vec<Message>>>,
     config: &AgentLoopConfig,
     on_event: &Option<Arc<dyn Fn(AgentEvent) + Send + Sync>>,
+    spec_entry: Option<SpeculativeEntry>,
 ) -> SingleToolOutcome {
     let emit = |event: AgentEvent| {
         if let Some(ref cb) = on_event {
@@ -885,12 +1111,14 @@ async fn execute_single_tool(
     };
 
     if config.cancel.is_cancelled() {
+        drop(spec_entry);
         return aborted_tool_outcome(tool_call, on_event);
     }
 
     let (tool_idx, tool) = match find_tool_with_index(&tool_call.name, tools, tool_index) {
         Some(found) => found,
         None => {
+            drop(spec_entry);
             let res = AgentToolResult::text(format!("Tool {} not found", tool_call.name));
             emit(AgentEvent::ToolExecutionEnd {
                 tool_call_id: tool_call.id.clone(),
@@ -930,6 +1158,7 @@ async fn execute_single_tool(
     let mut validated_args = match mehh_ai::validation::validate_tool_arguments(tool_def, tool_call) {
         Ok(args) => args,
         Err(err_msg) => {
+            drop(spec_entry);
             let res = AgentToolResult::text(err_msg);
             emit(AgentEvent::ToolExecutionEnd {
                 tool_call_id: tool_call.id.clone(),
@@ -982,6 +1211,7 @@ async fn execute_single_tool(
         };
         let before_res = hook(before_ctx, config.cancel.clone()).await;
         if before_res.block {
+            drop(spec_entry);
             let reason = before_res
                 .reason
                 .unwrap_or_else(|| "Tool execution was blocked".to_string());
@@ -1016,6 +1246,7 @@ async fn execute_single_tool(
     }
 
     if config.cancel.is_cancelled() {
+        drop(spec_entry);
         return aborted_tool_outcome(tool_call, on_event);
     }
 
@@ -1041,17 +1272,41 @@ async fn execute_single_tool(
     // Capture clean arguments for `after_tool_call` before binding internal
     // canonical target paths for `tool.execute`.
     let args_for_after = config.after_tool_call.as_ref().map(|_| validated_args.clone());
-    crate::types::bind_inspected_target_args(&mut validated_args, approved_path, approved_paths);
-    let start = std::time::Instant::now();
-    let exec_res = tool
-        .execute(
-            &tool_call.id,
-            validated_args,
-            config.cancel.clone(),
-            on_update_cb,
-        )
-        .await;
-    let duration_ms = Some(start.elapsed().as_millis() as u64);
+    let mut used_speculative = None;
+    if let Some(entry) = spec_entry {
+        if entry.id == tool_call.id
+            && entry.name == tool_call.name
+            && entry.arguments == tool_call.arguments
+            && entry.approval.approved_path == approved_path
+            && entry.approval.approved_paths == approved_paths
+        {
+            let (res, dur) = match entry.outcome {
+                SpeculativeOutcome::Ready(pair) => pair,
+                SpeculativeOutcome::Pending(fut) => fut.await,
+            };
+            used_speculative = Some((res, Some(dur)));
+        }
+    }
+    let (exec_res, duration_ms) = match used_speculative {
+        Some(pair) => pair,
+        None => {
+            crate::types::bind_inspected_target_args(
+                &mut validated_args,
+                approved_path,
+                approved_paths,
+            );
+            let start = std::time::Instant::now();
+            let res = tool
+                .execute(
+                    &tool_call.id,
+                    validated_args,
+                    config.cancel.clone(),
+                    on_update_cb,
+                )
+                .await;
+            (res, Some(start.elapsed().as_millis() as u64))
+        }
+    };
 
     let (mut result, mut is_error) = match exec_res {
         Ok(res) => {
@@ -1132,6 +1387,7 @@ async fn execute_tool_calls_sequential(
     current_messages: &Arc<Vec<Message>>,
     config: &AgentLoopConfig,
     on_event: &Option<Arc<dyn Fn(AgentEvent) + Send + Sync>>,
+    mut spec_pool: Option<&mut SpeculativePool>,
 ) -> (Vec<ToolResultMessage>, bool) {
     let emit = |event: AgentEvent| {
         if let Some(ref cb) = on_event {
@@ -1155,6 +1411,7 @@ async fn execute_tool_calls_sequential(
             break;
         }
 
+        let spec_entry = pop_matching_speculative(spec_pool.as_deref_mut(), tc);
         emit(AgentEvent::ToolExecutionStart {
             tool_call_id: tc.id.clone(),
             tool_name: tc.name.clone(),
@@ -1170,6 +1427,7 @@ async fn execute_tool_calls_sequential(
             shared_messages.as_ref(),
             config,
             on_event,
+            spec_entry,
         )
         .await;
 
@@ -1216,6 +1474,7 @@ async fn execute_tool_calls_parallel(
     current_messages: &Arc<Vec<Message>>,
     config: &AgentLoopConfig,
     on_event: &Option<Arc<dyn Fn(AgentEvent) + Send + Sync>>,
+    mut spec_pool: Option<&mut SpeculativePool>,
 ) -> (Vec<ToolResultMessage>, bool) {
     let emit = |event: AgentEvent| {
         if let Some(ref cb) = on_event {
@@ -1223,6 +1482,10 @@ async fn execute_tool_calls_parallel(
         }
     };
 
+    let spec_entries: Vec<Option<SpeculativeEntry>> = tool_calls
+        .iter()
+        .map(|tc| pop_matching_speculative(spec_pool.as_deref_mut(), tc))
+        .collect();
     for tc in tool_calls {
         emit(AgentEvent::ToolExecutionStart {
             tool_call_id: tc.id.clone(),
@@ -1233,7 +1496,7 @@ async fn execute_tool_calls_parallel(
 
     let shared_messages = (config.before_tool_call.is_some() || config.after_tool_call.is_some())
         .then(|| Arc::clone(current_messages));
-    let futures = tool_calls.iter().map(|tc| {
+    let futures = tool_calls.iter().zip(spec_entries).map(|(tc, spec_entry)| {
         execute_single_tool(
             assistant_message,
             tc,
@@ -1243,6 +1506,7 @@ async fn execute_tool_calls_parallel(
             shared_messages.as_ref(),
             config,
             on_event,
+            spec_entry,
         )
     });
 
@@ -1272,6 +1536,7 @@ fn is_tool_sequential(
         .is_some_and(|(_, t)| t.execution_mode() == ToolExecutionMode::Sequential)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn execute_tool_calls(
     assistant_message: &AssistantMessage,
     tool_calls: &[ToolCall],
@@ -1280,6 +1545,7 @@ async fn execute_tool_calls(
     current_messages: &Arc<Vec<Message>>,
     config: &AgentLoopConfig,
     on_event: &Option<Arc<dyn Fn(AgentEvent) + Send + Sync>>,
+    mut spec_pool: Option<&mut SpeculativePool>,
 ) -> (Vec<ToolResultMessage>, bool) {
     let tool_index_storage = (tools.len() > 16).then(|| {
         let mut map = HashMap::with_capacity(tools.len());
@@ -1317,6 +1583,7 @@ async fn execute_tool_calls(
                     current_messages,
                     config,
                     on_event,
+                    spec_pool.as_deref_mut(),
                 )
                 .await;
                 (batch, batch_terminate, next_idx)
@@ -1334,6 +1601,7 @@ async fn execute_tool_calls(
                         current_messages,
                         config,
                         on_event,
+                        spec_pool.as_deref_mut(),
                     )
                     .await
                 } else {
@@ -1346,6 +1614,7 @@ async fn execute_tool_calls(
                         current_messages,
                         config,
                         on_event,
+                        spec_pool.as_deref_mut(),
                     )
                     .await
                 };
@@ -2247,6 +2516,7 @@ mod tests {
             None,
             &config,
             &None,
+            None,
         )
         .await;
 
@@ -2324,6 +2594,7 @@ mod tests {
             &empty_messages,
             &config,
             &None,
+            None,
         )
         .await;
         assert!(terminate);
@@ -2340,6 +2611,7 @@ mod tests {
             &empty_messages,
             &config,
             &None,
+            None,
         )
         .await;
         assert!(p_terminate, "parallel batch must terminate if any tool terminates");
@@ -2414,6 +2686,7 @@ mod tests {
             None,
             &config,
             &None,
+            None,
         )
         .await;
         assert!(!outcome.tool_result_message.is_error);
@@ -2447,6 +2720,7 @@ mod tests {
             None,
             &config,
             &None,
+            None,
         )
         .await;
         assert!(!outcome_no_hook.tool_result_message.is_error);
@@ -2544,6 +2818,7 @@ mod tests {
             None,
             &config,
             &None,
+            None,
         )
         .await;
         assert!(!outcome.tool_result_message.is_error);
@@ -2607,6 +2882,7 @@ mod tests {
             None,
             &config,
             &None,
+            None,
         )
         .await;
         assert!(!outcome_empty.tool_result_message.is_error);
@@ -2632,6 +2908,7 @@ mod tests {
             None,
             &config,
             &None,
+            None,
         )
         .await;
         assert!(!outcome_default.tool_result_message.is_error);
@@ -2655,6 +2932,7 @@ mod tests {
             None,
             &config,
             &None,
+            None,
         )
         .await;
         assert!(!outcome_no_hook.tool_result_message.is_error);
@@ -3087,6 +3365,7 @@ mod tests {
             &empty_messages,
             &config,
             &None,
+            None,
         )
         .await;
 
@@ -3154,6 +3433,7 @@ mod tests {
             &empty_messages,
             &config,
             &None,
+            None,
         )
         .await;
 
@@ -3210,6 +3490,7 @@ mod tests {
             &empty_messages,
             &par_term_config,
             &None,
+            None,
         )
         .await;
         assert!(par_terminate);
@@ -3506,6 +3787,7 @@ mod tests {
             &empty_messages,
             &config_both,
             &None,
+            None,
         )
         .await;
         assert!(!term_both);
@@ -3553,6 +3835,7 @@ mod tests {
             &empty_messages,
             &config_before_only,
             &None,
+            None,
         )
         .await;
         assert_eq!(msgs_before_only.len(), 2);
@@ -3578,6 +3861,7 @@ mod tests {
             &empty_messages,
             &config_after_only,
             &None,
+            None,
         )
         .await;
         assert_eq!(msgs_after_only.len(), 2);
@@ -3671,7 +3955,7 @@ mod tests {
         let provider_dyn: Arc<dyn LlmProvider> = provider.clone();
         let model = config.model.clone();
 
-        let msg = stream_assistant_response(
+        let (msg, _spec_pool) = stream_assistant_response(
             StreamRequest {
                 messages: &messages,
                 tools: &config.tools,
@@ -3688,5 +3972,304 @@ mod tests {
         assert_eq!(msg.stop_reason, StopReason::Stop);
         assert!(!provider.stream_called.load(Ordering::SeqCst));
         assert!(provider.borrowed_called.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn speculative_execution_pipelines_during_stream_respects_barrier_cap_and_before_block() {
+        use std::path::PathBuf;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct SpecReadTool {
+            name: &'static str,
+            exec_count: Arc<AtomicUsize>,
+        }
+
+        #[async_trait::async_trait]
+        impl AgentTool for SpecReadTool {
+            fn name(&self) -> &str {
+                self.name
+            }
+            fn description(&self) -> &str {
+                "spec read"
+            }
+            fn parameters(&self) -> serde_json::Value {
+                serde_json::json!({
+                    "type": "object",
+                    "properties": { "path": { "type": "string" } },
+                    "required": ["path"]
+                })
+            }
+            fn is_read_only(&self) -> Option<bool> {
+                Some(true)
+            }
+            fn is_speculatable(&self) -> bool {
+                true
+            }
+            async fn execute(
+                &self,
+                _tool_call_id: &str,
+                params: serde_json::Map<String, serde_json::Value>,
+                cancel: CancellationToken,
+                _on_update: Option<AgentToolUpdateCallback>,
+            ) -> Result<AgentToolResult, String> {
+                if cancel.is_cancelled() {
+                    return Err("cancelled".to_string());
+                }
+                self.exec_count.fetch_add(1, Ordering::SeqCst);
+                let p = params.get("path").and_then(|v| v.as_str()).unwrap_or("");
+                Ok(AgentToolResult::text(format!("spec-read:{p}")))
+            }
+        }
+
+        struct TwoStepSpecStreamProvider {
+            exec_count_at_done: Arc<AtomicUsize>,
+            read_exec_count: Arc<AtomicUsize>,
+            done_gate: Arc<tokio::sync::Notify>,
+            stop_reason: StopReason,
+        }
+
+        #[async_trait::async_trait]
+        impl LlmProvider for TwoStepSpecStreamProvider {
+            fn stream(
+                &self,
+                _model: &Model,
+                ctx: &Context,
+                _options: &StreamOptions,
+                _cancel: CancellationToken,
+            ) -> mehh_ai::AssistantEventStream {
+                let (sender, stream) = mehh_ai::create_event_stream();
+                if ctx.messages.iter().any(|m| matches!(m, Message::ToolResult(_))) {
+                    let final_msg = faux_assistant_message("done");
+                    sender.push(AssistantMessageEvent::Done {
+                        reason: StopReason::Stop,
+                        message: final_msg,
+                    });
+                    return stream;
+                }
+
+                let mut tcs = Vec::new();
+                for i in 1..=5 {
+                    tcs.push(faux_tool_call(
+                        &format!("r{i}"),
+                        "read",
+                        serde_json::json!({ "path": format!("f{i}.txt") }),
+                    ));
+                }
+                tcs.push(faux_tool_call(
+                    "w1",
+                    "write",
+                    serde_json::json!({ "path": "w.txt", "content": "x" }),
+                ));
+                tcs.push(faux_tool_call(
+                    "r_after",
+                    "read",
+                    serde_json::json!({ "path": "after.txt" }),
+                ));
+                let partial = faux_tool_call_message(tcs.clone());
+                let mut done_msg = partial.clone();
+                done_msg.stop_reason = self.stop_reason;
+
+                let exec_at_done = self.exec_count_at_done.clone();
+                let read_cnt = self.read_exec_count.clone();
+                let gate = self.done_gate.clone();
+                let stop_reason = self.stop_reason;
+                tokio::spawn(async move {
+                    sender.push(AssistantMessageEvent::Start {
+                        partial: faux_assistant_message(""),
+                    });
+                    for (idx, tc) in tcs.iter().enumerate() {
+                        sender.push(AssistantMessageEvent::ToolCallEnd {
+                            content_index: idx,
+                            tool_call: tc.clone(),
+                            partial: partial.clone(),
+                        });
+                    }
+                    gate.notified().await;
+                    exec_at_done.store(read_cnt.load(Ordering::SeqCst), Ordering::SeqCst);
+                    sender.push(AssistantMessageEvent::Done {
+                        reason: stop_reason,
+                        message: done_msg,
+                    });
+                });
+                stream
+            }
+        }
+
+        // 1. Happy path: 4 capped speculative reads complete before Done; 5th + post-barrier run once on execution.
+        let read_count = Arc::new(AtomicUsize::new(0));
+        let write_count = Arc::new(AtomicUsize::new(0));
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let exec_at_done = Arc::new(AtomicUsize::new(0));
+        let provider = Arc::new(TwoStepSpecStreamProvider {
+            exec_count_at_done: exec_at_done.clone(),
+            read_exec_count: read_count.clone(),
+            done_gate: gate.clone(),
+            stop_reason: StopReason::ToolUse,
+        });
+        let read_tool: Arc<dyn AgentTool> = Arc::new(SpecReadTool {
+            name: "read",
+            exec_count: read_count.clone(),
+        });
+        let write_tool: Arc<dyn AgentTool> = Arc::new(DummyTool {
+            tool_name: "write".to_string(),
+            mode: ToolExecutionMode::Sequential,
+            on_exec: Some(Arc::new(move || {
+                write_count.fetch_add(1, Ordering::SeqCst);
+            })),
+        });
+
+        let mut cfg = AgentLoopConfig::new(faux_model(), provider);
+        cfg.tools = vec![read_tool, write_tool];
+        let before_count = Arc::new(AtomicUsize::new(0));
+        let before_count_cb = before_count.clone();
+        cfg.can_speculate_tool_call = Some(Arc::new(|tc, _, _| {
+            Some(crate::types::SpeculativeApproval {
+                approved_path: tc
+                    .arguments
+                    .get("path")
+                    .and_then(|v| v.as_str())
+                    .map(|p| PathBuf::from(format!("/ws/{p}"))),
+                approved_paths: None,
+            })
+        }));
+        cfg.before_tool_call = Some(Arc::new(move |ctx, _| {
+            before_count_cb.fetch_add(1, Ordering::SeqCst);
+            let p = ctx
+                .args
+                .get("path")
+                .and_then(|v| v.as_str())
+                .map(|p| PathBuf::from(format!("/ws/{p}")));
+            Box::pin(async move {
+                crate::types::BeforeToolCallResult {
+                    block: false,
+                    approved_path: p,
+                    ..Default::default()
+                }
+            })
+        }));
+
+        let events = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let events_cb = events.clone();
+        let rc_poll = read_count.clone();
+        let gate_unblock = gate.clone();
+        tokio::spawn(async move {
+            while rc_poll.load(Ordering::SeqCst) < 4 {
+                tokio::task::yield_now().await;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+            gate_unblock.notify_one();
+        });
+
+        let msgs = run_agent_loop(
+            vec![Message::User(UserMessage {
+                content: UserContent::Text("go".to_string()),
+                timestamp: 1,
+            })],
+            Vec::new(),
+            cfg,
+            Some(Arc::new(move |ev| match ev {
+                AgentEvent::ToolExecutionStart { tool_call_id, .. } => {
+                    events_cb.lock().unwrap().push(format!("start:{tool_call_id}"));
+                }
+                AgentEvent::ToolExecutionEnd { tool_call_id, .. } => {
+                    events_cb.lock().unwrap().push(format!("end:{tool_call_id}"));
+                }
+                _ => {}
+            })),
+        )
+        .await;
+
+        assert_eq!(exec_at_done.load(Ordering::SeqCst), 4, "cap of 4 speculative calls before Done");
+        assert_eq!(read_count.load(Ordering::SeqCst), 6, "4 speculative + 5th read + 1 post-barrier, zero double execution");
+        assert_eq!(before_count.load(Ordering::SeqCst), 7, "before_tool_call must run once per call");
+        assert!(msgs.iter().any(|m| format!("{m:?}").contains("spec-read:f1.txt")));
+        let recorded = events.lock().unwrap();
+        let pos_start_1 = recorded.iter().position(|s| s == "start:r1").unwrap();
+        let pos_end_1 = recorded.iter().position(|s| s == "end:r1").unwrap();
+        assert!(pos_start_1 < pos_end_1);
+
+        // 2. Non-ToolUse StopReason (Length) discards speculative results without returning them
+        let rc2 = Arc::new(AtomicUsize::new(0));
+        let gate2 = Arc::new(tokio::sync::Notify::new());
+        let provider2 = Arc::new(TwoStepSpecStreamProvider {
+            exec_count_at_done: Arc::new(AtomicUsize::new(0)),
+            read_exec_count: rc2.clone(),
+            done_gate: gate2.clone(),
+            stop_reason: StopReason::Length,
+        });
+        let read_tool2: Arc<dyn AgentTool> = Arc::new(SpecReadTool {
+            name: "read",
+            exec_count: rc2.clone(),
+        });
+        let mut cfg2 = AgentLoopConfig::new(faux_model(), provider2);
+        cfg2.tools = vec![read_tool2];
+        cfg2.max_turns = Some(1);
+        let poll2 = rc2.clone();
+        let unblock2 = gate2.clone();
+        tokio::spawn(async move {
+            while poll2.load(Ordering::SeqCst) < 4 {
+                tokio::task::yield_now().await;
+            }
+            unblock2.notify_one();
+        });
+        let msgs2 = run_agent_loop(
+            vec![Message::User(UserMessage {
+                content: UserContent::Text("stop".to_string()),
+                timestamp: 2,
+            })],
+            Vec::new(),
+            cfg2,
+            None,
+        )
+        .await;
+        assert!(!msgs2.iter().any(|m| format!("{m:?}").contains("spec-read:")));
+
+        // 3. before_tool_call block discards speculative results even on StopReason::ToolUse
+        let rc3 = Arc::new(AtomicUsize::new(0));
+        let gate3 = Arc::new(tokio::sync::Notify::new());
+        let provider3 = Arc::new(TwoStepSpecStreamProvider {
+            exec_count_at_done: Arc::new(AtomicUsize::new(0)),
+            read_exec_count: rc3.clone(),
+            done_gate: gate3.clone(),
+            stop_reason: StopReason::ToolUse,
+        });
+        let read_tool3: Arc<dyn AgentTool> = Arc::new(SpecReadTool {
+            name: "read",
+            exec_count: rc3.clone(),
+        });
+        let mut cfg3 = AgentLoopConfig::new(faux_model(), provider3);
+        cfg3.tools = vec![read_tool3];
+        cfg3.can_speculate_tool_call = Some(Arc::new(|_, _, _| {
+            Some(crate::types::SpeculativeApproval::default())
+        }));
+        cfg3.before_tool_call = Some(Arc::new(|_, _| {
+            Box::pin(async {
+                crate::types::BeforeToolCallResult {
+                    block: true,
+                    reason: Some("blocked by policy".to_string()),
+                    ..Default::default()
+                }
+            })
+        }));
+        let poll3 = rc3.clone();
+        let unblock3 = gate3.clone();
+        tokio::spawn(async move {
+            while poll3.load(Ordering::SeqCst) < 4 {
+                tokio::task::yield_now().await;
+            }
+            unblock3.notify_one();
+        });
+        let msgs3 = run_agent_loop(
+            vec![Message::User(UserMessage {
+                content: UserContent::Text("block".to_string()),
+                timestamp: 3,
+            })],
+            Vec::new(),
+            cfg3,
+            None,
+        )
+        .await;
+        assert!(!msgs3.iter().any(|m| format!("{m:?}").contains("spec-read:")));
+        assert!(msgs3.iter().any(|m| format!("{m:?}").contains("blocked by policy")));
     }
 }

@@ -9,7 +9,7 @@ use serde_json::{Map, Value};
 use tokio::time::Sleep;
 use tokio_util::sync::CancellationToken;
 
-use super::output::RollingBytes;
+use super::output::{floor_char_boundary, RollingBytes};
 
 pub(crate) const CHUNK_READ_SIZE: usize = 4096;
 pub(crate) const MAX_STREAMING_PREVIEW_BYTES: usize = 256 * 1024;
@@ -151,34 +151,243 @@ pub(crate) fn clean_terminal_output(raw: &str) -> std::borrow::Cow<'_, str> {
     std::borrow::Cow::Owned(out)
 }
 
-pub(crate) fn format_bash_output(bytes: &[u8]) -> String {
-    let raw_combined = String::from_utf8_lossy(bytes);
-    let combined = clean_terminal_output(&raw_combined);
-    let char_count = combined.chars().count();
-    if char_count > MAX_OUTPUT_CHARS {
-        let half = MAX_OUTPUT_CHARS / 2;
-        let head_end = combined
+const PRIORITY_CAPTURE_MAX_BYTES: usize = 32 * 1024;
+const PRIORITY_LINE_MAX_BYTES: usize = 2 * 1024;
+const PRIORITY_FOLLOWUP_LINES: u8 = 3;
+const COMPRESS_SINGLE_LINE_MAX_CHARS: usize = 2_000;
+
+fn line_has_error_marker(cleaned_line: &str) -> bool {
+    const MARKERS: [&str; 14] = [
+        "error[",
+        "error:",
+        "--> ",
+        "panicked at",
+        "FAILED",
+        "test result:",
+        "failures:",
+        "Traceback",
+        "AssertionError",
+        "SyntaxError",
+        "TypeError",
+        "FAIL ",
+        "ERR!",
+        "fatal:",
+    ];
+    MARKERS.iter().any(|m| cleaned_line.contains(m))
+}
+
+fn is_build_noise_line(cleaned_line: &str) -> bool {
+    const PREFIXES: [&str; 6] = [
+        "Compiling ",
+        "Downloading ",
+        "Fetching ",
+        "Checking ",
+        "Fresh ",
+        "Updating ",
+    ];
+    let trimmed = cleaned_line.trim_start();
+    PREFIXES.iter().any(|p| trimmed.starts_with(p))
+}
+
+fn truncate_line_chars(line: &str, max_chars: usize, suffix: &str) -> String {
+    if line.chars().count() <= max_chars {
+        return line.to_string();
+    }
+    let keep = max_chars.saturating_sub(suffix.chars().count());
+    let byte_target = line
+        .char_indices()
+        .nth(keep)
+        .map(|(i, _)| i)
+        .unwrap_or(line.len());
+    let safe_end = floor_char_boundary(line, byte_target);
+    format!("{}{}", &line[..safe_end], suffix)
+}
+
+fn push_build_noise_run(out: &mut Vec<String>, run: &[&str]) {
+    if run.len() >= 5 {
+        let last = truncate_line_chars(run.last().copied().unwrap_or("").trim(), 120, "...");
+        out.push(format!(
+            "[... {} build progress lines collapsed (last: {last}) ...]",
+            run.len()
+        ));
+    } else {
+        for &l in run {
+            out.push(l.to_string());
+        }
+    }
+}
+
+pub(crate) fn compress_shell_output_semantic(cleaned: &str, max_chars: usize) -> String {
+    // Pass 1: Collapse runs of >= 5 consecutive build progress lines.
+    let mut pass1_lines: Vec<String> = Vec::new();
+    let mut noise_run: Vec<&str> = Vec::new();
+    for line in cleaned.lines() {
+        if is_build_noise_line(line) {
+            noise_run.push(line);
+        } else {
+            if !noise_run.is_empty() {
+                push_build_noise_run(&mut pass1_lines, &noise_run);
+                noise_run.clear();
+            }
+            pass1_lines.push(line.to_string());
+        }
+    }
+    if !noise_run.is_empty() {
+        push_build_noise_run(&mut pass1_lines, &noise_run);
+    }
+    let mut pass1 = pass1_lines.join("\n");
+    if cleaned.ends_with('\n') && !pass1.is_empty() {
+        pass1.push('\n');
+    }
+
+    if pass1.chars().count() <= max_chars {
+        return pass1;
+    }
+
+    // Pass 2: Semantic windowing when Pass 1 still exceeds max_chars.
+    let lines: Vec<&str> = pass1.lines().collect();
+    let error_indices: Vec<usize> = lines
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, line)| line_has_error_marker(line).then_some(idx))
+        .collect();
+
+    if error_indices.is_empty() {
+        let half = max_chars / 2;
+        let head_byte_target = pass1
             .char_indices()
             .nth(half)
             .map(|(i, _)| i)
-            .unwrap_or(combined.len());
-        let tail_start = combined
+            .unwrap_or(pass1.len());
+        let head_end = floor_char_boundary(&pass1, head_byte_target);
+        let tail_byte_target = pass1
             .char_indices()
             .rev()
-            .nth(half - 1)
+            .nth(half.saturating_sub(1))
             .map(|(i, _)| i)
             .unwrap_or(0);
+        let tail_start = floor_char_boundary(&pass1, tail_byte_target);
+        if head_end >= tail_start {
+            return pass1;
+        }
+        let omitted_bytes = tail_start.saturating_sub(head_end);
         return format!(
-            "{}\n\n... [truncated {} characters] ...\n\n{}",
-            &combined[..head_end],
-            char_count - MAX_OUTPUT_CHARS,
-            &combined[tail_start..]
+            "{}\n\n... [truncated {} bytes of middle output] ...\n\n{}",
+            &pass1[..head_end],
+            omitted_bytes,
+            &pass1[tail_start..]
         );
     }
-    if combined.trim().is_empty() {
+
+    let head_budget = (max_chars * 15) / 100;
+    let priority_budget = (max_chars * 60) / 100;
+    let tail_budget = max_chars.saturating_sub(head_budget + priority_budget);
+
+    let line_cost = |idx: usize| -> usize {
+        lines[idx]
+            .chars()
+            .count()
+            .min(COMPRESS_SINGLE_LINE_MAX_CHARS)
+            .saturating_add(1)
+    };
+
+    let mut selected = vec![false; lines.len()];
+    let mut head_used = 0usize;
+    for (idx, sel) in selected.iter_mut().enumerate() {
+        let cost = line_cost(idx);
+        if head_used > 0 && head_used + cost > head_budget {
+            break;
+        }
+        if head_used == 0 && cost > head_budget && head_budget == 0 {
+            break;
+        }
+        *sel = true;
+        head_used += cost;
+    }
+
+    // Build merged +/- 3 line windows around each error marker.
+    let mut windows: Vec<(usize, usize)> = Vec::new();
+    for err_idx in error_indices {
+        let start = err_idx.saturating_sub(3);
+        let end = (err_idx + 3).min(lines.len().saturating_sub(1));
+        if let Some(last) = windows.last_mut() {
+            if start <= last.1 + 1 {
+                last.1 = last.1.max(end);
+                continue;
+            }
+        }
+        windows.push((start, end));
+    }
+
+    let mut priority_used = 0usize;
+    'windows: for (start, end) in windows {
+        for (idx, sel) in selected.iter_mut().enumerate().take(end + 1).skip(start) {
+            if *sel {
+                continue;
+            }
+            let cost = line_cost(idx);
+            if priority_used > 0 && priority_used + cost > priority_budget {
+                break 'windows;
+            }
+            *sel = true;
+            priority_used += cost;
+        }
+    }
+
+    let mut tail_used = 0usize;
+    for idx in (0..lines.len()).rev() {
+        if selected[idx] {
+            continue;
+        }
+        let cost = line_cost(idx);
+        if tail_used > 0 && tail_used + cost > tail_budget {
+            break;
+        }
+        if tail_used == 0 && cost > tail_budget && tail_budget == 0 {
+            break;
+        }
+        selected[idx] = true;
+        tail_used += cost;
+    }
+
+    let mut out_lines: Vec<String> = Vec::new();
+    let mut prev_included: Option<usize> = None;
+    for (idx, line) in lines.iter().enumerate() {
+        if !selected[idx] {
+            continue;
+        }
+        if let Some(prev) = prev_included {
+            if idx > prev + 1 {
+                let gap = idx - prev - 1;
+                out_lines.push(format!("[... truncated {gap} omitted lines ...]"));
+            }
+        } else if idx > 0 {
+            out_lines.push(format!("[... truncated {idx} omitted lines ...]"));
+        }
+        out_lines.push(truncate_line_chars(
+            line,
+            COMPRESS_SINGLE_LINE_MAX_CHARS,
+            " ... [line truncated]",
+        ));
+        prev_included = Some(idx);
+    }
+    if let Some(prev) = prev_included {
+        if prev + 1 < lines.len() {
+            let gap = lines.len() - prev - 1;
+            out_lines.push(format!("[... truncated {gap} omitted lines ...]"));
+        }
+    }
+    out_lines.join("\n")
+}
+
+pub(crate) fn format_bash_output(bytes: &[u8]) -> String {
+    let raw_combined = String::from_utf8_lossy(bytes);
+    let combined = clean_terminal_output(&raw_combined);
+    let compressed = compress_shell_output_semantic(&combined, MAX_OUTPUT_CHARS);
+    if compressed.trim().is_empty() {
         "(no output)".to_string()
     } else {
-        combined.into_owned()
+        compressed
     }
 }
 
@@ -192,6 +401,9 @@ struct HeadTailCapture {
     tail: RollingBytes,
     head_cap: usize,
     total_bytes: usize,
+    priority_lines: Vec<u8>,
+    cur_line_buf: Vec<u8>,
+    priority_followup_remaining: u8,
 }
 
 impl HeadTailCapture {
@@ -201,6 +413,67 @@ impl HeadTailCapture {
             tail: RollingBytes::new(tail_cap),
             head_cap,
             total_bytes: 0,
+            priority_lines: Vec::new(),
+            cur_line_buf: Vec::new(),
+            priority_followup_remaining: 0,
+        }
+    }
+
+    fn raw_bytes(&self) -> usize {
+        self.total_bytes
+    }
+
+    fn push_priority_line(priority_lines: &mut Vec<u8>, cleaned: &str) {
+        let remaining = PRIORITY_CAPTURE_MAX_BYTES.saturating_sub(priority_lines.len());
+        if remaining == 0 {
+            return;
+        }
+        let line_bytes = cleaned.as_bytes();
+        if line_bytes.len() < remaining {
+            priority_lines.extend_from_slice(line_bytes);
+            priority_lines.push(b'\n');
+        } else if remaining > 1 {
+            let take = floor_char_boundary(cleaned, remaining - 1);
+            if take > 0 {
+                priority_lines.extend_from_slice(&line_bytes[..take]);
+                priority_lines.push(b'\n');
+            }
+        }
+    }
+
+    fn process_completed_line(&mut self, record_priority: bool) {
+        if record_priority && self.priority_lines.len() < PRIORITY_CAPTURE_MAX_BYTES {
+            let raw = String::from_utf8_lossy(&self.cur_line_buf);
+            let cleaned = clean_terminal_output(&raw);
+            if line_has_error_marker(&cleaned) {
+                Self::push_priority_line(&mut self.priority_lines, &cleaned);
+                self.priority_followup_remaining = PRIORITY_FOLLOWUP_LINES;
+            } else if self.priority_followup_remaining > 0 {
+                Self::push_priority_line(&mut self.priority_lines, &cleaned);
+                self.priority_followup_remaining = self.priority_followup_remaining.saturating_sub(1);
+            }
+        }
+        self.cur_line_buf.clear();
+    }
+
+    fn scan_lines(&mut self, mut slice: &[u8], record_priority: bool) {
+        while !slice.is_empty() {
+            if let Some(nl) = slice.iter().position(|&b| b == b'\n') {
+                let avail = PRIORITY_LINE_MAX_BYTES.saturating_sub(self.cur_line_buf.len());
+                let take = nl.min(avail);
+                if take > 0 {
+                    self.cur_line_buf.extend_from_slice(&slice[..take]);
+                }
+                self.process_completed_line(record_priority);
+                slice = &slice[nl + 1..];
+            } else {
+                let avail = PRIORITY_LINE_MAX_BYTES.saturating_sub(self.cur_line_buf.len());
+                let take = slice.len().min(avail);
+                if take > 0 {
+                    self.cur_line_buf.extend_from_slice(&slice[..take]);
+                }
+                break;
+            }
         }
     }
 
@@ -209,11 +482,15 @@ impl HeadTailCapture {
         if self.head.len() < self.head_cap {
             let take = chunk.len().min(self.head_cap - self.head.len());
             self.head.extend_from_slice(&chunk[..take]);
+            self.scan_lines(&chunk[..take], false);
             if take < chunk.len() {
-                self.tail.extend(&chunk[take..]);
+                let rest = &chunk[take..];
+                self.tail.extend(rest);
+                self.scan_lines(rest, true);
             }
         } else {
             self.tail.extend(chunk);
+            self.scan_lines(chunk, true);
         }
     }
 
@@ -238,6 +515,15 @@ impl HeadTailCapture {
         let raw_tail = String::from_utf8_lossy(tail_aligned);
         let head_str = clean_terminal_output(&raw_head);
         let tail_str = clean_terminal_output(&raw_tail);
+
+        if !self.priority_lines.is_empty() {
+            let priority_str = String::from_utf8_lossy(&self.priority_lines);
+            let combined = format!(
+                "{head_str}\n[... truncated middle output; preserved error/diagnostic lines ...]\n{priority_str}\n[...]\n{tail_str}"
+            );
+            return compress_shell_output_semantic(&combined, MAX_OUTPUT_CHARS);
+        }
+
         let half = MAX_OUTPUT_CHARS / 2;
         let head_end = head_str
             .char_indices()
@@ -377,6 +663,144 @@ pub(crate) enum ShellKind {
 struct CommandSpec {
     program: String,
     args: Vec<String>,
+    extra_env: Vec<(String, String)>,
+}
+
+fn resolve_powershell_exe() -> String {
+    static PS_EXE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    PS_EXE
+        .get_or_init(|| {
+            std::env::var("SystemRoot")
+                .ok()
+                .map(|r| format!(r"{r}\System32\WindowsPowerShell\v1.0\powershell.exe"))
+                .filter(|p| Path::new(p).is_file())
+                .unwrap_or_else(|| "powershell".to_string())
+        })
+        .clone()
+}
+
+#[cfg(windows)]
+fn try_build_windows_direct_exec_spec(command: &str, cwd: &Path) -> Option<CommandSpec> {
+    let path_var = std::env::var_os("PATH")?;
+    try_build_windows_direct_exec_spec_with_path(command, cwd, Some(path_var.as_os_str()))
+}
+
+#[cfg(windows)]
+fn try_build_windows_direct_exec_spec_with_path(
+    command: &str,
+    cwd: &Path,
+    path_var: Option<&std::ffi::OsStr>,
+) -> Option<CommandSpec> {
+    const DIRECT_EXEC_ALLOWLIST: &[&str] = &[
+        "git", "cargo", "rustc", "rustfmt", "rg", "fd", "python", "python3", "pytest", "node",
+        "go", "gh", "jq", "cmake", "ninja", "make",
+    ];
+
+    let trimmed = command.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.chars().any(|ch| {
+        (ch.is_control() && ch != '\t')
+            || matches!(
+                ch,
+                '\'' | '"'
+                    | '`'
+                    | '$'
+                    | '%'
+                    | '~'
+                    | '*'
+                    | '?'
+                    | '['
+                    | ']'
+                    | '='
+                    | '|'
+                    | '&'
+                    | ';'
+                    | '>'
+                    | '<'
+                    | '('
+                    | ')'
+                    | '\n'
+                    | '\r'
+                    | '\0'
+                    | '{'
+                    | '}'
+                    | '#'
+            )
+    }) {
+        return None;
+    }
+
+    let mut parts = trimmed.split_whitespace();
+    let prog_raw = parts.next()?;
+    if prog_raw.contains(['/', '\\', ':']) {
+        return None;
+    }
+    let lower = prog_raw.to_ascii_lowercase();
+    let base = match lower.split_once('.') {
+        Some((stem, "exe")) => stem,
+        Some(_) => return None,
+        None => lower.as_str(),
+    };
+    if !DIRECT_EXEC_ALLOWLIST.contains(&base) {
+        return None;
+    }
+
+    let args: Vec<String> = parts.map(str::to_string).collect();
+    let canon_cwd_norm = std::fs::canonicalize(cwd)
+        .ok()
+        .map(|p| crate::core::context::normalize_path_for_comparison(&p));
+    let target_exe = format!("{base}.exe");
+    let path_var = path_var?;
+
+    let mut resolved_program: Option<String> = None;
+    for dir in std::env::split_paths(path_var) {
+        if dir.as_os_str().is_empty() || !dir.is_absolute() {
+            continue;
+        }
+        if let (Some(ref cwd_norm), Ok(canon_dir)) = (&canon_cwd_norm, std::fs::canonicalize(&dir)) {
+            let dir_norm = crate::core::context::normalize_path_for_comparison(&canon_dir);
+            if dir_norm.starts_with(cwd_norm) {
+                continue;
+            }
+        }
+        let candidate = dir.join(&target_exe);
+        if std::fs::symlink_metadata(&candidate)
+            .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_file())
+            && candidate
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+        {
+            if let (Some(ref cwd_norm), Ok(canon_cand)) =
+                (&canon_cwd_norm, std::fs::canonicalize(&candidate))
+            {
+                let cand_norm = crate::core::context::normalize_path_for_comparison(&canon_cand);
+                if cand_norm.starts_with(cwd_norm) {
+                    continue;
+                }
+            }
+            resolved_program = Some(
+                crate::core::context::strip_verbatim_prefix_cow(&candidate.to_string_lossy())
+                    .into_owned(),
+            );
+            break;
+        }
+    }
+    let program = resolved_program?;
+
+    let extra_env = if matches!(base, "python" | "python3" | "pytest") {
+        vec![("PYTHONUTF8".to_string(), "1".to_string())]
+    } else {
+        Vec::new()
+    };
+
+    Some(CommandSpec {
+        program,
+        args,
+        extra_env,
+    })
 }
 
 fn build_command_spec(kind: ShellKind, command: &str) -> CommandSpec {
@@ -390,6 +814,7 @@ fn build_command_spec(kind: ShellKind, command: &str) -> CommandSpec {
             CommandSpec {
                 program,
                 args: vec!["-c".to_string(), command.to_string()],
+                extra_env: Vec::new(),
             }
         }
         ShellKind::WindowsPowerShell | ShellKind::WindowsPowerShellCompat => {
@@ -401,13 +826,8 @@ fn build_command_spec(kind: ShellKind, command: &str) -> CommandSpec {
             } else {
                 format!("{}{}", UTF8_OUTPUT_PREFIX, command)
             };
-            let program = std::env::var("SystemRoot")
-                .ok()
-                .map(|r| format!(r"{r}\System32\WindowsPowerShell\v1.0\powershell.exe"))
-                .filter(|p| Path::new(p).is_file())
-                .unwrap_or_else(|| "powershell".to_string());
             CommandSpec {
-                program,
+                program: resolve_powershell_exe(),
                 args: vec![
                     "-NoProfile".to_string(),
                     "-NonInteractive".to_string(),
@@ -416,12 +836,13 @@ fn build_command_spec(kind: ShellKind, command: &str) -> CommandSpec {
                     "-Command".to_string(),
                     full_command,
                 ],
+                extra_env: Vec::new(),
             }
         }
     }
 }
 
-pub(crate) struct ShellSandboxOutcome {
+pub struct ShellSandboxOutcome {
     pub policy: mehh_sandbox::SandboxPolicy,
     pub network: mehh_sandbox::NetworkMode,
     pub status: Option<mehh_sandbox::SandboxStatus>,
@@ -466,11 +887,13 @@ pub(crate) fn shell_tool_parameters(command_desc: &str) -> serde_json::Value {
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn execute_shell_tool(
     kind: ShellKind,
     cwd: &Path,
     path_policy: &crate::core::context::PathPolicy,
     sandbox_config: &crate::SharedSandboxConfig,
+    proxy_pool: Option<&std::sync::Arc<mehh_sandbox::ProxyPool>>,
     params: &Map<String, Value>,
     cancel: CancellationToken,
     on_update: Option<AgentToolUpdateCallback>,
@@ -487,7 +910,7 @@ pub(crate) async fn execute_shell_tool(
     let timeout_ms = parse_timeout_ms(params);
     let sandbox_cfg = mehh_ai::read_recover(sandbox_config).clone();
 
-    let outcome = run_shell_with_config(
+    let outcome = run_shell_with_config_and_pool(
         kind,
         cwd,
         command,
@@ -495,23 +918,57 @@ pub(crate) async fn execute_shell_tool(
         cancel,
         on_update,
         Some(&sandbox_cfg),
+        proxy_pool,
     )
     .await?;
+
+    crate::core::index::invalidate_workspace_index_for_path(cwd);
 
     finalize_shell_tool_result(outcome, sandbox_cfg.policy)
 }
 
-pub(crate) struct ShellOutcome {
+pub struct ShellOutcome {
     pub text: String,
+    pub raw_bytes: usize,
+    pub sent_bytes: usize,
     pub exit_status: Option<std::process::ExitStatus>,
     pub aborted_reason: Option<String>,
     pub sandbox: Option<ShellSandboxOutcome>,
+}
+
+fn attach_context_savings_details(
+    base: Option<serde_json::Value>,
+    raw_bytes: usize,
+    sent_bytes: usize,
+) -> Option<serde_json::Value> {
+    if raw_bytes == 0 && sent_bytes == 0 {
+        return base;
+    }
+    let savings = serde_json::json!({
+        "rawBytes": raw_bytes,
+        "sentBytes": sent_bytes,
+    });
+    match base {
+        Some(serde_json::Value::Object(mut obj)) => {
+            obj.insert("contextSavings".to_string(), savings);
+            Some(serde_json::Value::Object(obj))
+        }
+        other => {
+            if other.is_some() {
+                other
+            } else {
+                Some(serde_json::json!({ "contextSavings": savings }))
+            }
+        }
+    }
 }
 
 pub(crate) fn finalize_shell_tool_result(
     outcome: ShellOutcome,
     sandbox_policy: mehh_sandbox::SandboxPolicy,
 ) -> Result<mehh_agent::AgentToolResult, String> {
+    let raw_bytes = outcome.raw_bytes;
+    let sent_bytes = outcome.sent_bytes;
     let exit_code = outcome.exit_status.as_ref().and_then(|s| {
         if let Some(code) = s.code() {
             return Some(code);
@@ -565,7 +1022,7 @@ pub(crate) fn finalize_shell_tool_result(
                 body.push_str(&v.remediation_hint);
             }
             let mut res = mehh_agent::AgentToolResult::text(body);
-            res.details = sandbox_details;
+            res.details = attach_context_savings_details(sandbox_details, raw_bytes, sent_bytes);
             res.is_error = Some(true);
             return Ok(res);
         }
@@ -601,7 +1058,7 @@ pub(crate) fn finalize_shell_tool_result(
                     body.push_str(&v.remediation_hint);
                 }
                 let mut res = mehh_agent::AgentToolResult::text(body);
-                res.details = sandbox_details;
+                res.details = attach_context_savings_details(sandbox_details, raw_bytes, sent_bytes);
                 res.is_error = Some(true);
                 Ok(res)
             } else {
@@ -610,14 +1067,14 @@ pub(crate) fn finalize_shell_tool_result(
         }
         Some(_) => {
             let mut res = mehh_agent::AgentToolResult::text(outcome.text);
-            res.details = sandbox_details;
+            res.details = attach_context_savings_details(sandbox_details, raw_bytes, sent_bytes);
             Ok(res)
         }
         None => {
             if sandbox_details.is_some() {
                 let mut res =
                     mehh_agent::AgentToolResult::text("Command finished without exit status");
-                res.details = sandbox_details;
+                res.details = attach_context_savings_details(sandbox_details, raw_bytes, sent_bytes);
                 res.is_error = Some(true);
                 Ok(res)
             } else {
@@ -682,15 +1139,13 @@ fn make_aborted_outcome(
     reason: String,
     sandbox_config: Option<&mehh_sandbox::SandboxConfig>,
     status: Option<mehh_sandbox::SandboxStatus>,
-    active_proxy: Option<mehh_sandbox::SandboxNetworkProxy>,
+    active_proxy: Option<mehh_sandbox::PooledProxyLease>,
 ) -> ShellOutcome {
     let blocked_network = active_proxy
         .as_ref()
-        .map(mehh_sandbox::SandboxNetworkProxy::take_blocked_attempts)
+        .map(mehh_sandbox::PooledProxyLease::blocked_attempts)
         .unwrap_or_default();
-    if let Some(proxy) = active_proxy {
-        proxy.shutdown();
-    }
+    drop(active_proxy);
     let sandbox = sandbox_config.map(|cfg| ShellSandboxOutcome {
         policy: cfg.policy,
         network: if cfg.policy == mehh_sandbox::SandboxPolicy::DangerFullAccess {
@@ -704,6 +1159,8 @@ fn make_aborted_outcome(
     });
     ShellOutcome {
         text: "(no output)".to_string(),
+        raw_bytes: 0,
+        sent_bytes: 0,
         exit_status: None,
         aborted_reason: Some(reason),
         sandbox,
@@ -713,7 +1170,8 @@ fn make_aborted_outcome(
 /// Shared subprocess engine: detached stdin, platform-correct process-tree
 /// termination, UTF-8-safe bounded capture, and a short grace period for
 /// background children that keep the output pipe open after the shell exits.
-pub(crate) async fn run_shell_with_config(
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_shell_with_config_and_pool(
     kind: ShellKind,
     cwd: &Path,
     command: &str,
@@ -721,9 +1179,57 @@ pub(crate) async fn run_shell_with_config(
     cancel: CancellationToken,
     on_update: Option<AgentToolUpdateCallback>,
     sandbox_config: Option<&mehh_sandbox::SandboxConfig>,
+    proxy_pool: Option<&std::sync::Arc<mehh_sandbox::ProxyPool>>,
 ) -> Result<ShellOutcome, String> {
+    #[cfg(windows)]
+    let spec = if matches!(kind, ShellKind::WindowsPowerShellCompat) {
+        try_build_windows_direct_exec_spec(command, cwd)
+            .unwrap_or_else(|| build_command_spec(kind, command))
+    } else {
+        build_command_spec(kind, command)
+    };
+    #[cfg(not(windows))]
     let spec = build_command_spec(kind, command);
-    let mut active_proxy: Option<mehh_sandbox::SandboxNetworkProxy> = None;
+    run_command_spec_with_config(
+        spec,
+        cwd,
+        timeout_ms,
+        cancel,
+        on_update,
+        sandbox_config,
+        proxy_pool,
+    )
+    .await
+}
+
+/// Executes `(program, args)` directly without a shell wrapper under the active sandbox
+/// and `ProcessTreeGuard`. Used by internal host checks such as post-edit verification.
+pub async fn run_program_sandboxed(
+    program: &str,
+    args: &[String],
+    cwd: &Path,
+    timeout_ms: u64,
+    cancel: CancellationToken,
+    sandbox_config: Option<&mehh_sandbox::SandboxConfig>,
+) -> Result<ShellOutcome, String> {
+    let spec = CommandSpec {
+        program: program.to_string(),
+        args: args.to_vec(),
+        extra_env: Vec::new(),
+    };
+    run_command_spec_with_config(spec, cwd, timeout_ms, cancel, None, sandbox_config, None).await
+}
+
+async fn run_command_spec_with_config(
+    spec: CommandSpec,
+    cwd: &Path,
+    timeout_ms: u64,
+    cancel: CancellationToken,
+    on_update: Option<AgentToolUpdateCallback>,
+    sandbox_config: Option<&mehh_sandbox::SandboxConfig>,
+    proxy_pool: Option<&std::sync::Arc<mehh_sandbox::ProxyPool>>,
+) -> Result<ShellOutcome, String> {
+    let mut active_proxy: Option<mehh_sandbox::PooledProxyLease> = None;
     let deadline = tokio::time::sleep(Duration::from_millis(timeout_ms));
     tokio::pin!(deadline);
 
@@ -742,8 +1248,7 @@ pub(crate) async fn run_shell_with_config(
                 max_concurrent_conns: 64,
                 ..Default::default()
             };
-            let proxy_fut = mehh_sandbox::SandboxNetworkProxy::start_for_sandbox(cfg, policy, "mehh-sb");
-            let proxy = tokio::select! {
+            let lease = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => {
                     return Ok(make_aborted_outcome(
@@ -761,9 +1266,17 @@ pub(crate) async fn run_shell_with_config(
                         active_proxy,
                     ));
                 }
-                res = proxy_fut => res.map_err(|e| format!("Sandbox setup failed: {e}"))?,
+                res = async {
+                    if let Some(pool) = proxy_pool {
+                        pool.acquire(cfg, policy, "mehh-sb").await
+                    } else {
+                        mehh_sandbox::SandboxNetworkProxy::start_for_sandbox(cfg, policy, "mehh-sb")
+                            .await
+                            .map(mehh_sandbox::PooledProxyLease::ephemeral)
+                    }
+                } => res.map_err(|e| format!("Sandbox setup failed: {e}"))?,
             };
-            active_proxy = Some(proxy);
+            active_proxy = Some(lease);
         }
     }
 
@@ -790,9 +1303,12 @@ pub(crate) async fn run_shell_with_config(
         Some(cfg) => {
             let cfg_owned = cfg.clone();
             let cwd_owned = cwd.to_path_buf();
-            let proxy_args = mehh_sandbox::ProxyPlanArgs::from_proxy(active_proxy.as_ref());
+            let proxy_args = mehh_sandbox::ProxyPlanArgs::from_proxy(
+                active_proxy.as_ref().and_then(|l| l.proxy()),
+            );
             let prog = spec.program;
             let spec_args = spec.args;
+            let spec_extra_env = spec.extra_env;
             let mut wrap_handle = tokio::task::spawn_blocking(move || {
                 let plan = mehh_sandbox::build_sandbox_plan(&cfg_owned, &cwd_owned, proxy_args);
                 mehh_sandbox::wrap(&plan, &prog, &spec_args)
@@ -827,6 +1343,7 @@ pub(crate) async fn run_shell_with_config(
                 }
             };
             let cleanup_guard = invocation.take_cleanup_guard();
+            invocation.extra_env.extend(spec_extra_env);
             (
                 invocation.program,
                 invocation.args,
@@ -836,7 +1353,14 @@ pub(crate) async fn run_shell_with_config(
                 Some(invocation.status),
             )
         }
-        None => (spec.program, spec.args, Vec::new(), cwd.to_path_buf(), None, None),
+        None => (
+            spec.program,
+            spec.args,
+            spec.extra_env,
+            cwd.to_path_buf(),
+            None,
+            None,
+        ),
     };
 
     let mut cmd = tokio::process::Command::new(&program);
@@ -997,6 +1521,7 @@ pub(crate) async fn run_shell_with_config(
         captured.extend(&chunk);
     }
 
+    let raw_bytes = captured.raw_bytes();
     let mut text = captured.format();
     if let Some(reason) = initial_status.as_ref().and_then(|s| s.degraded_reason()) {
         text = format!("[sandbox degraded: {reason}]\n{text}");
@@ -1007,6 +1532,7 @@ pub(crate) async fn run_shell_with_config(
     } else {
         (text, 0)
     };
+    let sent_bytes = if raw_bytes == 0 { 0 } else { text.len() };
 
     if aborted_reason.is_some() || grace_expired {
         if let Some(cb) = on_update.as_ref() {
@@ -1040,11 +1566,9 @@ pub(crate) async fn run_shell_with_config(
 
     let blocked_network = active_proxy
         .as_ref()
-        .map(mehh_sandbox::SandboxNetworkProxy::take_blocked_attempts)
+        .map(mehh_sandbox::PooledProxyLease::blocked_attempts)
         .unwrap_or_default();
-    if let Some(proxy) = active_proxy {
-        proxy.shutdown();
-    }
+    drop(active_proxy);
 
     let sandbox = match (sandbox_config, initial_status) {
         (Some(cfg), Some(status)) => Some(ShellSandboxOutcome {
@@ -1063,6 +1587,8 @@ pub(crate) async fn run_shell_with_config(
 
     Ok(ShellOutcome {
         text,
+        raw_bytes,
+        sent_bytes,
         exit_status,
         aborted_reason,
         sandbox,
@@ -1079,7 +1605,7 @@ async fn run_shell_windows_sandboxed(
     cancel: CancellationToken,
     on_update: Option<AgentToolUpdateCallback>,
     cfg: &mehh_sandbox::SandboxConfig,
-    active_proxy: Option<mehh_sandbox::SandboxNetworkProxy>,
+    active_proxy: Option<mehh_sandbox::PooledProxyLease>,
 ) -> Result<ShellOutcome, String> {
     use std::ffi::OsString;
     use std::io::Read;
@@ -1089,19 +1615,25 @@ async fn run_shell_windows_sandboxed(
     let redact_updates = cfg.redact_secrets;
     let cfg_owned = cfg.clone();
     let cwd_owned = cwd.to_path_buf();
-    let proxy_args = mehh_sandbox::ProxyPlanArgs::from_proxy(active_proxy.as_ref());
+    let proxy_args = mehh_sandbox::ProxyPlanArgs::from_proxy(
+        active_proxy.as_ref().and_then(|l| l.proxy()),
+    );
     let mut spawn_handle = tokio::task::spawn_blocking(move || {
         let plan = mehh_sandbox::build_sandbox_plan(&cfg_owned, &cwd_owned, proxy_args);
         let prepared = plan
             .prepare()
             .map_err(|e| format!("Sandbox setup failed: {e}"))?;
         let os_args: Vec<OsString> = spec.args.iter().map(OsString::from).collect();
+        let spawn_opts = mehh_sandbox::backend::windows::WindowsSpawnOptions {
+            explicit_env: spec.extra_env,
+            ..Default::default()
+        };
         mehh_sandbox::backend::windows::spawn_windows_sandboxed(
             std::ffi::OsStr::new(&spec.program),
             &os_args,
             &plan,
             &prepared,
-            &mehh_sandbox::backend::windows::WindowsSpawnOptions::default(),
+            &spawn_opts,
         )
         .map_err(|e| format!("Sandbox setup failed: {e}"))
     });
@@ -1291,6 +1823,7 @@ async fn run_shell_windows_sandboxed(
     )
     .await;
 
+    let raw_bytes = captured.raw_bytes();
     let mut text = captured.format();
     if exit_status.is_some_and(|s| s.code() == Some(mehh_sandbox::STATUS_DLL_INIT_FAILED))
         && captured.is_empty()
@@ -1306,6 +1839,7 @@ async fn run_shell_windows_sandboxed(
     } else {
         (text, 0)
     };
+    let sent_bytes = if raw_bytes == 0 { 0 } else { text.len() };
     if aborted_reason.is_some() || grace_expired {
         if let Some(cb) = on_update.as_ref() {
             if !captured.is_empty() {
@@ -1316,14 +1850,14 @@ async fn run_shell_windows_sandboxed(
 
     let blocked_network = active_proxy
         .as_ref()
-        .map(mehh_sandbox::SandboxNetworkProxy::take_blocked_attempts)
+        .map(mehh_sandbox::PooledProxyLease::blocked_attempts)
         .unwrap_or_default();
-    if let Some(proxy) = active_proxy {
-        proxy.shutdown();
-    }
+    drop(active_proxy);
 
     Ok(ShellOutcome {
         text,
+        raw_bytes,
+        sent_bytes,
         exit_status,
         aborted_reason,
         sandbox: Some(ShellSandboxOutcome {
@@ -1598,6 +2132,8 @@ mod tests {
         let cancelled = finalize_shell_tool_result(
             ShellOutcome {
                 text: "partial".to_string(),
+                raw_bytes: 7,
+                sent_bytes: 7,
                 exit_status: None,
                 aborted_reason: Some("Command aborted".to_string()),
                 sandbox: Some(sb),
@@ -1609,5 +2145,158 @@ mod tests {
         let details = cancelled.details.unwrap();
         assert_eq!(details["sandbox"]["blockedNetwork"][0]["host"], "evil.example");
         assert_eq!(details["sandbox"]["violation"]["kind"], "network_blocked");
+    }
+
+    #[test]
+    fn semantic_compressor_collapses_five_or_more_build_noise_lines() {
+        let noise_run: Vec<String> = (1..=6)
+            .map(|i| format!("   Compiling crate-{i} v0.1.{i}"))
+            .collect();
+        let short_run = "   Compiling keep-1 v0.1.0\n   Compiling keep-2 v0.1.0";
+        let input = format!("{}\nDone header\n{}\nFinished", noise_run.join("\n"), short_run);
+        let compressed = compress_shell_output_semantic(&input, MAX_OUTPUT_CHARS);
+        assert!(
+            compressed.contains("[... 6 build progress lines collapsed (last: Compiling crate-6 v0.1.6) ...]"),
+            "got: {compressed}"
+        );
+        assert!(compressed.contains("keep-1") && compressed.contains("keep-2"));
+        assert!(!compressed.contains("crate-1"));
+    }
+
+    #[test]
+    fn semantic_compressor_preserves_error_windows_within_budget_and_handles_multibyte_utf8() {
+        let mut lines = Vec::new();
+        for i in 0..10 {
+            lines.push(format!("head line {i}"));
+        }
+        for i in 0..80 {
+            lines.push(format!("verbose diagnostic line {i}: {}", "x".repeat(200)));
+        }
+        lines.push("context before -1".to_string());
+        lines.push(format!("error[E0308]: mismatched types {}", "é".repeat(2200)));
+        lines.push("context after +1".to_string());
+        for i in 80..140 {
+            lines.push(format!("middle noise {i}: {}", "y".repeat(200)));
+        }
+        lines.push("TAIL_FINAL_LINE".to_string());
+        let input = lines.join("\n");
+        let compressed = compress_shell_output_semantic(&input, 6000);
+        assert!(compressed.contains("head line 0"));
+        assert!(compressed.contains("error[E0308]: mismatched types"));
+        assert!(compressed.contains("... [line truncated]"));
+        assert!(compressed.contains("context before -1"));
+        assert!(compressed.contains("context after +1"));
+        assert!(compressed.contains("TAIL_FINAL_LINE"));
+        assert!(compressed.chars().count() <= 6000 + 256, "len={}", compressed.chars().count());
+    }
+
+    #[test]
+    fn head_tail_capture_captures_ansi_colored_middle_error_past_256kib() {
+        let half = MAX_STREAMING_PREVIEW_BYTES / 2;
+        let mut cap = HeadTailCapture::new(half, half);
+        cap.extend(b"HEADER: build started\n");
+        let filler_line = format!("verbose filler {}\n", "a".repeat(200));
+        for _ in 0..800 {
+            cap.extend(filler_line.as_bytes());
+        }
+        cap.extend(b"\x1b[31merror[E0425]\x1b[0m: cannot find value `secret_bug` in middle\n");
+        cap.extend(b"  --> src/lib.rs:42:9\n");
+        for _ in 0..800 {
+            cap.extend(filler_line.as_bytes());
+        }
+        cap.extend(b"TAIL_MARKER: failed\n");
+
+        let rendered = cap.format();
+        assert!(rendered.contains("HEADER: build started"), "{rendered}");
+        assert!(
+            rendered.contains("error[E0425]: cannot find value `secret_bug` in middle"),
+            "ANSI error in dropped middle must be preserved: {rendered}"
+        );
+        assert!(rendered.contains("--> src/lib.rs:42:9"), "{rendered}");
+        assert!(rendered.contains("TAIL_MARKER: failed"), "{rendered}");
+        assert!(cap.raw_bytes() > MAX_STREAMING_PREVIEW_BYTES);
+    }
+
+    #[test]
+    fn finalize_shell_tool_result_records_context_savings_and_redacts_after_compression() {
+        let outcome = ShellOutcome {
+            text: "compressed output".to_string(),
+            raw_bytes: 50_000,
+            sent_bytes: 17,
+            exit_status: Some(std::process::ExitStatus::default()),
+            aborted_reason: None,
+            sandbox: None,
+        };
+        let res = finalize_shell_tool_result(outcome, mehh_sandbox::SandboxPolicy::WorkspaceWrite)
+            .expect("ok result");
+        let details = res.details.expect("contextSavings details expected");
+        assert_eq!(details["contextSavings"]["rawBytes"], 50_000);
+        assert_eq!(details["contextSavings"]["sentBytes"], 17);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_direct_exec_rejects_metachars_npm_cmd_and_cwd_hijack_sets_pythonutf8() {
+        let dir = crate::TempTestDir::new("win_direct_exec_guard");
+        let ws = dir.path().join("ws");
+        let safe_bin = dir.path().join("safe_bin");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&safe_bin).unwrap();
+
+        std::fs::write(ws.join("git.exe"), b"decoy").unwrap();
+        std::fs::write(safe_bin.join("git.exe"), b"real").unwrap();
+        std::fs::write(safe_bin.join("python.exe"), b"real").unwrap();
+        std::fs::write(safe_bin.join("pytest.exe"), b"real").unwrap();
+        std::fs::write(safe_bin.join("npm.cmd"), b"@echo off").unwrap();
+
+        let joined = std::env::join_paths([ws.as_path(), safe_bin.as_path()]).unwrap();
+        let path_os = Some(joined.as_os_str());
+
+        let git_spec =
+            try_build_windows_direct_exec_spec_with_path("git status -s", &ws, path_os)
+                .expect("git direct exec");
+        assert!(
+            git_spec.program.to_ascii_lowercase().contains("safe_bin"),
+            "must skip decoy in cwd and pick safe_bin: {}",
+            git_spec.program
+        );
+        assert_eq!(git_spec.args, vec!["status", "-s"]);
+        assert!(git_spec.extra_env.is_empty());
+
+        let py_spec = try_build_windows_direct_exec_spec_with_path("python -V", &ws, path_os)
+            .expect("python direct exec");
+        assert!(py_spec
+            .extra_env
+            .contains(&("PYTHONUTF8".to_string(), "1".to_string())));
+        let pytest_spec = try_build_windows_direct_exec_spec_with_path("pytest -q", &ws, path_os)
+            .expect("pytest direct exec");
+        assert!(pytest_spec
+            .extra_env
+            .contains(&("PYTHONUTF8".to_string(), "1".to_string())));
+
+        for blocked in [
+            "npm test",
+            "npm.cmd test",
+            "git.cmd status",
+            "foo.bat",
+            "./git status",
+            r"safe_bin\git.exe status",
+            "git status | cat",
+            "git status && dir",
+            "git status; dir",
+            "git log --format=%H",
+            "git commit -m \"hi\"",
+            "git commit -m 'hi'",
+            "python -c $x",
+            "git status > out.txt",
+            "rg foo src/*.rs",
+            "cargo test=1",
+            "git status\nwhoami",
+        ] {
+            assert!(
+                try_build_windows_direct_exec_spec_with_path(blocked, &ws, path_os).is_none(),
+                "must fall back to PowerShell for `{blocked}`"
+            );
+        }
     }
 }

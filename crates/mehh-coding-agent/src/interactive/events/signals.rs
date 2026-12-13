@@ -93,6 +93,109 @@ pub(in crate::interactive) fn format_tool_args_summary(
         };
     }
 
+    if tool_name == "context_prune" {
+        let action = args
+            .get("action")
+            .and_then(|v| v.as_str())
+            .unwrap_or("inspect");
+        if action == "prune" {
+            let count = args
+                .get("targets")
+                .and_then(|v| v.as_array())
+                .map_or(0, Vec::len);
+            return format!("action=prune ({count} targets)");
+        }
+        return format!("action={action}");
+    }
+
+    if tool_name == "session_search" {
+        let mode = args
+            .get("mode")
+            .and_then(|v| v.as_str())
+            .unwrap_or("search");
+        return match mode {
+            "read" => args
+                .get("session_id")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .map_or_else(|| "mode=read".to_string(), |id| format!("read {id}")),
+            "search_spill" => {
+                let sf = args
+                    .get("spill_file")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let q = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
+                match (sf.is_empty(), q.is_empty()) {
+                    (false, false) => format!("search_spill {sf}: {q}"),
+                    (false, true) => format!("search_spill {sf}"),
+                    _ => "mode=search_spill".to_string(),
+                }
+            }
+            "search" => args
+                .get("query")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .map_or_else(|| "mode=search".to_string(), |q| format!("search: {q}")),
+            _ => format!("mode={mode}"),
+        };
+    }
+
+    if tool_name == "memory_skill" {
+        let op = args
+            .get("operation")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        return match op {
+            "save_memory" => {
+                let action = args
+                    .get("action")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("upsert");
+                let section = args
+                    .get("section")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if section.is_empty() {
+                    format!("save_memory {action}")
+                } else {
+                    format!("save_memory {action} [{section}]")
+                }
+            }
+            "save_skill" => {
+                let scope = args
+                    .get("scope")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("project");
+                let name = args.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                if name.is_empty() {
+                    format!("save_skill ({scope})")
+                } else {
+                    format!("save_skill {scope}:{name}")
+                }
+            }
+            _ => op.to_string(),
+        };
+    }
+
+    if tool_name == "call_deferred_tool" {
+        let target = args
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("");
+        if let Some(inner_args) = args.get("arguments").and_then(|v| v.as_object()) {
+            let inner_summary = format_tool_args_summary(target, inner_args);
+            if !inner_summary.is_empty() && !target.is_empty() {
+                return format!("{target} {inner_summary}");
+            }
+            if !inner_summary.is_empty() {
+                return inner_summary;
+            }
+        }
+        return target.to_string();
+    }
+
     if let Some(p) = args.get("path").and_then(|v| v.as_str()) {
         p.to_string()
     } else if let Some(cmd) = args.get("command").and_then(|v| v.as_str()) {
@@ -156,10 +259,14 @@ pub fn apply_agent_event(state: &mut InteractiveState, event: &AgentEvent) {
             AssistantMessageEvent::TextDelta { delta, .. } => {
                 record_thinking_elapsed_if_missing(state);
                 if let Some(idx) = trailing_active_assistant_idx(&state.items) {
-                    if let TranscriptItem::Assistant { text, .. } = &mut state.items[idx] {
-                        text.push_str(delta);
-                        state.bump_item_revision_text_append(idx);
-                    }
+                    state.mutate_item_text_append(idx, |item| {
+                        if let TranscriptItem::Assistant { text, .. } = item {
+                            text.push_str(delta);
+                            true
+                        } else {
+                            false
+                        }
+                    });
                 } else {
                     state.push_item(TranscriptItem::Assistant {
                         thinking: String::new(),
@@ -169,9 +276,8 @@ pub fn apply_agent_event(state: &mut InteractiveState, event: &AgentEvent) {
             }
             AssistantMessageEvent::ThinkingDelta { delta, .. } => {
                 if let Some(idx) = trailing_active_assistant_idx(&state.items) {
-                    if let TranscriptItem::Assistant { thinking, .. } = &mut state.items[idx] {
+                    if let Some(TranscriptItem::Assistant { thinking, .. }) = state.item_mut(idx) {
                         thinking.push_str(delta);
-                        state.bump_item_revision(idx);
                     }
                 } else {
                     state.push_item(TranscriptItem::Assistant {
@@ -207,7 +313,7 @@ pub fn apply_agent_event(state: &mut InteractiveState, event: &AgentEvent) {
                 state.total_cost += a.usage.cost.total;
                 if let Some(idx) = trailing_active_assistant_idx(&state.items) {
                     let mut changed = false;
-                    if let TranscriptItem::Assistant { text, thinking } = &mut state.items[idx] {
+                    if let Some(TranscriptItem::Assistant { text, thinking }) = state.item_mut(idx) {
                         if text.is_empty() {
                             *text = a.text_content();
                             changed = true;
@@ -225,9 +331,7 @@ pub fn apply_agent_event(state: &mut InteractiveState, event: &AgentEvent) {
                             changed = true;
                         }
                     }
-                    if changed {
-                        state.bump_item_revision(idx);
-                    }
+                    let _ = changed;
                 }
                 if matches!(
                     state.items.last(),
@@ -299,7 +403,7 @@ pub fn apply_agent_event(state: &mut InteractiveState, event: &AgentEvent) {
                     if let Some(idx) = state.items.iter().rposition(|item| {
                         matches!(item, TranscriptItem::Subagent { id, .. } if id == tool_call_id)
                     }) {
-                        if let TranscriptItem::Subagent { children, .. } = &mut state.items[idx] {
+                        if let Some(TranscriptItem::Subagent { children, .. }) = state.item_mut(idx) {
                             match event_kind {
                                 "started" => {
                                     if !children.iter().any(|r| r.child_id == child_id) {
@@ -404,16 +508,20 @@ pub fn apply_agent_event(state: &mut InteractiveState, event: &AgentEvent) {
             if let Some(idx) = state.items.iter().rposition(|item| {
                 matches!(item, TranscriptItem::ToolCall { id, .. } if id == tool_call_id)
             }) {
-                if let TranscriptItem::ToolCall {
+                if let Some(TranscriptItem::ToolCall {
                     status,
                     output_preview,
                     ..
-                } = &mut state.items[idx]
+                }) = state.item_mut(idx)
                 {
                     *status = "running".to_string();
                     for block in &partial_result.content {
                         if let mehh_ai::ToolResultContentBlock::Text(ref tc) = block {
-                            for line in tc.text.lines().filter(|l| !l.trim().is_empty()) {
+                            for line in tc
+                    .text
+                    .lines()
+                    .filter(|l| !l.trim().is_empty() && !l.trim_start().starts_with("[meter: "))
+                {
                                 output_preview.push(line.to_string());
                                 if output_preview.len() > 8 {
                                     output_preview.remove(0);
@@ -422,7 +530,6 @@ pub fn apply_agent_event(state: &mut InteractiveState, event: &AgentEvent) {
                         }
                     }
                 }
-                state.bump_item_revision(idx);
             }
         }
         AgentEvent::ToolExecutionEnd {
@@ -438,11 +545,11 @@ pub fn apply_agent_event(state: &mut InteractiveState, event: &AgentEvent) {
                 if let Some(idx) = state.items.iter().rposition(|item| {
                     matches!(item, TranscriptItem::Subagent { id, .. } if id == tool_call_id)
                 }) {
-                    if let TranscriptItem::Subagent {
+                    if let Some(TranscriptItem::Subagent {
                         status,
                         is_error: err,
                         ..
-                    } = &mut state.items[idx]
+                    }) = state.item_mut(idx)
                     {
                         *status = if *is_error {
                             "failed".to_string()
@@ -451,21 +558,20 @@ pub fn apply_agent_event(state: &mut InteractiveState, event: &AgentEvent) {
                         };
                         *err = *is_error;
                     }
-                    state.bump_item_revision(idx);
                 }
                 return;
             }
             if let Some(idx) = state.items.iter().rposition(|item| {
                 matches!(item, TranscriptItem::ToolCall { id, .. } if id == tool_call_id)
             }) {
-                if let TranscriptItem::ToolCall {
+                if let Some(TranscriptItem::ToolCall {
                     status,
                     is_error: err,
                     diff,
                     output_preview,
                     duration_ms: stored_duration,
                     ..
-                } = &mut state.items[idx]
+                }) = state.item_mut(idx)
                 {
                     *stored_duration = *duration_ms;
                     *status = if *is_error {
@@ -523,7 +629,11 @@ pub(in crate::interactive) fn extract_tool_error_preview_and_hint(
     if is_error {
         'blocks: for block in content {
             if let mehh_ai::ToolResultContentBlock::Text(ref tc) = block {
-                for line in tc.text.lines().filter(|l| !l.trim().is_empty()) {
+                for line in tc
+                    .text
+                    .lines()
+                    .filter(|l| !l.trim().is_empty() && !l.trim_start().starts_with("[meter: "))
+                {
                     if output_preview.len() >= 8 {
                         break 'blocks;
                     }
@@ -652,6 +762,49 @@ pub(crate) enum AgentSignal {
 ///
 /// Returns true when the signal ends the turn, so the caller can stop routing
 /// user input into the finished turn.
+fn apply_finished_ui_cleanup(
+    session: &mut AgentSession,
+    state: &mut InteractiveState,
+    messages: &[Message],
+) {
+    if let Some(pending) = state.pending_approval.take() {
+        let _ = pending.reply_tx.send(false);
+    }
+    state.approval_first_rendered_at = None;
+    if state.selector.as_ref().map(|s| s.kind) == Some(SelectorKind::ToolApproval) {
+        state.selector = None;
+        state.bump_modal_generation();
+    }
+    state.is_busy = false;
+    state.status = None;
+    *mehh_ai::lock_recover(&session.active_cancel_slot()) = None;
+    if let Some(Message::Assistant(a)) = messages
+        .iter()
+        .rev()
+        .find(|m| matches!(m, Message::Assistant(_)))
+    {
+        if a.stop_reason.is_terminal_failure() {
+            let notice = format_assistant_stop_notice(a);
+            push_turn_error_once(state, notice);
+        }
+    }
+}
+
+async fn finish_turn_signal_async(
+    session: &mut AgentSession,
+    state: &mut InteractiveState,
+    messages: &[Message],
+) -> SignalOutcome {
+    apply_finished_ui_cleanup(session, state, messages);
+    if let Err(e) = session.finish_prompt_async(messages).await {
+        state.push_item(TranscriptItem::System(format!(
+            "Failed to persist turn: {e}"
+        )));
+    }
+    state.invalidate_context_tokens();
+    SignalOutcome::TurnEnded
+}
+
 pub(in crate::interactive) fn apply_agent_signal(
     signal: AgentSignal,
     session: &mut AgentSession,
@@ -666,20 +819,34 @@ pub(in crate::interactive) fn apply_agent_signal(
             // inside a list row where truncate_to_width would cut the command.
             let allow_color = state.theme.success.clone();
             let deny_color = state.theme.error.clone();
-            let items = vec![
+            let mut items = vec![
                 SelectItem::new("allow_once", "Allow once (y/Enter)")
                     .with_description("Approve this tool call once")
                     .with_label_color(allow_color.clone()),
-                SelectItem::new("allow_session", "Allow for session (a)")
-                    .with_description("Auto-approve this tool until session ends")
-                    .with_label_color(allow_color.clone()),
-                SelectItem::new("always_allow", "Always allow (A)")
-                    .with_description("Persist always-allow rule to ~/.mehh/agent/permissions.json")
-                    .with_label_color(allow_color),
+            ];
+            if super::input::can_auto_scope_approval(
+                &pending.tool_name,
+                &pending.args,
+                &session.cwd,
+            ) {
+                items.push(
+                    SelectItem::new("allow_session", "Allow for session (a)")
+                        .with_description("Auto-approve this tool until session ends")
+                        .with_label_color(allow_color.clone()),
+                );
+                items.push(
+                    SelectItem::new("always_allow", "Always allow (A)")
+                        .with_description(
+                            "Persist always-allow rule to ~/.mehh/agent/permissions.json",
+                        )
+                        .with_label_color(allow_color),
+                );
+            }
+            items.push(
                 SelectItem::new("deny", "Deny (n/Esc)")
                     .with_description("Block this tool call")
                     .with_label_color(deny_color),
-            ];
+            );
             state.pending_approval = Some(*pending);
             state.approval_first_rendered_at = None;
             state.selector = Some(Selector {
@@ -700,32 +867,18 @@ pub(in crate::interactive) fn apply_agent_signal(
             false
         }
         AgentSignal::Finished(messages) => {
-            if let Some(pending) = state.pending_approval.take() {
-                let _ = pending.reply_tx.send(false);
-            }
-            state.approval_first_rendered_at = None;
-            if state.selector.as_ref().map(|s| s.kind) == Some(SelectorKind::ToolApproval) {
-                state.selector = None;
-                state.bump_modal_generation();
-            }
-            state.is_busy = false;
-            state.status = None;
-            *mehh_ai::lock_recover(&session.active_cancel_slot()) = None;
-            if let Some(Message::Assistant(a)) = messages
-                .iter()
-                .rev()
-                .find(|m| matches!(m, Message::Assistant(_)))
-            {
-                if a.stop_reason.is_terminal_failure() {
-                    let notice = format_assistant_stop_notice(a);
-                    push_turn_error_once(state, notice);
-                }
-            }
+            apply_finished_ui_cleanup(session, state, &messages);
+            #[cfg(test)]
             if let Err(e) = session.finish_prompt(&messages) {
-                state.items.push(TranscriptItem::System(format!(
+                state.push_item(TranscriptItem::System(format!(
                     "Failed to persist turn: {e}"
                 )));
             }
+            #[cfg(not(test))]
+            debug_assert!(
+                false,
+                "AgentSignal::Finished must use finish_turn_signal_async in production"
+            );
             // finish_prompt appends the turn's messages to the session. A render
             // between MessageEnd and this point may have cached the old transcript,
             // so invalidate after the mutation, not before it.
@@ -733,6 +886,7 @@ pub(in crate::interactive) fn apply_agent_signal(
             true
         }
         AgentSignal::Failed(message) => {
+            session.clear_pending_context_prunes();
             if let Some(pending) = state.pending_approval.take() {
                 let _ = pending.reply_tx.send(false);
             }
@@ -744,7 +898,7 @@ pub(in crate::interactive) fn apply_agent_signal(
             state.is_busy = false;
             state.status = None;
             *mehh_ai::lock_recover(&session.active_cancel_slot()) = None;
-            state.items.push(TranscriptItem::System(format!(
+            state.push_item(TranscriptItem::System(format!(
                 "Agent turn failed: {message}"
             )));
             true
@@ -757,6 +911,7 @@ pub(in crate::interactive) fn apply_agent_signal(
             if op_generation != state.active_fg_op_gen {
                 return false;
             }
+            session.clear_pending_context_prunes();
             if let Some(pending) = state.pending_approval.take() {
                 let _ = pending.reply_tx.send(false);
             }
@@ -768,7 +923,7 @@ pub(in crate::interactive) fn apply_agent_signal(
             state.is_busy = false;
             state.status = None;
             *mehh_ai::lock_recover(&session.active_cancel_slot()) = None;
-            state.items.push(TranscriptItem::System(message));
+            state.push_item(TranscriptItem::System(message));
             true
         }
         AgentSignal::PrepAborted { op_generation, .. } => {
@@ -786,13 +941,12 @@ pub(in crate::interactive) fn apply_agent_signal(
             state.is_busy = false;
             state.status = None;
             *mehh_ai::lock_recover(&session.active_cancel_slot()) = None;
-            state
-                .items
-                .push(TranscriptItem::System("Turn aborted.".to_string()));
+            state.push_item(TranscriptItem::System("Turn aborted.".to_string()));
+            session.clear_pending_context_prunes();
             true
         }
         AgentSignal::SystemMessage(msg) => {
-            state.items.push(TranscriptItem::System(msg));
+            state.push_item(TranscriptItem::System(msg));
             false
         }
         AgentSignal::ReadyForTurn { .. }
@@ -866,9 +1020,7 @@ pub(in crate::interactive) async fn handle_agent_signal_async(
                 *mehh_ai::lock_recover(&session.active_cancel_slot()) = None;
                 state.is_busy = false;
                 state.status = None;
-                state
-                    .items
-                    .push(TranscriptItem::System("Turn aborted.".to_string()));
+                state.push_item(TranscriptItem::System("Turn aborted.".to_string()));
                 return SignalOutcome::TurnEnded;
             }
             state.last_prompt_content = Some((
@@ -893,22 +1045,23 @@ pub(in crate::interactive) async fn handle_agent_signal_async(
                 {
                     Ok(warn) => {
                         state.invalidate_context_tokens();
+                        state.bound_items_after_compaction();
                         if let Some(w) = warn {
-                            state.items.push(TranscriptItem::System(w));
+                            state.push_item(TranscriptItem::System(w));
                         }
                     }
                     Err(e) => {
-                        state.items.push(TranscriptItem::System(format!(
+                        state.push_item(TranscriptItem::System(format!(
                             "Warning: failed to persist proactive auto-compaction: {e}"
                         )));
                     }
                 }
             }
             if let Some(ww) = worker_warning {
-                state.items.push(TranscriptItem::System(ww));
+                state.push_item(TranscriptItem::System(ww));
             }
             if let Some(w) = warning {
-                state.items.push(TranscriptItem::System(format!(
+                state.push_item(TranscriptItem::System(format!(
                     "Warning: proactive auto-compaction failed: {w}"
                 )));
             }
@@ -920,6 +1073,7 @@ pub(in crate::interactive) async fn handle_agent_signal_async(
             if !state.overflow_retried && session.is_overflow_turn(&messages) {
                 state.overflow_retried = true;
                 if crate::can_retry_overflow_from_scratch(&messages) {
+                    session.clear_pending_context_prunes();
                     if let Some(prep) = session.prepare_overflow_compaction() {
                         state.is_busy = true;
                         state.status = Some("Context overflow — compacting history...".to_string());
@@ -958,7 +1112,7 @@ pub(in crate::interactive) async fn handle_agent_signal_async(
                             }
                             Ok(false) => {}
                             Err(e) => {
-                                state.items.push(TranscriptItem::System(format!(
+                                state.push_item(TranscriptItem::System(format!(
                                     "Failed to truncate oversized kept tool results: {e}"
                                 )));
                             }
@@ -994,7 +1148,7 @@ pub(in crate::interactive) async fn handle_agent_signal_async(
                                     Ok(true) => {
                                         state.invalidate_context_tokens();
                                         state.last_turn_error = None;
-                                        state.items.push(TranscriptItem::System(
+                                        state.push_item(TranscriptItem::System(
                                             "Context overflow detected; truncated oversized tool output and continuing turn..."
                                                 .to_string(),
                                         ));
@@ -1003,36 +1157,24 @@ pub(in crate::interactive) async fn handle_agent_signal_async(
                                     }
                                     Ok(false) => {}
                                     Err(e) => {
-                                        state.items.push(TranscriptItem::System(format!(
+                                        state.push_item(TranscriptItem::System(format!(
                                             "Failed to truncate oversized kept tool results: {e}"
                                         )));
                                     }
                                 }
                             }
                             let trailing = messages[messages.len() - 1..].to_vec();
-                            return if apply_agent_signal(
-                                AgentSignal::Finished(trailing),
-                                session,
-                                state,
-                            ) {
-                                SignalOutcome::TurnEnded
-                            } else {
-                                SignalOutcome::Continuing
-                            };
+                            return finish_turn_signal_async(session, state, &trailing).await;
                         }
                         Err(e) => {
-                            state.items.push(TranscriptItem::System(format!(
+                            state.push_item(TranscriptItem::System(format!(
                                 "Failed to persist completed tool prefix: {e}"
                             )));
                         }
                     }
                 }
             }
-            if apply_agent_signal(AgentSignal::Finished(messages), session, state) {
-                SignalOutcome::TurnEnded
-            } else {
-                SignalOutcome::Continuing
-            }
+            finish_turn_signal_async(session, state, &messages).await
         }
         AgentSignal::OverflowCompacted(payload) => {
             let OverflowCompactedPayload {
@@ -1077,13 +1219,13 @@ pub(in crate::interactive) async fn handle_agent_signal_async(
                                 return SignalOutcome::RetryStarted;
                             }
                             Err(e) => {
-                                state.items.push(TranscriptItem::System(format!(
+                                state.push_item(TranscriptItem::System(format!(
                                     "Failed to persist overflow auto-compaction: {e}"
                                 )));
                             }
                         }
                     } else if let Err(err) = result {
-                        state.items.push(TranscriptItem::System(format!(
+                        state.push_item(TranscriptItem::System(format!(
                             "Overflow auto-compaction failed: {err}"
                         )));
                     }
@@ -1128,19 +1270,19 @@ pub(in crate::interactive) async fn handle_agent_signal_async(
                                 return SignalOutcome::RetryStarted;
                             }
                             Err(e) => {
-                                state.items.push(TranscriptItem::System(format!(
+                                state.push_item(TranscriptItem::System(format!(
                                     "Failed to persist overflow auto-compaction: {e}"
                                 )));
                             }
                         }
                     } else if let Err(err) = result {
-                        state.items.push(TranscriptItem::System(format!(
+                        state.push_item(TranscriptItem::System(format!(
                             "Overflow auto-compaction failed: {err}"
                         )));
                     }
                 }
             } else {
-                state.items.push(TranscriptItem::System(
+                state.push_item(TranscriptItem::System(
                     "Overflow auto-compaction aborted.".to_string(),
                 ));
             }
@@ -1149,11 +1291,7 @@ pub(in crate::interactive) async fn handle_agent_signal_async(
             } else {
                 original_messages
             };
-            if apply_agent_signal(AgentSignal::Finished(finalize_messages), session, state) {
-                SignalOutcome::TurnEnded
-            } else {
-                SignalOutcome::Continuing
-            }
+            finish_turn_signal_async(session, state, &finalize_messages).await
         }
         AgentSignal::ManualCompacted(payload) => {
             let ManualCompactedPayload {
@@ -1172,9 +1310,7 @@ pub(in crate::interactive) async fn handle_agent_signal_async(
             state.status = None;
             state.invalidate_context_tokens();
             if cancelled {
-                state
-                    .items
-                    .push(TranscriptItem::System("Compaction aborted.".to_string()));
+                state.push_item(TranscriptItem::System("Compaction aborted.".to_string()));
             } else {
                 match result {
                     Ok(summary) => {
@@ -1197,14 +1333,14 @@ pub(in crate::interactive) async fn handle_agent_signal_async(
                                 state.bound_items_after_compaction();
                             }
                             Err(e) => {
-                                state.items.push(TranscriptItem::System(format!(
+                                state.push_item(TranscriptItem::System(format!(
                                     "Failed to persist compaction: {e}"
                                 )));
                             }
                         }
                     }
                     Err(e) => {
-                        state.items.push(TranscriptItem::System(format!(
+                        state.push_item(TranscriptItem::System(format!(
                             "Compaction error: {e}"
                         )));
                     }
@@ -1229,9 +1365,7 @@ pub(in crate::interactive) async fn handle_agent_signal_async(
             state.is_busy = false;
             state.status = None;
             if cancelled {
-                state
-                    .items
-                    .push(TranscriptItem::System("Branch navigation aborted.".to_string()));
+                state.push_item(TranscriptItem::System("Branch navigation aborted.".to_string()));
             } else {
                 match result {
                     Ok(summary) => {
@@ -1246,19 +1380,19 @@ pub(in crate::interactive) async fn handle_agent_signal_async(
                                 )
                                 .await;
                                 crate::interactive::state::sync_state_from_session(state, session);
-                                state.items.push(TranscriptItem::System(format!(
+                                state.push_item(TranscriptItem::System(format!(
                                     "Switched to branch at {entry_id} with branch summary ({summary_len})"
                                 )));
                             }
                             Err(e) => {
-                                state.items.push(TranscriptItem::System(format!(
+                                state.push_item(TranscriptItem::System(format!(
                                     "Failed to switch branch: {e}"
                                 )));
                             }
                         }
                     }
                     Err(e) => {
-                        state.items.push(TranscriptItem::System(format!(
+                        state.push_item(TranscriptItem::System(format!(
                             "Failed to switch branch: {e}"
                         )));
                     }
@@ -1272,17 +1406,15 @@ pub(in crate::interactive) async fn handle_agent_signal_async(
                     match refresh_session_api_key(session, &provider, state.auth_file.as_deref())
                         .await
                     {
-                        Ok(()) => state.items.push(TranscriptItem::System(msg)),
-                        Err(e) => state.items.push(TranscriptItem::System(format!(
+                        Ok(()) => state.push_item(TranscriptItem::System(msg)),
+                        Err(e) => state.push_item(TranscriptItem::System(format!(
                             "{msg} (could not refresh the session key: {e})"
                         ))),
                     }
                     refresh_connected_state(session, state);
                     trigger_model_refresh(&provider, session, state, true, agent_tx).await;
                 }
-                Err(e) => state
-                    .items
-                    .push(TranscriptItem::System(format!("Login failed: {e}"))),
+                Err(e) => state.push_item(TranscriptItem::System(format!("Login failed: {e}"))),
             }
             SignalOutcome::Continuing
         }
@@ -1302,6 +1434,7 @@ pub(in crate::interactive) async fn handle_agent_signal_async(
                 state.discovery_handles.clear();
             }
 
+            state.invalidate_autocomplete_caches();
             let (reg, _) = load_interactive_registry(state);
             let (connected, _) = connected_providers_with_session(session, state, &reg);
             state.connected_provider_count = connected
@@ -1319,9 +1452,9 @@ pub(in crate::interactive) async fn handle_agent_signal_async(
             match result {
                 Ok((models, cache_warn)) => {
                     if let Some(warn) = cache_warn {
-                        state.items.push(TranscriptItem::System(warn));
+                        state.push_item(TranscriptItem::System(warn));
                     }
-                    state.items.push(TranscriptItem::System(format!(
+                    state.push_item(TranscriptItem::System(format!(
                         "Loaded {} model{} for {}.",
                         models.len(),
                         if models.len() == 1 { "" } else { "s" },
@@ -1371,7 +1504,7 @@ pub(in crate::interactive) async fn handle_agent_signal_async(
                     }
                 }
                 Err(e) => {
-                    state.items.push(TranscriptItem::System(format!(
+                    state.push_item(TranscriptItem::System(format!(
                         "Could not fetch live models for {provider}: {e} (using built-in catalog)"
                     )));
                     if needs_auto_switch && !state.is_busy {
@@ -1585,13 +1718,10 @@ pub(in crate::interactive) fn preprocess_prep_signal(
                 state.fg_op_handle = None;
                 state.fg_prep_had_mcp_refresh = false;
                 if let Some(orig) = restore_editor_text.take() {
-                    if state
-                        .items
-                        .last()
-                        .is_some_and(|it| matches!(it, TranscriptItem::User(u) if Some(u.as_str()) == state.last_prompt_text.as_deref()))
-                    {
-                        state.pop_item();
-                    }
+                    let expected_user = state.last_prompt_text.clone();
+                    let _ = state.pop_last_matching_item(|it| {
+                        matches!(it, TranscriptItem::User(u) if Some(u.as_str()) == expected_user.as_deref())
+                    });
                     state.pending_restore_editor_text = Some(orig);
                 }
             }

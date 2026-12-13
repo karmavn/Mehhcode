@@ -4,6 +4,9 @@ mod input;
 mod signals;
 mod tasks;
 
+#[cfg(test)]
+pub(super) use input::build_scoped_approval_rule;
+
 pub use signals::apply_agent_event;
 pub(crate) use signals::AgentSignal;
 #[cfg(test)]
@@ -47,9 +50,13 @@ pub(super) use input::{
     handle_non_approval_selector_key_with_mcp, handle_tool_approval_key, is_login_slash_command,
     is_undo_slash_command, queue_busy_submission, scrub_sensitive_submission,
 };
+#[cfg(test)]
+pub(in crate::interactive) use input::append_prompt_history;
 pub(in crate::interactive) use input::{
-    append_prompt_history, is_sensitive_prompt_entry, load_prompt_history,
+    append_prompt_history_background, is_sensitive_prompt_entry, load_prompt_history,
 };
+#[cfg(test)]
+pub(in crate::interactive) use input::{load_prompt_history_from, prompt_history_path};
 #[cfg(test)]
 pub(super) use input::{
     APPROVAL_MIN_DISPLAY_MS, handle_connect_input_paste, handle_interactive_paste,
@@ -300,12 +307,12 @@ pub(super) fn apply_mcp_refresh_report(
 ) {
     if report.changed {
         sync_mcp_tools(session, tools, codemode_enabled);
-        state.items.push(TranscriptItem::System(
+        state.push_item(TranscriptItem::System(
             "MCP tools updated via tools/list_changed.".to_string(),
         ));
     }
     for err in report.errors {
-        state.items.push(TranscriptItem::System(format!(
+        state.push_item(TranscriptItem::System(format!(
             "Warning: MCP tool refresh failed: {err}"
         )));
     }
@@ -442,7 +449,7 @@ async fn dispatch_foreground_prompt(
         && state.connected_provider_count == 0
     {
         editor.set_text(&submitted);
-        state.items.push(TranscriptItem::System(
+        state.push_item(TranscriptItem::System(
             "No provider connected yet. Connect a provider first:".to_string(),
         ));
         open_connect_provider_selector(session, state);
@@ -671,6 +678,103 @@ impl McpManagerSlot<'_> {
                 turn_running,
             )
             .await;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn drain_signals_before_input(
+    agent_rx: &mut tokio::sync::mpsc::UnboundedReceiver<AgentSignal>,
+    session: &mut AgentSession,
+    state: &mut InteractiveState,
+    agent_tx: &tokio::sync::mpsc::UnboundedSender<AgentSignal>,
+    mcp_manager: &mut McpManagerSlot<'_>,
+    codemode_enabled: bool,
+    background_tasks: &mut TaskAbortGuard,
+    turn_running: &mut bool,
+    background_busy: &mut bool,
+) -> (bool, bool) {
+    let (running_opt, drained_any) = drain_agent_signals_report_async(
+        agent_rx,
+        session,
+        state,
+        agent_tx,
+        mcp_manager.as_deref_mut(),
+        codemode_enabled,
+    )
+    .await;
+    for handle in state.pending_bg_handles.drain(..) {
+        background_tasks.push(handle);
+    }
+    let reconnected = drain_pending_mcp_reconnect(
+        state,
+        mcp_manager.as_deref_mut(),
+        session,
+        codemode_enabled,
+        agent_tx,
+        background_tasks,
+    )
+    .await;
+    apply_running_transition(running_opt, turn_running, background_busy);
+    mcp_manager
+        .drain_pending_startup(session, state, codemode_enabled, agent_tx, turn_running)
+        .await;
+    (drained_any, reconnected)
+}
+
+pub(in crate::interactive) async fn handle_cycle_model_hotkey(
+    session: &mut AgentSession,
+    state: &mut InteractiveState,
+    busy: bool,
+) {
+    if busy || state.is_busy {
+        state.push_item(TranscriptItem::System(
+            "Cannot switch models while a turn is running.".to_string(),
+        ));
+        return;
+    }
+    let prev_model = session.model.clone();
+    let prev_provider = session.provider.clone();
+    let prev_api_key = session.api_key.clone();
+    let prev_has_explicit_api_key = session.has_explicit_api_key();
+    let prev_thinking_level = session.thinking_level;
+    let prev_thinking_explicitly_off = session.thinking_explicitly_off;
+    let prev_worker_api_key =
+        mehh_ai::lock_recover(&session.lead_worker).worker_api_key.clone();
+
+    match session.cycle_model() {
+        Ok(Some(m)) => {
+            if let Err(e) = session.ensure_api_key(None).await {
+                session.set_model(prev_model, prev_provider);
+                if prev_has_explicit_api_key {
+                    session.set_explicit_api_key(prev_api_key);
+                } else {
+                    session.set_api_key(prev_api_key);
+                }
+                mehh_ai::lock_recover(&session.lead_worker)
+                    .set_worker_api_key(prev_worker_api_key);
+                session.thinking_level = prev_thinking_level;
+                session.thinking_explicitly_off = prev_thinking_explicitly_off;
+                state.push_item(TranscriptItem::System(format!(
+                    "Failed to resolve provider credentials: {e}"
+                )));
+            } else {
+                session.record_model_change(&prev_model.provider, &prev_model.id);
+                refresh_connected_state(session, state);
+                let msg = format!("Switched model to {} ({})", m.name, m.provider);
+                state.status = Some(msg.clone());
+                state.push_item(TranscriptItem::System(msg));
+            }
+        }
+        Ok(None) => {
+            state.status = Some(
+                "No scoped models configured (pass --models to enable Alt+M cycling).".to_string(),
+            );
+        }
+        Err(e) => {
+            state.push_item(TranscriptItem::System(format!(
+                "Failed to cycle model: {e}"
+            )));
         }
     }
 }
@@ -1009,25 +1113,16 @@ async fn run_interactive_mode_inner(
                         );
                     }
                     Event::Mouse(mouse) => {
-                        let (running_opt, drained_any) = drain_agent_signals_report_async(
+                        let (drained_any, reconnected) = drain_signals_before_input(
                             &mut agent_rx,
                             session,
                             &mut state,
                             &agent_tx,
-                            mcp_manager.as_deref_mut(),
+                            &mut mcp_manager,
                             codemode_enabled,
-                        )
-                        .await;
-                        for handle in state.pending_bg_handles.drain(..) {
-                            background_tasks.push(handle);
-                        }
-                        apply_running_transition(running_opt, &mut turn_running, &mut background_busy);
-                        mcp_manager.drain_pending_startup(
-                            session,
-                            &mut state,
-                            codemode_enabled,
-                            &agent_tx,
+                            &mut background_tasks,
                             &mut turn_running,
+                            &mut background_busy,
                         )
                         .await;
                         let restored_draft = restore_pending_editor_text(&mut state, &mut editor);
@@ -1068,7 +1163,7 @@ async fn run_interactive_mode_inner(
                         )
                         .await;
                         keybindings = state.keybindings.clone();
-                        dirty |= drained_any || restored_draft || warmed_ac;
+                        dirty |= drained_any || restored_draft || warmed_ac || reconnected;
                         if let Some(handle) = spawned {
                             background_tasks.push(handle);
                         }
@@ -1134,42 +1229,16 @@ async fn run_interactive_mode_inner(
                         }
                     }
                     Event::Paste(pasted) => {
-                        let (running_opt, drained_any) = drain_agent_signals_report_async(
+                        let (drained_any, reconnected) = drain_signals_before_input(
                             &mut agent_rx,
                             session,
                             &mut state,
                             &agent_tx,
-                            mcp_manager.as_deref_mut(),
+                            &mut mcp_manager,
                             codemode_enabled,
-                        )
-                        .await;
-                        for handle in state.pending_bg_handles.drain(..) {
-                            background_tasks.push(handle);
-                        }
-                        mcp_manager.drain_pending_startup(
-                            session,
-                            &mut state,
-                            codemode_enabled,
-                            &agent_tx,
-                            &mut turn_running,
-                        )
-                        .await;
-                        let reconnected = drain_pending_mcp_reconnect(
-                            &mut state,
-                            mcp_manager.as_deref_mut(),
-                            session,
-                            codemode_enabled,
-                            &agent_tx,
                             &mut background_tasks,
-                        )
-                        .await;
-                        apply_running_transition(running_opt, &mut turn_running, &mut background_busy);
-                        mcp_manager.drain_pending_startup(
-                            session,
-                            &mut state,
-                            codemode_enabled,
-                            &agent_tx,
                             &mut turn_running,
+                            &mut background_busy,
                         )
                         .await;
                         let restored_draft = restore_pending_editor_text(&mut state, &mut editor);
@@ -1218,42 +1287,16 @@ async fn run_interactive_mode_inner(
                     Event::Key(key_event) => {
                         // Apply agent signals that are already queued so a key press
                         // cannot start a new turn before the previous one was persisted.
-                        let (running_opt, drained_any) = drain_agent_signals_report_async(
+                        let (drained_any, reconnected) = drain_signals_before_input(
                             &mut agent_rx,
                             session,
                             &mut state,
                             &agent_tx,
-                            mcp_manager.as_deref_mut(),
+                            &mut mcp_manager,
                             codemode_enabled,
-                        )
-                        .await;
-                        for handle in state.pending_bg_handles.drain(..) {
-                            background_tasks.push(handle);
-                        }
-                        mcp_manager.drain_pending_startup(
-                            session,
-                            &mut state,
-                            codemode_enabled,
-                            &agent_tx,
-                            &mut turn_running,
-                        )
-                        .await;
-                        let reconnected = drain_pending_mcp_reconnect(
-                            &mut state,
-                            mcp_manager.as_deref_mut(),
-                            session,
-                            codemode_enabled,
-                            &agent_tx,
                             &mut background_tasks,
-                        )
-                        .await;
-                        apply_running_transition(running_opt, &mut turn_running, &mut background_busy);
-                        mcp_manager.drain_pending_startup(
-                            session,
-                            &mut state,
-                            codemode_enabled,
-                            &agent_tx,
                             &mut turn_running,
+                            &mut background_busy,
                         )
                         .await;
                         let restored_draft = restore_pending_editor_text(&mut state, &mut editor);
@@ -1367,6 +1410,24 @@ async fn run_interactive_mode_inner(
                                 continue 'outer;
                             }
 
+                            if keybindings.matches(&key_str, TuiAction::CycleModel) {
+                                handle_cycle_model_hotkey(
+                                    session,
+                                    &mut state,
+                                    turn_running || background_busy,
+                                )
+                                .await;
+                                render_and_mark_approval(
+                                    &mut state,
+                                    &mut editor,
+                                    &mut last_editor_theme_gen,
+                                    session,
+                                    &mut terminal,
+                                    &mut renderer,
+                                );
+                                continue 'outer;
+                            }
+
                             // 2. Interrupt handling depends on whether a turn or background operation is running
                             if turn_running || background_busy {
                                 if keybindings.matches(&key_str, TuiAction::Interrupt) {
@@ -1400,7 +1461,7 @@ async fn run_interactive_mode_inner(
                                                 Some(std::time::Instant::now());
                                         }
                                     }
-                                    state.items.push(TranscriptItem::System(
+                                    state.push_item(TranscriptItem::System(
                                         if aborted || fg_aborted || was_bg_busy {
                                             if fg_aborted || was_bg_busy {
                                                 "Cancelled current operation.".to_string()
@@ -1804,7 +1865,7 @@ async fn run_interactive_mode_inner(
                                                 background_busy = true;
                                             } else {
                                                 state.invalidate_context_tokens();
-                                                state.items.push(TranscriptItem::System(
+                                                state.push_item(TranscriptItem::System(
                                                     "History below compaction threshold; no compaction performed.".to_string(),
                                                 ));
                                             }
@@ -1819,60 +1880,45 @@ async fn run_interactive_mode_inner(
                                         }
                                         SlashCommandOutcome::StartTreeNavigate {
                                             entry_id,
-                                            summarize,
+                                            summarize: _,
                                         } => {
-                                            if summarize {
-                                                match session.prepare_tree_navigation_summary(&entry_id) {
-                                                    Err(e) => state.items.push(TranscriptItem::System(format!(
-                                                        "Failed to switch branch: {e}"
-                                                    ))),
-                                                    Ok(None) => {
-                                                        match session.apply_tree_navigation(&entry_id, None, None) {
-                                                            Ok(()) => {
-                                                                super::commands::finish_interactive_session_switch(session, &mut state).await;
-                                                                super::state::sync_state_from_session(&mut state, session);
-                                                                state.items.push(TranscriptItem::System(format!(
-                                                                    "Switched to branch at {entry_id}"
-                                                                )));
-                                                            }
-                                                            Err(e) => state.items.push(TranscriptItem::System(format!(
-                                                                "Failed to switch branch: {e}"
-                                                            ))),
+                                            match session.prepare_tree_navigation_summary(&entry_id) {
+                                                Err(e) => state.push_item(TranscriptItem::System(format!(
+                                                    "Failed to switch branch: {e}"
+                                                ))),
+                                                Ok(None) => {
+                                                    match session.apply_tree_navigation_async(&entry_id, None, None).await {
+                                                        Ok(()) => {
+                                                            super::commands::finish_interactive_session_switch(session, &mut state).await;
+                                                            super::state::sync_state_from_session(&mut state, session);
+                                                            state.push_item(TranscriptItem::System(format!(
+                                                                "Switched to branch at {entry_id}"
+                                                            )));
                                                         }
-                                                    }
-                                                    Ok(Some((old_leaf_id, entries))) => {
-                                                        if let Some(old) = state.fg_op_handle.take() {
-                                                            old.abort();
-                                                        }
-                                                        state.active_fg_op_gen =
-                                                            state.active_fg_op_gen.wrapping_add(1);
-                                                        state.begin_busy_operation(
-                                                            "Summarizing abandoned branch...",
-                                                        );
-                                                        state.fg_op_handle = Some(start_tree_navigation(
-                                                            session,
-                                                            state.active_fg_op_gen,
-                                                            entry_id,
-                                                            old_leaf_id,
-                                                            entries,
-                                                            state.auth_file.as_deref(),
-                                                            &agent_tx,
-                                                        ));
-                                                        background_busy = true;
+                                                        Err(e) => state.push_item(TranscriptItem::System(format!(
+                                                            "Failed to switch branch: {e}"
+                                                        ))),
                                                     }
                                                 }
-                                            } else {
-                                                match session.apply_tree_navigation(&entry_id, None, None) {
-                                                    Ok(()) => {
-                                                        super::commands::finish_interactive_session_switch(session, &mut state).await;
-                                                        super::state::sync_state_from_session(&mut state, session);
-                                                        state.items.push(TranscriptItem::System(format!(
-                                                            "Switched to branch at {entry_id}"
-                                                        )));
+                                                Ok(Some((old_leaf_id, entries))) => {
+                                                    if let Some(old) = state.fg_op_handle.take() {
+                                                        old.abort();
                                                     }
-                                                    Err(e) => state.items.push(TranscriptItem::System(format!(
-                                                        "Failed to switch branch: {e}"
-                                                    ))),
+                                                    state.active_fg_op_gen =
+                                                        state.active_fg_op_gen.wrapping_add(1);
+                                                    state.begin_busy_operation(
+                                                        "Summarizing abandoned branch...",
+                                                    );
+                                                    state.fg_op_handle = Some(start_tree_navigation(
+                                                        session,
+                                                        state.active_fg_op_gen,
+                                                        entry_id,
+                                                        old_leaf_id,
+                                                        entries,
+                                                        state.auth_file.as_deref(),
+                                                        &agent_tx,
+                                                    ));
+                                                    background_busy = true;
                                                 }
                                             }
                                             render_and_mark_approval(
@@ -1907,7 +1953,7 @@ async fn run_interactive_mode_inner(
                                                     }
                                                 }
                                                 Err(msg) => {
-                                                    state.items.push(TranscriptItem::System(
+                                                    state.push_item(TranscriptItem::System(
                                                         msg.to_string(),
                                                     ));
                                                 }
@@ -1941,7 +1987,7 @@ async fn run_interactive_mode_inner(
                                                         let hint = suggestion
                                                             .map(|s| format!(" Did you mean '{s}'?"))
                                                             .unwrap_or_default();
-                                                        state.items.push(TranscriptItem::System(
+                                                        state.push_item(TranscriptItem::System(
                                                             format!(
                                                                 "Unknown command '{cmd}'.{hint} (Prefix with // to send literally)"
                                                             ),
@@ -1957,7 +2003,7 @@ async fn run_interactive_mode_inner(
                                                         continue 'outer;
                                                     }
                                                 };
-                                            append_prompt_history(&history_entry);
+                                            append_prompt_history_background(history_entry);
                                             if !dispatch_foreground_prompt(
                                                 effective_trimmed,
                                                 effective_submitted,

@@ -17,6 +17,7 @@ pub struct BashTool {
     pub cwd: PathBuf,
     pub path_policy: PathPolicy,
     pub sandbox_config: SharedSandboxConfig,
+    pub proxy_pool: Arc<mehh_sandbox::ProxyPool>,
 }
 
 impl BashTool {
@@ -25,6 +26,7 @@ impl BashTool {
             cwd,
             path_policy: PathPolicy::Unrestricted,
             sandbox_config: Arc::new(RwLock::new(SandboxConfig::default())),
+            proxy_pool: Arc::new(mehh_sandbox::ProxyPool::new()),
         }
     }
 
@@ -43,6 +45,11 @@ impl BashTool {
 
     pub fn with_sandbox_config(mut self, sandbox_config: SharedSandboxConfig) -> Self {
         self.sandbox_config = sandbox_config;
+        self
+    }
+
+    pub fn with_proxy_pool(mut self, proxy_pool: Arc<mehh_sandbox::ProxyPool>) -> Self {
+        self.proxy_pool = proxy_pool;
         self
     }
 }
@@ -86,6 +93,7 @@ impl AgentTool for BashTool {
             &self.cwd,
             &self.path_policy,
             &self.sandbox_config,
+            Some(&self.proxy_pool),
             &params,
             cancel,
             on_update,

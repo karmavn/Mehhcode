@@ -256,6 +256,7 @@ pub(in crate::interactive) fn connected_providers_with_session(
 
 /// Refreshes `state.connected_provider_count` from auth/env/models configuration.
 pub(in crate::interactive) fn refresh_connected_state(session: &AgentSession, state: &mut InteractiveState) {
+    state.invalidate_autocomplete_caches();
     let (reg, _warn) = load_interactive_registry(state);
     state.set_cached_custom_providers_from_registry(&reg);
     let (connected, _auth_warn) = connected_providers_with_session(session, state, &reg);
@@ -273,7 +274,7 @@ pub(in crate::interactive) fn open_connect_provider_selector_with(
     auth_err: Option<String>,
 ) {
     if let Some(err) = auth_err {
-        state.items.push(TranscriptItem::System(err));
+        state.push_item(TranscriptItem::System(err));
     }
 
     let mut items = Vec::new();
@@ -419,11 +420,11 @@ pub(in crate::interactive) fn open_connect_for_provider(
     let (reg, warn) = load_interactive_registry(state);
     state.set_cached_custom_providers_from_registry(&reg);
     if let Some(w) = warn {
-        state.items.push(TranscriptItem::System(w));
+        state.push_item(TranscriptItem::System(w));
     }
     let (connected, auth_err) = connected_providers_with_session(session, state, &reg);
     if let Some(err) = auth_err {
-        state.items.push(TranscriptItem::System(err));
+        state.push_item(TranscriptItem::System(err));
     }
     let is_connected = connected
         .iter()
@@ -497,7 +498,7 @@ pub(in crate::interactive) async fn disconnect_provider(
     {
         Ok(removed) => removed,
         Err(e) => {
-            state.items.push(TranscriptItem::System(format!(
+            state.push_item(TranscriptItem::System(format!(
                 "Failed to disconnect {target}: {e}"
             )));
             return;
@@ -512,7 +513,7 @@ pub(in crate::interactive) async fn disconnect_provider(
     {
         Ok(removed) => removed,
         Err(e) => {
-            state.items.push(TranscriptItem::System(format!(
+            state.push_item(TranscriptItem::System(format!(
                 "Warning: failed to update models config while disconnecting {target}: {e}"
             )));
             false
@@ -525,7 +526,7 @@ pub(in crate::interactive) async fn disconnect_provider(
     )
     .await
     {
-        state.items.push(TranscriptItem::System(format!(
+        state.push_item(TranscriptItem::System(format!(
             "Warning: could not clear cached models for {target}: {e}"
         )));
     }
@@ -533,7 +534,7 @@ pub(in crate::interactive) async fn disconnect_provider(
     let cleared_session_key = session.clear_provider_api_keys(&target);
 
     refresh_connected_state(session, state);
-    state.items.push(TranscriptItem::System(
+    state.push_item(TranscriptItem::System(
         if cred_removed || custom_removed {
             format!("Disconnected {target}.")
         } else if cleared_session_key {
@@ -549,15 +550,15 @@ pub(in crate::interactive) fn open_model_selector(session: &AgentSession, state:
     let (reg, warn) = load_interactive_registry(state);
     state.set_cached_custom_providers_from_registry(&reg);
     if let Some(w) = warn {
-        state.items.push(TranscriptItem::System(w));
+        state.push_item(TranscriptItem::System(w));
     }
     let (connected, auth_err) = connected_providers_with_session(session, state, &reg);
     if let Some(err) = auth_err {
-        state.items.push(TranscriptItem::System(err));
+        state.push_item(TranscriptItem::System(err));
     }
 
     if connected.is_empty() {
-        state.items.push(TranscriptItem::System(
+        state.push_item(TranscriptItem::System(
             "No provider connected yet. Connect a provider to load its models.".to_string(),
         ));
         open_connect_provider_selector_with(session, state, &reg, &connected, None);
@@ -566,7 +567,7 @@ pub(in crate::interactive) fn open_model_selector(session: &AgentSession, state:
 
     let models = reg.models_for_connected_providers(&connected);
     if models.is_empty() {
-        state.items.push(TranscriptItem::System(
+        state.push_item(TranscriptItem::System(
             "No models available yet. Connect a provider or refresh models.".to_string(),
         ));
         open_connect_provider_selector_with(session, state, &reg, &connected, None);
@@ -653,7 +654,7 @@ pub(in crate::interactive) async fn apply_interactive_resolved_model(
         {
             Ok(key) => key.or_else(|| reg.provider_api_key(&m.provider).map(str::to_string)),
             Err(e) => {
-                state.items.push(TranscriptItem::System(format!(
+                state.push_item(TranscriptItem::System(format!(
                     "Failed to resolve credentials for '{}': {e}",
                     m.provider
                 )));
@@ -664,6 +665,8 @@ pub(in crate::interactive) async fn apply_interactive_resolved_model(
         None
     };
 
+    let prev_provider = session.model.provider.clone();
+    let prev_model_id = session.model.id.clone();
     let provider_changed = !session.model.provider.eq_ignore_ascii_case(&m.provider);
     let prov = AgentSession::default_provider_for_model(&m);
     session.set_model(m.clone(), prov);
@@ -673,6 +676,8 @@ pub(in crate::interactive) async fn apply_interactive_resolved_model(
         }
     }
     session.sync_thinking_for_model(true);
+    session.record_model_change(&prev_provider, &prev_model_id);
+    state.invalidate_autocomplete_caches();
     refresh_connected_state(session, state);
 
     if !m.provider.eq_ignore_ascii_case("faux") {
@@ -688,7 +693,7 @@ pub(in crate::interactive) async fn apply_interactive_resolved_model(
         )
         .await
         {
-            state.items.push(TranscriptItem::System(format!(
+            state.push_item(TranscriptItem::System(format!(
                 "Warning: could not persist default provider/model: {e}"
             )));
         }
@@ -703,7 +708,7 @@ pub(in crate::interactive) async fn apply_interactive_resolved_model(
     } else {
         "thinking: n/a".to_string()
     };
-    state.items.push(TranscriptItem::System(format!(
+    state.push_item(TranscriptItem::System(format!(
         "Switched model to {} ({}) · {thinking_note}",
         m.name, m.provider
     )));
@@ -717,7 +722,7 @@ pub(in crate::interactive) async fn apply_interactive_model_switch(
 ) {
     let (reg, warn) = load_interactive_registry(state);
     if let Some(w) = warn {
-        state.items.push(TranscriptItem::System(w));
+        state.push_item(TranscriptItem::System(w));
     }
     let resolved = reg.resolve_or_infer_known_family(target, None).or_else(|| {
         reg.models()
@@ -730,7 +735,7 @@ pub(in crate::interactive) async fn apply_interactive_model_switch(
         let hint = mehh_tui::suggest_closest(target.trim(), &model_ids)
             .map(|best| format!(" Did you mean '{best}'?"))
             .unwrap_or_default();
-        state.items.push(TranscriptItem::System(format!(
+        state.push_item(TranscriptItem::System(format!(
             "Unknown model: '{target}'.{hint}"
         )));
         return;

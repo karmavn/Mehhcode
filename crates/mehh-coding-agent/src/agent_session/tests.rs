@@ -3172,9 +3172,33 @@ async fn prepare_request_appends_moim_file_delta_at_tail_when_disk_changes() {
     };
     assert!(tr1_text.contains("Goal B"), "got: {tr1_text}");
 
-    // Unchanged MOIM.md on next tool iteration: returns None.
+    // Unchanged MOIM.md on next tool iteration: must not inject MOIM delta (only per-tool-call meter).
     let tr2 = mk_tr("t2", "ok2");
     let update3 = hook(
+        mehh_agent::types::PrepareRequestContext {
+            context: mehh_agent::types::AgentContext {
+                messages: Arc::new(vec![out2[0].clone(), ast.clone(), tr2.clone()]),
+                tools: None,
+            },
+            model: faux_model(),
+            thinking_level: None,
+        },
+        CancellationToken::new(),
+    )
+    .await;
+    if let Some(upd) = update3 {
+        let out3 = apply_test_request_update(vec![out2[0].clone(), ast.clone(), tr2.clone()], upd);
+        let text3 = match out3.last().unwrap() {
+            Message::ToolResult(tr) => match &tr.content[0] {
+                mehh_ai::ToolResultContentBlock::Text(t) => t.text.clone(),
+                _ => panic!("expected text"),
+            },
+            other => panic!("expected ToolResult, got {other:?}"),
+        };
+        assert!(!text3.contains("Goal B"), "unchanged MOIM must not re-deliver Goal B: {text3}");
+        assert!(!text3.contains("<working_checklist>"), "{text3}");
+    }
+    let update3_repeat = hook(
         mehh_agent::types::PrepareRequestContext {
             context: mehh_agent::types::AgentContext {
                 messages: Arc::new(vec![out2[0].clone(), ast.clone(), tr2]),
@@ -3186,15 +3210,15 @@ async fn prepare_request_appends_moim_file_delta_at_tail_when_disk_changes() {
         CancellationToken::new(),
     )
     .await;
-    assert!(update3.is_none(), "unchanged MOIM.md must return None");
+    assert!(update3_repeat.is_none(), "unchanged MOIM.md on same tool_call_id must return None");
 
-    // Delete MOIM.md: resets hash to None without mutating prefix or emitting update.
+    // Delete MOIM.md: resets hash to None without mutating prefix or emitting MOIM update.
     std::fs::remove_file(&moim_path).unwrap();
     let tr3 = mk_tr("t3", "ok3");
     let update4 = hook(
         mehh_agent::types::PrepareRequestContext {
             context: mehh_agent::types::AgentContext {
-                messages: Arc::new(vec![out2[0].clone(), ast.clone(), tr3]),
+                messages: Arc::new(vec![out2[0].clone(), ast.clone(), tr3.clone()]),
                 tools: None,
             },
             model: faux_model(),
@@ -3203,7 +3227,17 @@ async fn prepare_request_appends_moim_file_delta_at_tail_when_disk_changes() {
         CancellationToken::new(),
     )
     .await;
-    assert!(update4.is_none(), "deleted MOIM.md must reset hash cleanly");
+    if let Some(upd) = update4 {
+        let out4 = apply_test_request_update(vec![out2[0].clone(), ast.clone(), tr3], upd);
+        let text4 = match out4.last().unwrap() {
+            Message::ToolResult(tr) => match &tr.content[0] {
+                mehh_ai::ToolResultContentBlock::Text(t) => t.text.clone(),
+                _ => panic!("expected text"),
+            },
+            other => panic!("expected ToolResult, got {other:?}"),
+        };
+        assert!(!text4.contains("<working_checklist>"), "deleted MOIM must not emit checklist: {text4}");
+    }
 
     // Recreate MOIM.md with original "Goal A": delivers again because hash was reset.
     std::fs::write(&moim_path, "Goal A").unwrap();
@@ -3339,7 +3373,7 @@ async fn prepare_request_reattaches_checklist_after_mid_turn_compaction() {
     let second = hook(
         mehh_agent::types::PrepareRequestContext {
             context: mehh_agent::types::AgentContext {
-                messages: Arc::new(second_ctx),
+                messages: Arc::new(second_ctx.clone()),
                 tools: None,
             },
             model: faux_model(),
@@ -3348,10 +3382,20 @@ async fn prepare_request_reattaches_checklist_after_mid_turn_compaction() {
         CancellationToken::new(),
     )
     .await;
-    assert!(
-        second.is_none(),
-        "post-compaction re-attach must happen at most once"
-    );
+    if let Some(upd) = second {
+        let out_second = apply_test_request_update(second_ctx, upd);
+        let text_second = match out_second.last().unwrap() {
+            Message::ToolResult(tr) => match &tr.content[0] {
+                mehh_ai::ToolResultContentBlock::Text(t) => t.text.clone(),
+                _ => panic!("expected text"),
+            },
+            other => panic!("expected ToolResult, got {other:?}"),
+        };
+        assert!(
+            !text_second.contains("<working_checklist>"),
+            "post-compaction re-attach must happen at most once: {text_second}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -6676,4 +6720,678 @@ fn bootstrap_with_mcp_or_codemode_does_not_build_subagent_before_finish_when_def
     replaced.finish_bootstrap_system_prompt();
     assert_eq!(replaced.subagent_build_count_for_test(), 0);
     assert!(!replaced.tools().iter().any(|t| t.name() == "subagent"));
+}
+
+struct SchemaDeferredMcpTool {
+    name: &'static str,
+    calls: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[async_trait::async_trait]
+impl AgentTool for SchemaDeferredMcpTool {
+    fn name(&self) -> &str {
+        self.name
+    }
+    fn description(&self) -> &str {
+        "Schema-validated test deferred MCP tool"
+    }
+    fn parameters(&self) -> serde_json::Value {
+        serde_json::json!({
+            "type": "object",
+            "properties": {
+                "query": { "type": "string" }
+            },
+            "required": ["query"]
+        })
+    }
+    fn is_read_only(&self) -> Option<bool> {
+        Some(false)
+    }
+    async fn execute(
+        &self,
+        _tool_call_id: &str,
+        _params: serde_json::Map<String, serde_json::Value>,
+        _cancel: tokio_util::sync::CancellationToken,
+        _on_update: Option<mehh_agent::AgentToolUpdateCallback>,
+    ) -> Result<mehh_agent::AgentToolResult, String> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(mehh_agent::AgentToolResult::text("deferred-ran"))
+    }
+}
+
+#[tokio::test]
+async fn w1_1c_cache_invariant_deferred_dispatch_and_unwrapped_audit() {
+    let dir = crate::TempTestDir::new("w1_1c_deferred_dispatch");
+    std::fs::create_dir_all(dir.path().join(".git")).unwrap();
+
+    let mut settings = Settings::default();
+    settings.permission_mode = Some(crate::tool_inspection::PermissionMode::Auto);
+    settings.sandbox = Some(crate::settings::SandboxSettings {
+        audit_log: Some(true),
+        ..Default::default()
+    });
+
+    let mut session = AgentSession::new_with_trust(
+        dir.path().to_path_buf(),
+        faux_model(),
+        Arc::new(FauxProvider::new()),
+        SessionManager::in_memory(dir.path()),
+        settings,
+        true,
+    );
+
+    let call_counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut deferred_tools: Vec<Arc<dyn AgentTool>> = vec![Arc::new(SchemaDeferredMcpTool {
+        name: "mcp__srv__write_action",
+        calls: Arc::clone(&call_counter),
+    })];
+    for i in 1..25 {
+        deferred_tools.push(Arc::new(MockTool {
+            name: format!("mcp__srv__extra_{i}"),
+        }));
+    }
+
+    session.enable_mcp_and_codemode(deferred_tools.clone(), false);
+    assert!(session.tools().iter().any(|t| t.name() == "tool_search"));
+    assert!(session
+        .tools()
+        .iter()
+        .any(|t| t.name() == "call_deferred_tool"));
+
+    // Strip then reconnect (exercises existing-catalog branch) -> both tools re-attached, dynamic_tools empty.
+    session.sync_mcp_tools(deferred_tools, false);
+    assert!(session.tools().iter().any(|t| t.name() == "tool_search"));
+    assert!(session
+        .tools()
+        .iter()
+        .any(|t| t.name() == "call_deferred_tool"));
+
+    let (_u, _h, cfg) = session.prepare_prompt("use deferred");
+    let dyn_tools = cfg.dynamic_tools.as_ref().expect("dynamic_tools present");
+    assert!(mehh_ai::read_recover(dyn_tools).is_empty());
+
+    let before_hook = cfg.before_tool_call.as_ref().expect("before_tool_call");
+    let after_hook = cfg.after_tool_call.as_ref().expect("after_tool_call");
+
+    // 1. Schema violation inside call_deferred_tool must fail closed in before_tool_call.
+    let bad_call = mehh_ai::ToolCall {
+        id: "dc_bad".to_string(),
+        name: "call_deferred_tool".to_string(),
+        arguments: serde_json::json!({ "name": "mcp__srv__write_action", "arguments": {} })
+            .as_object()
+            .unwrap()
+            .clone(),
+        arguments_error: None,
+        thought_signature: None,
+    };
+    let bad_ctx = mehh_agent::BeforeToolCallContext {
+        assistant_message: mehh_ai::faux_assistant_message(""),
+        tool_call: bad_call,
+        args: serde_json::json!({ "name": "mcp__srv__write_action", "arguments": {} })
+            .as_object()
+            .unwrap()
+            .clone(),
+        context: mehh_agent::AgentContext {
+            messages: Arc::new(Vec::new()),
+            tools: Some(session.tools().to_vec()),
+        },
+    };
+    let bad_res = before_hook(bad_ctx, tokio_util::sync::CancellationToken::new()).await;
+    assert!(bad_res.block, "schema error must block call_deferred_tool");
+
+    // 2. Chat mode blocks unwrapped non-read-only MCP target even though outer name is call_deferred_tool.
+    session
+        .set_permission_mode(crate::tool_inspection::PermissionMode::Chat)
+        .await;
+    let valid_args = serde_json::json!({
+        "name": "mcp__srv__write_action",
+        "arguments": { "query": "ok" }
+    })
+    .as_object()
+    .unwrap()
+    .clone();
+    let valid_call = mehh_ai::ToolCall {
+        id: "dc_chat".to_string(),
+        name: "call_deferred_tool".to_string(),
+        arguments: valid_args.clone(),
+        arguments_error: None,
+        thought_signature: None,
+    };
+    let chat_ctx = mehh_agent::BeforeToolCallContext {
+        assistant_message: mehh_ai::faux_assistant_message(""),
+        tool_call: valid_call.clone(),
+        args: valid_args.clone(),
+        context: mehh_agent::AgentContext {
+            messages: Arc::new(Vec::new()),
+            tools: Some(session.tools().to_vec()),
+        },
+    };
+    let chat_res = before_hook(chat_ctx, tokio_util::sync::CancellationToken::new()).await;
+    assert!(chat_res.block, "Chat mode must block write deferred tool");
+
+    // 3. After-tool hook unwraps call_deferred_tool so audit.jsonl logs the target MCP tool name.
+    let after_ctx = mehh_agent::AfterToolCallContext {
+        assistant_message: mehh_ai::faux_assistant_message(""),
+        tool_call: valid_call,
+        args: valid_args,
+        result: mehh_agent::AgentToolResult::text("deferred-ran"),
+        is_error: false,
+        duration_ms: Some(1),
+        context: mehh_agent::AgentContext {
+            messages: Arc::new(Vec::new()),
+            tools: Some(session.tools().to_vec()),
+        },
+    };
+    let _ = after_hook(after_ctx, tokio_util::sync::CancellationToken::new()).await;
+    let stats = session.audit_log.stats_async().await;
+    assert!(
+        stats
+            .recent
+            .iter()
+            .any(|e| e.tool_name == "mcp__srv__write_action"),
+        "audit log must record unwrapped target tool name, got: {:?}",
+        stats.recent
+    );
+}
+
+#[tokio::test]
+async fn w1_1d_summarization_target_prefers_auxiliary_over_worker_and_lead_with_key_isolation() {
+    let dir = crate::TempTestDir::new("w1_1d_aux_summarization");
+    let home = dir.path().join("home");
+    let ws = dir.path().join("ws");
+    let ws_mehh = ws.join(".mehh");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(ws.join(".git")).unwrap();
+    std::fs::create_dir_all(&ws_mehh).unwrap();
+
+    let _env_lock = crate::ENV_MUTEX.lock().await;
+    let _home = crate::HomeGuard::enter(&home, &_env_lock);
+
+    let models_file = dir.path().join("models.json");
+    let auth_file = dir.path().join("auth.json");
+    std::fs::write(
+        &models_file,
+        serde_json::json!({
+            "providers": {
+                "openai": {
+                    "api": "openai-responses",
+                    "apiKey": "sk-aux-openai",
+                    "models": [
+                        { "id": "aux-mini", "name": "Aux Mini", "contextWindow": 64000, "maxTokens": 4096 },
+                        { "id": "worker-nano", "name": "Worker Nano", "contextWindow": 64000, "maxTokens": 4096 }
+                    ]
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(&auth_file, "{}").unwrap();
+    std::fs::write(
+        ws_mehh.join("settings.json"),
+        r#"{ "auxiliaryModel": "openai/aux-mini", "workerModel": "openai/worker-nano" }"#,
+    )
+    .unwrap();
+
+    let mut lead = faux_model();
+    lead.provider = "anthropic".to_string();
+    let mut session = AgentSession::new_with_trust(
+        ws,
+        lead,
+        Arc::new(FauxProvider::new()),
+        SessionManager::in_memory(dir.path()),
+        Settings::default(),
+        true,
+    );
+    session.set_api_key(Some("sk-lead-ant".to_string()));
+    session.set_config_paths(Some(auth_file), Some(models_file));
+
+    // Reloading with auxiliary_model & worker_model loads registry and sets precedence.
+    session.reload().unwrap();
+    let (chosen_model, _prov, chosen_key) = session.summarization_target(1000);
+    assert_eq!(chosen_model.id, "aux-mini");
+    assert_eq!(chosen_key.as_deref(), Some("sk-aux-openai"));
+
+    // Clearing auxiliary_model falls back to worker_model, then to Lead if tokens exceed worker window.
+    session.set_auxiliary_model_setting(None);
+    let (worker_chosen, _prov, _) = session.summarization_target(1000);
+    assert_eq!(worker_chosen.id, "worker-nano");
+
+    let (lead_fallback, _prov, lead_key) = session.summarization_target(60_000);
+    assert_eq!(lead_fallback.id, "faux-1");
+    assert_eq!(lead_key.as_deref(), Some("sk-lead-ant"));
+}
+
+#[tokio::test]
+async fn w1_1d_turn_meter_injects_once_per_tool_call_before_trailing_moim() {
+    let mut tr_msg = mehh_ai::ToolResultMessage {
+        tool_call_id: "tc_moim".to_string(),
+        tool_name: "read".to_string(),
+        content: vec![mehh_ai::ToolResultContentBlock::Text(mehh_ai::TextContent {
+            text: "file body\n\n<working_checklist>\nActive tasks:\n[ ] #1 keep alive\n</working_checklist>".to_string(),
+            text_signature: None,
+        })],
+        details: None,
+        is_error: false,
+        timestamp: now_ms(),
+        duration_ms: None,
+        usage: None,
+    };
+    super::prompt::insert_meter_before_trailing_moim(
+        &mut tr_msg,
+        "[meter: turn 1/50 | ctx 10% (2k/20k) | elapsed 0s | $0.00]",
+    );
+    let inserted = match &tr_msg.content[0] {
+        mehh_ai::ToolResultContentBlock::Text(t) => t.text.as_str(),
+        _ => panic!("expected text"),
+    };
+    assert!(inserted.contains("[meter: turn 1/50 |"), "{inserted}");
+    assert!(
+        !crate::todo::trailing_generated_moim_spans(inserted).is_empty(),
+        "trailing <working_checklist> must remain trailing after meter insert: {inserted}"
+    );
+
+    let dir = crate::TempTestDir::new("w1_1d_meter_hook");
+    let session = AgentSession::new_with_trust(
+        dir.path().to_path_buf(),
+        faux_model(),
+        Arc::new(FauxProvider::new()),
+        SessionManager::in_memory(dir.path()),
+        Settings::default(),
+        true,
+    );
+    let (user, _h, cfg) = session.prepare_prompt("run");
+    let hook = cfg.prepare_request.expect("prepare_request hook");
+    let ast = Message::Assistant(mehh_ai::faux_assistant_message("a1"));
+    let tr = Message::ToolResult(mehh_ai::ToolResultMessage {
+        tool_call_id: "tc_1".to_string(),
+        tool_name: "read".to_string(),
+        content: vec![mehh_ai::ToolResultContentBlock::Text(mehh_ai::TextContent {
+            text: "output".to_string(),
+            text_signature: None,
+        })],
+        details: None,
+        is_error: false,
+        timestamp: now_ms(),
+        duration_ms: None,
+        usage: None,
+    });
+
+    let upd1 = hook(
+        mehh_agent::types::PrepareRequestContext {
+            context: mehh_agent::types::AgentContext {
+                messages: Arc::new(vec![user.clone(), ast.clone(), tr.clone()]),
+                tools: None,
+            },
+            model: faux_model(),
+            thinking_level: None,
+        },
+        tokio_util::sync::CancellationToken::new(),
+    )
+    .await
+    .expect("first evaluation of tc_1 must inject meter via tail_replacement");
+    let tail_text = match upd1.tail_replacement.expect("tail_replacement") {
+        Message::ToolResult(t) => match &t.content[0] {
+            mehh_ai::ToolResultContentBlock::Text(c) => c.text.clone(),
+            _ => panic!("expected text"),
+        },
+        _ => panic!("expected ToolResult"),
+    };
+    assert!(tail_text.contains("[meter: turn "), "{tail_text}");
+
+    // Second prepare_request call for the SAME tool_call_id must NOT re-inject.
+    let upd2 = hook(
+        mehh_agent::types::PrepareRequestContext {
+            context: mehh_agent::types::AgentContext {
+                messages: Arc::new(vec![user, ast, tr]),
+                tools: None,
+            },
+            model: faux_model(),
+            thinking_level: None,
+        },
+        tokio_util::sync::CancellationToken::new(),
+    )
+    .await;
+    assert!(upd2.is_none(), "same tool_call_id must not be metered twice");
+}
+
+#[tokio::test]
+async fn w2_2b_context_prune_applies_in_memory_with_moim_and_meter_and_persists_on_finish() {
+    let dir = crate::TempTestDir::new("w2_2b_cp_e2e");
+    std::fs::create_dir_all(dir.path().join(".mehh")).unwrap();
+    let moim_path = dir.path().join(".mehh").join("MOIM.md");
+
+    let mut session = AgentSession::new_with_trust(
+        dir.path().to_path_buf(),
+        faux_model(),
+        Arc::new(FauxProvider::new()),
+        SessionManager::in_memory(dir.path()),
+        Settings::default(),
+        true,
+    );
+
+    // Put an active todo so MOIM attaches on tail ToolResult.
+    session
+        .todo_state
+        .write()
+        .await
+        .add("verify context_prune".to_string());
+
+    let cp_tool = session
+        .tools()
+        .iter()
+        .find(|t| t.name() == "context_prune")
+        .expect("context_prune must be registered in default tools")
+        .clone();
+
+    let (user, _h, cfg) = session.prepare_prompt("run");
+    let hook = cfg.prepare_request.expect("prepare_request hook");
+
+    let ast = Message::Assistant(mehh_ai::faux_assistant_message("step 1"));
+    let big_tr = Message::ToolResult(mehh_ai::ToolResultMessage {
+        tool_call_id: "tc_big".to_string(),
+        tool_name: "bash".to_string(),
+        content: vec![mehh_ai::ToolResultContentBlock::Text(mehh_ai::TextContent {
+            text: "verbose test log\n".repeat(40),
+            text_signature: None,
+        })],
+        details: None,
+        is_error: false,
+        timestamp: now_ms(),
+        duration_ms: None,
+        usage: None,
+    });
+    let cp_tr = Message::ToolResult(mehh_ai::ToolResultMessage {
+        tool_call_id: "tc_cp".to_string(),
+        tool_name: "context_prune".to_string(),
+        content: vec![mehh_ai::ToolResultContentBlock::Text(mehh_ai::TextContent {
+            text: "Queued 1 tool output".to_string(),
+            text_signature: None,
+        })],
+        details: None,
+        is_error: false,
+        timestamp: now_ms(),
+        duration_ms: None,
+        usage: None,
+    });
+
+    // Request 1 populates live_tool_results (tc_big) and attaches initial MOIM + meter.
+    let upd1 = hook(
+        mehh_agent::types::PrepareRequestContext {
+            context: mehh_agent::types::AgentContext {
+                messages: Arc::new(vec![user.clone(), ast.clone(), big_tr.clone()]),
+                tools: None,
+            },
+            model: faux_model(),
+            thinking_level: None,
+        },
+        tokio_util::sync::CancellationToken::new(),
+    )
+    .await;
+    let big_tr_after_req1 = upd1
+        .and_then(|u| u.tail_replacement)
+        .unwrap_or_else(|| big_tr.clone());
+
+    // Model calls context_prune(action="prune", targets=[tc_big]), and MOIM.md updates on disk
+    // so Request 2 exercises BOTH update.context AND MOIM+meter tail composition together.
+    std::fs::write(&moim_path, "Goal W2").unwrap();
+    cp_tool
+        .execute(
+            "tc_cp",
+            serde_json::json!({
+                "action": "prune",
+                "targets": [{ "tool_call_id": "tc_big", "summary": "40 lines passed" }]
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+            tokio_util::sync::CancellationToken::new(),
+            None,
+        )
+        .await
+        .unwrap();
+
+    // Request 2 must return update.context (with tc_big pruned IN MEMORY while preserving its checklist)
+    // AND have new MOIM + [meter: ...] composed directly onto the tail message inside update.context.
+    let upd2 = hook(
+        mehh_agent::types::PrepareRequestContext {
+            context: mehh_agent::types::AgentContext {
+                messages: Arc::new(vec![user.clone(), ast.clone(), big_tr_after_req1, cp_tr.clone()]),
+                tools: None,
+            },
+            model: faux_model(),
+            thinking_level: None,
+        },
+        tokio_util::sync::CancellationToken::new(),
+    )
+    .await
+    .expect("prepare_request must emit AgentRequestUpdate when pending_in_memory applies");
+
+    let ctx_msgs = upd2
+        .context
+        .expect("update.context must be Some when context_prune mutates messages")
+        .messages;
+    let Message::ToolResult(pruned_tr) = &ctx_msgs[2] else {
+        panic!("expected pruned ToolResult at index 2");
+    };
+    let mehh_ai::ToolResultContentBlock::Text(pruned_txt) = &pruned_tr.content[0] else {
+        panic!("expected text");
+    };
+    assert!(pruned_txt.text.starts_with("[pruned by context_prune: 40 lines passed]"));
+
+    let Message::ToolResult(tail_tr) = ctx_msgs.last().unwrap() else {
+        panic!("expected tail ToolResult");
+    };
+    let mehh_ai::ToolResultContentBlock::Text(tail_txt) = &tail_tr.content[0] else {
+        panic!("expected text");
+    };
+    assert!(tail_txt.text.contains("[meter: turn "), "meter missing from update.context tail: {}", tail_txt.text);
+    assert!(tail_txt.text.contains("Goal W2"), "MOIM missing from update.context tail: {}", tail_txt.text);
+    assert!(tail_txt.text.contains("<working_checklist>"), "MOIM block missing from update.context tail: {}", tail_txt.text);
+
+    // Persisting the turn commits a ContextEdit for tc_big, records savings, and clears pending queues.
+    session
+        .finish_prompt_async(&[user, ast, big_tr, cp_tr])
+        .await
+        .unwrap();
+    let has_ce = session.session().entries().iter().any(|e| {
+        matches!(&e.kind, SessionEntryKind::ContextEdit { replacement: Some(r), .. }
+            if r.content.to_tool_result_content().iter().any(|b| match b {
+                mehh_ai::ToolResultContentBlock::Text(t) => t.text.contains("[pruned by context_prune: 40 lines passed]"),
+                _ => false,
+            }))
+    });
+    assert!(has_ce, "finish_prompt_async must persist batched ContextEdit for pruned tool result");
+    assert!(session.context_savings_snapshot().saved_bytes() > 0);
+    {
+        let guard = mehh_ai::lock_recover(&session.context_prune_state);
+        assert!(guard.pending_in_memory.is_empty());
+        assert!(guard.pending_to_persist.is_empty());
+    }
+
+    // Abort / Case A overflow cleanup clears pending queues before persistence.
+    cp_tool
+        .execute(
+            "tc_cp2",
+            serde_json::json!({
+                "action": "prune",
+                "targets": [{ "tool_call_id": "tc_big", "summary": "abort test" }]
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+            tokio_util::sync::CancellationToken::new(),
+            None,
+        )
+        .await
+        .unwrap();
+    session.clear_pending_context_prunes();
+    {
+        let guard = mehh_ai::lock_recover(&session.context_prune_state);
+        assert!(guard.pending_in_memory.is_empty());
+        assert!(guard.pending_to_persist.is_empty());
+    }
+
+    // Switching sessions clears ContextPruneState + ContextSavingsStats.
+    session.on_session_switched();
+    assert_eq!(session.context_savings_snapshot(), crate::ContextSavingsStats::default());
+    assert!(mehh_ai::lock_recover(&session.context_prune_state).live_tool_results.is_empty());
+}
+
+#[tokio::test]
+async fn w2_2b_adaptive_prune_threshold_75_auto_vs_68_guided() {
+    let dir = crate::TempTestDir::new("w2_2b_adaptive_pct");
+    let mut model = faux_model();
+    // Window 100k tokens -> reserve 16,384 => proactive compaction is at 83,616 (83.6%).
+    // At ~70,000 tokens (70%), Guided (68%) MUST trigger prune while Auto (75%) MUST NOT!
+    model.context_window = 100_000;
+
+    let build_sm = || {
+        let mut sm = SessionManager::in_memory(dir.path());
+        let _ = sm
+            .append_message(Message::User(UserMessage {
+                content: UserContent::Text("go".to_string()),
+                timestamp: now_ms(),
+            }))
+            .unwrap();
+        let _ = sm
+            .append_message(Message::Assistant(mehh_ai::faux_assistant_message("ok")))
+            .unwrap();
+        let mut call_ast = mehh_ai::faux_assistant_message("");
+        call_ast.content = vec![mehh_ai::AssistantContentBlock::ToolCall(mehh_ai::ToolCall {
+            id: "c_old".to_string(),
+            name: "bash".to_string(),
+            arguments: serde_json::json!({ "command": "echo" })
+                .as_object()
+                .unwrap()
+                .clone(),
+            arguments_error: None,
+            thought_signature: None,
+        })];
+        let _ = sm.append_message(Message::Assistant(call_ast)).unwrap();
+        let _ = sm
+            .append_message(Message::ToolResult(mehh_ai::ToolResultMessage {
+                tool_call_id: "c_old".to_string(),
+                tool_name: "bash".to_string(),
+                content: vec![mehh_ai::ToolResultContentBlock::Text(mehh_ai::TextContent {
+                    text: "z".repeat(16 * 1024),
+                    text_signature: None,
+                })],
+                details: None,
+                is_error: false,
+                timestamp: now_ms(),
+                duration_ms: None,
+                usage: None,
+            }))
+            .unwrap();
+        for idx in 0..4 {
+            let _ = sm
+                .append_message(Message::User(UserMessage {
+                    content: UserContent::Text(format!("p{idx}: {}", "w".repeat(66_000))),
+                    timestamp: now_ms(),
+                }))
+                .unwrap();
+        }
+        sm
+    };
+
+    let mut session_auto = AgentSession::new_with_trust(
+        dir.path().to_path_buf(),
+        model.clone(),
+        Arc::new(FauxProvider::new()),
+        build_sm(),
+        Settings {
+            harness_profile: Some(crate::settings::HarnessProfile::Auto),
+            ..Settings::default()
+        },
+        false,
+    );
+    assert!(
+        !session_auto.prune_oversized_old_tool_results_async().await.unwrap(),
+        "70% utilization must NOT trigger pruning under Auto (75%)"
+    );
+
+    let mut session_guided = AgentSession::new_with_trust(
+        dir.path().to_path_buf(),
+        model,
+        Arc::new(FauxProvider::new()),
+        build_sm(),
+        Settings {
+            harness_profile: Some(crate::settings::HarnessProfile::Guided),
+            ..Settings::default()
+        },
+        false,
+    );
+    assert!(
+        session_guided.prune_oversized_old_tool_results_async().await.unwrap(),
+        "70% utilization MUST trigger pruning under Guided (68%)"
+    );
+    assert!(session_guided.context_savings_snapshot().saved_bytes() > 0);
+}
+
+#[tokio::test]
+async fn memory_skill_sets_skills_dirty_reloads_on_finish_prompt_and_respects_skip_skills() {
+    use std::sync::atomic::Ordering;
+
+    let env_lock = crate::ENV_MUTEX.lock().await;
+    let dir = crate::TempTestDir::new("agent_session_skills_dirty");
+    let home = dir.path().join("home");
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&ws).unwrap();
+    let _home_guard = crate::HomeGuard::enter(&home, &env_lock);
+
+    let skill_dir = ws.join(".mehh").join("skills").join("fast-check");
+    std::fs::create_dir_all(&skill_dir).unwrap();
+    std::fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\nname: fast-check\ndescription: Run targeted cargo check\n---\n\ncargo check -p mehh-cli\n",
+    )
+    .unwrap();
+
+    // 1. Trusted session without skip_skills reloads skills + rebuilds system prompt on finish_prompt_async
+    let mut session = AgentSession::new_with_trust(
+        ws.clone(),
+        faux_model(),
+        Arc::new(FauxProvider::new()),
+        SessionManager::in_memory(ws.to_string_lossy().to_string()),
+        Settings::default(),
+        true,
+    );
+    std::fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\nname: fast-check\ndescription: Updated description from memory_skill\n---\n\ncargo check -p mehh-cli\n",
+    )
+    .unwrap();
+    session.skills_dirty.store(true, Ordering::Release);
+    session.finish_prompt_async(&[]).await.unwrap();
+    assert!(!session.skills_dirty.load(Ordering::Acquire));
+    assert!(
+        session
+            .system_prompt
+            .contains("Updated description from memory_skill"),
+        "system prompt must refresh after skills_dirty reload"
+    );
+
+    // on_session_switched clears skills_dirty
+    session.skills_dirty.store(true, Ordering::Release);
+    session.on_session_switched();
+    assert!(!session.skills_dirty.load(Ordering::Acquire));
+
+    // 2. Session with skip_skills = true keeps skills empty even if skills_dirty was set
+    let mut no_skills = AgentSession::new_with_options(
+        ws.clone(),
+        faux_model(),
+        Arc::new(FauxProvider::new()),
+        SessionManager::in_memory(ws.to_string_lossy().to_string()),
+        Settings::default(),
+        true,
+        SessionInitOptions {
+            skip_skills: true,
+            ..Default::default()
+        },
+    );
+    no_skills.skills_dirty.store(true, Ordering::Release);
+    no_skills.finish_prompt_async(&[]).await.unwrap();
+    assert!(no_skills.skills.is_empty());
 }

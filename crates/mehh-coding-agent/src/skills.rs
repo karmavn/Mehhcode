@@ -93,7 +93,7 @@ pub(crate) fn read_bounded_utf8_file(path: &Path, max_bytes: usize) -> Option<St
 
 /// Returns true for symlinks and other reparse points (e.g. Windows junctions).
 /// Following them would let a link cycle recurse forever, so they are skipped.
-fn is_link_entry(path: &Path) -> bool {
+pub(crate) fn is_link_entry(path: &Path) -> bool {
     let Ok(meta) = std::fs::symlink_metadata(path) else {
         // Fail closed: never follow an entry we cannot inspect.
         return true;

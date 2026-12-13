@@ -12,9 +12,10 @@ use protocol::{
 
 use anyhow::Result;
 use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite};
+use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
 use mehh_agent::AgentEvent;
@@ -28,6 +29,31 @@ struct SlotResetGuard(Arc<StdMutex<Option<CancellationToken>>>);
 impl Drop for SlotResetGuard {
     fn drop(&mut self) {
         *mehh_ai::lock_recover(&self.0) = None;
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct RpcEventQueue {
+    pub(crate) events: VecDeque<AgentEvent>,
+    pub(crate) closed: bool,
+}
+
+impl RpcEventQueue {
+    pub(crate) fn push_bounded(&mut self, ev: AgentEvent) {
+        if self.events.len() >= MAX_QUEUED_OUTBOUND_EVENTS {
+            if let Some(idx) = self
+                .events
+                .iter()
+                .position(|e| matches!(e, AgentEvent::MessageUpdate { .. }))
+            {
+                self.events.remove(idx);
+                self.events.push_back(ev);
+            } else if !matches!(ev, AgentEvent::MessageUpdate { .. }) {
+                self.events.push_back(ev);
+            }
+        } else {
+            self.events.push_back(ev);
+        }
     }
 }
 
@@ -198,20 +224,44 @@ where
                         .await?;
                     continue;
                 }
-                let (event_tx, mut event_rx) =
-                    tokio::sync::mpsc::channel::<AgentEvent>(MAX_QUEUED_OUTBOUND_EVENTS);
+                let queue_state = Arc::new((StdMutex::new(RpcEventQueue::default()), Notify::new()));
                 let out_clone = output.clone();
+                let queue_drain = Arc::clone(&queue_state);
 
                 let drain_handle = tokio::spawn(async move {
-                    while let Some(ev) = event_rx.recv().await {
-                        if out_clone.send_event(&ev).await.is_err() {
-                            break;
+                    loop {
+                        let notified = queue_drain.1.notified();
+                        tokio::pin!(notified);
+                        notified.as_mut().enable();
+                        let state = {
+                            let mut q = mehh_ai::lock_recover(&queue_drain.0);
+                            if let Some(ev) = q.events.pop_front() {
+                                Some(Some(ev))
+                            } else if q.closed {
+                                Some(None)
+                            } else {
+                                None
+                            }
+                        };
+                        match state {
+                            Some(Some(ev)) => {
+                                if out_clone.send_event(&ev).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Some(None) => break,
+                            None => notified.await,
                         }
                     }
                 });
 
+                let queue_push = Arc::clone(&queue_state);
                 let on_event: Arc<dyn Fn(AgentEvent) + Send + Sync> = Arc::new(move |ev| {
-                    let _ = event_tx.try_send(ev);
+                    {
+                        let mut q = mehh_ai::lock_recover(&queue_push.0);
+                        q.push_bounded(ev);
+                    }
+                    queue_push.1.notify_one();
                 });
 
                 let cancel_slot = session.active_cancel_slot();
@@ -237,7 +287,12 @@ where
                 )
                 .await?;
 
-                // Allow event drain task to finish processing buffered events
+                // Signal EOF before awaiting drain task so it exits cleanly after flushing buffered events.
+                {
+                    let mut q = mehh_ai::lock_recover(&queue_state.0);
+                    q.closed = true;
+                }
+                queue_state.1.notify_one();
                 let _ = drain_handle.await;
 
                 for warning in session.take_warnings() {
@@ -346,6 +401,8 @@ where
                     None
                 };
 
+                let prev_provider = session.model.provider.clone();
+                let prev_model_id = session.model.id.clone();
                 let provider_changed =
                     !session.model.provider.eq_ignore_ascii_case(&model.provider);
                 let prov = AgentSession::default_provider_for_model(&model);
@@ -356,16 +413,19 @@ where
                     }
                 }
                 session.sync_thinking_for_model(true);
+                session.record_model_change(&prev_provider, &prev_model_id);
                 output
                     .send_success(id, "set_model", Some(serde_json::to_value(&model)?))
                     .await?;
             }
             "set_thinking_level" => {
+                let prev_level = session.effective_thinking_level();
                 let level_raw = val.get("level").filter(|v| !v.is_null());
                 if let Some(lvl_json) = level_raw {
                     match serde_json::from_value::<ThinkingLevel>(lvl_json.clone()) {
                         Ok(lvl) => {
                             session.set_thinking_level(Some(lvl));
+                            session.record_thinking_level_change(prev_level);
                             output.send_success(id, "set_thinking_level", None).await?;
                         }
                         Err(_) => {
@@ -376,6 +436,7 @@ where
                     }
                 } else {
                     session.set_thinking_level(None);
+                    session.record_thinking_level_change(prev_level);
                     output.send_success(id, "set_thinking_level", None).await?;
                 }
             }
@@ -476,6 +537,15 @@ where
                 )
                 .await?;
 
+                for warning in session.take_warnings() {
+                    output
+                        .send_raw(&serde_json::json!({
+                            "type": "warning",
+                            "message": warning,
+                        }))
+                        .await?;
+                }
+
                 match compact_res {
                     Ok(summary) => {
                         if compact_aborted {
@@ -518,13 +588,13 @@ where
                     Ok(Some(m)) => {
                         if let Err(e) = session.ensure_api_key(None).await {
                             session.set_model(prev_model, prev_provider);
-                            mehh_ai::lock_recover(&session.lead_worker)
-                                .set_worker_api_key(prev_worker_api_key);
                             if prev_has_explicit_api_key {
                                 session.set_explicit_api_key(prev_api_key);
                             } else {
                                 session.set_api_key(prev_api_key);
                             }
+                            mehh_ai::lock_recover(&session.lead_worker)
+                                .set_worker_api_key(prev_worker_api_key);
                             session.thinking_level = prev_thinking_level;
                             session.thinking_explicitly_off = prev_thinking_explicitly_off;
                             output
@@ -535,6 +605,7 @@ where
                                 )
                                 .await?;
                         } else {
+                            session.record_model_change(&prev_model.provider, &prev_model.id);
                             output
                                 .send_success(id, "cycle_model", Some(serde_json::to_value(&m)?))
                                 .await?;
@@ -741,7 +812,18 @@ where
                 match session_path {
                     Some(p) => {
                         let path = PathBuf::from(p);
-                        match SessionManager::open_existing_file(&path, &session.cwd) {
+                        let active_dir = session
+                            .session()
+                            .file_path()
+                            .and_then(Path::parent)
+                            .map(Path::to_path_buf);
+                        match SessionManager::open_session_checked(
+                            &path,
+                            &session.cwd,
+                            active_dir.as_deref(),
+                            &session.path_policy(),
+                            session.trusted,
+                        ) {
                             Ok(opened) => {
                                 let sid = opened.session_id().to_string();
                                 session.session = opened;

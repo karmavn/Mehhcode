@@ -20,8 +20,11 @@ pub struct LeadWorkerManager {
     pub lead_rescue_remaining: usize,
     /// How many times the Worker has escalated in this prompt.
     pub escalation_count: u8,
-    /// Set once escalations exceed two: stay on Lead for the rest of the prompt.
+    /// Set once escalations exceed two (or on first escalation when `sticky` is true):
+    /// stay on Lead for the rest of the prompt.
     pub locked_to_lead: bool,
+    /// When true, transitions Lead -> Worker once per prompt and locks to Lead on escalation.
+    pub sticky: bool,
     /// Consecutive failed tool executions on the current Worker turn.
     pub consecutive_tool_errors: u8,
     /// Lead turns granted per rescue window.
@@ -48,6 +51,7 @@ impl LeadWorkerManager {
             lead_rescue_remaining: 0,
             escalation_count: 0,
             locked_to_lead: false,
+            sticky: false,
             consecutive_tool_errors: 0,
             rescue_turns: DEFAULT_LEAD_RESCUE_TURNS,
             lead_provider,
@@ -159,8 +163,9 @@ impl LeadWorkerManager {
                 || self.consecutive_tool_errors >= 2)
         {
             self.escalation_count = self.escalation_count.saturating_add(1);
-            if self.escalation_count > 2 {
+            if self.sticky || self.escalation_count > 2 {
                 self.locked_to_lead = true;
+                self.lead_rescue_remaining = 0;
             } else {
                 self.lead_rescue_remaining = self.rescue_turns;
             }
@@ -292,5 +297,34 @@ mod tests {
 
         assert_eq!(mgr.context_window_for("shared-id", "openai"), 16_000);
         assert_eq!(mgr.context_window_for("shared-id", "anthropic"), 200_000);
+    }
+
+    #[test]
+    fn sticky_mode_switches_once_and_locks_to_lead_on_escalation_until_reset() {
+        let mut mgr = LeadWorkerManager::new_for_test("lead-1", "worker-1", 1);
+        mgr.sticky = true;
+
+        // Turn 0 runs on Lead.
+        assert!(!mgr.should_use_worker());
+        mgr.record_turn_outcome(StopReason::ToolUse, false);
+
+        // Turn 1 transitions Lead -> Worker.
+        assert!(mgr.should_use_worker());
+
+        // Worker failure triggers escalation -> immediately locks to Lead for remainder of prompt.
+        mgr.record_turn_outcome(StopReason::Error, false);
+        assert!(mgr.locked_to_lead);
+        assert!(!mgr.should_use_worker());
+
+        // Subsequent turns stay on Lead (no bounce back to Worker).
+        mgr.record_turn_outcome(StopReason::ToolUse, false);
+        assert!(!mgr.should_use_worker());
+
+        // Resetting for a new prompt clears locked_to_lead.
+        mgr.reset_for_new_prompt();
+        assert!(!mgr.locked_to_lead);
+        assert!(!mgr.should_use_worker());
+        mgr.record_turn_outcome(StopReason::ToolUse, false);
+        assert!(mgr.should_use_worker());
     }
 }

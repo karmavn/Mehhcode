@@ -206,6 +206,7 @@ impl AgentTool for WriteTool {
                 }
                 return Err(err);
             }
+            crate::core::index::invalidate_workspace_index_for_path(&inspected_target);
 
             let existing_permissions = existing_info.map(|(_, p)| p);
             if let Some(store) = undo_store.as_ref() {

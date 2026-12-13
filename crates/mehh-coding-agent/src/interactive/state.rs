@@ -316,9 +316,163 @@ impl crate::tool_inspection::ApprovalHandler for InteractiveApprovalBroker {
     }
 }
 
+/// Encapsulated transcript log keeping item revisions synchronized on every mutation.
+#[derive(Debug, Clone)]
+pub struct TranscriptLog {
+    items: Vec<TranscriptItem>,
+    revisions: Vec<u64>,
+    next_revision: u64,
+}
+
+impl Default for TranscriptLog {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl std::ops::Deref for TranscriptLog {
+    type Target = [TranscriptItem];
+
+    fn deref(&self) -> &Self::Target {
+        &self.items
+    }
+}
+
+impl std::ops::Index<usize> for TranscriptLog {
+    type Output = TranscriptItem;
+
+    fn index(&self, index: usize) -> &Self::Output {
+        &self.items[index]
+    }
+}
+
+impl<'a> IntoIterator for &'a TranscriptLog {
+    type Item = &'a TranscriptItem;
+    type IntoIter = std::slice::Iter<'a, TranscriptItem>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.items.iter()
+    }
+}
+
+impl TranscriptLog {
+    pub fn new() -> Self {
+        Self {
+            items: Vec::new(),
+            revisions: Vec::new(),
+            next_revision: 1,
+        }
+    }
+
+    pub fn revisions(&self) -> &[u64] {
+        &self.revisions
+    }
+
+    pub fn revision_of(&self, idx: usize) -> Option<u64> {
+        self.revisions.get(idx).copied()
+    }
+
+    fn alloc_revision(&mut self) -> u64 {
+        let rev = self.next_revision;
+        self.next_revision = self.next_revision.wrapping_add(1).max(1);
+        rev
+    }
+
+    fn sync_revisions_len(&mut self) {
+        if self.revisions.len() > self.items.len() {
+            self.revisions.truncate(self.items.len());
+        }
+        while self.revisions.len() < self.items.len() {
+            let rev = self.alloc_revision();
+            self.revisions.push(rev);
+        }
+    }
+
+    pub(crate) fn push(&mut self, item: TranscriptItem) -> usize {
+        self.items.push(item);
+        self.sync_revisions_len();
+        self.items.len().saturating_sub(1)
+    }
+
+    pub(crate) fn pop(&mut self) -> Option<TranscriptItem> {
+        let popped = self.items.pop()?;
+        if self.revisions.len() > self.items.len() {
+            self.revisions.truncate(self.items.len());
+        }
+        Some(popped)
+    }
+
+    pub(crate) fn truncate(&mut self, len: usize) {
+        self.items.truncate(len);
+        if self.revisions.len() > len {
+            self.revisions.truncate(len);
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.items.clear();
+        self.revisions.clear();
+    }
+
+    pub(crate) fn replace(&mut self, items: Vec<TranscriptItem>) {
+        self.items = items;
+        self.revisions.clear();
+        self.sync_revisions_len();
+    }
+
+    pub(crate) fn drain_prefix(&mut self, count: usize) {
+        let clamped = count.min(self.items.len());
+        self.items.drain(..clamped);
+        if self.revisions.len() >= clamped {
+            self.revisions.drain(..clamped);
+            if self.revisions.len() != self.items.len() {
+                self.sync_revisions_len();
+            }
+        } else {
+            self.revisions.clear();
+            self.sync_revisions_len();
+        }
+    }
+
+    pub(crate) fn pop_last_matching<F>(&mut self, mut pred: F) -> Option<(usize, TranscriptItem)>
+    where
+        F: FnMut(&TranscriptItem) -> bool,
+    {
+        let idx = self.items.iter().rposition(&mut pred)?;
+        let item = self.items.remove(idx);
+        if idx < self.revisions.len() {
+            self.revisions.remove(idx);
+        }
+        self.sync_revisions_len();
+        Some((idx, item))
+    }
+
+    pub(crate) fn bump_revision(&mut self, idx: usize) -> Option<u64> {
+        if idx >= self.items.len() {
+            return None;
+        }
+        self.sync_revisions_len();
+        let rev = self.alloc_revision();
+        self.revisions[idx] = rev;
+        Some(rev)
+    }
+
+    pub(crate) fn get_mut(&mut self, idx: usize) -> Option<&mut TranscriptItem> {
+        if idx >= self.items.len() {
+            return None;
+        }
+        let _ = self.bump_revision(idx);
+        self.items.get_mut(idx)
+    }
+
+    pub(crate) fn get_mut_raw(&mut self, idx: usize) -> Option<&mut TranscriptItem> {
+        self.items.get_mut(idx)
+    }
+}
+
 /// State managed by the interactive mode session.
 pub struct InteractiveState {
-    pub items: Vec<TranscriptItem>,
+    pub items: TranscriptLog,
     pub status: Option<String>,
     pub is_busy: bool,
     pub loader: Loader,
@@ -439,8 +593,10 @@ pub struct InteractiveState {
         Option<(u64, Result<crate::mcp_manager::McpManager, String>)>,
     pub(in crate::interactive) cached_custom_provider_ids: Option<Vec<String>>,
     pub(in crate::interactive) cached_available_themes: Option<Vec<String>>,
-    pub(crate) item_revisions: Vec<u64>,
-    pub(in crate::interactive) next_item_revision: u64,
+    pub(in crate::interactive) cached_model_items:
+        Option<(std::time::Instant, Vec<mehh_tui::SelectItem>)>,
+    pub(in crate::interactive) cached_resume_items:
+        Option<(std::time::Instant, PathBuf, Vec<mehh_tui::SelectItem>)>,
     pub(in crate::interactive) streaming_append_only: Option<(usize, u64)>,
     pub(super) cached_compact_cwd: Mutex<Option<(PathBuf, usize, String)>>,
 }
@@ -495,7 +651,7 @@ impl InteractiveState {
 
     pub fn new(mcp_summaries: Vec<McpConnectionSummary>, settings: &Settings) -> Self {
         Self {
-            items: Vec::new(),
+            items: TranscriptLog::new(),
             status: None,
             is_busy: false,
             loader: Loader::new("Thinking..."),
@@ -569,67 +725,75 @@ impl InteractiveState {
             pending_startup_mcp: None,
             cached_custom_provider_ids: None,
             cached_available_themes: None,
-            item_revisions: Vec::new(),
-            next_item_revision: 1,
+            cached_model_items: None,
+            cached_resume_items: None,
             streaming_append_only: None,
             cached_compact_cwd: Mutex::new(None),
         }
     }
 
-    fn alloc_item_revision(&mut self) -> u64 {
-        let rev = self.next_item_revision;
-        self.next_item_revision = self.next_item_revision.wrapping_add(1).max(1);
-        rev
+    pub fn push_item(&mut self, item: TranscriptItem) {
+        let _ = self.items.push(item);
     }
 
-    fn sync_item_revisions_len(&mut self) {
-        if self.item_revisions.len() > self.items.len() {
-            self.item_revisions.truncate(self.items.len());
-        }
-        while self.item_revisions.len() < self.items.len() {
-            let rev = self.alloc_item_revision();
-            self.item_revisions.push(rev);
-        }
-    }
-
-    pub(crate) fn push_item(&mut self, item: TranscriptItem) -> usize {
-        self.items.push(item);
-        self.sync_item_revisions_len();
-        self.items.len().saturating_sub(1)
-    }
-
-    pub(crate) fn pop_item(&mut self) -> Option<TranscriptItem> {
+    pub fn pop_item(&mut self) -> Option<TranscriptItem> {
         let popped = self.items.pop()?;
         self.streaming_append_only = None;
-        if self.item_revisions.len() > self.items.len() {
-            self.item_revisions.truncate(self.items.len());
-        }
         mehh_ai::lock_recover(&self.transcript_cache).truncate(self.items.len());
         Some(popped)
     }
 
-    pub(crate) fn truncate_items(&mut self, len: usize) {
+    pub fn truncate_items(&mut self, len: usize) {
         self.items.truncate(len);
         self.streaming_append_only = None;
-        if self.item_revisions.len() > len {
-            self.item_revisions.truncate(len);
-        }
         mehh_ai::lock_recover(&self.transcript_cache).truncate(len);
     }
 
-    pub(crate) fn clear_items(&mut self) {
+    pub fn clear_items(&mut self) {
         self.items.clear();
-        self.item_revisions.clear();
         self.streaming_append_only = None;
         mehh_ai::lock_recover(&self.transcript_cache).clear();
     }
 
-    pub(crate) fn replace_items(&mut self, items: Vec<TranscriptItem>) {
-        self.items = items;
-        self.item_revisions.clear();
+    pub fn replace_items(&mut self, items: Vec<TranscriptItem>) {
+        self.items.replace(items);
         self.streaming_append_only = None;
-        self.sync_item_revisions_len();
         mehh_ai::lock_recover(&self.transcript_cache).clear();
+    }
+
+    pub(crate) fn item_mut(&mut self, idx: usize) -> Option<&mut TranscriptItem> {
+        if idx >= self.items.len() {
+            return None;
+        }
+        self.streaming_append_only = None;
+        if let Some(Some(entry)) = mehh_ai::lock_recover(&self.transcript_cache).get_mut(idx) {
+            entry.streaming_md = None;
+        }
+        self.items.get_mut(idx)
+    }
+
+    pub(crate) fn mutate_item_text_append<F>(&mut self, idx: usize, f: F)
+    where
+        F: FnOnce(&mut TranscriptItem) -> bool,
+    {
+        let Some(item) = self.items.get_mut_raw(idx) else {
+            return;
+        };
+        if f(item) {
+            if let Some(rev) = self.items.bump_revision(idx) {
+                self.streaming_append_only = Some((idx, rev));
+            }
+        }
+    }
+
+    pub(crate) fn pop_last_matching_item<F>(&mut self, pred: F) -> Option<TranscriptItem>
+    where
+        F: FnMut(&TranscriptItem) -> bool,
+    {
+        let (removed_idx, item) = self.items.pop_last_matching(pred)?;
+        self.streaming_append_only = None;
+        mehh_ai::lock_recover(&self.transcript_cache).truncate(removed_idx);
+        Some(item)
     }
 
     pub(crate) fn bump_item_revision(&mut self, idx: usize) {
@@ -640,20 +804,7 @@ impl InteractiveState {
         if let Some(Some(entry)) = mehh_ai::lock_recover(&self.transcript_cache).get_mut(idx) {
             entry.streaming_md = None;
         }
-        self.sync_item_revisions_len();
-        self.item_revisions[idx] = self.alloc_item_revision();
-    }
-
-    /// Bumps revision for strict `TextDelta` append-only updates while keeping
-    /// `streaming_md` intact and recording `(idx, rev)` provenance.
-    pub(crate) fn bump_item_revision_text_append(&mut self, idx: usize) {
-        if idx >= self.items.len() {
-            return;
-        }
-        self.sync_item_revisions_len();
-        let rev = self.alloc_item_revision();
-        self.item_revisions[idx] = rev;
-        self.streaming_append_only = Some((idx, rev));
+        let _ = self.items.bump_revision(idx);
     }
 
     pub(crate) fn bound_items_after_compaction(&mut self) {
@@ -662,16 +813,7 @@ impl InteractiveState {
         }
         self.streaming_append_only = None;
         let excess = self.items.len() - MAX_POST_COMPACTION_ITEMS;
-        self.items.drain(..excess);
-        if self.item_revisions.len() >= excess {
-            self.item_revisions.drain(..excess);
-            if self.item_revisions.len() != self.items.len() {
-                self.sync_item_revisions_len();
-            }
-        } else {
-            self.item_revisions.clear();
-            self.sync_item_revisions_len();
-        }
+        self.items.drain_prefix(excess);
         let mut cache = mehh_ai::lock_recover(&self.transcript_cache);
         if cache.len() >= excess {
             cache.drain(..excess);
@@ -824,10 +966,17 @@ impl InteractiveState {
         self.last_turn_error = None;
         self.pending_startup_prompt = None;
         self.approval_first_rendered_at = None;
-        self.item_revisions.clear();
         self.streaming_append_only = None;
         mehh_ai::lock_recover(&self.transcript_cache).clear();
+        self.invalidate_autocomplete_caches();
         self.invalidate_context_tokens();
+    }
+
+    pub(in crate::interactive) fn invalidate_autocomplete_caches(&mut self) {
+        self.cached_model_items = None;
+        self.cached_resume_items = None;
+        self.cached_custom_provider_ids = None;
+        self.cached_available_themes = None;
     }
 
     /// Aborts any in-flight discovery batch and advances `discovery_batch_id` so late results are dropped.

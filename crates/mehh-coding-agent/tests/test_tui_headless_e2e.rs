@@ -375,12 +375,10 @@ async fn tui_handles_resize_with_unicode_and_code_blocks() {
     let mut renderer = TuiRenderer::new();
     let mut term = MockTerminal::new(120, 40);
 
-    state.items.push(mehh_coding_agent::TranscriptItem::User(
+    state.push_item(mehh_coding_agent::TranscriptItem::User(
         "Kiểm tra xuống dòng với tiếng Việt có dấu và ký tự rộng: 你好世界 🦀".to_string(),
     ));
-    state
-        .items
-        .push(mehh_coding_agent::TranscriptItem::Assistant {
+    state.push_item(mehh_coding_agent::TranscriptItem::Assistant {
             thinking: "Phân tích bố cục...".to_string(),
             text: "Đoạn mã mẫu:\n```rust\nfn very_long_function_name_for_wrapping_check(param_one: usize, param_two: &str) -> usize { param_one + param_two.len() }\n```".to_string(),
         });

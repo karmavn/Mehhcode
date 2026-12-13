@@ -13,7 +13,7 @@ pub(crate) use compaction::provider_allows_missing_api_key;
 use anyhow::Result;
 use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use tokio_util::sync::CancellationToken;
 
@@ -185,6 +185,39 @@ pub struct SessionInitOptions {
     pub defer_system_prompt: bool,
 }
 
+/// Optional lightweight auxiliary target (`auxiliary_model`) for summarization.
+#[derive(Clone)]
+pub(crate) struct AuxiliaryTarget {
+    pub model: Model,
+    pub provider: Arc<dyn LlmProvider>,
+    pub api_key: Option<String>,
+}
+
+/// Cumulative byte/token savings from semantic shell compression, intent web_fetch,
+/// hybrid `context_prune`, and epoch observation masking for the active session.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ContextSavingsStats {
+    pub raw_bytes_produced: u64,
+    pub bytes_sent_to_context: u64,
+}
+
+impl ContextSavingsStats {
+    pub fn record(&mut self, raw_bytes: usize, sent_bytes: usize) {
+        self.raw_bytes_produced = self.raw_bytes_produced.saturating_add(raw_bytes as u64);
+        self.bytes_sent_to_context = self.bytes_sent_to_context.saturating_add(sent_bytes as u64);
+    }
+
+    pub fn reset(&mut self) {
+        self.raw_bytes_produced = 0;
+        self.bytes_sent_to_context = 0;
+    }
+
+    pub fn saved_bytes(&self) -> u64 {
+        self.raw_bytes_produced
+            .saturating_sub(self.bytes_sent_to_context)
+    }
+}
+
 /// High-level agent session that pairs conversation history, model configuration,
 /// system prompt assembly, tools, skills, and prompt templates.
 pub struct AgentSession {
@@ -229,8 +262,12 @@ pub struct AgentSession {
     /// Tracks whether this session was initialized with default tools (including web tools).
     initial_web_tools_eligible: bool,
     pub todo_state: Arc<tokio::sync::RwLock<crate::todo::TodoState>>,
+    pub context_prune_state: Arc<Mutex<crate::context_prune::ContextPruneState>>,
+    pub(super) context_savings: Arc<Mutex<ContextSavingsStats>>,
     pub(super) moim_file_cache: Arc<Mutex<crate::todo::MoimFileCache>>,
+    pub skills_dirty: Arc<AtomicBool>,
     pub lead_worker: Arc<Mutex<crate::lead_worker::LeadWorkerManager>>,
+    auxiliary_target: Option<AuxiliaryTarget>,
     pub subagent_control: Arc<SubagentControl>,
     /// Custom child toolset set by CLI (`--tools subagent`); preserved across
     /// `refresh_subagent_tool` (e.g. `set_tools`, `sync_mcp_tools`, `reload`).
@@ -246,6 +283,8 @@ pub struct AgentSession {
     pub undo_store: Arc<mehh_tools::EditUndoStore>,
     /// Shared runtime sandbox policy/network configuration across tools, MCP, and subagents.
     pub sandbox_config: mehh_tools::SharedSandboxConfig,
+    /// Session-scoped allowlist proxy pool reused across shell executions.
+    proxy_pool: Arc<mehh_sandbox::ProxyPool>,
     /// Append-only JSONL security audit log for tool executions, blocks, violations, and redactions.
     pub audit_log: Arc<crate::audit::SecurityAuditLog>,
     /// Extra domain allowlist entries granted interactively during the current session (trusted only).
@@ -273,7 +312,7 @@ pub struct AgentSession {
     /// UTC date (`YYYY-MM-DD`) pinned at session creation/switch for prompt cache stability.
     session_date: String,
     /// Non-fatal warnings recorded during the most recent prompt turn (e.g. proactive compaction failure).
-    pending_warnings: Vec<String>,
+    pub(crate) pending_warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -523,6 +562,7 @@ impl AgentSession {
             ),
         );
 
+        let mut startup_registry: Option<crate::models_config::ModelRegistry> = None;
         let (worker_model, worker_provider, worker_api_key) = match options.worker_model_resolved {
             Some(Some((m, key))) => {
                 let p = Self::default_provider_for_model(&m);
@@ -536,12 +576,16 @@ impl AgentSession {
                             None, None,
                         )
                     {
-                        if let Some((m, key)) = Self::resolve_worker_model_from_registry(wm, &reg) {
+                        let res = if let Some((m, key)) =
+                            Self::resolve_worker_model_from_registry(wm, &reg)
+                        {
                             let p = Self::default_provider_for_model(&m);
                             (Some(m), Some(p), key)
                         } else {
                             (None, None, None)
-                        }
+                        };
+                        startup_registry = Some(reg);
+                        res
                     } else {
                         (None, None, None)
                     }
@@ -551,6 +595,36 @@ impl AgentSession {
             }
         };
 
+        let auxiliary_target = if let Some(ref aux_spec) = settings.auxiliary_model {
+            let reg = match startup_registry {
+                Some(ref r) => Some(r),
+                None => {
+                    if let Ok((r, _)) =
+                        crate::models_config::ModelRegistry::load_with_discovered_or_default(
+                            None, None,
+                        )
+                    {
+                        startup_registry = Some(r);
+                    }
+                    startup_registry.as_ref()
+                }
+            };
+            reg.and_then(|r| {
+                Self::resolve_auxiliary_from_registry(
+                    aux_spec,
+                    r,
+                    &model.provider,
+                    &None,
+                    false,
+                    None,
+                )
+                .ok()
+                .flatten()
+            })
+        } else {
+            None
+        };
+
         let mut lw_mgr = crate::lead_worker::LeadWorkerManager::new(
             model.clone(),
             provider.clone(),
@@ -558,12 +632,17 @@ impl AgentSession {
             worker_provider,
             settings.lead_turns.unwrap_or(1),
         );
+        lw_mgr.sticky = settings.sticky_lead_worker.unwrap_or(true);
         lw_mgr.set_worker_api_key(worker_api_key);
         let lead_worker = Arc::new(Mutex::new(lw_mgr));
 
         let subagent_control = Arc::new(SubagentControl::new(DEFAULT_MAX_CONCURRENT_SUBAGENTS));
         let todo_state = Arc::new(tokio::sync::RwLock::new(crate::todo::TodoState::default()));
+        let context_prune_state =
+            Arc::new(Mutex::new(crate::context_prune::ContextPruneState::default()));
+        let context_savings = Arc::new(Mutex::new(ContextSavingsStats::default()));
         let moim_file_cache = Arc::new(Mutex::new(crate::todo::MoimFileCache::new()));
+        let skills_dirty = Arc::new(AtomicBool::new(false));
         let undo_store = Arc::new(mehh_tools::EditUndoStore::new());
         inspection_manager.set_undo_store(undo_store.clone());
         let approval_handler_slot = Arc::new(RwLock::new(None));
@@ -586,6 +665,7 @@ impl AgentSession {
             session.session_id().to_string(),
             initial_sb.audit_log,
         ));
+        let proxy_pool = Arc::new(mehh_sandbox::ProxyPool::new());
 
         let mut agent = Self {
             cwd,
@@ -625,14 +705,19 @@ impl AgentSession {
             subagent_api_key_cache,
             initial_web_tools_eligible: !options.skip_default_tools,
             todo_state,
+            context_prune_state,
+            context_savings,
             moim_file_cache,
+            skills_dirty,
             lead_worker,
+            auxiliary_target,
             subagent_control,
             subagent_child_tools: None,
             tool_reload_filter: None,
             subagent_reload_filter: None,
             undo_store,
             sandbox_config,
+            proxy_pool,
             audit_log,
             session_allowed_domains: Vec::new(),
             session_denied_domains: Vec::new(),
@@ -665,6 +750,11 @@ impl AgentSession {
                 base_tools.push(subagent);
             }
             base_tools.push(Arc::new(crate::todo::TodoTool::new(agent.todo_state.clone())));
+            base_tools.push(Arc::new(crate::context_prune::ContextPruneTool::new(
+                agent.context_prune_state.clone(),
+            )));
+            base_tools.push(agent.build_session_search_tool());
+            base_tools.push(agent.build_memory_skill_tool());
             agent.tools = base_tools;
         }
         agent.rebuild_system_prompt_if_ready();
@@ -717,7 +807,13 @@ impl AgentSession {
             sandbox_config: self.sandbox_config.clone(),
             sandbox_explicit_network_off: self.sandbox_explicit_network_off.clone(),
             path_policy: self.path_policy(),
+            proxy_pool: self.proxy_pool.clone(),
         }
+    }
+
+    /// Returns the session-scoped sandbox allowlist proxy pool.
+    pub fn proxy_pool(&self) -> Arc<mehh_sandbox::ProxyPool> {
+        self.proxy_pool.clone()
     }
 
     /// Returns the shared flag indicating whether effective `NetworkMode::Off` is explicit.
@@ -1268,6 +1364,27 @@ impl AgentSession {
         std::mem::take(&mut self.pending_warnings)
     }
 
+    pub fn context_savings_snapshot(&self) -> ContextSavingsStats {
+        *mehh_ai::lock_recover(&self.context_savings)
+    }
+
+    pub fn auto_verify_runtime(&self) -> crate::post_edit_check::AutoVerifyRuntime {
+        crate::post_edit_check::AutoVerifyRuntime {
+            trusted: self.trusted,
+            no_approve: self.cli_session_overrides.no_approve,
+            harness_profile: self.settings.harness_profile.unwrap_or_default(),
+            auto_verify: self.settings.auto_verify,
+        }
+    }
+
+    pub fn record_context_savings(&self, raw_bytes: usize, sent_bytes: usize) {
+        mehh_ai::lock_recover(&self.context_savings).record(raw_bytes, sent_bytes);
+    }
+
+    pub fn clear_pending_context_prunes(&self) {
+        mehh_ai::lock_recover(&self.context_prune_state).clear_pending_queues();
+    }
+
     /// Resets session-only domain grants/denials, clears activated dynamic tools and
     /// codemode KV storage, and rotates the audit log onto the active session ID.
     pub fn on_session_switched(&mut self) {
@@ -1277,6 +1394,9 @@ impl AgentSession {
         self.session_denied_domains.clear();
         self.network_auto_promoted_by_session = false;
         mehh_ai::lock_recover(&self.lead_worker).reset_for_new_prompt();
+        mehh_ai::lock_recover(&self.context_prune_state).clear_all();
+        mehh_ai::lock_recover(&self.context_savings).reset();
+        self.skills_dirty.store(false, Ordering::Release);
         self.inspection_manager.clear_session_rules();
         mehh_ai::write_recover(&self.dynamic_tools).clear();
         if let Some(ref codemode) = self.codemode_tool {
@@ -1302,6 +1422,34 @@ impl AgentSession {
     /// Returns the session's shared transactional edit undo store.
     pub fn undo_store(&self) -> Arc<mehh_tools::EditUndoStore> {
         self.undo_store.clone()
+    }
+
+    pub(crate) fn moim_file_cache(&self) -> Arc<Mutex<crate::todo::MoimFileCache>> {
+        Arc::clone(&self.moim_file_cache)
+    }
+
+    pub fn build_session_search_tool(&self) -> Arc<dyn AgentTool> {
+        Arc::new(crate::session_search::SessionSearchTool::new(self.cwd.clone()))
+    }
+
+    pub fn build_memory_skill_tool(&self) -> Arc<dyn AgentTool> {
+        Arc::new(crate::memory_skill::MemorySkillTool::new(
+            self.cwd.clone(),
+            self.trusted,
+            self.sandbox_config.clone(),
+            self.moim_file_cache.clone(),
+            self.skills_dirty.clone(),
+        ))
+    }
+
+    #[cfg(test)]
+    pub(super) fn reload_skills_after_write(&mut self) {
+        self.skills = if self.cli_session_overrides.skip_skills {
+            Vec::new()
+        } else {
+            crate::skills::load_skills_with_trust(&self.cwd, self.trusted)
+        };
+        self.rebuild_system_prompt();
     }
 
     /// Reverts the last recorded edit transaction using the session's shared undo store.
@@ -1517,7 +1665,102 @@ impl AgentSession {
     pub fn set_config_paths(&mut self, auth_file: Option<PathBuf>, models_file: Option<PathBuf>) {
         self.auth_file = auth_file;
         self.models_file = models_file;
+        self.refresh_auxiliary_target();
         self.refresh_subagent_tool();
+    }
+
+    pub(crate) fn auxiliary_target(&self) -> Option<&AuxiliaryTarget> {
+        self.auxiliary_target.as_ref()
+    }
+
+    /// Updates `settings.auxiliary_model` and re-resolves the summarization auxiliary target.
+    pub fn set_auxiliary_model_setting(&mut self, value: Option<String>) {
+        self.settings.auxiliary_model = value.and_then(|v| {
+            let trimmed = v.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        });
+        self.refresh_auxiliary_target();
+    }
+
+    fn resolve_target_api_key_from_registry(
+        target_model: &Model,
+        reg: &crate::models_config::ModelRegistry,
+        lead_provider: &str,
+        lead_api_key: &Option<String>,
+        has_explicit_api_key: bool,
+        auth_file: Option<&std::path::Path>,
+    ) -> Result<Option<String>> {
+        if target_model.provider == "faux" || target_model.api == "faux" {
+            Ok(None)
+        } else if has_explicit_api_key && target_model.provider.eq_ignore_ascii_case(lead_provider)
+        {
+            Ok(lead_api_key.clone())
+        } else {
+            Ok(crate::auth::try_resolve_api_key(
+                &target_model.provider,
+                None,
+                auth_file,
+            )?
+            .or_else(|| reg.provider_api_key(&target_model.provider).map(str::to_string))
+            .or_else(|| {
+                if target_model.provider.eq_ignore_ascii_case(lead_provider) {
+                    lead_api_key.clone()
+                } else {
+                    None
+                }
+            }))
+        }
+    }
+
+    fn resolve_auxiliary_from_registry(
+        spec: &str,
+        reg: &crate::models_config::ModelRegistry,
+        lead_provider: &str,
+        lead_api_key: &Option<String>,
+        has_explicit_api_key: bool,
+        auth_file: Option<&std::path::Path>,
+    ) -> Result<Option<AuxiliaryTarget>> {
+        let Some(m) = reg.resolve(spec, None) else {
+            return Ok(None);
+        };
+        let p = Self::default_provider_for_model(&m);
+        let key = Self::resolve_target_api_key_from_registry(
+            &m,
+            reg,
+            lead_provider,
+            lead_api_key,
+            has_explicit_api_key,
+            auth_file,
+        )?;
+        Ok(Some(AuxiliaryTarget {
+            model: m,
+            provider: p,
+            api_key: key,
+        }))
+    }
+
+    fn refresh_auxiliary_target(&mut self) {
+        let Some(ref aux_spec) = self.settings.auxiliary_model else {
+            self.auxiliary_target = None;
+            return;
+        };
+        if let Ok((reg, _)) = crate::models_config::ModelRegistry::load_with_discovered_or_default(
+            self.models_file.as_deref(),
+            None,
+        ) {
+            if let Ok(resolved) = Self::resolve_auxiliary_from_registry(
+                aux_spec,
+                &reg,
+                &self.model.provider,
+                &self.api_key,
+                self.has_explicit_api_key,
+                self.auth_file.as_deref(),
+            ) {
+                self.auxiliary_target = resolved;
+                return;
+            }
+        }
+        self.auxiliary_target = None;
     }
 
     /// Returns the configured custom `auth.json` override, if any.
@@ -1562,7 +1805,8 @@ impl AgentSession {
             self.codemode_deferred_tools.clear();
         }
         if self.deferred_catalog.is_some()
-            && !self.tools.iter().any(|t| t.name() == "tool_search")
+            && (!self.tools.iter().any(|t| t.name() == "tool_search")
+                || !self.tools.iter().any(|t| t.name() == "call_deferred_tool"))
         {
             self.clear_deferred_mcp_tools();
         }
@@ -1620,7 +1864,7 @@ impl AgentSession {
             self.cached_context_files = None;
         }
         self.system_prompt =
-            crate::system_prompt::build_system_prompt_with_skills_and_preloaded_context_and_date(
+            crate::system_prompt::build_system_prompt_with_profile(
                 &self.cwd,
                 self.custom_system_prompt.as_deref(),
                 self.append_system_prompt.as_deref(),
@@ -1628,6 +1872,7 @@ impl AgentSession {
                 &self.skills,
                 self.cached_context_files.as_deref().unwrap_or(&[]),
                 &self.session_date,
+                self.settings.harness_profile.unwrap_or_default(),
             );
         self.cached_prompt_and_tools_tokens = self.system_prompt.chars().count().div_ceil(4)
             + crate::compaction::estimate_tool_definitions_tokens(&self.tools);
@@ -1659,17 +1904,18 @@ impl AgentSession {
         if let Some(ref th) = self.cli_session_overrides.theme {
             settings.theme = Some(th.clone());
         }
-        let worker_registry = if settings.worker_model.is_some() {
-            Some(
-                crate::models_config::ModelRegistry::load_with_discovered_or_default(
-                    self.models_file.as_deref(),
-                    None,
-                )?
-                .0,
-            )
-        } else {
-            None
-        };
+        let worker_registry =
+            if settings.worker_model.is_some() || settings.auxiliary_model.is_some() {
+                Some(
+                    crate::models_config::ModelRegistry::load_with_discovered_or_default(
+                        self.models_file.as_deref(),
+                        None,
+                    )?
+                    .0,
+                )
+            } else {
+                None
+            };
 
         let prev_default_thinking = self.settings.default_thinking_level;
         let (prev_base_sb, prev_base_explicit_net_off) =
@@ -1857,33 +2103,21 @@ impl AgentSession {
         {
             let mut lw = mehh_ai::lock_recover(&self.lead_worker);
             lw.lead_turns = self.settings.lead_turns.unwrap_or(1);
+            lw.sticky = self.settings.sticky_lead_worker.unwrap_or(true);
             if let (Some(wm), Some(reg)) = (
                 self.settings.worker_model.as_deref(),
                 worker_registry.as_ref(),
             ) {
                 if let Some(m) = reg.resolve(wm, None) {
                     let p = Self::default_provider_for_model(&m);
-                    let key = if m.provider == "faux" || m.api == "faux" {
-                        None
-                    } else if self.has_explicit_api_key
-                        && m.provider.eq_ignore_ascii_case(&self.model.provider)
-                    {
-                        self.api_key.clone()
-                    } else {
-                        crate::auth::try_resolve_api_key(
-                            &m.provider,
-                            None,
-                            self.auth_file.as_deref(),
-                        )?
-                        .or_else(|| reg.provider_api_key(&m.provider).map(str::to_string))
-                            .or_else(|| {
-                                if m.provider.eq_ignore_ascii_case(&self.model.provider) {
-                                    self.api_key.clone()
-                                } else {
-                                    None
-                                }
-                            })
-                    };
+                    let key = Self::resolve_target_api_key_from_registry(
+                        &m,
+                        reg,
+                        &self.model.provider,
+                        &self.api_key,
+                        self.has_explicit_api_key,
+                        self.auth_file.as_deref(),
+                    )?;
                     lw.worker_model = Some(m);
                     lw.worker_provider = Some(p);
                     lw.worker_api_key = key;
@@ -1898,6 +2132,22 @@ impl AgentSession {
                 lw.worker_api_key = None;
             }
         }
+
+        self.auxiliary_target = if let (Some(aux_spec), Some(reg)) = (
+            self.settings.auxiliary_model.as_deref(),
+            worker_registry.as_ref(),
+        ) {
+            Self::resolve_auxiliary_from_registry(
+                aux_spec,
+                reg,
+                &self.model.provider,
+                &self.api_key,
+                self.has_explicit_api_key,
+                self.auth_file.as_deref(),
+            )?
+        } else {
+            None
+        };
 
         self.refresh_web_tools();
         Ok(())
@@ -1951,7 +2201,17 @@ impl AgentSession {
             if !allowed.is_empty() {
                 let insert_pos = tools
                     .iter()
-                    .position(|t| matches!(t.name(), "subagent" | "todo" | "codemode"))
+                    .position(|t| {
+                        matches!(
+                            t.name(),
+                            "subagent"
+                                | "todo"
+                                | "context_prune"
+                                | "session_search"
+                                | "memory_skill"
+                                | "codemode"
+                        )
+                    })
                     .unwrap_or(tools.len());
                 for (offset, wt) in allowed.iter().enumerate() {
                     tools.insert(insert_pos + offset, Arc::clone(wt));
@@ -2144,6 +2404,41 @@ impl AgentSession {
         self.set_thinking_level(Some(level));
     }
 
+    /// Records a user-initiated model switch in the session tree when the session already has entries
+    /// and the provider or model ID actually changed.
+    pub fn record_model_change(&mut self, prev_provider: &str, prev_model_id: &str) {
+        let changed = !self.model.provider.eq_ignore_ascii_case(prev_provider)
+            || self.model.id != prev_model_id;
+        if changed && !self.session.entries().is_empty() {
+            if let Err(err) = self
+                .session
+                .append_entry(crate::session::SessionEntryKind::ModelChange {
+                    provider: self.model.provider.clone(),
+                    model_id: self.model.id.clone(),
+                })
+            {
+                self.pending_warnings
+                    .push(format!("Failed to record model change: {err}"));
+            }
+        }
+    }
+
+    /// Records a user-initiated thinking level change in the session tree when the session already
+    /// has entries and the effective thinking level actually changed.
+    pub fn record_thinking_level_change(&mut self, prev_level: Option<ThinkingLevel>) {
+        let curr = self.effective_thinking_level();
+        if curr != prev_level && !self.session.entries().is_empty() {
+            if let Err(err) = self.session.append_entry(
+                crate::session::SessionEntryKind::ThinkingLevelChange {
+                    thinking_level: curr.unwrap_or(ThinkingLevel::Off),
+                },
+            ) {
+                self.pending_warnings
+                    .push(format!("Failed to record thinking level change: {err}"));
+            }
+        }
+    }
+
     /// Synchronizes `thinking_level` with the active model's thinking capability profile.
     pub fn sync_thinking_for_model(&mut self, preserve_existing: bool) {
         if !preserve_existing
@@ -2306,5 +2601,11 @@ impl AgentSession {
             self.clear_subagent_api_key_cache();
         }
         Ok(())
+    }
+}
+
+impl Drop for AgentSession {
+    fn drop(&mut self) {
+        self.proxy_pool.shutdown();
     }
 }

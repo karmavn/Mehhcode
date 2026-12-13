@@ -6,9 +6,12 @@ use super::settings_ui::{
 
 pub(super) fn mode_autocomplete_items(session: Option<&AgentSession>) -> Vec<SelectItem> {
     let current = session.map(effective_permission_mode);
+    let allow_auto = session.is_none_or(|s| s.trusted && !s.no_approve());
     PERMISSION_MODES
         .iter()
-        .map(|&mode| {
+        .copied()
+        .filter(|&mode| allow_auto || mode != crate::tool_inspection::PermissionMode::Auto)
+        .map(|mode| {
             let key = permission_mode_label(mode);
             let desc = if current == Some(mode) {
                 format!("{} (current)", permission_mode_description(mode))
@@ -150,6 +153,10 @@ pub(super) fn settings_key_autocomplete_items() -> Vec<SelectItem> {
         ("steering_mode", "Mid-turn messages (one-at-a-time / all)"),
         ("follow_up_mode", "Follow-up queue (one-at-a-time / all)"),
         ("cache_retention", "Prompt cache retention (short / long / none)"),
+        ("harness_profile", "Harness discipline profile (auto / minimal / guided)"),
+        ("sticky_lead_worker", "Lock Lead after Worker escalation (on / off)"),
+        ("auxiliary_model", "Model ID for compaction summaries (or none)"),
+        ("auto_verify", "Post-edit syntax & toolchain verification (auto / on / off)"),
         ("sandbox_policy", "Sandbox filesystem policy (read-only / workspace-write / full-access)"),
         ("sandbox_network", "Sandbox network mode (off / allowlist / full)"),
         ("sandbox_strict", "Fail closed when native sandbox is degraded (on / off)"),
@@ -164,6 +171,8 @@ fn settings_value_autocomplete_items_cached(
     session: Option<&AgentSession>,
     current_theme: Option<&str>,
     cached_themes: Option<&mut Option<Vec<String>>>,
+    effective_models_file: Option<&Path>,
+    cached_models: Option<&mut Option<(std::time::Instant, Vec<SelectItem>)>>,
 ) -> Vec<SelectItem> {
     match canonical_setting_key(key) {
         Some("permission_mode") => mode_autocomplete_items(session),
@@ -272,6 +281,86 @@ fn settings_value_autocomplete_items_cached(
             })
             .collect()
         }
+        Some("harness_profile") => {
+            let cur = session.map(|s| s.settings.harness_profile.unwrap_or_default());
+            [
+                (
+                    "auto",
+                    crate::settings::HarnessProfile::Auto,
+                    "Balanced default rules and standard context budget",
+                ),
+                (
+                    "minimal",
+                    crate::settings::HarnessProfile::Minimal,
+                    "Compact system rules",
+                ),
+                (
+                    "guided",
+                    crate::settings::HarnessProfile::Guided,
+                    "Explicit edit/verification rules and earlier pruning",
+                ),
+            ]
+            .iter()
+            .map(|&(val, p, desc)| {
+                let d = if cur == Some(p) {
+                    format!("{desc} (current)")
+                } else {
+                    desc.to_string()
+                };
+                SelectItem::new(val, val).with_description(d)
+            })
+            .collect()
+        }
+        Some("sticky_lead_worker") => {
+            let cur = session.map(|s| s.settings.sticky_lead_worker.unwrap_or(true));
+            [
+                ("on", true, "Lock Lead after Worker escalation"),
+                ("off", false, "Return to Worker after rescue window"),
+            ]
+            .iter()
+            .map(|&(val, b, desc)| {
+                let d = if cur == Some(b) {
+                    format!("{desc} (current)")
+                } else {
+                    desc.to_string()
+                };
+                SelectItem::new(val, val).with_description(d)
+            })
+            .collect()
+        }
+        Some("auxiliary_model") => {
+            let cur_is_none = session.is_some_and(|s| s.settings.auxiliary_model.is_none());
+            let mut items = vec![SelectItem::new("none", "none").with_description(
+                if cur_is_none {
+                    "Use Worker or Lead model for summarization (current)"
+                } else {
+                    "Clear auxiliary summarization model override"
+                },
+            )];
+            items.extend(model_autocomplete_items_cached(
+                effective_models_file,
+                cached_models,
+            ));
+            items
+        }
+        Some("auto_verify") => {
+            let cur = session.and_then(|s| s.settings.auto_verify);
+            [
+                ("auto", None, "Enabled only under guided profile"),
+                ("on", Some(true), "Always run syntax + sandboxed toolchain verification"),
+                ("off", Some(false), "Run fast Level 0 syntax checks only"),
+            ]
+            .iter()
+            .map(|&(val, expected, desc)| {
+                let d = if cur == expected {
+                    format!("{desc} (current)")
+                } else {
+                    desc.to_string()
+                };
+                SelectItem::new(val, val).with_description(d)
+            })
+            .collect()
+        }
         Some("sandbox_policy") => {
             let cur = session.map(|s| s.sandbox_config_snapshot().policy);
             [
@@ -368,11 +457,77 @@ pub(in crate::interactive) struct ArgAutocompletePlan {
     is_settings_key: bool,
 }
 
+const AUTOCOMPLETE_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+
 #[derive(Default)]
 struct AutocompleteCaches<'a> {
     available_themes: Option<&'a mut Option<Vec<String>>>,
     custom_provider_ids: Option<&'a mut Option<Vec<String>>>,
+    models: Option<&'a mut Option<(std::time::Instant, Vec<SelectItem>)>>,
+    resume: Option<&'a mut Option<(std::time::Instant, PathBuf, Vec<SelectItem>)>>,
     models_file: Option<&'a Path>,
+}
+
+fn model_autocomplete_items_cached(
+    effective_models_file: Option<&Path>,
+    cache: Option<&mut Option<(std::time::Instant, Vec<SelectItem>)>>,
+) -> Vec<SelectItem> {
+    if let Some(slot) = cache.as_ref() {
+        if let Some((ts, cached)) = slot.as_ref() {
+            if ts.elapsed() < AUTOCOMPLETE_CACHE_TTL {
+                return cached.clone();
+            }
+        }
+    }
+    let reg = crate::models_config::ModelRegistry::load_or_default(effective_models_file)
+        .unwrap_or_else(|_| crate::models_config::ModelRegistry::builtin_only());
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for m in reg.models() {
+        if seen.insert(m.id.to_ascii_lowercase()) {
+            out.push(
+                SelectItem::new(&m.id, &m.id)
+                    .with_description(format!("{} · {}", m.provider, m.name)),
+            );
+        }
+    }
+    if let Some(slot) = cache {
+        *slot = Some((std::time::Instant::now(), out.clone()));
+    }
+    out
+}
+
+fn resume_autocomplete_items_cached(
+    session: Option<&AgentSession>,
+    cache: Option<&mut Option<(std::time::Instant, PathBuf, Vec<SelectItem>)>>,
+) -> Vec<SelectItem> {
+    let cwd = session.map(|s| s.cwd.clone()).unwrap_or_default();
+    if let Some(slot) = cache.as_ref() {
+        if let Some((ts, cached_cwd, cached)) = slot.as_ref() {
+            if ts.elapsed() < AUTOCOMPLETE_CACHE_TTL && *cached_cwd == cwd {
+                return cached.clone();
+            }
+        }
+    }
+    let out: Vec<SelectItem> = session
+        .and_then(|s| crate::session::list_sessions(&s.cwd).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .take(30)
+        .map(|sum| {
+            let summary_label = sum
+                .name
+                .as_deref()
+                .or(sum.first_prompt.as_deref())
+                .unwrap_or(&sum.timestamp);
+            let clean = mehh_tui::sanitize_terminal_text(summary_label, false);
+            SelectItem::new(&sum.id, &sum.id).with_description(clean)
+        })
+        .collect();
+    if let Some(slot) = cache {
+        *slot = Some((std::time::Instant::now(), cwd, out.clone()));
+    }
+    out
 }
 
 /// Resolves argument suggestions for slash commands whose options are known statically.
@@ -420,11 +575,16 @@ fn slash_argument_candidates_cached(
                     });
                 }
                 let replace_start = total_chars.saturating_sub(val_trimmed.chars().count());
+                let effective_models_file = caches
+                    .models_file
+                    .or_else(|| session.and_then(|s| s.models_file()));
                 let items = settings_value_autocomplete_items_cached(
                     key_tok,
                     session,
                     current_theme,
                     caches.available_themes.take(),
+                    effective_models_file,
+                    caches.models.take(),
                 );
                 Some(ArgAutocompletePlan {
                     candidates: items,
@@ -545,38 +705,9 @@ fn slash_argument_candidates_cached(
                     let effective_models_file = caches
                         .models_file
                         .or_else(|| session.and_then(|s| s.models_file()));
-                    let reg =
-                        crate::models_config::ModelRegistry::load_or_default(effective_models_file)
-                            .unwrap_or_else(|_| {
-                                crate::models_config::ModelRegistry::builtin_only()
-                            });
-                    let mut seen = std::collections::HashSet::new();
-                    let mut out = Vec::new();
-                    for m in reg.models() {
-                        if seen.insert(m.id.to_ascii_lowercase()) {
-                            out.push(
-                                SelectItem::new(&m.id, &m.id)
-                                    .with_description(format!("{} · {}", m.provider, m.name)),
-                            );
-                        }
-                    }
-                    out
+                    model_autocomplete_items_cached(effective_models_file, caches.models.take())
                 }
-                "/resume" => session
-                    .and_then(|s| crate::session::list_sessions(&s.cwd).ok())
-                    .unwrap_or_default()
-                    .into_iter()
-                    .take(30)
-                    .map(|sum| {
-                        let summary_label = sum
-                            .name
-                            .as_deref()
-                            .or(sum.first_prompt.as_deref())
-                            .unwrap_or(&sum.timestamp);
-                        let clean = mehh_tui::sanitize_terminal_text(summary_label, false);
-                        SelectItem::new(&sum.id, &sum.id).with_description(clean)
-                    })
-                    .collect(),
+                "/resume" => resume_autocomplete_items_cached(session, caches.resume.take()),
                 "/tree" => session
                     .map(|s| {
                         s.session()
@@ -781,6 +912,8 @@ pub(in crate::interactive) fn update_autocomplete_for_state(
         AutocompleteCaches {
             available_themes: Some(&mut state.cached_available_themes),
             custom_provider_ids: Some(&mut state.cached_custom_provider_ids),
+            models: Some(&mut state.cached_model_items),
+            resume: Some(&mut state.cached_resume_items),
             models_file: state.models_file.as_deref().or_else(|| session.models_file()),
         },
     );

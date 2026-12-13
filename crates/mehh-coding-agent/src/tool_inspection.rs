@@ -68,6 +68,11 @@ pub enum PermissionMode {
     Chat,
 }
 
+impl PermissionMode {
+    pub const CLI_HELP: &'static str =
+        "Approval mode: auto, smart_approve (smart), approve, or chat";
+}
+
 impl std::str::FromStr for PermissionMode {
     type Err = String;
 
@@ -1888,7 +1893,8 @@ impl PermissionInspector {
 
     /// Tools that only read or organize work, allowed without mutation rights.
     fn is_exploration_only(ctx: &ToolInspectionContext) -> bool {
-        ctx.is_read_only == Some(true) || ctx.tool_name == "tool_search"
+        ctx.is_read_only == Some(true)
+            || matches!(ctx.tool_name.as_str(), "tool_search" | "context_prune")
     }
 }
 
@@ -2384,6 +2390,37 @@ impl ToolInspectionManager {
         *mehh_ai::write_recover(&self.undo_store) = Some(store);
     }
 
+    /// Returns the active [`PermissionMode`] synchronously (lock is never held across `.await`).
+    pub(crate) fn current_permission_mode(&self) -> PermissionMode {
+        mehh_ai::lock_recover(&self.permission).mode()
+    }
+
+    /// Returns `true` if `PermissionStore` explicitly denies executing `command_preview`
+    /// under either `bash` or `powershell`.
+    pub(crate) fn is_command_denied_by_rules(&self, command_preview: &str, cwd: &Path) -> bool {
+        let mut args = serde_json::Map::new();
+        args.insert(
+            "command".to_string(),
+            serde_json::Value::String(command_preview.to_string()),
+        );
+        let perm = mehh_ai::lock_recover(&self.permission);
+        let store = perm.store();
+        for tool_name in ["bash", "powershell"] {
+            let ctx = ToolInspectionContext {
+                tool_call_id: format!("post_edit_check_{tool_name}"),
+                tool_name: tool_name.to_string(),
+                args: args.clone(),
+                is_read_only: Some(false),
+                cwd: cwd.to_path_buf(),
+                origin: Some("post_edit_check".to_string()),
+            };
+            if matches!(store.evaluate(&ctx), Some(InspectionVerdict::Deny { .. })) {
+                return true;
+            }
+        }
+        false
+    }
+
     pub async fn add_permission_rule(
         &self,
         rule: crate::permissions::PermissionRule,
@@ -2720,6 +2757,36 @@ impl ToolInspectionManager {
             return (perm_verdict.clone(), None, sec_verdict, perm_verdict);
         }
         (InspectionVerdict::Allow, None, sec_verdict, perm_verdict)
+    }
+
+    /// Read-only preflight for speculative `ToolCallEnd` execution.
+    /// Uses `evaluate_sec_and_perm_only` + `RepetitionInspector::peek_sync_with_discriminator`
+    /// so repetition counters are never incremented during speculation.
+    pub fn inspect_speculative(
+        &self,
+        ctx: &ToolInspectionContext,
+    ) -> Option<mehh_agent::SpeculativeApproval> {
+        let extracted = extract_multi_targets(ctx, Some(&self.undo_store));
+        let (approved_path, approved_paths) = Self::approved_from_extracted(ctx, &extracted);
+        let initial_tx_id = match &extracted {
+            ExtractedTargets::Multi { tx_id, .. } => *tx_id,
+            ExtractedTargets::SinglePath | ExtractedTargets::Deny(_) => None,
+        };
+        let (combined_verdict, _, _, _) = self.evaluate_sec_and_perm_only(ctx, &extracted);
+        if combined_verdict != InspectionVerdict::Allow {
+            return None;
+        }
+        if self
+            .repetition
+            .peek_sync_with_discriminator(ctx, initial_tx_id)
+            != InspectionVerdict::Allow
+        {
+            return None;
+        }
+        Some(mehh_agent::SpeculativeApproval {
+            approved_path,
+            approved_paths,
+        })
     }
 
     /// Evaluates inspectors and queries the approval handler if `RequireApproval` is reached.
@@ -6574,5 +6641,63 @@ mod tests {
             &extract_multi_targets(&undo_ctx_diff, Some(&undo_mgr.undo_store)),
         );
         assert_eq!(r3_targets.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn inspect_speculative_gates_and_never_increments_repetition_counter() {
+        let dir = crate::TempTestDir::new("inspect_speculative_no_double_count");
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("src.txt"), "ok").unwrap();
+
+        let mgr = ToolInspectionManager::new(PermissionMode::SmartApprove, ws.clone());
+        let ok_ctx = ToolInspectionContext {
+            tool_call_id: "spec_read".to_string(),
+            tool_name: "read".to_string(),
+            args: serde_json::json!({ "path": "src.txt" })
+                .as_object()
+                .unwrap()
+                .clone(),
+            is_read_only: Some(true),
+            cwd: ws.clone(),
+            origin: None,
+        };
+
+        // Call inspect_speculative repeatedly; must still allow and NEVER advance repetition state.
+        for _ in 0..10 {
+            let approval = mgr.inspect_speculative(&ok_ctx).expect("allowed read");
+            assert!(approval.approved_path.is_some());
+        }
+        let real_res = mgr.inspect_and_authorize(&ok_ctx, None).await;
+        assert!(!real_res.block, "speculative peeks must not trip repetition breaker");
+
+        // Protected path must return None
+        let env_ctx = ToolInspectionContext {
+            tool_call_id: "spec_env".to_string(),
+            tool_name: "read".to_string(),
+            args: serde_json::json!({ "path": ".env" })
+                .as_object()
+                .unwrap()
+                .clone(),
+            is_read_only: Some(true),
+            cwd: ws.clone(),
+            origin: None,
+        };
+        assert_eq!(mgr.inspect_speculative(&env_ctx), None);
+
+        // Chat blocks mutations -> None
+        let chat_mgr = ToolInspectionManager::new(PermissionMode::Chat, ws.clone());
+        let write_ctx = ToolInspectionContext {
+            tool_call_id: "spec_write".to_string(),
+            tool_name: "write".to_string(),
+            args: serde_json::json!({ "path": "src.txt", "content": "x" })
+                .as_object()
+                .unwrap()
+                .clone(),
+            is_read_only: Some(false),
+            cwd: ws,
+            origin: None,
+        };
+        assert_eq!(chat_mgr.inspect_speculative(&write_ctx), None);
     }
 }

@@ -27,6 +27,9 @@ pub enum SandboxPolicy {
 }
 
 impl SandboxPolicy {
+    pub const CLI_HELP: &'static str =
+        "Filesystem sandbox policy: full-access, workspace-write, or read-only";
+
     /// Strictness rank from most restricted (`0`) to unrestricted (`2`).
     pub fn strictness_rank(self) -> u8 {
         match self {
@@ -80,7 +83,7 @@ impl FromStr for SandboxPolicy {
 }
 
 /// Outbound network mode enforced by the sandbox.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NetworkMode {
     /// Outbound network disabled for sandboxed children.
@@ -96,6 +99,9 @@ pub enum NetworkMode {
 }
 
 impl NetworkMode {
+    pub const CLI_HELP: &'static str =
+        "Network access mode inside sandbox: off, allowlist, or full";
+
     /// Strictness rank from most restricted (`0`) to unrestricted (`2`).
     pub fn strictness_rank(self) -> u8 {
         match self {
@@ -145,7 +151,7 @@ impl FromStr for NetworkMode {
 }
 
 /// Preferred sandbox execution backend.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SandboxBackendPreference {
     /// Select the strongest native backend available on the current OS.
@@ -158,6 +164,8 @@ pub enum SandboxBackendPreference {
 }
 
 impl SandboxBackendPreference {
+    pub const CLI_HELP: &'static str = "Select OS sandbox backend: auto, native, or none";
+
     /// Strictness rank from disabled (`0`) to required native (`2`).
     pub fn strictness_rank(self) -> u8 {
         match self {

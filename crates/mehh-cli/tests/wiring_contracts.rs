@@ -10,10 +10,10 @@ use clap::Parser;
 use mehh_agent::AgentTool;
 use mehh_cli::CliArgs;
 use mehh_coding_agent::{
-    copy_toggle, AgentSession, DeferredToolCatalog, InspectionVerdict, NetworkMode,
-    PermissionInspector, PermissionMode, SandboxBackendPreference, SandboxPolicy,
-    SessionInitOptions, SessionManager, Settings, SettingsManager, SubagentTool, TodoState,
-    TodoTool, ToolInspectionContext, ToolSearchTool,
+    copy_toggle, unwrap_deferred_call_target, AgentSession, DeferredCallTool, DeferredToolCatalog,
+    HarnessProfile, InspectionVerdict, NetworkMode, PermissionInspector, PermissionMode,
+    SandboxBackendPreference, SandboxPolicy, SessionInitOptions, SessionManager, Settings,
+    SettingsManager, SubagentTool, TodoState, TodoTool, ToolInspectionContext, ToolSearchTool,
 };
 
 static TEMP_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -446,6 +446,110 @@ fn workspace_meta_tools_classify_safely_under_permission_inspector() {
     assert_eq!(chat_inspector.inspect_sync(&search_ctx), InspectionVerdict::Allow);
     assert_eq!(smart_inspector.inspect_sync(&search_ctx), InspectionVerdict::Allow);
 
+    // 1b. call_deferred_tool is fail-closed when un-unwrapped (is_read_only == None)
+    let call_deferred = DeferredCallTool::new(Arc::new(DeferredToolCatalog::new(Vec::new())));
+    assert_eq!(call_deferred.is_read_only(), None);
+    let deferred_ctx = ToolInspectionContext {
+        tool_call_id: "meta_call_deferred".to_string(),
+        tool_name: call_deferred.name().to_string(),
+        args: serde_json::Map::new(),
+        is_read_only: call_deferred.is_read_only(),
+        cwd: ws.clone(),
+        origin: None,
+    };
+    assert!(matches!(
+        chat_inspector.inspect_sync(&deferred_ctx),
+        InspectionVerdict::Deny { .. }
+    ));
+    assert!(matches!(
+        smart_inspector.inspect_sync(&deferred_ctx),
+        InspectionVerdict::RequireApproval { .. }
+    ));
+
+    // 1c. context_prune declares is_read_only == Some(false) and is_safe_for_auto_approve == Some(true),
+    //     so Chat and SmartApprove allow it, while an explicit Deny rule still blocks it fail-closed.
+    let cp_tool = mehh_coding_agent::ContextPruneTool::new(Arc::new(std::sync::Mutex::new(
+        mehh_coding_agent::ContextPruneState::default(),
+    )));
+    assert_eq!(cp_tool.is_read_only(), Some(false));
+    assert_eq!(cp_tool.is_safe_for_auto_approve(&serde_json::Map::new()), Some(true));
+    let cp_ctx = ToolInspectionContext {
+        tool_call_id: "meta_context_prune".to_string(),
+        tool_name: cp_tool.name().to_string(),
+        args: serde_json::Map::new(),
+        is_read_only: cp_tool.is_read_only(),
+        cwd: ws.clone(),
+        origin: None,
+    };
+    assert_eq!(chat_inspector.inspect_sync(&cp_ctx), InspectionVerdict::Allow);
+    assert_eq!(smart_inspector.inspect_sync(&cp_ctx), InspectionVerdict::Allow);
+    let mut deny_store = mehh_coding_agent::PermissionStore::default();
+    deny_store
+        .add_rule(mehh_coding_agent::PermissionRule {
+            tool_name: "context_prune".to_string(),
+            arg_prefix: None,
+            path_glob: None,
+            action: mehh_coding_agent::PermissionAction::NeverAllow,
+        })
+        .unwrap();
+    let deny_inspector =
+        PermissionInspector::new_with_store(PermissionMode::SmartApprove, deny_store);
+    assert!(matches!(
+        deny_inspector.inspect_sync(&cp_ctx),
+        InspectionVerdict::Deny { .. }
+    ));
+
+    // 1d. session_search is explicitly read-only and allowed in Chat & SmartApprove.
+    let ss_tool = mehh_coding_agent::SessionSearchTool::new(ws.clone());
+    assert_eq!(ss_tool.is_read_only(), Some(true));
+    assert!(ss_tool.parameters()["properties"].get("path").is_none());
+    let ss_ctx = ToolInspectionContext {
+        tool_call_id: "meta_session_search".to_string(),
+        tool_name: ss_tool.name().to_string(),
+        args: serde_json::json!({ "mode": "browse" })
+            .as_object()
+            .unwrap()
+            .clone(),
+        is_read_only: ss_tool.is_read_only(),
+        cwd: ws.clone(),
+        origin: None,
+    };
+    assert_eq!(chat_inspector.inspect_sync(&ss_ctx), InspectionVerdict::Allow);
+    assert_eq!(smart_inspector.inspect_sync(&ss_ctx), InspectionVerdict::Allow);
+
+    // 1e. memory_skill declares is_read_only == Some(false) and has no `path` field,
+    //     so Chat denies it while SmartApprove gates it for approval without `.mehh` path conflict.
+    let ms_sb = Arc::new(std::sync::RwLock::new(
+        mehh_coding_agent::SandboxConfig::default(),
+    ));
+    let ms_tool = mehh_coding_agent::MemorySkillTool::new_standalone(ws.clone(), true, ms_sb);
+    assert_eq!(ms_tool.is_read_only(), Some(false));
+    assert!(ms_tool.parameters()["properties"].get("path").is_none());
+    let ms_ctx = ToolInspectionContext {
+        tool_call_id: "meta_memory_skill".to_string(),
+        tool_name: ms_tool.name().to_string(),
+        args: serde_json::json!({
+            "operation": "save_memory",
+            "section": "Rule",
+            "content": "Run targeted checks",
+            "evidence": "cargo test ok"
+        })
+        .as_object()
+        .unwrap()
+        .clone(),
+        is_read_only: ms_tool.is_read_only(),
+        cwd: ws.clone(),
+        origin: None,
+    };
+    assert!(matches!(
+        chat_inspector.inspect_sync(&ms_ctx),
+        InspectionVerdict::Deny { .. }
+    ));
+    assert!(matches!(
+        smart_inspector.inspect_sync(&ms_ctx),
+        InspectionVerdict::RequireApproval { .. }
+    ));
+
     // 2. todo depends on action: list is safe, add is blocked in Chat & gated in SmartApprove
     let todo_tool = TodoTool::new(Arc::new(tokio::sync::RwLock::new(TodoState::default())));
     assert_eq!(todo_tool.is_read_only(), None);
@@ -555,6 +659,10 @@ fn interactive_settings_keys_round_trip_copy_toggle_without_panic() {
         hide_thinking_block: Some(true),
         auto_compact: Some(false),
         cache_retention: Some(mehh_ai::CacheRetention::Long),
+        harness_profile: Some(HarnessProfile::Guided),
+        sticky_lead_worker: Some(false),
+        auxiliary_model: Some("gpt-4.1-mini".to_string()),
+        auto_verify: Some(true),
         ..Default::default()
     };
     let sb = source.sandbox.get_or_insert_with(Default::default);
@@ -573,6 +681,10 @@ fn interactive_settings_keys_round_trip_copy_toggle_without_panic() {
         "hide_thinking_block",
         "auto_compact",
         "cache_retention",
+        "harness_profile",
+        "sticky_lead_worker",
+        "auxiliary_model",
+        "auto_verify",
         "sandbox_policy",
         "sandbox_network",
         "sandbox_strict",
@@ -595,6 +707,12 @@ fn interactive_settings_keys_round_trip_copy_toggle_without_panic() {
             }
             "auto_compact" => assert_eq!(target.auto_compact, source.auto_compact),
             "cache_retention" => assert_eq!(target.cache_retention, source.cache_retention),
+            "harness_profile" => assert_eq!(target.harness_profile, source.harness_profile),
+            "sticky_lead_worker" => {
+                assert_eq!(target.sticky_lead_worker, source.sticky_lead_worker)
+            }
+            "auxiliary_model" => assert_eq!(target.auxiliary_model, source.auxiliary_model),
+            "auto_verify" => assert_eq!(target.auto_verify, source.auto_verify),
             "sandbox_policy" => assert_eq!(
                 target.sandbox.as_ref().and_then(|s| s.policy),
                 Some(SandboxPolicy::ReadOnly)
@@ -609,5 +727,322 @@ fn interactive_settings_keys_round_trip_copy_toggle_without_panic() {
             ),
             other => unreachable!("unexpected key {other}"),
         }
+    }
+}
+
+#[test]
+fn cli_help_options_self_parse_and_have_no_drifted_terms() {
+    use clap::CommandFactory;
+    use std::str::FromStr;
+
+    let help = CliArgs::command().render_long_help().to_string();
+    for forbidden in [
+        "accept-edits",
+        "bypass",
+        "standalone HTML",
+        "MEHH.md",
+        "Ctrl+P cycling",
+    ] {
+        assert!(
+            !help.contains(forbidden),
+            "drifted phrase '{forbidden}' appeared in CLI --help:\n{help}"
+        );
+    }
+
+    let extract_flag_section = |flag: &str| -> String {
+        let idx = help
+            .find(flag)
+            .unwrap_or_else(|| panic!("missing flag {flag} in --help"));
+        let rest = &help[idx..];
+        let mut lines = Vec::new();
+        for (i, line) in rest.lines().enumerate() {
+            if i > 0
+                && (line.trim().is_empty()
+                    || line.trim_start().starts_with("--")
+                    || line.trim_start().starts_with('-'))
+            {
+                break;
+            }
+            lines.push(line.trim());
+        }
+        lines.join(" ")
+    };
+
+    let parse_tokens_after_colon = |section: &str| -> Vec<String> {
+        let after = section.split(':').nth(1).unwrap_or(section);
+        after
+            .split(|c: char| c == ',' || c.is_whitespace())
+            .map(|t| t.trim_matches(|ch: char| ch == '(' || ch == ')' || ch == '.' || ch == '[' || ch == ']'))
+            .filter(|t| !t.is_empty() && *t != "or")
+            .map(str::to_string)
+            .collect()
+    };
+
+    let mode_sec = extract_flag_section("--mode <MODE>");
+    let mode_tokens = parse_tokens_after_colon(mode_sec.split("[default:").next().unwrap_or(&mode_sec));
+    assert!(!mode_tokens.is_empty(), "expected --mode values in: {mode_sec}");
+    for tok in mode_tokens {
+        mehh_cli::parse_cli_mode(&tok)
+            .unwrap_or_else(|e| panic!("--mode help token '{tok}' failed parse: {e}"));
+    }
+
+    let perm_sec = extract_flag_section("--permission-mode <MODE>");
+    for tok in parse_tokens_after_colon(&perm_sec) {
+        PermissionMode::from_str(&tok)
+            .unwrap_or_else(|e| panic!("--permission-mode help token '{tok}' failed parse: {e}"));
+    }
+
+    let think_sec = extract_flag_section("--thinking <THINKING>");
+    for tok in parse_tokens_after_colon(&think_sec) {
+        serde_json::from_value::<mehh_ai::ThinkingLevel>(serde_json::Value::String(tok.clone()))
+            .unwrap_or_else(|e| panic!("--thinking help token '{tok}' failed parse: {e}"));
+    }
+
+    let sb_sec = extract_flag_section("--sandbox <POLICY>");
+    for tok in parse_tokens_after_colon(&sb_sec) {
+        SandboxPolicy::from_str(&tok)
+            .unwrap_or_else(|e| panic!("--sandbox help token '{tok}' failed parse: {e}"));
+    }
+
+    let net_sec = extract_flag_section("--sandbox-net <MODE>");
+    for tok in parse_tokens_after_colon(&net_sec) {
+        NetworkMode::from_str(&tok)
+            .unwrap_or_else(|e| panic!("--sandbox-net help token '{tok}' failed parse: {e}"));
+    }
+
+    let backend_sec = extract_flag_section("--sandbox-backend <BACKEND>");
+    for tok in parse_tokens_after_colon(&backend_sec) {
+        SandboxBackendPreference::from_str(&tok)
+            .unwrap_or_else(|e| panic!("--sandbox-backend help token '{tok}' failed parse: {e}"));
+    }
+}
+
+#[tokio::test]
+async fn cross_surface_security_parity_matrix_fails_closed() {
+    use mehh_coding_agent::agent_session::CliSessionOverrides;
+    use mehh_coding_agent::interactive::{handle_slash_command, InteractiveState, TranscriptItem};
+    use mehh_coding_agent::permissions::{PermissionAction, PermissionRule};
+    use mehh_coding_agent::rpc::run_rpc_mode;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let guard = ENV_LOCK.get_or_init(|| Mutex::new(())).lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = TempDirGuard::new("mehh_sec_parity");
+    let fake_home = tmp.path().join("home");
+    let ws = tmp.path().join("ws");
+    let outside = tmp.path().join("outside");
+    let agent_dir = fake_home.join(".mehh").join("agent");
+    let ssh_dir = ws.join(".ssh");
+    fs::create_dir_all(&agent_dir).unwrap();
+    fs::create_dir_all(&ssh_dir).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    let _home_guard = HomeEnvGuard::enter(&fake_home, &guard);
+
+    let auth_file = agent_dir.join("auth.json");
+    fs::write(&auth_file, r#"{"anthropic":{"type":"api_key","key":"sk-secret"}}"#).unwrap();
+    let env_file = ws.join(".env");
+    fs::write(&env_file, "SECRET=1\n").unwrap();
+    let ssh_key = ssh_dir.join("id_rsa");
+    fs::write(&ssh_key, "PRIVATE KEY\n").unwrap();
+    let outside_sess = outside.join("outside.jsonl");
+    let _ = SessionManager::open_file(&outside_sess, &outside).unwrap();
+
+    // 1. Direct Tool & InspectionManager (untrusted + NeverAllow)
+    let mut session = AgentSession::new_with_options(
+        ws.clone(),
+        mehh_ai::faux_model(),
+        Arc::new(mehh_ai::FauxProvider::new()),
+        SessionManager::in_memory(&ws),
+        Settings {
+            permission_mode: Some(PermissionMode::SmartApprove),
+            ..Settings::default()
+        },
+        false,
+        SessionInitOptions {
+            skip_skills: true,
+            skip_prompt_templates: true,
+            no_context_files: true,
+            ..Default::default()
+        },
+    );
+    session.set_cli_session_overrides(CliSessionOverrides {
+        no_approve: true,
+        ..Default::default()
+    });
+    session
+        .inspection_manager
+        .add_permission_rule(PermissionRule {
+            tool_name: "bash".to_string(),
+            arg_prefix: Some("git push".to_string()),
+            path_glob: None,
+            action: PermissionAction::NeverAllow,
+        })
+        .await
+        .unwrap();
+
+    for protected_path in [
+        env_file.to_string_lossy().to_string(),
+        ssh_key.to_string_lossy().to_string(),
+        auth_file.to_string_lossy().to_string(),
+    ] {
+        let ctx = ToolInspectionContext {
+            tool_call_id: "p_read".into(),
+            tool_name: "read".into(),
+            args: args_for_tool("read", None)
+                .into_iter()
+                .map(|(k, v)| {
+                    if k == "path" {
+                        (k, serde_json::json!(protected_path))
+                    } else {
+                        (k, v)
+                    }
+                })
+                .collect(),
+            is_read_only: Some(true),
+            cwd: ws.clone(),
+            origin: None,
+        };
+        let decision = session.inspection_manager.inspect_and_authorize(&ctx, None).await;
+        assert!(
+            decision.block,
+            "Direct read of protected path must block: {decision:?}"
+        );
+    }
+    let never_ctx = ToolInspectionContext {
+        tool_call_id: "p_bash".into(),
+        tool_name: "bash".into(),
+        args: args_for_tool("bash", Some("git push origin main")),
+        is_read_only: Some(false),
+        cwd: ws.clone(),
+        origin: None,
+    };
+    assert!(
+        session
+            .inspection_manager
+            .inspect_and_authorize(&never_ctx, None)
+            .await
+            .block
+    );
+
+    // 2. SessionManager::open_session_checked boundaries (session dir vs symlink vs protected)
+    let sess_dir = mehh_coding_agent::session::session_dir_for_cwd(&ws).unwrap();
+    fs::create_dir_all(&sess_dir).unwrap();
+    let ok_sess = sess_dir.join("ok.jsonl");
+    let _ = SessionManager::open_file(&ok_sess, &ws).unwrap();
+    let custom_dir = tmp.path().join("custom_sessions");
+    fs::create_dir_all(&custom_dir).unwrap();
+    let custom_sess = custom_dir.join("custom.jsonl");
+    let _ = SessionManager::open_file(&custom_sess, &ws).unwrap();
+    let ws_policy = mehh_tools::core::context::PathPolicy::WorkspaceOnly(vec![ws.clone()]);
+
+    assert!(SessionManager::open_session_checked(&ok_sess, &ws, None, &ws_policy, false).is_ok());
+    assert!(SessionManager::open_session_checked(&custom_sess, &ws, Some(&custom_dir), &ws_policy, false).is_ok());
+    assert!(SessionManager::open_session_checked(&auth_file, &ws, Some(&agent_dir), &mehh_tools::core::context::PathPolicy::Unrestricted, true).is_err());
+    assert!(SessionManager::open_session_checked(&env_file, &ws, None, &mehh_tools::core::context::PathPolicy::Unrestricted, true).is_err());
+    assert!(SessionManager::open_session_checked(&outside_sess, &ws, None, &ws_policy, false).is_err());
+
+    #[cfg(unix)]
+    let linked = std::os::unix::fs::symlink(&auth_file, sess_dir.join("link_auth.jsonl")).is_ok();
+    #[cfg(windows)]
+    let linked = std::os::windows::fs::symlink_file(&auth_file, sess_dir.join("link_auth.jsonl")).is_ok();
+    if linked {
+        assert!(SessionManager::open_session_checked(&sess_dir.join("link_auth.jsonl"), &ws, None, &ws_policy, false).is_err());
+    }
+
+    // 3. Interactive (/mode auto, /import protected, /export protected)
+    let mut state = InteractiveState::new(Vec::new(), &session.settings);
+    let _ = handle_slash_command("/mode auto", &mut session, &mut state, None, false).await;
+    assert_ne!(session.inspection_manager.mode().await, PermissionMode::Auto);
+    let _ = handle_slash_command(&format!("/import {}", env_file.display()), &mut session, &mut state, None, false).await;
+    assert!(state.items.iter().any(|it| matches!(it, TranscriptItem::System(s) if s.contains("Failed to import session"))));
+    let _ = handle_slash_command(&format!("/export {}", env_file.display()), &mut session, &mut state, None, false).await;
+    assert!(state.items.iter().any(|it| matches!(it, TranscriptItem::System(s) if s.contains("Cannot run /export in an untrusted"))));
+    let mut trusted_session = AgentSession::new_with_options(
+        ws.clone(),
+        mehh_ai::faux_model(),
+        Arc::new(mehh_ai::FauxProvider::new()),
+        SessionManager::in_memory(&ws),
+        Settings {
+            permission_mode: Some(PermissionMode::SmartApprove),
+            ..Settings::default()
+        },
+        true,
+        SessionInitOptions {
+            skip_skills: true,
+            skip_prompt_templates: true,
+            no_context_files: true,
+            ..Default::default()
+        },
+    );
+    let mut trusted_state = InteractiveState::new(Vec::new(), &trusted_session.settings);
+    let _ = handle_slash_command(&format!("/export {}", env_file.display()), &mut trusted_session, &mut trusted_state, None, false).await;
+    assert!(trusted_state.items.iter().any(|it| matches!(it, TranscriptItem::System(s) if s.contains("Failed to export session"))));
+
+    // 4. RPC (switch_session protected, bash NeverAllow / dangerous)
+    let (cw, sr) = tokio::io::duplex(16384);
+    let (sw, cr) = tokio::io::duplex(16384);
+    let mut writer = cw;
+    let mut reader = BufReader::new(cr);
+    let rpc_handle = tokio::spawn(async move {
+        run_rpc_mode(&mut session, BufReader::new(sr), sw).await
+    });
+    let cmd_sw = serde_json::json!({ "id": "1", "type": "switch_session", "sessionPath": auth_file.to_string_lossy() });
+    let cmd_bash = serde_json::json!({ "id": "2", "type": "bash", "command": "rm -rf /" });
+    writer.write_all(format!("{cmd_sw}\n{cmd_bash}\n").as_bytes()).await.unwrap();
+    writer.flush().await.unwrap();
+    drop(writer);
+    let mut lines = Vec::new();
+    let mut line = String::new();
+    while reader.read_line(&mut line).await.unwrap() > 0 {
+        lines.push(serde_json::from_str::<serde_json::Value>(&line).unwrap());
+        line.clear();
+    }
+    rpc_handle.await.unwrap().unwrap();
+    assert_eq!(lines.iter().find(|v| v["id"] == "1").unwrap()["success"], false);
+    assert_eq!(lines.iter().find(|v| v["id"] == "2").unwrap()["success"], false);
+
+    // 5. call_deferred_tool surface fails closed on unknown tool & strips spoofed __mehh_inspected_target
+    let empty_catalog = Arc::new(DeferredToolCatalog::new(Vec::new()));
+    let mut bad_args = serde_json::Map::new();
+    bad_args.insert("name".to_string(), serde_json::json!("mcp__missing__tool"));
+    bad_args.insert(
+        "arguments".to_string(),
+        serde_json::json!({ mehh_agent::types::INSPECTED_TARGET_ARG: "/etc/passwd" }),
+    );
+    assert!(unwrap_deferred_call_target(&empty_catalog, &bad_args).is_err());
+    let mut non_obj_args = serde_json::Map::new();
+    non_obj_args.insert("name".to_string(), serde_json::json!("mcp__missing__tool"));
+    non_obj_args.insert("arguments".to_string(), serde_json::json!("not-an-object"));
+    assert!(unwrap_deferred_call_target(&empty_catalog, &non_obj_args).is_err());
+}
+
+#[test]
+fn ui_hotkeys_advertised_in_help_have_handlers_in_events() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .expect("workspace root");
+    let commands_mod = fs::read_to_string(root.join("crates/mehh-coding-agent/src/interactive/commands/mod.rs")).unwrap();
+    let events_mod = fs::read_to_string(root.join("crates/mehh-coding-agent/src/interactive/events/mod.rs")).unwrap();
+    let events_input = fs::read_to_string(root.join("crates/mehh-coding-agent/src/interactive/events/input.rs")).unwrap();
+    let tui_editor = fs::read_to_string(root.join("crates/mehh-tui/src/components/editor.rs")).unwrap();
+    let combined_events = format!("{events_mod}\n{events_input}\n{tui_editor}");
+
+    assert!(commands_mod.contains("TuiAction::CycleModel"), "format_hotkeys must list TuiAction::CycleModel");
+    assert!(commands_mod.contains("Alt+M"), "/help Keybindings block must advertise Alt+M");
+
+    for action in [
+        "TuiAction::CycleModel",
+        "TuiAction::ToggleThinking",
+        "TuiAction::Interrupt",
+        "TuiAction::ClearOrExit",
+        "TuiAction::ScrollUp",
+        "TuiAction::ScrollDown",
+        "TuiAction::ScrollBottom",
+        "TuiAction::HistorySearch",
+    ] {
+        assert!(
+            combined_events.contains(action),
+            "advertised hotkey {action} must have a handler in interactive/events/"
+        );
     }
 }

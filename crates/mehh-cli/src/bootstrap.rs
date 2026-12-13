@@ -306,14 +306,16 @@ fn configure_cli_tools_and_flags(
             .split(',')
             .any(|s| s.trim() == name)
     };
-    let include_subagent = if args.no_tools || args.no_builtin_tools || exclude_contains("subagent") {
-        false
-    } else {
-        match args.tools.as_deref() {
-            Some(inc) => inc.split(',').any(|s| s.trim() == "subagent"),
-            None => true,
+    let should_include_meta = |name: &str| -> bool {
+        if args.no_tools || args.no_builtin_tools || exclude_contains(name) {
+            false
+        } else if let Some(ref inc) = args.tools {
+            inc.split(',').any(|s| s.trim() == name)
+        } else {
+            true
         }
     };
+    let include_subagent = should_include_meta("subagent");
     if args.no_tools
         || args.no_builtin_tools
         || args.tools.is_some()
@@ -324,17 +326,23 @@ fn configure_cli_tools_and_flags(
             cwd.to_path_buf(),
             agent_session.tool_runtime_options(),
         )?;
-        let should_include_todo = if args.no_tools || args.no_builtin_tools || exclude_contains("todo") {
-            false
-        } else if let Some(ref inc) = args.tools {
-            inc.split(',').any(|s| s.trim() == "todo")
-        } else {
-            true
-        };
-        if should_include_todo {
+        if should_include_meta("todo") {
             cli_tools.push(Arc::new(mehh_coding_agent::todo::TodoTool::new(
                 agent_session.todo_state.clone(),
             )));
+        }
+        if should_include_meta("context_prune") {
+            cli_tools.push(Arc::new(
+                mehh_coding_agent::context_prune::ContextPruneTool::new(
+                    agent_session.context_prune_state.clone(),
+                ),
+            ));
+        }
+        if should_include_meta("session_search") {
+            cli_tools.push(agent_session.build_session_search_tool());
+        }
+        if should_include_meta("memory_skill") {
+            cli_tools.push(agent_session.build_memory_skill_tool());
         }
         let cli_filter = mehh_coding_agent::CliToolFilter {
             no_builtin: args.no_tools || args.no_builtin_tools,

@@ -148,7 +148,7 @@ pub fn canonicalize_lossy(path: &Path) -> PathBuf {
         .unwrap_or_else(|_| path.to_path_buf())
 }
 
-fn strip_verbatim_prefix_cow(raw: &str) -> std::borrow::Cow<'_, str> {
+pub(crate) fn strip_verbatim_prefix_cow(raw: &str) -> std::borrow::Cow<'_, str> {
     if raw
         .get(..8)
         .is_some_and(|p| p.eq_ignore_ascii_case(r"\\?\UNC\") || p.eq_ignore_ascii_case("//?/UNC/"))

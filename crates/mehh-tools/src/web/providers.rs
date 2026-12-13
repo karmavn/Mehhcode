@@ -3,7 +3,6 @@
 use std::sync::OnceLock;
 use std::time::Duration;
 
-use mehh_ai::http_safety::DnsPolicy;
 use regex::Regex;
 use serde_json::{json, Value};
 use tokio::time::Instant;
@@ -14,7 +13,7 @@ use super::mcp_rpc::{
     send_cancellable_request, snippet_for_error, MAX_PROVIDER_ERROR_BODY_BYTES,
     MAX_PROVIDER_RESPONSE_BYTES, WEB_USER_AGENT,
 };
-use super::native::{search_mehh, NativeEndpoints, NativeSearchContext};
+use super::native::NativeEndpoints;
 use super::types::{ExtractedPage, ProviderError, ProviderId, SearchHit};
 
 /// Configurable provider endpoints (production constants by default, overrideable in tests).
@@ -62,17 +61,9 @@ pub async fn execute_search(
     cancel: &CancellationToken,
 ) -> Result<Vec<SearchHit>, ProviderError> {
     match provider {
-        ProviderId::Mehh => {
-            let ctx = NativeSearchContext {
-                client,
-                enrich_client: client,
-                enrich_dns_policy: DnsPolicy::PublicOnly,
-                url_policy_checker: None,
-                endpoints: &endpoints.native,
-                state: None,
-            };
-            search_mehh(&ctx, query, timeout, cancel).await
-        }
+        ProviderId::Mehh => Err(ProviderError::BadRequest(
+            "ProviderId::Mehh requires policy-aware search_mehh / HttpProviderExecutor".to_string(),
+        )),
         ProviderId::Exa => search_exa(client, &endpoints.exa_mcp, query, timeout, cancel).await,
         ProviderId::Parallel => {
             search_parallel(
@@ -1648,5 +1639,27 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(tf_hits[0].url, "https://example.org/tf");
+    }
+
+    #[tokio::test]
+    async fn execute_search_rejects_provider_mehh_without_policy_executor() {
+        let client = reqwest::Client::new();
+        let endpoints = WebEndpoints::production();
+        let cancel = CancellationToken::new();
+        let err = execute_search(
+            &client,
+            &endpoints,
+            "s",
+            ProviderId::Mehh,
+            "rust",
+            Duration::from_secs(1),
+            &cancel,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, ProviderError::BadRequest(_)),
+            "ProviderId::Mehh via unguarded execute_search must fail closed with BadRequest, got {err:?}"
+        );
     }
 }

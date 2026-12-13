@@ -134,6 +134,7 @@ struct SummarizationTargetSnapshot {
     lead_provider: Arc<dyn mehh_ai::LlmProvider>,
     lead_existing_key: Option<String>,
     has_explicit_key: bool,
+    auxiliary: Option<WorkerTargetSnapshot>,
     worker: Option<WorkerTargetSnapshot>,
     estimated_input_tokens: usize,
     auth_file: Option<PathBuf>,
@@ -154,17 +155,102 @@ impl SummarizationTargetSnapshot {
             .map(Path::to_path_buf)
             .or_else(|| session.auth_file().map(Path::to_path_buf));
         let models_file = session.models_file().map(Path::to_path_buf);
+        let auxiliary = session.auxiliary_target().map(|aux| {
+            let is_same_provider = aux.model.provider.eq_ignore_ascii_case(&lead_model.provider);
+            let existing_key = aux
+                .api_key
+                .clone()
+                .or_else(|| is_same_provider.then(|| lead_existing_key.clone()).flatten());
+            WorkerTargetSnapshot {
+                model: aux.model.clone(),
+                provider: Arc::clone(&aux.provider),
+                existing_key,
+                is_same_provider,
+            }
+        });
         let worker = snapshot_worker_target(session, &lead_model.provider, &lead_existing_key);
         Self {
             lead_model,
             lead_provider,
             lead_existing_key,
             has_explicit_key,
+            auxiliary,
             worker,
             estimated_input_tokens,
             auth_file,
             models_file,
         }
+    }
+
+    async fn resolve_candidate_target(
+        candidate: &WorkerTargetSnapshot,
+        estimated_input_tokens: usize,
+        has_explicit_key: bool,
+        auth_file: Option<&Path>,
+        models_file: Option<&Path>,
+        cancel: &CancellationToken,
+    ) -> Result<
+        Option<(
+            mehh_ai::Model,
+            Arc<dyn mehh_ai::LlmProvider>,
+            Option<String>,
+            Option<(String, Option<String>)>,
+        )>,
+        String,
+    > {
+        if usize::try_from(candidate.model.context_window).unwrap_or(usize::MAX)
+            < estimated_input_tokens.saturating_add(8192)
+        {
+            return Ok(None);
+        }
+        let key_outcome = tokio::select! {
+            _ = cancel.cancelled() => return Err("Operation aborted".to_string()),
+            res = AgentSession::refresh_resolved_api_key_outcome(
+                &candidate.model.provider,
+                &candidate.model.api,
+                has_explicit_key && candidate.is_same_provider,
+                auth_file,
+                models_file,
+            ) => res,
+        };
+        if cancel.is_cancelled() {
+            return Err("Operation aborted".to_string());
+        }
+        if let Ok(outcome) = key_outcome {
+            match outcome {
+                crate::agent_session::ApiKeyRefreshOutcome::Resolved(Some(k)) => {
+                    return Ok(Some((
+                        candidate.model.clone(),
+                        Arc::clone(&candidate.provider),
+                        Some(k.clone()),
+                        Some((candidate.model.provider.clone(), Some(k))),
+                    )));
+                }
+                crate::agent_session::ApiKeyRefreshOutcome::Resolved(None) => {
+                    if crate::agent_session::provider_allows_missing_api_key(&candidate.model) {
+                        return Ok(Some((
+                            candidate.model.clone(),
+                            Arc::clone(&candidate.provider),
+                            None,
+                            Some((candidate.model.provider.clone(), None)),
+                        )));
+                    }
+                }
+                crate::agent_session::ApiKeyRefreshOutcome::Skip => {
+                    if candidate.existing_key.is_some()
+                        || crate::agent_session::provider_allows_missing_api_key(&candidate.model)
+                    {
+                        return Ok(Some((
+                            candidate.model.clone(),
+                            Arc::clone(&candidate.provider),
+                            candidate.existing_key.clone(),
+                            None,
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(None)
     }
 
     async fn resolve(
@@ -179,56 +265,21 @@ impl SummarizationTargetSnapshot {
         ),
         String,
     > {
-        if let Some(w) = self.worker.as_ref().filter(|w| {
-            usize::try_from(w.model.context_window).unwrap_or(usize::MAX)
-                >= self.estimated_input_tokens.saturating_add(8192)
-        }) {
-            let w_key_outcome = tokio::select! {
-                _ = cancel.cancelled() => return Err("Operation aborted".to_string()),
-                res = AgentSession::refresh_resolved_api_key_outcome(
-                    &w.model.provider,
-                    &w.model.api,
-                    self.has_explicit_key && w.is_same_provider,
-                    self.auth_file.as_deref(),
-                    self.models_file.as_deref(),
-                ) => res,
-            };
-            if cancel.is_cancelled() {
-                return Err("Operation aborted".to_string());
-            }
-            if let Ok(outcome) = w_key_outcome {
-                match outcome {
-                    crate::agent_session::ApiKeyRefreshOutcome::Resolved(Some(k)) => {
-                        return Ok((
-                            w.model.clone(),
-                            Arc::clone(&w.provider),
-                            Some(k.clone()),
-                            Some((w.model.provider.clone(), Some(k))),
-                        ));
-                    }
-                    crate::agent_session::ApiKeyRefreshOutcome::Resolved(None) => {
-                        if crate::agent_session::provider_allows_missing_api_key(&w.model) {
-                            return Ok((
-                                w.model.clone(),
-                                Arc::clone(&w.provider),
-                                None,
-                                Some((w.model.provider.clone(), None)),
-                            ));
-                        }
-                    }
-                    crate::agent_session::ApiKeyRefreshOutcome::Skip => {
-                        if w.existing_key.is_some()
-                            || crate::agent_session::provider_allows_missing_api_key(&w.model)
-                        {
-                            return Ok((
-                                w.model.clone(),
-                                Arc::clone(&w.provider),
-                                w.existing_key.clone(),
-                                None,
-                            ));
-                        }
-                    }
-                }
+        for candidate in [self.auxiliary.as_ref(), self.worker.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            if let Some(chosen) = Self::resolve_candidate_target(
+                candidate,
+                self.estimated_input_tokens,
+                self.has_explicit_key,
+                self.auth_file.as_deref(),
+                self.models_file.as_deref(),
+                cancel,
+            )
+            .await?
+            {
+                return Ok(chosen);
             }
         }
 
@@ -322,6 +373,8 @@ pub(in crate::interactive) fn start_turn_preparation(
         .filter(|w| !w.is_same_provider)
         .map(|w| (w.model.provider.clone(), w.model.api.clone()));
     let proactive_prep = session.prepare_proactive_compaction();
+    let moim_cache = session.moim_file_cache();
+    let moim_trusted = session.trusted;
     let tx = agent_tx.clone();
     let tx_panic = agent_tx.clone();
 
@@ -379,6 +432,24 @@ pub(in crate::interactive) fn start_turn_preparation(
                     return;
                 }
             };
+
+            if moim_trusted {
+                let cwd_for_moim = cwd.clone();
+                let cache_for_moim = Arc::clone(&moim_cache);
+                let warm_fut = tokio::task::spawn_blocking(move || {
+                    let _ = mehh_ai::lock_recover(&cache_for_moim).read_cached(&cwd_for_moim);
+                });
+                tokio::select! {
+                    _ = cancel.cancelled() => {
+                        let _ = tx.send(AgentSignal::PrepAborted {
+                            op_generation,
+                            had_mcp_refresh,
+                        });
+                        return;
+                    }
+                    _ = warm_fut => {}
+                }
+            }
 
             let key_res = tokio::select! {
                 _ = cancel.cancelled() => {
@@ -861,7 +932,7 @@ pub(super) fn spawn_oauth_login(
     agent_tx: &tokio::sync::mpsc::UnboundedSender<AgentSignal>,
 ) -> tokio::task::AbortHandle {
     let provider_owned = provider.to_string();
-    state.items.push(TranscriptItem::System(format!(
+    state.push_item(TranscriptItem::System(format!(
         "Starting OAuth login for {provider_owned}..."
     )));
     let tx_prompt = agent_tx.clone();
@@ -893,7 +964,7 @@ pub(super) fn spawn_mcp_auth(
     agent_tx: &tokio::sync::mpsc::UnboundedSender<AgentSignal>,
 ) -> Option<tokio::task::AbortHandle> {
     let Some(mgr) = mcp_manager else {
-        state.items.push(TranscriptItem::System(
+        state.push_item(TranscriptItem::System(
             "MCP is not enabled for this session.".to_string(),
         ));
         return None;
@@ -901,14 +972,14 @@ pub(super) fn spawn_mcp_auth(
     let (url, auth_store, sandbox) = match mgr.prepare_server_oauth_with_sandbox(name) {
         Ok(v) => v,
         Err(e) => {
-            state.items.push(TranscriptItem::System(format!(
+            state.push_item(TranscriptItem::System(format!(
                 "MCP authentication failed for '{name}': {e}"
             )));
             return None;
         }
     };
     let server = name.to_string();
-    state.items.push(TranscriptItem::System(format!(
+    state.push_item(TranscriptItem::System(format!(
         "Starting MCP OAuth authentication for '{server}'..."
     )));
     let tx_prompt = agent_tx.clone();
@@ -940,7 +1011,7 @@ pub(in crate::interactive) fn spawn_mcp_reconnect(
     agent_tx: &tokio::sync::mpsc::UnboundedSender<AgentSignal>,
 ) -> Option<tokio::task::AbortHandle> {
     let Some(mgr) = mcp_manager else {
-        state.items.push(TranscriptItem::System(
+        state.push_item(TranscriptItem::System(
             "MCP is not enabled for this session.".to_string(),
         ));
         return None;
@@ -948,14 +1019,14 @@ pub(in crate::interactive) fn spawn_mcp_reconnect(
     let plan = match mgr.prepare_reconnect_plan(target) {
         Ok(p) => p,
         Err(e) => {
-            state.items.push(TranscriptItem::System(format!(
+            state.push_item(TranscriptItem::System(format!(
                 "Reconnected 0 MCP server(s) — errors: {e}"
             )));
             return None;
         }
     };
     let status_target = target.unwrap_or("all configured servers");
-    state.items.push(TranscriptItem::System(format!(
+    state.push_item(TranscriptItem::System(format!(
         "Reconnecting MCP ({status_target})..."
     )));
     state.mcp_reconnect_generation = state.mcp_reconnect_generation.wrapping_add(1);
@@ -1000,7 +1071,7 @@ pub(in crate::interactive) async fn spawn_pending_mcp_reconnect(
             Ok(p) if !p.targets.is_empty() => p,
             Ok(_) => return None,
             Err(e) => {
-                state.items.push(TranscriptItem::System(format!(
+                state.push_item(TranscriptItem::System(format!(
                     "Reconnected 0 MCP server(s) — errors: {e}"
                 )));
                 return None;
@@ -1011,7 +1082,7 @@ pub(in crate::interactive) async fn spawn_pending_mcp_reconnect(
         } else {
             format!("{} servers", plan.targets.len())
         };
-        state.items.push(TranscriptItem::System(format!(
+        state.push_item(TranscriptItem::System(format!(
             "Reconnecting MCP ({label})..."
         )));
         state.mcp_reconnect_generation = state.mcp_reconnect_generation.wrapping_add(1);
@@ -1050,7 +1121,7 @@ pub(in crate::interactive) async fn spawn_pending_mcp_reconnect(
         {
             Ok(p) => (p, Some("Reconnecting all configured MCP servers...")),
             Err(e) => {
-                state.items.push(TranscriptItem::System(format!(
+                state.push_item(TranscriptItem::System(format!(
                     "Failed to prepare MCP reconnect: {e}"
                 )));
                 return None;
@@ -1075,7 +1146,7 @@ pub(in crate::interactive) async fn spawn_pending_mcp_reconnect(
     sync_mcp_tools(session, mgr.tools().to_vec(), codemode_enabled);
 
     if let Some(text) = notice {
-        state.items.push(TranscriptItem::System(text.to_string()));
+        state.push_item(TranscriptItem::System(text.to_string()));
     }
     let tx_done = agent_tx.clone();
     let handle = tokio::spawn(async move {
@@ -1128,7 +1199,7 @@ async fn finish_mcp_reconnect_with_policy(
     if !errors.is_empty() {
         msg.push_str(&format!(" — errors: {}", errors.join(", ")));
     }
-    state.items.push(TranscriptItem::System(msg));
+    state.push_item(TranscriptItem::System(msg));
 }
 
 pub(in crate::interactive) async fn finish_mcp_reconnect_signal(
@@ -1172,7 +1243,7 @@ pub(in crate::interactive) fn finish_mcp_reconnect_panicked_signal(
     }
     state.mcp_reconnect_handle = None;
     state.mcp_reconnect_fail_closed = false;
-    state.items.push(TranscriptItem::System(
+    state.push_item(TranscriptItem::System(
         "MCP reconnect failed unexpectedly (task panicked).".to_string(),
     ));
 }
@@ -1251,7 +1322,7 @@ pub(in crate::interactive) fn spawn_mcp_resources(
     agent_tx: &tokio::sync::mpsc::UnboundedSender<AgentSignal>,
 ) -> Option<tokio::task::AbortHandle> {
     let Some(mgr) = mcp_manager else {
-        state.items.push(TranscriptItem::System(
+        state.push_item(TranscriptItem::System(
             "MCP is not enabled for this session.".to_string(),
         ));
         return None;
@@ -1312,7 +1383,7 @@ pub(in crate::interactive) fn finish_mcp_auth_signal(
                         )
                     )
                 {
-                    state.items.push(TranscriptItem::System(format!(
+                    state.push_item(TranscriptItem::System(format!(
                         "Authenticated MCP server '{server}'; queued fail-closed reconnect for all configured servers..."
                     )));
                     state.queue_mcp_reconnect(super::super::state::PendingMcpReconnect::FullReload);
@@ -1320,7 +1391,7 @@ pub(in crate::interactive) fn finish_mcp_auth_signal(
                 } else if state.mcp_reconnect_handle.is_some()
                     || state.pending_mcp_reconnect.is_some()
                 {
-                    state.items.push(TranscriptItem::System(format!(
+                    state.push_item(TranscriptItem::System(format!(
                         "Authenticated MCP server '{server}'; queued reconnect..."
                     )));
                     state.queue_mcp_reconnect(super::super::state::PendingMcpReconnect::Servers(
@@ -1328,20 +1399,20 @@ pub(in crate::interactive) fn finish_mcp_auth_signal(
                     ));
                     None
                 } else {
-                    state.items.push(TranscriptItem::System(format!(
+                    state.push_item(TranscriptItem::System(format!(
                         "Authenticated MCP server '{server}'; reconnecting..."
                     )));
                     spawn_mcp_reconnect(Some(&server), mcp_manager, state, agent_tx)
                 }
             } else {
-                state.items.push(TranscriptItem::System(format!(
+                state.push_item(TranscriptItem::System(format!(
                     "Authenticated MCP server '{server}'"
                 )));
                 None
             }
         }
         Err(e) => {
-            state.items.push(TranscriptItem::System(format!(
+            state.push_item(TranscriptItem::System(format!(
                 "MCP authentication failed for '{server}': {e}"
             )));
             None
@@ -1394,7 +1465,13 @@ pub(in crate::interactive) async fn cycle_active_setting_and_refresh(
         Err(e) => (format!("Failed: {e}"), true),
     };
     let snapshot = effective_settings_snapshot(session).await;
-    refresh_settings_selector_with_status(state, &snapshot, Some(id), Some(status));
+    refresh_settings_selector_with_status(
+        state,
+        &snapshot,
+        Some(id),
+        Some(status),
+        session.trusted && !session.no_approve(),
+    );
 }
 
 /// Spawns background live model discovery for one provider and delivers [`AgentSignal::ModelsDiscovered`].
@@ -1515,12 +1592,12 @@ pub(in crate::interactive) async fn trigger_model_refresh(
 ) {
     let (reg, warn) = load_interactive_registry(state);
     if let Some(w) = warn {
-        state.items.push(TranscriptItem::System(w));
+        state.push_item(TranscriptItem::System(w));
     }
     let providers: Vec<String> = if target == "__all__" {
         let (connected, err) = connected_providers_with_session(session, state, &reg);
         if let Some(e) = err {
-            state.items.push(TranscriptItem::System(e));
+            state.push_item(TranscriptItem::System(e));
         }
         connected
             .into_iter()
@@ -1580,7 +1657,7 @@ pub(in crate::interactive) fn trigger_providers_model_refresh_with_registry(
     for prov in providers {
         if !reg.provider_supports_live_discovery(&prov) {
             if single_target {
-                state.items.push(TranscriptItem::System(format!(
+                state.push_item(TranscriptItem::System(format!(
                     "Provider '{prov}' does not support live /models discovery."
                 )));
             }
@@ -1596,7 +1673,7 @@ pub(in crate::interactive) fn trigger_providers_model_refresh_with_registry(
             .or_else(|| mehh_ai::default_base_url(&prov).map(str::to_string));
 
         let Some(base_url) = base_url else {
-            state.items.push(TranscriptItem::System(format!(
+            state.push_item(TranscriptItem::System(format!(
                 "No base URL known for provider '{prov}'."
             )));
             continue;

@@ -120,19 +120,26 @@ async fn overflow_retry_resends_expanded_file_blocks() {
 #[test]
 fn test_permission_rule_status_reports_save_failure() {
     let saved = Ok::<(), anyhow::Error>(());
+    let bash_rule = crate::permissions::PermissionRule {
+        tool_name: "bash".into(),
+        arg_prefix: Some("cargo test".into()),
+        path_glob: None,
+        action: crate::permissions::PermissionAction::AlwaysAllow,
+    };
     assert_eq!(
-        permission_rule_status_message(true, "bash", Some(&saved)),
-        "Rule added: always allow tool 'bash'"
+        permission_rule_status_message(true, "bash", Some(&saved), Some(&bash_rule)),
+        "Rule added: allow 'bash' (arg_prefix: 'cargo test')"
     );
     assert_eq!(
-        permission_rule_status_message(false, "bash", None),
-        "Session rule added: always allow tool 'bash'"
+        permission_rule_status_message(false, "bash", None, Some(&bash_rule)),
+        "Session rule added: allow 'bash' (arg_prefix: 'cargo test')"
     );
 
     let failed = permission_rule_status_message(
         true,
         "bash",
         Some(&Err::<(), anyhow::Error>(anyhow::anyhow!("disk full"))),
+        None,
     );
     assert!(
         failed.contains("Could not save rule") && failed.contains("disk full"),
@@ -451,7 +458,7 @@ fn test_subagent_group_renders_nested_child_rows_keyed_by_tool_call_id() {
 fn test_subagent_group_render_shows_child_rows() {
     let session = make_test_session();
     let mut state = make_test_state();
-    state.items.push(TranscriptItem::Subagent {
+    state.push_item(TranscriptItem::Subagent {
         id: "tc_x".into(),
         mode: "coding".into(),
         status: "running".into(),
@@ -477,7 +484,7 @@ fn test_subagent_group_render_shows_child_rows() {
 fn test_subagent_finished_tool_row_does_not_repeat_status() {
     let session = make_test_session();
     let mut state = make_test_state();
-    state.items.push(TranscriptItem::Subagent {
+    state.push_item(TranscriptItem::Subagent {
         id: "tc_done".into(),
         mode: "coding".into(),
         status: "completed".into(),
@@ -645,14 +652,12 @@ fn test_subagent_terminal_events_update_only_the_matching_child_row() {
 fn test_render_interactive_frame() {
     let session = make_test_session();
     let mut state = make_test_state();
-    state
-        .items
-        .push(TranscriptItem::User("How are you?".to_string()));
-    state.items.push(TranscriptItem::Assistant {
+    state.push_item(TranscriptItem::User("How are you?".to_string()));
+    state.push_item(TranscriptItem::Assistant {
         thinking: "Let me check".to_string(),
         text: "I am functioning normally.".to_string(),
     });
-    state.items.push(TranscriptItem::ToolCall {
+    state.push_item(TranscriptItem::ToolCall {
         id: "tc_1".to_string(),
         name: "list_dir".to_string(),
         status: "completed".to_string(),
@@ -662,9 +667,7 @@ fn test_render_interactive_frame() {
         diff: None,
         duration_ms: None,
     });
-    state
-        .items
-        .push(TranscriptItem::System("System notice: ready".to_string()));
+    state.push_item(TranscriptItem::System("System notice: ready".to_string()));
 
     let editor = Editor::new().with_prefix("> ");
 
@@ -697,9 +700,7 @@ fn test_render_interactive_frame() {
     assert!(out.contains("Test Model"));
 
     // Incremental update test
-    state
-        .items
-        .push(TranscriptItem::User("Next question".to_string()));
+    state.push_item(TranscriptItem::User("Next question".to_string()));
     let lines2 = render_interactive_frame(&state, &editor, &session, 80, 24);
     renderer.render_frame(&mut term, lines2, true).unwrap();
     let out2 = term.full_output();
@@ -822,7 +823,7 @@ fn test_render_interactive_frame_hides_empty_queue_counters() {
 fn test_render_interactive_frame_tool_call_hides_internal_id() {
     let session = make_test_session();
     let mut state = make_test_state();
-    state.items.push(TranscriptItem::ToolCall {
+    state.push_item(TranscriptItem::ToolCall {
         id: "tc_secret_id".to_string(),
         name: "read".to_string(),
         status: "completed".to_string(),
@@ -849,9 +850,7 @@ fn test_render_interactive_frame_anchors_dock_and_footer_to_bottom() {
     let session = make_test_session();
     let mut state = make_test_state();
     for i in 0..3 {
-        state
-            .items
-            .push(TranscriptItem::User(format!("question {i}")));
+        state.push_item(TranscriptItem::User(format!("question {i}")));
     }
     let editor = Editor::new().with_placeholder("Type a message...");
     let lines = render_interactive_frame(&state, &editor, &session, 80, 24);
@@ -880,14 +879,12 @@ fn test_render_interactive_frame_uses_theme_tokens() {
     theme.tool_success = "\x1b[38;2;16;17;18m".to_string();
     state.theme = theme;
 
-    state
-        .items
-        .push(TranscriptItem::User("Hello there".to_string()));
-    state.items.push(TranscriptItem::Assistant {
+    state.push_item(TranscriptItem::User("Hello there".to_string()));
+    state.push_item(TranscriptItem::Assistant {
         thinking: "pondering".to_string(),
         text: "Hi".to_string(),
     });
-    state.items.push(TranscriptItem::ToolCall {
+    state.push_item(TranscriptItem::ToolCall {
         id: "t1".to_string(),
         name: "read".to_string(),
         status: "completed".to_string(),
@@ -897,7 +894,7 @@ fn test_render_interactive_frame_uses_theme_tokens() {
         diff: None,
         duration_ms: None,
     });
-    state.items.push(TranscriptItem::System("note".to_string()));
+    state.push_item(TranscriptItem::System("note".to_string()));
 
     let editor = Editor::new().with_prefix("> ");
     let lines = render_interactive_frame(&state, &editor, &session, 80, 24);
@@ -943,7 +940,7 @@ fn test_render_interactive_frame_uses_markdown_theme() {
     theme.md_heading = "\x1b[38;2;200;100;50m".to_string();
     state.theme = theme;
 
-    state.items.push(TranscriptItem::Assistant {
+    state.push_item(TranscriptItem::Assistant {
         thinking: String::new(),
         text: "# Custom Heading".to_string(),
     });
@@ -961,7 +958,7 @@ fn test_render_interactive_frame_uses_markdown_theme() {
 fn test_render_interactive_frame_respects_hide_thinking_block() {
     let mut session = make_test_session();
     let mut state = make_test_state();
-    state.items.push(TranscriptItem::Assistant {
+    state.push_item(TranscriptItem::Assistant {
         thinking: "secret reasoning".to_string(),
         text: "visible answer".to_string(),
     });
@@ -1125,7 +1122,7 @@ fn scroll_anchor_persists_across_frames() {
         } else {
             format!("line {i}")
         };
-        state.items.push(TranscriptItem::System(text));
+        state.push_item(TranscriptItem::System(text));
     }
     let editor = Editor::new();
     let _ = render_interactive_frame(&state, &editor, &session, 60, 15);
@@ -1136,8 +1133,8 @@ fn scroll_anchor_persists_across_frames() {
     let a = render_interactive_frame(&state, &editor, &session, 60, 15);
     let r1 = row_of(&a);
     assert!(r1.is_some(), "marker must be visible initially: {a:?}");
-    state.items.push(TranscriptItem::System("extra 1".into()));
-    state.items.push(TranscriptItem::System("extra 2".into()));
+    state.push_item(TranscriptItem::System("extra 1".into()));
+    state.push_item(TranscriptItem::System("extra 2".into()));
     let b = render_interactive_frame(&state, &editor, &session, 60, 15);
     assert_eq!(r1, row_of(&b), "marker moved after a streaming burst");
     let c = render_interactive_frame(&state, &editor, &session, 60, 15);
@@ -1151,7 +1148,7 @@ fn stacked_panels_fit_60x20() {
     let session = make_test_session();
     let mut state = make_test_state();
     for i in 0..20 {
-        state.items.push(TranscriptItem::System(format!("line {i}")));
+        state.push_item(TranscriptItem::System(format!("line {i}")));
     }
     state.is_busy = true;
     state.scroll_offset = 2;
@@ -1194,7 +1191,7 @@ fn completed_thinking_keeps_elapsed() {
     let now = std::time::Instant::now();
     *state.turn_started_at.lock().unwrap_or_else(|e| e.into_inner()) = Some(now - std::time::Duration::from_millis(4200));
     *state.turn_completed_at.lock().unwrap_or_else(|e| e.into_inner()) = Some(now);
-    state.items.push(TranscriptItem::Assistant {
+    state.push_item(TranscriptItem::Assistant {
         thinking: "reasoning".to_string(),
         text: String::new(),
     });
@@ -1208,7 +1205,7 @@ fn historical_thinking_keeps_its_own_elapsed() {
     let session = make_test_session();
     let mut state = make_test_state();
     for _ in 0..2 {
-        state.items.push(TranscriptItem::Assistant {
+        state.push_item(TranscriptItem::Assistant {
             thinking: "reasoning".to_string(),
             text: String::new(),
         });
@@ -1228,7 +1225,7 @@ fn only_active_thinking_shows_spinner() {
     let session = make_test_session();
     let mut state = make_test_state();
     for _ in 0..2 {
-        state.items.push(TranscriptItem::Assistant {
+        state.push_item(TranscriptItem::Assistant {
             thinking: "alpha\nbeta\ngamma\ndelta".to_string(),
             text: String::new(),
         });
@@ -1244,7 +1241,7 @@ fn only_active_thinking_shows_spinner() {
 fn transcript_cache_includes_render_time_flags() {
     let mut session = make_test_session();
     let mut state = make_test_state();
-    state.items.push(TranscriptItem::Assistant {
+    state.push_item(TranscriptItem::Assistant {
         thinking: "alpha\nbeta\ngamma\ndelta".to_string(),
         text: String::new(),
     });
@@ -1620,7 +1617,7 @@ fn render_now_keeps_renderer_state_and_does_not_home() {
 fn test_frame_updates_stay_aligned_on_screen() {
     let session = make_test_session();
     let mut state = make_test_state();
-    state.items.push(TranscriptItem::User("hello".to_string()));
+    state.push_item(TranscriptItem::User("hello".to_string()));
 
     let mut editor = Editor::new().with_placeholder("Type a message...");
     let mut term = mehh_tui::MockTerminal::new(80, 24);
@@ -3329,7 +3326,7 @@ async fn settings_60x20_lower_rows_with_status_and_scroll_preserve_borders() {
     let mut session = make_test_session();
     let mut state = make_test_state();
     state.settings_file = Some(settings_file);
-    state.items.push(TranscriptItem::System("Turn 1".to_string()));
+    state.push_item(TranscriptItem::System("Turn 1".to_string()));
     state.scroll_offset = 1;
     let (agent_tx, _agent_rx) = tokio::sync::mpsc::unbounded_channel::<AgentSignal>();
     let kb = Keybindings::default_bindings();
@@ -4094,7 +4091,7 @@ async fn test_mouse_clicks_across_header_footer_scroll_modal_settings_approval_a
     );
     assert!(state.selector.is_none());
 
-    state.items.push(TranscriptItem::User("hello".to_string()));
+    state.push_item(TranscriptItem::User("hello".to_string()));
     render_interactive_frame(&state, &editor, &session, 100, 28);
 
     // Header: model pill, mode pill, session pill, + new pill
@@ -4225,7 +4222,7 @@ async fn test_mouse_clicks_across_header_footer_scroll_modal_settings_approval_a
     );
 
     for i in 0..40 {
-        state.items.push(TranscriptItem::System(format!("line {i}")));
+        state.push_item(TranscriptItem::System(format!("line {i}")));
     }
     state.scroll_offset = 5;
     render_interactive_frame(&state, &editor, &session, 100, 24);
@@ -4902,7 +4899,7 @@ async fn test_scroll_to_bottom_click_isolated_during_modals_and_tool_approval_re
     let editor = Editor::new();
 
     for i in 0..40 {
-        state.items.push(TranscriptItem::System(format!("line {i}")));
+        state.push_item(TranscriptItem::System(format!("line {i}")));
     }
     state.scroll_offset = 3;
 
@@ -4993,14 +4990,14 @@ fn render_sanitizes_untrusted_csi_osc_and_bidi_from_transcript_and_modals() {
     let session = make_test_session();
     let mut state = make_test_state();
     state.status = Some("status \x1b[2J\u{202E}evil".to_string());
-    state.items.push(TranscriptItem::User(
+    state.push_item(TranscriptItem::User(
         "user \x1b[31mred\x1b[0m \u{2066}bidi".to_string(),
     ));
-    state.items.push(TranscriptItem::Assistant {
+    state.push_item(TranscriptItem::Assistant {
         thinking: "think \x1b]52;c;AAAA\x07 \u{202E}hidden".to_string(),
         text: "answer \x1b[2J\x1bc \u{202D}visible".to_string(),
     });
-    state.items.push(TranscriptItem::ToolCall {
+    state.push_item(TranscriptItem::ToolCall {
         id: "tc_1".to_string(),
         name: "bash\x1b[2J".to_string(),
         status: "running".to_string(),
@@ -5010,7 +5007,7 @@ fn render_sanitizes_untrusted_csi_osc_and_bidi_from_transcript_and_modals() {
         diff: Some("+add \x1b[2J\u{202E}row".to_string()),
         duration_ms: None,
     });
-    state.items.push(TranscriptItem::Subagent {
+    state.push_item(TranscriptItem::Subagent {
         id: "sub_1".to_string(),
         mode: "coding\u{202E}".to_string(),
         status: "running".to_string(),
@@ -5022,7 +5019,7 @@ fn render_sanitizes_untrusted_csi_osc_and_bidi_from_transcript_and_modals() {
             detail: "read \x1b]0;title\x07\u{2066}x".to_string(),
         }],
     });
-    state.items.push(TranscriptItem::System(
+    state.push_item(TranscriptItem::System(
         "sys \x1b[2J\x1b]52;c;QQ==\x07\u{202E}notice".to_string(),
     ));
 
@@ -5063,11 +5060,11 @@ fn theme_generation_effective_elapsed_and_subagent_child_invalidate_transcript_c
     let now = std::time::Instant::now();
     *state.turn_started_at.lock().unwrap() = Some(now - Duration::from_millis(500));
     *state.turn_completed_at.lock().unwrap() = Some(now);
-    state.items.push(TranscriptItem::Assistant {
+    state.push_item(TranscriptItem::Assistant {
         thinking: "step 1".to_string(),
         text: "hello".to_string(),
     });
-    state.items.push(TranscriptItem::Subagent {
+    state.push_item(TranscriptItem::Subagent {
         id: "sub_1".to_string(),
         mode: "coding".to_string(),
         status: "completed".to_string(),
@@ -5271,7 +5268,7 @@ fn frame_truncates_to_height_and_aligns_scrollbar_without_chopping_user_turn() {
     let session = make_test_session();
     let mut state = make_test_state();
     for i in 0..30 {
-        state.items.push(TranscriptItem::User(format!("turn {i}")));
+        state.push_item(TranscriptItem::User(format!("turn {i}")));
     }
     let editor = Editor::new();
     let tall = render_interactive_frame(&state, &editor, &session, 60, 16);
@@ -5651,10 +5648,10 @@ fn perf_baseline_and_fingerprints_tui_and_web() {
         state.scroll_offset = 12;
         for i in 0..80usize {
             match i % 5 {
-                0 => state.items.push(TranscriptItem::User(format!(
+                0 => state.push_item(TranscriptItem::User(format!(
                     "Prompt #{i}: inspect module rendering and table formatting for perf workload"
                 ))),
-                1 => state.items.push(TranscriptItem::Assistant {
+                1 => state.push_item(TranscriptItem::Assistant {
                     thinking: "Line one reasoning\nLine two reasoning\nLine three reasoning"
                         .to_string(),
                     text: format!(
@@ -5663,7 +5660,7 @@ fn perf_baseline_and_fingerprints_tui_and_web() {
                          ```rust\nfn step_{i}(v: usize) -> usize {{ v + 1 }}\n```"
                     ),
                 }),
-                2 => state.items.push(TranscriptItem::ToolCall {
+                2 => state.push_item(TranscriptItem::ToolCall {
                     id: format!("tc_{i}"),
                     name: "read".to_string(),
                     status: if i >= 75 {
@@ -5677,7 +5674,7 @@ fn perf_baseline_and_fingerprints_tui_and_web() {
                     diff: Some("--- a/x.rs\n+++ b/x.rs\n@@ -1 +1 @@\n-old\n+new".to_string()),
                     duration_ms: Some(12),
                 }),
-                3 => state.items.push(TranscriptItem::Subagent {
+                3 => state.push_item(TranscriptItem::Subagent {
                     id: format!("sub_{i}"),
                     mode: "research".to_string(),
                     status: if i >= 78 {
@@ -5693,9 +5690,7 @@ fn perf_baseline_and_fingerprints_tui_and_web() {
                         detail: "completed".to_string(),
                     }],
                 }),
-                _ => state
-                    .items
-                    .push(TranscriptItem::System(format!("System notice #{i}"))),
+                _ => state.push_item(TranscriptItem::System(format!("System notice #{i}"))),
             }
         }
         let mut editor = Editor::new()
@@ -6270,7 +6265,7 @@ async fn i27_open_model_picker_click_is_ignored_while_busy() {
     let mut session = make_test_session();
     let mut state = make_test_state();
     state.is_busy = true;
-    state.items.push(TranscriptItem::User("working".to_string()));
+    state.push_item(TranscriptItem::User("working".to_string()));
     let mut editor = Editor::new();
     let mut wheel = WheelScrollAccelerator::default();
     let kb = Keybindings::default_bindings();
@@ -6356,13 +6351,13 @@ fn i29_historical_assistant_does_not_inherit_live_elapsed_ms() {
     let now = std::time::Instant::now();
     *state.turn_started_at.lock().unwrap() = Some(now - Duration::from_millis(4200));
     *state.turn_completed_at.lock().unwrap() = Some(now);
-    state.items.push(TranscriptItem::User("turn 1".to_string()));
-    state.items.push(TranscriptItem::Assistant {
+    state.push_item(TranscriptItem::User("turn 1".to_string()));
+    state.push_item(TranscriptItem::Assistant {
         thinking: "old reasoning".to_string(),
         text: "old answer".to_string(),
     });
-    state.items.push(TranscriptItem::User("turn 2".to_string()));
-    state.items.push(TranscriptItem::Assistant {
+    state.push_item(TranscriptItem::User("turn 2".to_string()));
+    state.push_item(TranscriptItem::Assistant {
         thinking: "new reasoning".to_string(),
         text: "new answer".to_string(),
     });
@@ -6390,7 +6385,7 @@ fn minor_fixes_scroll_pill_label_and_hidden_when_fits() {
 
     let session = make_test_session();
     let mut state = make_test_state();
-    state.items.push(TranscriptItem::System("short".to_string()));
+    state.push_item(TranscriptItem::System("short".to_string()));
     state.scroll_offset = 3;
     let frame = render_interactive_frame(&state, &Editor::new(), &session, 80, 24);
     let plain = mehh_tui::strip_ansi(&frame.join("\n"));
@@ -6589,7 +6584,7 @@ async fn i29_drain_agent_signals_async_updates_turn_timestamps_and_thinking_elap
     let mut state = make_test_state();
     let started = std::time::Instant::now() - Duration::from_millis(500);
     *state.turn_started_at.lock().unwrap() = Some(started);
-    state.items.push(TranscriptItem::Assistant {
+    state.push_item(TranscriptItem::Assistant {
         thinking: "thought".to_string(),
         text: "answer".to_string(),
     });
@@ -6663,13 +6658,13 @@ fn completed_transcript_items_reuse_arc_lines_across_busy_ticks() {
     let mut state = make_test_state();
     let editor = Editor::new();
 
-    state.items.push(TranscriptItem::Assistant {
+    state.push_item(TranscriptItem::Assistant {
         thinking: "prior thinking".to_string(),
         text: "prior answer".to_string(),
     });
     state.thinking_elapsed.lock().unwrap().insert(0, 1200);
-    state.items.push(TranscriptItem::User("next".to_string()));
-    state.items.push(TranscriptItem::Assistant {
+    state.push_item(TranscriptItem::User("next".to_string()));
+    state.push_item(TranscriptItem::Assistant {
         thinking: "active thinking".to_string(),
         text: String::new(),
     });
@@ -6877,9 +6872,9 @@ fn scrollbar_resets_sgr_before_padding_on_wrapped_inline_code() {
     let editor = Editor::new().with_prefix("> ");
 
     for i in 0..20 {
-        state.items.push(TranscriptItem::System(format!("filler {i}")));
+        state.push_item(TranscriptItem::System(format!("filler {i}")));
     }
-    state.items.push(TranscriptItem::Assistant {
+    state.push_item(TranscriptItem::Assistant {
         thinking: String::new(),
         text: "- PS error: `The token '&&' is not a valid statement separator.`".to_string(),
     });
@@ -7167,6 +7162,18 @@ async fn session_command_reports_cache_hit_percentage_and_handles_zero_tokens() 
     assert!(
         with_usage_out.contains("Cache: 2400 read, 100 write (80.0% hit)"),
         "expected 80.0% hit including Usage entry, got: {with_usage_out}"
+    );
+    assert!(!with_usage_out.contains("Context Savings:"));
+
+    session.record_context_savings(10_000, 2_000);
+    handle_slash_command("/session", &mut session, &mut state, None, false).await;
+    let with_savings_out = match state.items.last() {
+        Some(TranscriptItem::System(s)) => s.clone(),
+        other => panic!("expected system item with Context Savings, got {other:?}"),
+    };
+    assert!(
+        with_savings_out.contains("Context Savings: 8000 / 10000 bytes (80.0% saved)"),
+        "expected Context Savings summary, got: {with_savings_out}"
     );
 }
 
@@ -7668,15 +7675,19 @@ async fn sandbox_command_and_settings_rows_preserve_indices_and_enforce_trust() 
     };
     assert!(audit_out.contains("Security Audit:"));
 
-    // Settings rows: 0..7 unchanged (theme at 3, steering_mode at 5); sandbox appended at 8..10.
+    // Settings rows: 0..7 unchanged (theme at 3, steering_mode at 5); sandbox at 8..10; wave1..3 perf at 11..14.
     let list = build_settings_list(&session.settings);
     let items = &list.items;
-    assert_eq!(items.len(), 11);
+    assert_eq!(items.len(), 15);
     assert_eq!(items[3].id, "theme");
     assert_eq!(items[5].id, "steering_mode");
     assert_eq!(items[8].id, "sandbox_policy");
     assert_eq!(items[9].id, "sandbox_network");
     assert_eq!(items[10].id, "sandbox_strict");
+    assert_eq!(items[11].id, "harness_profile");
+    assert_eq!(items[12].id, "sticky_lead_worker");
+    assert_eq!(items[13].id, "auxiliary_model");
+    assert_eq!(items[14].id, "auto_verify");
 
     // copy_toggle updates only the targeted sandbox subfield while preserving domains/roots.
     let mut target = Settings {
@@ -8025,7 +8036,7 @@ fn step3_close_modal_guard_and_render_invariants() {
     // [M9.1b] scroll_anchor must NOT accumulate phantom new lines when terminal width shrinks
     let mut wrap_state = make_test_state();
     for i in 0..8 {
-        wrap_state.items.push(TranscriptItem::System(format!(
+        wrap_state.push_item(TranscriptItem::System(format!(
             "line {i}: {}",
             "word ".repeat(14)
         )));
@@ -8211,9 +8222,7 @@ async fn step4_signals_busy_guards_and_error_preview_cap() {
             },
         },
     );
-    state
-        .items
-        .push(TranscriptItem::System("Queued follow-up".to_string()));
+    state.push_item(TranscriptItem::System("Queued follow-up".to_string()));
     apply_agent_event(
         &mut state,
         &AgentEvent::MessageUpdate {
@@ -8287,17 +8296,13 @@ async fn step4_signals_busy_guards_and_error_preview_cap() {
 
     // [M8.2] An aborted/failed empty Turn 2 must NOT overwrite Turn 1's thinking_elapsed
     let mut m82_state = make_test_state();
-    m82_state
-        .items
-        .push(TranscriptItem::User("turn 1".to_string()));
-    m82_state.items.push(TranscriptItem::Assistant {
+    m82_state.push_item(TranscriptItem::User("turn 1".to_string()));
+    m82_state.push_item(TranscriptItem::Assistant {
         thinking: "t1".to_string(),
         text: "a1".to_string(),
     });
     m82_state.thinking_elapsed.lock().unwrap().insert(1, 1234);
-    m82_state
-        .items
-        .push(TranscriptItem::User("turn 2".to_string()));
+    m82_state.push_item(TranscriptItem::User("turn 2".to_string()));
     m82_state.turn_start_idx = Some(2);
     *m82_state.turn_started_at.lock().unwrap() =
         Some(std::time::Instant::now() - Duration::from_millis(50));
@@ -8520,7 +8525,7 @@ async fn wave4b_2_async_signals_and_key_clearing() {
     );
 
     // 2. MessageEnd backfills thinking when text is already present, and vice versa
-    state.items.push(TranscriptItem::Assistant {
+    state.push_item(TranscriptItem::Assistant {
         thinking: String::new(),
         text: "existing text".to_string(),
     });
@@ -9416,7 +9421,7 @@ async fn unit4_review_fixes_interactive_guards_and_reconnect_generation() {
         "Login selector must be guarded when busy: {busy_login_msg}"
     );
 
-    state.items.clear();
+    state.clear_items();
     state.selector = Some(super::state::Selector {
         kind: super::state::SelectorKind::ConnectInput,
         list: mehh_tui::SelectList::new(Vec::new(), 5),
@@ -9608,7 +9613,7 @@ async fn part3_interactive_security_and_edge_cases() {
         list,
         settings_list: Some(detail),
     });
-    refresh_settings_selector_with_status(&mut state, &snap, Some("sandbox_policy"), None);
+    refresh_settings_selector_with_status(&mut state, &snap, Some("sandbox_policy"), None, true);
     let sel = state.selector.as_ref().unwrap();
     assert_eq!(sel.list.filter, "sandbox");
 }
@@ -10016,9 +10021,9 @@ fn regression_render_budget_small_terminals_and_utilities() {
     state.close_modal();
     state.pending_approval = None;
     for i in 0..25 {
-        state.items.push(TranscriptItem::User(format!("turn line {i}")));
+        state.push_item(TranscriptItem::User(format!("turn line {i}")));
     }
-    state.items.push(TranscriptItem::Assistant {
+    state.push_item(TranscriptItem::Assistant {
         thinking: "step 1\nstep 2\nstep 3\nstep 4".to_string(),
         text: "final answer".to_string(),
     });
@@ -10291,7 +10296,7 @@ async fn regression_settings_thinking_snapshot_filter_clamp_and_models_file_cach
         list,
         settings_list: Some(sl),
     });
-    refresh_settings_selector_with_status(&mut state, &session.settings, None, None);
+    refresh_settings_selector_with_status(&mut state, &session.settings, None, None, true);
     let sel = state.selector.as_ref().unwrap();
     let max_idx = sel.settings_list.as_ref().unwrap().filtered_indices().len().saturating_sub(1);
     assert!(sel.list.selected <= max_idx);
@@ -10400,8 +10405,8 @@ async fn phase3_render_and_markdown_regressions() {
 
     // 4. Diff exact-width lines reset ANSI styles (`\x1b[0m`), thinking spinner stops once text
     //    streams, scroll pill sits above footer/prompt, and width==1 does not overflow.
-    state.items.clear();
-    state.items.push(TranscriptItem::ToolCall {
+    state.clear_items();
+    state.push_item(TranscriptItem::ToolCall {
         id: "t1".to_string(),
         name: "edit".to_string(),
         status: "done".to_string(),
@@ -10423,9 +10428,9 @@ async fn phase3_render_and_markdown_regressions() {
         "exact-width diff line must reset ANSI color before border/scrollbar"
     );
 
-    state.items.clear();
+    state.clear_items();
     state.is_busy = true;
-    state.items.push(TranscriptItem::Assistant {
+    state.push_item(TranscriptItem::Assistant {
         thinking: "analyzing".to_string(),
         text: "partial answer".to_string(),
     });
@@ -10442,9 +10447,9 @@ async fn phase3_render_and_markdown_regressions() {
     );
     state.is_busy = false;
 
-    state.items.clear();
+    state.clear_items();
     for i in 0..30 {
-        state.items.push(TranscriptItem::System(format!("line {i}")));
+        state.push_item(TranscriptItem::System(format!("line {i}")));
     }
     state.scroll_offset = 3;
     let scrolled = render_interactive_frame(&mut state, &editor, &session, 60, 12);
@@ -10784,7 +10789,7 @@ async fn post_review_fixes_regressions() {
     state.fg_op_handle = Some(dummy_handle);
     state.fg_prep_had_mcp_refresh = true;
     state.last_prompt_text = Some("check @missing.txt".to_string());
-    state.items.push(TranscriptItem::User("check @missing.txt".to_string()));
+    state.push_item(TranscriptItem::User("check @missing.txt".to_string()));
     agent_tx
         .send(AgentSignal::PrepFailed {
             op_generation: 7,
@@ -10832,7 +10837,7 @@ async fn post_review_fixes_regressions() {
 
     // 3. ThinkingEnd freezes thinking_elapsed before TurnEnded
     state.is_busy = false;
-    state.items.clear();
+    state.clear_items();
     *mehh_ai::lock_recover(&state.turn_started_at) =
         Some(std::time::Instant::now() - std::time::Duration::from_millis(500));
     apply_agent_event(&mut state, &AgentEvent::AgentStart);
@@ -11074,9 +11079,9 @@ fn item_revisions_hit_transcript_cache_without_rehashing_and_invalidate_on_bump(
         thinking: String::new(),
         text: "first reply".to_string(),
     });
-    assert_eq!(state.item_revisions.len(), 2);
-    let rev0 = state.item_revisions[0];
-    let rev1 = state.item_revisions[1];
+    assert_eq!(state.items.revisions().len(), 2);
+    let rev0 = state.items.revisions()[0];
+    let rev1 = state.items.revisions()[1];
     assert!(rev0 > 0 && rev1 > rev0);
 
     let dir = crate::TempTestDir::new("rev_cache_render");
@@ -11090,12 +11095,11 @@ fn item_revisions_hit_transcript_cache_without_rehashing_and_invalidate_on_bump(
         assert_eq!(cache[1].as_ref().unwrap().item_rev, Some(rev1));
     }
 
-    // Mutate item 1 via bump_item_revision -> cache misses on next render & updates item_rev.
-    if let TranscriptItem::Assistant { text, .. } = &mut state.items[1] {
+    // Mutate item 1 via item_mut -> cache misses on next render & updates item_rev.
+    if let Some(TranscriptItem::Assistant { text, .. }) = state.item_mut(1) {
         *text = "updated reply".to_string();
     }
-    state.bump_item_revision(1);
-    let rev1_new = state.item_revisions[1];
+    let rev1_new = state.items.revisions()[1];
     assert!(rev1_new > rev1);
     let lines = render_interactive_frame(&state, &editor, &session, 80, 24);
     let frame_str = lines.join("\n");
@@ -11135,7 +11139,7 @@ async fn compaction_bounds_state_items_and_preserves_recent_items() {
         "compaction must bound transcript items, got {}",
         state.items.len()
     );
-    assert_eq!(state.items.len(), state.item_revisions.len());
+    assert_eq!(state.items.len(), state.items.revisions().len());
     assert!(
         matches!(state.items.last(), Some(TranscriptItem::System(s)) if s.contains("Compaction complete: summary text")),
         "compaction notice must stay at tail"
@@ -12445,4 +12449,470 @@ fn compact_cwd_cache_tracks_cwd_changes_and_sanitizes() {
     );
     let header2_plain = mehh_tui::strip_ansi(&frame2[0]);
     assert!(header2_plain.contains(&second_cached.2));
+}
+
+#[tokio::test]
+async fn w0_3_cycle_model_hotkey_switches_records_entry_and_blocks_busy() {
+    let dir = crate::TempTestDir::new("w0_3_cycle_model");
+    let mut session = make_test_session_in(dir.path().to_path_buf());
+    session
+        .session_mut()
+        .append_message(mehh_ai::Message::User(mehh_ai::UserMessage {
+            content: mehh_ai::UserContent::Text("hi".into()),
+            timestamp: mehh_ai::now_ms(),
+        }))
+        .unwrap();
+    let m1 = session.model.clone();
+    let mut m2 = mehh_ai::faux_model();
+    m2.id = "faux-second".to_string();
+    m2.name = "Faux Second".to_string();
+    session.set_scoped_models(vec![m1.clone(), m2.clone()]);
+    let mut state = make_test_state();
+
+    // Busy guard must block cycling.
+    super::events::handle_cycle_model_hotkey(&mut session, &mut state, true).await;
+    assert_eq!(session.model.id, "test-model");
+    assert!(
+        state.items.iter().any(|it| matches!(it, TranscriptItem::System(s) if s.contains("Cannot switch models"))),
+        "busy CycleModel must warn user"
+    );
+
+    // Idle cycling switches model and appends ModelChange.
+    super::events::handle_cycle_model_hotkey(&mut session, &mut state, false).await;
+    assert_eq!(session.model.id, "faux-second");
+    assert!(
+        session.session().entries().iter().any(|e| matches!(
+            &e.kind,
+            crate::session::SessionEntryKind::ModelChange { model_id, .. } if model_id == "faux-second"
+        )),
+        "CycleModel must record ModelChange on non-empty session"
+    );
+
+    let hotkeys = super::commands::format_hotkeys(&Keybindings::default_bindings());
+    assert!(hotkeys.to_ascii_lowercase().contains("alt+m"), "{hotkeys}");
+}
+
+#[tokio::test]
+async fn w0_3_resume_slash_command_opens_by_id_or_prefix_and_import_checks_protected() {
+    let _env_lock = crate::ENV_MUTEX.lock().await;
+    let dir = crate::TempTestDir::new("w0_3_resume_cmd");
+    let home = dir.path().join("home");
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&ws).unwrap();
+    let _home = crate::HomeGuard::enter(&home, &_env_lock);
+
+    let custom_dir = dir.path().join("custom_sess");
+    std::fs::create_dir_all(&custom_dir).unwrap();
+    let mut target_mgr = SessionManager::create_file_in_dir(&custom_dir, &ws).unwrap();
+    target_mgr
+        .append_message(mehh_ai::Message::User(mehh_ai::UserMessage {
+            content: mehh_ai::UserContent::Text("target prompt".into()),
+            timestamp: mehh_ai::now_ms(),
+        }))
+        .unwrap();
+    let target_id = target_mgr.session_id().to_string();
+    let prefix = &target_id[..8.min(target_id.len())];
+
+    let active_mgr = SessionManager::create_file_in_dir(&custom_dir, &ws).unwrap();
+    let mut session = AgentSession::new(
+        ws.clone(),
+        mehh_ai::faux_model(),
+        Arc::new(mehh_ai::FauxProvider::new()),
+        active_mgr,
+        Settings::default(),
+    );
+    let mut state = make_test_state();
+
+    let out = super::commands::handle_slash_command(
+        &format!("/resume {prefix}"),
+        &mut session,
+        &mut state,
+        None,
+        false,
+    )
+    .await;
+    assert_eq!(out, SlashCommandOutcome::Handled);
+    assert_eq!(session.session().session_id(), target_id);
+}
+
+#[tokio::test]
+async fn w0_3_ready_for_turn_compaction_bounds_transcript_items() {
+    let dir = crate::TempTestDir::new("w0_3_ready_bound");
+    let mut session = make_test_session_in(dir.path().to_path_buf());
+    session
+        .session_mut()
+        .append_message(mehh_ai::Message::User(mehh_ai::UserMessage {
+            content: mehh_ai::UserContent::Text("msg1".into()),
+            timestamp: mehh_ai::now_ms(),
+        }))
+        .unwrap();
+    let kept_id = session.session().entries()[0].id.clone();
+
+    let mut state = make_test_state();
+    for i in 0..350 {
+        state.push_item(TranscriptItem::System(format!("item-{i}")));
+    }
+    let (agent_tx, _agent_rx) = tokio::sync::mpsc::unbounded_channel();
+    let signal = super::events::AgentSignal::ReadyForTurn(Box::new(
+        super::events::ReadyForTurnPayload {
+            op_generation: state.active_fg_op_gen,
+            prompt_text: "next".to_string(),
+            blocks: Vec::new(),
+            provider_name: "faux".to_string(),
+            new_api_key: crate::agent_session::ApiKeyRefreshOutcome::Skip,
+            new_worker_api_key: None,
+            compaction: Some(("compacted".to_string(), kept_id, 500)),
+            worker_warning: None,
+            warning: None,
+            mcp_refresh_results: None,
+            cancel: CancellationToken::new(),
+        },
+    ));
+    let _ = super::events::handle_agent_signal_async(signal, &mut session, &mut state, &agent_tx).await;
+    assert!(
+        state.items.len() <= super::state::MAX_POST_COMPACTION_ITEMS,
+        "ReadyForTurn compaction must bound state.items, got {}",
+        state.items.len()
+    );
+}
+
+#[test]
+fn w0_3_tool_approval_hides_always_for_unscopeable_and_prep_failed_pops_past_system_msg() {
+    let dir = crate::TempTestDir::new("w0_3_i5_m3");
+    let session = make_test_session_in(dir.path().to_path_buf());
+    let mut state = make_test_state();
+
+    // I5: web_search cannot be auto-scoped -> only Allow once + Deny shown.
+    let (tx, _rx) = tokio::sync::oneshot::channel();
+    let mut args = serde_json::Map::new();
+    args.insert("query".into(), serde_json::json!("rust"));
+    super::events::apply_agent_signal(
+        super::events::AgentSignal::ToolApprovalRequest(Box::new(PendingApproval {
+            tool_name: "web_search".into(),
+            args,
+            reason: "search".into(),
+            preview: None,
+            reply_tx: tx,
+        })),
+        &mut make_test_session_in(dir.path().to_path_buf()),
+        &mut state,
+    );
+    let sel = state.selector.as_ref().expect("approval selector");
+    let ids: Vec<&str> = sel.list.items.iter().map(|i| i.id.as_str()).collect();
+    assert!(!ids.contains(&"allow_session"), "un-scopeable tool must not offer allow_session: {ids:?}");
+    assert!(!ids.contains(&"always_allow"), "un-scopeable tool must not offer always_allow: {ids:?}");
+
+    // M3: PrepFailed removes matching User bubble even when SystemMessage sits after it.
+    let mut state2 = make_test_state();
+    state2.last_prompt_text = Some("my prompt".to_string());
+    state2.push_item(TranscriptItem::User("my prompt".to_string()));
+    state2.push_item(TranscriptItem::System("async MCP notice".to_string()));
+    let mut prep_failed = super::events::AgentSignal::PrepFailed {
+        op_generation: state2.active_fg_op_gen,
+        message: "err".to_string(),
+        restore_editor_text: Some("my prompt".to_string()),
+        had_mcp_refresh: false,
+    };
+    let mut sess2 = session;
+    super::events::preprocess_prep_signal(&mut prep_failed, None, &mut sess2, &mut state2, false);
+    assert!(
+        !state2.items.iter().any(|it| matches!(it, TranscriptItem::User(u) if u == "my prompt")),
+        "PrepFailed must remove matching User bubble past intervening SystemMessage"
+    );
+    assert!(
+        state2.items.iter().any(|it| matches!(it, TranscriptItem::System(s) if s == "async MCP notice")),
+        "PrepFailed must preserve intervening SystemMessage"
+    );
+}
+
+#[test]
+fn w0_3_untrusted_session_hides_auto_mode_from_settings_and_mode_autocomplete() {
+    let settings = Settings::default();
+    let sl = super::commands::build_settings_list_with_themes(&settings, None, false);
+    let mode_item = sl.items.iter().find(|i| i.id == "permission_mode").unwrap();
+    assert!(
+        !mode_item.values.iter().any(|v| v == "auto"),
+        "untrusted settings list must hide 'auto' mode: {:?}",
+        mode_item.values
+    );
+
+    let dir = crate::TempTestDir::new("w0_3_m4_ac");
+    let untrusted = AgentSession::new_with_trust(
+        dir.path().to_path_buf(),
+        mehh_ai::faux_model(),
+        Arc::new(mehh_ai::FauxProvider::new()),
+        SessionManager::in_memory(dir.path()),
+        Settings::default(),
+        false,
+    );
+    let plan = super::commands::slash_argument_candidates("/mode", " ", 6, Some(&untrusted), None)
+        .expect("/mode autocomplete");
+    assert!(
+        !plan.candidates.iter().any(|c| c.id == "auto"),
+        "/mode autocomplete must hide 'auto' when untrusted"
+    );
+}
+
+#[tokio::test]
+async fn ui_affordance_runtime_contract_slash_args_hotkeys_and_approvals() {
+    // (a) Every command with argument autocomplete behaves differently with an arg vs no-arg.
+    let dir = crate::TempTestDir::new("ui_affordance_contract");
+    let mut session = make_test_session_in(dir.path().to_path_buf());
+    session
+        .session_mut()
+        .append_message(mehh_ai::Message::User(mehh_ai::UserMessage {
+            content: mehh_ai::UserContent::Text("hi".into()),
+            timestamp: mehh_ai::now_ms(),
+        }))
+        .unwrap();
+    let mut state = make_test_state();
+
+    // Record a drifted edit transaction so `/undo` (blocked by drift) differs from `/undo --force` (reverts).
+    let write_tool = session.tools().iter().find(|t| t.name() == "write").unwrap().clone();
+    write_tool
+        .execute(
+            "w_contract",
+            serde_json::json!({ "path": "drift_contract.txt", "content": "v1" })
+                .as_object()
+                .unwrap()
+                .clone(),
+            CancellationToken::new(),
+            None,
+        )
+        .await
+        .unwrap();
+    std::fs::write(dir.path().join("drift_contract.txt"), "external_drift").unwrap();
+
+    for (cmd, sample_arg) in [
+        ("/thinking", "off"),
+        ("/theme", "light"),
+        ("/settings", "auto_compact off"),
+        ("/model", "nonexistent-model-xyz"),
+        ("/resume", "nonexistent-session-xyz"),
+        ("/tree", "nonexistent-entry-xyz"),
+        ("/mcp", "resources"),
+        ("/connect", "openai"),
+        ("/login", "openai sk-test-key"),
+        ("/logout", "openai"),
+        ("/undo", "--force"),
+        ("/sandbox", "policy read-only"),
+        ("/mode", "chat"),
+    ] {
+        // Check autocomplete produces candidates for this command
+        let ac = super::commands::slash_argument_candidates(cmd, " ", cmd.len() + 1, Some(&session), Some("dark"));
+        assert!(ac.is_some(), "expected slash_argument_candidates for {cmd}");
+
+        let mut st_noarg = make_test_state();
+        let out_noarg = super::commands::handle_slash_command(cmd, &mut session, &mut st_noarg, None, false).await;
+        let mut st_arg = make_test_state();
+        let out_arg = super::commands::handle_slash_command(&format!("{cmd} {sample_arg}"), &mut session, &mut st_arg, None, false).await;
+        assert!(
+            out_noarg != out_arg
+                || st_noarg.selector.as_ref().map(|s| s.kind)
+                    != st_arg.selector.as_ref().map(|s| s.kind)
+                || st_noarg.connect_provider_target != st_arg.connect_provider_target
+                || st_noarg.items.len() != st_arg.items.len()
+                || st_noarg.items.last() != st_arg.items.last(),
+            "command {cmd} ignored argument '{sample_arg}'"
+        );
+    }
+
+    // (b) ToolApprovalRequest shows `always_allow` iff `build_scoped_approval_rule` succeeds.
+    let mut cases: Vec<(&str, serde_json::Map<String, serde_json::Value>)> = Vec::new();
+    for (name, json_args) in [
+        ("bash", serde_json::json!({"command": "cargo test"})),
+        ("bash", serde_json::json!({"command": "echo hi && rm -rf /tmp/x"})),
+        ("powershell", serde_json::json!({"command": "Get-ChildItem"})),
+        ("read", serde_json::json!({"path": "."})),
+        ("write", serde_json::json!({"path": "out.txt", "content": "x"})),
+        ("edit", serde_json::json!({"path": "out.txt", "oldText": "a", "newText": "b"})),
+        ("ls", serde_json::json!({})),
+        ("find", serde_json::json!({"pattern": "*.rs"})),
+        ("grep", serde_json::json!({"pattern": "fn"})),
+        ("analyze", serde_json::json!({"path": "."})),
+        ("undo_edit", serde_json::json!({})),
+        ("web_fetch", serde_json::json!({"url": "https://example.com/page"})),
+        ("web_search", serde_json::json!({"query": "rust"})),
+        ("apply_patch", serde_json::json!({"patch": "*** Begin Patch\n*** End Patch\n"})),
+        ("codemode", serde_json::json!({"code": "1+1"})),
+        ("subagent", serde_json::json!({"task": "hi"})),
+    ] {
+        cases.push((name, json_args.as_object().unwrap().clone()));
+    }
+    for (tool_name, args) in cases {
+        let mut st = make_test_state();
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        super::events::apply_agent_signal(
+            super::events::AgentSignal::ToolApprovalRequest(Box::new(PendingApproval {
+                tool_name: tool_name.to_string(),
+                args: args.clone(),
+                reason: "test".to_string(),
+                preview: None,
+                reply_tx: tx,
+            })),
+            &mut session,
+            &mut st,
+        );
+        let sel = st.selector.as_ref().expect("approval selector");
+        let offers_always = sel.list.items.iter().any(|i| i.id == "always_allow");
+        let rule_res = super::events::build_scoped_approval_rule(tool_name, &args, &session.cwd, true);
+        assert_eq!(
+            offers_always,
+            rule_res.is_ok(),
+            "ToolApprovalRequest always_allow ({offers_always}) diverged from build_scoped_approval_rule ({rule_res:?}) for {tool_name} args={args:?}"
+        );
+    }
+
+    // (c) format_hotkeys advertises Alt+M and Ctrl+T.
+    let hotkeys = super::commands::format_hotkeys(&Keybindings::default_bindings());
+    assert!(hotkeys.contains("alt+m"), "{hotkeys}");
+    assert!(hotkeys.contains("ctrl+t"), "{hotkeys}");
+    let _ = &mut state;
+}
+
+#[tokio::test]
+async fn w1_1a_autocomplete_cache_ttl_invalidation_and_async_history() {
+    let tmp = crate::TempTestDir::new("w1_1a_ac_cache");
+    let home = tmp.path().join("home");
+    let ws = tmp.path().join("ws");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(ws.join(".git")).unwrap();
+
+    let _env_lock = crate::ENV_MUTEX.lock().await;
+    let _home = crate::HomeGuard::enter(&home, &_env_lock);
+
+    let mut session = make_test_session_in(ws.clone());
+    let mut state = make_test_state();
+    let mut editor = Editor::new();
+
+    // 1. Populating `/model ` warms cached_model_items.
+    editor.set_text("/model ");
+    editor.cursor_col = "/model ".len();
+    super::commands::update_autocomplete_for_state(&mut editor, &session, &mut state, None);
+    assert!(
+        state.cached_model_items.is_some(),
+        "/model completion should populate cached_model_items"
+    );
+
+    // 2. Populating `/resume ` warms cached_resume_items, and stale cache serves within 5s TTL.
+    session
+        .session_mut()
+        .set_session_name(Some("Initial Title"))
+        .expect("set initial session name");
+    editor.set_text("/resume ");
+    editor.cursor_col = "/resume ".len();
+    super::commands::update_autocomplete_for_state(&mut editor, &session, &mut state, None);
+    assert!(
+        state.cached_resume_items.is_some(),
+        "/resume completion should populate cached_resume_items"
+    );
+
+    // Inject a sentinel entry into cached_resume_items to verify TTL cache hit before invalidation.
+    if let Some((_, _, ref mut items)) = state.cached_resume_items {
+        items.push(mehh_tui::SelectItem::new("sentinel-cached", "sentinel-cached"));
+    }
+    super::commands::update_autocomplete_for_state(&mut editor, &session, &mut state, None);
+    assert!(
+        editor
+            .autocomplete
+            .as_ref()
+            .is_some_and(|ac| ac.items.iter().any(|i| i.id == "sentinel-cached")),
+        "cached resume items should be served within 5s TTL"
+    );
+
+    // `/name` must invalidate autocomplete caches so sentinel is dropped on next completion.
+    let outcome = super::commands::handle_slash_command(
+        "/name Updated Title",
+        &mut session,
+        &mut state,
+        None,
+        false,
+    )
+    .await;
+    assert!(matches!(outcome, SlashCommandOutcome::Handled));
+    assert!(
+        state.cached_model_items.is_none() && state.cached_resume_items.is_none(),
+        "/name must invalidate autocomplete caches"
+    );
+
+    // Explicit invalidate_autocomplete_caches() and reset_transcript_metadata() also clear caches.
+    editor.set_text("/model ");
+    editor.cursor_col = "/model ".len();
+    super::commands::update_autocomplete_for_state(&mut editor, &session, &mut state, None);
+    assert!(state.cached_model_items.is_some());
+    state.reset_transcript_metadata();
+    assert!(
+        state.cached_model_items.is_none() && state.cached_resume_items.is_none(),
+        "reset_transcript_metadata must invalidate autocomplete caches"
+    );
+
+    // 3. append_prompt_history_background resolves path synchronously before spawn_blocking.
+    let expected_history_path =
+        super::events::prompt_history_path().expect("prompt history path resolved under HomeGuard");
+    super::events::append_prompt_history_background("cargo check -p mehh-cli".to_string());
+    super::events::append_prompt_history_background("/login openai sk-secret-should-not-write".to_string());
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    let mut loaded = Vec::new();
+    while std::time::Instant::now() < deadline {
+        loaded = super::events::load_prompt_history_from(&expected_history_path);
+        if !loaded.is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+    }
+    assert_eq!(loaded, vec!["cargo check -p mehh-cli".to_string()]);
+}
+
+#[tokio::test]
+async fn w1_1d_meter_filtered_from_error_preview_and_settings_keys_work() {
+    let preview = super::events::extract_tool_error_preview_and_hint(
+        &[mehh_ai::ToolResultContentBlock::Text(mehh_ai::TextContent {
+            text: "error: compilation failed\n[meter: turn 2/50 | ctx 12% (3k/25k) | elapsed 4s | $0.01]\nhelp: check line 10".to_string(),
+            text_signature: None,
+        })],
+        None,
+        true,
+    );
+    assert_eq!(
+        preview,
+        vec![
+            "error: compilation failed".to_string(),
+            "help: check line 10".to_string()
+        ]
+    );
+
+    let tmp = crate::TempTestDir::new("w1_1d_settings_keys");
+    std::fs::create_dir_all(tmp.path().join(".git")).unwrap();
+    let mut session = make_test_session_in(tmp.path().to_path_buf());
+    let mut state = make_test_state();
+
+    let (k1, _) = super::commands::apply_setting_value("harness_profile", "minimal", &mut session, &mut state)
+        .await
+        .unwrap();
+    assert_eq!(k1, "harness_profile");
+    assert_eq!(
+        session.settings.harness_profile,
+        Some(crate::settings::HarnessProfile::Minimal)
+    );
+    assert!(!session.system_prompt.contains("Prefer apply_patch"));
+
+    let _ = super::commands::apply_setting_cycle_dir("harness_profile", true, &mut session, &mut state).unwrap();
+    assert_eq!(
+        session.settings.harness_profile,
+        Some(crate::settings::HarnessProfile::Guided)
+    );
+
+    let (k2, _) = super::commands::apply_setting_value("sticky_lead_worker", "off", &mut session, &mut state)
+        .await
+        .unwrap();
+    assert_eq!(k2, "sticky_lead_worker");
+    assert_eq!(session.settings.sticky_lead_worker, Some(false));
+    assert!(!mehh_ai::lock_recover(&session.lead_worker).sticky);
+
+    let _ = super::commands::apply_setting_value("auxiliary_model", "none", &mut session, &mut state)
+        .await
+        .unwrap();
+    assert_eq!(session.settings.auxiliary_model, None);
 }

@@ -54,7 +54,7 @@ impl AgentTool for ReadTool {
     }
 
     fn description(&self) -> &str {
-        "Read file contents. Supports text files and images (png, jpg, jpeg, gif, webp). Text output is bounded by line count and total bytes; binary files are rejected."
+        "Read file contents. Supports text files and images (png, jpg, jpeg, gif, webp). Text output is bounded by line count and total bytes and defaults to `{line}#{tag}|{content}` hash-anchored lines for precise `edit` (`startAnchor`/`endAnchor`) references (pass `raw: true` for plain text; never copy `N#xx|` prefixes into edit content). Binary files are rejected."
     }
 
     fn parameters(&self) -> serde_json::Value {
@@ -72,6 +72,10 @@ impl AgentTool for ReadTool {
                 "limit": {
                     "type": "integer",
                     "description": "Maximum number of lines to read (max 2000)"
+                },
+                "raw": {
+                    "type": "boolean",
+                    "description": "Set true to return plain un-prefixed text instead of `{line}#{tag}|` hash-anchored lines (default false)"
                 }
             },
             "required": ["path"]
@@ -84,6 +88,10 @@ impl AgentTool for ReadTool {
 
     fn is_read_only(&self) -> Option<bool> {
         Some(true)
+    }
+
+    fn is_speculatable(&self) -> bool {
+        true
     }
 
     async fn execute(
@@ -118,6 +126,7 @@ impl AgentTool for ReadTool {
                 .ok_or_else(|| "Parameter 'limit' must be an integer >= 1".to_string())?,
             None => MAX_READ_LINES,
         };
+        let raw = params.get("raw").and_then(|v| v.as_bool()).unwrap_or(false);
 
         let full_path = self.resolve_path(path_str)?;
 
@@ -205,6 +214,7 @@ impl AgentTool for ReadTool {
             path_str,
             offset,
             limit,
+            raw,
             &cancel,
         )
         .await?;
@@ -230,10 +240,12 @@ struct LineAccumulator {
     cur_cr_pending: bool,
     cur_has_data: bool,
     at_start: bool,
+    raw: bool,
+    line_hasher: crate::core::text::StreamingLineHasher,
 }
 
 impl LineAccumulator {
-    fn new(offset: usize, limit: usize) -> Self {
+    fn new(offset: usize, limit: usize, raw: bool) -> Self {
         let start_line = offset - 1;
         let stop_line = start_line.saturating_add(limit);
         Self {
@@ -251,6 +263,8 @@ impl LineAccumulator {
             cur_cr_pending: false,
             cur_has_data: false,
             at_start: true,
+            raw,
+            line_hasher: crate::core::text::StreamingLineHasher::new(),
         }
     }
 
@@ -259,7 +273,15 @@ impl LineAccumulator {
     }
 
     fn push_text_fragment(&mut self, frag: &str) {
-        if frag.is_empty() || !self.in_window() || self.cur_truncated {
+        if frag.is_empty() || !self.in_window() {
+            return;
+        }
+        // Feed full line content into the streaming hasher BEFORE truncation
+        // so lines > MAX_LINE_CHARS across 64 KiB chunks hash identically to `line_hash_tag`.
+        if !self.raw {
+            self.line_hasher.feed(frag.as_bytes());
+        }
+        if self.cur_truncated {
             return;
         }
         let rem = MAX_LINE_CHARS.saturating_sub(self.cur_chars);
@@ -304,16 +326,34 @@ impl LineAccumulator {
     }
 
     fn finish_line(&mut self) {
+        let tag = if !self.raw && self.in_window() {
+            Some(self.line_hasher.finish_line())
+        } else {
+            self.line_hasher.reset();
+            None
+        };
         self.total_lines += 1;
         if self.in_window() {
-            let line_len = self.cur_line.len();
+            let formatted_owned;
+            let emitted: &str = match tag {
+                Some(t) => {
+                    formatted_owned = crate::core::text::format_anchored_line(
+                        self.line_no + 1,
+                        t,
+                        &self.cur_line,
+                    );
+                    &formatted_owned
+                }
+                None => &self.cur_line,
+            };
+            let line_len = emitted.len();
             if self.output_bytes + line_len + 1 > MAX_READ_OUTPUT_BYTES {
                 self.output_capped = true;
             } else {
                 if self.shown_lines > 0 {
                     self.output.push('\n');
                 }
-                self.output.push_str(&self.cur_line);
+                self.output.push_str(emitted);
                 self.output_bytes += line_len + 1;
                 self.shown_lines += 1;
             }
@@ -419,6 +459,7 @@ async fn read_text_streaming(
     path_str: &str,
     offset: usize,
     limit: usize,
+    raw: bool,
     cancel: &CancellationToken,
 ) -> Result<Option<String>, String> {
     use tokio::io::AsyncReadExt;
@@ -430,7 +471,7 @@ async fn read_text_streaming(
     let mut total_bytes: u64 = 0;
     let mut carry = [0u8; 4];
     let mut carry_len = 0usize;
-    let mut acc = LineAccumulator::new(offset, limit);
+    let mut acc = LineAccumulator::new(offset, limit, raw);
 
     loop {
         let n = tokio::select! {
@@ -689,10 +730,66 @@ mod tests {
             ToolResultContentBlock::Text(t) => t.text.clone(),
             _ => panic!("expected text"),
         };
+        let full_first_line = format!("{}é", "a".repeat(65532));
+        let expected_tag1 = crate::core::text::line_hash_tag(&full_first_line);
+        let expected_tag2 = crate::core::text::line_hash_tag("line2");
+        let expected_line1 = crate::core::text::format_anchored_line(
+            1,
+            expected_tag1,
+            &format!("{}... [truncated]", "a".repeat(MAX_LINE_CHARS)),
+        );
+        let expected_line2 =
+            crate::core::text::format_anchored_line(2, expected_tag2, "line2");
         assert_eq!(
             txt,
-            format!("{}... [truncated]\nline2", "a".repeat(MAX_LINE_CHARS)),
+            format!("{expected_line1}\n{expected_line2}"),
             "got: {txt}"
         );
+    }
+
+    #[tokio::test]
+    async fn test_read_default_hash_anchored_and_raw_mode() {
+        let dir = crate::TempTestDir::new("read_anchored_and_raw");
+        let path = dir.path().join("sample.rs");
+        std::fs::write(&path, "fn a() {}   \n\nlet b = 2;\n").unwrap();
+
+        let tool = ReadTool::new(dir.path().to_path_buf());
+        let anchored_params = json!({ "path": "sample.rs" }).as_object().unwrap().clone();
+        let res = tool
+            .execute("tc1", anchored_params, CancellationToken::new(), None)
+            .await
+            .unwrap();
+        let txt = match &res.content[0] {
+            ToolResultContentBlock::Text(t) => t.text.clone(),
+            _ => panic!("expected text"),
+        };
+        let t1 = crate::core::text::line_hash_tag("fn a() {}   ");
+        let t2 = crate::core::text::line_hash_tag("");
+        let t3 = crate::core::text::line_hash_tag("let b = 2;");
+        assert_eq!(
+            txt,
+            format!(
+                "{}\n{}\n{}",
+                crate::core::text::format_anchored_line(1, t1, "fn a() {}   "),
+                crate::core::text::format_anchored_line(2, t2, ""),
+                crate::core::text::format_anchored_line(3, t3, "let b = 2;"),
+            )
+        );
+        // Trailing whitespace must not change the line hash tag.
+        assert_eq!(t1, crate::core::text::line_hash_tag("fn a() {}"));
+
+        let raw_params = json!({ "path": "sample.rs", "raw": true })
+            .as_object()
+            .unwrap()
+            .clone();
+        let raw_res = tool
+            .execute("tc2", raw_params, CancellationToken::new(), None)
+            .await
+            .unwrap();
+        let raw_txt = match &raw_res.content[0] {
+            ToolResultContentBlock::Text(t) => t.text.clone(),
+            _ => panic!("expected text"),
+        };
+        assert_eq!(raw_txt, "fn a() {}   \n\nlet b = 2;");
     }
 }

@@ -510,6 +510,77 @@ fn append_jsonl_line(path: &Path, line: &[u8]) -> std::io::Result<()> {
 }
 
 fn summarize_tool_args_with_count(args: &serde_json::Map<String, serde_json::Value>) -> (String, usize) {
+    if let Some(op) = args
+        .get("operation")
+        .and_then(|v| v.as_str())
+        .filter(|s| matches!(*s, "save_memory" | "save_skill"))
+    {
+        let label = match op {
+            "save_memory" => {
+                let action = args
+                    .get("action")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("upsert");
+                let section = args
+                    .get("section")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if section.is_empty() {
+                    format!("save_memory {action}")
+                } else {
+                    format!("save_memory {action} [{section}]")
+                }
+            }
+            "save_skill" => {
+                let scope = args
+                    .get("scope")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("project");
+                let name = args.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                if name.is_empty() {
+                    format!("save_skill ({scope})")
+                } else {
+                    format!("save_skill {scope}:{name}")
+                }
+            }
+            _ => op.to_string(),
+        };
+        return sanitize_and_redact_summary_with_count(&label);
+    }
+    if !args.contains_key("path") {
+        if let Some(mode) = args
+            .get("mode")
+            .and_then(|v| v.as_str())
+            .filter(|s| matches!(*s, "search" | "browse" | "read" | "search_spill"))
+        {
+            let label = match mode {
+                "read" => args
+                    .get("session_id")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .map_or_else(|| "mode=read".to_string(), |id| format!("mode=read {id}")),
+                "search_spill" => {
+                    let sf = args
+                        .get("spill_file")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let q = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
+                    match (sf.is_empty(), q.is_empty()) {
+                        (false, false) => format!("mode=search_spill {sf} {q}"),
+                        (false, true) => format!("mode=search_spill {sf}"),
+                        _ => "mode=search_spill".to_string(),
+                    }
+                }
+                "search" => args
+                    .get("query")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .map_or_else(|| "mode=search".to_string(), |q| format!("mode=search {q}")),
+                _ => format!("mode={mode}"),
+            };
+            return sanitize_and_redact_summary_with_count(&label);
+        }
+    }
     if let Some(raw) = ["command", "path", "url", "query", "task", "prompt"]
         .iter()
         .find_map(|key| {
@@ -571,6 +642,25 @@ fn summarize_tool_args_with_count(args: &serde_json::Map<String, serde_json::Val
     {
         let first_line = code.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
         return sanitize_and_redact_summary_with_count(first_line);
+    }
+    if let Some(target_name) = args
+        .get("name")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+    {
+        return sanitize_and_redact_summary_with_count(target_name);
+    }
+    if let Some(action) = args
+        .get("action")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+    {
+        let label = if let Some(targets) = args.get("targets").and_then(|v| v.as_array()) {
+            format!("action={action} ({} targets)", targets.len())
+        } else {
+            format!("action={action}")
+        };
+        return sanitize_and_redact_summary_with_count(&label);
     }
     (String::new(), 0)
 }

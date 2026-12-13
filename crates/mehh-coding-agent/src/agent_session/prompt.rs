@@ -213,6 +213,37 @@ fn append_text_to_tool_result(tr: &mut mehh_ai::ToolResultMessage, block: &str) 
     }
 }
 
+/// Inserts a `[meter: ...]` telemetry line on `tr` before any trailing system-generated
+/// `<working_checklist>...</working_checklist>` block so MOIM detection remains intact.
+pub(crate) fn insert_meter_before_trailing_moim(
+    tr: &mut mehh_ai::ToolResultMessage,
+    meter_line: &str,
+) {
+    if let Some(mehh_ai::ToolResultContentBlock::Text(t)) = tr
+        .content
+        .iter_mut()
+        .rev()
+        .find(|b| matches!(b, mehh_ai::ToolResultContentBlock::Text(_)))
+    {
+        let spans = trailing_generated_moim_spans(&t.text);
+        if let Some((start, _)) = spans.first() {
+            t.text.insert_str(*start, &format!("{meter_line}\n\n"));
+        } else {
+            if !t.text.is_empty() {
+                t.text.push('\n');
+            }
+            t.text.push_str(meter_line);
+        }
+    } else {
+        tr.content.push(mehh_ai::ToolResultContentBlock::Text(
+            mehh_ai::TextContent {
+                text: meter_line.to_string(),
+                text_signature: None,
+            },
+        ));
+    }
+}
+
 /// Replaces a trailing system-generated `<working_checklist>` block on `tr` in-place
 /// (preserving active TODOs via `combined_block` and leaving literal user-pasted tags
 /// untouched), or appends `file_block` when none exists. Returns `true` if `tr` changed.
@@ -431,6 +462,7 @@ impl AgentSession {
         let session_cwd = self.cwd.clone();
         let before_audit = self.audit_log.clone();
         let before_sb = self.sandbox_config.clone();
+        let before_deferred_catalog = self.deferred_catalog.clone();
 
         config.before_tool_call = Some(Arc::new(move |before_ctx, cancel| {
             let inspection_mgr = inspection_mgr.clone();
@@ -438,24 +470,65 @@ impl AgentSession {
             let session_cwd = session_cwd.clone();
             let before_audit = before_audit.clone();
             let before_sb = before_sb.clone();
+            let before_deferred_catalog = before_deferred_catalog.clone();
 
             Box::pin(async move {
-                let tool_name = before_ctx.tool_call.name.clone();
                 let tool_call_id = before_ctx.tool_call.id.clone();
-                let is_read_only = before_ctx
-                    .context
-                    .tools
-                    .as_ref()
-                    .and_then(|tools| tools.iter().find(|t| t.name() == tool_name))
-                    .and_then(|t| t.is_safe_for_auto_approve(&before_ctx.args));
+                let (tool_name, inspect_args, is_read_only, origin) =
+                    if before_ctx.tool_call.name == "call_deferred_tool" {
+                        let unwrapped = match before_deferred_catalog.as_deref() {
+                            Some(catalog) => {
+                                crate::tool_search::unwrap_deferred_call_target(
+                                    catalog,
+                                    &before_ctx.args,
+                                )
+                            }
+                            None => Err("No deferred tool catalog is active".to_string()),
+                        };
+                        match unwrapped {
+                            Ok(target) => {
+                                let ro = target.tool.is_safe_for_auto_approve(&target.args);
+                                (
+                                    target.name,
+                                    target.args,
+                                    ro,
+                                    Some("deferred_call".to_string()),
+                                )
+                            }
+                            Err(reason) => {
+                                crate::audit::record_blocked_tool_call(
+                                    Some(&before_audit),
+                                    Some(&before_sb),
+                                    &tool_call_id,
+                                    "call_deferred_tool",
+                                    &before_ctx.args,
+                                    "",
+                                );
+                                return mehh_agent::BeforeToolCallResult {
+                                    block: true,
+                                    reason: Some(reason),
+                                    ..Default::default()
+                                };
+                            }
+                        }
+                    } else {
+                        let tool_name = before_ctx.tool_call.name.clone();
+                        let is_read_only = before_ctx
+                            .context
+                            .tools
+                            .as_ref()
+                            .and_then(|tools| tools.iter().find(|t| t.name() == tool_name))
+                            .and_then(|t| t.is_safe_for_auto_approve(&before_ctx.args));
+                        (tool_name, before_ctx.args.clone(), is_read_only, None)
+                    };
 
                 let inspect_ctx = crate::tool_inspection::ToolInspectionContext {
                     tool_call_id: tool_call_id.clone(),
                     tool_name: tool_name.clone(),
-                    args: before_ctx.args.clone(),
+                    args: inspect_args.clone(),
                     is_read_only,
                     cwd: session_cwd,
-                    origin: None,
+                    origin,
                 };
 
                 let res = inspection_mgr
@@ -467,7 +540,7 @@ impl AgentSession {
                         Some(&before_sb),
                         &tool_call_id,
                         &tool_name,
-                        &before_ctx.args,
+                        &inspect_args,
                         "",
                     );
                 }
@@ -475,18 +548,96 @@ impl AgentSession {
             })
         }));
 
+        let spec_mgr = self.inspection_manager.clone();
+        let spec_cwd = self.cwd.clone();
+        config.can_speculate_tool_call = Some(Arc::new(move |tc, args, is_read_only| {
+            let ctx = crate::tool_inspection::ToolInspectionContext {
+                tool_call_id: tc.id.clone(),
+                tool_name: tc.name.clone(),
+                args: args.clone(),
+                is_read_only,
+                cwd: spec_cwd.clone(),
+                origin: None,
+            };
+            spec_mgr.inspect_speculative(&ctx)
+        }));
+
         let lead_worker_outcomes = self.lead_worker.clone();
         let after_sb = self.sandbox_config.clone();
         let after_audit = self.audit_log.clone();
+        let after_deferred_catalog = self.deferred_catalog.clone();
+        let after_savings = self.context_savings.clone();
+        let after_auto_verify = self.auto_verify_runtime();
+        let after_cwd = self.cwd.clone();
+        let after_inspection = self.inspection_manager.clone();
         config.after_tool_call = Some(Arc::new(move |after_ctx, _cancel| {
             mehh_ai::lock_recover(&lead_worker_outcomes).record_tool_outcome(after_ctx.is_error);
-            let outcome = crate::audit::apply_after_tool_security(
-                &after_ctx,
-                Some(&after_sb),
-                Some(&after_audit),
-                "",
-            );
-            Box::pin(async move { outcome })
+            if let Some(savings) = after_ctx
+                .result
+                .details
+                .as_ref()
+                .and_then(|d| d.get("contextSavings"))
+            {
+                if let (Some(raw), Some(sent)) = (
+                    savings.get("rawBytes").and_then(|v| v.as_u64()),
+                    savings.get("sentBytes").and_then(|v| v.as_u64()),
+                ) {
+                    mehh_ai::lock_recover(&after_savings)
+                        .record(raw as usize, sent as usize);
+                }
+            }
+            let after_sb = after_sb.clone();
+            let after_audit = after_audit.clone();
+            let after_deferred_catalog = after_deferred_catalog.clone();
+            let after_cwd = after_cwd.clone();
+            let after_inspection = after_inspection.clone();
+            Box::pin(async move {
+                let mut unwrapped_ctx_opt = None;
+                if after_ctx.tool_call.name == "call_deferred_tool" {
+                    if let Some(Ok(target)) = after_deferred_catalog
+                        .as_deref()
+                        .map(|cat| crate::tool_search::unwrap_deferred_call_target(cat, &after_ctx.args))
+                    {
+                        let mut cloned = after_ctx.clone();
+                        cloned.tool_call.name = target.name;
+                        cloned.args = target.args;
+                        unwrapped_ctx_opt = Some(cloned);
+                    }
+                }
+                let mut owned_ctx = unwrapped_ctx_opt.unwrap_or(after_ctx);
+                let mut attached_verify_content = None;
+                if matches!(
+                    owned_ctx.tool_call.name.as_str(),
+                    "write" | "edit" | "apply_patch"
+                ) && !owned_ctx.is_error
+                {
+                    if let Some(note) = crate::post_edit_check::verify_modified_files(
+                        &owned_ctx,
+                        &after_cwd,
+                        after_auto_verify,
+                        Some(&after_sb),
+                        Some(&after_inspection),
+                    )
+                    .await
+                    {
+                        crate::post_edit_check::append_verification_note_to_content(
+                            &mut owned_ctx.result.content,
+                            &note,
+                        );
+                        attached_verify_content = Some(owned_ctx.result.content.clone());
+                    }
+                }
+                let mut outcome = crate::audit::apply_after_tool_security(
+                    &owned_ctx,
+                    Some(&after_sb),
+                    Some(&after_audit),
+                    "",
+                );
+                if outcome.content.is_none() {
+                    outcome.content = attached_verify_content;
+                }
+                outcome
+            })
         }));
 
         let todo_state = self.todo_state.clone();
@@ -496,6 +647,16 @@ impl AgentSession {
         let moim_file_cache = Arc::clone(&self.moim_file_cache);
         let checked_post_compaction = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let tracked_user_tail = Arc::new(std::sync::Mutex::new(initial_tracked_tail));
+        let prompt_started = std::time::Instant::now();
+        let meter_max_turns = config.max_turns.unwrap_or(DEFAULT_MAX_AGENT_TURNS);
+        let initial_assistant_count = history
+            .iter()
+            .filter(|m| matches!(m, Message::Assistant(_)))
+            .count();
+        let meter_overhead_tokens = self.effective_overhead_tokens();
+        let last_metered_tool_call_id: Arc<std::sync::Mutex<Option<String>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let prepare_prune_state = self.context_prune_state.clone();
 
         config.prepare_request = Some(Arc::new(move |req_ctx, _cancel| {
             let todo_state = todo_state.clone();
@@ -504,6 +665,8 @@ impl AgentSession {
             let moim_file_cache = moim_file_cache.clone();
             let checked_post_compaction = checked_post_compaction.clone();
             let tracked_user_tail = tracked_user_tail.clone();
+            let last_metered_tool_call_id = last_metered_tool_call_id.clone();
+            let prepare_prune_state = prepare_prune_state.clone();
 
             Box::pin(async move {
                 let moim_raw = if session_trusted {
@@ -523,6 +686,17 @@ impl AgentSession {
 
                 let mut ctx = req_ctx.context;
                 let mut changed = false;
+                {
+                    let mut prune_guard = mehh_ai::lock_recover(&prepare_prune_state);
+                    let pending_applied = {
+                        let msgs_mut = Arc::make_mut(&mut ctx.messages);
+                        prune_guard.apply_pending_in_memory(msgs_mut).0
+                    };
+                    if pending_applied {
+                        changed = true;
+                    }
+                    prune_guard.refresh_live_from_messages(&ctx.messages);
+                }
                 let mut tail_replacement: Option<Message> = None;
 
                 match ctx.messages.last() {
@@ -650,18 +824,81 @@ impl AgentSession {
                     }
                 }
 
-                if let Some(tail) = tail_replacement {
-                    Some(mehh_agent::AgentRequestUpdate {
-                        tail_replacement: Some(tail),
-                        ..Default::default()
-                    })
-                } else if changed {
+                let tail_tool_call_id = match tail_replacement.as_ref().or_else(|| ctx.messages.last()) {
+                    Some(Message::ToolResult(tr)) => Some(tr.tool_call_id.clone()),
+                    _ => None,
+                };
+                if let Some(tc_id) = tail_tool_call_id {
+                    let should_meter = {
+                        let mut guard = mehh_ai::lock_recover(&last_metered_tool_call_id);
+                        if guard.as_deref() != Some(tc_id.as_str()) {
+                            *guard = Some(tc_id);
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if should_meter {
+                        let turn_num = ctx
+                            .messages
+                            .iter()
+                            .filter(|m| matches!(m, Message::Assistant(_)))
+                            .count()
+                            .saturating_sub(initial_assistant_count)
+                            .saturating_add(1);
+                        let ctx_tokens = crate::compaction::estimate_context_tokens(&ctx.messages)
+                            .saturating_add(meter_overhead_tokens);
+                        let ctx_window = req_ctx.model.context_window.max(1) as usize;
+                        let pct = ((ctx_tokens as u128 * 100) / ctx_window as u128).min(999);
+                        let used_k = ctx_tokens / 1000;
+                        let win_k = ctx_window / 1000;
+                        let elapsed_s = prompt_started.elapsed().as_secs();
+                        let cost: f64 = ctx
+                            .messages
+                            .iter()
+                            .filter_map(|m| match m {
+                                Message::Assistant(a) => Some(a.usage.cost.total),
+                                _ => None,
+                            })
+                            .sum();
+                        let meter_line = format!(
+                            "[meter: turn {turn_num}/{meter_max_turns} | ctx {pct}% ({used_k}k/{win_k}k) | elapsed {elapsed_s}s | ${cost:.2}]"
+                        );
+                        let tail_tr = match tail_replacement.take() {
+                            Some(Message::ToolResult(tr)) => Some(tr),
+                            other => {
+                                tail_replacement = other;
+                                match ctx.messages.last() {
+                                    Some(Message::ToolResult(tr)) => Some(tr.clone()),
+                                    _ => None,
+                                }
+                            }
+                        };
+                        if let Some(mut tr) = tail_tr {
+                            insert_meter_before_trailing_moim(&mut tr, &meter_line);
+                            tail_replacement = Some(Message::ToolResult(tr));
+                        }
+                    }
+                }
+
+                if changed {
+                    if let Some(tail) = tail_replacement {
+                        let msgs_mut = Arc::make_mut(&mut ctx.messages);
+                        if let Some(last) = msgs_mut.last_mut() {
+                            *last = tail;
+                        } else {
+                            msgs_mut.push(tail);
+                        }
+                    }
                     Some(mehh_agent::AgentRequestUpdate {
                         context: Some(ctx),
                         ..Default::default()
                     })
                 } else {
-                    None
+                    tail_replacement.map(|tail| mehh_agent::AgentRequestUpdate {
+                        tail_replacement: Some(tail),
+                        ..Default::default()
+                    })
                 }
             })
         }));
@@ -783,13 +1020,80 @@ impl AgentSession {
         self.prepare_prompt_content(UserContent::Text(text.to_string()))
     }
 
-    /// Appends new messages from an agent turn to the session manager.
+    fn take_and_build_pending_context_edit_entries(
+        &mut self,
+    ) -> Vec<crate::session::SessionEntryKind> {
+        let pending = {
+            let mut guard = mehh_ai::lock_recover(&self.context_prune_state);
+            guard.clear_in_memory_and_take_to_persist()
+        };
+        if pending.is_empty() {
+            return Vec::new();
+        }
+        let active_entries = self.session.active_path_entries();
+        let edits = crate::session::collect_context_edits(&active_entries);
+        let mut out = Vec::with_capacity(pending.len());
+        let mut savings = mehh_ai::lock_recover(&self.context_savings);
+
+        for item in pending {
+            let target = active_entries.iter().rev().find_map(|entry| {
+                if edits.get(entry.id.as_str()).is_some_and(|rep| rep.is_none()) {
+                    return None;
+                }
+                if let crate::session::SessionEntryKind::Message {
+                    message: Message::ToolResult(tr),
+                } = &entry.kind
+                {
+                    if tr.tool_call_id == item.tool_call_id {
+                        let existing_rep = edits.get(entry.id.as_str()).and_then(|rep| rep.as_ref());
+                        let current_blocks = existing_rep.map_or_else(
+                            || tr.content.clone(),
+                            |rep| rep.content.to_tool_result_content(),
+                        );
+                        return Some((entry.id.clone(), current_blocks));
+                    }
+                }
+                None
+            });
+            if let Some((target_id, current_blocks)) = target {
+                let stub = crate::context_prune::prune_stub(&item.summary);
+                let (next_blocks, raw, sent) =
+                    crate::context_prune::replace_tool_result_text_preserving_images_and_moim(
+                        &current_blocks,
+                        &stub,
+                    );
+                savings.record(raw, sent);
+                out.push(crate::session::SessionEntryKind::ContextEdit {
+                    target_id,
+                    replacement: Some(crate::session::ContextEditReplacement {
+                        content: crate::session::ContextEditableContent::ToolResult(next_blocks),
+                    }),
+                });
+            }
+        }
+        out
+    }
+
+    /// Appends new messages from an agent turn to the session manager (test-only sync helper).
+    #[cfg(test)]
     pub fn finish_prompt(&mut self, new_messages: &[Message]) -> Result<()> {
         *mehh_ai::lock_recover(&self.active_cancel) = None;
-        self.session
-            .append_entries(new_messages.iter().cloned().map(|message| {
-                crate::session::SessionEntryKind::Message { message }
-            }))?;
+        if !new_messages.is_empty() {
+            self.session
+                .append_entries(new_messages.iter().cloned().map(|message| {
+                    crate::session::SessionEntryKind::Message { message }
+                }))?;
+        }
+        let context_edits = self.take_and_build_pending_context_edit_entries();
+        if !context_edits.is_empty() {
+            self.session.append_entries(context_edits)?;
+        }
+        if self
+            .skills_dirty
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+        {
+            self.reload_skills_after_write();
+        }
         Ok(())
     }
 
@@ -803,10 +1107,37 @@ impl AgentSession {
                 .cloned()
                 .map(|message| crate::session::SessionEntryKind::Message { message }),
         )?;
-        if prepared.entries_is_empty() {
-            return Ok(());
+        if !prepared.entries_is_empty() {
+            let _ = self.session.execute_prepared_append_async(prepared).await?;
         }
-        let _ = self.session.execute_prepared_append_async(prepared).await?;
+        let context_edits = self.take_and_build_pending_context_edit_entries();
+        if !context_edits.is_empty() {
+            let prepared_edits = self.session.prepare_append_entries(context_edits)?;
+            if !prepared_edits.entries_is_empty() {
+                let _ = self
+                    .session
+                    .execute_prepared_append_async(prepared_edits)
+                    .await?;
+            }
+        }
+        if self
+            .skills_dirty
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+        {
+            if self.cli_session_overrides.skip_skills {
+                self.skills = Vec::new();
+            } else {
+                let cwd = self.cwd.clone();
+                let trusted = self.trusted;
+                let loaded = tokio::task::spawn_blocking(move || {
+                    crate::skills::load_skills_with_trust(&cwd, trusted)
+                })
+                .await
+                .unwrap_or_default();
+                self.skills = loaded;
+            }
+            self.rebuild_system_prompt();
+        }
         Ok(())
     }
 
@@ -986,13 +1317,16 @@ impl AgentSession {
 
         if self.is_overflow_turn(&new_messages) {
             if pre_cancel.is_cancelled() || turn_cancel.is_cancelled() {
+                self.clear_pending_context_prunes();
                 anyhow::bail!("Operation aborted");
             }
             if can_retry_overflow_from_scratch(&new_messages) {
+                self.clear_pending_context_prunes();
                 // Case A: Clean turn-0 overflow (only initial User + overflow Assistant) -> safe to compact & retry prompt.
                 match self.try_overflow_compaction().await {
                     Ok(true) => {
                         if pre_cancel.is_cancelled() || turn_cancel.is_cancelled() {
+                            self.clear_pending_context_prunes();
                             anyhow::bail!("Operation aborted");
                         }
                         let (retry_user, retry_history, retry_config) =
@@ -1028,6 +1362,7 @@ impl AgentSession {
                 match self.try_overflow_compaction().await {
                     Ok(true) => {
                         if pre_cancel.is_cancelled() || turn_cancel.is_cancelled() {
+                            self.clear_pending_context_prunes();
                             anyhow::bail!("Operation aborted");
                         }
                         let (_, retry_history, retry_config) =

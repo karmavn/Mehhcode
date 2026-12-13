@@ -115,6 +115,9 @@
     ],
     "workspace_meta_tools": [
       "crates/mehh-codemode/src/tool.rs",
+      "crates/mehh-coding-agent/src/context_prune.rs",
+      "crates/mehh-coding-agent/src/memory_skill.rs",
+      "crates/mehh-coding-agent/src/session_search.rs",
       "crates/mehh-coding-agent/src/subagent/mod.rs",
       "crates/mehh-coding-agent/src/subagent/scratchpad.rs",
       "crates/mehh-coding-agent/src/todo.rs",

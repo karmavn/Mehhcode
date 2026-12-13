@@ -56,7 +56,7 @@ fn test_render_interactive_frame_sanitizes_tool_approval_and_clamps_height() {
         Settings::default(),
     );
     let mut state = InteractiveState::new(vec![], &session.settings);
-    state.items.push(TranscriptItem::ToolCall {
+    state.push_item(TranscriptItem::ToolCall {
         id: "tc_1".to_string(),
         name: "bash\x1b[2J".to_string(),
         status: "completed".to_string(),
