@@ -811,16 +811,21 @@ pub(in crate::interactive) fn apply_agent_signal(
     }
 }
 
-fn apply_refreshed_session_key(
+pub(in crate::interactive) fn apply_refreshed_session_key(
     session: &mut AgentSession,
     refreshed_api_key: Option<(String, Option<String>)>,
 ) {
     if let Some((provider_name, key)) = refreshed_api_key {
-        if session.model.provider.eq_ignore_ascii_case(&provider_name)
-            && !session.has_explicit_api_key()
-            && session.api_key != key
-        {
-            session.set_api_key(key);
+        if session.model.provider.eq_ignore_ascii_case(&provider_name) {
+            if !session.has_explicit_api_key() {
+                if session.api_key != key {
+                    session.set_api_key(key);
+                } else {
+                    session.set_worker_api_key_for_provider(&provider_name, key);
+                }
+            }
+        } else {
+            session.set_worker_api_key_for_provider(&provider_name, key);
         }
     }
 }

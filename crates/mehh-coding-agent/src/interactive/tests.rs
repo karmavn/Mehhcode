@@ -11002,7 +11002,8 @@ async fn startup_mcp_signal_attaches_tools_after_first_frame_and_before_first_tu
         false,
         &agent_tx,
         &mut turn_running,
-    );
+    )
+    .await;
 
     assert!(!state.mcp_connecting);
     assert!(mcp_slot.is_some());
@@ -11062,7 +11063,8 @@ async fn stale_startup_mcp_signal_is_ignored_and_duplicate_submit_is_rejected_wh
         false,
         &agent_tx,
         &mut turn_running,
-    );
+    )
+    .await;
     assert!(!turn_running, "stale startup MCP signal must not launch a turn");
     assert!(state.items.iter().all(|it| !matches!(
         it,
@@ -11449,4 +11451,528 @@ async fn disable_model_invocation_skill_passes_typo_guard_and_double_slash_does_
     let kb = Keybindings::default_bindings();
     let _ = ed.handle_editor_key_action("ctrl+r", &kb);
     assert!(ed.in_history_search());
+}
+
+#[test]
+fn apply_refreshed_session_key_routes_cross_provider_worker_key() {
+    let mut session = make_test_session();
+    session.model.provider = "anthropic".to_string();
+    session.set_api_key(Some("sk-lead-ant".to_string()));
+    {
+        let mut lw = mehh_ai::lock_recover(&session.lead_worker);
+        lw.worker_model = Some(Model {
+            id: "gpt-4.1-mini".to_string(),
+            name: "GPT-4.1 Mini".to_string(),
+            api: "openai-responses".to_string(),
+            provider: "openai".to_string(),
+            base_url: "https://api.openai.com/v1".to_string(),
+            context_window: 128_000,
+            max_tokens: 4_096,
+            ..Default::default()
+        });
+        lw.set_worker_api_key(Some("sk-old-worker".to_string()));
+    }
+
+    // Cross-provider key update routes strictly to worker_api_key without touching Lead key.
+    super::events::apply_refreshed_session_key(
+        &mut session,
+        Some(("openai".to_string(), Some("sk-new-worker".to_string()))),
+    );
+    assert_eq!(session.api_key.as_deref(), Some("sk-lead-ant"));
+    assert_eq!(
+        mehh_ai::lock_recover(&session.lead_worker)
+            .worker_api_key
+            .as_deref(),
+        Some("sk-new-worker")
+    );
+
+    // Clearing cross-provider worker key sets worker_api_key to None without touching Lead key.
+    super::events::apply_refreshed_session_key(
+        &mut session,
+        Some(("openai".to_string(), None)),
+    );
+    assert_eq!(session.api_key.as_deref(), Some("sk-lead-ant"));
+    assert_eq!(
+        mehh_ai::lock_recover(&session.lead_worker).worker_api_key,
+        None
+    );
+
+    // Unrelated provider does not overwrite either key.
+    super::events::apply_refreshed_session_key(
+        &mut session,
+        Some(("google".to_string(), Some("sk-google".to_string()))),
+    );
+    assert_eq!(session.api_key.as_deref(), Some("sk-lead-ant"));
+    assert_eq!(
+        mehh_ai::lock_recover(&session.lead_worker).worker_api_key,
+        None
+    );
+}
+
+#[tokio::test]
+async fn interactive_compaction_tasks_fall_back_to_lead_when_worker_key_refresh_returns_none() {
+    use crate::{SessionEntry, SessionEntryKind};
+    use mehh_ai::{now_ms, UserMessage};
+
+    let _env_lock = crate::ENV_MUTEX.lock().await;
+    let _env_clear = ProviderEnvClearGuard::clear_all();
+    let dir = crate::TempTestDir::new("interactive_worker_fallback");
+    std::fs::create_dir_all(dir.path().join(".git")).unwrap();
+    let _home = crate::HomeGuard::enter(dir.path(), &_env_lock);
+
+    let auth_path = dir.path().join("auth.json");
+    let models_path = dir.path().join("models.json");
+    std::fs::write(
+        &auth_path,
+        serde_json::json!({
+            "anthropic": { "type": "api_key", "key": "sk-ant-refreshed" }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(&models_path, r#"{"providers":{}}"#).unwrap();
+
+    let lead_provider = Arc::new(mehh_ai::FauxProvider::with_responses(vec![
+        mehh_ai::faux_assistant_message("## Goal\nLead manual summary"),
+        mehh_ai::faux_assistant_message("## Goal\nLead overflow summary"),
+        mehh_ai::faux_assistant_message("## Goal\nLead branch summary"),
+        mehh_ai::faux_assistant_message("## Goal\nLead proactive summary"),
+    ]));
+    let worker_provider = Arc::new(mehh_ai::FauxProvider::with_responses(vec![
+        mehh_ai::faux_assistant_message("Should never reach worker"),
+    ]));
+
+    let mut lead_model = mehh_ai::faux_model();
+    lead_model.id = "claude-lead".to_string();
+    lead_model.provider = "anthropic".to_string();
+    lead_model.api = "anthropic-messages".to_string();
+    lead_model.base_url = "https://api.anthropic.com".to_string();
+    lead_model.context_window = 200_000;
+
+    let mut worker_model = mehh_ai::faux_model();
+    worker_model.id = "gpt-worker".to_string();
+    worker_model.provider = "openai".to_string();
+    worker_model.api = "openai-responses".to_string();
+    worker_model.base_url = "https://api.openai.com/v1".to_string();
+    worker_model.context_window = 128_000;
+
+    let mut sm = SessionManager::in_memory(dir.path());
+    let u1 = sm
+        .append_message(Message::User(UserMessage {
+            content: UserContent::Text("x".repeat(800_000)),
+            timestamp: now_ms(),
+        }))
+        .unwrap();
+    let _u2 = sm
+        .append_message(Message::User(UserMessage {
+            content: UserContent::Text("recent message".to_string()),
+            timestamp: now_ms(),
+        }))
+        .unwrap();
+
+    let mut session = AgentSession::new_with_trust(
+        dir.path().to_path_buf(),
+        lead_model,
+        lead_provider.clone(),
+        sm,
+        Settings::default(),
+        true,
+    );
+    session.set_config_paths(Some(auth_path.clone()), Some(models_path.clone()));
+    session.set_api_key(Some("sk-ant-stale".to_string()));
+    {
+        let mut lw = mehh_ai::lock_recover(&session.lead_worker);
+        lw.worker_model = Some(worker_model);
+        lw.worker_provider = Some(worker_provider.clone());
+        // Simulate stale worker key in memory while auth.json/env has NO openai key.
+        lw.set_worker_api_key(Some("sk-oai-stale".to_string()));
+    }
+
+    let prep = session.prepare_overflow_compaction().expect("prep");
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+
+    // 1. start_manual_compaction -> falls back to Lead, refreshes Lead key, never calls Worker
+    let h1 = super::events::start_manual_compaction(
+        &session,
+        1,
+        prep.clone(),
+        None,
+        Some(&auth_path),
+        &tx,
+    );
+    match rx.recv().await.expect("manual signal") {
+        AgentSignal::ManualCompacted(p) => {
+            assert!(p.result.is_ok(), "expected Ok, got {:?}", p.result);
+            assert_eq!(
+                p.refreshed_api_key,
+                Some(("anthropic".to_string(), Some("sk-ant-refreshed".to_string())))
+            );
+        }
+        _ => panic!("expected ManualCompacted"),
+    }
+    drop(h1);
+
+    // 2. start_overflow_compaction -> falls back to Lead, refreshes Lead key, never calls Worker
+    let h2 = super::events::start_overflow_compaction(
+        &session,
+        prep,
+        Vec::new(),
+        false,
+        Some(&auth_path),
+        &tx,
+    );
+    match rx.recv().await.expect("overflow signal") {
+        AgentSignal::OverflowCompacted(p) => {
+            assert!(p.result.is_ok(), "expected Ok, got {:?}", p.result);
+            assert_eq!(
+                p.refreshed_api_key,
+                Some(("anthropic".to_string(), Some("sk-ant-refreshed".to_string())))
+            );
+        }
+        _ => panic!("expected OverflowCompacted"),
+    }
+    drop(h2);
+
+    // 3. start_tree_navigation -> falls back to Lead, refreshes Lead key, never calls Worker
+    let branch_entries = vec![SessionEntry {
+        id: "b1".to_string(),
+        parent_id: None,
+        timestamp: "2026-12-01T00:00:00Z".to_string(),
+        kind: SessionEntryKind::Message {
+            message: Message::User(UserMessage {
+                content: UserContent::Text("abandoned branch".to_string()),
+                timestamp: now_ms(),
+            }),
+        },
+    }];
+    let h3 = super::events::start_tree_navigation(
+        &session,
+        2,
+        u1,
+        None,
+        branch_entries,
+        Some(&auth_path),
+        &tx,
+    );
+    match rx.recv().await.expect("tree nav signal") {
+        AgentSignal::TreeNavigated(p) => {
+            assert!(p.result.is_ok(), "expected Ok, got {:?}", p.result);
+            assert_eq!(
+                p.refreshed_api_key,
+                Some(("anthropic".to_string(), Some("sk-ant-refreshed".to_string())))
+            );
+        }
+        _ => panic!("expected TreeNavigated"),
+    }
+    drop(h3);
+
+    // 4. start_turn_preparation -> proactive compaction falls back to Lead when worker key is None
+    let h4 = super::events::start_turn_preparation(
+        &session,
+        3,
+        "hello".to_string(),
+        "hello".to_string(),
+        dir.path().to_path_buf(),
+        None,
+        Some(&auth_path),
+        &tx,
+    );
+    match rx.recv().await.expect("ready signal") {
+        AgentSignal::ReadyForTurn(p) => {
+            assert!(p.compaction.is_some(), "expected proactive compaction");
+            assert!(p.warning.is_none(), "unexpected warning: {:?}", p.warning);
+            assert_eq!(p.new_worker_api_key, Some(("openai".to_string(), None)));
+        }
+        _ => panic!("expected ReadyForTurn"),
+    }
+    drop(h4);
+
+    assert!(
+        worker_provider.recorded_requests().is_empty(),
+        "worker provider must never be called when worker key refresh returns None"
+    );
+    let lead_reqs = lead_provider.recorded_requests();
+    assert_eq!(lead_reqs.len(), 4);
+    assert!(lead_reqs
+        .iter()
+        .all(|r| r.options.api_key.as_deref() == Some("sk-ant-refreshed")));
+}
+
+#[tokio::test]
+async fn interactive_compaction_tasks_route_to_worker_when_keyed_and_fits() {
+    use crate::{SessionEntry, SessionEntryKind};
+    use mehh_ai::{now_ms, UserMessage};
+
+    let _env_lock = crate::ENV_MUTEX.lock().await;
+    let _env_clear = ProviderEnvClearGuard::clear_all();
+    let dir = crate::TempTestDir::new("interactive_worker_routing");
+    std::fs::create_dir_all(dir.path().join(".git")).unwrap();
+    let _home = crate::HomeGuard::enter(dir.path(), &_env_lock);
+
+    let auth_path = dir.path().join("auth.json");
+    let models_path = dir.path().join("models.json");
+    std::fs::write(
+        &auth_path,
+        serde_json::json!({
+            "anthropic": { "type": "api_key", "key": "sk-ant-lead" },
+            "openai": { "type": "api_key", "key": "sk-oai-worker-fresh" }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(&models_path, r#"{"providers":{}}"#).unwrap();
+
+    let lead_provider = Arc::new(mehh_ai::FauxProvider::with_responses(vec![
+        mehh_ai::faux_assistant_message("Should not use lead when worker fits"),
+    ]));
+    let worker_provider = Arc::new(mehh_ai::FauxProvider::with_responses(vec![
+        mehh_ai::faux_assistant_message("## Goal\nWorker manual summary"),
+        mehh_ai::faux_assistant_message("## Goal\nWorker overflow summary"),
+        mehh_ai::faux_assistant_message("## Goal\nWorker branch summary"),
+        mehh_ai::faux_assistant_message("## Goal\nWorker proactive summary"),
+    ]));
+
+    let mut lead_model = mehh_ai::faux_model();
+    lead_model.id = "claude-lead".to_string();
+    lead_model.provider = "anthropic".to_string();
+    lead_model.api = "anthropic-messages".to_string();
+    lead_model.base_url = "https://api.anthropic.com".to_string();
+    lead_model.context_window = 200_000;
+
+    let mut worker_model = mehh_ai::faux_model();
+    worker_model.id = "gpt-worker".to_string();
+    worker_model.provider = "openai".to_string();
+    worker_model.api = "openai-responses".to_string();
+    worker_model.base_url = "https://api.openai.com/v1".to_string();
+    worker_model.context_window = 128_000;
+
+    let mut sm = SessionManager::in_memory(dir.path());
+    // Older message ~5k tokens (20k chars) + recent message ~180k tokens (720k chars) so proactive
+    // compaction triggers against Lead's 200k window while summarized slice (~5k + 8192) fits Worker's 128k window.
+    let u1 = sm
+        .append_message(Message::User(UserMessage {
+            content: UserContent::Text("y".repeat(20_000)),
+            timestamp: now_ms(),
+        }))
+        .unwrap();
+    let _u2 = sm
+        .append_message(Message::User(UserMessage {
+            content: UserContent::Text("z".repeat(720_000)),
+            timestamp: now_ms(),
+        }))
+        .unwrap();
+
+    let mut session = AgentSession::new_with_trust(
+        dir.path().to_path_buf(),
+        lead_model,
+        lead_provider.clone(),
+        sm,
+        Settings::default(),
+        true,
+    );
+    session.set_config_paths(Some(auth_path.clone()), Some(models_path.clone()));
+    session.set_explicit_api_key(Some("sk-ant-explicit-lead".to_string()));
+    {
+        let mut lw = mehh_ai::lock_recover(&session.lead_worker);
+        lw.worker_model = Some(worker_model);
+        lw.worker_provider = Some(worker_provider.clone());
+        lw.set_worker_api_key(Some("sk-oai-stale".to_string()));
+    }
+
+    let prep = session.prepare_overflow_compaction().expect("prep");
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+
+    let h1 = super::events::start_manual_compaction(
+        &session,
+        1,
+        prep.clone(),
+        None,
+        Some(&auth_path),
+        &tx,
+    );
+    match rx.recv().await.expect("manual signal") {
+        AgentSignal::ManualCompacted(p) => {
+            assert!(p.result.is_ok(), "expected Ok, got {:?}", p.result);
+            assert_eq!(
+                p.refreshed_api_key,
+                Some(("openai".to_string(), Some("sk-oai-worker-fresh".to_string())))
+            );
+        }
+        _ => panic!("expected ManualCompacted"),
+    }
+    drop(h1);
+
+    let h2 = super::events::start_overflow_compaction(
+        &session,
+        prep,
+        Vec::new(),
+        false,
+        Some(&auth_path),
+        &tx,
+    );
+    match rx.recv().await.expect("overflow signal") {
+        AgentSignal::OverflowCompacted(p) => {
+            assert!(p.result.is_ok(), "expected Ok, got {:?}", p.result);
+            assert_eq!(
+                p.refreshed_api_key,
+                Some(("openai".to_string(), Some("sk-oai-worker-fresh".to_string())))
+            );
+        }
+        _ => panic!("expected OverflowCompacted"),
+    }
+    drop(h2);
+
+    let branch_entries = vec![SessionEntry {
+        id: "b1".to_string(),
+        parent_id: None,
+        timestamp: "2026-12-01T00:00:00Z".to_string(),
+        kind: SessionEntryKind::Message {
+            message: Message::User(UserMessage {
+                content: UserContent::Text("abandoned branch".to_string()),
+                timestamp: now_ms(),
+            }),
+        },
+    }];
+    let h3 = super::events::start_tree_navigation(
+        &session,
+        2,
+        u1,
+        None,
+        branch_entries,
+        Some(&auth_path),
+        &tx,
+    );
+    match rx.recv().await.expect("tree nav signal") {
+        AgentSignal::TreeNavigated(p) => {
+            assert!(p.result.is_ok(), "expected Ok, got {:?}", p.result);
+            assert_eq!(
+                p.refreshed_api_key,
+                Some(("openai".to_string(), Some("sk-oai-worker-fresh".to_string())))
+            );
+        }
+        _ => panic!("expected TreeNavigated"),
+    }
+    drop(h3);
+
+    let h4 = super::events::start_turn_preparation(
+        &session,
+        3,
+        "hello".to_string(),
+        "hello".to_string(),
+        dir.path().to_path_buf(),
+        None,
+        Some(&auth_path),
+        &tx,
+    );
+    match rx.recv().await.expect("ready signal") {
+        AgentSignal::ReadyForTurn(p) => {
+            assert!(p.compaction.is_some(), "expected proactive compaction");
+            assert_eq!(
+                p.new_worker_api_key,
+                Some(("openai".to_string(), Some("sk-oai-worker-fresh".to_string())))
+            );
+        }
+        _ => panic!("expected ReadyForTurn"),
+    }
+    drop(h4);
+
+    assert!(
+        lead_provider.recorded_requests().is_empty(),
+        "lead provider must not be called when worker fits and has key"
+    );
+    let worker_reqs = worker_provider.recorded_requests();
+    assert_eq!(worker_reqs.len(), 4);
+    assert!(worker_reqs
+        .iter()
+        .all(|r| r.options.api_key.as_deref() == Some("sk-oai-worker-fresh")));
+}
+
+#[tokio::test]
+async fn interactive_submit_prunes_old_tool_results_before_start_turn_preparation() {
+    use mehh_ai::{now_ms, ToolCall, ToolResultContentBlock, ToolResultMessage, UserMessage};
+
+    let dir = crate::TempTestDir::new("interactive_submit_prune");
+    let session_path = dir.path().join("session.jsonl");
+    let mut model = mehh_ai::faux_model();
+    model.context_window = 24_000;
+
+    let mut sm = SessionManager::open_file(&session_path, dir.path()).unwrap();
+    let mut ast = mehh_ai::faux_assistant_message("reading");
+    ast.content.push(AssistantContentBlock::ToolCall(ToolCall {
+        id: "c_old".to_string(),
+        name: "read".to_string(),
+        arguments: serde_json::Map::new(),
+        arguments_error: None,
+        thought_signature: None,
+    }));
+    sm.append_message(Message::Assistant(ast)).unwrap();
+    let old_tr_id = sm
+        .append_message(Message::ToolResult(ToolResultMessage {
+            tool_call_id: "c_old".to_string(),
+            tool_name: "read".to_string(),
+            content: vec![ToolResultContentBlock::Text(mehh_ai::TextContent {
+                text: "z".repeat(72 * 1024),
+                text_signature: None,
+            })],
+            details: None,
+            is_error: false,
+            duration_ms: None,
+            usage: None,
+            timestamp: now_ms(),
+        }))
+        .unwrap();
+    for i in 0..4 {
+        sm.append_message(Message::User(UserMessage {
+            content: UserContent::Text(format!("tail message {i}")),
+            timestamp: now_ms(),
+        }))
+        .unwrap();
+    }
+
+    let faux = Arc::new(mehh_ai::FauxProvider::with_responses(vec![
+        mehh_ai::faux_assistant_message("Should skip LLM compaction"),
+    ]));
+    let mut session = AgentSession::new_with_trust(
+        dir.path().to_path_buf(),
+        model,
+        faux.clone(),
+        sm,
+        Settings::default(),
+        false,
+    );
+    assert!(session.prepare_proactive_compaction().is_some());
+
+    let mut state = make_test_state();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut turn_running = false;
+    super::events::launch_foreground_turn(
+        "next question".to_string(),
+        "next question".to_string(),
+        &mut session,
+        &mut state,
+        None,
+        &tx,
+        &mut turn_running,
+    )
+    .await;
+    assert!(turn_running);
+
+    match rx.recv().await.expect("ReadyForTurn signal") {
+        AgentSignal::ReadyForTurn(p) => {
+            assert!(
+                p.compaction.is_none(),
+                "proactive pruning before start_turn_preparation must skip LLM compaction when tokens drop below threshold"
+            );
+        }
+        _ => panic!("expected ReadyForTurn"),
+    }
+    assert!(faux.recorded_requests().is_empty());
+    assert!(
+        session.session().entries().iter().any(|e| matches!(
+            &e.kind,
+            crate::SessionEntryKind::ContextEdit { target_id, replacement: Some(_) }
+                if target_id == &old_tr_id
+        )),
+        "old oversized tool result must receive a ContextEdit before start_turn_preparation"
+    );
 }

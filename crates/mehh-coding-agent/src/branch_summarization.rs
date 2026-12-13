@@ -972,6 +972,11 @@ mod tests {
             Some(mehh_ai::CacheRetention::None),
             "one-shot branch summary must disable prompt cache writes"
         );
+        assert_eq!(
+            reqs[0].options.max_tokens,
+            Some(4_096),
+            "branch summary must cap max_tokens to 4096"
+        );
         let prompt_len = match &reqs[0].context.messages[0] {
             Message::User(u) => u.content.text().chars().count(),
             _ => panic!("expected user prompt"),

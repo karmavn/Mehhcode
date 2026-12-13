@@ -15,7 +15,9 @@ pub(super) use signals::{
     format_tool_args_summary, handle_agent_signal_async, preprocess_prep_signal, SignalOutcome,
 };
 #[cfg(test)]
-pub(super) use signals::{apply_agent_signal, drain_agent_signals, drain_agent_signals_async};
+pub(super) use signals::{
+    apply_agent_signal, apply_refreshed_session_key, drain_agent_signals, drain_agent_signals_async,
+};
 
 #[cfg(test)]
 pub(super) use tasks::expand_prompt_with_files;
@@ -25,7 +27,8 @@ pub(in crate::interactive) use tasks::{
     cycle_active_setting_and_refresh, finish_mcp_auth_signal, finish_mcp_reconnect_panicked_signal,
     finish_mcp_reconnect_signal, finish_mcp_sandbox_reconnect_panicked_signal,
     finish_mcp_sandbox_reconnect_signal, spawn_mcp_reconnect, spawn_mcp_resources,
-    spawn_pending_mcp_reconnect, start_tree_navigation, start_turn,
+    spawn_pending_mcp_reconnect, start_manual_compaction, start_overflow_compaction,
+    start_tree_navigation, start_turn, start_turn_preparation,
     trigger_providers_model_refresh_with_registry,
 };
 #[cfg(not(test))]
@@ -34,9 +37,10 @@ pub(super) use tasks::trigger_providers_model_refresh_with_registry;
 use tasks::{
     finish_mcp_auth_signal, finish_mcp_reconnect_panicked_signal, finish_mcp_reconnect_signal,
     finish_mcp_sandbox_reconnect_panicked_signal, finish_mcp_sandbox_reconnect_signal,
-    spawn_mcp_reconnect, spawn_mcp_resources, spawn_pending_mcp_reconnect, start_tree_navigation,
+    spawn_mcp_reconnect, spawn_mcp_resources, spawn_pending_mcp_reconnect, start_manual_compaction,
+    start_tree_navigation, start_turn_preparation,
 };
-use tasks::{spawn_mcp_auth, spawn_oauth_login, start_manual_compaction, start_turn_preparation};
+use tasks::{spawn_mcp_auth, spawn_oauth_login};
 
 pub(super) use input::{
     handle_interactive_paste_with_tx, handle_mouse_event_with_mcp,
@@ -418,7 +422,7 @@ pub(in crate::interactive) fn prepare_retry_submission(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn dispatch_foreground_prompt(
+async fn dispatch_foreground_prompt(
     trimmed: String,
     submitted: String,
     expand_input: bool,
@@ -463,12 +467,13 @@ fn dispatch_foreground_prompt(
         mcp_refresh_targets,
         agent_tx,
         turn_running,
-    );
+    )
+    .await;
     true
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(in crate::interactive) fn launch_foreground_turn(
+pub(in crate::interactive) async fn launch_foreground_turn(
     trimmed: String,
     submitted: String,
     session: &mut AgentSession,
@@ -486,11 +491,12 @@ pub(in crate::interactive) fn launch_foreground_turn(
         mcp_refresh_targets,
         agent_tx,
         turn_running,
-    );
+    )
+    .await;
 }
 
 #[allow(clippy::too_many_arguments)]
-fn launch_foreground_turn_with_expand(
+async fn launch_foreground_turn_with_expand(
     trimmed: String,
     submitted: String,
     expand_input: bool,
@@ -516,6 +522,15 @@ fn launch_foreground_turn_with_expand(
     }
     state.active_fg_op_gen = state.active_fg_op_gen.wrapping_add(1);
     state.fg_prep_had_mcp_refresh = mcp_refresh_targets.is_some();
+    match session.prune_oversized_old_tool_results_async().await {
+        Ok(true) => state.invalidate_context_tokens(),
+        Ok(false) => {}
+        Err(e) => {
+            state.push_item(TranscriptItem::System(format!(
+                "Warning: failed to prune old tool results: {e}"
+            )));
+        }
+    }
     state.fg_op_handle = Some(start_turn_preparation(
         session,
         state.active_fg_op_gen,
@@ -529,7 +544,7 @@ fn launch_foreground_turn_with_expand(
     *turn_running = true;
 }
 
-pub(in crate::interactive) fn apply_startup_mcp_signal(
+pub(in crate::interactive) async fn apply_startup_mcp_signal(
     completion: (u64, Result<McpManager, String>),
     mcp_slot: &mut Option<McpManager>,
     session: &mut AgentSession,
@@ -577,7 +592,8 @@ pub(in crate::interactive) fn apply_startup_mcp_signal(
             None,
             agent_tx,
             turn_running,
-        );
+        )
+        .await;
     }
 }
 
@@ -601,7 +617,7 @@ impl McpManagerSlot<'_> {
         }
     }
 
-    fn apply_startup_result(
+    async fn apply_startup_result(
         &mut self,
         completion: (u64, Result<McpManager, String>),
         session: &mut AgentSession,
@@ -621,7 +637,8 @@ impl McpManagerSlot<'_> {
                     codemode_enabled,
                     agent_tx,
                     turn_running,
-                );
+                )
+                .await;
             }
             Self::Borrowed(_) => {
                 if generation == state.startup_mcp_generation {
@@ -636,7 +653,7 @@ impl McpManagerSlot<'_> {
         }
     }
 
-    fn drain_pending_startup(
+    async fn drain_pending_startup(
         &mut self,
         session: &mut AgentSession,
         state: &mut InteractiveState,
@@ -652,7 +669,8 @@ impl McpManagerSlot<'_> {
                 codemode_enabled,
                 agent_tx,
                 turn_running,
-            );
+            )
+            .await;
         }
     }
 }
@@ -1010,7 +1028,8 @@ async fn run_interactive_mode_inner(
                             codemode_enabled,
                             &agent_tx,
                             &mut turn_running,
-                        );
+                        )
+                        .await;
                         let restored_draft = restore_pending_editor_text(&mut state, &mut editor);
                         let mut warmed_ac = false;
                         if std::mem::take(&mut state.file_completion_warmed)
@@ -1133,7 +1152,8 @@ async fn run_interactive_mode_inner(
                             codemode_enabled,
                             &agent_tx,
                             &mut turn_running,
-                        );
+                        )
+                        .await;
                         let reconnected = drain_pending_mcp_reconnect(
                             &mut state,
                             mcp_manager.as_deref_mut(),
@@ -1150,7 +1170,8 @@ async fn run_interactive_mode_inner(
                             codemode_enabled,
                             &agent_tx,
                             &mut turn_running,
-                        );
+                        )
+                        .await;
                         let restored_draft = restore_pending_editor_text(&mut state, &mut editor);
                         if std::mem::take(&mut state.file_completion_warmed)
                             && state.selector.is_none()
@@ -1215,7 +1236,8 @@ async fn run_interactive_mode_inner(
                             codemode_enabled,
                             &agent_tx,
                             &mut turn_running,
-                        );
+                        )
+                        .await;
                         let reconnected = drain_pending_mcp_reconnect(
                             &mut state,
                             mcp_manager.as_deref_mut(),
@@ -1232,7 +1254,8 @@ async fn run_interactive_mode_inner(
                             codemode_enabled,
                             &agent_tx,
                             &mut turn_running,
-                        );
+                        )
+                        .await;
                         let restored_draft = restore_pending_editor_text(&mut state, &mut editor);
                         let mut warmed_ac = false;
                         if std::mem::take(&mut state.file_completion_warmed)
@@ -1877,7 +1900,9 @@ async fn run_interactive_mode_inner(
                                                         &mut turn_running,
                                                         &mut terminal,
                                                         &mut renderer,
-                                                    ) {
+                                                    )
+                                                    .await
+                                                    {
                                                         continue 'outer;
                                                     }
                                                 }
@@ -1946,7 +1971,9 @@ async fn run_interactive_mode_inner(
                                                 &mut turn_running,
                                                 &mut terminal,
                                                 &mut renderer,
-                                            ) {
+                                            )
+                                            .await
+                                            {
                                                 continue 'outer;
                                             }
                                             render_and_mark_approval(
@@ -2095,7 +2122,8 @@ async fn run_interactive_mode_inner(
                             codemode_enabled,
                             &agent_tx,
                             &mut turn_running,
-                        );
+                        )
+                        .await;
                         should_render = true;
                     } else if matches!(sig, AgentSignal::FileCompletionWarmed) {
                         if state.selector.is_none() && !state.has_tool_approval() {

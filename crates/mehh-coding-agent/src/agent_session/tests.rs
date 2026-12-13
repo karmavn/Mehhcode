@@ -5724,3 +5724,296 @@ async fn persist_working_checklist_after_compaction_async_respects_trust_and_per
         "persisted MOIM ContextEdit must survive reload: {ctx_json}"
     );
 }
+
+#[tokio::test]
+async fn summarization_target_prefers_worker_when_context_fits_and_falls_back_when_small_or_unkeyed() {
+    let dir = crate::TempTestDir::new("summarization_target_routing");
+    let lead_provider = Arc::new(FauxProvider::new());
+    let worker_provider = Arc::new(FauxProvider::new());
+
+    let mut lead = faux_model();
+    lead.id = "claude-lead".to_string();
+    lead.provider = "anthropic".to_string();
+    lead.api = "anthropic-messages".to_string();
+    lead.base_url = "https://api.anthropic.com".to_string();
+    lead.context_window = 200_000;
+
+    let mut session = AgentSession::new_with_trust(
+        dir.path().to_path_buf(),
+        lead.clone(),
+        lead_provider.clone(),
+        SessionManager::in_memory(dir.path()),
+        Settings::default(),
+        false,
+    );
+    session.set_api_key(Some("sk-ant-lead".to_string()));
+
+    // 1. Keyed worker whose context window fits estimated + 8192 -> routes to Worker.
+    let mut worker = faux_model();
+    worker.id = "gpt-worker".to_string();
+    worker.provider = "openai".to_string();
+    worker.api = "openai-responses".to_string();
+    worker.base_url = "https://api.openai.com/v1".to_string();
+    worker.context_window = 18_192;
+    {
+        let mut lw = mehh_ai::lock_recover(&session.lead_worker);
+        lw.worker_model = Some(worker.clone());
+        lw.worker_provider = Some(worker_provider.clone());
+        lw.set_worker_api_key(Some("sk-oai-worker".to_string()));
+    }
+    let (target_model, _target_prov, target_key) = session.summarization_target(10_000);
+    assert_eq!(target_model.id, "gpt-worker");
+    assert_eq!(target_key.as_deref(), Some("sk-oai-worker"));
+
+    // 2. Worker context_window < estimated + 8192 -> falls back to Lead.
+    let (small_model, _small_prov, small_key) = session.summarization_target(10_001);
+    assert_eq!(small_model.id, "claude-lead");
+    assert_eq!(small_key.as_deref(), Some("sk-ant-lead"));
+
+    // 3. Different-provider worker with worker_api_key == None -> falls back to Lead, never leaking Lead key.
+    {
+        let mut lw = mehh_ai::lock_recover(&session.lead_worker);
+        lw.set_worker_api_key(None);
+    }
+    let (unkeyed_model, _unkeyed_prov, unkeyed_key) = session.summarization_target(100);
+    assert_eq!(unkeyed_model.id, "claude-lead");
+    assert_eq!(unkeyed_key.as_deref(), Some("sk-ant-lead"));
+
+    // 4a. Keyless local loopback worker (e.g. Ollama on 127.0.0.1) -> routes to Worker.
+    {
+        let mut lw = mehh_ai::lock_recover(&session.lead_worker);
+        let mut local_worker = worker.clone();
+        local_worker.id = "ollama-local".to_string();
+        local_worker.provider = "ollama".to_string();
+        local_worker.api = "openai-completions".to_string();
+        local_worker.base_url = "http://127.0.0.1:11434/v1".to_string();
+        lw.worker_model = Some(local_worker);
+    }
+    let (local_model, _local_prov, local_key) = session.summarization_target(1_000);
+    assert_eq!(local_model.id, "ollama-local");
+    assert_eq!(local_key, None);
+
+    // 4b. Keyless faux worker -> routes to Worker.
+    {
+        let mut lw = mehh_ai::lock_recover(&session.lead_worker);
+        let mut faux_worker_model = faux_model();
+        faux_worker_model.id = "faux-worker".to_string();
+        faux_worker_model.context_window = 32_000;
+        lw.worker_model = Some(faux_worker_model);
+    }
+    let (faux_target, _faux_prov, faux_key) = session.summarization_target(1_000);
+    assert_eq!(faux_target.id, "faux-worker");
+    assert_eq!(faux_key, None);
+}
+
+#[tokio::test]
+async fn proactive_pruning_truncates_old_large_tool_results_but_protects_last_4_messages() {
+    use mehh_ai::{ToolCall, ToolResultContentBlock, ToolResultMessage};
+
+    let dir = crate::TempTestDir::new("proactive_prune_old_results");
+    let session_path = dir.path().join("session.jsonl");
+    let mut model = faux_model();
+    // reserve_tokens = (24_000 / 5) = 4_800 -> proactive threshold = 19_200 tokens.
+    model.context_window = 24_000;
+
+    let mut sm = SessionManager::open_file(&session_path, dir.path()).unwrap();
+    let mk_tc = |id: &str| {
+        let mut ast = mehh_ai::faux_assistant_message("call");
+        ast.content.push(mehh_ai::AssistantContentBlock::ToolCall(ToolCall {
+            id: id.to_string(),
+            name: "read".to_string(),
+            arguments: serde_json::Map::new(),
+            arguments_error: None,
+            thought_signature: None,
+        }));
+        ast
+    };
+    let mk_tr = |id: &str, text: String| {
+        Message::ToolResult(ToolResultMessage {
+            tool_call_id: id.to_string(),
+            tool_name: "read".to_string(),
+            content: vec![ToolResultContentBlock::Text(mehh_ai::TextContent {
+                text,
+                text_signature: None,
+            })],
+            details: None,
+            is_error: false,
+            duration_ms: None,
+            usage: None,
+            timestamp: now_ms(),
+        })
+    };
+
+    // Pre-compaction messages (before first_kept_pos): must NEVER be scanned or edited.
+    sm.append_message(Message::User(UserMessage {
+        content: UserContent::Text("pre-compaction prompt".to_string()),
+        timestamp: now_ms(),
+    }))
+    .unwrap();
+    sm.append_message(Message::Assistant(mk_tc("c_pre"))).unwrap();
+    let pre_tr_id = sm
+        .append_message(mk_tr("c_pre", "p".repeat(16 * 1024)))
+        .unwrap();
+
+    // Compaction keeps from u_kept onwards.
+    let kept_user_id = sm
+        .append_message(Message::User(UserMessage {
+            content: UserContent::Text("kept start".to_string()),
+            timestamp: now_ms(),
+        }))
+        .unwrap();
+    sm.append_entry(SessionEntryKind::Compaction {
+        summary: "prior summary".to_string(),
+        first_kept_entry_id: kept_user_id,
+        tokens_before: 4_000,
+    })
+    .unwrap();
+
+    // Deleted oversized tool result (ContextEdit replacement: None) -> skipped.
+    sm.append_message(Message::Assistant(mk_tc("c_del"))).unwrap();
+    let del_tr_id = sm
+        .append_message(mk_tr("c_del", "d".repeat(16 * 1024)))
+        .unwrap();
+    sm.append_context_edit(del_tr_id.clone(), None).unwrap();
+
+    // Already-pruned oversized tool result (< 12 KiB replacement) -> skipped (idempotent).
+    sm.append_message(Message::Assistant(mk_tc("c_pruned"))).unwrap();
+    let already_pruned_tr_id = sm
+        .append_message(mk_tr("c_pruned", "q".repeat(16 * 1024)))
+        .unwrap();
+    sm.append_context_edit(
+        already_pruned_tr_id.clone(),
+        Some(crate::session::ContextEditReplacement {
+            content: crate::session::ContextEditableContent::Text("already pruned".to_string()),
+        }),
+    )
+    .unwrap();
+
+    // Eligible old > 12 KiB tool result (~18,000 tokens -> pushes active tokens over 19,200).
+    sm.append_message(Message::Assistant(mk_tc("c_old_big"))).unwrap();
+    let old_big_tr_id = sm
+        .append_message(mk_tr(
+            "c_old_big",
+            format!("OLD_HEAD\n{}\nOLD_TAIL", "o".repeat(72 * 1024)),
+        ))
+        .unwrap();
+
+    // Last 4 projected active messages:
+    //   1. Assistant(c_recent_big)
+    //   2. ToolResult(c_recent_big, 14 KiB) -> MUST be protected!
+    //   3. Assistant("ack")
+    //   4. User("follow-up")
+    // Followed by metadata entries at tail that MUST NOT affect projected message count.
+    sm.append_message(Message::Assistant(mk_tc("c_recent_big"))).unwrap();
+    let recent_big_tr_id = sm
+        .append_message(mk_tr("c_recent_big", "r".repeat(14 * 1024)))
+        .unwrap();
+    let ack_id = sm
+        .append_message(Message::Assistant(mehh_ai::faux_assistant_message("ack")))
+        .unwrap();
+    sm.append_message(Message::User(UserMessage {
+        content: UserContent::Text("follow-up".to_string()),
+        timestamp: now_ms(),
+    }))
+    .unwrap();
+    sm.append_entry(SessionEntryKind::Label {
+        target_id: ack_id,
+        label: Some("pin".to_string()),
+    })
+    .unwrap();
+    sm.append_entry(SessionEntryKind::ModelChange {
+        provider: "faux".to_string(),
+        model_id: "faux-1".to_string(),
+    })
+    .unwrap();
+
+    let faux = Arc::new(FauxProvider::with_responses(vec![
+        mehh_ai::faux_assistant_message("Should not run LLM compaction if pruning suffices"),
+    ]));
+    let mut session = AgentSession::new_with_trust(
+        dir.path().to_path_buf(),
+        model,
+        faux.clone(),
+        sm,
+        Settings::default(),
+        false,
+    );
+    assert!(
+        session.prepare_proactive_compaction().is_some(),
+        "precondition: oversized old tool result must cross proactive threshold"
+    );
+
+    let warn = session.run_proactive_compaction().await;
+    assert!(warn.is_none(), "unexpected proactive warning: {warn:?}");
+    assert!(
+        faux.recorded_requests().is_empty(),
+        "full LLM compaction must be skipped once pruning drops effective tokens below threshold"
+    );
+    assert!(
+        session.prepare_proactive_compaction().is_none(),
+        "effective tokens after pruning must stay below proactive threshold"
+    );
+
+    let context_edits: Vec<(String, bool)> = session
+        .session()
+        .entries()
+        .iter()
+        .filter_map(|e| match &e.kind {
+            SessionEntryKind::ContextEdit {
+                target_id,
+                replacement,
+            } => Some((target_id.clone(), replacement.is_some())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        context_edits,
+        vec![
+            (del_tr_id.clone(), false),
+            (already_pruned_tr_id.clone(), true),
+            (old_big_tr_id.clone(), true),
+        ],
+        "only eligible old_big_tr_id must receive a new ContextEdit"
+    );
+    assert!(
+        !context_edits
+            .iter()
+            .any(|(id, _)| id == &pre_tr_id || id == &recent_big_tr_id),
+        "pre-compaction and last-4-message tool results must never be pruned"
+    );
+
+    // Verify pruned replacement text is < 12 KiB and preserves head/tail markers.
+    let edited_text = session
+        .session()
+        .build_context_messages()
+        .into_iter()
+        .find_map(|m| match m {
+            Message::ToolResult(tr) if tr.tool_call_id == "c_old_big" => {
+                Some(tr.content.iter().filter_map(|b| match b {
+                    ToolResultContentBlock::Text(t) => Some(t.text.as_str()),
+                    _ => None,
+                }).collect::<String>())
+            }
+            _ => None,
+        })
+        .expect("old_big tool result must remain in context");
+    assert!(edited_text.len() < 12 * 1024);
+    assert!(edited_text.contains("OLD_HEAD"));
+    assert!(edited_text.contains("OLD_TAIL"));
+
+    // Idempotency: re-running even when another large User message re-crosses the threshold
+    // must NOT emit a second ContextEdit for old_big_tr_id.
+    assert!(!session.prune_oversized_old_tool_results_async().await.unwrap());
+    session
+        .session
+        .append_message(Message::User(UserMessage {
+            content: UserContent::Text("u".repeat(60_000)),
+            timestamp: now_ms(),
+        }))
+        .unwrap();
+    assert!(session.prepare_proactive_compaction().is_some());
+    assert!(
+        !session.prune_oversized_old_tool_results_async().await.unwrap(),
+        "re-running pruning when all eligible old results are already < 12 KiB must be idempotent"
+    );
+}

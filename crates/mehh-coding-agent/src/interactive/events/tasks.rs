@@ -121,10 +121,178 @@ pub(in crate::interactive) async fn expand_prompt_with_files_async(
         .map_err(|e| anyhow::anyhow!("@file expansion task failed: {e}"))?
 }
 
+#[derive(Clone)]
+struct WorkerTargetSnapshot {
+    model: mehh_ai::Model,
+    provider: Arc<dyn mehh_ai::LlmProvider>,
+    existing_key: Option<String>,
+    is_same_provider: bool,
+}
+
+struct SummarizationTargetSnapshot {
+    lead_model: mehh_ai::Model,
+    lead_provider: Arc<dyn mehh_ai::LlmProvider>,
+    lead_existing_key: Option<String>,
+    has_explicit_key: bool,
+    worker: Option<WorkerTargetSnapshot>,
+    estimated_input_tokens: usize,
+    auth_file: Option<PathBuf>,
+    models_file: Option<PathBuf>,
+}
+
+impl SummarizationTargetSnapshot {
+    fn from_session(
+        session: &AgentSession,
+        estimated_input_tokens: usize,
+        auth_file: Option<&Path>,
+    ) -> Self {
+        let lead_model = session.model.clone();
+        let lead_provider = session.provider.clone();
+        let lead_existing_key = session.api_key.clone();
+        let has_explicit_key = session.has_explicit_api_key();
+        let auth_file = auth_file
+            .map(Path::to_path_buf)
+            .or_else(|| session.auth_file().map(Path::to_path_buf));
+        let models_file = session.models_file().map(Path::to_path_buf);
+        let worker = snapshot_worker_target(session, &lead_model.provider, &lead_existing_key);
+        Self {
+            lead_model,
+            lead_provider,
+            lead_existing_key,
+            has_explicit_key,
+            worker,
+            estimated_input_tokens,
+            auth_file,
+            models_file,
+        }
+    }
+
+    async fn resolve(
+        self,
+        cancel: &CancellationToken,
+    ) -> Result<
+        (
+            mehh_ai::Model,
+            Arc<dyn mehh_ai::LlmProvider>,
+            Option<String>,
+            Option<(String, Option<String>)>,
+        ),
+        String,
+    > {
+        if let Some(w) = self.worker.as_ref().filter(|w| {
+            usize::try_from(w.model.context_window).unwrap_or(usize::MAX)
+                >= self.estimated_input_tokens.saturating_add(8192)
+        }) {
+            let w_key_outcome = tokio::select! {
+                _ = cancel.cancelled() => return Err("Operation aborted".to_string()),
+                res = AgentSession::refresh_resolved_api_key_outcome(
+                    &w.model.provider,
+                    &w.model.api,
+                    self.has_explicit_key && w.is_same_provider,
+                    self.auth_file.as_deref(),
+                    self.models_file.as_deref(),
+                ) => res,
+            };
+            if cancel.is_cancelled() {
+                return Err("Operation aborted".to_string());
+            }
+            if let Ok(outcome) = w_key_outcome {
+                match outcome {
+                    crate::agent_session::ApiKeyRefreshOutcome::Resolved(Some(k)) => {
+                        return Ok((
+                            w.model.clone(),
+                            Arc::clone(&w.provider),
+                            Some(k.clone()),
+                            Some((w.model.provider.clone(), Some(k))),
+                        ));
+                    }
+                    crate::agent_session::ApiKeyRefreshOutcome::Resolved(None) => {
+                        if crate::agent_session::provider_allows_missing_api_key(&w.model) {
+                            return Ok((
+                                w.model.clone(),
+                                Arc::clone(&w.provider),
+                                None,
+                                Some((w.model.provider.clone(), None)),
+                            ));
+                        }
+                    }
+                    crate::agent_session::ApiKeyRefreshOutcome::Skip => {
+                        if w.existing_key.is_some()
+                            || crate::agent_session::provider_allows_missing_api_key(&w.model)
+                        {
+                            return Ok((
+                                w.model.clone(),
+                                Arc::clone(&w.provider),
+                                w.existing_key.clone(),
+                                None,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
+        let lead_key_outcome = tokio::select! {
+            _ = cancel.cancelled() => return Err("Operation aborted".to_string()),
+            res = AgentSession::refresh_resolved_api_key_outcome(
+                &self.lead_model.provider,
+                &self.lead_model.api,
+                self.has_explicit_key,
+                self.auth_file.as_deref(),
+                self.models_file.as_deref(),
+            ) => match res {
+                Ok(k) => k,
+                Err(e) => return Err(format!("Failed to resolve provider credentials: {e}")),
+            },
+        };
+        if cancel.is_cancelled() {
+            return Err("Operation aborted".to_string());
+        }
+        let (effective_key, refreshed_pair) = match &lead_key_outcome {
+            crate::agent_session::ApiKeyRefreshOutcome::Resolved(k) => {
+                (k.clone(), Some((self.lead_model.provider.clone(), k.clone())))
+            }
+            crate::agent_session::ApiKeyRefreshOutcome::Skip => {
+                (self.lead_existing_key.clone(), None)
+            }
+        };
+        Ok((
+            self.lead_model,
+            self.lead_provider,
+            effective_key,
+            refreshed_pair,
+        ))
+    }
+}
+
+fn snapshot_worker_target(
+    session: &AgentSession,
+    lead_provider: &str,
+    lead_existing_key: &Option<String>,
+) -> Option<WorkerTargetSnapshot> {
+    let mgr = mehh_ai::lock_recover(&session.lead_worker);
+    match (mgr.worker_model(), mgr.worker_provider()) {
+        (Some(w), Some(wp)) => {
+            let is_same_provider = w.provider.eq_ignore_ascii_case(lead_provider);
+            let existing_key = mgr
+                .worker_api_key
+                .clone()
+                .or_else(|| is_same_provider.then(|| lead_existing_key.clone()).flatten());
+            Some(WorkerTargetSnapshot {
+                model: w.clone(),
+                provider: Arc::clone(wp),
+                existing_key,
+                is_same_provider,
+            })
+        }
+        _ => None,
+    }
+}
+
 /// Refreshes MCP tools, expands `@file` references, refreshes credentials, and runs optional
 /// proactive compaction off the UI thread so the TUI and Ctrl+C remain responsive.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn start_turn_preparation(
+pub(in crate::interactive) fn start_turn_preparation(
     session: &AgentSession,
     op_generation: u64,
     raw_expanded_cmd: String,
@@ -148,12 +316,11 @@ pub(super) fn start_turn_preparation(
     let existing_key = session.api_key.clone();
     let model = session.model.clone();
     let provider = session.provider.clone();
-    let worker_info = {
-        let mgr = mehh_ai::lock_recover(&session.lead_worker);
-        mgr.worker_model()
-            .filter(|w| !w.provider.eq_ignore_ascii_case(&provider_name))
-            .map(|w| (w.provider.clone(), w.api.clone()))
-    };
+    let worker_snapshot = snapshot_worker_target(session, &provider_name, &existing_key);
+    let worker_info = worker_snapshot
+        .as_ref()
+        .filter(|w| !w.is_same_provider)
+        .map(|w| (w.model.provider.clone(), w.model.api.clone()));
     let proactive_prep = session.prepare_proactive_compaction();
     let tx = agent_tx.clone();
     let tx_panic = agent_tx.clone();
@@ -291,15 +458,46 @@ pub(super) fn start_turn_preparation(
             let mut compaction = None;
             let mut warning = None;
             if let Some(prep) = proactive_prep {
-                let effective_key = match &new_api_key {
+                let effective_lead_key = match &new_api_key {
                     crate::agent_session::ApiKeyRefreshOutcome::Resolved(k) => k.as_deref(),
                     crate::agent_session::ApiKeyRefreshOutcome::Skip => existing_key.as_deref(),
                 };
-                match crate::compaction::compact_with_provider(
-                    &prep,
+                let estimated_input_tokens =
+                    crate::compaction::estimated_compaction_input_tokens(&prep);
+                let worker_target = worker_snapshot.as_ref().and_then(|w| {
+                    let fits = usize::try_from(w.model.context_window).unwrap_or(usize::MAX)
+                        >= estimated_input_tokens.saturating_add(8192);
+                    if !fits {
+                        return None;
+                    }
+                    let effective_worker_key: Option<&str> = if w.is_same_provider {
+                        match &new_api_key {
+                            crate::agent_session::ApiKeyRefreshOutcome::Resolved(k) => k.as_deref(),
+                            crate::agent_session::ApiKeyRefreshOutcome::Skip => {
+                                w.existing_key.as_deref()
+                            }
+                        }
+                    } else if let Some((_, ref k)) = new_worker_api_key {
+                        k.as_deref()
+                    } else if worker_warning.is_some() {
+                        return None;
+                    } else {
+                        w.existing_key.as_deref()
+                    };
+                    (effective_worker_key.is_some()
+                        || crate::agent_session::provider_allows_missing_api_key(&w.model))
+                    .then_some((&w.model, w.provider.as_ref(), effective_worker_key))
+                });
+                let (sum_model, sum_provider, sum_key) = worker_target.unwrap_or((
                     &model,
                     provider.as_ref(),
-                    effective_key,
+                    effective_lead_key,
+                ));
+                match crate::compaction::compact_with_provider(
+                    &prep,
+                    sum_model,
+                    sum_provider,
+                    sum_key,
                     None,
                     cancel.clone(),
                 )
@@ -357,7 +555,7 @@ pub(super) fn start_turn_preparation(
     handle.abort_handle()
 }
 
-pub(super) fn start_overflow_compaction(
+pub(in crate::interactive) fn start_overflow_compaction(
     session: &AgentSession,
     prep: crate::compaction::CompactionPreparation,
     original_messages: Vec<Message>,
@@ -368,44 +566,25 @@ pub(super) fn start_overflow_compaction(
     let cancel = CancellationToken::new();
     session.set_active_cancel_token(cancel.clone());
 
-    let model = session.model.clone();
-    let provider = session.provider.clone();
-    let existing_key = session.api_key.clone();
-    let has_explicit_key = session.has_explicit_api_key();
-    let auth_file = auth_file
-        .map(Path::to_path_buf)
-        .or_else(|| session.auth_file().map(Path::to_path_buf));
-    let models_file = session.models_file().map(Path::to_path_buf);
+    let estimated_input_tokens = crate::compaction::estimated_compaction_input_tokens(&prep);
+    let target_snapshot =
+        SummarizationTargetSnapshot::from_session(session, estimated_input_tokens, auth_file);
     let tx = agent_tx.clone();
     let tx_panic = agent_tx.clone();
     let prep_meta = (prep.first_kept_entry_id.clone(), prep.tokens_before);
 
     let handle = tokio::spawn(async move {
         let res = AssertUnwindSafe(async {
-            let key_outcome = tokio::select! {
-                _ = cancel.cancelled() => return (Err("Operation aborted".to_string()), None),
-                key_res = AgentSession::refresh_resolved_api_key_outcome(
-                    &model.provider,
-                    &model.api,
-                    has_explicit_key,
-                    auth_file.as_deref(),
-                    models_file.as_deref(),
-                ) => match key_res {
-                    Ok(k) => k,
-                    Err(e) => return (Err(format!("Failed to resolve provider credentials: {e}")), None),
-                },
-            };
-            let (effective_key, refreshed_pair) = match &key_outcome {
-                crate::agent_session::ApiKeyRefreshOutcome::Resolved(k) => {
-                    (k.as_deref(), Some((model.provider.clone(), k.clone())))
-                }
-                crate::agent_session::ApiKeyRefreshOutcome::Skip => (existing_key.as_deref(), None),
-            };
+            let (model, provider, effective_key, refreshed_pair) =
+                match target_snapshot.resolve(&cancel).await {
+                    Ok(v) => v,
+                    Err(e) => return (Err(e), None),
+                };
             let compact_res = crate::compaction::compact_with_provider(
                 &prep,
                 &model,
                 provider.as_ref(),
-                effective_key,
+                effective_key.as_deref(),
                 None,
                 cancel.clone(),
             )
@@ -440,7 +619,7 @@ pub(super) fn start_overflow_compaction(
     handle.abort_handle()
 }
 
-pub(super) fn start_manual_compaction(
+pub(in crate::interactive) fn start_manual_compaction(
     session: &AgentSession,
     op_generation: u64,
     prep: crate::compaction::CompactionPreparation,
@@ -451,44 +630,25 @@ pub(super) fn start_manual_compaction(
     let cancel = CancellationToken::new();
     session.set_active_cancel_token(cancel.clone());
 
-    let model = session.model.clone();
-    let provider = session.provider.clone();
-    let existing_key = session.api_key.clone();
-    let has_explicit_key = session.has_explicit_api_key();
-    let auth_file = auth_file
-        .map(Path::to_path_buf)
-        .or_else(|| session.auth_file().map(Path::to_path_buf));
-    let models_file = session.models_file().map(Path::to_path_buf);
+    let estimated_input_tokens = crate::compaction::estimated_compaction_input_tokens(&prep);
+    let target_snapshot =
+        SummarizationTargetSnapshot::from_session(session, estimated_input_tokens, auth_file);
     let tx = agent_tx.clone();
     let tx_panic = agent_tx.clone();
     let prep_meta = (prep.first_kept_entry_id.clone(), prep.tokens_before);
 
     let handle = tokio::spawn(async move {
         let res = AssertUnwindSafe(async {
-            let key_outcome = tokio::select! {
-                _ = cancel.cancelled() => return (Err("Operation aborted".to_string()), None),
-                key_res = AgentSession::refresh_resolved_api_key_outcome(
-                    &model.provider,
-                    &model.api,
-                    has_explicit_key,
-                    auth_file.as_deref(),
-                    models_file.as_deref(),
-                ) => match key_res {
-                    Ok(k) => k,
-                    Err(e) => return (Err(format!("Failed to resolve provider credentials: {e}")), None),
-                },
-            };
-            let (effective_key, refreshed_pair) = match &key_outcome {
-                crate::agent_session::ApiKeyRefreshOutcome::Resolved(k) => {
-                    (k.as_deref(), Some((model.provider.clone(), k.clone())))
-                }
-                crate::agent_session::ApiKeyRefreshOutcome::Skip => (existing_key.as_deref(), None),
-            };
+            let (model, provider, effective_key, refreshed_pair) =
+                match target_snapshot.resolve(&cancel).await {
+                    Ok(v) => v,
+                    Err(e) => return (Err(e), None),
+                };
             let compact_res = crate::compaction::compact_with_provider(
                 &prep,
                 &model,
                 provider.as_ref(),
-                effective_key,
+                effective_key.as_deref(),
                 custom_instructions.as_deref(),
                 cancel.clone(),
             )
@@ -537,43 +697,25 @@ pub(in crate::interactive) fn start_tree_navigation(
     let cancel = CancellationToken::new();
     session.set_active_cancel_token(cancel.clone());
 
-    let model = session.model.clone();
-    let provider = session.provider.clone();
-    let existing_key = session.api_key.clone();
-    let has_explicit_key = session.has_explicit_api_key();
-    let auth_file = auth_file
-        .map(Path::to_path_buf)
-        .or_else(|| session.auth_file().map(Path::to_path_buf));
-    let models_file = session.models_file().map(Path::to_path_buf);
+    let estimated_input_tokens =
+        crate::branch_summarization::prepare_branch_entries(&entries, usize::MAX).total_tokens;
+    let target_snapshot =
+        SummarizationTargetSnapshot::from_session(session, estimated_input_tokens, auth_file);
     let tx = agent_tx.clone();
     let tx_panic = agent_tx.clone();
 
     let handle = tokio::spawn(async move {
         let res = AssertUnwindSafe(async {
-            let key_outcome = tokio::select! {
-                _ = cancel.cancelled() => return (Err("Operation aborted".to_string()), None),
-                key_res = AgentSession::refresh_resolved_api_key_outcome(
-                    &model.provider,
-                    &model.api,
-                    has_explicit_key,
-                    auth_file.as_deref(),
-                    models_file.as_deref(),
-                ) => match key_res {
-                    Ok(k) => k,
-                    Err(e) => return (Err(format!("Failed to resolve provider credentials: {e}")), None),
-                },
-            };
-            let (effective_key, refreshed_pair) = match &key_outcome {
-                crate::agent_session::ApiKeyRefreshOutcome::Resolved(k) => {
-                    (k.as_deref(), Some((model.provider.clone(), k.clone())))
-                }
-                crate::agent_session::ApiKeyRefreshOutcome::Skip => (existing_key.as_deref(), None),
-            };
+            let (model, provider, effective_key, refreshed_pair) =
+                match target_snapshot.resolve(&cancel).await {
+                    Ok(v) => v,
+                    Err(e) => return (Err(e), None),
+                };
             let sum_res = crate::branch_summarization::generate_branch_summary(
                 &entries,
                 &model,
                 provider.as_ref(),
-                effective_key,
+                effective_key.as_deref(),
                 None,
                 None,
                 cancel.clone(),

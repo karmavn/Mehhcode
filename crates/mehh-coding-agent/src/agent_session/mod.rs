@@ -8,6 +8,7 @@ mod tests;
 
 #[cfg(test)]
 pub(crate) use prompt::last_working_checklist_in_messages;
+pub(crate) use compaction::provider_allows_missing_api_key;
 
 use anyhow::Result;
 use std::collections::VecDeque;

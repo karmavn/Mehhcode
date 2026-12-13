@@ -28,6 +28,10 @@ pub const TOOL_RESULT_MAX_CHARS: usize = 2000;
 /// Maximum character limit per tool-call argument value in serialized conversation transcripts.
 pub const TOOL_CALL_ARG_MAX_CHARS: usize = 1000;
 
+/// Maximum total character limit across all argument values of a single tool call in
+/// serialized conversation transcripts.
+pub const TOOL_CALL_TOTAL_ARGS_MAX_CHARS: usize = 2000;
+
 /// Budget settings controlling proactive and overflow-triggered compaction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CompactionSettings {
@@ -417,7 +421,6 @@ pub fn estimate_tool_definitions_tokens(tools: &[Arc<dyn AgentTool>]) -> usize {
 pub struct CompactionPreparation {
     pub first_kept_entry_id: String,
     pub messages_to_summarize: Vec<Message>,
-    pub turn_prefix_messages: Vec<Message>,
     pub tokens_before: u64,
     pub previous_summary: Option<String>,
     pub read_files: Vec<String>,
@@ -427,6 +430,37 @@ pub struct CompactionPreparation {
 /// Identifies whether a message is an eligible cut point boundary (User or Assistant, never ToolResult).
 fn is_cut_point_message(msg: &Message) -> bool {
     matches!(msg, Message::User(_) | Message::Assistant(_))
+}
+
+struct BoundedStringUtf8Writer<'a> {
+    out: &'a mut String,
+    remaining_chars: usize,
+    truncated_chars: usize,
+}
+
+impl std::io::Write for BoundedStringUtf8Writer<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let s = std::str::from_utf8(buf)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        if self.remaining_chars == 0 {
+            self.truncated_chars += s.chars().count();
+            return Ok(buf.len());
+        }
+        let mut iter = s.char_indices();
+        if let Some((byte_end, _)) = iter.nth(self.remaining_chars) {
+            self.out.push_str(&s[..byte_end]);
+            self.remaining_chars = 0;
+            self.truncated_chars += 1 + iter.count();
+        } else {
+            self.out.push_str(s);
+            self.remaining_chars -= s.chars().count();
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 /// Formats a conversation into a serialized text transcript for summarization.
@@ -468,47 +502,32 @@ pub fn serialize_conversation(messages: &[Message]) -> String {
                         tc_idx += 1;
                         out.push_str(&tc.name);
                         out.push('(');
+                        let mut remaining_total_chars = TOOL_CALL_TOTAL_ARGS_MAX_CHARS;
                         for (arg_idx, (k, v)) in tc.arguments.iter().enumerate() {
+                            if remaining_total_chars == 0 {
+                                if arg_idx > 0 {
+                                    out.push_str(", ");
+                                }
+                                let skipped = tc.arguments.len() - arg_idx;
+                                let noun = if skipped == 1 { "arg" } else { "args" };
+                                use std::fmt::Write;
+                                let _ = write!(out, "... [{skipped} more {noun} truncated]");
+                                break;
+                            }
                             if arg_idx > 0 {
                                 out.push_str(", ");
                             }
                             out.push_str(k);
                             out.push('=');
-                            struct BoundedStringUtf8Writer<'a> {
-                                out: &'a mut String,
-                                remaining_chars: usize,
-                                truncated_chars: usize,
-                            }
-                            impl std::io::Write for BoundedStringUtf8Writer<'_> {
-                                fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-                                    let s = std::str::from_utf8(buf).map_err(|e| {
-                                        std::io::Error::new(std::io::ErrorKind::InvalidData, e)
-                                    })?;
-                                    if self.remaining_chars == 0 {
-                                        self.truncated_chars += s.chars().count();
-                                        return Ok(buf.len());
-                                    }
-                                    let mut iter = s.char_indices();
-                                    if let Some((byte_end, _)) = iter.nth(self.remaining_chars) {
-                                        self.out.push_str(&s[..byte_end]);
-                                        self.remaining_chars = 0;
-                                        self.truncated_chars += 1 + iter.count();
-                                    } else {
-                                        self.out.push_str(s);
-                                        self.remaining_chars -= s.chars().count();
-                                    }
-                                    Ok(buf.len())
-                                }
-                                fn flush(&mut self) -> std::io::Result<()> {
-                                    Ok(())
-                                }
-                            }
+                            let arg_budget = TOOL_CALL_ARG_MAX_CHARS.min(remaining_total_chars);
                             let mut writer = BoundedStringUtf8Writer {
                                 out: &mut out,
-                                remaining_chars: TOOL_CALL_ARG_MAX_CHARS,
+                                remaining_chars: arg_budget,
                                 truncated_chars: 0,
                             };
                             let _ = serde_json::to_writer(&mut writer, v);
+                            let consumed = arg_budget.saturating_sub(writer.remaining_chars);
+                            remaining_total_chars = remaining_total_chars.saturating_sub(consumed);
                             let truncated = writer.truncated_chars;
                             if truncated > 0 {
                                 use std::fmt::Write;
@@ -535,7 +554,17 @@ pub fn serialize_conversation(messages: &[Message]) -> String {
                     }
                     if !header_written {
                         push_sep(&mut out);
-                        out.push_str("[Tool result]: ");
+                        let tool_name = tr.tool_name.trim();
+                        match (tool_name.is_empty(), tr.is_error) {
+                            (false, true) => {
+                                let _ = write!(out, "[Tool result ({tool_name}, ERROR)]: ");
+                            }
+                            (false, false) => {
+                                let _ = write!(out, "[Tool result ({tool_name})]: ");
+                            }
+                            (true, true) => out.push_str("[Tool result (ERROR)]: "),
+                            (true, false) => out.push_str("[Tool result]: "),
+                        }
                         header_written = true;
                     } else if written_chars < TOOL_RESULT_MAX_CHARS {
                         out.push('\n');
@@ -768,29 +797,31 @@ fn prepare_compaction_with<E: std::borrow::Borrow<SessionEntry>>(
         }
     }
 
-    let turn_prefix_messages = Vec::new();
-
     if messages_to_summarize.is_empty() {
         return None;
     }
 
     let first_kept_entry = entries[first_kept_index].borrow();
 
-    let (read_files, modified_files) = collect_read_and_modified_files(
-        messages_to_summarize
-            .iter()
-            .chain(turn_prefix_messages.iter()),
-    );
+    let (read_files, modified_files) = collect_read_and_modified_files(&messages_to_summarize);
 
     Some(CompactionPreparation {
         first_kept_entry_id: first_kept_entry.id.clone(),
         messages_to_summarize,
-        turn_prefix_messages,
         tokens_before: tokens_before as u64,
         previous_summary,
         read_files,
         modified_files,
     })
+}
+
+/// Estimates input tokens required to summarize `prep` (`messages_to_summarize` + `previous_summary`).
+pub(crate) fn estimated_compaction_input_tokens(prep: &CompactionPreparation) -> usize {
+    estimate_context_tokens(&prep.messages_to_summarize).saturating_add(
+        prep.previous_summary
+            .as_deref()
+            .map_or(0, |s| estimate_chars_tokens(s.chars().count())),
+    )
 }
 
 /// Extracts touched file paths (preserving `from` before `path` on moves) from a
@@ -1063,7 +1094,9 @@ pub(crate) async fn run_summarization_request(
 
     let options = StreamOptions {
         api_key: api_key.map(str::to_string),
-        max_tokens: req.max_tokens,
+        max_tokens: req
+            .max_tokens
+            .or_else(|| Some(4096.min(model.max_tokens.max(1024)))),
         reasoning: mehh_ai::model_thinking_profile(model)
             .can_disable
             .then_some(mehh_ai::ThinkingLevel::Off),
@@ -1309,7 +1342,6 @@ mod tests {
                 content: UserContent::Text("x".repeat(200_000)),
                 timestamp: now_ms(),
             })],
-            turn_prefix_messages: Vec::new(),
             tokens_before: 50_000,
             previous_summary: None,
             read_files: Vec::new(),
@@ -1352,7 +1384,6 @@ mod tests {
                     timestamp: now_ms(),
                 }),
             ],
-            turn_prefix_messages: Vec::new(),
             tokens_before: 50_000,
             previous_summary: None,
             read_files: Vec::new(),
@@ -1413,7 +1444,6 @@ mod tests {
                     timestamp: now_ms(),
                 }),
             ],
-            turn_prefix_messages: vec![],
             tokens_before: 500,
             previous_summary: None,
             read_files: vec!["parser.rs".to_string()],
@@ -1506,7 +1536,6 @@ mod tests {
         let prep = prepare_compaction(&entries, DEFAULT_KEEP_RECENT_TOKENS).unwrap();
         assert_eq!(prep.first_kept_entry_id, "u2");
         assert_eq!(prep.messages_to_summarize.len(), 2);
-        assert!(prep.turn_prefix_messages.is_empty());
     }
 
     #[test]
@@ -1797,7 +1826,6 @@ mod tests {
                 content: UserContent::Text("hello".to_string()),
                 timestamp: now_ms(),
             })],
-            turn_prefix_messages: Vec::new(),
             tokens_before: 10,
             previous_summary: None,
             read_files: vec!["foo.rs".to_string()],
@@ -1954,7 +1982,7 @@ mod tests {
 
         let serialized = serialize_conversation(&messages);
         assert!(
-            serialized.contains("[User]: hello\n\n[Tool result]: actual output"),
+            serialized.contains("[User]: hello\n\n[Tool result (read)]: actual output"),
             "missing separator/header after leading empty text block: {serialized}"
         );
         assert!(
@@ -2455,7 +2483,6 @@ mod tests {
                 content: UserContent::Text(big_msg),
                 timestamp: 1,
             })],
-            turn_prefix_messages: vec![],
             tokens_before: 4000,
             previous_summary: None,
             read_files: vec![],
@@ -2506,7 +2533,6 @@ mod tests {
                 content: mehh_ai::UserContent::Text("short history".to_string()),
                 timestamp: 1,
             })],
-            turn_prefix_messages: vec![],
             tokens_before: 100,
             previous_summary: None,
             read_files: vec![],
@@ -2629,5 +2655,174 @@ mod tests {
         assert!(err
             .to_string()
             .contains("CustomPrefix model stream failed: CustomPrefix stopped with"));
+    }
+
+    #[test]
+    fn serialize_conversation_includes_tool_name_error_marker_and_caps_total_args() {
+        let mut big_args = serde_json::Map::new();
+        for idx in 0..5 {
+            big_args.insert(
+                format!("arg{idx}"),
+                serde_json::Value::String("z".repeat(800)),
+            );
+        }
+        let messages = vec![
+            Message::Assistant(AssistantMessage {
+                content: vec![AssistantContentBlock::ToolCall(ToolCall {
+                    id: "tc_big".to_string(),
+                    name: "write".to_string(),
+                    arguments: big_args,
+                    arguments_error: None,
+                    thought_signature: None,
+                })],
+                api: "faux".to_string(),
+                provider: "faux".to_string(),
+                model: "faux-test".to_string(),
+                response_id: None,
+                usage: Usage::default(),
+                stop_reason: StopReason::ToolUse,
+                error_message: None,
+                timestamp: now_ms(),
+            }),
+            Message::ToolResult(ToolResultMessage {
+                tool_call_id: "tc_1".to_string(),
+                tool_name: "bash".to_string(),
+                content: vec![mehh_ai::ToolResultContentBlock::Text(TextContent {
+                    text: "exit code 1".to_string(),
+                    text_signature: None,
+                })],
+                details: None,
+                is_error: true,
+                duration_ms: None,
+                usage: None,
+                timestamp: now_ms(),
+            }),
+            Message::ToolResult(ToolResultMessage {
+                tool_call_id: "tc_2".to_string(),
+                tool_name: "read".to_string(),
+                content: vec![mehh_ai::ToolResultContentBlock::Text(TextContent {
+                    text: "file body".to_string(),
+                    text_signature: None,
+                })],
+                details: None,
+                is_error: false,
+                duration_ms: None,
+                usage: None,
+                timestamp: now_ms(),
+            }),
+            Message::ToolResult(ToolResultMessage {
+                tool_call_id: "tc_3".to_string(),
+                tool_name: String::new(),
+                content: vec![mehh_ai::ToolResultContentBlock::Text(TextContent {
+                    text: "unnamed failure".to_string(),
+                    text_signature: None,
+                })],
+                details: None,
+                is_error: true,
+                duration_ms: None,
+                usage: None,
+                timestamp: now_ms(),
+            }),
+            Message::ToolResult(ToolResultMessage {
+                tool_call_id: "tc_4".to_string(),
+                tool_name: String::new(),
+                content: vec![mehh_ai::ToolResultContentBlock::Text(TextContent {
+                    text: "unnamed ok".to_string(),
+                    text_signature: None,
+                })],
+                details: None,
+                is_error: false,
+                duration_ms: None,
+                usage: None,
+                timestamp: now_ms(),
+            }),
+        ];
+
+        let serialized = serialize_conversation(&messages);
+        assert!(
+            serialized.contains("[Tool result (bash, ERROR)]: exit code 1"),
+            "missing bash error marker: {serialized}"
+        );
+        assert!(
+            serialized.contains("[Tool result (read)]: file body"),
+            "missing read tool name marker: {serialized}"
+        );
+        assert!(
+            serialized.contains("[Tool result (ERROR)]: unnamed failure"),
+            "missing empty-name error marker: {serialized}"
+        );
+        assert!(
+            serialized.contains("[Tool result]: unnamed ok"),
+            "missing empty-name ok marker: {serialized}"
+        );
+
+        let tool_call_line = serialized
+            .lines()
+            .find(|l| l.starts_with("[Assistant tool calls]: "))
+            .expect("tool call line must be present");
+        let z_count = tool_call_line.chars().filter(|&c| c == 'z').count();
+        assert!(
+            z_count <= TOOL_CALL_TOTAL_ARGS_MAX_CHARS,
+            "total arg payload across 5x800-char args must be capped <= {}, got {z_count}: {tool_call_line}",
+            TOOL_CALL_TOTAL_ARGS_MAX_CHARS
+        );
+        assert!(
+            tool_call_line.chars().count() <= TOOL_CALL_TOTAL_ARGS_MAX_CHARS + 150,
+            "total tool call line should remain tightly bounded, got {} chars: {tool_call_line}",
+            tool_call_line.chars().count()
+        );
+        assert!(
+            tool_call_line.contains("truncated"),
+            "capped tool call args must emit truncation notice: {tool_call_line}"
+        );
+    }
+
+    #[test]
+    fn compaction_preparation_deserializes_legacy_json_with_turn_prefix_messages() {
+        let legacy_json = serde_json::json!({
+            "first_kept_entry_id": "kept_1",
+            "messages_to_summarize": [],
+            "turn_prefix_messages": [],
+            "tokens_before": 1234,
+            "previous_summary": null,
+            "read_files": ["src/lib.rs"],
+            "modified_files": []
+        });
+        let prep: CompactionPreparation = serde_json::from_value(legacy_json)
+            .expect("legacy CompactionPreparation JSON with turn_prefix_messages must deserialize");
+        assert_eq!(prep.first_kept_entry_id, "kept_1");
+        assert_eq!(prep.tokens_before, 1234);
+        assert_eq!(prep.read_files, vec!["src/lib.rs"]);
+    }
+
+    #[tokio::test]
+    async fn compact_with_provider_sets_bounded_max_tokens() {
+        for (model_max, expected_max) in [(16_384u64, 4_096u64), (2_048, 2_048), (0, 1_024)] {
+            let mut model = make_test_model();
+            model.max_tokens = model_max;
+            let prep = CompactionPreparation {
+                first_kept_entry_id: "e2".to_string(),
+                messages_to_summarize: vec![Message::User(UserMessage {
+                    content: UserContent::Text("summarize me".to_string()),
+                    timestamp: now_ms(),
+                })],
+                tokens_before: 100,
+                previous_summary: None,
+                read_files: Vec::new(),
+                modified_files: Vec::new(),
+            };
+            let faux = FauxProvider::with_responses(vec![mehh_ai::faux_assistant_message(
+                "## Goal\nSummary.",
+            )]);
+            compact_with_provider(&prep, &model, &faux, None, None, CancellationToken::new())
+                .await
+                .unwrap();
+            let reqs = faux.recorded_requests();
+            assert_eq!(
+                reqs[0].options.max_tokens,
+                Some(4096.min(model.max_tokens.max(1024))),
+                "expected bounded max_tokens={expected_max} for model.max_tokens={model_max}"
+            );
+        }
     }
 }

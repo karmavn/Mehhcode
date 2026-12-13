@@ -1,10 +1,208 @@
+use std::sync::Arc;
+
 use anyhow::{anyhow, Result};
 
-use mehh_ai::Message;
+use mehh_ai::{LlmProvider, Message, Model};
 
 use super::{ActiveCancelGuard, AgentSession};
 
+pub(crate) const PROACTIVE_PRUNE_TOOL_RESULT_MIN_BYTES: usize = 12 * 1024;
+pub(crate) const PROACTIVE_PRUNE_TAIL_PROTECT_MESSAGES: usize = 4;
+
+/// Returns true when `model` belongs to a local/faux provider that does not require an API key.
+pub(crate) fn provider_allows_missing_api_key(model: &Model) -> bool {
+    if model.provider.eq_ignore_ascii_case("faux") || model.api.eq_ignore_ascii_case("faux") {
+        return true;
+    }
+    reqwest::Url::parse(model.base_url.trim())
+        .ok()
+        .and_then(|url| url.host_str().map(mehh_ai::http_safety::is_loopback_host))
+        .unwrap_or(false)
+}
+
+fn clip_utf8_prefix(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = 0usize;
+    for (idx, ch) in s.char_indices() {
+        let next = idx + ch.len_utf8();
+        if next > max_bytes {
+            break;
+        }
+        end = next;
+    }
+    &s[..end]
+}
+
+fn clip_utf8_suffix(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let min_start = s.len().saturating_sub(max_bytes);
+    let start = s
+        .char_indices()
+        .map(|(idx, _)| idx)
+        .find(|&idx| idx >= min_start)
+        .unwrap_or(s.len());
+    &s[start..]
+}
+
+fn truncate_text_with_byte_caps(
+    text: &str,
+    head_bytes: usize,
+    tail_bytes: usize,
+) -> Option<String> {
+    let (body, moim_suffix) = match crate::todo::trailing_closed_moim_span(text) {
+        Some((s, e))
+            if crate::todo::is_generated_checklist_block(&text[s..e]) && (e - s) <= 4096 =>
+        {
+            (&text[..s], Some(&text[s..e]))
+        }
+        _ => (text, None),
+    };
+    let head = clip_utf8_prefix(body, head_bytes);
+    let tail = clip_utf8_suffix(body, tail_bytes);
+    if head.len().saturating_add(tail.len()).saturating_add(96) >= body.len() {
+        return None;
+    }
+    let chars = body.chars().count();
+    let bytes = body.len();
+    let mut out = format!(
+        "{head}\n\n[... pruned oversized old tool output ({chars} chars, {bytes} bytes) ...]\n\n{tail}"
+    );
+    if let Some(moim) = moim_suffix {
+        out.push_str("\n\n");
+        out.push_str(moim);
+    }
+    (out.len() < text.len()).then_some(out)
+}
+
+fn total_tool_result_text_bytes(blocks: &[mehh_ai::ToolResultContentBlock]) -> usize {
+    blocks
+        .iter()
+        .filter_map(|b| match b {
+            mehh_ai::ToolResultContentBlock::Text(t) => Some(t.text.len()),
+            mehh_ai::ToolResultContentBlock::Image(_) => None,
+        })
+        .sum()
+}
+
+fn truncate_tool_result_blocks_for_proactive_prune(
+    blocks: &mut Vec<mehh_ai::ToolResultContentBlock>,
+) -> bool {
+    let total_bytes = total_tool_result_text_bytes(blocks);
+    if total_bytes <= PROACTIVE_PRUNE_TOOL_RESULT_MIN_BYTES {
+        return false;
+    }
+    let text_blocks = blocks
+        .iter()
+        .filter(|b| matches!(b, mehh_ai::ToolResultContentBlock::Text(_)))
+        .count();
+    if text_blocks == 0 {
+        return false;
+    }
+
+    let mut candidate = blocks.clone();
+    if text_blocks == 1 {
+        if let Some(mehh_ai::ToolResultContentBlock::Text(t)) = candidate
+            .iter_mut()
+            .find(|b| matches!(b, mehh_ai::ToolResultContentBlock::Text(_)))
+        {
+            let has_moim = crate::todo::trailing_closed_moim_span(&t.text)
+                .is_some_and(|(s, e)| {
+                    crate::todo::is_generated_checklist_block(&t.text[s..e]) && (e - s) <= 4096
+                });
+            let (head_bytes, tail_bytes) = if has_moim { (1536, 512) } else { (2048, 1024) };
+            if let Some(updated) = truncate_text_with_byte_caps(&t.text, head_bytes, tail_bytes) {
+                t.text = updated;
+            }
+        }
+    } else {
+        let per_block_cap = (4096 / text_blocks).max(256);
+        let head_cap = (per_block_cap * 2) / 3;
+        let tail_cap = per_block_cap / 3;
+        for b in &mut candidate {
+            if let mehh_ai::ToolResultContentBlock::Text(t) = b {
+                if let Some(updated) = truncate_text_with_byte_caps(&t.text, head_cap, tail_cap) {
+                    t.text = updated;
+                }
+            }
+        }
+        if total_tool_result_text_bytes(&candidate) >= PROACTIVE_PRUNE_TOOL_RESULT_MIN_BYTES {
+            let first_text = blocks.iter().find_map(|b| match b {
+                mehh_ai::ToolResultContentBlock::Text(t) if !t.text.is_empty() => {
+                    Some(t.text.as_str())
+                }
+                _ => None,
+            });
+            let last_text = blocks.iter().rev().find_map(|b| match b {
+                mehh_ai::ToolResultContentBlock::Text(t) if !t.text.is_empty() => {
+                    Some(t.text.as_str())
+                }
+                _ => None,
+            });
+            let head = first_text.map_or("", |s| clip_utf8_prefix(s, 1536));
+            let tail = last_text.map_or("", |s| clip_utf8_suffix(s, 1024));
+            let collapsed = format!(
+                "{head}\n\n[... pruned {text_blocks} old tool output blocks ({total_bytes} bytes) ...]\n\n{tail}"
+            );
+            let mut next_blocks = Vec::with_capacity(blocks.len());
+            next_blocks.push(mehh_ai::ToolResultContentBlock::Text(mehh_ai::TextContent {
+                text: collapsed,
+                text_signature: None,
+            }));
+            for b in blocks.iter() {
+                if matches!(b, mehh_ai::ToolResultContentBlock::Image(_)) {
+                    next_blocks.push(b.clone());
+                }
+            }
+            candidate = next_blocks;
+        }
+    }
+
+    let new_total = total_tool_result_text_bytes(&candidate);
+    if new_total < total_bytes && new_total < PROACTIVE_PRUNE_TOOL_RESULT_MIN_BYTES {
+        *blocks = candidate;
+        true
+    } else {
+        false
+    }
+}
+
 impl AgentSession {
+    /// Selects the Worker model/provider/key for summarization when configured with valid auth
+    /// and sufficient context window (`>= estimated_input_tokens + 8192`), else falls back to Lead.
+    pub(crate) fn summarization_target(
+        &self,
+        estimated_input_tokens: usize,
+    ) -> (Model, Arc<dyn LlmProvider>, Option<String>) {
+        let lw = mehh_ai::lock_recover(&self.lead_worker);
+        if let (Some(worker_model), Some(worker_provider)) =
+            (lw.worker_model(), lw.worker_provider())
+        {
+            let is_same_provider = worker_model.provider.eq_ignore_ascii_case(&self.model.provider);
+            let worker_key = lw
+                .worker_api_key
+                .clone()
+                .or_else(|| is_same_provider.then(|| self.api_key.clone()).flatten());
+            if (worker_key.is_some() || provider_allows_missing_api_key(worker_model))
+                && usize::try_from(worker_model.context_window).unwrap_or(usize::MAX)
+                    >= estimated_input_tokens.saturating_add(8192)
+            {
+                return (
+                    worker_model.clone(),
+                    Arc::clone(worker_provider),
+                    worker_key,
+                );
+            }
+        }
+        (
+            self.model.clone(),
+            Arc::clone(&self.provider),
+            self.api_key.clone(),
+        )
+    }
     /// Returns the total estimated overhead tokens for the system prompt, static tools,
     /// and any dynamically activated `tool_search` tools.
     pub(crate) fn effective_overhead_tokens(&self) -> usize {
@@ -26,8 +224,7 @@ impl AgentSession {
         }
     }
 
-    /// Prepares proactive auto-compaction metadata synchronously when threshold is reached.
-    pub fn prepare_proactive_compaction(&self) -> Option<crate::compaction::CompactionPreparation> {
+    fn proactive_compaction_settings(&self) -> Option<crate::compaction::CompactionSettings> {
         let auto_compact_enabled = self.settings.auto_compact.unwrap_or(true);
         if !auto_compact_enabled {
             return None;
@@ -40,8 +237,12 @@ impl AgentSession {
         let current_tokens = self
             .session
             .estimate_effective_context_tokens(budget.overhead_tokens);
-        let comp_settings =
-            crate::compaction::proactive_compaction_settings_for_tokens(current_tokens, budget)?;
+        crate::compaction::proactive_compaction_settings_for_tokens(current_tokens, budget)
+    }
+
+    /// Prepares proactive auto-compaction metadata synchronously when threshold is reached.
+    pub fn prepare_proactive_compaction(&self) -> Option<crate::compaction::CompactionPreparation> {
+        let comp_settings = self.proactive_compaction_settings()?;
         let active_entries = self.session.active_path_entries();
         crate::compaction::prepare_compaction_refs(
             &active_entries,
@@ -122,9 +323,14 @@ impl AgentSession {
     }
 
     /// Runs proactive auto-compaction before a turn when enabled (default `true`).
-    /// Returns a non-fatal warning string if compaction failed (never writes directly to stderr).
+    /// First prunes oversized old tool results outside the last 4 projected messages, skipping
+    /// LLM compaction when pruning alone lowers effective tokens below the proactive threshold.
+    /// Returns a non-fatal warning string if pruning or compaction failed.
     #[must_use]
     pub async fn run_proactive_compaction(&mut self) -> Option<String> {
+        if let Err(e) = self.prune_oversized_old_tool_results_async().await {
+            return Some(format!("Warning: proactive tool-result pruning failed: {e}"));
+        }
         if let Some(prep) = self.prepare_proactive_compaction() {
             if let Err(e) = self.run_prepared_compaction(prep, None).await {
                 return Some(format!("Warning: proactive auto-compaction failed: {e}"));
@@ -249,6 +455,188 @@ impl AgentSession {
         })
     }
 
+    fn collect_oversized_old_tool_result_edits(
+        &self,
+    ) -> Vec<(String, crate::session::ContextEditableContent)> {
+        use std::borrow::Cow;
+        use std::collections::HashSet;
+
+        if self.proactive_compaction_settings().is_none() {
+            return Vec::new();
+        }
+        let active_entries = self.session.active_path_entries();
+        let edits = crate::session::collect_context_edits(&active_entries);
+        let (kept_pre_comp, post_comp): (
+            &[&crate::session::SessionEntry],
+            &[&crate::session::SessionEntry],
+        ) = if let Some((comp_pos, _, first_kept_pos)) =
+            crate::session::find_compaction_window(&active_entries)
+        {
+            (
+                &active_entries[first_kept_pos..comp_pos],
+                &active_entries[comp_pos + 1..],
+            )
+        } else {
+            (&active_entries[..], &[])
+        };
+
+        let mut edited_removed_result_ids: HashSet<&str> = HashSet::new();
+        let mut present_call_ids: HashSet<String> = HashSet::new();
+        let mut present_result_ids: HashSet<&str> = HashSet::new();
+
+        for &entry in kept_pre_comp.iter().chain(post_comp.iter()) {
+            if edits.get(entry.id.as_str()).is_some_and(|rep| rep.is_none()) {
+                if let crate::session::SessionEntryKind::Message {
+                    message: Message::ToolResult(tr),
+                } = &entry.kind
+                {
+                    edited_removed_result_ids.insert(tr.tool_call_id.as_str());
+                }
+                continue;
+            }
+            let replacement = edits.get(entry.id.as_str()).and_then(|r| r.as_ref());
+            match &entry.kind {
+                crate::session::SessionEntryKind::Message {
+                    message: Message::Assistant(a),
+                } => match replacement.map(|r| &r.content) {
+                    None => {
+                        for b in &a.content {
+                            if let mehh_ai::AssistantContentBlock::ToolCall(tc) = b {
+                                present_call_ids.insert(tc.id.clone());
+                            }
+                        }
+                    }
+                    Some(crate::session::ContextEditableContent::Assistant(blocks)) => {
+                        for b in blocks {
+                            if let mehh_ai::AssistantContentBlock::ToolCall(tc) = b {
+                                present_call_ids.insert(tc.id.clone());
+                            }
+                        }
+                    }
+                    Some(crate::session::ContextEditableContent::Value(v)) => {
+                        if let Ok(blocks) =
+                            serde_json::from_value::<Vec<mehh_ai::AssistantContentBlock>>(v.clone())
+                        {
+                            for b in blocks {
+                                if let mehh_ai::AssistantContentBlock::ToolCall(tc) = b {
+                                    present_call_ids.insert(tc.id);
+                                }
+                            }
+                        }
+                    }
+                    Some(_) => {}
+                },
+                crate::session::SessionEntryKind::Message {
+                    message: Message::ToolResult(tr),
+                } => {
+                    present_result_ids.insert(tr.tool_call_id.as_str());
+                }
+                _ => {}
+            }
+        }
+
+        let mut projected_entries: Vec<&crate::session::SessionEntry> =
+            Vec::with_capacity(kept_pre_comp.len() + post_comp.len());
+        for &entry in kept_pre_comp.iter().chain(post_comp.iter()) {
+            if edits.get(entry.id.as_str()).is_some_and(|rep| rep.is_none()) {
+                continue;
+            }
+            match &entry.kind {
+                crate::session::SessionEntryKind::Message {
+                    message: Message::ToolResult(tr),
+                } => {
+                    if present_call_ids.contains(tr.tool_call_id.as_str()) {
+                        projected_entries.push(entry);
+                    }
+                }
+                crate::session::SessionEntryKind::Message {
+                    message: Message::Assistant(a),
+                } => {
+                    let replacement = edits.get(entry.id.as_str()).and_then(|r| r.as_ref());
+                    let effective: Cow<'_, mehh_ai::AssistantMessage> =
+                        if let Some(rep) = replacement {
+                            let mut cloned = a.clone();
+                            cloned.content = rep.content.to_assistant_content();
+                            Cow::Owned(cloned)
+                        } else {
+                            Cow::Borrowed(a)
+                        };
+                    let keep = if edited_removed_result_ids.is_empty() {
+                        true
+                    } else {
+                        crate::compaction::estimate_assistant_tokens_filtered(
+                            effective.as_ref(),
+                            |id| {
+                                !edited_removed_result_ids.contains(id)
+                                    || present_result_ids.contains(id)
+                            },
+                        )
+                        .1
+                    };
+                    if keep {
+                        projected_entries.push(entry);
+                    }
+                }
+                crate::session::SessionEntryKind::Message { .. }
+                | crate::session::SessionEntryKind::CustomMessage { .. }
+                | crate::session::SessionEntryKind::BranchSummary { .. } => {
+                    projected_entries.push(entry);
+                }
+                _ => {}
+            }
+        }
+
+        if projected_entries.len() <= PROACTIVE_PRUNE_TAIL_PROTECT_MESSAGES {
+            return Vec::new();
+        }
+        let prune_end = projected_entries.len() - PROACTIVE_PRUNE_TAIL_PROTECT_MESSAGES;
+
+        let mut pending_edits: Vec<(String, crate::session::ContextEditableContent)> = Vec::new();
+        for &entry in &projected_entries[..prune_end] {
+            let crate::session::SessionEntryKind::Message {
+                message: Message::ToolResult(tr),
+            } = &entry.kind
+            else {
+                continue;
+            };
+            let existing_rep = edits.get(entry.id.as_str()).and_then(|rep| rep.as_ref());
+            let mut blocks = existing_rep.map_or_else(
+                || tr.content.clone(),
+                |rep| rep.content.to_tool_result_content(),
+            );
+            if truncate_tool_result_blocks_for_proactive_prune(&mut blocks) {
+                pending_edits.push((
+                    entry.id.clone(),
+                    crate::session::ContextEditableContent::ToolResult(blocks),
+                ));
+            }
+        }
+        pending_edits
+    }
+
+    async fn apply_batched_context_edits_async(
+        &mut self,
+        pending_edits: Vec<(String, crate::session::ContextEditableContent)>,
+    ) -> Result<bool> {
+        if pending_edits.is_empty() {
+            return Ok(false);
+        }
+        let prepared = self
+            .session
+            .prepare_append_entries(Self::into_context_edit_entries(pending_edits))?;
+        let _ = self.session.execute_prepared_append_async(prepared).await?;
+        Ok(true)
+    }
+
+    /// Proactively prunes oversized (`> 12 KiB`) old `ToolResult` entries outside the last 4
+    /// projected active messages when the proactive compaction threshold is reached.
+    /// Restricts scanning to `first_kept_pos..` and is strictly idempotent across existing
+    /// `ContextEdit` entries.
+    pub(crate) async fn prune_oversized_old_tool_results_async(&mut self) -> Result<bool> {
+        let pending_edits = self.collect_oversized_old_tool_result_edits();
+        self.apply_batched_context_edits_async(pending_edits).await
+    }
+
     /// Truncates oversized `ToolResult` entries still kept after the latest compaction
     /// boundary via a single batched `ContextEdit` append when the active tail exceeds
     /// the context window budget.
@@ -268,14 +656,7 @@ impl AgentSession {
     /// `tokio::task::spawn_blocking`.
     pub async fn truncate_oversized_kept_tool_results_async(&mut self) -> Result<bool> {
         let pending_edits = self.collect_oversized_kept_tool_result_edits();
-        if pending_edits.is_empty() {
-            return Ok(false);
-        }
-        let prepared = self
-            .session
-            .prepare_append_entries(Self::into_context_edit_entries(pending_edits))?;
-        let _ = self.session.execute_prepared_append_async(prepared).await?;
-        Ok(true)
+        self.apply_batched_context_edits_async(pending_edits).await
     }
 
     /// Attempts emergency compaction after a context overflow turn. Propagates provider/cancel errors.
@@ -356,15 +737,18 @@ impl AgentSession {
         prep: crate::compaction::CompactionPreparation,
         custom_instructions: Option<&str>,
     ) -> Result<String> {
+        let estimated_input_tokens = crate::compaction::estimated_compaction_input_tokens(&prep);
+        let (sum_model, sum_provider, sum_api_key) =
+            self.summarization_target(estimated_input_tokens);
         let (cancel, mut guard) = ActiveCancelGuard::acquire(
             self.active_cancel.clone(),
             self.active_cancel_gen.clone(),
         );
         let summary = crate::compaction::compact_with_provider(
             &prep,
-            &self.model,
-            self.provider.as_ref(),
-            self.api_key.as_deref(),
+            &sum_model,
+            sum_provider.as_ref(),
+            sum_api_key.as_deref(),
             custom_instructions,
             cancel,
         )
@@ -473,13 +857,11 @@ impl AgentSession {
                 old_leaf_id.as_deref(),
                 target_id,
             );
-            let has_messages = !crate::branch_summarization::prepare_branch_entries(
+            let branch_prep = crate::branch_summarization::prepare_branch_entries(
                 &collected.entries,
                 usize::MAX,
-            )
-            .messages
-            .is_empty();
-            if has_messages {
+            );
+            if !branch_prep.messages.is_empty() {
                 let (cancel, mut guard) = ActiveCancelGuard::acquire(
                     self.active_cancel.clone(),
                     self.active_cancel_gen.clone(),
@@ -494,11 +876,13 @@ impl AgentSession {
                     anyhow::bail!("Operation aborted");
                 }
 
+                let (sum_model, sum_provider, sum_api_key) =
+                    self.summarization_target(branch_prep.total_tokens);
                 let sum = crate::branch_summarization::generate_branch_summary(
                     &collected.entries,
-                    &self.model,
-                    self.provider.as_ref(),
-                    self.api_key.as_deref(),
+                    &sum_model,
+                    sum_provider.as_ref(),
+                    sum_api_key.as_deref(),
                     custom_instructions,
                     None,
                     cancel,
