@@ -871,6 +871,8 @@ async fn run_child_prompt_preserves_typed_child_error_when_manifest_writes_ok() 
                 model_tier: Some("auto"),
                 timeout: std::time::Duration::from_secs(5),
                 steering_queue: None,
+                parent_handoff: None,
+                cache_session_id: None,
             },
             cancel,
             None,
@@ -1604,6 +1606,8 @@ async fn run_child_prompt_preserves_partial_usage_on_force_finalize_error() {
                 model_tier: Some("auto"),
                 timeout: Duration::from_secs(5),
                 steering_queue: None,
+                parent_handoff: None,
+                cache_session_id: None,
             },
             CancellationToken::new(),
             None,
@@ -1698,6 +1702,8 @@ async fn run_child_prompt_drop_guard_cancels_child_token_during_force_finalize()
                 model_tier: Some("auto"),
                 timeout: Duration::from_secs(30),
                 steering_queue: None,
+                parent_handoff: None,
+                cache_session_id: None,
             },
             child_cancel_for_drop,
             None,
@@ -1730,4 +1736,158 @@ async fn run_child_prompt_drop_guard_cancels_child_token_during_force_finalize()
         !parent_cancel.is_cancelled(),
         "dropping child must not cancel the parent token"
     );
+}
+
+#[test]
+fn sanitize_parent_handoff_filters_protected_outside_paths_and_caps() {
+    let dir = crate::TempTestDir::new("subagent_handoff_sanitize");
+    let ws = dir.path().join("ws");
+    let outside = dir.path().join("secret_outside.txt");
+    std::fs::create_dir_all(ws.join("src")).unwrap();
+    std::fs::write(&outside, "secret").unwrap();
+    std::fs::write(ws.join(".env"), "TOKEN=secret").unwrap();
+    for i in 0..10 {
+        std::fs::write(ws.join("src").join(format!("f{i}.rs")), "fn f() {}").unwrap();
+    }
+
+    let mut params = Map::new();
+    let mut files = vec![
+        json!("../secret_outside.txt"),
+        json!(outside.to_string_lossy().to_string()),
+        json!(".env"),
+        json!(".mehh/settings.json"),
+        json!(".ssh/id_rsa"),
+        json!("bad\npath.rs"),
+    ];
+    for i in 0..10 {
+        files.push(json!(format!("src/f{i}.rs")));
+    }
+    params.insert("context_files".into(), Value::Array(files));
+    let long_notes = format!(
+        "{}</parent_handoff>{}",
+        "A".repeat(1983),
+        "B".repeat(500)
+    );
+    params.insert("handoff".into(), Value::String(long_notes));
+
+    let handoff = sanitize_parent_handoff(&ws, &params)
+        .expect("valid params")
+        .expect("non-empty handoff");
+    assert!(handoff.starts_with("<parent_handoff>"));
+    assert!(handoff.ends_with("</parent_handoff>"));
+    assert!(!handoff.contains("secret_outside.txt"));
+    assert!(!handoff.contains(".env"));
+    assert!(!handoff.contains("settings.json"));
+    assert!(!handoff.contains("id_rsa"));
+    assert!(!handoff.contains("bad\npath"));
+    for i in 0..8 {
+        assert!(handoff.contains(&format!("src/f{i}.rs")), "missing f{i}.rs in {handoff}");
+    }
+    assert!(!handoff.contains("src/f8.rs"), "must cap context_files at 8");
+    assert!(!handoff.contains("src/f9.rs"), "must cap context_files at 8");
+    assert!(handoff.contains("&lt;/parent_handoff&gt;"));
+    assert!(!handoff.contains('B'), "must cap handoff at 2000 chars before suffix");
+}
+
+#[tokio::test]
+async fn subagent_batch_shares_cache_session_id_and_parent_handoff_prefix() {
+    let dir = crate::TempTestDir::new("subagent_batch_cache");
+    std::fs::create_dir_all(dir.path().join("src")).unwrap();
+    std::fs::write(dir.path().join("src/lib.rs"), "pub fn hi() {}\n").unwrap();
+
+    let faux = Arc::new(FauxProvider::new());
+    faux.add_handler(|_model, ctx, _opts| {
+        let user_text = ctx
+            .messages
+            .last()
+            .map(|m| format!("{m:?}"))
+            .unwrap_or_default();
+        faux_assistant_message(&format!("done: {user_text}"))
+    });
+
+    let tools = mehh_tools::create_coding_tools(dir.path().to_path_buf());
+    let sub = SubagentTool::new(
+        dir.path().to_path_buf(),
+        faux_model(),
+        faux.clone(),
+        None,
+        tools,
+        0,
+    );
+
+    let mut params = Map::new();
+    params.insert("mode".into(), json!("research"));
+    params.insert("tasks".into(), json!(["task alpha", "task beta"]));
+    params.insert("context_files".into(), json!(["src/lib.rs"]));
+    params.insert("handoff".into(), json!("Focus on hi() signature."));
+
+    let res = sub
+        .execute("tc_batch_cache", params, CancellationToken::new(), None)
+        .await
+        .expect("batch execute");
+    assert_ne!(res.is_error, Some(true));
+
+    let reqs = faux.recorded_requests();
+    assert_eq!(reqs.len(), 2);
+    let sid0 = reqs[0].options.session_id.as_deref().expect("session_id 0");
+    let sid1 = reqs[1].options.session_id.as_deref().expect("session_id 1");
+    assert!(sid0.starts_with("subagent-batch-"), "unexpected sid0: {sid0}");
+    assert_eq!(sid0, sid1, "batch siblings must share batch cache session_id");
+
+    let sys0 = reqs[0].context.system_prompt.as_deref().unwrap_or("");
+    let sys1 = reqs[1].context.system_prompt.as_deref().unwrap_or("");
+    assert_eq!(sys0, sys1, "batch siblings must share identical system prompt prefix");
+    assert!(sys0.ends_with("</parent_handoff>"), "sys must end with parent_handoff: {sys0}");
+    assert!(sys0.contains("src/lib.rs"));
+    assert!(sys0.contains("Focus on hi() signature."));
+
+    let details = res.details.expect("details");
+    let children = details["subagent"]["children"].as_array().expect("children");
+    assert_eq!(children.len(), 2);
+    assert_ne!(children[0]["child_id"], children[1]["child_id"]);
+    assert_ne!(children[0]["child_id"].as_str(), Some(sid0));
+}
+
+#[tokio::test]
+async fn subagent_reports_files_read_and_excludes_modified_files() {
+    let dir = crate::TempTestDir::new("subagent_files_read");
+    std::fs::write(dir.path().join("only_read.txt"), "hello\n").unwrap();
+    std::fs::write(dir.path().join("read_then_edit.txt"), "before\n").unwrap();
+
+    let faux = Arc::new(FauxProvider::new());
+    faux.add_response(mehh_ai::faux_tool_call_message(vec![
+        mehh_ai::faux_tool_call("c1", "read", json!({ "path": "only_read.txt" })),
+        mehh_ai::faux_tool_call("c2", "read", json!({ "path": "read_then_edit.txt" })),
+        mehh_ai::faux_tool_call(
+            "c3",
+            "write",
+            json!({ "path": "read_then_edit.txt", "content": "after\n" }),
+        ),
+    ]));
+    faux.add_response(faux_assistant_message("completed reads and write"));
+
+    let tools = mehh_tools::create_coding_tools(dir.path().to_path_buf());
+    let sub = SubagentTool::new(
+        dir.path().to_path_buf(),
+        faux_model(),
+        faux,
+        None,
+        tools,
+        0,
+    );
+
+    let mut params = Map::new();
+    params.insert("mode".into(), json!("coding"));
+    params.insert("prompt".into(), json!("read both files and update one"));
+    let res = sub
+        .execute("tc_files_read", params, CancellationToken::new(), None)
+        .await
+        .expect("single execute");
+    assert_ne!(res.is_error, Some(true));
+
+    let meta = res.structured_content.expect("structured_content");
+    let files_read = meta["files_read"].as_array().expect("files_read");
+    let files_touched = meta["files_touched"].as_array().expect("files_touched");
+    assert_eq!(files_read, &[json!("only_read.txt")]);
+    assert_eq!(files_touched, &[json!("read_then_edit.txt")]);
 }

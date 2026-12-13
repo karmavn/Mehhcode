@@ -415,6 +415,17 @@ impl SubagentTool {
                     "type": "string",
                     "enum": ["worker", "lead", "auto"],
                     "description": "Optional model tier override: 'worker' (cheap, worker-first), 'lead' (strongest model only), 'auto' (mode default: research=worker-first, coding=adaptive, review=lead)."
+                },
+                "context_files": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "maxItems": 8,
+                    "description": "Optional workspace-relative file paths for the subagent to inspect first (max 8; outside-workspace and protected paths are stripped)."
+                },
+                "handoff": {
+                    "type": "string",
+                    "maxLength": 2000,
+                    "description": "Optional concise parent context handoff notes for the subagent (capped at 2000 characters)."
                 }
             }
         })
@@ -524,6 +535,166 @@ impl SubagentTool {
     }
 }
 
+const MAX_HANDOFF_CONTEXT_FILES: usize = 8;
+const MAX_HANDOFF_CHARS: usize = 2000;
+
+fn neutralize_handoff_closing_tag(input: &str) -> String {
+    let lower = input.to_ascii_lowercase();
+    let needle = "</parent_handoff>";
+    if !lower.contains(needle) {
+        return input.to_string();
+    }
+    let mut out = String::with_capacity(input.len() + 8);
+    let mut pos = 0usize;
+    while let Some(rel) = lower[pos..].find(needle) {
+        let match_start = pos + rel;
+        out.push_str(&input[pos..match_start]);
+        out.push_str("&lt;/parent_handoff&gt;");
+        pos = match_start + needle.len();
+    }
+    out.push_str(&input[pos..]);
+    out
+}
+
+fn sanitize_context_file_entry(cwd: &Path, canon_cwd: &Path, raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains(['\0', '\r', '\n']) {
+        return None;
+    }
+    if crate::tool_inspection::is_protected_resolved_path(trimmed) {
+        return None;
+    }
+
+    let raw_path = Path::new(trimmed);
+    let joined = if raw_path.is_absolute() {
+        raw_path.to_path_buf()
+    } else {
+        cwd.join(raw_path)
+    };
+
+    let resolved = if let Ok(canon) = std::fs::canonicalize(&joined) {
+        canon
+    } else {
+        let mut nearest_existing = None;
+        for anc in joined.ancestors() {
+            if let Ok(canon_anc) = std::fs::canonicalize(anc) {
+                nearest_existing = Some((anc.to_path_buf(), canon_anc));
+                break;
+            }
+        }
+        let (orig_anc, canon_anc) = nearest_existing?;
+        let tail = joined.strip_prefix(&orig_anc).ok()?;
+        let mut candidate = canon_anc;
+        for comp in tail.components() {
+            match comp {
+                std::path::Component::CurDir => {}
+                std::path::Component::Normal(part) => candidate.push(part),
+                std::path::Component::ParentDir
+                | std::path::Component::RootDir
+                | std::path::Component::Prefix(_) => return None,
+            }
+        }
+        candidate
+    };
+
+    let resolved_str = crate::settings::strip_windows_verbatim_prefix(&resolved.to_string_lossy())
+        .into_owned();
+    let cwd_str = crate::settings::strip_windows_verbatim_prefix(&canon_cwd.to_string_lossy())
+        .into_owned();
+    if crate::tool_inspection::is_protected_resolved_path(&resolved_str) {
+        return None;
+    }
+
+    let resolved_clean = PathBuf::from(&resolved_str);
+    let cwd_clean = PathBuf::from(&cwd_str);
+    let rel = resolved_clean.strip_prefix(&cwd_clean).ok()?;
+    let rel_str = rel.to_string_lossy().replace('\\', "/");
+    let rel_trimmed = rel_str.trim_start_matches("./").trim();
+    if rel_trimmed.is_empty() {
+        return None;
+    }
+    Some(rel_trimmed.to_string())
+}
+
+pub(super) fn sanitize_parent_handoff(
+    cwd: &Path,
+    params: &Map<String, Value>,
+) -> Result<Option<String>, String> {
+    let mut context_files: Vec<String> = Vec::new();
+    if let Some(cf_val) = params.get("context_files") {
+        if !cf_val.is_null() {
+            let arr = cf_val.as_array().ok_or_else(|| {
+                "Invalid 'context_files' parameter: expected an array of strings".to_string()
+            })?;
+            let canon_cwd = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+            let mut seen = std::collections::HashSet::new();
+            for (idx, item) in arr.iter().enumerate() {
+                let raw = item.as_str().ok_or_else(|| {
+                    format!("Invalid entry at context_files[{idx}]: expected a string")
+                })?;
+                if context_files.len() >= MAX_HANDOFF_CONTEXT_FILES {
+                    break;
+                }
+                if let Some(rel) = sanitize_context_file_entry(cwd, &canon_cwd, raw) {
+                    let dedup_key = if cfg!(windows) {
+                        rel.to_ascii_lowercase()
+                    } else {
+                        rel.clone()
+                    };
+                    if seen.insert(dedup_key) {
+                        context_files.push(rel);
+                    }
+                }
+            }
+        }
+    }
+
+    let handoff_notes: Option<String> = match params.get("handoff") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let raw = v.as_str().ok_or_else(|| {
+                "Invalid 'handoff' parameter: expected a string".to_string()
+            })?;
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                let capped: String = trimmed.chars().take(MAX_HANDOFF_CHARS).collect();
+                let clean = neutralize_handoff_closing_tag(capped.trim());
+                if clean.is_empty() {
+                    None
+                } else {
+                    Some(clean)
+                }
+            }
+        }
+    };
+
+    if context_files.is_empty() && handoff_notes.is_none() {
+        return Ok(None);
+    }
+
+    let mut block = String::from("<parent_handoff>\n");
+    if !context_files.is_empty() {
+        block.push_str("Context files:\n");
+        for path in &context_files {
+            block.push_str("- ");
+            block.push_str(path);
+            block.push('\n');
+        }
+    }
+    if let Some(ref notes) = handoff_notes {
+        if !context_files.is_empty() {
+            block.push('\n');
+        }
+        block.push_str("Notes:\n");
+        block.push_str(notes);
+        block.push('\n');
+    }
+    block.push_str("</parent_handoff>");
+    Ok(Some(block))
+}
+
 #[async_trait]
 impl AgentTool for SubagentTool {
     fn name(&self) -> &str {
@@ -578,6 +749,7 @@ impl AgentTool for SubagentTool {
 
         let custom_sys = params.get("system_prompt").and_then(|v| v.as_str());
         let model_tier = params.get("model_tier").and_then(|v| v.as_str());
+        let parent_handoff = sanitize_parent_handoff(&self.cwd, &params)?;
 
         let max_turns = params
             .get("max_turns")
@@ -650,6 +822,8 @@ impl AgentTool for SubagentTool {
                 let local_permits = if mode == "coding" { 1 } else { 4 };
                 let batch_semaphore = Arc::new(tokio::sync::Semaphore::new(local_permits));
                 let batch_pad: Scratchpad = Arc::new(RwLock::new(HashMap::new()));
+                let batch_cache_id = Arc::new(format!("subagent-batch-{}", new_agent_id()));
+                let parent_handoff_shared = parent_handoff.clone();
                 let mut child_manifests: Vec<SubagentManifest> = Vec::new();
                 let mut child_started_ats: Vec<Arc<AtomicI64>> = Vec::new();
                 // Each child's own terminal status, tracked independently of
@@ -666,6 +840,8 @@ impl AgentTool for SubagentTool {
                     let mode_str = mode.to_string();
                     let custom_sys_owned = custom_sys.map(str::to_string);
                     let model_tier_owned = model_tier.map(str::to_string);
+                    let parent_handoff_owned = parent_handoff_shared.clone();
+                    let batch_cache_id_owned = Arc::clone(&batch_cache_id);
                     let sub = self.clone_for_child(self.depth + 1, Some(batch_pad.clone()));
                     let task_agent_id = new_agent_id();
                     task_ids.push(task_agent_id.clone());
@@ -786,6 +962,8 @@ impl AgentTool for SubagentTool {
                                 model_tier: model_tier_owned.as_deref(),
                                 timeout,
                                 steering_queue: Some(handle.steering_queue.clone()),
+                                parent_handoff: parent_handoff_owned.as_deref(),
+                                cache_session_id: Some(batch_cache_id_owned.as_str()),
                             },
                             handle.cancel.clone(),
                             on_update_child,
@@ -974,6 +1152,8 @@ impl AgentTool for SubagentTool {
                     model_tier,
                     timeout,
                     steering_queue: Some(handle.steering_queue.clone()),
+                    parent_handoff: parent_handoff.as_deref(),
+                    cache_session_id: None,
                 },
                 handle.cancel.clone(),
                 on_update,
