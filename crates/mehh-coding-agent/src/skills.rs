@@ -268,14 +268,12 @@ pub fn format_skills_for_prompt(skills: &[Skill]) -> String {
     let mut out = String::from("<available_skills>\n");
     for s in visible_skills {
         let loc = s.file_path.to_string_lossy().replace('\\', "/");
-        out.push_str("  <skill>\n");
-        out.push_str(&format!("    <name>{}</name>\n", escape_xml(&s.name)));
         out.push_str(&format!(
-            "    <description>{}</description>\n",
+            "<skill name=\"{}\" location=\"{}\">{}</skill>\n",
+            escape_xml(&s.name),
+            escape_xml(&loc),
             escape_xml(&s.description)
         ));
-        out.push_str(&format!("    <location>{}</location>\n", escape_xml(&loc)));
-        out.push_str("  </skill>\n");
     }
     out.push_str("</available_skills>");
 
@@ -381,8 +379,14 @@ Use Clippy and avoid unnecessary allocations.
         ];
 
         let formatted = format_skills_for_prompt(&skills);
-        assert!(formatted.contains("<name>test-skill</name>"));
-        assert!(formatted.contains("&amp; special chars &lt;foo&gt;"));
+        assert_eq!(
+            formatted,
+            "<available_skills>\n<skill name=\"test-skill\" location=\"C:/skills/test/SKILL.md\">A test description &amp; special chars &lt;foo&gt;</skill>\n</available_skills>"
+        );
+        assert!(
+            formatted.lines().all(|line| !line.starts_with(' ')),
+            "skills XML must have no leading indentation spaces: {formatted}"
+        );
         assert!(!formatted.contains("hidden-skill"));
     }
 

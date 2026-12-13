@@ -1857,7 +1857,7 @@ async fn codemode_defers_large_mcp_toolset_from_prompt_and_executes_inside_sandb
         })
         .expect("expected codemode tool result");
     assert!(tool_result_text.contains("mcp__srv__tool_17"), "got: {tool_result_text}");
-    assert!(tool_result_text.contains("\"out\": \"ok\""), "got: {tool_result_text}");
+    assert!(tool_result_text.contains("\"out\":\"ok\""), "got: {tool_result_text}");
 
     let codemode = session.codemode_tool().expect("codemode tool must exist");
     assert_eq!(
@@ -1902,6 +1902,109 @@ async fn codemode_defers_large_mcp_toolset_from_prompt_and_executes_inside_sandb
     assert!(
         post_reload_text.contains("Return value:") && post_reload_text.contains("\"ok\""),
         "got: {post_reload_text}"
+    );
+}
+
+#[test]
+fn codemode_defers_all_mcp_server_tools_while_keeping_codemode_backing_access() {
+    let dir = crate::TempTestDir::new("codemode_defer_all_mcp");
+    let mut session = AgentSession::new_with_trust(
+        dir.path().to_path_buf(),
+        faux_model(),
+        Arc::new(FauxProvider::new()),
+        SessionManager::in_memory(dir.path()),
+        Settings::default(),
+        true,
+    );
+
+    let mut mcp_tools: Vec<Arc<dyn AgentTool>> = (0..3)
+        .map(|i| {
+            Arc::new(MockTool {
+                name: format!("mcp__srv__tool_{i}"),
+            }) as Arc<dyn AgentTool>
+        })
+        .collect();
+    mcp_tools.push(Arc::new(MockTool {
+        name: "list_mcp_resources".to_string(),
+    }));
+
+    session.enable_mcp_and_codemode(mcp_tools, true);
+
+    assert_eq!(
+        session
+            .tools()
+            .iter()
+            .filter(|t| t.name().starts_with("mcp__"))
+            .count(),
+        0,
+        "codemode must defer even small mcp__* sets out of session.tools()"
+    );
+    assert!(session.tools().iter().any(|t| t.name() == "list_mcp_resources"));
+    assert!(session.tools().iter().any(|t| t.name() == "codemode"));
+    assert_eq!(session.codemode_deferred_tool_count(), 3);
+
+    let backing = session.codemode_backing_tools();
+    for i in 0..3 {
+        let name = format!("mcp__srv__tool_{i}");
+        assert!(
+            backing.iter().any(|t| t.name() == name),
+            "missing {name} in codemode_backing_tools()"
+        );
+    }
+}
+
+#[test]
+fn session_date_stays_pinned_across_rebuild_and_refreshes_on_session_switch() {
+    let dir = crate::TempTestDir::new("session_date_pin");
+    let mut session = AgentSession::new_with_trust(
+        dir.path().to_path_buf(),
+        faux_model(),
+        Arc::new(FauxProvider::new()),
+        SessionManager::in_memory(dir.path()),
+        Settings::default(),
+        true,
+    );
+    let today = crate::system_prompt::current_utc_date();
+    assert_eq!(session.session_date, today);
+    assert!(session
+        .system_prompt
+        .contains(&format!("<current_date>\n{today}\n</current_date>")));
+
+    session.session_date = "1999-12-31".to_string();
+    session.rebuild_system_prompt();
+    assert!(
+        session
+            .system_prompt
+            .contains("<current_date>\n1999-12-31\n</current_date>"),
+        "rebuild_system_prompt must preserve pinned session_date: {}",
+        session.system_prompt
+    );
+
+    session.reload().expect("reload succeeds");
+    assert_eq!(session.session_date, "1999-12-31");
+    assert!(
+        session
+            .system_prompt
+            .contains("<current_date>\n1999-12-31\n</current_date>"),
+        "reload must preserve pinned session_date: {}",
+        session.system_prompt
+    );
+
+    session.session.new_session().unwrap();
+    session.on_session_switched();
+    let refreshed_today = crate::system_prompt::current_utc_date();
+    assert_eq!(session.session_date, refreshed_today);
+    assert!(
+        !session.system_prompt.contains("1999-12-31"),
+        "on_session_switched must replace stale pinned date: {}",
+        session.system_prompt
+    );
+    assert!(
+        session
+            .system_prompt
+            .contains(&format!("<current_date>\n{refreshed_today}\n</current_date>")),
+        "on_session_switched must render refreshed session_date: {}",
+        session.system_prompt
     );
 }
 
@@ -1965,7 +2068,7 @@ fn sync_mcp_tools_transitions_between_deferred_codemode_and_small_or_tool_search
         22
     );
 
-    // 4. Sync down to 2 tools (<= threshold) clears old deferred tools and exposes small set eagerly.
+    // 4. Sync down to 2 tools with codemode=true -> still defers mcp__* tools inside codemode and clears stale tools.
     let tools_2: Vec<Arc<dyn AgentTool>> = (0..2)
         .map(|i| {
             Arc::new(MockTool {
@@ -1973,15 +2076,17 @@ fn sync_mcp_tools_transitions_between_deferred_codemode_and_small_or_tool_search
             }) as Arc<dyn AgentTool>
         })
         .collect();
-    session.sync_mcp_tools(tools_2, true);
+    session.sync_mcp_tools(tools_2.clone(), true);
     assert_eq!(
         session
             .tools()
             .iter()
             .filter(|t| t.name().starts_with("mcp__"))
             .count(),
-        2
+        0,
+        "codemode must keep small mcp__* sets deferred out of session.tools()"
     );
+    assert_eq!(session.codemode_deferred_tool_count(), 2);
     assert_eq!(
         cm_22
             .tools()
@@ -1996,6 +2101,24 @@ fn sync_mcp_tools_transitions_between_deferred_codemode_and_small_or_tool_search
             .iter()
             .any(|t| t.name().starts_with("mcp__srv__")),
         "stale deferred tools must be cleared when syncing down"
+    );
+    assert!(
+        !session.system_prompt.contains("mcp__small__"),
+        "deferred small mcp__* tools must stay out of system_prompt under codemode"
+    );
+
+    // 4b. Sync same 2 tools with codemode=false -> clears codemode and exposes small set eagerly.
+    session.sync_mcp_tools(tools_2, false);
+    assert!(session.codemode_tool().is_none());
+    assert!(session.deferred_catalog().is_none());
+    assert_eq!(session.codemode_deferred_tool_count(), 0);
+    assert_eq!(
+        session
+            .tools()
+            .iter()
+            .filter(|t| t.name().starts_with("mcp__"))
+            .count(),
+        2
     );
 
     // 5. Sync back up to 25 tools with codemode=false -> restores tool_search and clears codemode.
@@ -2018,7 +2141,7 @@ fn codemode_deferral_threshold_boundary_and_repeated_enable_idempotency() {
         true,
     );
 
-    // Exactly 20 mcp__* tools (+1 resource meta-tool) stays eager.
+    // 1. Without codemode: exactly 20 mcp__* tools (+1 resource meta-tool) stays eager.
     let mut tools_20: Vec<Arc<dyn AgentTool>> = (0..DEFERRED_MCP_TOOL_THRESHOLD)
         .map(|i| {
             Arc::new(MockTool {
@@ -2029,7 +2152,7 @@ fn codemode_deferral_threshold_boundary_and_repeated_enable_idempotency() {
     tools_20.push(Arc::new(MockTool {
         name: "list_mcp_resources".to_string(),
     }));
-    session.enable_mcp_and_codemode(tools_20, true);
+    session.enable_mcp_and_codemode(tools_20, false);
     assert_eq!(
         session
             .tools()
@@ -2038,9 +2161,10 @@ fn codemode_deferral_threshold_boundary_and_repeated_enable_idempotency() {
             .count(),
         DEFERRED_MCP_TOOL_THRESHOLD
     );
-    assert_eq!(session.codemode_deferred_tool_count(), 0);
+    assert!(session.deferred_catalog().is_none());
+    assert!(!session.tools().iter().any(|t| t.name() == "tool_search"));
 
-    // Growing to 21 mcp__* tools via enable_mcp_and_codemode strips prior tools (no duplicates) and defers all 21.
+    // 2. Without codemode: growing to 21 mcp__* tools defers all 21 into tool_search.
     let mut tools_21: Vec<Arc<dyn AgentTool>> = (0..=DEFERRED_MCP_TOOL_THRESHOLD)
         .map(|i| {
             Arc::new(MockTool {
@@ -2051,6 +2175,90 @@ fn codemode_deferral_threshold_boundary_and_repeated_enable_idempotency() {
     tools_21.push(Arc::new(MockTool {
         name: "list_mcp_resources".to_string(),
     }));
+    session.enable_mcp_and_codemode(tools_21.clone(), false);
+    assert_eq!(
+        session
+            .tools()
+            .iter()
+            .filter(|t| t.name().starts_with("mcp__"))
+            .count(),
+        0
+    );
+    assert_eq!(
+        session
+            .tools()
+            .iter()
+            .filter(|t| t.name() == "list_mcp_resources")
+            .count(),
+        1
+    );
+    assert_eq!(
+        session
+            .deferred_catalog()
+            .expect("tool_search catalog")
+            .len(),
+        DEFERRED_MCP_TOOL_THRESHOLD + 1
+    );
+
+    // 3. With codemode: 0 mcp__* tools (+1 resource meta-tool) keeps deferred count at 0.
+    session.enable_mcp_and_codemode(
+        vec![Arc::new(MockTool {
+            name: "list_mcp_resources".to_string(),
+        })],
+        true,
+    );
+    assert!(session.deferred_catalog().is_none());
+    assert!(!session.tools().iter().any(|t| t.name() == "tool_search"));
+    assert_eq!(
+        session
+            .tools()
+            .iter()
+            .filter(|t| t.name() == "list_mcp_resources")
+            .count(),
+        1
+    );
+    assert_eq!(
+        session
+            .tools()
+            .iter()
+            .filter(|t| t.name() == "codemode")
+            .count(),
+        1
+    );
+    assert_eq!(session.codemode_deferred_tool_count(), 0);
+
+    // 4. With codemode: growing above CODEMODE_DEFERRED_MCP_THRESHOLD (to 1 mcp__* tool) defers immediately.
+    let tools_1: Vec<Arc<dyn AgentTool>> = vec![
+        Arc::new(MockTool {
+            name: "mcp__srv__t_0".to_string(),
+        }),
+        Arc::new(MockTool {
+            name: "list_mcp_resources".to_string(),
+        }),
+    ];
+    session.enable_mcp_and_codemode(tools_1, true);
+    assert_eq!(
+        session
+            .tools()
+            .iter()
+            .filter(|t| t.name().starts_with("mcp__"))
+            .count(),
+        0
+    );
+    assert_eq!(
+        session.codemode_deferred_tool_count(),
+        CODEMODE_DEFERRED_MCP_THRESHOLD + 1
+    );
+    assert_eq!(
+        session
+            .codemode_backing_tools()
+            .iter()
+            .filter(|t| t.name().starts_with("mcp__"))
+            .count(),
+        CODEMODE_DEFERRED_MCP_THRESHOLD + 1
+    );
+
+    // 5. Repeated enable_mcp_and_codemode(tools_21, true) strips prior tools (no duplicates) and defers all 21.
     session.enable_mcp_and_codemode(tools_21, true);
     assert_eq!(
         session
@@ -2080,8 +2288,16 @@ fn codemode_deferral_threshold_boundary_and_repeated_enable_idempotency() {
         session.codemode_deferred_tool_count(),
         DEFERRED_MCP_TOOL_THRESHOLD + 1
     );
+    assert_eq!(
+        session
+            .codemode_backing_tools()
+            .iter()
+            .filter(|t| t.name().starts_with("mcp__"))
+            .count(),
+        DEFERRED_MCP_TOOL_THRESHOLD + 1
+    );
 
-    // Matches bootstrap.rs sequence: set_subagent_with_child_tools followed by reload() preserves deferred tools.
+    // 6. Matches bootstrap.rs sequence: set_subagent_with_child_tools followed by reload() preserves deferred tools.
     let child_tools: Vec<Arc<dyn AgentTool>> = session
         .tools()
         .iter()

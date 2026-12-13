@@ -351,7 +351,7 @@ pub fn rebuild_transcript_items(session: &AgentSession) -> Vec<TranscriptItem> {
 
 
 /// Splits a rendered system prompt into its preamble and its addendum.
-pub(super) fn split_system_prompt(prompt: &str) -> (Option<String>, Option<String>) {
+pub(crate) fn split_system_prompt(prompt: &str) -> (Option<String>, Option<String>) {
     let preamble_end = [
         "\n\n<tools>\n",
         "\n\n<rules>\n",

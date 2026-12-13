@@ -654,15 +654,27 @@ mod tests {
 
         session.enable_mcp_and_codemode(vec![Arc::new(DummyTool)], true);
 
-        // Initial tools + dummy tool + codemode tool
-        assert_eq!(session.tools().len(), initial_count + 2);
+        // Initial tools + codemode tool (mcp__* tools are deferred inside codemode)
+        assert_eq!(session.tools().len(), initial_count + 1);
         let tool_names: Vec<&str> = session.tools().iter().map(|t| t.name()).collect();
-        assert!(tool_names.contains(&"mcp__test__dummy"));
+        assert!(!tool_names.contains(&"mcp__test__dummy"));
         assert!(tool_names.contains(&"codemode"));
+        assert_eq!(session.codemode_deferred_tool_count(), 1);
+        let cm = session.codemode_tool().expect("codemode tool must exist");
+        assert!(cm.tools().iter().any(|t| t.name() == "mcp__test__dummy"));
 
-        // Verify system prompt was updated to include mcp and codemode tools
-        assert!(session.system_prompt.contains("mcp__test__dummy"));
-        assert!(session.system_prompt.contains("codemode"));
+        // Verify system prompt includes codemode while omitting deferred mcp__* tools
+        assert!(!session.system_prompt.contains("- mcp__test__dummy\n"));
+        assert!(session.system_prompt.contains("- codemode\n"));
+
+        // With codemode disabled, 1 mcp__* tool (<= DEFERRED_MCP_TOOL_THRESHOLD) is exposed eagerly
+        session.sync_mcp_tools(vec![Arc::new(DummyTool)], false);
+        assert_eq!(session.tools().len(), initial_count + 1);
+        let eager_names: Vec<&str> = session.tools().iter().map(|t| t.name()).collect();
+        assert!(eager_names.contains(&"mcp__test__dummy"));
+        assert!(!eager_names.contains(&"codemode"));
+        assert!(session.system_prompt.contains("- mcp__test__dummy\n"));
+        assert!(!session.system_prompt.contains("- codemode\n"));
 
         let _ = fs::remove_dir_all(temp_dir);
     }

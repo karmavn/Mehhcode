@@ -163,8 +163,10 @@ impl Drop for ActiveCancelGuard {
     }
 }
 
-/// MCP tool count above which `mcp__*` tools are deferred behind `codemode` or `tool_search`.
+/// MCP tool count above which `mcp__*` tools are deferred behind `tool_search` when codemode is disabled.
 pub const DEFERRED_MCP_TOOL_THRESHOLD: usize = 20;
+/// MCP tool count above which `mcp__*` tools are deferred behind `codemode` when codemode is enabled.
+pub const CODEMODE_DEFERRED_MCP_THRESHOLD: usize = 0;
 
 /// Startup options allowing CLI callers to skip unused default tool, skill, or prompt discovery.
 #[derive(Debug, Clone, Default)]
@@ -263,6 +265,8 @@ pub struct AgentSession {
     /// CLI session overrides (permission mode, worker model, lead turns, theme, skip flags) preserved across `reload()`.
     pub cli_session_overrides: CliSessionOverrides,
     system_prompt_deferred: bool,
+    /// UTC date (`YYYY-MM-DD`) pinned at session creation/switch for prompt cache stability.
+    session_date: String,
     /// Non-fatal warnings recorded during the most recent prompt turn (e.g. proactive compaction failure).
     pending_warnings: Vec<String>,
 }
@@ -637,6 +641,7 @@ impl AgentSession {
                 ..CliSessionOverrides::default()
             },
             system_prompt_deferred: options.defer_system_prompt,
+            session_date: crate::system_prompt::current_utc_date(),
             pending_warnings: Vec::new(),
         };
 
@@ -1261,6 +1266,7 @@ impl AgentSession {
             mehh_ai::lock_recover(&codemode.kv_store()).clear();
         }
         self.recompute_effective_sandbox_config();
+        self.session_date = crate::system_prompt::current_utc_date();
         self.refresh_web_tools();
         self.audit_log
             .set_session_id(self.session.session_id().to_string());
@@ -1583,13 +1589,14 @@ impl AgentSession {
             self.cached_context_files = None;
         }
         self.system_prompt =
-            crate::system_prompt::build_system_prompt_with_skills_and_preloaded_context(
+            crate::system_prompt::build_system_prompt_with_skills_and_preloaded_context_and_date(
                 &self.cwd,
                 self.custom_system_prompt.as_deref(),
                 self.append_system_prompt.as_deref(),
                 &tool_names,
                 &self.skills,
                 self.cached_context_files.as_deref().unwrap_or(&[]),
+                &self.session_date,
             );
         self.cached_prompt_and_tools_tokens = self.system_prompt.chars().count().div_ceil(4)
             + crate::compaction::estimate_tool_definitions_tokens(&self.tools);

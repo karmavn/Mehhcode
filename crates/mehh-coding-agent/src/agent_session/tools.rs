@@ -2,7 +2,9 @@ use std::sync::Arc;
 
 use mehh_agent::AgentTool;
 
-use super::{subagent_api_key, AgentSession, DEFERRED_MCP_TOOL_THRESHOLD};
+use super::{
+    subagent_api_key, AgentSession, CODEMODE_DEFERRED_MCP_THRESHOLD, DEFERRED_MCP_TOOL_THRESHOLD,
+};
 use crate::subagent::SubagentTool;
 use crate::tool_search::{DeferredToolCatalog, ToolSearchTool};
 
@@ -60,7 +62,12 @@ impl AgentSession {
             .iter()
             .filter(|t| t.name().starts_with("mcp__"))
             .count();
-        let defer_mcp = mcp_server_tool_count > DEFERRED_MCP_TOOL_THRESHOLD;
+        let defer_threshold = if enable_codemode {
+            CODEMODE_DEFERRED_MCP_THRESHOLD
+        } else {
+            DEFERRED_MCP_TOOL_THRESHOLD
+        };
+        let defer_mcp = mcp_server_tool_count > defer_threshold;
 
         let (visible_mcp, deferred_mcp) = if defer_mcp {
             let mut eager = Vec::new();

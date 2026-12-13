@@ -7,38 +7,7 @@ use crate::skills::{
     escape_xml, format_skills_for_prompt, read_bounded_utf8_file, Skill, MAX_MARKDOWN_FILE_BYTES,
 };
 
-fn tool_summary(name: &str) -> Option<&'static str> {
-    match name {
-        "read" => Some("Read file contents"),
-        "write" => Some("Create or overwrite files"),
-        "edit" => Some("Apply targeted edits to files"),
-        "apply_patch" => {
-            Some("Apply multi-file additions, edits, renames, and deletions atomically in one patch")
-        }
-        "undo_edit" => Some("Revert the last edit to a file or the last edit transaction"),
-        "bash" => Some("Run shell commands"),
-        "powershell" => Some("Run PowerShell commands"),
-        "grep" => Some("Search text inside local workspace files"),
-        "find" => Some("Find files by path or glob in the local workspace"),
-        "ls" => Some("List files and directories in the local workspace"),
-        "analyze" => Some("Inspect code structure and symbols in the local workspace"),
-        "web_search" => Some(
-            "Search the live internet for real-time info, docs, news, weather, releases, and external projects",
-        ),
-        "web_fetch" => {
-            Some("Fetch and read content from a public HTTP/HTTPS URL as markdown, text, or HTML")
-        }
-        "subagent" => Some("Delegate focused subtasks to child agents"),
-        "todo" => Some("Track multi-step tasks and progress"),
-        "codemode" => Some(
-            "Execute multi-tool workflows and discover deferred MCP tools via sandboxed JavaScript",
-        ),
-        "tool_search" => Some("Discover deferred MCP tools by keyword"),
-        _ => None,
-    }
-}
-
-fn current_utc_date() -> String {
+pub(crate) fn current_utc_date() -> String {
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -198,6 +167,7 @@ fn build_system_prompt_with_context_slice(
     tool_names: &[&str],
     context_files: &[(PathBuf, String)],
     skills: &[Skill],
+    date: &str,
 ) -> String {
     let mut sections = Vec::new();
 
@@ -214,11 +184,7 @@ fn build_system_prompt_with_context_slice(
     if !tool_names.is_empty() {
         let mut tools_sec = String::from("<tools>\n");
         for tool in tool_names {
-            if let Some(desc) = tool_summary(tool) {
-                tools_sec.push_str(&format!("- {tool}: {desc}\n"));
-            } else {
-                tools_sec.push_str(&format!("- {tool}\n"));
-            }
+            tools_sec.push_str(&format!("- {tool}\n"));
         }
         tools_sec.push_str("\nAdditional tools may be available.\n</tools>");
         sections.push(tools_sec);
@@ -241,17 +207,20 @@ fn build_system_prompt_with_context_slice(
         };
         rules.insert(0, rule);
     }
-    if has_web_search && has_web_fetch {
-        rules.push("You have live internet access through web_search and web_fetch. Do not claim you lack internet access or cannot look up current information.");
-        rules.push("Use web_search for real-time or external queries (weather, news, latest library/tool releases, external open-source projects, documentation outside this workspace); use grep, find, and ls only for files inside the local workspace.");
-        rules.push("Use web_fetch to read the full content of specific URLs provided by the user or returned by web_search.");
-    } else if has_web_search {
-        rules.push("You have live internet search through web_search. Do not claim you lack internet access; use web_search for real-time or external queries (weather, news, latest releases, external projects, documentation) instead of searching only local workspace files.");
-    } else if has_web_fetch {
-        rules.push("You can fetch live web pages through web_fetch. Use web_fetch whenever the user provides a URL or asks you to inspect a webpage.");
+    match (has_web_search, has_web_fetch) {
+        (true, true) => rules.push(
+            "You have live internet access via web_search and web_fetch. Do not claim you lack internet access; use web_search for external/current queries and web_fetch for URLs.",
+        ),
+        (true, false) => rules.push(
+            "You have live internet access via web_search. Do not claim you lack internet access; use web_search for external or current queries.",
+        ),
+        (false, true) => rules.push(
+            "You have live internet access via web_fetch. Do not claim you lack internet access; use web_fetch to read provided URLs.",
+        ),
+        (false, false) => {}
     }
     if tool_names.contains(&"apply_patch") {
-        rules.push("Prefer apply_patch for multi-file edits, renames, or deletions; use edit for small single-file replacements");
+        rules.push("Prefer apply_patch for multi-file edits, renames, or deletions");
     }
 
     let mut rules_sec = String::from("<rules>\n");
@@ -287,7 +256,7 @@ fn build_system_prompt_with_context_slice(
         sections.push(skills_sec);
     }
 
-    sections.push(format!("<current_date>\n{}\n</current_date>", current_utc_date()));
+    sections.push(format!("<current_date>\n{date}\n</current_date>"));
 
     let normalized_cwd = cwd.to_string_lossy().replace('\\', "/");
     sections.push(format!("<cwd>\n{}\n</cwd>", escape_xml(&normalized_cwd)));
@@ -308,6 +277,7 @@ fn build_system_prompt_inner(
     } else {
         Vec::new()
     };
+    let date = current_utc_date();
     build_system_prompt_with_context_slice(
         cwd,
         custom_prompt,
@@ -315,6 +285,28 @@ fn build_system_prompt_inner(
         tool_names,
         &context_files,
         skills,
+        &date,
+    )
+}
+
+/// Variant accepting pre-discovered project context files and a caller-pinned UTC date string.
+pub(crate) fn build_system_prompt_with_skills_and_preloaded_context_and_date(
+    cwd: &Path,
+    custom_prompt: Option<&str>,
+    append_prompt: Option<&str>,
+    tool_names: &[&str],
+    skills: &[Skill],
+    context_files: &[(PathBuf, String)],
+    date: &str,
+) -> String {
+    build_system_prompt_with_context_slice(
+        cwd,
+        custom_prompt,
+        append_prompt,
+        tool_names,
+        context_files,
+        skills,
+        date,
     )
 }
 
@@ -327,13 +319,15 @@ pub fn build_system_prompt_with_skills_and_preloaded_context(
     skills: &[Skill],
     context_files: &[(PathBuf, String)],
 ) -> String {
-    build_system_prompt_with_context_slice(
+    let date = current_utc_date();
+    build_system_prompt_with_skills_and_preloaded_context_and_date(
         cwd,
         custom_prompt,
         append_prompt,
         tool_names,
-        context_files,
         skills,
+        context_files,
+        &date,
     )
 }
 
@@ -408,8 +402,8 @@ mod tests {
     fn test_web_tools_add_explicit_awareness_and_omit_when_disabled() {
         let with_both =
             build_system_prompt(Path::new("."), None, None, &["read", "grep", "web_search", "web_fetch"]);
-        assert!(with_both.contains("web_search:"));
-        assert!(with_both.contains("web_fetch:"));
+        assert!(with_both.contains("- web_search"));
+        assert!(with_both.contains("- web_fetch"));
         assert!(with_both.contains("live internet"));
         assert!(with_both.contains("Do not claim you lack internet access"));
         assert!(with_both.contains("<current_date>"));
@@ -418,14 +412,18 @@ mod tests {
         assert!(!offline.contains("web_search"));
         assert!(!offline.contains("web_fetch"));
         assert!(!offline.contains("live internet"));
+        assert!(!offline.contains("Do not claim you lack internet access"));
 
         let search_only = build_system_prompt(Path::new("."), None, None, &["web_search"]);
-        assert!(search_only.contains("web_search:"));
+        assert!(search_only.contains("- web_search"));
         assert!(search_only.contains("live internet"));
+        assert!(search_only.contains("Do not claim you lack internet access"));
         assert!(!search_only.contains("web_fetch"));
 
         let fetch_only = build_system_prompt(Path::new("."), None, None, &["web_fetch"]);
-        assert!(fetch_only.contains("web_fetch:"));
+        assert!(fetch_only.contains("- web_fetch"));
+        assert!(fetch_only.contains("live internet"));
+        assert!(fetch_only.contains("Do not claim you lack internet access"));
         assert!(!fetch_only.contains("web_search"));
     }
 
@@ -464,12 +462,12 @@ mod tests {
             &["read", "edit", "apply_patch", "undo_edit"],
         );
         assert!(
-            with_patch.contains("- apply_patch:"),
-            "expected apply_patch summary, got: {with_patch}"
+            with_patch.contains("- apply_patch"),
+            "expected apply_patch entry, got: {with_patch}"
         );
         assert!(
-            with_patch.contains("- undo_edit:") && with_patch.contains("transaction"),
-            "expected updated undo_edit summary mentioning transaction, got: {with_patch}"
+            with_patch.contains("- undo_edit"),
+            "expected undo_edit entry, got: {with_patch}"
         );
         assert!(
             with_patch.contains("Prefer apply_patch for multi-file edits, renames, or deletions"),
@@ -565,6 +563,48 @@ mod tests {
         assert!(
             prompt.contains("<cwd>") && prompt.contains("ws&amp;&lt;test&gt;"),
             "cwd section must escape XML metacharacters: {prompt}"
+        );
+    }
+
+    #[test]
+    fn compact_tools_list_omits_redundant_descriptions_and_preserves_split_tags() {
+        let prompt = build_system_prompt(
+            Path::new("."),
+            Some("CUSTOM PREAMBLE"),
+            Some("CUSTOM ADDENDUM"),
+            &["read", "write", "edit", "bash"],
+        );
+        assert!(
+            prompt.contains("<tools>\n- read\n- write\n- edit\n- bash\n"),
+            "expected compact <tools> list without descriptions, got: {prompt}"
+        );
+        assert!(
+            !prompt.contains("Read file contents"),
+            "redundant tool_summary description must be omitted: {prompt}"
+        );
+        assert!(
+            !prompt.contains("Create or overwrite files"),
+            "redundant tool_summary description must be omitted: {prompt}"
+        );
+        let (preamble, addendum) = crate::interactive::split_system_prompt(&prompt);
+        assert_eq!(preamble.as_deref(), Some("CUSTOM PREAMBLE"));
+        assert_eq!(addendum.as_deref(), Some("CUSTOM ADDENDUM"));
+    }
+
+    #[test]
+    fn pinned_date_override_keeps_system_prompt_stable() {
+        let prompt = build_system_prompt_with_skills_and_preloaded_context_and_date(
+            Path::new("/tmp/ws"),
+            None,
+            None,
+            &["read"],
+            &[],
+            &[],
+            "2026-01-01",
+        );
+        assert!(
+            prompt.contains("<current_date>\n2026-01-01\n</current_date>"),
+            "expected pinned date section, got: {prompt}"
         );
     }
 }
