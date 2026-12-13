@@ -46,7 +46,10 @@ impl AgentSession {
         let mut backing =
             Vec::with_capacity(self.tools.len() + self.codemode_deferred_tools.len());
         for tool in &self.tools {
-            if !matches!(tool.name(), "codemode" | "tool_search" | "call_deferred_tool") {
+            if !matches!(
+                tool.name(),
+                "codemode" | "tool_search" | "call_deferred_tool" | "context_prune"
+            ) {
                 backing.push(Arc::clone(tool));
             }
         }
@@ -302,7 +305,7 @@ impl AgentSession {
             .filter(|t| {
                 !matches!(
                     t.name(),
-                    "subagent" | "codemode" | "tool_search" | "call_deferred_tool"
+                    "subagent" | "codemode" | "tool_search" | "call_deferred_tool" | "context_prune"
                 )
             })
             .collect();

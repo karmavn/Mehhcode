@@ -485,15 +485,33 @@ impl AgentSession {
         })
     }
 
-    fn collect_oversized_old_tool_result_edits(
+    fn adaptive_prune_threshold_reached(&self) -> bool {
+        if !self.settings.auto_compact.unwrap_or(true) {
+            return false;
+        }
+        if self.proactive_compaction_settings().is_some() {
+            return true;
+        }
+        let win = usize::try_from(self.active_context_window()).unwrap_or(usize::MAX);
+        if win == 0 {
+            return false;
+        }
+        let pct = match self.settings.harness_profile.unwrap_or_default() {
+            crate::settings::HarnessProfile::Guided => 68,
+            crate::settings::HarnessProfile::Auto | crate::settings::HarnessProfile::Minimal => 75,
+        };
+        let current_tokens = self
+            .session
+            .estimate_effective_context_tokens(self.effective_overhead_tokens());
+        current_tokens.saturating_mul(100) >= win.saturating_mul(pct)
+    }
+
+    fn collect_oversized_old_tool_result_edits_unchecked(
         &self,
-    ) -> Vec<(String, crate::session::ContextEditableContent)> {
+    ) -> Vec<(String, crate::session::ContextEditableContent, usize, usize)> {
         use std::borrow::Cow;
         use std::collections::HashSet;
 
-        if self.proactive_compaction_settings().is_none() {
-            return Vec::new();
-        }
         let active_entries = self.session.active_path_entries();
         let edits = crate::session::collect_context_edits(&active_entries);
         let (kept_pre_comp, post_comp): (
@@ -621,7 +639,8 @@ impl AgentSession {
         }
         let prune_end = projected_entries.len() - PROACTIVE_PRUNE_TAIL_PROTECT_MESSAGES;
 
-        let mut pending_edits: Vec<(String, crate::session::ContextEditableContent)> = Vec::new();
+        let mut pending_edits: Vec<(String, crate::session::ContextEditableContent, usize, usize)> =
+            Vec::new();
         for &entry in &projected_entries[..prune_end] {
             let crate::session::SessionEntryKind::Message {
                 message: Message::ToolResult(tr),
@@ -634,10 +653,14 @@ impl AgentSession {
                 || tr.content.clone(),
                 |rep| rep.content.to_tool_result_content(),
             );
+            let raw_bytes = total_tool_result_text_bytes(&blocks);
             if truncate_tool_result_blocks_for_proactive_prune(&mut blocks) {
+                let sent_bytes = total_tool_result_text_bytes(&blocks);
                 pending_edits.push((
                     entry.id.clone(),
                     crate::session::ContextEditableContent::ToolResult(blocks),
+                    raw_bytes,
+                    sent_bytes,
                 ));
             }
         }
@@ -658,13 +681,45 @@ impl AgentSession {
         Ok(true)
     }
 
-    /// Proactively prunes oversized (`> 12 KiB`) old `ToolResult` entries outside the last 4
-    /// projected active messages when the proactive compaction threshold is reached.
+    /// Proactively masks obsolete tool results via `plan_epoch_observation_masking`
+    /// and prunes oversized (`> 12 KiB`) old `ToolResult` entries when the adaptive
+    /// context threshold (75% Auto/Minimal, 68% Guided, or proactive compaction) is reached.
     /// Restricts scanning to `first_kept_pos..` and is strictly idempotent across existing
     /// `ContextEdit` entries.
     pub(crate) async fn prune_oversized_old_tool_results_async(&mut self) -> Result<bool> {
-        let pending_edits = self.collect_oversized_old_tool_result_edits();
-        self.apply_batched_context_edits_async(pending_edits).await
+        use std::collections::HashSet;
+
+        if !self.adaptive_prune_threshold_reached() {
+            return Ok(false);
+        }
+
+        let epoch_edits = {
+            let active_entries = self.session.active_path_entries();
+            crate::compaction::plan_epoch_observation_masking(&active_entries)
+        };
+        let oversized_edits = self.collect_oversized_old_tool_result_edits_unchecked();
+
+        let mut combined: Vec<(String, crate::session::ContextEditableContent)> =
+            Vec::with_capacity(epoch_edits.len() + oversized_edits.len());
+        let mut seen_ids: HashSet<String> = HashSet::with_capacity(epoch_edits.len());
+
+        {
+            let mut savings = mehh_ai::lock_recover(&self.context_savings);
+            for ep in epoch_edits {
+                seen_ids.insert(ep.target_id.clone());
+                savings.record(ep.raw_bytes, ep.sent_bytes);
+                combined.push((ep.target_id, ep.replacement));
+            }
+            for (target_id, replacement, raw_bytes, sent_bytes) in oversized_edits {
+                if seen_ids.contains(&target_id) {
+                    continue;
+                }
+                savings.record(raw_bytes, sent_bytes);
+                combined.push((target_id, replacement));
+            }
+        }
+
+        self.apply_batched_context_edits_async(combined).await
     }
 
     /// Truncates oversized `ToolResult` entries still kept after the latest compaction

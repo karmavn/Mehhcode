@@ -579,6 +579,18 @@ fn summarize_tool_args_with_count(args: &serde_json::Map<String, serde_json::Val
     {
         return sanitize_and_redact_summary_with_count(target_name);
     }
+    if let Some(action) = args
+        .get("action")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+    {
+        let label = if let Some(targets) = args.get("targets").and_then(|v| v.as_array()) {
+            format!("action={action} ({} targets)", targets.len())
+        } else {
+            format!("action={action}")
+        };
+        return sanitize_and_redact_summary_with_count(&label);
+    }
     (String::new(), 0)
 }
 

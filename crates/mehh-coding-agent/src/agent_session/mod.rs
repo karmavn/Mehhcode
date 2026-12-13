@@ -193,6 +193,31 @@ pub(crate) struct AuxiliaryTarget {
     pub api_key: Option<String>,
 }
 
+/// Cumulative byte/token savings from semantic shell compression, intent web_fetch,
+/// hybrid `context_prune`, and epoch observation masking for the active session.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ContextSavingsStats {
+    pub raw_bytes_produced: u64,
+    pub bytes_sent_to_context: u64,
+}
+
+impl ContextSavingsStats {
+    pub fn record(&mut self, raw_bytes: usize, sent_bytes: usize) {
+        self.raw_bytes_produced = self.raw_bytes_produced.saturating_add(raw_bytes as u64);
+        self.bytes_sent_to_context = self.bytes_sent_to_context.saturating_add(sent_bytes as u64);
+    }
+
+    pub fn reset(&mut self) {
+        self.raw_bytes_produced = 0;
+        self.bytes_sent_to_context = 0;
+    }
+
+    pub fn saved_bytes(&self) -> u64 {
+        self.raw_bytes_produced
+            .saturating_sub(self.bytes_sent_to_context)
+    }
+}
+
 /// High-level agent session that pairs conversation history, model configuration,
 /// system prompt assembly, tools, skills, and prompt templates.
 pub struct AgentSession {
@@ -237,6 +262,8 @@ pub struct AgentSession {
     /// Tracks whether this session was initialized with default tools (including web tools).
     initial_web_tools_eligible: bool,
     pub todo_state: Arc<tokio::sync::RwLock<crate::todo::TodoState>>,
+    pub context_prune_state: Arc<Mutex<crate::context_prune::ContextPruneState>>,
+    pub(super) context_savings: Arc<Mutex<ContextSavingsStats>>,
     pub(super) moim_file_cache: Arc<Mutex<crate::todo::MoimFileCache>>,
     pub lead_worker: Arc<Mutex<crate::lead_worker::LeadWorkerManager>>,
     auxiliary_target: Option<AuxiliaryTarget>,
@@ -608,6 +635,9 @@ impl AgentSession {
 
         let subagent_control = Arc::new(SubagentControl::new(DEFAULT_MAX_CONCURRENT_SUBAGENTS));
         let todo_state = Arc::new(tokio::sync::RwLock::new(crate::todo::TodoState::default()));
+        let context_prune_state =
+            Arc::new(Mutex::new(crate::context_prune::ContextPruneState::default()));
+        let context_savings = Arc::new(Mutex::new(ContextSavingsStats::default()));
         let moim_file_cache = Arc::new(Mutex::new(crate::todo::MoimFileCache::new()));
         let undo_store = Arc::new(mehh_tools::EditUndoStore::new());
         inspection_manager.set_undo_store(undo_store.clone());
@@ -670,6 +700,8 @@ impl AgentSession {
             subagent_api_key_cache,
             initial_web_tools_eligible: !options.skip_default_tools,
             todo_state,
+            context_prune_state,
+            context_savings,
             moim_file_cache,
             lead_worker,
             auxiliary_target,
@@ -711,6 +743,9 @@ impl AgentSession {
                 base_tools.push(subagent);
             }
             base_tools.push(Arc::new(crate::todo::TodoTool::new(agent.todo_state.clone())));
+            base_tools.push(Arc::new(crate::context_prune::ContextPruneTool::new(
+                agent.context_prune_state.clone(),
+            )));
             agent.tools = base_tools;
         }
         agent.rebuild_system_prompt_if_ready();
@@ -1314,6 +1349,14 @@ impl AgentSession {
         std::mem::take(&mut self.pending_warnings)
     }
 
+    pub fn context_savings_snapshot(&self) -> ContextSavingsStats {
+        *mehh_ai::lock_recover(&self.context_savings)
+    }
+
+    pub fn clear_pending_context_prunes(&self) {
+        mehh_ai::lock_recover(&self.context_prune_state).clear_pending_queues();
+    }
+
     /// Resets session-only domain grants/denials, clears activated dynamic tools and
     /// codemode KV storage, and rotates the audit log onto the active session ID.
     pub fn on_session_switched(&mut self) {
@@ -1323,6 +1366,8 @@ impl AgentSession {
         self.session_denied_domains.clear();
         self.network_auto_promoted_by_session = false;
         mehh_ai::lock_recover(&self.lead_worker).reset_for_new_prompt();
+        mehh_ai::lock_recover(&self.context_prune_state).clear_all();
+        mehh_ai::lock_recover(&self.context_savings).reset();
         self.inspection_manager.clear_session_rules();
         mehh_ai::write_recover(&self.dynamic_tools).clear();
         if let Some(ref codemode) = self.codemode_tool {
@@ -2103,7 +2148,7 @@ impl AgentSession {
             if !allowed.is_empty() {
                 let insert_pos = tools
                     .iter()
-                    .position(|t| matches!(t.name(), "subagent" | "todo" | "codemode"))
+                    .position(|t| matches!(t.name(), "subagent" | "todo" | "context_prune" | "codemode"))
                     .unwrap_or(tools.len());
                 for (offset, wt) in allowed.iter().enumerate() {
                     tools.insert(insert_pos + offset, Arc::clone(wt));

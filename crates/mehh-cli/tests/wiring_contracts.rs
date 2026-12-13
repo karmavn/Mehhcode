@@ -466,6 +466,39 @@ fn workspace_meta_tools_classify_safely_under_permission_inspector() {
         InspectionVerdict::RequireApproval { .. }
     ));
 
+    // 1c. context_prune declares is_read_only == Some(false) and is_safe_for_auto_approve == Some(true),
+    //     so Chat and SmartApprove allow it, while an explicit Deny rule still blocks it fail-closed.
+    let cp_tool = mehh_coding_agent::ContextPruneTool::new(Arc::new(std::sync::Mutex::new(
+        mehh_coding_agent::ContextPruneState::default(),
+    )));
+    assert_eq!(cp_tool.is_read_only(), Some(false));
+    assert_eq!(cp_tool.is_safe_for_auto_approve(&serde_json::Map::new()), Some(true));
+    let cp_ctx = ToolInspectionContext {
+        tool_call_id: "meta_context_prune".to_string(),
+        tool_name: cp_tool.name().to_string(),
+        args: serde_json::Map::new(),
+        is_read_only: cp_tool.is_read_only(),
+        cwd: ws.clone(),
+        origin: None,
+    };
+    assert_eq!(chat_inspector.inspect_sync(&cp_ctx), InspectionVerdict::Allow);
+    assert_eq!(smart_inspector.inspect_sync(&cp_ctx), InspectionVerdict::Allow);
+    let mut deny_store = mehh_coding_agent::PermissionStore::default();
+    deny_store
+        .add_rule(mehh_coding_agent::PermissionRule {
+            tool_name: "context_prune".to_string(),
+            arg_prefix: None,
+            path_glob: None,
+            action: mehh_coding_agent::PermissionAction::NeverAllow,
+        })
+        .unwrap();
+    let deny_inspector =
+        PermissionInspector::new_with_store(PermissionMode::SmartApprove, deny_store);
+    assert!(matches!(
+        deny_inspector.inspect_sync(&cp_ctx),
+        InspectionVerdict::Deny { .. }
+    ));
+
     // 2. todo depends on action: list is safe, add is blocked in Chat & gated in SmartApprove
     let todo_tool = TodoTool::new(Arc::new(tokio::sync::RwLock::new(TodoState::default())));
     assert_eq!(todo_tool.is_read_only(), None);

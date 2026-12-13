@@ -1178,6 +1178,217 @@ pub async fn compact_with_provider(
     .await
 }
 
+pub const EPOCH_MASK_PROTECT_ASSISTANT_TURNS: usize = 4;
+pub const EPOCH_MASK_MIN_BULKY_CHARS: usize = 1_500;
+pub const EPOCH_MASK_MIN_SAVINGS_TOKENS: usize = 4_000;
+
+/// Single planned `ContextEdit` from epoch observation masking alongside byte telemetry.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlannedContextEdit {
+    pub target_id: String,
+    pub replacement: crate::session::ContextEditableContent,
+    pub raw_bytes: usize,
+    pub sent_bytes: usize,
+}
+
+fn normalize_tool_path(p: &str) -> String {
+    p.trim().replace('\\', "/")
+}
+
+fn extract_paths_for_tool_call(
+    tool_name: &str,
+    args: &serde_json::Map<String, serde_json::Value>,
+) -> Vec<String> {
+    match tool_name {
+        "read" | "write" | "edit" => args
+            .get("path")
+            .and_then(|v| v.as_str())
+            .map(normalize_tool_path)
+            .filter(|s| !s.is_empty())
+            .into_iter()
+            .collect(),
+        "apply_patch" => {
+            let Some(patch) = args
+                .get("patch")
+                .or_else(|| args.get("input"))
+                .or_else(|| args.get("diff"))
+                .and_then(|v| v.as_str())
+            else {
+                return Vec::new();
+            };
+            let mut paths = Vec::new();
+            for line in patch.lines().map(str::trim) {
+                for prefix in [
+                    "*** Update File:",
+                    "*** Delete File:",
+                    "*** Add File:",
+                    "*** Move to:",
+                ] {
+                    if let Some(rest) = line.strip_prefix(prefix) {
+                        let norm = normalize_tool_path(rest);
+                        if !norm.is_empty() {
+                            paths.push(norm);
+                        }
+                    }
+                }
+            }
+            paths
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Plans cache-aware epoch observation masking edits (Stale-Read Coalescing + Bulky
+/// Output Masking) within the active post-compaction window, gated on saving at least
+/// `EPOCH_MASK_MIN_SAVINGS_TOKENS` (4,000) tokens.
+pub fn plan_epoch_observation_masking(active_entries: &[&SessionEntry]) -> Vec<PlannedContextEdit> {
+    let edits = crate::session::collect_context_edits(active_entries);
+    let (kept_pre_comp, post_comp): (&[&SessionEntry], &[&SessionEntry]) =
+        if let Some((comp_pos, _, first_kept_pos)) =
+            crate::session::find_compaction_window(active_entries)
+        {
+            (
+                &active_entries[first_kept_pos..comp_pos],
+                &active_entries[comp_pos + 1..],
+            )
+        } else {
+            (active_entries, &[])
+        };
+
+    let mut chronological: Vec<&SessionEntry> = Vec::with_capacity(kept_pre_comp.len() + post_comp.len());
+    let mut call_meta: HashMap<String, (String, Vec<String>)> = HashMap::new();
+    let mut assistant_positions: Vec<usize> = Vec::new();
+    let mut latest_success_write_pos: HashMap<String, usize> = HashMap::new();
+
+    for &entry in kept_pre_comp.iter().chain(post_comp.iter()) {
+        if edits.get(entry.id.as_str()).is_some_and(|rep| rep.is_none()) {
+            continue;
+        }
+        let chrono_idx = chronological.len();
+        chronological.push(entry);
+
+        let replacement = edits.get(entry.id.as_str()).and_then(|r| r.as_ref());
+        match &entry.kind {
+            SessionEntryKind::Message {
+                message: Message::Assistant(ast),
+            } => {
+                assistant_positions.push(chrono_idx);
+                let blocks: Vec<AssistantContentBlock> = if let Some(rep) = replacement {
+                    rep.content.to_assistant_content()
+                } else {
+                    ast.content.clone()
+                };
+                for block in &blocks {
+                    if let AssistantContentBlock::ToolCall(tc) = block {
+                        let paths = extract_paths_for_tool_call(&tc.name, &tc.arguments);
+                        call_meta.insert(tc.id.clone(), (tc.name.clone(), paths));
+                    }
+                }
+            }
+            SessionEntryKind::Message {
+                message: Message::ToolResult(tr),
+            } if !tr.is_error => {
+                // Only successful (non-error) mutations invalidate earlier reads.
+                if let Some((name, paths)) = call_meta.get(&tr.tool_call_id) {
+                    if matches!(name.as_str(), "write" | "edit" | "apply_patch") {
+                        for p in paths {
+                            latest_success_write_pos.insert(p.clone(), chrono_idx);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let bulky_cutoff_idx = if assistant_positions.len() > EPOCH_MASK_PROTECT_ASSISTANT_TURNS {
+        assistant_positions[assistant_positions.len() - EPOCH_MASK_PROTECT_ASSISTANT_TURNS]
+    } else {
+        0
+    };
+
+    let mut planned = Vec::new();
+    for (chrono_idx, &entry) in chronological.iter().enumerate() {
+        let SessionEntryKind::Message {
+            message: Message::ToolResult(tr),
+        } = &entry.kind
+        else {
+            continue;
+        };
+        let existing_rep = edits.get(entry.id.as_str()).and_then(|rep| rep.as_ref());
+        let blocks = existing_rep.map_or_else(
+            || tr.content.clone(),
+            |rep| rep.content.to_tool_result_content(),
+        );
+        if blocks.iter().any(|b| match b {
+            mehh_ai::ToolResultContentBlock::Text(t) => {
+                crate::context_prune::is_already_pruned_or_masked_text(&t.text)
+            }
+            mehh_ai::ToolResultContentBlock::Image(_) => false,
+        }) {
+            continue;
+        }
+
+        let (tool_name, paths) = call_meta
+            .get(&tr.tool_call_id)
+            .map(|(n, p)| (n.as_str(), p.as_slice()))
+            .unwrap_or((tr.tool_name.as_str(), &[]));
+
+        let stale_path = if tool_name == "read" {
+            paths
+                .iter()
+                .find(|p| latest_success_write_pos.get(*p).is_some_and(|&w| w > chrono_idx))
+        } else {
+            None
+        };
+
+        let stub = if let Some(path) = stale_path {
+            format!("[stale read masked: {path} was later modified; re-read if needed]")
+        } else if chrono_idx < bulky_cutoff_idx {
+            let char_count: usize = blocks
+                .iter()
+                .filter_map(|b| match b {
+                    mehh_ai::ToolResultContentBlock::Text(t) => Some(t.text.chars().count()),
+                    mehh_ai::ToolResultContentBlock::Image(_) => None,
+                })
+                .sum();
+            if char_count < EPOCH_MASK_MIN_BULKY_CHARS {
+                continue;
+            }
+            let preview = crate::context_prune::first_line_preview(&blocks, 80);
+            if preview.is_empty() {
+                format!("[masked {tool_name} output ({char_count} chars)]")
+            } else {
+                format!("[masked {tool_name} output ({char_count} chars): {preview}]")
+            }
+        } else {
+            continue;
+        };
+
+        let (next_blocks, raw_bytes, sent_bytes) =
+            crate::context_prune::replace_tool_result_text_preserving_images_and_moim(
+                &blocks, &stub,
+            );
+        if sent_bytes < raw_bytes && next_blocks != blocks {
+            planned.push(PlannedContextEdit {
+                target_id: entry.id.clone(),
+                replacement: crate::session::ContextEditableContent::ToolResult(next_blocks),
+                raw_bytes,
+                sent_bytes,
+            });
+        }
+    }
+
+    let total_saved_tokens: usize = planned
+        .iter()
+        .map(|p| p.raw_bytes.saturating_sub(p.sent_bytes) / 4)
+        .sum();
+    if total_saved_tokens < EPOCH_MASK_MIN_SAVINGS_TOKENS {
+        return Vec::new();
+    }
+    planned
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2824,5 +3035,139 @@ mod tests {
                 "expected bounded max_tokens={expected_max} for model.max_tokens={model_max}"
             );
         }
+    }
+
+    #[test]
+    fn w2_2b_epoch_masking_stale_read_only_on_non_error_mutation_and_4k_gate() {
+        use mehh_ai::{ImageContent, ToolCall, ToolResultMessage};
+
+        let mk_ast_tc = |id: &str, parent: &str, tc_id: &str, name: &str, args: serde_json::Value| {
+            let mut ast = mehh_ai::faux_assistant_message("");
+            ast.content = vec![AssistantContentBlock::ToolCall(ToolCall {
+                id: tc_id.to_string(),
+                name: name.to_string(),
+                arguments: args.as_object().cloned().unwrap_or_default(),
+                arguments_error: None,
+                thought_signature: None,
+            })];
+            SessionEntry {
+                id: id.to_string(),
+                parent_id: Some(parent.to_string()),
+                timestamp: "2026-12-13T10:00:00.000Z".to_string(),
+                kind: SessionEntryKind::Message {
+                    message: Message::Assistant(ast),
+                },
+            }
+        };
+        let mk_tr_img = |id: &str, parent: &str, tc_id: &str, name: &str, text: &str, err: bool, img: bool| {
+            let mut content = vec![mehh_ai::ToolResultContentBlock::Text(mehh_ai::TextContent {
+                text: text.to_string(),
+                text_signature: None,
+            })];
+            if img {
+                content.push(mehh_ai::ToolResultContentBlock::Image(ImageContent {
+                    data: "aGVsbG8=".to_string(),
+                    mime_type: "image/png".to_string(),
+                }));
+            }
+            SessionEntry {
+                id: id.to_string(),
+                parent_id: Some(parent.to_string()),
+                timestamp: "2026-12-13T10:00:01.000Z".to_string(),
+                kind: SessionEntryKind::Message {
+                    message: Message::ToolResult(ToolResultMessage {
+                        tool_call_id: tc_id.to_string(),
+                        tool_name: name.to_string(),
+                        content,
+                        details: None,
+                        is_error: err,
+                        timestamp: now_ms(),
+                        duration_ms: None,
+                        usage: None,
+                    }),
+                },
+            }
+        };
+
+        // Case 1: Only a failed edit follows the read + savings below 4,000 tokens -> no edits planned.
+        let mut small_entries = vec![
+            SessionEntry {
+                id: "u1".into(),
+                parent_id: None,
+                timestamp: "2026-12-13T10:00:00.000Z".into(),
+                kind: SessionEntryKind::Message {
+                    message: Message::User(UserMessage {
+                        content: UserContent::Text("check".into()),
+                        timestamp: now_ms(),
+                    }),
+                },
+            },
+            mk_ast_tc("a1", "u1", "c_read_fail", "read", serde_json::json!({ "path": "src/a.rs" })),
+            mk_tr_img("t1", "a1", "c_read_fail", "read", &"x".repeat(2000), false, false),
+            mk_ast_tc("a2", "t1", "c_edit_err", "edit", serde_json::json!({ "path": "src/a.rs" })),
+            mk_tr_img("t2", "a2", "c_edit_err", "edit", "failed", true, false),
+        ];
+        let refs_small: Vec<&SessionEntry> = small_entries.iter().collect();
+        assert!(
+            plan_epoch_observation_masking(&refs_small).is_empty(),
+            "failed edit + <4k token savings must not trigger masking"
+        );
+
+        // Case 2: Large stale read (>= 16,000 bytes -> >= 4,000 tokens) + successful edit, plus 5 turns so t_old_bulky is outside last 4 turns and t_recent_bulky is inside last 4 turns.
+        let big_read_text = format!(
+            "{}\n\n<working_checklist>\n- [ ] active step\n</working_checklist>",
+            "line_a\n".repeat(3000)
+        );
+        small_entries[2] = mk_tr_img("t1", "a1", "c_read_fail", "read", &big_read_text, false, true);
+        // Replace error edit with successful edit on src/a.rs
+        small_entries[4] = mk_tr_img("t2", "a2", "c_edit_err", "edit", "ok", false, false);
+        small_entries.push(mk_ast_tc("a3", "t2", "c_bash_old", "bash", serde_json::json!({ "command": "ls" })));
+        small_entries.push(mk_tr_img("t3", "a3", "c_bash_old", "bash", &"b\n".repeat(1200), false, false));
+        small_entries.push(mk_ast_tc("a4", "t3", "c_bash_4", "bash", serde_json::json!({ "command": "pwd" })));
+        small_entries.push(mk_tr_img("t4", "a4", "c_bash_4", "bash", &"r\n".repeat(1200), false, false));
+        small_entries.push(mk_ast_tc("a5", "t4", "c_bash_5", "bash", serde_json::json!({ "command": "date" })));
+        small_entries.push(mk_tr_img("t5", "a5", "c_bash_5", "bash", "ok", false, false));
+        small_entries.push(mk_ast_tc("a6", "t5", "c_bash_6", "bash", serde_json::json!({ "command": "id" })));
+        small_entries.push(mk_tr_img("t6", "a6", "c_bash_6", "bash", "ok", false, false));
+        small_entries.push(mk_ast_tc("a7", "t6", "c_bash_7", "bash", serde_json::json!({ "command": "who" })));
+        small_entries.push(mk_tr_img("t7", "a7", "c_bash_7", "bash", "ok", false, false));
+
+        let refs: Vec<&SessionEntry> = small_entries.iter().collect();
+        let planned = plan_epoch_observation_masking(&refs);
+        let ids: Vec<&str> = planned.iter().map(|p| p.target_id.as_str()).collect();
+        assert!(ids.contains(&"t1"), "stale read with >=4k savings must be masked: {ids:?}");
+        assert!(ids.contains(&"t3"), "old bulky output before last 4 assistant turns must be masked: {ids:?}");
+        assert!(!ids.contains(&"t4"), "recent bulky output within last 4 assistant turns must stay protected: {ids:?}");
+
+        let t1_edit = planned.iter().find(|p| p.target_id == "t1").unwrap();
+        let t1_blocks = t1_edit.replacement.to_tool_result_content();
+        assert!(matches!(t1_blocks.get(1), Some(mehh_ai::ToolResultContentBlock::Image(_))));
+        let mehh_ai::ToolResultContentBlock::Text(t1_txt) = &t1_blocks[0] else {
+            panic!("expected text block");
+        };
+        assert!(t1_txt.text.starts_with("[stale read masked: src/a.rs"));
+        assert!(t1_txt.text.contains("<working_checklist>\n- [ ] active step\n</working_checklist>"));
+
+        // Re-running after applying those ContextEdit entries must be idempotent (empty).
+        for ep in planned {
+            let next_id = format!("ce_{}", ep.target_id);
+            let parent_id = small_entries.last().unwrap().id.clone();
+            small_entries.push(SessionEntry {
+                id: next_id,
+                parent_id: Some(parent_id),
+                timestamp: "2026-12-13T10:01:00.000Z".into(),
+                kind: SessionEntryKind::ContextEdit {
+                    target_id: ep.target_id,
+                    replacement: Some(crate::session::ContextEditReplacement {
+                        content: ep.replacement,
+                    }),
+                },
+            });
+        }
+        let refs_after: Vec<&SessionEntry> = small_entries.iter().collect();
+        assert!(
+            plan_epoch_observation_masking(&refs_after).is_empty(),
+            "epoch observation masking must be idempotent"
+        );
     }
 }

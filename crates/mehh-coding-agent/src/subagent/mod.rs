@@ -430,6 +430,7 @@ impl SubagentTool {
                             | "todo"
                             | "tool_search"
                             | "call_deferred_tool"
+                            | "context_prune"
                             | "undo_edit"
                     )
                 })
@@ -441,7 +442,12 @@ impl SubagentTool {
                 .filter(|t| {
                     !matches!(
                         t.name(),
-                        "subagent" | "codemode" | "todo" | "tool_search" | "call_deferred_tool"
+                        "subagent"
+                            | "codemode"
+                            | "todo"
+                            | "tool_search"
+                            | "call_deferred_tool"
+                            | "context_prune"
                     )
                         && t.is_read_only() == Some(true)
                 })

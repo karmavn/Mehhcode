@@ -336,6 +336,21 @@ fn configure_cli_tools_and_flags(
                 agent_session.todo_state.clone(),
             )));
         }
+        let should_include_context_prune =
+            if args.no_tools || args.no_builtin_tools || exclude_contains("context_prune") {
+                false
+            } else if let Some(ref inc) = args.tools {
+                inc.split(',').any(|s| s.trim() == "context_prune")
+            } else {
+                true
+            };
+        if should_include_context_prune {
+            cli_tools.push(Arc::new(
+                mehh_coding_agent::context_prune::ContextPruneTool::new(
+                    agent_session.context_prune_state.clone(),
+                ),
+            ));
+        }
         let cli_filter = mehh_coding_agent::CliToolFilter {
             no_builtin: args.no_tools || args.no_builtin_tools,
             include: args.tools.as_deref().map(|v| {

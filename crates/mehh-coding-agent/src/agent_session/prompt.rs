@@ -552,8 +552,23 @@ impl AgentSession {
         let after_sb = self.sandbox_config.clone();
         let after_audit = self.audit_log.clone();
         let after_deferred_catalog = self.deferred_catalog.clone();
+        let after_savings = self.context_savings.clone();
         config.after_tool_call = Some(Arc::new(move |after_ctx, _cancel| {
             mehh_ai::lock_recover(&lead_worker_outcomes).record_tool_outcome(after_ctx.is_error);
+            if let Some(savings) = after_ctx
+                .result
+                .details
+                .as_ref()
+                .and_then(|d| d.get("contextSavings"))
+            {
+                if let (Some(raw), Some(sent)) = (
+                    savings.get("rawBytes").and_then(|v| v.as_u64()),
+                    savings.get("sentBytes").and_then(|v| v.as_u64()),
+                ) {
+                    mehh_ai::lock_recover(&after_savings)
+                        .record(raw as usize, sent as usize);
+                }
+            }
             let mut unwrapped_ctx_opt = None;
             if after_ctx.tool_call.name == "call_deferred_tool" {
                 if let Some(Ok(target)) = after_deferred_catalog
@@ -592,6 +607,7 @@ impl AgentSession {
         let meter_overhead_tokens = self.effective_overhead_tokens();
         let last_metered_tool_call_id: Arc<std::sync::Mutex<Option<String>>> =
             Arc::new(std::sync::Mutex::new(None));
+        let prepare_prune_state = self.context_prune_state.clone();
 
         config.prepare_request = Some(Arc::new(move |req_ctx, _cancel| {
             let todo_state = todo_state.clone();
@@ -601,6 +617,7 @@ impl AgentSession {
             let checked_post_compaction = checked_post_compaction.clone();
             let tracked_user_tail = tracked_user_tail.clone();
             let last_metered_tool_call_id = last_metered_tool_call_id.clone();
+            let prepare_prune_state = prepare_prune_state.clone();
 
             Box::pin(async move {
                 let moim_raw = if session_trusted {
@@ -620,6 +637,17 @@ impl AgentSession {
 
                 let mut ctx = req_ctx.context;
                 let mut changed = false;
+                {
+                    let mut prune_guard = mehh_ai::lock_recover(&prepare_prune_state);
+                    let pending_applied = {
+                        let msgs_mut = Arc::make_mut(&mut ctx.messages);
+                        prune_guard.apply_pending_in_memory(msgs_mut).0
+                    };
+                    if pending_applied {
+                        changed = true;
+                    }
+                    prune_guard.refresh_live_from_messages(&ctx.messages);
+                }
                 let mut tail_replacement: Option<Message> = None;
 
                 match ctx.messages.last() {
@@ -804,18 +832,24 @@ impl AgentSession {
                     }
                 }
 
-                if let Some(tail) = tail_replacement {
-                    Some(mehh_agent::AgentRequestUpdate {
-                        tail_replacement: Some(tail),
-                        ..Default::default()
-                    })
-                } else if changed {
+                if changed {
+                    if let Some(tail) = tail_replacement {
+                        let msgs_mut = Arc::make_mut(&mut ctx.messages);
+                        if let Some(last) = msgs_mut.last_mut() {
+                            *last = tail;
+                        } else {
+                            msgs_mut.push(tail);
+                        }
+                    }
                     Some(mehh_agent::AgentRequestUpdate {
                         context: Some(ctx),
                         ..Default::default()
                     })
                 } else {
-                    None
+                    tail_replacement.map(|tail| mehh_agent::AgentRequestUpdate {
+                        tail_replacement: Some(tail),
+                        ..Default::default()
+                    })
                 }
             })
         }));
@@ -937,14 +971,74 @@ impl AgentSession {
         self.prepare_prompt_content(UserContent::Text(text.to_string()))
     }
 
+    fn take_and_build_pending_context_edit_entries(
+        &mut self,
+    ) -> Vec<crate::session::SessionEntryKind> {
+        let pending = {
+            let mut guard = mehh_ai::lock_recover(&self.context_prune_state);
+            guard.clear_in_memory_and_take_to_persist()
+        };
+        if pending.is_empty() {
+            return Vec::new();
+        }
+        let active_entries = self.session.active_path_entries();
+        let edits = crate::session::collect_context_edits(&active_entries);
+        let mut out = Vec::with_capacity(pending.len());
+        let mut savings = mehh_ai::lock_recover(&self.context_savings);
+
+        for item in pending {
+            let target = active_entries.iter().rev().find_map(|entry| {
+                if edits.get(entry.id.as_str()).is_some_and(|rep| rep.is_none()) {
+                    return None;
+                }
+                if let crate::session::SessionEntryKind::Message {
+                    message: Message::ToolResult(tr),
+                } = &entry.kind
+                {
+                    if tr.tool_call_id == item.tool_call_id {
+                        let existing_rep = edits.get(entry.id.as_str()).and_then(|rep| rep.as_ref());
+                        let current_blocks = existing_rep.map_or_else(
+                            || tr.content.clone(),
+                            |rep| rep.content.to_tool_result_content(),
+                        );
+                        return Some((entry.id.clone(), current_blocks));
+                    }
+                }
+                None
+            });
+            if let Some((target_id, current_blocks)) = target {
+                let stub = crate::context_prune::prune_stub(&item.summary);
+                let (next_blocks, raw, sent) =
+                    crate::context_prune::replace_tool_result_text_preserving_images_and_moim(
+                        &current_blocks,
+                        &stub,
+                    );
+                savings.record(raw, sent);
+                out.push(crate::session::SessionEntryKind::ContextEdit {
+                    target_id,
+                    replacement: Some(crate::session::ContextEditReplacement {
+                        content: crate::session::ContextEditableContent::ToolResult(next_blocks),
+                    }),
+                });
+            }
+        }
+        out
+    }
+
     /// Appends new messages from an agent turn to the session manager (test-only sync helper).
     #[cfg(test)]
     pub fn finish_prompt(&mut self, new_messages: &[Message]) -> Result<()> {
         *mehh_ai::lock_recover(&self.active_cancel) = None;
-        self.session
-            .append_entries(new_messages.iter().cloned().map(|message| {
-                crate::session::SessionEntryKind::Message { message }
-            }))?;
+        if !new_messages.is_empty() {
+            self.session
+                .append_entries(new_messages.iter().cloned().map(|message| {
+                    crate::session::SessionEntryKind::Message { message }
+                }))?;
+        }
+        let context_edits = self.take_and_build_pending_context_edit_entries();
+        if !context_edits.is_empty() {
+            self.session.append_entries(context_edits)?;
+        }
         Ok(())
     }
 
@@ -958,10 +1052,19 @@ impl AgentSession {
                 .cloned()
                 .map(|message| crate::session::SessionEntryKind::Message { message }),
         )?;
-        if prepared.entries_is_empty() {
-            return Ok(());
+        if !prepared.entries_is_empty() {
+            let _ = self.session.execute_prepared_append_async(prepared).await?;
         }
-        let _ = self.session.execute_prepared_append_async(prepared).await?;
+        let context_edits = self.take_and_build_pending_context_edit_entries();
+        if !context_edits.is_empty() {
+            let prepared_edits = self.session.prepare_append_entries(context_edits)?;
+            if !prepared_edits.entries_is_empty() {
+                let _ = self
+                    .session
+                    .execute_prepared_append_async(prepared_edits)
+                    .await?;
+            }
+        }
         Ok(())
     }
 
@@ -1141,13 +1244,16 @@ impl AgentSession {
 
         if self.is_overflow_turn(&new_messages) {
             if pre_cancel.is_cancelled() || turn_cancel.is_cancelled() {
+                self.clear_pending_context_prunes();
                 anyhow::bail!("Operation aborted");
             }
             if can_retry_overflow_from_scratch(&new_messages) {
+                self.clear_pending_context_prunes();
                 // Case A: Clean turn-0 overflow (only initial User + overflow Assistant) -> safe to compact & retry prompt.
                 match self.try_overflow_compaction().await {
                     Ok(true) => {
                         if pre_cancel.is_cancelled() || turn_cancel.is_cancelled() {
+                            self.clear_pending_context_prunes();
                             anyhow::bail!("Operation aborted");
                         }
                         let (retry_user, retry_history, retry_config) =
@@ -1183,6 +1289,7 @@ impl AgentSession {
                 match self.try_overflow_compaction().await {
                     Ok(true) => {
                         if pre_cancel.is_cancelled() || turn_cancel.is_cancelled() {
+                            self.clear_pending_context_prunes();
                             anyhow::bail!("Operation aborted");
                         }
                         let (_, retry_history, retry_config) =

@@ -1893,7 +1893,8 @@ impl PermissionInspector {
 
     /// Tools that only read or organize work, allowed without mutation rights.
     fn is_exploration_only(ctx: &ToolInspectionContext) -> bool {
-        ctx.is_read_only == Some(true) || ctx.tool_name == "tool_search"
+        ctx.is_read_only == Some(true)
+            || matches!(ctx.tool_name.as_str(), "tool_search" | "context_prune")
     }
 }
 

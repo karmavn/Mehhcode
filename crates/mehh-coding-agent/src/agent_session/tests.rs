@@ -7054,3 +7054,277 @@ async fn w1_1d_turn_meter_injects_once_per_tool_call_before_trailing_moim() {
     .await;
     assert!(upd2.is_none(), "same tool_call_id must not be metered twice");
 }
+
+#[tokio::test]
+async fn w2_2b_context_prune_applies_in_memory_with_moim_and_meter_and_persists_on_finish() {
+    let dir = crate::TempTestDir::new("w2_2b_cp_e2e");
+    std::fs::create_dir_all(dir.path().join(".mehh")).unwrap();
+    let moim_path = dir.path().join(".mehh").join("MOIM.md");
+
+    let mut session = AgentSession::new_with_trust(
+        dir.path().to_path_buf(),
+        faux_model(),
+        Arc::new(FauxProvider::new()),
+        SessionManager::in_memory(dir.path()),
+        Settings::default(),
+        true,
+    );
+
+    // Put an active todo so MOIM attaches on tail ToolResult.
+    session
+        .todo_state
+        .write()
+        .await
+        .add("verify context_prune".to_string());
+
+    let cp_tool = session
+        .tools()
+        .iter()
+        .find(|t| t.name() == "context_prune")
+        .expect("context_prune must be registered in default tools")
+        .clone();
+
+    let (user, _h, cfg) = session.prepare_prompt("run");
+    let hook = cfg.prepare_request.expect("prepare_request hook");
+
+    let ast = Message::Assistant(mehh_ai::faux_assistant_message("step 1"));
+    let big_tr = Message::ToolResult(mehh_ai::ToolResultMessage {
+        tool_call_id: "tc_big".to_string(),
+        tool_name: "bash".to_string(),
+        content: vec![mehh_ai::ToolResultContentBlock::Text(mehh_ai::TextContent {
+            text: "verbose test log\n".repeat(40),
+            text_signature: None,
+        })],
+        details: None,
+        is_error: false,
+        timestamp: now_ms(),
+        duration_ms: None,
+        usage: None,
+    });
+    let cp_tr = Message::ToolResult(mehh_ai::ToolResultMessage {
+        tool_call_id: "tc_cp".to_string(),
+        tool_name: "context_prune".to_string(),
+        content: vec![mehh_ai::ToolResultContentBlock::Text(mehh_ai::TextContent {
+            text: "Queued 1 tool output".to_string(),
+            text_signature: None,
+        })],
+        details: None,
+        is_error: false,
+        timestamp: now_ms(),
+        duration_ms: None,
+        usage: None,
+    });
+
+    // Request 1 populates live_tool_results (tc_big) and attaches initial MOIM + meter.
+    let upd1 = hook(
+        mehh_agent::types::PrepareRequestContext {
+            context: mehh_agent::types::AgentContext {
+                messages: Arc::new(vec![user.clone(), ast.clone(), big_tr.clone()]),
+                tools: None,
+            },
+            model: faux_model(),
+            thinking_level: None,
+        },
+        tokio_util::sync::CancellationToken::new(),
+    )
+    .await;
+    let big_tr_after_req1 = upd1
+        .and_then(|u| u.tail_replacement)
+        .unwrap_or_else(|| big_tr.clone());
+
+    // Model calls context_prune(action="prune", targets=[tc_big]), and MOIM.md updates on disk
+    // so Request 2 exercises BOTH update.context AND MOIM+meter tail composition together.
+    std::fs::write(&moim_path, "Goal W2").unwrap();
+    cp_tool
+        .execute(
+            "tc_cp",
+            serde_json::json!({
+                "action": "prune",
+                "targets": [{ "tool_call_id": "tc_big", "summary": "40 lines passed" }]
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+            tokio_util::sync::CancellationToken::new(),
+            None,
+        )
+        .await
+        .unwrap();
+
+    // Request 2 must return update.context (with tc_big pruned IN MEMORY while preserving its checklist)
+    // AND have new MOIM + [meter: ...] composed directly onto the tail message inside update.context.
+    let upd2 = hook(
+        mehh_agent::types::PrepareRequestContext {
+            context: mehh_agent::types::AgentContext {
+                messages: Arc::new(vec![user.clone(), ast.clone(), big_tr_after_req1, cp_tr.clone()]),
+                tools: None,
+            },
+            model: faux_model(),
+            thinking_level: None,
+        },
+        tokio_util::sync::CancellationToken::new(),
+    )
+    .await
+    .expect("prepare_request must emit AgentRequestUpdate when pending_in_memory applies");
+
+    let ctx_msgs = upd2
+        .context
+        .expect("update.context must be Some when context_prune mutates messages")
+        .messages;
+    let Message::ToolResult(pruned_tr) = &ctx_msgs[2] else {
+        panic!("expected pruned ToolResult at index 2");
+    };
+    let mehh_ai::ToolResultContentBlock::Text(pruned_txt) = &pruned_tr.content[0] else {
+        panic!("expected text");
+    };
+    assert!(pruned_txt.text.starts_with("[pruned by context_prune: 40 lines passed]"));
+
+    let Message::ToolResult(tail_tr) = ctx_msgs.last().unwrap() else {
+        panic!("expected tail ToolResult");
+    };
+    let mehh_ai::ToolResultContentBlock::Text(tail_txt) = &tail_tr.content[0] else {
+        panic!("expected text");
+    };
+    assert!(tail_txt.text.contains("[meter: turn "), "meter missing from update.context tail: {}", tail_txt.text);
+    assert!(tail_txt.text.contains("Goal W2"), "MOIM missing from update.context tail: {}", tail_txt.text);
+    assert!(tail_txt.text.contains("<working_checklist>"), "MOIM block missing from update.context tail: {}", tail_txt.text);
+
+    // Persisting the turn commits a ContextEdit for tc_big, records savings, and clears pending queues.
+    session
+        .finish_prompt_async(&[user, ast, big_tr, cp_tr])
+        .await
+        .unwrap();
+    let has_ce = session.session().entries().iter().any(|e| {
+        matches!(&e.kind, SessionEntryKind::ContextEdit { replacement: Some(r), .. }
+            if r.content.to_tool_result_content().iter().any(|b| match b {
+                mehh_ai::ToolResultContentBlock::Text(t) => t.text.contains("[pruned by context_prune: 40 lines passed]"),
+                _ => false,
+            }))
+    });
+    assert!(has_ce, "finish_prompt_async must persist batched ContextEdit for pruned tool result");
+    assert!(session.context_savings_snapshot().saved_bytes() > 0);
+    {
+        let guard = mehh_ai::lock_recover(&session.context_prune_state);
+        assert!(guard.pending_in_memory.is_empty());
+        assert!(guard.pending_to_persist.is_empty());
+    }
+
+    // Abort / Case A overflow cleanup clears pending queues before persistence.
+    cp_tool
+        .execute(
+            "tc_cp2",
+            serde_json::json!({
+                "action": "prune",
+                "targets": [{ "tool_call_id": "tc_big", "summary": "abort test" }]
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+            tokio_util::sync::CancellationToken::new(),
+            None,
+        )
+        .await
+        .unwrap();
+    session.clear_pending_context_prunes();
+    {
+        let guard = mehh_ai::lock_recover(&session.context_prune_state);
+        assert!(guard.pending_in_memory.is_empty());
+        assert!(guard.pending_to_persist.is_empty());
+    }
+
+    // Switching sessions clears ContextPruneState + ContextSavingsStats.
+    session.on_session_switched();
+    assert_eq!(session.context_savings_snapshot(), crate::ContextSavingsStats::default());
+    assert!(mehh_ai::lock_recover(&session.context_prune_state).live_tool_results.is_empty());
+}
+
+#[tokio::test]
+async fn w2_2b_adaptive_prune_threshold_75_auto_vs_68_guided() {
+    let dir = crate::TempTestDir::new("w2_2b_adaptive_pct");
+    let mut model = faux_model();
+    // Window 100k tokens -> reserve 16,384 => proactive compaction is at 83,616 (83.6%).
+    // At ~70,000 tokens (70%), Guided (68%) MUST trigger prune while Auto (75%) MUST NOT!
+    model.context_window = 100_000;
+
+    let build_sm = || {
+        let mut sm = SessionManager::in_memory(dir.path());
+        let _ = sm
+            .append_message(Message::User(UserMessage {
+                content: UserContent::Text("go".to_string()),
+                timestamp: now_ms(),
+            }))
+            .unwrap();
+        let _ = sm
+            .append_message(Message::Assistant(mehh_ai::faux_assistant_message("ok")))
+            .unwrap();
+        let mut call_ast = mehh_ai::faux_assistant_message("");
+        call_ast.content = vec![mehh_ai::AssistantContentBlock::ToolCall(mehh_ai::ToolCall {
+            id: "c_old".to_string(),
+            name: "bash".to_string(),
+            arguments: serde_json::json!({ "command": "echo" })
+                .as_object()
+                .unwrap()
+                .clone(),
+            arguments_error: None,
+            thought_signature: None,
+        })];
+        let _ = sm.append_message(Message::Assistant(call_ast)).unwrap();
+        let _ = sm
+            .append_message(Message::ToolResult(mehh_ai::ToolResultMessage {
+                tool_call_id: "c_old".to_string(),
+                tool_name: "bash".to_string(),
+                content: vec![mehh_ai::ToolResultContentBlock::Text(mehh_ai::TextContent {
+                    text: "z".repeat(16 * 1024),
+                    text_signature: None,
+                })],
+                details: None,
+                is_error: false,
+                timestamp: now_ms(),
+                duration_ms: None,
+                usage: None,
+            }))
+            .unwrap();
+        for idx in 0..4 {
+            let _ = sm
+                .append_message(Message::User(UserMessage {
+                    content: UserContent::Text(format!("p{idx}: {}", "w".repeat(66_000))),
+                    timestamp: now_ms(),
+                }))
+                .unwrap();
+        }
+        sm
+    };
+
+    let mut session_auto = AgentSession::new_with_trust(
+        dir.path().to_path_buf(),
+        model.clone(),
+        Arc::new(FauxProvider::new()),
+        build_sm(),
+        Settings {
+            harness_profile: Some(crate::settings::HarnessProfile::Auto),
+            ..Settings::default()
+        },
+        false,
+    );
+    assert!(
+        !session_auto.prune_oversized_old_tool_results_async().await.unwrap(),
+        "70% utilization must NOT trigger pruning under Auto (75%)"
+    );
+
+    let mut session_guided = AgentSession::new_with_trust(
+        dir.path().to_path_buf(),
+        model,
+        Arc::new(FauxProvider::new()),
+        build_sm(),
+        Settings {
+            harness_profile: Some(crate::settings::HarnessProfile::Guided),
+            ..Settings::default()
+        },
+        false,
+    );
+    assert!(
+        session_guided.prune_oversized_old_tool_results_async().await.unwrap(),
+        "70% utilization MUST trigger pruning under Guided (68%)"
+    );
+    assert!(session_guided.context_savings_snapshot().saved_bytes() > 0);
+}

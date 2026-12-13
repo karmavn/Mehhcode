@@ -15,13 +15,13 @@ pub use mehh_cli::{parse_cli_mode, should_run_interactive, suggest_closest, CliA
 
 mod bootstrap;
 
-/// `todo` and `subagent` are added by main.rs after tool selection, so they
+/// `todo`, `context_prune`, and `subagent` are added after tool selection, so they
 /// must never reach `select_coding_tools` (which only knows built-in tools).
 fn parse_tool_list(value: &str) -> Vec<String> {
     value
         .split(',')
         .map(|t| t.trim().to_string())
-        .filter(|t| !t.is_empty() && t != "todo" && t != "subagent")
+        .filter(|t| !t.is_empty() && t != "todo" && t != "context_prune" && t != "subagent")
         .collect()
 }
 

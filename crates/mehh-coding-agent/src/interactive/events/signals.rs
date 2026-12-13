@@ -93,6 +93,21 @@ pub(in crate::interactive) fn format_tool_args_summary(
         };
     }
 
+    if tool_name == "context_prune" {
+        let action = args
+            .get("action")
+            .and_then(|v| v.as_str())
+            .unwrap_or("inspect");
+        if action == "prune" {
+            let count = args
+                .get("targets")
+                .and_then(|v| v.as_array())
+                .map_or(0, Vec::len);
+            return format!("action=prune ({count} targets)");
+        }
+        return format!("action={action}");
+    }
+
     if tool_name == "call_deferred_tool" {
         let target = args
             .get("name")
@@ -802,6 +817,7 @@ pub(in crate::interactive) fn apply_agent_signal(
             true
         }
         AgentSignal::Failed(message) => {
+            session.clear_pending_context_prunes();
             if let Some(pending) = state.pending_approval.take() {
                 let _ = pending.reply_tx.send(false);
             }
@@ -826,6 +842,7 @@ pub(in crate::interactive) fn apply_agent_signal(
             if op_generation != state.active_fg_op_gen {
                 return false;
             }
+            session.clear_pending_context_prunes();
             if let Some(pending) = state.pending_approval.take() {
                 let _ = pending.reply_tx.send(false);
             }
@@ -856,6 +873,7 @@ pub(in crate::interactive) fn apply_agent_signal(
             state.status = None;
             *mehh_ai::lock_recover(&session.active_cancel_slot()) = None;
             state.push_item(TranscriptItem::System("Turn aborted.".to_string()));
+            session.clear_pending_context_prunes();
             true
         }
         AgentSignal::SystemMessage(msg) => {
@@ -986,6 +1004,7 @@ pub(in crate::interactive) async fn handle_agent_signal_async(
             if !state.overflow_retried && session.is_overflow_turn(&messages) {
                 state.overflow_retried = true;
                 if crate::can_retry_overflow_from_scratch(&messages) {
+                    session.clear_pending_context_prunes();
                     if let Some(prep) = session.prepare_overflow_compaction() {
                         state.is_busy = true;
                         state.status = Some("Context overflow — compacting history...".to_string());

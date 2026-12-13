@@ -7,6 +7,7 @@ pub mod auth;
 pub mod branch_summarization;
 pub mod clipboard;
 pub mod compaction;
+pub mod context_prune;
 pub mod file_args;
 pub mod file_complete;
 pub mod interactive;
@@ -44,6 +45,7 @@ pub use mehh_sandbox::{
 pub use branch_summarization::*;
 pub use clipboard::*;
 pub use compaction::*;
+pub use context_prune::*;
 pub use file_args::*;
 pub use file_complete::*;
 pub use interactive::*;
