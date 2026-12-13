@@ -46,6 +46,7 @@ pub struct ToolRuntimeOptions {
     pub path_policy: crate::core::context::PathPolicy,
     pub sandbox_config: SharedSandboxConfig,
     pub sandbox_explicit_network_off: Arc<std::sync::atomic::AtomicBool>,
+    pub proxy_pool: Arc<mehh_sandbox::ProxyPool>,
 }
 
 impl Default for ToolRuntimeOptions {
@@ -56,6 +57,7 @@ impl Default for ToolRuntimeOptions {
             path_policy: crate::core::context::PathPolicy::Unrestricted,
             sandbox_config: Arc::new(RwLock::new(mehh_sandbox::SandboxConfig::default())),
             sandbox_explicit_network_off: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            proxy_pool: Arc::new(mehh_sandbox::ProxyPool::new()),
         }
     }
 }
@@ -133,6 +135,7 @@ pub fn select_coding_tools_with_options(
         path_policy,
         sandbox_config,
         sandbox_explicit_network_off,
+        proxy_pool,
     } = options;
     for name in include.into_iter().flatten().chain(exclude.iter()) {
         if !ALL_TOOL_NAMES.contains(&name.as_str()) {
@@ -214,7 +217,8 @@ pub fn select_coding_tools_with_options(
         selected.push(Arc::new(
             BashTool::new(cwd.clone())
                 .with_path_policy(path_policy.clone())
-                .with_sandbox_config(sandbox_config.clone()),
+                .with_sandbox_config(sandbox_config.clone())
+                .with_proxy_pool(Arc::clone(&proxy_pool)),
         ));
     }
     if wants("grep") {
@@ -242,7 +246,8 @@ pub fn select_coding_tools_with_options(
         selected.push(Arc::new(
             PowerShellTool::new(cwd.clone())
                 .with_path_policy(path_policy.clone())
-                .with_sandbox_config(sandbox_config.clone()),
+                .with_sandbox_config(sandbox_config.clone())
+                .with_proxy_pool(Arc::clone(&proxy_pool)),
         ));
     }
     if wants("analyze") {
@@ -1107,6 +1112,7 @@ mod tests {
                 path_policy: crate::core::context::PathPolicy::Unrestricted,
                 sandbox_config: shared_sb.clone(),
                 sandbox_explicit_network_off: explicit_net_off.clone(),
+                proxy_pool: Arc::new(mehh_sandbox::ProxyPool::new()),
             },
         )
         .unwrap();
@@ -1123,6 +1129,7 @@ mod tests {
                 path_policy: crate::core::context::PathPolicy::Unrestricted,
                 sandbox_config: shared_sb.clone(),
                 sandbox_explicit_network_off: explicit_net_off.clone(),
+                proxy_pool: Arc::new(mehh_sandbox::ProxyPool::new()),
             },
         )
         .unwrap();

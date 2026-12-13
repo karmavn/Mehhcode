@@ -283,6 +283,8 @@ pub struct AgentSession {
     pub undo_store: Arc<mehh_tools::EditUndoStore>,
     /// Shared runtime sandbox policy/network configuration across tools, MCP, and subagents.
     pub sandbox_config: mehh_tools::SharedSandboxConfig,
+    /// Session-scoped allowlist proxy pool reused across shell executions.
+    proxy_pool: Arc<mehh_sandbox::ProxyPool>,
     /// Append-only JSONL security audit log for tool executions, blocks, violations, and redactions.
     pub audit_log: Arc<crate::audit::SecurityAuditLog>,
     /// Extra domain allowlist entries granted interactively during the current session (trusted only).
@@ -663,6 +665,7 @@ impl AgentSession {
             session.session_id().to_string(),
             initial_sb.audit_log,
         ));
+        let proxy_pool = Arc::new(mehh_sandbox::ProxyPool::new());
 
         let mut agent = Self {
             cwd,
@@ -714,6 +717,7 @@ impl AgentSession {
             subagent_reload_filter: None,
             undo_store,
             sandbox_config,
+            proxy_pool,
             audit_log,
             session_allowed_domains: Vec::new(),
             session_denied_domains: Vec::new(),
@@ -803,7 +807,13 @@ impl AgentSession {
             sandbox_config: self.sandbox_config.clone(),
             sandbox_explicit_network_off: self.sandbox_explicit_network_off.clone(),
             path_policy: self.path_policy(),
+            proxy_pool: self.proxy_pool.clone(),
         }
+    }
+
+    /// Returns the session-scoped sandbox allowlist proxy pool.
+    pub fn proxy_pool(&self) -> Arc<mehh_sandbox::ProxyPool> {
+        self.proxy_pool.clone()
     }
 
     /// Returns the shared flag indicating whether effective `NetworkMode::Off` is explicit.
@@ -2591,5 +2601,11 @@ impl AgentSession {
             self.clear_subagent_api_key_cache();
         }
         Ok(())
+    }
+}
+
+impl Drop for AgentSession {
+    fn drop(&mut self) {
+        self.proxy_pool.shutdown();
     }
 }

@@ -18,7 +18,7 @@ pub use bridge::run_linux_uds_bridge;
 pub use bridge::{register_sandbox_bridge_exe, resolved_bridge_exe, SANDBOX_BRIDGE_FLAG};
 pub use net_proxy::{
     default_public_ip_allowed, select_allowlist_proxy_transport_for_os, AllowlistProxyTransport,
-    IpValidator, ProxyPolicy, SandboxNetworkProxy,
+    IpValidator, PooledProxyLease, ProxyPolicy, ProxyPolicyKey, ProxyPool, SandboxNetworkProxy,
 };
 pub use policy::{
     check_host_network_policy, domain_is_allowed, domain_matches_pattern,

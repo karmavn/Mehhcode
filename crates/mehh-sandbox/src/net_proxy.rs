@@ -138,12 +138,18 @@ fn validate_and_normalize_proxy_policy(policy: &mut ProxyPolicy) -> Result<(), S
     Ok(())
 }
 
+#[derive(Debug, Default)]
+struct BlockedLog {
+    next_seq: u64,
+    entries: VecDeque<(u64, BlockedNetworkAttempt)>,
+}
+
 /// Host-side HTTP/HTTPS CONNECT allowlist & anti-SSRF proxy for sandboxed processes.
 pub struct SandboxNetworkProxy {
     bind_addr: Option<SocketAddr>,
     uds_path: Option<PathBuf>,
     owned_uds_dir: Option<PathBuf>,
-    blocked: Arc<Mutex<VecDeque<BlockedNetworkAttempt>>>,
+    blocked: Arc<Mutex<BlockedLog>>,
     shutdown_tx: watch::Sender<bool>,
     accept_task: Option<JoinHandle<()>>,
 }
@@ -165,7 +171,7 @@ fn spawn_accepted_conn<S>(
     task_cap: &Arc<Semaphore>,
     overload_cap: &Arc<Semaphore>,
     policy: &Arc<ProxyPolicy>,
-    blocked: &Arc<Mutex<VecDeque<BlockedNetworkAttempt>>>,
+    blocked: &Arc<Mutex<BlockedLog>>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -231,7 +237,7 @@ fn spawn_accepted_conn<S>(
 }
 
 /// Selected transport for an outbound allowlist proxy.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AllowlistProxyTransport {
     LinuxUdsBridge,
     LoopbackTcp,
@@ -291,7 +297,7 @@ impl SandboxNetworkProxy {
         let addr = listener.local_addr().map_err(|e| {
             SandboxError::proxy_failed(format!("failed to read sandbox proxy addr: {e}"))
         })?;
-        let blocked = Arc::new(Mutex::new(VecDeque::new()));
+        let blocked = Arc::new(Mutex::new(BlockedLog::default()));
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
         let max_conns = policy.max_concurrent_conns.max(1);
         let sem = Arc::new(Semaphore::new(max_conns));
@@ -516,7 +522,7 @@ impl SandboxNetworkProxy {
             SandboxError::proxy_failed(format!("failed to secure proxy UDS permissions: {e}"))
         })?;
 
-        let blocked = Arc::new(Mutex::new(VecDeque::new()));
+        let blocked = Arc::new(Mutex::new(BlockedLog::default()));
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
         let max_conns = policy.max_concurrent_conns.max(1);
         let sem = Arc::new(Semaphore::new(max_conns));
@@ -591,12 +597,38 @@ impl SandboxNetworkProxy {
         ]
     }
 
+    pub fn is_alive(&self) -> bool {
+        self.accept_task
+            .as_ref()
+            .is_some_and(|h| !h.is_finished())
+            && !*self.shutdown_tx.borrow()
+    }
+
+    pub fn blocked_cursor(&self) -> u64 {
+        self.blocked
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .next_seq
+    }
+
+    pub fn blocked_attempts_since(&self, cursor: u64) -> Vec<BlockedNetworkAttempt> {
+        self.blocked
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entries
+            .iter()
+            .filter(|(seq, _)| *seq > cursor)
+            .map(|(_, a)| a.clone())
+            .collect()
+    }
+
     pub fn blocked_attempts(&self) -> Vec<BlockedNetworkAttempt> {
         self.blocked
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .entries
             .iter()
-            .cloned()
+            .map(|(_, a)| a.clone())
             .collect()
     }
 
@@ -604,7 +636,9 @@ impl SandboxNetworkProxy {
         self.blocked
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .entries
             .drain(..)
+            .map(|(_, a)| a)
             .collect()
     }
 
@@ -639,21 +673,221 @@ fn now_epoch_ms() -> u64 {
 }
 
 fn record_blocked(
-    store: &Mutex<VecDeque<BlockedNetworkAttempt>>,
+    store: &Mutex<BlockedLog>,
     host: String,
     port: u16,
     reason: String,
 ) {
     let mut guard = store.lock().unwrap_or_else(|e| e.into_inner());
-    if guard.len() >= MAX_BLOCKED_RECORDED {
-        guard.pop_front();
+    guard.next_seq = guard.next_seq.saturating_add(1);
+    let seq = guard.next_seq;
+    if guard.entries.len() >= MAX_BLOCKED_RECORDED {
+        guard.entries.pop_front();
     }
-    guard.push_back(BlockedNetworkAttempt {
-        host,
-        port,
-        reason,
-        timestamp_ms: now_epoch_ms(),
-    });
+    guard.entries.push_back((
+        seq,
+        BlockedNetworkAttempt {
+            host,
+            port,
+            reason,
+            timestamp_ms: now_epoch_ms(),
+        },
+    ));
+}
+
+/// Canonical cache key covering transport, mode, domain lists, ports, private IP policy, and connection cap.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ProxyPolicyKey {
+    pub transport: AllowlistProxyTransport,
+    pub mode: NetworkMode,
+    pub allowed_domains: Vec<String>,
+    pub denied_domains: Vec<String>,
+    pub allowed_connect_ports: Vec<u16>,
+    pub allow_private_ips: bool,
+    pub max_concurrent_conns: usize,
+}
+
+impl ProxyPolicyKey {
+    pub fn from_config_and_policy(
+        cfg: &SandboxConfig,
+        policy: &ProxyPolicy,
+    ) -> Result<Self, SandboxError> {
+        let transport = {
+            #[cfg(target_os = "linux")]
+            {
+                let has_bwrap = crate::backend::bwrap::find_usable_bwrap().is_ok();
+                let has_bridge = crate::bridge::resolved_bridge_exe().is_some();
+                select_allowlist_proxy_transport_for_os(cfg, true, has_bwrap, has_bridge)
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = cfg;
+                AllowlistProxyTransport::LoopbackTcp
+            }
+        };
+        let mut allowed_domains =
+            validate_and_normalize_domain_list(&policy.allowed_domains, "allowed_domains")?;
+        allowed_domains.sort();
+        allowed_domains.dedup();
+        let mut denied_domains =
+            validate_and_normalize_domain_list(&policy.denied_domains, "denied_domains")?;
+        denied_domains.sort();
+        denied_domains.dedup();
+        let mut allowed_connect_ports = policy.allowed_connect_ports.clone();
+        allowed_connect_ports.sort_unstable();
+        allowed_connect_ports.dedup();
+        Ok(Self {
+            transport,
+            mode: policy.mode,
+            allowed_domains,
+            denied_domains,
+            allowed_connect_ports,
+            allow_private_ips: policy.allow_private_ips,
+            max_concurrent_conns: policy.max_concurrent_conns.max(1),
+        })
+    }
+}
+
+/// Session-scoped reusable proxy pool holding one warm allowlist proxy per matching policy.
+/// Parallel callers receive ephemeral proxies; stale proxies are shut down outside locks.
+#[derive(Default)]
+pub struct ProxyPool {
+    slot: Mutex<Option<(ProxyPolicyKey, SandboxNetworkProxy)>>,
+}
+
+impl std::fmt::Debug for ProxyPool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let parked = self
+            .slot
+            .lock()
+            .map(|g| g.is_some())
+            .unwrap_or(false);
+        f.debug_struct("ProxyPool")
+            .field("has_parked_proxy", &parked)
+            .finish()
+    }
+}
+
+impl ProxyPool {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub async fn acquire(
+        self: &Arc<Self>,
+        cfg: &SandboxConfig,
+        policy: ProxyPolicy,
+        unix_prefix: &str,
+    ) -> Result<PooledProxyLease, SandboxError> {
+        let key = ProxyPolicyKey::from_config_and_policy(cfg, &policy)?;
+        let stale_proxy = {
+            let mut slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+            match slot.take() {
+                Some((existing_key, existing_proxy))
+                    if existing_key == key && existing_proxy.is_alive() =>
+                {
+                    let cursor = existing_proxy.blocked_cursor();
+                    return Ok(PooledProxyLease {
+                        pool: Some(Arc::clone(self)),
+                        key: Some(key),
+                        proxy: Some(existing_proxy),
+                        cursor,
+                    });
+                }
+                Some((_, stale)) => Some(stale),
+                None => None,
+            }
+        };
+        if let Some(stale) = stale_proxy {
+            stale.shutdown();
+        }
+        let proxy = SandboxNetworkProxy::start_for_sandbox(cfg, policy, unix_prefix).await?;
+        let cursor = proxy.blocked_cursor();
+        Ok(PooledProxyLease {
+            pool: Some(Arc::clone(self)),
+            key: Some(key),
+            proxy: Some(proxy),
+            cursor,
+        })
+    }
+
+    pub fn shutdown(&self) {
+        let parked = {
+            self.slot
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+        };
+        if let Some((_, proxy)) = parked {
+            proxy.shutdown();
+        }
+    }
+}
+
+impl Drop for ProxyPool {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+/// RAII lease to a `SandboxNetworkProxy`, returning live proxies to the pool on drop and
+/// reading only newly blocked network attempts since acquisition via `cursor`.
+pub struct PooledProxyLease {
+    pool: Option<Arc<ProxyPool>>,
+    key: Option<ProxyPolicyKey>,
+    proxy: Option<SandboxNetworkProxy>,
+    cursor: u64,
+}
+
+impl PooledProxyLease {
+    pub fn ephemeral(proxy: SandboxNetworkProxy) -> Self {
+        let cursor = proxy.blocked_cursor();
+        Self {
+            pool: None,
+            key: None,
+            proxy: Some(proxy),
+            cursor,
+        }
+    }
+
+    pub fn proxy(&self) -> Option<&SandboxNetworkProxy> {
+        self.proxy.as_ref()
+    }
+
+    pub fn blocked_attempts(&self) -> Vec<BlockedNetworkAttempt> {
+        self.proxy
+            .as_ref()
+            .map(|p| p.blocked_attempts_since(self.cursor))
+            .unwrap_or_default()
+    }
+}
+
+impl Drop for PooledProxyLease {
+    fn drop(&mut self) {
+        let Some(proxy) = self.proxy.take() else {
+            return;
+        };
+        let (Some(pool), Some(key)) = (self.pool.take(), self.key.take()) else {
+            proxy.shutdown();
+            return;
+        };
+        if !proxy.is_alive() {
+            proxy.shutdown();
+            return;
+        }
+        let returned_stale = {
+            let mut slot = pool.slot.lock().unwrap_or_else(|e| e.into_inner());
+            if slot.is_none() {
+                *slot = Some((key, proxy));
+                None
+            } else {
+                Some(proxy)
+            }
+        };
+        if let Some(extra) = returned_stale {
+            extra.shutdown();
+        }
+    }
 }
 
 async fn write_http_error<S: AsyncWrite + Unpin>(
@@ -1324,7 +1558,7 @@ async fn read_header_lines<R: AsyncRead + Unpin>(
 async fn handle_proxy_conn<S>(
     stream: S,
     policy: &ProxyPolicy,
-    blocked: &Mutex<VecDeque<BlockedNetworkAttempt>>,
+    blocked: &Mutex<BlockedLog>,
 ) -> Result<(), ()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -1428,4 +1662,77 @@ where
 
     copy_bidirectional_with_idle_timeout(client, upstream, TUNNEL_IDLE_TIMEOUT).await;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn proxy_pool_reuses_live_proxy_spawns_ephemeral_on_contention_and_slices_cursor() {
+        let pool = Arc::new(ProxyPool::new());
+        let mut cfg = SandboxConfig::default();
+        cfg.network = NetworkMode::Allowlist;
+        let policy1 = ProxyPolicy {
+            mode: NetworkMode::Allowlist,
+            allowed_domains: vec!["example.com".to_string()],
+            ..Default::default()
+        };
+
+        // 1. First acquire creates proxy; blocked attempts recorded during lease 1 are sliced via cursor
+        let lease1 = pool.acquire(&cfg, policy1.clone(), "test-sb").await.unwrap();
+        let addr1 = lease1.proxy().unwrap().bind_addr().unwrap();
+        assert!(lease1.blocked_attempts().is_empty());
+        record_blocked(
+            &lease1.proxy().unwrap().blocked,
+            "blocked1.example".to_string(),
+            443,
+            "denied".to_string(),
+        );
+        assert_eq!(lease1.blocked_attempts().len(), 1);
+        drop(lease1);
+
+        // 2. Second sequential acquire with matching policy reuses exact same proxy address and sees clean cursor
+        let lease2 = pool.acquire(&cfg, policy1.clone(), "test-sb").await.unwrap();
+        let addr2 = lease2.proxy().unwrap().bind_addr().unwrap();
+        assert_eq!(addr1, addr2, "ProxyPool must reuse warm proxy for identical policy");
+        assert!(
+            lease2.blocked_attempts().is_empty(),
+            "cursor must hide previous lease's blocked attempts"
+        );
+
+        // Concurrent acquire while lease2 is held returns an ephemeral proxy on a distinct port
+        let lease_concurrent = pool.acquire(&cfg, policy1.clone(), "test-sb").await.unwrap();
+        let addr_concurrent = lease_concurrent.proxy().unwrap().bind_addr().unwrap();
+        assert_ne!(addr2, addr_concurrent);
+        drop(lease_concurrent);
+        drop(lease2);
+
+        // 3. Changing policy invalidates and starts a new proxy
+        let policy2 = ProxyPolicy {
+            mode: NetworkMode::Allowlist,
+            allowed_domains: vec!["other.example".to_string()],
+            ..Default::default()
+        };
+        let lease3 = pool.acquire(&cfg, policy2, "test-sb").await.unwrap();
+        let addr3 = lease3.proxy().unwrap().bind_addr().unwrap();
+        assert_ne!(addr2, addr3, "policy change must invalidate parked proxy");
+
+        // 4. Dead accept_task invalidates parked proxy on next acquire
+        let handle_aborted = {
+            let p = lease3.proxy().unwrap();
+            let _ = p.shutdown_tx.send(true);
+            p.blocked_cursor()
+        };
+        let _ = handle_aborted;
+        drop(lease3);
+        let policy2_again = ProxyPolicy {
+            mode: NetworkMode::Allowlist,
+            allowed_domains: vec!["other.example".to_string()],
+            ..Default::default()
+        };
+        let lease4 = pool.acquire(&cfg, policy2_again, "test-sb").await.unwrap();
+        assert!(lease4.proxy().unwrap().is_alive());
+        drop(lease4);
+    }
 }

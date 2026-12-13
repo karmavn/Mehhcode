@@ -83,7 +83,7 @@ impl FromStr for SandboxPolicy {
 }
 
 /// Outbound network mode enforced by the sandbox.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NetworkMode {
     /// Outbound network disabled for sandboxed children.
@@ -151,7 +151,7 @@ impl FromStr for NetworkMode {
 }
 
 /// Preferred sandbox execution backend.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SandboxBackendPreference {
     /// Select the strongest native backend available on the current OS.

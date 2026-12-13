@@ -663,6 +663,144 @@ pub(crate) enum ShellKind {
 struct CommandSpec {
     program: String,
     args: Vec<String>,
+    extra_env: Vec<(String, String)>,
+}
+
+fn resolve_powershell_exe() -> String {
+    static PS_EXE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    PS_EXE
+        .get_or_init(|| {
+            std::env::var("SystemRoot")
+                .ok()
+                .map(|r| format!(r"{r}\System32\WindowsPowerShell\v1.0\powershell.exe"))
+                .filter(|p| Path::new(p).is_file())
+                .unwrap_or_else(|| "powershell".to_string())
+        })
+        .clone()
+}
+
+#[cfg(windows)]
+fn try_build_windows_direct_exec_spec(command: &str, cwd: &Path) -> Option<CommandSpec> {
+    let path_var = std::env::var_os("PATH")?;
+    try_build_windows_direct_exec_spec_with_path(command, cwd, Some(path_var.as_os_str()))
+}
+
+#[cfg(windows)]
+fn try_build_windows_direct_exec_spec_with_path(
+    command: &str,
+    cwd: &Path,
+    path_var: Option<&std::ffi::OsStr>,
+) -> Option<CommandSpec> {
+    const DIRECT_EXEC_ALLOWLIST: &[&str] = &[
+        "git", "cargo", "rustc", "rustfmt", "rg", "fd", "python", "python3", "pytest", "node",
+        "go", "gh", "jq", "cmake", "ninja", "make",
+    ];
+
+    let trimmed = command.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.chars().any(|ch| {
+        (ch.is_control() && ch != '\t')
+            || matches!(
+                ch,
+                '\'' | '"'
+                    | '`'
+                    | '$'
+                    | '%'
+                    | '~'
+                    | '*'
+                    | '?'
+                    | '['
+                    | ']'
+                    | '='
+                    | '|'
+                    | '&'
+                    | ';'
+                    | '>'
+                    | '<'
+                    | '('
+                    | ')'
+                    | '\n'
+                    | '\r'
+                    | '\0'
+                    | '{'
+                    | '}'
+                    | '#'
+            )
+    }) {
+        return None;
+    }
+
+    let mut parts = trimmed.split_whitespace();
+    let prog_raw = parts.next()?;
+    if prog_raw.contains(['/', '\\', ':']) {
+        return None;
+    }
+    let lower = prog_raw.to_ascii_lowercase();
+    let base = match lower.split_once('.') {
+        Some((stem, "exe")) => stem,
+        Some(_) => return None,
+        None => lower.as_str(),
+    };
+    if !DIRECT_EXEC_ALLOWLIST.contains(&base) {
+        return None;
+    }
+
+    let args: Vec<String> = parts.map(str::to_string).collect();
+    let canon_cwd_norm = std::fs::canonicalize(cwd)
+        .ok()
+        .map(|p| crate::core::context::normalize_path_for_comparison(&p));
+    let target_exe = format!("{base}.exe");
+    let path_var = path_var?;
+
+    let mut resolved_program: Option<String> = None;
+    for dir in std::env::split_paths(path_var) {
+        if dir.as_os_str().is_empty() || !dir.is_absolute() {
+            continue;
+        }
+        if let (Some(ref cwd_norm), Ok(canon_dir)) = (&canon_cwd_norm, std::fs::canonicalize(&dir)) {
+            let dir_norm = crate::core::context::normalize_path_for_comparison(&canon_dir);
+            if dir_norm.starts_with(cwd_norm) {
+                continue;
+            }
+        }
+        let candidate = dir.join(&target_exe);
+        if std::fs::symlink_metadata(&candidate)
+            .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_file())
+            && candidate
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+        {
+            if let (Some(ref cwd_norm), Ok(canon_cand)) =
+                (&canon_cwd_norm, std::fs::canonicalize(&candidate))
+            {
+                let cand_norm = crate::core::context::normalize_path_for_comparison(&canon_cand);
+                if cand_norm.starts_with(cwd_norm) {
+                    continue;
+                }
+            }
+            resolved_program = Some(
+                crate::core::context::strip_verbatim_prefix_cow(&candidate.to_string_lossy())
+                    .into_owned(),
+            );
+            break;
+        }
+    }
+    let program = resolved_program?;
+
+    let extra_env = if matches!(base, "python" | "python3" | "pytest") {
+        vec![("PYTHONUTF8".to_string(), "1".to_string())]
+    } else {
+        Vec::new()
+    };
+
+    Some(CommandSpec {
+        program,
+        args,
+        extra_env,
+    })
 }
 
 fn build_command_spec(kind: ShellKind, command: &str) -> CommandSpec {
@@ -676,6 +814,7 @@ fn build_command_spec(kind: ShellKind, command: &str) -> CommandSpec {
             CommandSpec {
                 program,
                 args: vec!["-c".to_string(), command.to_string()],
+                extra_env: Vec::new(),
             }
         }
         ShellKind::WindowsPowerShell | ShellKind::WindowsPowerShellCompat => {
@@ -687,13 +826,8 @@ fn build_command_spec(kind: ShellKind, command: &str) -> CommandSpec {
             } else {
                 format!("{}{}", UTF8_OUTPUT_PREFIX, command)
             };
-            let program = std::env::var("SystemRoot")
-                .ok()
-                .map(|r| format!(r"{r}\System32\WindowsPowerShell\v1.0\powershell.exe"))
-                .filter(|p| Path::new(p).is_file())
-                .unwrap_or_else(|| "powershell".to_string());
             CommandSpec {
-                program,
+                program: resolve_powershell_exe(),
                 args: vec![
                     "-NoProfile".to_string(),
                     "-NonInteractive".to_string(),
@@ -702,6 +836,7 @@ fn build_command_spec(kind: ShellKind, command: &str) -> CommandSpec {
                     "-Command".to_string(),
                     full_command,
                 ],
+                extra_env: Vec::new(),
             }
         }
     }
@@ -752,11 +887,13 @@ pub(crate) fn shell_tool_parameters(command_desc: &str) -> serde_json::Value {
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn execute_shell_tool(
     kind: ShellKind,
     cwd: &Path,
     path_policy: &crate::core::context::PathPolicy,
     sandbox_config: &crate::SharedSandboxConfig,
+    proxy_pool: Option<&std::sync::Arc<mehh_sandbox::ProxyPool>>,
     params: &Map<String, Value>,
     cancel: CancellationToken,
     on_update: Option<AgentToolUpdateCallback>,
@@ -773,7 +910,7 @@ pub(crate) async fn execute_shell_tool(
     let timeout_ms = parse_timeout_ms(params);
     let sandbox_cfg = mehh_ai::read_recover(sandbox_config).clone();
 
-    let outcome = run_shell_with_config(
+    let outcome = run_shell_with_config_and_pool(
         kind,
         cwd,
         command,
@@ -781,6 +918,7 @@ pub(crate) async fn execute_shell_tool(
         cancel,
         on_update,
         Some(&sandbox_cfg),
+        proxy_pool,
     )
     .await?;
 
@@ -1001,15 +1139,13 @@ fn make_aborted_outcome(
     reason: String,
     sandbox_config: Option<&mehh_sandbox::SandboxConfig>,
     status: Option<mehh_sandbox::SandboxStatus>,
-    active_proxy: Option<mehh_sandbox::SandboxNetworkProxy>,
+    active_proxy: Option<mehh_sandbox::PooledProxyLease>,
 ) -> ShellOutcome {
     let blocked_network = active_proxy
         .as_ref()
-        .map(mehh_sandbox::SandboxNetworkProxy::take_blocked_attempts)
+        .map(mehh_sandbox::PooledProxyLease::blocked_attempts)
         .unwrap_or_default();
-    if let Some(proxy) = active_proxy {
-        proxy.shutdown();
-    }
+    drop(active_proxy);
     let sandbox = sandbox_config.map(|cfg| ShellSandboxOutcome {
         policy: cfg.policy,
         network: if cfg.policy == mehh_sandbox::SandboxPolicy::DangerFullAccess {
@@ -1034,7 +1170,8 @@ fn make_aborted_outcome(
 /// Shared subprocess engine: detached stdin, platform-correct process-tree
 /// termination, UTF-8-safe bounded capture, and a short grace period for
 /// background children that keep the output pipe open after the shell exits.
-pub(crate) async fn run_shell_with_config(
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_shell_with_config_and_pool(
     kind: ShellKind,
     cwd: &Path,
     command: &str,
@@ -1042,7 +1179,16 @@ pub(crate) async fn run_shell_with_config(
     cancel: CancellationToken,
     on_update: Option<AgentToolUpdateCallback>,
     sandbox_config: Option<&mehh_sandbox::SandboxConfig>,
+    proxy_pool: Option<&std::sync::Arc<mehh_sandbox::ProxyPool>>,
 ) -> Result<ShellOutcome, String> {
+    #[cfg(windows)]
+    let spec = if matches!(kind, ShellKind::WindowsPowerShellCompat) {
+        try_build_windows_direct_exec_spec(command, cwd)
+            .unwrap_or_else(|| build_command_spec(kind, command))
+    } else {
+        build_command_spec(kind, command)
+    };
+    #[cfg(not(windows))]
     let spec = build_command_spec(kind, command);
     run_command_spec_with_config(
         spec,
@@ -1051,6 +1197,7 @@ pub(crate) async fn run_shell_with_config(
         cancel,
         on_update,
         sandbox_config,
+        proxy_pool,
     )
     .await
 }
@@ -1068,8 +1215,9 @@ pub async fn run_program_sandboxed(
     let spec = CommandSpec {
         program: program.to_string(),
         args: args.to_vec(),
+        extra_env: Vec::new(),
     };
-    run_command_spec_with_config(spec, cwd, timeout_ms, cancel, None, sandbox_config).await
+    run_command_spec_with_config(spec, cwd, timeout_ms, cancel, None, sandbox_config, None).await
 }
 
 async fn run_command_spec_with_config(
@@ -1079,8 +1227,9 @@ async fn run_command_spec_with_config(
     cancel: CancellationToken,
     on_update: Option<AgentToolUpdateCallback>,
     sandbox_config: Option<&mehh_sandbox::SandboxConfig>,
+    proxy_pool: Option<&std::sync::Arc<mehh_sandbox::ProxyPool>>,
 ) -> Result<ShellOutcome, String> {
-    let mut active_proxy: Option<mehh_sandbox::SandboxNetworkProxy> = None;
+    let mut active_proxy: Option<mehh_sandbox::PooledProxyLease> = None;
     let deadline = tokio::time::sleep(Duration::from_millis(timeout_ms));
     tokio::pin!(deadline);
 
@@ -1099,8 +1248,7 @@ async fn run_command_spec_with_config(
                 max_concurrent_conns: 64,
                 ..Default::default()
             };
-            let proxy_fut = mehh_sandbox::SandboxNetworkProxy::start_for_sandbox(cfg, policy, "mehh-sb");
-            let proxy = tokio::select! {
+            let lease = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => {
                     return Ok(make_aborted_outcome(
@@ -1118,9 +1266,17 @@ async fn run_command_spec_with_config(
                         active_proxy,
                     ));
                 }
-                res = proxy_fut => res.map_err(|e| format!("Sandbox setup failed: {e}"))?,
+                res = async {
+                    if let Some(pool) = proxy_pool {
+                        pool.acquire(cfg, policy, "mehh-sb").await
+                    } else {
+                        mehh_sandbox::SandboxNetworkProxy::start_for_sandbox(cfg, policy, "mehh-sb")
+                            .await
+                            .map(mehh_sandbox::PooledProxyLease::ephemeral)
+                    }
+                } => res.map_err(|e| format!("Sandbox setup failed: {e}"))?,
             };
-            active_proxy = Some(proxy);
+            active_proxy = Some(lease);
         }
     }
 
@@ -1147,9 +1303,12 @@ async fn run_command_spec_with_config(
         Some(cfg) => {
             let cfg_owned = cfg.clone();
             let cwd_owned = cwd.to_path_buf();
-            let proxy_args = mehh_sandbox::ProxyPlanArgs::from_proxy(active_proxy.as_ref());
+            let proxy_args = mehh_sandbox::ProxyPlanArgs::from_proxy(
+                active_proxy.as_ref().and_then(|l| l.proxy()),
+            );
             let prog = spec.program;
             let spec_args = spec.args;
+            let spec_extra_env = spec.extra_env;
             let mut wrap_handle = tokio::task::spawn_blocking(move || {
                 let plan = mehh_sandbox::build_sandbox_plan(&cfg_owned, &cwd_owned, proxy_args);
                 mehh_sandbox::wrap(&plan, &prog, &spec_args)
@@ -1184,6 +1343,7 @@ async fn run_command_spec_with_config(
                 }
             };
             let cleanup_guard = invocation.take_cleanup_guard();
+            invocation.extra_env.extend(spec_extra_env);
             (
                 invocation.program,
                 invocation.args,
@@ -1193,7 +1353,14 @@ async fn run_command_spec_with_config(
                 Some(invocation.status),
             )
         }
-        None => (spec.program, spec.args, Vec::new(), cwd.to_path_buf(), None, None),
+        None => (
+            spec.program,
+            spec.args,
+            spec.extra_env,
+            cwd.to_path_buf(),
+            None,
+            None,
+        ),
     };
 
     let mut cmd = tokio::process::Command::new(&program);
@@ -1399,11 +1566,9 @@ async fn run_command_spec_with_config(
 
     let blocked_network = active_proxy
         .as_ref()
-        .map(mehh_sandbox::SandboxNetworkProxy::take_blocked_attempts)
+        .map(mehh_sandbox::PooledProxyLease::blocked_attempts)
         .unwrap_or_default();
-    if let Some(proxy) = active_proxy {
-        proxy.shutdown();
-    }
+    drop(active_proxy);
 
     let sandbox = match (sandbox_config, initial_status) {
         (Some(cfg), Some(status)) => Some(ShellSandboxOutcome {
@@ -1440,7 +1605,7 @@ async fn run_shell_windows_sandboxed(
     cancel: CancellationToken,
     on_update: Option<AgentToolUpdateCallback>,
     cfg: &mehh_sandbox::SandboxConfig,
-    active_proxy: Option<mehh_sandbox::SandboxNetworkProxy>,
+    active_proxy: Option<mehh_sandbox::PooledProxyLease>,
 ) -> Result<ShellOutcome, String> {
     use std::ffi::OsString;
     use std::io::Read;
@@ -1450,19 +1615,25 @@ async fn run_shell_windows_sandboxed(
     let redact_updates = cfg.redact_secrets;
     let cfg_owned = cfg.clone();
     let cwd_owned = cwd.to_path_buf();
-    let proxy_args = mehh_sandbox::ProxyPlanArgs::from_proxy(active_proxy.as_ref());
+    let proxy_args = mehh_sandbox::ProxyPlanArgs::from_proxy(
+        active_proxy.as_ref().and_then(|l| l.proxy()),
+    );
     let mut spawn_handle = tokio::task::spawn_blocking(move || {
         let plan = mehh_sandbox::build_sandbox_plan(&cfg_owned, &cwd_owned, proxy_args);
         let prepared = plan
             .prepare()
             .map_err(|e| format!("Sandbox setup failed: {e}"))?;
         let os_args: Vec<OsString> = spec.args.iter().map(OsString::from).collect();
+        let spawn_opts = mehh_sandbox::backend::windows::WindowsSpawnOptions {
+            explicit_env: spec.extra_env,
+            ..Default::default()
+        };
         mehh_sandbox::backend::windows::spawn_windows_sandboxed(
             std::ffi::OsStr::new(&spec.program),
             &os_args,
             &plan,
             &prepared,
-            &mehh_sandbox::backend::windows::WindowsSpawnOptions::default(),
+            &spawn_opts,
         )
         .map_err(|e| format!("Sandbox setup failed: {e}"))
     });
@@ -1679,11 +1850,9 @@ async fn run_shell_windows_sandboxed(
 
     let blocked_network = active_proxy
         .as_ref()
-        .map(mehh_sandbox::SandboxNetworkProxy::take_blocked_attempts)
+        .map(mehh_sandbox::PooledProxyLease::blocked_attempts)
         .unwrap_or_default();
-    if let Some(proxy) = active_proxy {
-        proxy.shutdown();
-    }
+    drop(active_proxy);
 
     Ok(ShellOutcome {
         text,
@@ -2063,5 +2232,71 @@ mod tests {
         let details = res.details.expect("contextSavings details expected");
         assert_eq!(details["contextSavings"]["rawBytes"], 50_000);
         assert_eq!(details["contextSavings"]["sentBytes"], 17);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_direct_exec_rejects_metachars_npm_cmd_and_cwd_hijack_sets_pythonutf8() {
+        let dir = crate::TempTestDir::new("win_direct_exec_guard");
+        let ws = dir.path().join("ws");
+        let safe_bin = dir.path().join("safe_bin");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&safe_bin).unwrap();
+
+        std::fs::write(ws.join("git.exe"), b"decoy").unwrap();
+        std::fs::write(safe_bin.join("git.exe"), b"real").unwrap();
+        std::fs::write(safe_bin.join("python.exe"), b"real").unwrap();
+        std::fs::write(safe_bin.join("pytest.exe"), b"real").unwrap();
+        std::fs::write(safe_bin.join("npm.cmd"), b"@echo off").unwrap();
+
+        let joined = std::env::join_paths([ws.as_path(), safe_bin.as_path()]).unwrap();
+        let path_os = Some(joined.as_os_str());
+
+        let git_spec =
+            try_build_windows_direct_exec_spec_with_path("git status -s", &ws, path_os)
+                .expect("git direct exec");
+        assert!(
+            git_spec.program.to_ascii_lowercase().contains("safe_bin"),
+            "must skip decoy in cwd and pick safe_bin: {}",
+            git_spec.program
+        );
+        assert_eq!(git_spec.args, vec!["status", "-s"]);
+        assert!(git_spec.extra_env.is_empty());
+
+        let py_spec = try_build_windows_direct_exec_spec_with_path("python -V", &ws, path_os)
+            .expect("python direct exec");
+        assert!(py_spec
+            .extra_env
+            .contains(&("PYTHONUTF8".to_string(), "1".to_string())));
+        let pytest_spec = try_build_windows_direct_exec_spec_with_path("pytest -q", &ws, path_os)
+            .expect("pytest direct exec");
+        assert!(pytest_spec
+            .extra_env
+            .contains(&("PYTHONUTF8".to_string(), "1".to_string())));
+
+        for blocked in [
+            "npm test",
+            "npm.cmd test",
+            "git.cmd status",
+            "foo.bat",
+            "./git status",
+            r"safe_bin\git.exe status",
+            "git status | cat",
+            "git status && dir",
+            "git status; dir",
+            "git log --format=%H",
+            "git commit -m \"hi\"",
+            "git commit -m 'hi'",
+            "python -c $x",
+            "git status > out.txt",
+            "rg foo src/*.rs",
+            "cargo test=1",
+            "git status\nwhoami",
+        ] {
+            assert!(
+                try_build_windows_direct_exec_spec_with_path(blocked, &ws, path_os).is_none(),
+                "must fall back to PowerShell for `{blocked}`"
+            );
+        }
     }
 }
