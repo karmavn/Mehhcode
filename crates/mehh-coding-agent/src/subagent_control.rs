@@ -47,11 +47,10 @@ impl SubagentControl {
     }
 
     /// Acquires one global concurrency permit.
-    pub async fn acquire(&self) -> tokio::sync::OwnedSemaphorePermit {
-        Arc::clone(&self.permits)
-            .acquire_owned()
-            .await
-            .expect("semaphore closed")
+    pub async fn acquire(
+        &self,
+    ) -> Result<tokio::sync::OwnedSemaphorePermit, tokio::sync::AcquireError> {
+        Arc::clone(&self.permits).acquire_owned().await
     }
 
     /// Registers a child and returns its handle (handle cancel kills the child).

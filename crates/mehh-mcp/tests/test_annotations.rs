@@ -1,3 +1,4 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use mehh_mcp::client::{McpClient, McpToolAnnotations, McpToolInfo};
 use mehh_mcp::jsonrpc::{JsonRpcMessage, JsonRpcResponse};
 use mehh_mcp::tool_adapter::McpAgentTool;

@@ -1,3 +1,4 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use mehh_agent::{AgentTool, AgentToolResult, AgentToolUpdateCallback}; // AgentTool: execute() is a trait method
 use mehh_ai::{
     faux_assistant_message, faux_model, faux_tool_call, faux_tool_call_message, AssistantMessage,

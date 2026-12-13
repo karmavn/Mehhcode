@@ -1,3 +1,4 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -498,7 +499,7 @@ fn blank_comments_and_literals(src: &str) -> Vec<u8> {
     out
 }
 
-fn parse_outer_attr_end(buf: &[u8], start: usize) -> Option<(usize, String)> {
+fn parse_attr_end_with_kind(buf: &[u8], start: usize) -> Option<(usize, bool, String)> {
     let n = buf.len();
     if start >= n || buf[start] != b'#' {
         return None;
@@ -506,6 +507,13 @@ fn parse_outer_attr_end(buf: &[u8], start: usize) -> Option<(usize, String)> {
     let mut i = start + 1;
     while i < n && buf[i].is_ascii_whitespace() {
         i += 1;
+    }
+    let is_inner = i < n && buf[i] == b'!';
+    if is_inner {
+        i += 1;
+        while i < n && buf[i].is_ascii_whitespace() {
+            i += 1;
+        }
     }
     if i >= n || buf[i] != b'[' {
         return None;
@@ -530,7 +538,123 @@ fn parse_outer_attr_end(buf: &[u8], start: usize) -> Option<(usize, String)> {
         .filter(|b| !b.is_ascii_whitespace())
         .map(|&b| b as char)
         .collect();
-    Some((i, compact))
+    Some((i, is_inner, compact))
+}
+
+fn parse_outer_attr_end(buf: &[u8], start: usize) -> Option<(usize, String)> {
+    let (end, is_inner, compact) = parse_attr_end_with_kind(buf, start)?;
+    (!is_inner).then_some((end, compact))
+}
+
+fn peek_annotated_item_keyword(buf: &[u8], cursor: usize) -> &str {
+    let n = buf.len();
+    let mut peek = skip_ws(buf, cursor);
+    loop {
+        peek = skip_ws(buf, peek);
+        if peek >= n || !is_ident_byte(buf[peek]) {
+            return "";
+        }
+        let (word, next) = read_word(buf, peek);
+        match word {
+            "pub" => {
+                peek = skip_ws(buf, next);
+                if peek < n && buf[peek] == b'(' {
+                    let mut p = 1usize;
+                    peek += 1;
+                    while peek < n && p > 0 {
+                        match buf[peek] {
+                            b'(' => p += 1,
+                            b')' => p -= 1,
+                            _ => {}
+                        }
+                        peek += 1;
+                    }
+                }
+            }
+            "default" | "async" | "unsafe" => {
+                let after = skip_ws(buf, next);
+                if after < n && buf[after] == b'{' {
+                    return "";
+                }
+                peek = after;
+            }
+            "extern" => {
+                let after = skip_ws(buf, next);
+                let (next_word, _) = read_word(buf, after);
+                if matches!(next_word, "fn" | "crate") || (after < n && buf[after] == b'{') {
+                    peek = after;
+                } else {
+                    return "extern";
+                }
+            }
+            "const" => {
+                let after = skip_ws(buf, next);
+                let (next_word, _) = read_word(buf, after);
+                if matches!(next_word, "fn" | "unsafe" | "extern") {
+                    peek = after;
+                } else {
+                    return "const";
+                }
+            }
+            other => return other,
+        }
+    }
+}
+
+fn has_nonempty_reason_in_raw_attr(raw_attr: &str) -> bool {
+    let bytes = raw_attr.as_bytes();
+    let n = bytes.len();
+    let mut i = 0usize;
+    while i < n {
+        let left_ok = i == 0 || !is_ident_byte(bytes[i - 1]);
+        if left_ok && raw_attr[i..].starts_with("reason") {
+            let after_kw = i + "reason".len();
+            if after_kw < n && !is_ident_byte(bytes[after_kw]) {
+                let mut pos = skip_ws(bytes, after_kw);
+                if pos < n && bytes[pos] == b'=' {
+                    pos = skip_ws(bytes, pos + 1);
+                    if pos < n && bytes[pos] == b'"' {
+                        let start = pos + 1;
+                        let mut end = start;
+                        while end < n {
+                            if bytes[end] == b'\\' {
+                                end = (end + 2).min(n);
+                            } else if bytes[end] == b'"' {
+                                let content = &raw_attr[start..end];
+                                if !content.trim().is_empty() {
+                                    return true;
+                                }
+                                break;
+                            } else {
+                                end += 1;
+                            }
+                        }
+                    } else if pos < n && bytes[pos] == b'r' {
+                        let mut hashes = 0usize;
+                        let mut p = pos + 1;
+                        while p < n && bytes[p] == b'#' {
+                            hashes += 1;
+                            p += 1;
+                        }
+                        if p < n && bytes[p] == b'"' {
+                            let start = p + 1;
+                            let closing: String = std::iter::once('"')
+                                .chain(std::iter::repeat_n('#', hashes))
+                                .collect();
+                            if let Some(rel_end) = raw_attr[start..].find(&closing) {
+                                let content = &raw_attr[start..start + rel_end];
+                                if !content.trim().is_empty() {
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    false
 }
 
 fn read_word(buf: &[u8], pos: usize) -> (&str, usize) {
@@ -1104,8 +1228,7 @@ fn find_lint_silencing_violations(rel_path: &str, raw_src: &str) -> Vec<String> 
         return Vec::new();
     }
     let prod_src = strip_non_code_and_cfg_test(raw_src);
-    let compact: String = prod_src.chars().filter(|c| !c.is_ascii_whitespace()).collect();
-    let bytes = compact.as_bytes();
+    let prod_bytes = prod_src.as_bytes();
     const FORBIDDEN_LINTS: &[&str] = &[
         "warnings",
         "clippy::all",
@@ -1119,60 +1242,92 @@ fn find_lint_silencing_violations(rel_path: &str, raw_src: &str) -> Vec<String> 
         "clippy::await_holding_lock",
     ];
     let mut violations = Vec::new();
-    for kind in ["allow(", "expect("] {
-        let mut search_from = 0usize;
-        while let Some(rel_idx) = compact[search_from..].find(kind) {
-            let start = search_from + rel_idx;
-            let before = start.checked_sub(1).and_then(|i| bytes.get(i).copied());
-            let args_start = start + kind.len();
-            if matches!(before, Some(b'[' | b',')) {
-                let mut depth = 1usize;
-                let mut pos = args_start;
-                while pos < bytes.len() && depth > 0 {
-                    match bytes[pos] {
-                        b'(' => depth += 1,
-                        b')' => depth -= 1,
-                        _ => {}
-                    }
-                    pos += 1;
+    let mut idx = 0usize;
+    while idx < prod_bytes.len() {
+        if prod_bytes[idx] == b'#' {
+            if let Some((attr_end, is_inner, compact_attr)) =
+                parse_attr_end_with_kind(prod_bytes, idx)
+            {
+                let mut cursor = attr_end;
+                while let Some((next_end, _)) = parse_outer_attr_end(prod_bytes, skip_ws(prod_bytes, cursor)) {
+                    cursor = next_end;
                 }
-                if depth == 0 && pos > args_start {
-                    let inner = &compact[args_start..pos - 1];
-                    let mut item_start = 0usize;
-                    let mut nested = 0usize;
-                    let inner_bytes = inner.as_bytes();
-                    for i in 0..=inner_bytes.len() {
-                        let at_sep = if i == inner_bytes.len() {
-                            true
-                        } else {
-                            match inner_bytes[i] {
-                                b'(' => {
-                                    nested += 1;
-                                    false
+                let target_kw = peek_annotated_item_keyword(prod_bytes, cursor);
+                let wrapped = format!("[{compact_attr}]");
+                let bytes = wrapped.as_bytes();
+                for kind in ["allow(", "expect("] {
+                    let mut search_from = 0usize;
+                    while let Some(rel_idx) = wrapped[search_from..].find(kind) {
+                        let start = search_from + rel_idx;
+                        let before = start.checked_sub(1).and_then(|i| bytes.get(i).copied());
+                        let args_start = start + kind.len();
+                        if matches!(before, Some(b'[' | b',')) {
+                            let mut depth = 1usize;
+                            let mut pos = args_start;
+                            while pos < bytes.len() && depth > 0 {
+                                match bytes[pos] {
+                                    b'(' => depth += 1,
+                                    b')' => depth -= 1,
+                                    _ => {}
                                 }
-                                b')' => {
-                                    nested = nested.saturating_sub(1);
-                                    false
+                                pos += 1;
+                            }
+                            if depth == 0 && pos > args_start {
+                                let inner = &wrapped[args_start..pos - 1];
+                                let mut item_start = 0usize;
+                                let mut nested = 0usize;
+                                let inner_bytes = inner.as_bytes();
+                                for i in 0..=inner_bytes.len() {
+                                    let at_sep = if i == inner_bytes.len() {
+                                        true
+                                    } else {
+                                        match inner_bytes[i] {
+                                            b'(' => {
+                                                nested += 1;
+                                                false
+                                            }
+                                            b')' => {
+                                                nested = nested.saturating_sub(1);
+                                                false
+                                            }
+                                            b',' if nested == 0 => true,
+                                            _ => false,
+                                        }
+                                    };
+                                    if at_sep {
+                                        let item = inner[item_start..i].trim();
+                                        let is_scoped_reasoned_expect = kind == "expect("
+                                            && item == "clippy::expect_used"
+                                            && !is_inner
+                                            && !matches!(
+                                                target_kw,
+                                                "mod" | "impl" | "trait" | "fn"
+                                            )
+                                            && has_nonempty_reason_in_raw_attr(
+                                                &raw_src[idx..attr_end],
+                                            );
+                                        if FORBIDDEN_LINTS.contains(&item)
+                                            || (item == "clippy::expect_used"
+                                                && !is_scoped_reasoned_expect)
+                                        {
+                                            let prefix = if is_inner { "#![" } else { "#[" };
+                                            violations.push(format!(
+                                                "{norm_path}: disallowed production lint suppression `{prefix}{kind}{item})]`"
+                                            ));
+                                        }
+                                        item_start = i + 1;
+                                    }
                                 }
-                                b',' if nested == 0 => true,
-                                _ => false,
                             }
-                        };
-                        if at_sep {
-                            let item = inner[item_start..i].trim();
-                            if FORBIDDEN_LINTS.contains(&item) {
-                                violations.push(format!(
-                                    "{norm_path}: disallowed production lint suppression `#[{}{})]`",
-                                    kind, item
-                                ));
-                            }
-                            item_start = i + 1;
                         }
+                        search_from = args_start;
                     }
                 }
+                idx = attr_end;
+                continue;
             }
-            search_from = args_start;
         }
+        idx += 1;
     }
     violations
 }
@@ -1390,20 +1545,6 @@ fn agents_md_has_no_stale_references_and_stays_compact() {
 }
 
 fn assert_workflow_enforces_guard(workflow_rel_path: &str, workflow_yml: &str, require_deny: bool) {
-    let required = [
-        "--workspace",
-        "--no-deps",
-        "--lib",
-        "--bins",
-        "clippy::unwrap_used",
-        "clippy::panic",
-    ];
-    for req in required {
-        assert!(
-            workflow_yml.contains(req),
-            "{workflow_rel_path} must enforce '{req}'"
-        );
-    }
     if require_deny {
         assert!(
             workflow_yml
@@ -1412,24 +1553,6 @@ fn assert_workflow_enforces_guard(workflow_rel_path: &str, workflow_yml: &str, r
             "{workflow_rel_path} must enforce active 'cargo-deny-action' step"
         );
     }
-    let guard_line = workflow_yml
-        .lines()
-        .find(|l| {
-            !l.trim_start().starts_with('#')
-                && l.contains("clippy::unwrap_used")
-                && l.contains("clippy::panic")
-        })
-        .unwrap_or_else(|| panic!("{workflow_rel_path}: workspace unwrap/panic guard line must exist"));
-    assert!(
-        guard_line.contains("run:")
-            && guard_line.contains("--workspace")
-            && guard_line.contains("--no-deps")
-            && guard_line.contains("--lib")
-            && guard_line.contains("--bins")
-            && guard_line.contains("-D clippy::unwrap_used")
-            && guard_line.contains("-D clippy::panic"),
-        "{workflow_rel_path} workspace unwrap/panic guard must be a single-line step denying unwrap_used/panic with --workspace --no-deps --lib --bins: {guard_line}"
-    );
     assert!(
         workflow_yml.contains("cargo test --locked --workspace"),
         "{workflow_rel_path} must run `cargo test --locked --workspace`"
@@ -1444,15 +1567,350 @@ fn assert_workflow_enforces_guard(workflow_rel_path: &str, workflow_yml: &str, r
     );
 }
 
+fn has_workspace_clippy_deny_lints(cargo_toml: &str, required: &[&str]) -> bool {
+    let mut section = String::new();
+    let mut found = BTreeSet::new();
+
+    for raw_line in cargo_toml.lines() {
+        let line = strip_toml_comment(raw_line).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            section = line.to_string();
+            continue;
+        }
+        if section == "[workspace.lints.clippy]" {
+            if let Some((lhs, rhs)) = line.split_once('=') {
+                if rhs.trim() == "\"deny\"" {
+                    found.insert(lhs.trim().to_string());
+                }
+            }
+        }
+    }
+
+    required.iter().all(|lint| found.contains(*lint))
+}
+
 #[test]
 fn ci_enforces_production_unwrap_and_panic_guard() {
     let root = workspace_root();
+    let root_cargo = fs::read_to_string(root.join("Cargo.toml"))
+        .expect("root Cargo.toml must exist");
+    assert!(
+        has_workspace_clippy_deny_lints(&root_cargo, &["unwrap_used", "expect_used", "panic"]),
+        "Cargo.toml [workspace.lints.clippy] must set unwrap_used, expect_used, and panic to \"deny\""
+    );
     let ci_yml = fs::read_to_string(root.join(".github").join("workflows").join("ci.yml"))
         .expect(".github/workflows/ci.yml must exist");
     assert_workflow_enforces_guard(".github/workflows/ci.yml", &ci_yml, true);
     let macos_yml = fs::read_to_string(root.join(".github").join("workflows").join("macos.yml"))
         .expect(".github/workflows/macos.yml must exist");
     assert_workflow_enforces_guard(".github/workflows/macos.yml", &macos_yml, false);
+}
+
+fn find_sse_driver_violations(rel_path: &str, raw_src: &str) -> Vec<String> {
+    let norm = rel_path.replace('\\', "/");
+    if !norm.starts_with("crates/mehh-ai/src/")
+        || matches!(
+            norm.as_str(),
+            "crates/mehh-ai/src/sse.rs" | "crates/mehh-ai/src/sse_driver.rs"
+        )
+    {
+        return Vec::new();
+    }
+    let prod = strip_non_code_and_cfg_test(raw_src);
+    if contains_token_bounded(&prod, "SseParser", false) {
+        vec![format!(
+            "{norm}: instantiate SSE streams via `crate::sse_driver::run_sse_http_stream` instead of direct `SseParser`"
+        )]
+    } else {
+        Vec::new()
+    }
+}
+
+#[test]
+fn production_sse_streams_use_shared_driver() {
+    let root = workspace_root();
+    let mut violations = Vec::new();
+    for (rel, abs) in collect_crate_production_rs_files(&root) {
+        let src = fs::read_to_string(&abs)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", abs.display()));
+        violations.extend(find_sse_driver_violations(&rel, &src));
+    }
+    assert!(
+        violations.is_empty(),
+        "Provider SSE stream loop duplication detected:\n{}",
+        violations.join("\n")
+    );
+}
+
+fn has_env_lock_acquisition(code: &str) -> bool {
+    let bytes = code.as_bytes();
+    let n = bytes.len();
+    let mut i = 0usize;
+    while i < n {
+        if is_ident_byte(bytes[i]) && (i == 0 || !is_ident_byte(bytes[i - 1])) {
+            let (word, next) = read_word(bytes, i);
+            if word.ends_with("_LOCK")
+                || word.ends_with("_MUTEX")
+                || matches!(word, "env_lock" | "isolate")
+            {
+                return true;
+            }
+            i = next;
+            continue;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn find_fn_item_spans(
+    code_buf: &[u8],
+) -> (Vec<(Option<String>, usize, usize, bool, bool)>, Vec<(usize, usize)>) {
+    let n = code_buf.len();
+    let mut drop_ranges: Vec<(usize, usize)> = Vec::new();
+    let mut i = 0usize;
+    while i < n {
+        if is_ident_byte(code_buf[i]) && (i == 0 || !is_ident_byte(code_buf[i - 1])) {
+            let (word, next) = read_word(code_buf, i);
+            if word == "impl" {
+                let end = find_annotated_node_end(code_buf, i);
+                let mut scan = next;
+                while scan < end && code_buf[scan] != b'{' {
+                    if is_ident_byte(code_buf[scan])
+                        && (scan == 0 || !is_ident_byte(code_buf[scan - 1]))
+                    {
+                        let (w, wn) = read_word(code_buf, scan);
+                        if w == "Drop" {
+                            drop_ranges.push((i, end));
+                            break;
+                        }
+                        scan = wn;
+                        continue;
+                    }
+                    scan += 1;
+                }
+            }
+            i = next;
+            continue;
+        }
+        i += 1;
+    }
+
+    let mut fns = Vec::new();
+    let mut seen_starts = BTreeSet::new();
+    let mut cursor = 0usize;
+    while cursor < n {
+        if code_buf[cursor] == b'#' {
+            if let Some((mut attr_end, compact)) = parse_outer_attr_end(code_buf, cursor) {
+                let mut is_test = compact == "test" || compact.ends_with("::test");
+                loop {
+                    let ws = skip_ws(code_buf, attr_end);
+                    if let Some((next_end, next_compact)) = parse_outer_attr_end(code_buf, ws) {
+                        if next_compact == "test" || next_compact.ends_with("::test") {
+                            is_test = true;
+                        }
+                        attr_end = next_end;
+                    } else {
+                        attr_end = ws;
+                        break;
+                    }
+                }
+                if peek_annotated_item_keyword(code_buf, attr_end) == "fn" {
+                    let fn_end = find_annotated_node_end(code_buf, attr_end);
+                    let mut p = attr_end;
+                    let mut fn_name = None;
+                    while p < fn_end {
+                        if is_ident_byte(code_buf[p])
+                            && (p == 0 || !is_ident_byte(code_buf[p - 1]))
+                        {
+                            let (w, wn) = read_word(code_buf, p);
+                            if w == "fn" {
+                                let ns = skip_ws(code_buf, wn);
+                                let (name, _) = read_word(code_buf, ns);
+                                if !name.is_empty() {
+                                    fn_name = Some(name.to_string());
+                                }
+                                seen_starts.insert(p);
+                                break;
+                            }
+                            p = wn;
+                            continue;
+                        }
+                        p += 1;
+                    }
+                    let in_drop = drop_ranges.iter().any(|&(s, e)| attr_end >= s && fn_end <= e);
+                    fns.push((fn_name, cursor, fn_end, is_test, in_drop));
+                }
+                cursor = attr_end;
+                continue;
+            }
+        }
+        if is_ident_byte(code_buf[cursor]) && (cursor == 0 || !is_ident_byte(code_buf[cursor - 1])) {
+            let (w, wn) = read_word(code_buf, cursor);
+            if w == "fn" && !seen_starts.contains(&cursor) {
+                let ns = skip_ws(code_buf, wn);
+                let (name, _) = read_word(code_buf, ns);
+                let fn_end = find_annotated_node_end(code_buf, cursor);
+                let in_drop = drop_ranges.iter().any(|&(s, e)| cursor >= s && fn_end <= e);
+                fns.push((
+                    (!name.is_empty()).then(|| name.to_string()),
+                    cursor,
+                    fn_end,
+                    false,
+                    in_drop,
+                ));
+                seen_starts.insert(cursor);
+            }
+            cursor = wn;
+            continue;
+        }
+        cursor += 1;
+    }
+    (fns, drop_ranges)
+}
+
+fn find_test_env_mutation_violations(rel_path: &str, raw_src: &str) -> Vec<String> {
+    let norm = rel_path.replace('\\', "/");
+    if norm == "crates/mehh-cli/tests/workspace_guardrails.rs" {
+        return Vec::new();
+    }
+    let code_buf = blank_comments_and_literals(raw_src);
+    let code = String::from_utf8_lossy(&code_buf);
+    if !contains_token_bounded(&code, "set_var", false)
+        && !contains_token_bounded(&code, "remove_var", false)
+    {
+        return Vec::new();
+    }
+
+    let (fn_spans, drop_ranges) = find_fn_item_spans(&code_buf);
+    let mut unguarded_helpers: Vec<String> = Vec::new();
+    for (name_opt, start, end, is_test, in_drop) in &fn_spans {
+        if *is_test || *in_drop {
+            continue;
+        }
+        let body = &code[*start..*end];
+        if contains_token_bounded(body, "set_var", false)
+            || contains_token_bounded(body, "remove_var", false)
+        {
+            let helper_self_guarded =
+                has_env_lock_acquisition(body) || contains_token_bounded(body, "MutexGuard", false);
+            if !helper_self_guarded {
+                if let Some(name) = name_opt {
+                    unguarded_helpers.push(name.clone());
+                }
+            }
+        }
+    }
+
+    let mut violations = Vec::new();
+    let mut checked_any_test = false;
+    for (name_opt, start, end, is_test, in_drop) in &fn_spans {
+        let fn_code = &code[*start..*end];
+        if *is_test {
+            let direct_mut = contains_token_bounded(fn_code, "set_var", false)
+                || contains_token_bounded(fn_code, "remove_var", false);
+            let calls_unguarded_helper = unguarded_helpers
+                .iter()
+                .any(|h| contains_token_bounded(fn_code, h, false));
+            if direct_mut || calls_unguarded_helper {
+                checked_any_test = true;
+                if !has_env_lock_acquisition(fn_code) {
+                    let label = name_opt.as_deref().unwrap_or("<test>");
+                    violations.push(format!(
+                        "{norm} ({label}): mutates process env without acquiring an env lock (`*_LOCK`/`*_MUTEX`)"
+                    ));
+                }
+            }
+        }
+        if !*in_drop
+            && norm.starts_with("crates/mehh-coding-agent/src/")
+            && norm != "crates/mehh-coding-agent/src/lib.rs"
+            && contains_token_bounded(fn_code, "set_var", false)
+        {
+            let fn_raw = &raw_src[*start..*end];
+            if contains_set_var_of_home_key(*start, fn_code, fn_raw, &drop_ranges) {
+                let label = name_opt.as_deref().unwrap_or("<fn>");
+                violations.push(format!(
+                    "{norm} ({label}): mutates `HOME`/`USERPROFILE` directly; use `crate::HomeGuard::enter` so `HOMEDRIVE`/`HOMEPATH` are also isolated"
+                ));
+            }
+        }
+    }
+
+    if !checked_any_test && !has_env_lock_acquisition(&code) {
+        violations.push(format!(
+            "{norm}: mutates process env without an env lock (`*_LOCK`/`*_MUTEX`)"
+        ));
+    }
+
+    violations
+}
+
+fn contains_set_var_of_home_key(
+    fn_offset: usize,
+    fn_code: &str,
+    fn_raw: &str,
+    drop_ranges: &[(usize, usize)],
+) -> bool {
+    let bytes = fn_code.as_bytes();
+    let mut search_from = 0usize;
+    while let Some(rel) = fn_code[search_from..].find("set_var") {
+        let start = search_from + rel;
+        let end = start + "set_var".len();
+        let abs_pos = fn_offset + start;
+        let inside_drop = drop_ranges.iter().any(|&(s, e)| abs_pos >= s && abs_pos < e);
+        let left_ok = start == 0 || !is_ident_byte(bytes[start - 1]);
+        let right_ok = end == bytes.len() || !is_ident_byte(bytes[end]);
+        if !inside_drop && left_ok && right_ok {
+            let paren = skip_ws(bytes, end);
+            if paren < bytes.len() && bytes[paren] == b'(' {
+                let mut depth = 1usize;
+                let mut p = paren + 1;
+                while p < bytes.len() && depth > 0 {
+                    match bytes[p] {
+                        b'(' => depth += 1,
+                        b')' => depth -= 1,
+                        b',' if depth == 1 => break,
+                        _ => {}
+                    }
+                    p += 1;
+                }
+                let first_arg_raw = fn_raw[paren + 1..p].trim();
+                if first_arg_raw == "\"HOME\"" || first_arg_raw == "\"USERPROFILE\"" {
+                    return true;
+                }
+            }
+        }
+        search_from = end;
+    }
+    false
+}
+
+#[test]
+fn test_env_mutations_use_guarded_helpers() {
+    let root = workspace_root();
+    let mut rs_files = Vec::new();
+    collect_files_with_extensions(&root.join("crates"), &["rs"], &mut rs_files);
+
+    let mut violations = Vec::new();
+    for abs in rs_files {
+        let rel = abs
+            .strip_prefix(&root)
+            .unwrap_or(&abs)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let src = fs::read_to_string(&abs)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", abs.display()));
+        violations.extend(find_test_env_mutation_violations(&rel, &src));
+    }
+    assert!(
+        violations.is_empty(),
+        "Unguarded test env mutations detected:\n{}",
+        violations.join("\n")
+    );
 }
 
 #[test]
@@ -2023,5 +2481,87 @@ path = "../mehh-cli"
     // 7. Multiline `run: |` cargo invocations with env prefixes must still be rejected.
     assert!(has_multiline_cargo_run_block(
         "      - run: |\n          RUSTFLAGS=-Dwarnings cargo test\n"
+    ));
+
+    // 8. Inner `#![expect(clippy::expect_used)]`, empty `reason = ""`, and fn-level `#[expect(clippy::expect_used)]` must fail.
+    assert_eq!(
+        find_lint_silencing_violations(
+            "crates/mehh-ai/src/x.rs",
+            "#![expect(clippy::expect_used, reason = \"global\")]\npub fn f() {}"
+        )
+        .len(),
+        1
+    );
+    assert_eq!(
+        find_lint_silencing_violations(
+            "crates/mehh-ai/src/x.rs",
+            "#[expect(clippy::expect_used, reason = \"\")]\nstatic RE: usize = 0;"
+        )
+        .len(),
+        1
+    );
+    assert_eq!(
+        find_lint_silencing_violations(
+            "crates/mehh-ai/src/x.rs",
+            "#[expect(clippy::expect_used, reason = \"whole fn\")]\npub fn f() {}"
+        )
+        .len(),
+        1
+    );
+    assert!(
+        find_lint_silencing_violations(
+            "crates/mehh-ai/src/x.rs",
+            "#[expect(clippy::expect_used, reason = \"compile-time constant regex\")]\nstatic RE: usize = 0;"
+        )
+        .is_empty()
+    );
+
+    // 9. Alternative SseParser constructors and multi-line calls must be flagged.
+    assert_eq!(
+        find_sse_driver_violations(
+            "crates/mehh-ai/src/custom.rs",
+            "pub fn s() { let _ = SseParser::default(); }"
+        )
+        .len(),
+        1
+    );
+    assert_eq!(
+        find_sse_driver_violations(
+            "crates/mehh-ai/src/custom.rs",
+            "pub fn s() { let _ = SseParser\n    ::with_max_buffer_bytes(1024); }"
+        )
+        .len(),
+        1
+    );
+
+    // 10. Per-test env lock bypass in a file that already defines `ENV_MUTEX`, plus imported `set_var`, must be flagged.
+    let multi_test_bypass = r#"
+static ENV_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+#[test]
+fn guarded() {
+    let _g = ENV_MUTEX.lock().unwrap();
+    std::env::set_var("FOO", "1");
+}
+#[test]
+fn unguarded_second_test() {
+    use std::env::set_var;
+    set_var("FOO", "2");
+}
+"#;
+    assert_eq!(
+        find_test_env_mutation_violations("crates/mehh-ai/src/foo.rs", multi_test_bypass).len(),
+        1
+    );
+
+    // 11. Commented-out Cargo.toml deny lints must fail `has_workspace_clippy_deny_lints`.
+    let commented_cargo = r#"
+[workspace.lints.clippy]
+# unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+"#;
+    assert!(!has_workspace_clippy_deny_lints(
+        commented_cargo,
+        &["unwrap_used", "expect_used", "panic"]
     ));
 }

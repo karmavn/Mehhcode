@@ -8,6 +8,7 @@
 //! - Bypassing `PermissionInspector::inspect_sync` in redirect URL checks
 //! - Auto-scaling structural wiring invariants driven by `.agents/wiring_manifest.json`
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};

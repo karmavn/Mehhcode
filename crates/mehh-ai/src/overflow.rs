@@ -6,6 +6,7 @@ use regex::RegexSet;
 
 use crate::types::{AssistantMessage, StopReason};
 
+#[expect(clippy::expect_used, reason = "compile-time constant regex")]
 static OVERFLOW_PATTERNS: LazyLock<RegexSet> = LazyLock::new(|| {
     RegexSet::new([
         r"(?i)prompt is too long",
@@ -32,6 +33,7 @@ static OVERFLOW_PATTERNS: LazyLock<RegexSet> = LazyLock::new(|| {
     .expect("overflow regex set must compile")
 });
 
+#[expect(clippy::expect_used, reason = "compile-time constant regex")]
 static RATE_LIMIT_SHORT_TOKENS: LazyLock<regex::Regex> = LazyLock::new(|| {
     regex::Regex::new(r"(?i)\b(?:tpm|tpd|rpm|rpd)\b").expect("rate-limit regex must compile")
 });

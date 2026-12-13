@@ -9913,12 +9913,7 @@ async fn regression_untrusted_sandbox_strict_and_locked_settings_fail_closed() {
     std::fs::create_dir_all(ws.join(".git")).unwrap();
     let settings_path = base.join("settings.json");
 
-    let old_home = std::env::var_os("HOME");
-    let old_up = std::env::var_os("USERPROFILE");
-    unsafe {
-        std::env::set_var("HOME", &home);
-        std::env::set_var("USERPROFILE", &home);
-    }
+    let _home_guard = crate::HomeGuard::enter(&home, &_env_lock);
 
     let mut settings = Settings::default();
     settings.sandbox.get_or_insert_with(Default::default).strict = Some(true);
@@ -9952,16 +9947,7 @@ async fn regression_untrusted_sandbox_strict_and_locked_settings_fail_closed() {
     events::cycle_active_setting_and_refresh("sandbox_policy", true, &mut session, &mut state).await;
     assert!(!settings_path.exists(), "locked setting cycle must not persist settings.json");
 
-    unsafe {
-        match old_home {
-            Some(v) => std::env::set_var("HOME", v),
-            None => std::env::remove_var("HOME"),
-        }
-        match old_up {
-            Some(v) => std::env::set_var("USERPROFILE", v),
-            None => std::env::remove_var("USERPROFILE"),
-        }
-    }
+    drop(_home_guard);
     let _ = std::fs::remove_dir_all(&base);
 }
 

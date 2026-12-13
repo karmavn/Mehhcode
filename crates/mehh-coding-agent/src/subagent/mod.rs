@@ -718,7 +718,12 @@ impl AgentTool for SubagentTool {
                                 .map_err(|msg| ChildRunFailure::new(ChildRunError::ManifestWrite(msg), Usage::default()))?;
                                 return Err(ChildRunFailure::new(err, Usage::default()));
                             }
-                            permit = task_control.acquire() => permit,
+                            permit = task_control.acquire() => permit.map_err(|_| {
+                                ChildRunFailure::new(
+                                    ChildRunError::Aborted,
+                                    Usage::default(),
+                                )
+                            })?,
                         };
                         let started = now_ms();
                         task_manifest_for_task.created_at_ms = started;
@@ -916,7 +921,7 @@ impl AgentTool for SubagentTool {
         let _permit = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Err("Subagent execution was aborted".to_string()),
-            permit = control.acquire() => permit,
+            permit = control.acquire() => permit.map_err(|_| "Subagent semaphore closed".to_string())?,
         };
         let handle = control.register(new_agent_id(), mode.to_string(), cancel.child_token());
         let _registration = RegistrationGuard {

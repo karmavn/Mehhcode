@@ -1,3 +1,4 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use std::ffi::OsString;
 use std::fs;
 use std::path::PathBuf;

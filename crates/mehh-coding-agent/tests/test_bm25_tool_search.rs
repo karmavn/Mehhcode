@@ -1,3 +1,4 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use mehh_coding_agent::tool_search::DeferredToolCatalog;
 
 #[test]

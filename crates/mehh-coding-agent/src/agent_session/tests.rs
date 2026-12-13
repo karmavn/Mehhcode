@@ -1298,30 +1298,8 @@ async fn compact_and_navigate_tree_respect_active_cancel() {
 #[tokio::test]
 async fn reload_preserves_session_rules_and_strict_active_mode() {
     let _env_lock = crate::ENV_MUTEX.lock().await;
-    struct EnvGuard {
-        userprofile: Option<std::ffi::OsString>,
-        home: Option<std::ffi::OsString>,
-    }
-    impl Drop for EnvGuard {
-        fn drop(&mut self) {
-            match &self.userprofile {
-                Some(v) => std::env::set_var("USERPROFILE", v),
-                None => std::env::remove_var("USERPROFILE"),
-            }
-            match &self.home {
-                Some(v) => std::env::set_var("HOME", v),
-                None => std::env::remove_var("HOME"),
-            }
-        }
-    }
-    let _guard = EnvGuard {
-        userprofile: std::env::var_os("USERPROFILE"),
-        home: std::env::var_os("HOME"),
-    };
-
     let dir = crate::TempTestDir::new("reload_session_rules_mode");
-    std::env::set_var("USERPROFILE", dir.path());
-    std::env::set_var("HOME", dir.path());
+    let _home_guard = crate::HomeGuard::enter(dir.path(), &_env_lock);
 
     let mehh_dir = dir.path().join(".mehh");
     std::fs::create_dir_all(&mehh_dir).unwrap();
@@ -2686,30 +2664,8 @@ fn set_tools_omitting_codemode_clears_handle_so_reload_does_not_resurrect_it() {
 #[tokio::test]
 async fn reload_preserves_inspection_manager_arc_and_codemode_kv_store() {
     let _env_lock = crate::ENV_MUTEX.lock().await;
-    struct EnvGuard {
-        userprofile: Option<std::ffi::OsString>,
-        home: Option<std::ffi::OsString>,
-    }
-    impl Drop for EnvGuard {
-        fn drop(&mut self) {
-            match &self.userprofile {
-                Some(v) => std::env::set_var("USERPROFILE", v),
-                None => std::env::remove_var("USERPROFILE"),
-            }
-            match &self.home {
-                Some(v) => std::env::set_var("HOME", v),
-                None => std::env::remove_var("HOME"),
-            }
-        }
-    }
-    let _guard = EnvGuard {
-        userprofile: std::env::var_os("USERPROFILE"),
-        home: std::env::var_os("HOME"),
-    };
-
     let dir = crate::TempTestDir::new("reload_preserves_handles");
-    std::env::set_var("USERPROFILE", dir.path());
-    std::env::set_var("HOME", dir.path());
+    let _home_guard = crate::HomeGuard::enter(dir.path(), &_env_lock);
 
     let mut session = AgentSession::new_with_trust(
         dir.path().to_path_buf(),

@@ -42,6 +42,14 @@ VERIFY_CMD_RE = re.compile(r"^cargo(?:\s+\+\S+)?\s+(test|check|clippy)\b")
 CARGO_TEST_RE = re.compile(r"^cargo(?:\s+\+\S+)?\s+test\b")
 VERBATIM_STRIP_RE = re.compile(r'strip_prefix\(\s*(?:r(#*)"\\\\\?\\"\1|"\\\\\\\\\?\\\\")\s*\)')
 EXIT_CODE_RE = re.compile(r"^Command exited with code (\d+)\.", re.MULTILINE)
+FASTSH_FAIL_RE = re.compile(
+    r"(?:^Encountered error in tool execution:|MCP tool call .* timed out|\[\d+(?:\.\d+)?(?:ms|s)\s*·[^\]]*(?:\bexit\s+[1-9]\d*|\b[1-9]\d*\s+failed)\b)",
+    re.MULTILINE,
+)
+FASTSH_OK_RE = re.compile(
+    r"(?:\[\d+(?:\.\d+)?(?:ms|s)\s*·\s*(?:built-in|external|\d+\s+jobs?(?:\s*·[^\]]*)?)\]|\bThe output was large and was saved to:\s*file:///([^\s\r\n]+))",
+    re.MULTILINE,
+)
 BG_TASK_ID_RE = re.compile(r"background task with task id:\s*([^\s\r\n]+)")
 SYS_TASK_FINISH_RE = re.compile(r'(?:^|\bcontent=)Task id "([^"]+)" finished with result:', re.MULTILINE)
 FD_REDIR_RE = re.compile(r"^\d*>&\d+$")
@@ -110,6 +118,47 @@ def decode_arg_str(val: object) -> str | None:
         except json.JSONDecodeError:
             pass
     return val
+
+
+def decode_arg_dict(val: object) -> dict | None:
+    if isinstance(val, dict):
+        return val
+    if not isinstance(val, str):
+        return None
+    s = val.strip()
+    if not s:
+        return None
+    try:
+        decoded = json.loads(s)
+        if isinstance(decoded, str):
+            decoded = json.loads(decoded)
+        return decoded if isinstance(decoded, dict) else None
+    except json.JSONDecodeError:
+        return None
+
+
+def parse_fastsh_exit_code(content: str) -> int:
+    if FASTSH_FAIL_RE.search(content):
+        return -1
+    m_ok = FASTSH_OK_RE.search(content)
+    if not m_ok:
+        return -1
+    saved_uri = m_ok.group(1)
+    if saved_uri:
+        local_raw = saved_uri.lstrip("/") if len(saved_uri) > 2 and saved_uri[2] == ":" else saved_uri
+        saved_path = pathlib.Path(local_raw)
+        if saved_path.is_file():
+            try:
+                size = saved_path.stat().st_size
+                with saved_path.open("rb") as fh:
+                    if size > 1024:
+                        fh.seek(size - 1024)
+                    tail = fh.read().decode("utf-8", errors="replace")
+                if FASTSH_FAIL_RE.search(tail):
+                    return -1
+            except OSError:
+                pass
+    return 0
 
 
 def normalize_rel_path(raw: str, repo_root: pathlib.Path) -> str | None:
@@ -1187,17 +1236,18 @@ def evaluate_stop(payload: dict, repo_root: pathlib.Path) -> dict[str, str]:
     touched_or_read: set[str] = set()
     direct_search_tokens: list[list[tuple[str, str]]] = []
     commands: list[dict] = []
-    pending_tool_slots: list[int | None] = []
+    pending_tool_slots: list[tuple[str, list[int]]] = []
     bg_task_map: dict[str, int] = {}
 
     for rec in turn_records:
         step_idx = int(rec.get("step_index") or 0)
         rec_type = rec.get("type")
         if rec_type == "GENERIC" and pending_tool_slots:
-            cmd_idx = pending_tool_slots.pop(0)
-            if cmd_idx is not None:
-                content = rec.get("content") or ""
-                if isinstance(content, str):
+            slot_kind, cmd_indices = pending_tool_slots.pop(0)
+            content = rec.get("content") or ""
+            if isinstance(content, str) and cmd_indices:
+                if slot_kind == "run_command":
+                    cmd_idx = cmd_indices[0]
                     header = content.split("\nCommand output:", 1)[0]
                     m_task = BG_TASK_ID_RE.search(header)
                     if m_task:
@@ -1209,6 +1259,10 @@ def evaluate_stop(payload: dict, repo_root: pathlib.Path) -> dict[str, str]:
                             commands[cmd_idx]["exit_code"] = int(m_exit.group(1))
                         else:
                             commands[cmd_idx]["exit_code"] = -1
+                elif slot_kind == "fastsh":
+                    ec = parse_fastsh_exit_code(content)
+                    for cmd_idx in cmd_indices:
+                        commands[cmd_idx]["exit_code"] = ec
             continue
 
         if rec_type == "SYSTEM_MESSAGE":
@@ -1233,7 +1287,8 @@ def evaluate_stop(payload: dict, repo_root: pathlib.Path) -> dict[str, str]:
         for tc in rec.get("tool_calls") or []:
             name = tc.get("name", "")
             args = tc.get("args") or {}
-            cmd_slot: int | None = None
+            slot_kind = "other"
+            cmd_slots: list[int] = []
             if name in EDIT_TOOL_NAMES:
                 raw_path = decode_arg_str(args.get("Path") or args.get("TargetFile"))
                 if raw_path:
@@ -1258,10 +1313,30 @@ def evaluate_stop(payload: dict, repo_root: pathlib.Path) -> dict[str, str]:
             elif name == "run_command":
                 cmd = decode_arg_str(args.get("CommandLine"))
                 if cmd:
-                    cmd_slot = len(commands)
+                    slot_kind = "run_command"
+                    cmd_slots.append(len(commands))
                     commands.append({"step": step_idx, "cmd": cmd, "exit_code": None})
+            elif name == "call_mcp_tool":
+                server = decode_arg_str(args.get("ServerName"))
+                tool_name = decode_arg_str(args.get("ToolName"))
+                mcp_args = decode_arg_dict(args.get("Arguments"))
+                if server == "fastsh" and mcp_args is not None:
+                    slot_kind = "fastsh"
+                    if tool_name == "run":
+                        cmd = decode_arg_str(mcp_args.get("cmd"))
+                        if cmd:
+                            cmd_slots.append(len(commands))
+                            commands.append({"step": step_idx, "cmd": cmd, "exit_code": None})
+                    elif tool_name == "run_batch":
+                        cmds = mcp_args.get("cmds")
+                        if isinstance(cmds, list):
+                            for raw_cmd in cmds:
+                                cmd = decode_arg_str(raw_cmd)
+                                if cmd:
+                                    cmd_slots.append(len(commands))
+                                    commands.append({"step": step_idx, "cmd": cmd, "exit_code": None})
             if rec_type == "PLANNER_RESPONSE":
-                pending_tool_slots.append(cmd_slot)
+                pending_tool_slots.append((slot_kind, cmd_slots))
 
     if not edited_prod_rs:
         return {}
@@ -2218,7 +2293,84 @@ def run_self_test() -> None:
         ])
         assert evaluate_stop({"terminationReason": "NO_TOOL_CALL", "transcriptPath": str(transcript)}, repo) == {}
 
-    print("stop_wiring_guard self-test passed (19/19 scenarios)")
+        # 20. `call_mcp_tool` fastsh (`run_batch` + `run`) with JSON-encoded string Arguments and fastsh output envelopes
+        write_turn([
+            {"step_index": 1, "type": "USER_INPUT", "source": "USER_EXPLICIT"},
+            {
+                "step_index": 2,
+                "type": "PLANNER_RESPONSE",
+                "tool_calls": [
+                    {"name": "edit_file", "args": {"Path": json.dumps(str(src_dir / "anthropic.rs"))}},
+                    {
+                        "name": "call_mcp_tool",
+                        "args": {
+                            "ServerName": json.dumps("fastsh"),
+                            "ToolName": json.dumps("run_batch"),
+                            "Arguments": json.dumps({"cmds": ["rg clean ./crates/mehh-ai/src", "echo done"], "cwd": str(repo)}),
+                        },
+                    },
+                ],
+            },
+            {"step_index": 3, "type": "GENERIC", "content": "ok"},
+            {"step_index": 4, "type": "GENERIC", "content": "[12ms · 2 jobs · 2 built-in]"},
+            {
+                "step_index": 5,
+                "type": "PLANNER_RESPONSE",
+                "tool_calls": [
+                    {
+                        "name": "call_mcp_tool",
+                        "args": {
+                            "ServerName": json.dumps("fastsh"),
+                            "ToolName": json.dumps("run"),
+                            "Arguments": json.dumps({"cmd": "cargo test -p mehh-cli", "cwd": str(repo)}),
+                        },
+                    },
+                ],
+            },
+            {"step_index": 6, "type": "GENERIC", "content": "[942ms · external]"},
+        ])
+        assert evaluate_stop({"terminationReason": "NO_TOOL_CALL", "transcriptPath": str(transcript)}, repo) == {}
+
+        # 21. `call_mcp_tool` fastsh failure footer (`exit 101` / `1 failed`) must still block Stop
+        write_turn([
+            {"step_index": 1, "type": "USER_INPUT", "source": "USER_EXPLICIT"},
+            {
+                "step_index": 2,
+                "type": "PLANNER_RESPONSE",
+                "tool_calls": [
+                    {"name": "edit_file", "args": {"Path": json.dumps(str(src_dir / "anthropic.rs"))}},
+                    {
+                        "name": "call_mcp_tool",
+                        "args": {
+                            "ServerName": json.dumps("fastsh"),
+                            "ToolName": json.dumps("run_batch"),
+                            "Arguments": json.dumps({"cmds": ["rg clean ./crates/mehh-ai/src"], "cwd": str(repo)}),
+                        },
+                    },
+                ],
+            },
+            {"step_index": 3, "type": "GENERIC", "content": "ok"},
+            {"step_index": 4, "type": "GENERIC", "content": "[4ms · 1 job · 1 built-in]"},
+            {
+                "step_index": 5,
+                "type": "PLANNER_RESPONSE",
+                "tool_calls": [
+                    {
+                        "name": "call_mcp_tool",
+                        "args": {
+                            "ServerName": json.dumps("fastsh"),
+                            "ToolName": json.dumps("run_batch"),
+                            "Arguments": json.dumps({"cmds": ["echo hi", "cargo test -p mehh-cli"], "cwd": str(repo)}),
+                        },
+                    },
+                ],
+            },
+            {"step_index": 6, "type": "GENERIC", "content": "[47ms · 2 jobs · 1 built-in · 1 failed]"},
+        ])
+        res_fastsh_fail = evaluate_stop({"terminationReason": "NO_TOOL_CALL", "transcriptPath": str(transcript)}, repo)
+        assert res_fastsh_fail.get("decision") == "continue"
+
+    print("stop_wiring_guard self-test passed (21/21 scenarios)")
 
 
 def main() -> int:

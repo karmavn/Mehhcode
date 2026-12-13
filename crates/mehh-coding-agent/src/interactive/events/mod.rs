@@ -2047,7 +2047,10 @@ async fn run_interactive_mode_inner(
                 let mut first_opt = Some(first_sig);
                 for idx in 0..64 {
                     let mut sig = if idx == 0 {
-                        first_opt.take().expect("first signal present")
+                        match first_opt.take() {
+                            Some(s) => s,
+                            None => break,
+                        }
                     } else {
                         match agent_rx.try_recv() {
                             Ok(s) => s,

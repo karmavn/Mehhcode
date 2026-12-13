@@ -69,6 +69,7 @@ pub enum RetryFailure {
     HttpStatus { status: StatusCode, body: String },
 }
 
+#[expect(clippy::expect_used, reason = "static HTTP client initialization")]
 static DEFAULT_HTTP_CLIENT: std::sync::LazyLock<reqwest::Client> =
     std::sync::LazyLock::new(|| {
         crate::http_safety::hardened_http_client_builder(
@@ -218,21 +219,25 @@ pub(crate) fn redact_error_body_with_limit(
     secrets: &[&str],
     max_chars: usize,
 ) -> String {
+    #[expect(clippy::expect_used, reason = "compile-time constant regex")]
     static JSON_SECRET: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(
             r#"(?i)("(?:(?:access|refresh|id|client|api|auth|session)[_-]?(?:token|secret|key)|token|device_code|secret|authorization|password)"\s*:\s*)"(?:[^"\\]|\\.)*(?:"|$)"#,
         )
         .expect("valid secret-key regex")
     });
+    #[expect(clippy::expect_used, reason = "compile-time constant regex")]
     static FORM_SECRET: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(
             r#"(?i)((?:^|[&?\s])(?:(?:access|refresh|id|client|api|auth|session)[_-]?(?:token|secret|key)|device_code|password)=)[^&\s"'<>]+"#,
         )
         .expect("valid form-secret regex")
     });
+    #[expect(clippy::expect_used, reason = "compile-time constant regex")]
     static BEARER_TOKEN: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r"(?i)bearer\s+[A-Za-z0-9._~+/=-]+").expect("valid bearer regex")
     });
+    #[expect(clippy::expect_used, reason = "compile-time constant regex")]
     static TOKEN_SHAPED: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(
             r"(?:\bsk-[A-Za-z0-9_-]{8,}|\bxai-[A-Za-z0-9_-]{8,}|\bgsk_[A-Za-z0-9_-]{12,}|\bfw_[A-Za-z0-9_-]{12,}|\bcsk-[A-Za-z0-9_-]{12,}|\bpplx-[A-Za-z0-9_-]{12,}|\bhf_[A-Za-z0-9_-]{12,}|AIza[0-9A-Za-z_-]{20,}|ya29\.[A-Za-z0-9._-]{10,}|gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|(?:AKIA|ASIA)[0-9A-Z]{16}|ABSK[A-Za-z0-9+/=_-]{16,}|bedrock-api-key-[A-Za-z0-9+/=_-]{12,}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})",
