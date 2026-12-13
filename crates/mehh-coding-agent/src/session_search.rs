@@ -755,6 +755,10 @@ impl AgentTool for SessionSearchTool {
         Some(true)
     }
 
+    fn is_speculatable(&self) -> bool {
+        true
+    }
+
     async fn execute(
         &self,
         _tool_call_id: &str,

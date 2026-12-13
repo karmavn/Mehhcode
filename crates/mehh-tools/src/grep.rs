@@ -339,6 +339,10 @@ impl AgentTool for GrepTool {
         Some(true)
     }
 
+    fn is_speculatable(&self) -> bool {
+        true
+    }
+
     async fn execute(
         &self,
         _tool_call_id: &str,

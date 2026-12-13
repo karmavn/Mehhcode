@@ -320,6 +320,7 @@ impl Agent {
             steering_mode: self.steering_mode,
             follow_up_mode: self.follow_up_mode,
             before_tool_call: self.before_tool_call.clone(),
+            can_speculate_tool_call: None,
             after_tool_call: None,
             prepare_request: self.prepare_request.clone(),
             prepare_next_turn: None,

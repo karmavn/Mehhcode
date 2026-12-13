@@ -74,6 +74,11 @@ pub trait AgentTool: Send + Sync {
     fn is_safe_for_auto_approve(&self, _args: &serde_json::Map<String, serde_json::Value>) -> Option<bool> {
         self.is_read_only()
     }
+    /// Returns true only for pure local read-only tools safe for speculative
+    /// execution at `ToolCallEnd` (excludes network and MCP tools).
+    fn is_speculatable(&self) -> bool {
+        false
+    }
     async fn execute(
         &self,
         tool_call_id: &str,
@@ -153,6 +158,22 @@ pub fn bind_inspected_target_args(
         );
     }
 }
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SpeculativeApproval {
+    pub approved_path: Option<PathBuf>,
+    pub approved_paths: Option<std::collections::HashMap<String, PathBuf>>,
+}
+
+pub type CanSpeculateHook = Arc<
+    dyn Fn(
+            &ToolCall,
+            &serde_json::Map<String, serde_json::Value>,
+            Option<bool>,
+        ) -> Option<SpeculativeApproval>
+        + Send
+        + Sync,
+>;
 
 #[derive(Debug, Clone, Default)]
 pub struct BeforeToolCallResult {

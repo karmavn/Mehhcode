@@ -548,6 +548,20 @@ impl AgentSession {
             })
         }));
 
+        let spec_mgr = self.inspection_manager.clone();
+        let spec_cwd = self.cwd.clone();
+        config.can_speculate_tool_call = Some(Arc::new(move |tc, args, is_read_only| {
+            let ctx = crate::tool_inspection::ToolInspectionContext {
+                tool_call_id: tc.id.clone(),
+                tool_name: tc.name.clone(),
+                args: args.clone(),
+                is_read_only,
+                cwd: spec_cwd.clone(),
+                origin: None,
+            };
+            spec_mgr.inspect_speculative(&ctx)
+        }));
+
         let lead_worker_outcomes = self.lead_worker.clone();
         let after_sb = self.sandbox_config.clone();
         let after_audit = self.audit_log.clone();
