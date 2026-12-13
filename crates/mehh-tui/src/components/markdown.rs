@@ -239,8 +239,8 @@ fn format_markdown_table_with_styles(
         for (c_idx, &col_w) in col_widths.iter().enumerate() {
             let cell = row.get(c_idx).map(String::as_str).unwrap_or("");
             let align = alignments.get(c_idx).copied().unwrap_or(Alignment::None);
-            let fitted = crate::ansi::truncate_to_width(cell, col_w, "…", false);
-            let fitted_w = visible_width(&fitted);
+            let (fitted, fitted_w) =
+                crate::ansi::truncate_to_width_with_width(cell, col_w, "…", false);
             let pad = col_w.saturating_sub(fitted_w);
             let (left_pad, right_pad) = match align {
                 Alignment::Right => (pad, 0),
@@ -275,34 +275,51 @@ fn format_markdown_table_with_styles(
 struct BlockquotePrefixCache<'a> {
     quote_color: &'a str,
     reset: &'a str,
-    depth: usize,
+    unit_len: usize,
+    max_depth: usize,
     prefix: String,
 }
 
 impl<'a> BlockquotePrefixCache<'a> {
     fn new(quote_color: &'a str, reset: &'a str) -> Self {
+        let unit_len = quote_color.len() + '│'.len_utf8() + reset.len() + 1;
         Self {
             quote_color,
             reset,
-            depth: 0,
+            unit_len,
+            max_depth: 0,
             prefix: String::new(),
         }
     }
 
-    fn get(&mut self, quote_depth: usize) -> &str {
-        if quote_depth != self.depth {
-            self.prefix.clear();
-            let unit_len = self.quote_color.len() + "│".len() + self.reset.len() + 1;
-            self.prefix.reserve(unit_len * quote_depth);
-            for _ in 0..quote_depth {
+    fn ensure_depth(&mut self, quote_depth: usize) {
+        if quote_depth > self.max_depth {
+            self.prefix
+                .reserve((quote_depth - self.max_depth) * self.unit_len);
+            for _ in self.max_depth..quote_depth {
                 self.prefix.push_str(self.quote_color);
                 self.prefix.push('│');
                 self.prefix.push_str(self.reset);
                 self.prefix.push(' ');
             }
-            self.depth = quote_depth;
+            self.max_depth = quote_depth;
         }
-        &self.prefix
+    }
+
+    fn slice(&self, quote_depth: usize) -> &str {
+        let end = quote_depth.min(self.max_depth) * self.unit_len;
+        &self.prefix[..end]
+    }
+
+    #[cfg(test)]
+    fn get(&mut self, quote_depth: usize) -> &str {
+        self.ensure_depth(quote_depth);
+        self.slice(quote_depth)
+    }
+
+    fn get_pair(&mut self, d1: usize, d2: usize) -> (&str, &str) {
+        self.ensure_depth(d1.max(d2));
+        (self.slice(d1), self.slice(d2))
     }
 }
 
@@ -344,16 +361,7 @@ fn push_blockquote_line_with_list(
     } else {
         wrap_text_with_ansi(&line, inner_width)
     };
-    let outer_quote_prefix = if outer_depth > 0 {
-        quote_cache.get(outer_depth).to_string()
-    } else {
-        String::new()
-    };
-    let inner_quote_prefix = if inner_depth == 0 {
-        ""
-    } else {
-        quote_cache.get(inner_depth)
-    };
+    let (outer_quote_prefix, inner_quote_prefix) = quote_cache.get_pair(outer_depth, inner_depth);
     let out_pre_fitted = width > eff_depth * 2 + list_w;
     let cont_pad = if list_w > 0 {
         " ".repeat(list_w)
@@ -393,16 +401,7 @@ fn push_blockquote_lines_with_list(
     let inner_depth = eff_depth.saturating_sub(outer_depth);
     let list_pfx = list_entry.map(|(s, _)| s);
     let list_w = list_pfx.as_deref().map_or(0, visible_width);
-    let outer_quote_prefix = if outer_depth > 0 {
-        quote_cache.get(outer_depth).to_string()
-    } else {
-        String::new()
-    };
-    let inner_quote_prefix = if inner_depth == 0 {
-        ""
-    } else {
-        quote_cache.get(inner_depth)
-    };
+    let (outer_quote_prefix, inner_quote_prefix) = quote_cache.get_pair(outer_depth, inner_depth);
     let pre_fitted = width > eff_depth * 2 + list_w;
     let cont_pad = if list_w > 0 {
         " ".repeat(list_w)
@@ -707,17 +706,16 @@ pub fn render_markdown(source: &str, theme: &Theme, width: usize) -> Vec<String>
                 } else {
                     let middle_w = effective_w - 2;
                     let inner_w = effective_w - 4;
-                    let lang_tag = if code_block_lang.trim().is_empty() {
-                        String::new()
+                    let (lang_tag, lang_w) = if code_block_lang.trim().is_empty() {
+                        (String::new(), 0)
                     } else {
-                        crate::ansi::truncate_to_width(
+                        crate::ansi::truncate_to_width_with_width(
                             &format!(" {} ", code_block_lang.trim()),
                             middle_w.saturating_sub(1),
                             "…",
                             false,
                         )
                     };
-                    let lang_w = visible_width(&lang_tag);
                     let right_dashes = middle_w.saturating_sub(1 + lang_w);
                     let mut top = String::with_capacity(border_color.len() + lang_tag.len() + right_dashes * 3 + 12);
                     top.push_str(border_color);
@@ -1657,5 +1655,22 @@ mod tests {
         let quoted_list_code = render_markdown("> - ```\n>   code\n>   ```", &Theme::dark(), 30);
         let qlc_plain: Vec<String> = quoted_list_code.iter().map(|l| strip_ansi(l)).collect();
         assert!(qlc_plain.iter().any(|l| l.starts_with("│ - ┌")), "{qlc_plain:?}");
+    }
+
+    #[test]
+    fn blockquote_prefix_cache_slices_nested_depths_identically() {
+        let qc = "\x1b[90m";
+        let rst = "\x1b[0m";
+        let unit = format!("{qc}\u{2502}{rst} ");
+        let mut cache = BlockquotePrefixCache::new(qc, rst);
+
+        for depth in [0usize, 1, 3, 2, 1] {
+            let expected = unit.repeat(depth);
+            assert_eq!(cache.get(depth), expected, "depth {depth}");
+        }
+
+        let (outer, inner) = cache.get_pair(2, 1);
+        assert_eq!(outer, unit.repeat(2));
+        assert_eq!(inner, unit);
     }
 }

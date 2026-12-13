@@ -527,41 +527,50 @@ pub fn fuzzy_filter<'a, T, S: AsRef<str>>(
         .collect()
 }
 
-fn damerau_levenshtein_ci(a: &str, b: &str) -> usize {
-    let a_chars: Vec<char> = a.to_ascii_lowercase().chars().collect();
-    let b_chars: Vec<char> = b.to_ascii_lowercase().chars().collect();
-    let n = a_chars.len();
-    let m = b_chars.len();
+fn damerau_levenshtein_slices<T: Copy + Eq>(a: &[T], b: &[T], norm: fn(T) -> T) -> usize {
+    let n = a.len();
+    let m = b.len();
     if n == 0 {
         return m;
     }
     if m == 0 {
         return n;
     }
-    let mut dp = vec![vec![0usize; m + 1]; n + 1];
-    for (i, row) in dp.iter_mut().enumerate() {
-        row[0] = i;
-    }
-    for (j, cell) in dp[0].iter_mut().enumerate() {
-        *cell = j;
-    }
+    let mut prev2 = vec![0usize; m + 1];
+    let mut prev1: Vec<usize> = (0..=m).collect();
+    let mut curr = vec![0usize; m + 1];
     for i in 1..=n {
+        curr[0] = i;
+        let ai = norm(a[i - 1]);
+        let a_prev = if i > 1 { Some(norm(a[i - 2])) } else { None };
         for j in 1..=m {
-            let cost = usize::from(a_chars[i - 1] != b_chars[j - 1]);
-            let mut best = (dp[i - 1][j] + 1)
-                .min(dp[i][j - 1] + 1)
-                .min(dp[i - 1][j - 1] + cost);
-            if i > 1
-                && j > 1
-                && a_chars[i - 1] == b_chars[j - 2]
-                && a_chars[i - 2] == b_chars[j - 1]
-            {
-                best = best.min(dp[i - 2][j - 2] + 1);
+            let bj = norm(b[j - 1]);
+            let cost = usize::from(ai != bj);
+            let mut best = (prev1[j] + 1)
+                .min(curr[j - 1] + 1)
+                .min(prev1[j - 1] + cost);
+            if let Some(ai2) = a_prev {
+                if j > 1 && ai == norm(b[j - 2]) && ai2 == bj {
+                    best = best.min(prev2[j - 2] + 1);
+                }
             }
-            dp[i][j] = best;
+            curr[j] = best;
         }
+        std::mem::swap(&mut prev2, &mut prev1);
+        std::mem::swap(&mut prev1, &mut curr);
     }
-    dp[n][m]
+    prev1[m]
+}
+
+fn damerau_levenshtein_ci(a: &str, b: &str) -> usize {
+    if a.is_ascii() && b.is_ascii() {
+        return damerau_levenshtein_slices(a.as_bytes(), b.as_bytes(), |byte| {
+            byte.to_ascii_lowercase()
+        });
+    }
+    let a_chars: Vec<char> = a.chars().map(|c| c.to_ascii_lowercase()).collect();
+    let b_chars: Vec<char> = b.chars().map(|c| c.to_ascii_lowercase()).collect();
+    damerau_levenshtein_slices(&a_chars, &b_chars, |ch| ch)
 }
 
 /// Suggest the closest candidate string within a conservative Damerau-Levenshtein budget (max 1-3).
@@ -773,5 +782,102 @@ mod tests {
         let mixed = fuzzy_filter_indexed(&short_items, "tệp", |s| *s);
         assert_eq!(mixed.len(), 1);
         assert!(fuzzy_match("ab", "ab_tệp").matches);
+    }
+
+    fn reference_damerau_levenshtein_full_matrix(a: &str, b: &str) -> usize {
+        let a_chars: Vec<char> = a.to_ascii_lowercase().chars().collect();
+        let b_chars: Vec<char> = b.to_ascii_lowercase().chars().collect();
+        let n = a_chars.len();
+        let m = b_chars.len();
+        if n == 0 {
+            return m;
+        }
+        if m == 0 {
+            return n;
+        }
+        let mut dp = vec![vec![0usize; m + 1]; n + 1];
+        for (i, row) in dp.iter_mut().enumerate() {
+            row[0] = i;
+        }
+        for (j, cell) in dp[0].iter_mut().enumerate() {
+            *cell = j;
+        }
+        for i in 1..=n {
+            for j in 1..=m {
+                let cost = usize::from(a_chars[i - 1] != b_chars[j - 1]);
+                let mut best = (dp[i - 1][j] + 1)
+                    .min(dp[i][j - 1] + 1)
+                    .min(dp[i - 1][j - 1] + cost);
+                if i > 1
+                    && j > 1
+                    && a_chars[i - 1] == b_chars[j - 2]
+                    && a_chars[i - 2] == b_chars[j - 1]
+                {
+                    best = best.min(dp[i - 2][j - 2] + 1);
+                }
+                dp[i][j] = best;
+            }
+        }
+        dp[n][m]
+    }
+
+    #[test]
+    fn damerau_levenshtein_ci_handles_ascii_transpositions_and_unicode() {
+        assert_eq!(damerau_levenshtein_ci("", ""), 0);
+        assert_eq!(damerau_levenshtein_ci("abc", ""), 3);
+        assert_eq!(damerau_levenshtein_ci("", "abcd"), 4);
+        assert_eq!(damerau_levenshtein_ci("Commit", "cOmMiT"), 0);
+        assert_eq!(damerau_levenshtein_ci("ab", "ba"), 1);
+        assert_eq!(damerau_levenshtein_ci("form", "from"), 1);
+        assert_eq!(damerau_levenshtein_ci("abc", "ac"), 1);
+        assert_eq!(damerau_levenshtein_ci("ac", "abc"), 1);
+        assert_eq!(damerau_levenshtein_ci("ti\u{1ebf}ng", "tieng"), 1);
+        assert_eq!(
+            damerau_levenshtein_ci("\u{65e5}\u{672c}", "\u{672c}\u{65e5}"),
+            1
+        );
+
+        let pairs = [
+            ("", ""),
+            ("abc", ""),
+            ("", "xyz"),
+            ("Help", "help"),
+            ("ab", "ba"),
+            ("abcdef", "abcfed"),
+            ("ca", "abc"),
+            ("ti\u{1ebf}ng", "tieng"),
+            ("Ti\u{1ebf}ng Vi\u{1ec7}t", "ti\u{1ebf}ng vi\u{1ec7}t"),
+            ("TI\u{1EBE}NG", "ti\u{1ebf}ng"),
+            ("\u{65e5}\u{672c}\u{8a9e}", "\u{65e5}\u{8a9e}\u{672c}"),
+            ("g\u{00f5}abc", "goab"),
+        ];
+        for (a, b) in pairs {
+            assert_eq!(
+                damerau_levenshtein_ci(a, b),
+                reference_damerau_levenshtein_full_matrix(a, b),
+                "mismatch for ({a:?}, {b:?})"
+            );
+            assert_eq!(
+                damerau_levenshtein_ci(b, a),
+                reference_damerau_levenshtein_full_matrix(b, a),
+                "mismatch for ({b:?}, {a:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn suggest_closest_picks_best_candidate_within_threshold() {
+        let cmds = ["help", "commit", "status", "checkout", "interactive"];
+        assert_eq!(suggest_closest("hlp", &cmds), Some("help"));
+        assert_eq!(suggest_closest("hlep", &cmds), Some("help"));
+        assert_eq!(suggest_closest("COMMTI", &cmds), Some("commit"));
+        assert_eq!(suggest_closest("sttaus", &cmds), Some("status"));
+        assert_eq!(suggest_closest("zzzzzzz", &cmds), None);
+        assert_eq!(suggest_closest("   ", &cmds), None);
+        assert_eq!(suggest_closest("help", &[]), None);
+        assert_eq!(
+            suggest_closest("tieng", &["ti\u{1ebf}ng", "khac"]),
+            Some("ti\u{1ebf}ng")
+        );
     }
 }

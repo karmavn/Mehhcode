@@ -751,33 +751,46 @@ impl Editor {
             return None;
         }
         let trimmed = query;
-        let matches: Vec<&str> = if trimmed.is_empty() {
-            self.history.iter().rev().map(String::as_str).collect()
-        } else {
-            let q_lower = trimmed.to_ascii_lowercase();
-            let q_unicode_lower = if trimmed.is_ascii() {
-                None
-            } else {
-                Some(trimmed.to_lowercase())
-            };
-            self.history
-                .iter()
-                .rev()
-                .filter(|entry| {
-                    if let Some(ref ql) = q_unicode_lower {
-                        entry.to_lowercase().contains(ql)
-                    } else {
-                        entry.to_ascii_lowercase().contains(&q_lower)
-                    }
-                })
-                .map(String::as_str)
-                .collect()
-        };
-        if matches.is_empty() {
-            None
-        } else {
-            Some(matches[match_offset % matches.len()])
+        if trimmed.is_empty() {
+            let idx = self.history.len() - 1 - (match_offset % self.history.len());
+            return Some(self.history[idx].as_str());
         }
+
+        let q_bytes = trimmed.as_bytes();
+        let q_unicode_lower = (!trimmed.is_ascii()).then(|| trimmed.to_lowercase());
+        let matches_entry = |entry: &str| -> bool {
+            match &q_unicode_lower {
+                Some(ql) => entry.to_lowercase().contains(ql),
+                None => entry
+                    .as_bytes()
+                    .windows(q_bytes.len())
+                    .any(|w| w.eq_ignore_ascii_case(q_bytes)),
+            }
+        };
+
+        let mut count = 0usize;
+        for entry in self.history.iter().rev() {
+            if matches_entry(entry) {
+                if count == match_offset {
+                    return Some(entry.as_str());
+                }
+                count += 1;
+            }
+        }
+        if count == 0 {
+            return None;
+        }
+        let target = match_offset % count;
+        let mut seen = 0usize;
+        for entry in self.history.iter().rev() {
+            if matches_entry(entry) {
+                if seen == target {
+                    return Some(entry.as_str());
+                }
+                seen += 1;
+            }
+        }
+        None
     }
 
     fn visual_wrap_params(&self) -> (usize, usize) {
@@ -1826,30 +1839,31 @@ fn next_grapheme_char_col(line: &str, cursor_col: usize) -> usize {
 }
 
 fn visual_wrap_chunks(line: &str, prefix_w: usize, total_width: usize) -> Vec<(usize, usize)> {
-    let total_chars = line.chars().count();
-    if total_width == 0 || line.is_empty() {
-        return vec![(0, total_chars)];
+    if line.is_empty() {
+        return vec![(0, 0)];
+    }
+    if total_width == 0 {
+        return vec![(0, line.chars().count())];
     }
 
     // Tokenize into alternating whitespace / non-whitespace spans matching `wrap_text_with_ansi`,
     // keeping chunks contiguous across char indices `[0..total_chars]`.
-    let mut tokens: Vec<(usize, usize, usize, bool)> = Vec::new();
-    let mut cur_char = 0usize;
-    let mut chars_iter = line.chars().peekable();
-    while let Some(&first) = chars_iter.peek() {
+    let mut tokens: Vec<(usize, usize, usize, usize, usize, bool)> = Vec::new();
+    let mut total_chars = 0usize;
+    let mut iter = line.char_indices().peekable();
+    while let Some(&(start_byte, first)) = iter.peek() {
         let is_space = first.is_whitespace();
-        let start_c = cur_char;
-        let mut s = String::new();
-        while let Some(&c) = chars_iter.peek() {
+        let start_c = total_chars;
+        while let Some(&(_, c)) = iter.peek() {
             if c.is_whitespace() != is_space {
                 break;
             }
-            s.push(c);
-            chars_iter.next();
-            cur_char += 1;
+            iter.next();
+            total_chars += 1;
         }
-        let vis_w = visible_width(&s);
-        tokens.push((start_c, cur_char, vis_w, is_space));
+        let end_byte = iter.peek().map_or(line.len(), |&(b, _)| b);
+        let vis_w = visible_width(&line[start_byte..end_byte]);
+        tokens.push((start_c, total_chars, start_byte, end_byte, vis_w, is_space));
     }
 
     let mut chunks = Vec::new();
@@ -1858,7 +1872,7 @@ fn visual_wrap_chunks(line: &str, prefix_w: usize, total_width: usize) -> Vec<(u
     let mut row_min_w = cur_w;
     let mut has_content = false;
 
-    for (tok_start, tok_end, tok_w, is_space) in tokens {
+    for (tok_start, tok_end, slice_start, slice_end, tok_w, is_space) in tokens {
         if tok_w > total_width {
             if has_content {
                 chunks.push((chunk_start, tok_start));
@@ -1875,8 +1889,6 @@ fn visual_wrap_chunks(line: &str, prefix_w: usize, total_width: usize) -> Vec<(u
                 continue;
             }
             // Long non-space word > total_width: wrap by grapheme cluster.
-            let slice_start = char_to_byte_idx(line, tok_start).0;
-            let slice_end = char_to_byte_idx(line, tok_end).0;
             let mut g_char = tok_start;
             for g in line[slice_start..slice_end].graphemes(true) {
                 let g_chars = g.chars().count();
@@ -2944,5 +2956,68 @@ mod tests {
             paste_ed.handle_editor_key_action("enter", &kb),
             EditorKeyAction::Submit(long_paste)
         );
+    }
+
+    #[test]
+    fn matching_history_entry_case_insensitive_offset_and_unicode() {
+        let mut ed = Editor::new();
+        assert_eq!(ed.matching_history_entry("", 0), None);
+        assert_eq!(ed.matching_history_entry("cargo", 0), None);
+
+        ed.set_history(vec![
+            "cargo test -p mehh-tui".to_string(),
+            "git diff main".to_string(),
+            "cargo clippy --no-deps".to_string(),
+            "g\u{00f5} ti\u{1ebf}ng vi\u{1ec7}t".to_string(),
+        ]);
+
+        // Empty query cycles newest-to-oldest modulo history len
+        assert_eq!(
+            ed.matching_history_entry("", 0),
+            Some("g\u{00f5} ti\u{1ebf}ng vi\u{1ec7}t")
+        );
+        assert_eq!(
+            ed.matching_history_entry("", 1),
+            Some("cargo clippy --no-deps")
+        );
+        assert_eq!(ed.matching_history_entry("", 3), Some("cargo test -p mehh-tui"));
+        assert_eq!(
+            ed.matching_history_entry("", 4),
+            Some("g\u{00f5} ti\u{1ebf}ng vi\u{1ec7}t")
+        );
+
+        // ASCII case-insensitive match with cyclic match_offset
+        assert_eq!(
+            ed.matching_history_entry("CARGO", 0),
+            Some("cargo clippy --no-deps")
+        );
+        assert_eq!(
+            ed.matching_history_entry("CARGO", 1),
+            Some("cargo test -p mehh-tui")
+        );
+        assert_eq!(
+            ed.matching_history_entry("CARGO", 2),
+            Some("cargo clippy --no-deps")
+        );
+        assert_eq!(
+            ed.matching_history_entry("CLIPPY", 0),
+            Some("cargo clippy --no-deps")
+        );
+        assert_eq!(ed.matching_history_entry("missing-cmd", 0), None);
+
+        // Non-ASCII Unicode case-insensitive match
+        assert_eq!(
+            ed.matching_history_entry("TI\u{1EBE}NG", 0),
+            Some("g\u{00f5} ti\u{1ebf}ng vi\u{1ec7}t")
+        );
+    }
+
+    #[test]
+    fn visual_wrap_chunks_handles_vietnamese_nfd_and_wide_cjk() {
+        let nfd = "tie\u{0302}\u{0301}ng vie\u{0323}\u{0302}t";
+        assert_eq!(visual_wrap_chunks(nfd, 2, 10), vec![(0, 8), (8, 14)]);
+
+        let mixed_long = "tie\u{0302}\u{0301}ng\u{65e5}\u{672c}\u{8a9e}";
+        assert_eq!(visual_wrap_chunks(mixed_long, 0, 8), vec![(0, 8), (8, 10)]);
     }
 }

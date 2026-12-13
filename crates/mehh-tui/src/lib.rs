@@ -9,7 +9,8 @@ pub mod wheel_scroll;
 
 pub use ansi::{
     ansi_code_len, sanitize_terminal_text, sanitize_terminal_text_cow, slice_by_column,
-    strip_ansi, truncate_to_width, visible_width, wrap_text_with_ansi, AnsiCodeTracker, SgrColor,
+    strip_ansi, truncate_to_width, truncate_to_width_known, truncate_to_width_with_width,
+    visible_width, wrap_text_with_ansi, AnsiCodeTracker, SgrColor,
 };
 pub use components::{
     find_paste_markers, find_word_backward, find_word_forward, is_punctuation_char,

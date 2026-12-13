@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::fmt::Write as _;
 
 use crate::ansi::{
-    ansi_code_len, process_ansi_in_str, slice_by_column_with_width, truncate_to_width,
+    ansi_code_len, process_ansi_in_str, slice_by_column_with_width, truncate_to_width_known,
     visible_width, AnsiCodeTracker,
 };
 use unicode_segmentation::UnicodeSegmentation;
@@ -362,8 +362,9 @@ impl TuiRenderer {
             {
                 continue;
             }
-            if visible_width(line) > width {
-                *line = truncate_to_width(line, width, "", false);
+            let line_w = visible_width(line);
+            if line_w > width {
+                *line = truncate_to_width_known(line, line_w, width, "", false);
                 if let Some((c_row, c_col)) = cursor_pos {
                     if c_row == row_idx {
                         let clamped_col = c_col.min(width);

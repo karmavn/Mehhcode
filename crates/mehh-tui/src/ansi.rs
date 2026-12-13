@@ -332,14 +332,42 @@ pub fn visible_width(s: &str) -> usize {
         return width;
     }
 
-    let clean: std::borrow::Cow<'_, str> = if b.contains(&0x1b) {
-        std::borrow::Cow::Owned(strip_ansi(s))
-    } else {
-        std::borrow::Cow::Borrowed(s)
-    };
+    if !b.contains(&0x1b) {
+        let mut width = 0;
+        for g in s.graphemes(true) {
+            width += grapheme_width(g);
+        }
+        return width;
+    }
+
     let mut width = 0;
-    for g in clean.graphemes(true) {
-        width += grapheme_width(g);
+    let mut i = 0;
+    let mut prev_non_empty = false;
+    while i < b.len() {
+        if b[i] == 0x1b {
+            let len = ansi_code_len(s, i);
+            if len > 0 {
+                i += len;
+                continue;
+            }
+        }
+        let chunk_end = next_ansi_pos(s, i);
+        let chunk = &s[i..chunk_end];
+        if !chunk.is_empty() {
+            if prev_non_empty && chunk.as_bytes()[0] >= 0x80 {
+                let clean = strip_ansi(s);
+                let mut total = 0;
+                for g in clean.graphemes(true) {
+                    total += grapheme_width(g);
+                }
+                return total;
+            }
+            for g in chunk.graphemes(true) {
+                width += grapheme_width(g);
+            }
+            prev_non_empty = true;
+        }
+        i = chunk_end;
     }
     width
 }
@@ -668,28 +696,30 @@ fn close_active_hyperlink(out: &mut String, hyperlink: &Option<(String, String, 
     }
 }
 
-/// Truncate text to fit within `max_width`, preserving active SGR styling,
-/// appending `ellipsis` + `\x1b[0m`, and optionally padding with spaces to `max_width`.
-pub fn truncate_to_width(s: &str, max_width: usize, ellipsis: &str, pad: bool) -> String {
+fn truncate_to_width_inner(
+    s: &str,
+    s_width: usize,
+    max_width: usize,
+    ellipsis: &str,
+    pad: bool,
+) -> (String, usize) {
     if max_width == 0 {
-        return String::new();
+        return (String::new(), 0);
     }
     if s.is_empty() {
         return if pad {
-            " ".repeat(max_width)
+            (" ".repeat(max_width), max_width)
         } else {
-            String::new()
+            (String::new(), 0)
         };
     }
-
-    let s_width = visible_width(s);
 
     if s_width <= max_width {
         if pad {
             let pad_len = max_width - s_width;
             let has_esc = s.as_bytes().contains(&0x1b);
             if pad_len == 0 && !has_esc {
-                return s.to_string();
+                return (s.to_string(), s_width);
             }
             let mut padded = String::with_capacity(s.len() + pad_len + 8);
             padded.push_str(s);
@@ -702,9 +732,9 @@ pub fn truncate_to_width(s: &str, max_width: usize, ellipsis: &str, pad: bool) -
                 }
             }
             padded.extend(std::iter::repeat_n(' ', pad_len));
-            return padded;
+            return (padded, max_width);
         }
-        return s.to_string();
+        return (s.to_string(), s_width);
     }
 
     let ell_width = visible_width(ellipsis);
@@ -756,7 +786,7 @@ pub fn truncate_to_width(s: &str, max_width: usize, ellipsis: &str, pad: bool) -
         };
         clipped.push_str(reset);
         clipped.extend(std::iter::repeat_n(' ', pad_len));
-        return clipped;
+        return (clipped, cur + pad_len);
     }
 
     let target_width = max_width - ell_width;
@@ -846,11 +876,55 @@ pub fn truncate_to_width(s: &str, max_width: usize, ellipsis: &str, pad: bool) -
     }
 
     let total_cur_width = kept_width + ell_width;
-    if pad && total_cur_width < max_width {
+    let out_width = if pad && total_cur_width < max_width {
         out.extend(std::iter::repeat_n(' ', max_width - total_cur_width));
-    }
+        max_width
+    } else {
+        total_cur_width
+    };
 
-    out
+    (out, out_width)
+}
+
+/// Truncate text to fit within `max_width`, preserving active SGR styling,
+/// appending `ellipsis` + `\x1b[0m`, optionally padding with spaces to `max_width`,
+/// and returning `(truncated_string, visible_width)`.
+pub fn truncate_to_width_with_width(
+    s: &str,
+    max_width: usize,
+    ellipsis: &str,
+    pad: bool,
+) -> (String, usize) {
+    if max_width == 0 {
+        return (String::new(), 0);
+    }
+    if s.is_empty() {
+        return if pad {
+            (" ".repeat(max_width), max_width)
+        } else {
+            (String::new(), 0)
+        };
+    }
+    let s_width = visible_width(s);
+    truncate_to_width_inner(s, s_width, max_width, ellipsis, pad)
+}
+
+/// Truncate text whose visible width `s_width == visible_width(s)` is already known,
+/// avoiding a redundant `visible_width` scan.
+pub fn truncate_to_width_known(
+    s: &str,
+    s_width: usize,
+    max_width: usize,
+    ellipsis: &str,
+    pad: bool,
+) -> String {
+    truncate_to_width_inner(s, s_width, max_width, ellipsis, pad).0
+}
+
+/// Truncate text to fit within `max_width`, preserving active SGR styling,
+/// appending `ellipsis` + `\x1b[0m`, and optionally padding with spaces to `max_width`.
+pub fn truncate_to_width(s: &str, max_width: usize, ellipsis: &str, pad: bool) -> String {
+    truncate_to_width_with_width(s, max_width, ellipsis, pad).0
 }
 
 /// Helper to test if a character is CJK for wrapping purposes.
@@ -2041,5 +2115,74 @@ mod tests {
             truncate_to_width("\x1b[41mhi", 2, "...", true),
             "\x1b[41mhi\x1b[0m"
         );
+    }
+
+    #[test]
+    fn truncate_to_width_with_width_matches_visible_width_for_ascii_cjk_and_ansi() {
+        let cases = [
+            ("", 0, "...", false),
+            ("", 5, "...", true),
+            ("hello world", 0, "...", false),
+            ("hello world", 8, "...", false),
+            ("hello world", 8, "...", true),
+            ("hi", 5, "...", true),
+            ("hi", 5, "...", false),
+            ("\u{65e5}\u{672c}\u{8a9e}\u{30c6}\u{30b9}\u{30c8}", 5, "\u{2026}", false),
+            ("\u{65e5}\u{672c}\u{8a9e}\u{30c6}\u{30b9}\u{30c8}", 5, "\u{2026}", true),
+            ("\x1b[31mhello world\x1b[0m", 8, "...", false),
+            ("\x1b[41mhi", 5, "...", true),
+            ("\x1b]8;;https://example.com\x07LinkText\x1b]8;;\x07", 5, "\u{2026}", false),
+            ("hello", 2, "\x1b[31m...\x1b[0m", false),
+            ("hello", 3, "\x1b[31m...\x1b[0m", true),
+            ("a\u{1F600}b", 3, "\u{2026}", false),
+            ("a\u{1F600}b", 4, "\u{2026}", true),
+        ];
+        for (s, max_w, ell, pad) in cases {
+            let (out, w) = truncate_to_width_with_width(s, max_w, ell, pad);
+            assert_eq!(
+                w,
+                visible_width(&out),
+                "width mismatch for ({s:?}, {max_w}, {ell:?}, {pad}) -> {out:?}"
+            );
+            assert_eq!(out, truncate_to_width(s, max_w, ell, pad));
+            assert_eq!(
+                truncate_to_width_known(s, visible_width(s), max_w, ell, pad),
+                out
+            );
+        }
+    }
+
+    #[test]
+    fn visible_width_fallback_handles_styled_emoji_zwj_and_combining_without_strip_drift() {
+        let mid_cluster_cases = [
+            ("\u{2764}\x1b[31m\u{FE0F}\x1b[0m", 2),
+            ("\u{1F468}\x1b[31m\u{200D}\u{1F4BB}\x1b[0m", 2),
+            ("\u{1F44D}\x1b[31m\u{1F3FD}\x1b[0m", 2),
+            ("e\x1b[31m\u{0301}\x1b[0m", 1),
+        ];
+        for (s, expected_w) in mid_cluster_cases {
+            assert_eq!(visible_width(s), expected_w, "mid-cluster width for {s:?}");
+            assert_eq!(
+                visible_width(s),
+                visible_width(&strip_ansi(s)),
+                "drift vs strip_ansi for {s:?}"
+            );
+        }
+
+        let styled_cases = [
+            "\x1b[31m\x1b]8;;https://example.com\x07\u{1F600}\x1b]8;;\x07\x1b[0m",
+            "\x1b[32m\x1b]8;;https://example.com\x07\u{1F468}\u{200D}\u{1F4BB}\x1b]8;;\x07\x1b[0m",
+            "\x1b[33me\u{0301}\x1b[0m",
+            "\x1b[31m\x1b]8;;https://example.com\x07\u{1F600} \u{1F468}\u{200D}\u{1F4BB} e\u{0301}\x1b]8;;\x07\x1b[0m",
+            "\x1b[31mhi\x1b[0m \x1b[32m\u{1F600}\x1b[0m",
+            "\u{1F600}\x1b[0m ok",
+        ];
+        for s in styled_cases {
+            assert_eq!(
+                visible_width(s),
+                visible_width(&strip_ansi(s)),
+                "drift vs strip_ansi for {s:?}"
+            );
+        }
     }
 }
