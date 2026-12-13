@@ -8,7 +8,7 @@ use tokio_util::sync::CancellationToken;
 
 use mehh_agent::{AgentTool, AgentToolResult, AgentToolUpdateCallback};
 
-fn tokenize_terms(text: &str) -> Vec<String> {
+pub(crate) fn tokenize_terms(text: &str) -> Vec<String> {
     let mut tokens = Vec::new();
     for chunk in text.split(|c: char| !c.is_alphanumeric()) {
         if chunk.is_empty() {
@@ -65,25 +65,128 @@ fn extract_schema_terms(val: &Value, out: &mut Vec<String>) {
     }
 }
 
-struct IndexedDoc {
-    tool: Arc<dyn AgentTool>,
-    name_lower: String,
-    tf_map: std::collections::HashMap<String, f64>,
-    doc_len: f64,
-}
+pub(crate) const BM25_K1: f64 = 1.2;
+pub(crate) const BM25_B: f64 = 0.75;
 
-struct DeferredIndex {
-    docs: Vec<IndexedDoc>,
+/// Shared Okapi BM25 scorer used by both deferred tool search and session/spill search.
+#[derive(Debug, Clone)]
+pub(crate) struct Bm25Index {
+    docs: Vec<(std::collections::HashMap<String, f64>, f64)>,
     avgdl: f64,
     df_map: std::collections::HashMap<String, f64>,
 }
 
-impl DeferredIndex {
-    fn build(deferred: &[Arc<dyn AgentTool>]) -> Self {
-        let num_docs = deferred.len() as f64;
-        let mut docs = Vec::with_capacity(deferred.len());
+impl Bm25Index {
+    pub(crate) fn from_weighted_docs(
+        docs: Vec<(std::collections::HashMap<String, f64>, f64)>,
+    ) -> Self {
+        let num_docs = docs.len() as f64;
         let mut df_map = std::collections::HashMap::new();
         let mut total_len = 0.0;
+
+        for (tf_map, doc_len) in &docs {
+            for term in tf_map.keys() {
+                *df_map.entry(term.clone()).or_insert(0.0) += 1.0;
+            }
+            total_len += *doc_len;
+        }
+
+        let avgdl = if num_docs > 0.0 && total_len > 0.0 {
+            total_len / num_docs
+        } else {
+            1.0
+        };
+
+        Self {
+            docs,
+            avgdl,
+            df_map,
+        }
+    }
+
+    pub(crate) fn from_texts<S: AsRef<str>>(texts: &[S]) -> Self {
+        let mut docs = Vec::with_capacity(texts.len());
+        for text in texts {
+            let mut tf_map = std::collections::HashMap::new();
+            let mut doc_len = 0.0;
+            for tok in tokenize_terms(text.as_ref()) {
+                *tf_map.entry(tok).or_insert(0.0) += 1.0;
+                doc_len += 1.0;
+            }
+            docs.push((tf_map, doc_len));
+        }
+        Self::from_weighted_docs(docs)
+    }
+
+    pub(crate) fn score_query_tokens(&self, query_tokens: &[String]) -> Vec<f64> {
+        if self.docs.is_empty() || query_tokens.is_empty() {
+            return vec![0.0; self.docs.len()];
+        }
+
+        let num_docs = self.docs.len() as f64;
+        let avgdl = self.avgdl.max(f64::EPSILON);
+        let idfs: Vec<(&String, f64)> = query_tokens
+            .iter()
+            .filter_map(|q_term| {
+                let df = self.df_map.get(q_term).copied().unwrap_or(0.0);
+                if df > 0.0 {
+                    let idf = ((num_docs - df + 0.5) / (df + 0.5) + 1.0).ln();
+                    Some((q_term, idf))
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        self.docs
+            .iter()
+            .map(|(tf_map, doc_len)| {
+                let mut score = 0.0f64;
+                for &(q_term, idf) in &idfs {
+                    if let Some(&tf) = tf_map.get(q_term) {
+                        let numerator = tf * (BM25_K1 + 1.0);
+                        let denominator =
+                            tf + BM25_K1 * (1.0 - BM25_B + BM25_B * (*doc_len / avgdl));
+                        score += idf * (numerator / denominator);
+                    }
+                }
+                score
+            })
+            .collect()
+    }
+
+    pub(crate) fn search(&self, query: &str, max_results: usize) -> Vec<(usize, f64)> {
+        let query_tokens = tokenize_terms(query);
+        let scores = self.score_query_tokens(&query_tokens);
+        let mut ranked: Vec<(usize, f64)> = scores
+            .into_iter()
+            .enumerate()
+            .filter(|(_, s)| *s > 0.001)
+            .collect();
+        ranked.sort_by(|a, b| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        ranked.truncate(max_results);
+        ranked
+    }
+}
+
+struct IndexedDoc {
+    tool: Arc<dyn AgentTool>,
+    name_lower: String,
+}
+
+struct DeferredIndex {
+    docs: Vec<IndexedDoc>,
+    bm25: Bm25Index,
+}
+
+impl DeferredIndex {
+    fn build(deferred: &[Arc<dyn AgentTool>]) -> Self {
+        let mut docs = Vec::with_capacity(deferred.len());
+        let mut weighted_docs = Vec::with_capacity(deferred.len());
 
         for tool in deferred {
             let mut tf_map = std::collections::HashMap::new();
@@ -106,29 +209,16 @@ impl DeferredIndex {
                 }
             }
 
-            for term in tf_map.keys() {
-                *df_map.entry(term.clone()).or_insert(0.0) += 1.0;
-            }
-
-            total_len += doc_len;
+            weighted_docs.push((tf_map, doc_len));
             docs.push(IndexedDoc {
                 tool: Arc::clone(tool),
                 name_lower: tool.name().to_ascii_lowercase(),
-                tf_map,
-                doc_len,
             });
         }
 
-        let avgdl = if num_docs > 0.0 {
-            total_len / num_docs
-        } else {
-            1.0
-        };
-
         Self {
             docs,
-            avgdl,
-            df_map,
+            bm25: Bm25Index::from_weighted_docs(weighted_docs),
         }
     }
 }
@@ -258,37 +348,10 @@ impl DeferredToolCatalog {
                 .collect();
         }
 
-        let num_docs = index_guard.docs.len() as f64;
-        const K1: f64 = 1.2;
-        const B: f64 = 0.75;
-        let avgdl = index_guard.avgdl;
-
-        let idfs: Vec<(&String, f64)> = query_tokens
-            .iter()
-            .filter_map(|q_term| {
-                let df = index_guard.df_map.get(q_term).copied().unwrap_or(0.0);
-                if df > 0.0 {
-                    let idf = ((num_docs - df + 0.5) / (df + 0.5) + 1.0).ln();
-                    Some((q_term, idf))
-                } else {
-                    None
-                }
-            })
-            .collect();
-
+        let bm25_scores = index_guard.bm25.score_query_tokens(&query_tokens);
         let mut scored: Vec<(f64, &Arc<dyn AgentTool>)> = Vec::with_capacity(index_guard.docs.len());
 
-        for doc in &index_guard.docs {
-            let mut score = 0.0f64;
-
-            for &(q_term, idf) in &idfs {
-                if let Some(&tf) = doc.tf_map.get(q_term) {
-                    let numerator = tf * (K1 + 1.0);
-                    let denominator = tf + K1 * (1.0 - B + B * (doc.doc_len / avgdl));
-                    score += idf * (numerator / denominator);
-                }
-            }
-
+        for (doc, mut score) in index_guard.docs.iter().zip(bm25_scores) {
             if doc.name_lower == query_norm {
                 score += 50.0;
             } else if doc.name_lower.contains(&query_norm) {

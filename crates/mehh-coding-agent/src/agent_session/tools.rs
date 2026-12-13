@@ -48,7 +48,12 @@ impl AgentSession {
         for tool in &self.tools {
             if !matches!(
                 tool.name(),
-                "codemode" | "tool_search" | "call_deferred_tool" | "context_prune"
+                "codemode"
+                    | "tool_search"
+                    | "call_deferred_tool"
+                    | "context_prune"
+                    | "session_search"
+                    | "memory_skill"
             ) {
                 backing.push(Arc::clone(tool));
             }
@@ -305,7 +310,13 @@ impl AgentSession {
             .filter(|t| {
                 !matches!(
                     t.name(),
-                    "subagent" | "codemode" | "tool_search" | "call_deferred_tool" | "context_prune"
+                    "subagent"
+                        | "codemode"
+                        | "tool_search"
+                        | "call_deferred_tool"
+                        | "context_prune"
+                        | "session_search"
+                        | "memory_skill"
                 )
             })
             .collect();

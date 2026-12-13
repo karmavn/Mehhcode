@@ -13,7 +13,7 @@ pub(crate) use compaction::provider_allows_missing_api_key;
 use anyhow::Result;
 use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use tokio_util::sync::CancellationToken;
 
@@ -265,6 +265,7 @@ pub struct AgentSession {
     pub context_prune_state: Arc<Mutex<crate::context_prune::ContextPruneState>>,
     pub(super) context_savings: Arc<Mutex<ContextSavingsStats>>,
     pub(super) moim_file_cache: Arc<Mutex<crate::todo::MoimFileCache>>,
+    pub skills_dirty: Arc<AtomicBool>,
     pub lead_worker: Arc<Mutex<crate::lead_worker::LeadWorkerManager>>,
     auxiliary_target: Option<AuxiliaryTarget>,
     pub subagent_control: Arc<SubagentControl>,
@@ -639,6 +640,7 @@ impl AgentSession {
             Arc::new(Mutex::new(crate::context_prune::ContextPruneState::default()));
         let context_savings = Arc::new(Mutex::new(ContextSavingsStats::default()));
         let moim_file_cache = Arc::new(Mutex::new(crate::todo::MoimFileCache::new()));
+        let skills_dirty = Arc::new(AtomicBool::new(false));
         let undo_store = Arc::new(mehh_tools::EditUndoStore::new());
         inspection_manager.set_undo_store(undo_store.clone());
         let approval_handler_slot = Arc::new(RwLock::new(None));
@@ -703,6 +705,7 @@ impl AgentSession {
             context_prune_state,
             context_savings,
             moim_file_cache,
+            skills_dirty,
             lead_worker,
             auxiliary_target,
             subagent_control,
@@ -746,6 +749,8 @@ impl AgentSession {
             base_tools.push(Arc::new(crate::context_prune::ContextPruneTool::new(
                 agent.context_prune_state.clone(),
             )));
+            base_tools.push(agent.build_session_search_tool());
+            base_tools.push(agent.build_memory_skill_tool());
             agent.tools = base_tools;
         }
         agent.rebuild_system_prompt_if_ready();
@@ -1381,6 +1386,7 @@ impl AgentSession {
         mehh_ai::lock_recover(&self.lead_worker).reset_for_new_prompt();
         mehh_ai::lock_recover(&self.context_prune_state).clear_all();
         mehh_ai::lock_recover(&self.context_savings).reset();
+        self.skills_dirty.store(false, Ordering::Release);
         self.inspection_manager.clear_session_rules();
         mehh_ai::write_recover(&self.dynamic_tools).clear();
         if let Some(ref codemode) = self.codemode_tool {
@@ -1410,6 +1416,30 @@ impl AgentSession {
 
     pub(crate) fn moim_file_cache(&self) -> Arc<Mutex<crate::todo::MoimFileCache>> {
         Arc::clone(&self.moim_file_cache)
+    }
+
+    pub fn build_session_search_tool(&self) -> Arc<dyn AgentTool> {
+        Arc::new(crate::session_search::SessionSearchTool::new(self.cwd.clone()))
+    }
+
+    pub fn build_memory_skill_tool(&self) -> Arc<dyn AgentTool> {
+        Arc::new(crate::memory_skill::MemorySkillTool::new(
+            self.cwd.clone(),
+            self.trusted,
+            self.sandbox_config.clone(),
+            self.moim_file_cache.clone(),
+            self.skills_dirty.clone(),
+        ))
+    }
+
+    #[cfg(test)]
+    pub(super) fn reload_skills_after_write(&mut self) {
+        self.skills = if self.cli_session_overrides.skip_skills {
+            Vec::new()
+        } else {
+            crate::skills::load_skills_with_trust(&self.cwd, self.trusted)
+        };
+        self.rebuild_system_prompt();
     }
 
     /// Reverts the last recorded edit transaction using the session's shared undo store.
@@ -2161,7 +2191,17 @@ impl AgentSession {
             if !allowed.is_empty() {
                 let insert_pos = tools
                     .iter()
-                    .position(|t| matches!(t.name(), "subagent" | "todo" | "context_prune" | "codemode"))
+                    .position(|t| {
+                        matches!(
+                            t.name(),
+                            "subagent"
+                                | "todo"
+                                | "context_prune"
+                                | "session_search"
+                                | "memory_skill"
+                                | "codemode"
+                        )
+                    })
                     .unwrap_or(tools.len());
                 for (offset, wt) in allowed.iter().enumerate() {
                     tools.insert(insert_pos + offset, Arc::clone(wt));

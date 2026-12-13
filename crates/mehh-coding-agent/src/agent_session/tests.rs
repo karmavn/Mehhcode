@@ -7328,3 +7328,70 @@ async fn w2_2b_adaptive_prune_threshold_75_auto_vs_68_guided() {
     );
     assert!(session_guided.context_savings_snapshot().saved_bytes() > 0);
 }
+
+#[tokio::test]
+async fn memory_skill_sets_skills_dirty_reloads_on_finish_prompt_and_respects_skip_skills() {
+    use std::sync::atomic::Ordering;
+
+    let env_lock = crate::ENV_MUTEX.lock().await;
+    let dir = crate::TempTestDir::new("agent_session_skills_dirty");
+    let home = dir.path().join("home");
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&ws).unwrap();
+    let _home_guard = crate::HomeGuard::enter(&home, &env_lock);
+
+    let skill_dir = ws.join(".mehh").join("skills").join("fast-check");
+    std::fs::create_dir_all(&skill_dir).unwrap();
+    std::fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\nname: fast-check\ndescription: Run targeted cargo check\n---\n\ncargo check -p mehh-cli\n",
+    )
+    .unwrap();
+
+    // 1. Trusted session without skip_skills reloads skills + rebuilds system prompt on finish_prompt_async
+    let mut session = AgentSession::new_with_trust(
+        ws.clone(),
+        faux_model(),
+        Arc::new(FauxProvider::new()),
+        SessionManager::in_memory(ws.to_string_lossy().to_string()),
+        Settings::default(),
+        true,
+    );
+    std::fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\nname: fast-check\ndescription: Updated description from memory_skill\n---\n\ncargo check -p mehh-cli\n",
+    )
+    .unwrap();
+    session.skills_dirty.store(true, Ordering::Release);
+    session.finish_prompt_async(&[]).await.unwrap();
+    assert!(!session.skills_dirty.load(Ordering::Acquire));
+    assert!(
+        session
+            .system_prompt
+            .contains("Updated description from memory_skill"),
+        "system prompt must refresh after skills_dirty reload"
+    );
+
+    // on_session_switched clears skills_dirty
+    session.skills_dirty.store(true, Ordering::Release);
+    session.on_session_switched();
+    assert!(!session.skills_dirty.load(Ordering::Acquire));
+
+    // 2. Session with skip_skills = true keeps skills empty even if skills_dirty was set
+    let mut no_skills = AgentSession::new_with_options(
+        ws.clone(),
+        faux_model(),
+        Arc::new(FauxProvider::new()),
+        SessionManager::in_memory(ws.to_string_lossy().to_string()),
+        Settings::default(),
+        true,
+        SessionInitOptions {
+            skip_skills: true,
+            ..Default::default()
+        },
+    );
+    no_skills.skills_dirty.store(true, Ordering::Release);
+    no_skills.finish_prompt_async(&[]).await.unwrap();
+    assert!(no_skills.skills.is_empty());
+}

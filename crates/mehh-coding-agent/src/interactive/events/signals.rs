@@ -108,6 +108,75 @@ pub(in crate::interactive) fn format_tool_args_summary(
         return format!("action={action}");
     }
 
+    if tool_name == "session_search" {
+        let mode = args
+            .get("mode")
+            .and_then(|v| v.as_str())
+            .unwrap_or("search");
+        return match mode {
+            "read" => args
+                .get("session_id")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .map_or_else(|| "mode=read".to_string(), |id| format!("read {id}")),
+            "search_spill" => {
+                let sf = args
+                    .get("spill_file")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let q = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
+                match (sf.is_empty(), q.is_empty()) {
+                    (false, false) => format!("search_spill {sf}: {q}"),
+                    (false, true) => format!("search_spill {sf}"),
+                    _ => "mode=search_spill".to_string(),
+                }
+            }
+            "search" => args
+                .get("query")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .map_or_else(|| "mode=search".to_string(), |q| format!("search: {q}")),
+            _ => format!("mode={mode}"),
+        };
+    }
+
+    if tool_name == "memory_skill" {
+        let op = args
+            .get("operation")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        return match op {
+            "save_memory" => {
+                let action = args
+                    .get("action")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("upsert");
+                let section = args
+                    .get("section")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if section.is_empty() {
+                    format!("save_memory {action}")
+                } else {
+                    format!("save_memory {action} [{section}]")
+                }
+            }
+            "save_skill" => {
+                let scope = args
+                    .get("scope")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("project");
+                let name = args.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                if name.is_empty() {
+                    format!("save_skill ({scope})")
+                } else {
+                    format!("save_skill {scope}:{name}")
+                }
+            }
+            _ => op.to_string(),
+        };
+    }
+
     if tool_name == "call_deferred_tool" {
         let target = args
             .get("name")

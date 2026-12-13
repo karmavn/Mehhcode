@@ -499,6 +499,57 @@ fn workspace_meta_tools_classify_safely_under_permission_inspector() {
         InspectionVerdict::Deny { .. }
     ));
 
+    // 1d. session_search is explicitly read-only and allowed in Chat & SmartApprove.
+    let ss_tool = mehh_coding_agent::SessionSearchTool::new(ws.clone());
+    assert_eq!(ss_tool.is_read_only(), Some(true));
+    assert!(ss_tool.parameters()["properties"].get("path").is_none());
+    let ss_ctx = ToolInspectionContext {
+        tool_call_id: "meta_session_search".to_string(),
+        tool_name: ss_tool.name().to_string(),
+        args: serde_json::json!({ "mode": "browse" })
+            .as_object()
+            .unwrap()
+            .clone(),
+        is_read_only: ss_tool.is_read_only(),
+        cwd: ws.clone(),
+        origin: None,
+    };
+    assert_eq!(chat_inspector.inspect_sync(&ss_ctx), InspectionVerdict::Allow);
+    assert_eq!(smart_inspector.inspect_sync(&ss_ctx), InspectionVerdict::Allow);
+
+    // 1e. memory_skill declares is_read_only == Some(false) and has no `path` field,
+    //     so Chat denies it while SmartApprove gates it for approval without `.mehh` path conflict.
+    let ms_sb = Arc::new(std::sync::RwLock::new(
+        mehh_coding_agent::SandboxConfig::default(),
+    ));
+    let ms_tool = mehh_coding_agent::MemorySkillTool::new_standalone(ws.clone(), true, ms_sb);
+    assert_eq!(ms_tool.is_read_only(), Some(false));
+    assert!(ms_tool.parameters()["properties"].get("path").is_none());
+    let ms_ctx = ToolInspectionContext {
+        tool_call_id: "meta_memory_skill".to_string(),
+        tool_name: ms_tool.name().to_string(),
+        args: serde_json::json!({
+            "operation": "save_memory",
+            "section": "Rule",
+            "content": "Run targeted checks",
+            "evidence": "cargo test ok"
+        })
+        .as_object()
+        .unwrap()
+        .clone(),
+        is_read_only: ms_tool.is_read_only(),
+        cwd: ws.clone(),
+        origin: None,
+    };
+    assert!(matches!(
+        chat_inspector.inspect_sync(&ms_ctx),
+        InspectionVerdict::Deny { .. }
+    ));
+    assert!(matches!(
+        smart_inspector.inspect_sync(&ms_ctx),
+        InspectionVerdict::RequireApproval { .. }
+    ));
+
     // 2. todo depends on action: list is safe, add is blocked in Chat & gated in SmartApprove
     let todo_tool = TodoTool::new(Arc::new(tokio::sync::RwLock::new(TodoState::default())));
     assert_eq!(todo_tool.is_read_only(), None);

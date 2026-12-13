@@ -1074,6 +1074,12 @@ impl AgentSession {
         if !context_edits.is_empty() {
             self.session.append_entries(context_edits)?;
         }
+        if self
+            .skills_dirty
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+        {
+            self.reload_skills_after_write();
+        }
         Ok(())
     }
 
@@ -1099,6 +1105,24 @@ impl AgentSession {
                     .execute_prepared_append_async(prepared_edits)
                     .await?;
             }
+        }
+        if self
+            .skills_dirty
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+        {
+            if self.cli_session_overrides.skip_skills {
+                self.skills = Vec::new();
+            } else {
+                let cwd = self.cwd.clone();
+                let trusted = self.trusted;
+                let loaded = tokio::task::spawn_blocking(move || {
+                    crate::skills::load_skills_with_trust(&cwd, trusted)
+                })
+                .await
+                .unwrap_or_default();
+                self.skills = loaded;
+            }
+            self.rebuild_system_prompt();
         }
         Ok(())
     }

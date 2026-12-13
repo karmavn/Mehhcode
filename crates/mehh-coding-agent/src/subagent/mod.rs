@@ -454,6 +454,8 @@ impl SubagentTool {
                             | "tool_search"
                             | "call_deferred_tool"
                             | "context_prune"
+                            | "session_search"
+                            | "memory_skill"
                             | "undo_edit"
                     )
                 })
@@ -471,6 +473,8 @@ impl SubagentTool {
                             | "tool_search"
                             | "call_deferred_tool"
                             | "context_prune"
+                            | "session_search"
+                            | "memory_skill"
                     )
                         && t.is_read_only() == Some(true)
                 })

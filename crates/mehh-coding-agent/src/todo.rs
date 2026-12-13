@@ -228,6 +228,11 @@ impl MoimFileCache {
         Self::default()
     }
 
+    pub(crate) fn invalidate(&mut self) {
+        self.last_meta = None;
+        self.last_content = None;
+    }
+
     pub(crate) fn read_cached(&mut self, cwd: &Path) -> Option<String> {
         self.read_cached_at(cwd, std::time::SystemTime::now())
     }
