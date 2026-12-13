@@ -296,6 +296,67 @@ pub(super) fn prefixed_update(
     upd
 }
 
+/// Per-child identifiers and formatting metadata shared across hooks.
+struct ChildRunIdentity<'a> {
+    agent_id: &'a str,
+    mode: &'a str,
+    task_prefix: &'a str,
+}
+
+/// Shared execution budget, cancellation, and routing context for a child run.
+struct AttemptLoopContext<'a> {
+    mode: &'a str,
+    max_turns: usize,
+    timeout: Duration,
+    deadline: tokio::time::Instant,
+    cancel: &'a CancellationToken,
+    child_cancel: &'a CancellationToken,
+    lead_worker: Option<&'a Arc<Mutex<LeadWorkerManager>>>,
+    listener: &'a Arc<dyn Fn(AgentEvent) + Send + Sync>,
+}
+
+struct AttemptLoopOutput {
+    messages: Vec<Message>,
+    turns_used: usize,
+}
+
+struct ForceFinalizeInput {
+    messages: Vec<Message>,
+    fallback_text: String,
+    turns_used: usize,
+    budget_reached: bool,
+    files_touched: Vec<String>,
+}
+
+fn accumulate_assistant_usage(messages: &[Message], usage: &mut Usage) -> usize {
+    let mut assistant_turns = 0usize;
+    for m in messages {
+        if let Message::Assistant(a) = m {
+            assistant_turns += 1;
+            usage.saturating_add_assign(&a.usage);
+        }
+    }
+    assistant_turns
+}
+
+fn assistant_error_from_message(
+    msg: &mehh_ai::AssistantMessage,
+    context_label: &str,
+) -> ChildRunError {
+    ChildRunError::ModelError(
+        msg.error_message
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| match msg.stop_reason {
+                StopReason::ContextExceeded => "Model context window exceeded".to_string(),
+                StopReason::Refusal => "Request refused by model safety policy".to_string(),
+                _ => format!("{context_label} ({:?})", msg.stop_reason),
+            }),
+    )
+}
+
 impl SubagentTool {
     /// Single finalization step: applies the terminal status, pushes the
     /// terminal lifecycle event, forwards it as a structured update, and
@@ -480,30 +541,20 @@ impl SubagentTool {
         }
     }
 
-    pub(super) async fn run_child_prompt(
+    /// Builds the initial child `AgentLoopConfig` (mode-filtered tools, system
+    /// prompt, stream options, steering queue) and per-child Lead/Worker router.
+    fn build_child_loop_config(
         &self,
-        params: ChildRunParams<'_>,
-        cancel: CancellationToken,
-        on_update: Option<AgentToolUpdateCallback>,
+        params: &ChildRunParams<'_>,
+        child_agent_id: &str,
         manifest: &mut SubagentManifest,
-        events: Arc<Mutex<Vec<SubagentEvent>>>,
-    ) -> Result<ChildOutcome, ChildRunFailure> {
-        let ChildRunParams {
-            prompt: task_prompt,
-            mode,
-            custom_sys,
-            max_turns,
-            task_id,
-            model_tier,
-            timeout,
-            steering_queue,
-        } = params;
-        let mut child_tools = self.depth_corrected_tools(self.filter_tools_for_mode(mode));
+    ) -> (AgentLoopConfig, Option<Arc<Mutex<LeadWorkerManager>>>) {
+        let mut child_tools = self.depth_corrected_tools(self.filter_tools_for_mode(params.mode));
         if let Some(ref pad) = self.scratchpad {
             child_tools.push(Arc::new(NoteWriteTool { pad: pad.clone() }));
             child_tools.push(Arc::new(NoteReadTool { pad: pad.clone() }));
         }
-        let default_sys = match mode {
+        let default_sys = match params.mode {
             "coding" => format!(
                 "You are an autonomous coding worker operating in {}. Read files, write code, edit, and run verification commands directly. Be concise and return what was changed.",
                 self.cwd.display()
@@ -517,7 +568,7 @@ impl SubagentTool {
                 self.cwd.display()
             ),
         };
-        let mut sys = match custom_sys {
+        let mut sys = match params.custom_sys {
             Some(custom) => custom.to_string(),
             None => {
                 let mut s = default_sys;
@@ -529,67 +580,10 @@ impl SubagentTool {
             sys.push_str(" You share a scratchpad with sibling tasks in this batch: publish short findings with note_write(key, value) and consume theirs with note_read(key) instead of re-reading the same files.");
         }
 
-        // The caller owns the shared event log so it can still finalize the
-        // manifest (including in-flight tool events) if this task panics.
-        let child_agent_id = manifest.agent_id.clone();
-        let task_prefix = task_id.map(|i| format!("#{}:", i + 1)).unwrap_or_default();
-        let started_event = SubagentEvent {
-            kind: SubagentEventKind::Started,
-            at_ms: now_ms(),
-            detail: None,
-        };
-        if let Some(ref cb) = on_update {
-            cb(prefixed_update(
-                &child_agent_id,
-                mode,
-                &started_event,
-                &task_prefix,
-            ));
-        }
-
-        let mode_owned = mode.to_string();
-        let listener_events = events.clone();
-        let listener_on_update = on_update.clone();
-        let listener_prefix = task_prefix.clone();
-        let listener_agent_id = child_agent_id.clone();
-        let listener: Arc<dyn Fn(AgentEvent) + Send + Sync> = Arc::new(move |event| {
-            let mode_str = mode_owned.clone();
-            let agent_id = listener_agent_id.clone();
-            let events = listener_events.clone();
-            let on_update = listener_on_update.clone();
-            let prefix = listener_prefix.clone();
-            match event {
-                AgentEvent::ToolExecutionStart { tool_name, .. } => {
-                    let ev = SubagentEvent {
-                        kind: SubagentEventKind::ToolStarted,
-                        at_ms: now_ms(),
-                        detail: Some(tool_name),
-                    };
-                    events.lock().unwrap_or_else(PoisonError::into_inner).push(ev.clone());
-                    if let Some(ref cb) = on_update {
-                        cb(prefixed_update(&agent_id, &mode_str, &ev, &prefix));
-                    }
-                }
-                AgentEvent::ToolExecutionEnd { is_error, .. } => {
-                    let status = if is_error { "failed" } else { "completed" };
-                    let ev = SubagentEvent {
-                        kind: SubagentEventKind::ToolFinished,
-                        at_ms: now_ms(),
-                        detail: Some(status.to_string()),
-                    };
-                    events.lock().unwrap_or_else(PoisonError::into_inner).push(ev.clone());
-                    if let Some(ref cb) = on_update {
-                        cb(prefixed_update(&agent_id, &mode_str, &ev, &prefix));
-                    }
-                }
-                _ => {}
-            }
-        });
-
         let mut base_config = AgentLoopConfig::new(self.model.clone(), Arc::clone(&self.provider));
         base_config.tools = child_tools;
         base_config.system_prompt = Some(sys);
-        base_config.stream_options.session_id = Some(child_agent_id.clone());
+        base_config.stream_options.session_id = Some(child_agent_id.to_string());
         base_config.stream_options.cache_retention = Some(match self.cache_retention {
             Some(explicit) => explicit,
             None => match mehh_ai::resolve_cache_retention(None) {
@@ -613,7 +607,7 @@ impl SubagentTool {
             self.lead_worker.as_ref().map(|template| {
                 let mut m = template.lock().unwrap_or_else(PoisonError::into_inner).clone();
                 m.reset_for_new_prompt();
-                match model_tier {
+                match params.model_tier {
                     Some("lead") => {
                         m.worker_model = None;
                         m.worker_provider = None;
@@ -621,7 +615,7 @@ impl SubagentTool {
                     Some("worker") => {
                         m.lead_turns = 0;
                     }
-                    _ => match mode {
+                    _ => match params.mode {
                         "research" => m.lead_turns = 0,
                         "review" => {
                             m.worker_model = None;
@@ -641,13 +635,76 @@ impl SubagentTool {
             manifest.model_id = base_config.model.id.clone();
         }
         base_config.stream_options.reasoning =
-            default_subagent_reasoning(&base_config.model, mode);
+            default_subagent_reasoning(&base_config.model, params.mode);
+
+        if let Some(ref queue) = params.steering_queue {
+            base_config.steering_queue = Arc::clone(queue);
+            base_config.steering_mode = QueueMode::OneAtATime;
+        }
+
+        (base_config, lead_worker)
+    }
+
+    /// Wires `before_tool_call`, `after_tool_call`, and returns the `AgentEvent`
+    /// listener that records child tool lifecycle events and forwards updates.
+    fn wire_child_hooks(
+        &self,
+        base_config: &mut AgentLoopConfig,
+        identity: &ChildRunIdentity<'_>,
+        lead_worker: Option<&Arc<Mutex<LeadWorkerManager>>>,
+        events: &Arc<Mutex<Vec<SubagentEvent>>>,
+        on_update: Option<&AgentToolUpdateCallback>,
+    ) -> Arc<dyn Fn(AgentEvent) + Send + Sync> {
+        let mode_owned = identity.mode.to_string();
+        let listener_events = events.clone();
+        let listener_on_update = on_update.cloned();
+        let listener_prefix = identity.task_prefix.to_string();
+        let listener_agent_id = identity.agent_id.to_string();
+        let listener: Arc<dyn Fn(AgentEvent) + Send + Sync> = Arc::new(move |event| {
+            let mode_str = mode_owned.clone();
+            let agent_id = listener_agent_id.clone();
+            let events = listener_events.clone();
+            let on_update = listener_on_update.clone();
+            let prefix = listener_prefix.clone();
+            match event {
+                AgentEvent::ToolExecutionStart { tool_name, .. } => {
+                    let ev = SubagentEvent {
+                        kind: SubagentEventKind::ToolStarted,
+                        at_ms: now_ms(),
+                        detail: Some(tool_name),
+                    };
+                    events
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .push(ev.clone());
+                    if let Some(ref cb) = on_update {
+                        cb(prefixed_update(&agent_id, &mode_str, &ev, &prefix));
+                    }
+                }
+                AgentEvent::ToolExecutionEnd { is_error, .. } => {
+                    let status = if is_error { "failed" } else { "completed" };
+                    let ev = SubagentEvent {
+                        kind: SubagentEventKind::ToolFinished,
+                        at_ms: now_ms(),
+                        detail: Some(status.to_string()),
+                    };
+                    events
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .push(ev.clone());
+                    if let Some(ref cb) = on_update {
+                        cb(prefixed_update(&agent_id, &mode_str, &ev, &prefix));
+                    }
+                }
+                _ => {}
+            }
+        });
 
         if lead_worker.is_some() || self.sandbox_config.is_some() || self.audit_log.is_some() {
-            let lw = lead_worker.clone();
+            let lw = lead_worker.cloned();
             let sb = self.sandbox_config.clone();
             let audit = self.audit_log.clone();
-            let child_sid = format!("subagent:{child_agent_id}");
+            let child_sid = format!("subagent:{}", identity.agent_id);
             base_config.after_tool_call = Some(Arc::new(move |after_ctx, _cancel| {
                 let lw = lw.clone();
                 let sb = sb.clone();
@@ -674,10 +731,10 @@ impl SubagentTool {
             let session_cwd = self.cwd.clone();
             let approval_slot = self.approval_handler_slot.clone();
             let fallback_approval = self.approval_handler.clone();
-            let origin_label = format!("subagent:{child_agent_id}:{mode}");
+            let origin_label = format!("subagent:{}:{}", identity.agent_id, identity.mode);
             let before_audit = self.audit_log.clone();
             let before_sb = self.sandbox_config.clone();
-            let before_sid = format!("subagent:{child_agent_id}");
+            let before_sid = format!("subagent:{}", identity.agent_id);
             base_config.before_tool_call = Some(Arc::new(move |before_ctx, cancel| {
                 let mgr = mgr.clone();
                 let session_cwd = session_cwd.clone();
@@ -729,450 +786,541 @@ impl SubagentTool {
             }));
         }
 
-        if let Some(ref queue) = steering_queue {
-            base_config.steering_queue = Arc::clone(queue);
-            base_config.steering_mode = QueueMode::OneAtATime;
+        listener
+    }
+
+    async fn resolve_initial_child_api_key(
+        &self,
+        base_config: &mut AgentLoopConfig,
+        has_lead_worker: bool,
+    ) -> Result<(), ChildRunError> {
+        if !has_lead_worker {
+            if let Some(ref key) = self.api_key {
+                base_config.stream_options.api_key = Some(key.clone());
+                return Ok(());
+            }
+        }
+        if base_config.stream_options.api_key.is_none()
+            && base_config.model.provider != "faux"
+            && base_config.model.api != "faux"
+        {
+            if let Some(key) = self
+                .resolved_api_key(&base_config.model.provider)
+                .await
+                .map_err(ChildRunError::ModelError)?
+            {
+                base_config.stream_options.api_key = Some(key);
+            }
+        }
+        Ok(())
+    }
+
+    async fn apply_lead_worker_target(
+        &self,
+        target: (mehh_ai::Model, Arc<dyn LlmProvider>, Option<String>),
+        mode: &str,
+        base_config: &mut AgentLoopConfig,
+        manifest: &mut SubagentManifest,
+    ) -> Result<(), ChildRunError> {
+        let (next_model, next_provider, active_key) = target;
+        // A different provider may have no key on the manager (auth.json/OAuth
+        // only); resolve it before switching `base_config` to that provider.
+        let resolved_key = match active_key {
+            Some(key) => Some(key),
+            None if next_model.provider == "faux" => None,
+            None => self
+                .resolved_api_key(&next_model.provider)
+                .await
+                .map_err(ChildRunError::ModelError)?,
+        };
+        base_config.model = next_model;
+        base_config.provider = next_provider;
+        base_config.stream_options.api_key = resolved_key;
+        base_config.stream_options.reasoning =
+            default_subagent_reasoning(&base_config.model, mode);
+        manifest.model_id = base_config.model.id.clone();
+        Ok(())
+    }
+
+    fn build_prepare_next_turn_hook(
+        &self,
+        budget: usize,
+        mode: &str,
+        lead_worker: Option<&Arc<Mutex<LeadWorkerManager>>>,
+        switch_auth_err: &Arc<Mutex<Option<String>>>,
+        child_cancel: &CancellationToken,
+    ) -> mehh_agent::PrepareNextTurnHook {
+        let lw_hook = lead_worker.cloned();
+        let api_key_cache_hook = self.api_key_cache.clone();
+        let api_key_inflight_hook = self.api_key_inflight.clone();
+        let auth_file_hook = self.auth_file.clone();
+        let models_file_hook = self.models_file.clone();
+        let switch_auth_err_hook = switch_auth_err.clone();
+        let hook_cancel = child_cancel.clone();
+        let mode_for_hook = mode.to_string();
+        Arc::new(move |turn_ctx, _cancel| {
+            let lw_hook = lw_hook.clone();
+            let api_key_cache_hook = api_key_cache_hook.clone();
+            let api_key_inflight_hook = api_key_inflight_hook.clone();
+            let auth_file_hook = auth_file_hook.clone();
+            let models_file_hook = models_file_hook.clone();
+            let switch_auth_err_hook = switch_auth_err_hook.clone();
+            let hook_cancel = hook_cancel.clone();
+            let mode_for_hook = mode_for_hook.clone();
+            Box::pin(async move {
+                if turn_ctx.assistant_message.stop_reason == StopReason::PauseTurn {
+                    return None;
+                }
+                let mut update = AgentLoopTurnUpdate::default();
+                if budget >= 3 && turn_ctx.turn_index == budget - 2 {
+                    update.messages = Some(vec![Message::User(UserMessage {
+                        content: UserContent::Text(
+                            "Budget notice: you have 2 assistant turns left. Stop expanding the search; finalize your answer now with exact file paths and concrete findings.".to_string(),
+                        ),
+                        timestamp: now_ms(),
+                    })]);
+                }
+                if let Some(ref lw) = lw_hook {
+                    let switch: Option<(mehh_ai::Model, Arc<dyn LlmProvider>, Option<String>)> = {
+                        // The guard ends with this block so the future stays `Send`
+                        // across the credential await below.
+                        let mut m = lw.lock().unwrap_or_else(PoisonError::into_inner);
+                        let is_empty_assistant = turn_ctx.assistant_message.content.is_empty();
+                        let repetition_detected = turn_ctx
+                            .tool_results
+                            .iter()
+                            .any(crate::tool_inspection::is_repetition_block_result);
+                        m.record_turn_outcome(
+                            turn_ctx.assistant_message.stop_reason,
+                            is_empty_assistant || repetition_detected,
+                        );
+                        if m.is_active() {
+                            let next_model = m.active_model();
+                            if next_model.id != turn_ctx.assistant_message.model
+                                || next_model.provider != turn_ctx.assistant_message.provider
+                            {
+                                Some((next_model, m.active_provider(), m.active_api_key()))
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some((next_model, next_provider, active_key)) = switch {
+                        let next_key = match active_key {
+                            Some(key) => Some(key),
+                            None if next_model.provider == "faux" => None,
+                            None => match Self::resolve_cached_api_key(
+                                &api_key_cache_hook,
+                                &api_key_inflight_hook,
+                                &next_model.provider,
+                                auth_file_hook.as_deref(),
+                                models_file_hook.as_deref(),
+                            )
+                            .await
+                            {
+                                Ok(key) => key,
+                                Err(e) => {
+                                    *mehh_ai::lock_recover(&switch_auth_err_hook) = Some(e);
+                                    hook_cancel.cancel();
+                                    return None;
+                                }
+                            },
+                        };
+                        let next_thinking =
+                            default_subagent_reasoning(&next_model, &mode_for_hook);
+                        update.model = Some(next_model);
+                        update.provider = Some(next_provider);
+                        update.api_key = Some(next_key);
+                        update.thinking_level = Some(next_thinking);
+                    }
+                }
+                if update.messages.is_some() || update.model.is_some() {
+                    Some(update)
+                } else {
+                    None
+                }
+            })
+        })
+    }
+
+    /// Runs the bounded attempt loop (with soft-landing steering, cancellation/timeout
+    /// grace accumulation, and Lead rescue after Worker failures).
+    async fn run_child_attempt_loop(
+        &self,
+        initial_prompt: Message,
+        ctx: &AttemptLoopContext<'_>,
+        base_config: &mut AgentLoopConfig,
+        usage: &mut Usage,
+        manifest: &mut SubagentManifest,
+    ) -> Result<AttemptLoopOutput, ChildRunError> {
+        let mut all_messages: Vec<Message> = Vec::new();
+        let mut prompts = vec![initial_prompt];
+        let mut history: Vec<Message> = Vec::new();
+        let mut turns_used = 0usize;
+        let switch_auth_err: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+
+        loop {
+            let remaining = ctx
+                .deadline
+                .saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(ChildRunError::TimedOut(ctx.timeout));
+            }
+            let attempt_budget = ctx.max_turns.saturating_sub(turns_used).max(1);
+            let mut config = base_config.clone();
+            config.max_turns = Some(attempt_budget);
+            // Soft landing (steer to finalize two turns before the cap)
+            // plus per-turn Lead/Worker routing for this attempt.
+            config.prepare_next_turn = Some(self.build_prepare_next_turn_hook(
+                attempt_budget,
+                ctx.mode,
+                ctx.lead_worker,
+                &switch_auth_err,
+                ctx.child_cancel,
+            ));
+
+            let loop_fut = run_agent_loop(prompts, history, config, Some(ctx.listener.clone()));
+            tokio::pin!(loop_fut);
+            let sleep = tokio::time::sleep(remaining);
+            tokio::pin!(sleep);
+            let messages = tokio::select! {
+                biased;
+                _ = ctx.cancel.cancelled() => {
+                    ctx.child_cancel.cancel();
+                    if let Ok(msgs) = tokio::time::timeout(SUBAGENT_KILL_GRACE, &mut loop_fut).await {
+                        let _ = accumulate_assistant_usage(&msgs, usage);
+                    }
+                    return Err(ChildRunError::Aborted);
+                }
+                msgs = &mut loop_fut => msgs,
+                _ = &mut sleep => {
+                    // Cancel BEFORE dropping the loop future so cancellation-aware
+                    // tools (bash process trees, MCP requests) can clean up; only
+                    // drop after the grace period if the loop fails to unwind.
+                    ctx.child_cancel.cancel();
+                    if let Ok(msgs) = tokio::time::timeout(SUBAGENT_CANCEL_GRACE, &mut loop_fut).await {
+                        let _ = accumulate_assistant_usage(&msgs, usage);
+                    }
+                    return Err(ChildRunError::TimedOut(ctx.timeout));
+                }
+            };
+            // Cancellation can also arrive after the loop future became
+            // ready. Do not finalize that result as Completed, and never
+            // re-poll `loop_fut` after it already completed in `select!`.
+            turns_used += accumulate_assistant_usage(&messages, usage);
+            if ctx.cancel.is_cancelled() {
+                ctx.child_cancel.cancel();
+                return Err(ChildRunError::Aborted);
+            }
+            if let Some(auth_err) = mehh_ai::lock_recover(&switch_auth_err).take() {
+                return Err(ChildRunError::ModelError(auth_err));
+            }
+            all_messages.extend(messages);
+
+            let last_ast = all_messages.iter().rev().find_map(|m| match m {
+                Message::Assistant(a) => Some(a),
+                _ => None,
+            });
+            match last_ast {
+                Some(a) if a.stop_reason.is_error_like() => {
+                    // Rescue: a failed Worker turn may hand the run to the Lead
+                    // for a bounded window, continuing from the same evidence.
+                    let mut rescued = false;
+                    if let Some(lw) = ctx.lead_worker {
+                        let rescue_target = {
+                            let mut m = lw.lock().unwrap_or_else(PoisonError::into_inner);
+                            // Capture the role of the turn that actually failed BEFORE
+                            // recording its outcome: a failing Lead turn is not a Worker
+                            // escalation and must never hand the run back to itself.
+                            let was_worker = m.should_use_worker();
+                            m.record_turn_outcome(a.stop_reason, false);
+                            if was_worker
+                                && (m.lead_rescue_remaining > 0 || m.locked_to_lead)
+                                && turns_used < ctx.max_turns
+                            {
+                                Some((m.active_model(), m.active_provider(), m.active_api_key()))
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(target) = rescue_target {
+                            self.apply_lead_worker_target(
+                                target,
+                                ctx.mode,
+                                base_config,
+                                manifest,
+                            )
+                            .await?;
+                            rescued = true;
+                        }
+                    }
+                    if rescued {
+                        while let Some(Message::Assistant(last_a)) = all_messages.last() {
+                            if last_a.stop_reason.is_error_like()
+                                && last_a.text_content().trim().is_empty()
+                                && !last_a
+                                    .content
+                                    .iter()
+                                    .any(|b| matches!(b, mehh_ai::AssistantContentBlock::ToolCall(_)))
+                            {
+                                all_messages.pop();
+                            } else {
+                                break;
+                            }
+                        }
+                        history = all_messages.clone();
+                        prompts = vec![Message::User(UserMessage {
+                            content: UserContent::Text(RESCUE_PROMPT.to_string()),
+                            timestamp: now_ms(),
+                        })];
+                        continue;
+                    }
+                    return Err(assistant_error_from_message(
+                        a,
+                        "Subagent model call failed",
+                    ));
+                }
+                Some(a) if a.stop_reason == StopReason::Aborted => {
+                    return Err(ChildRunError::Aborted);
+                }
+                _ => break,
+            }
         }
 
+        Ok(AttemptLoopOutput {
+            messages: all_messages,
+            turns_used,
+        })
+    }
+
+    /// Performs one tool-free finalization call when the attempt loop ended on
+    /// a tool-call-only assistant message with no concluding text answer.
+    async fn force_finalize_child_response(
+        &self,
+        input: ForceFinalizeInput,
+        ctx: &AttemptLoopContext<'_>,
+        base_config: &mut AgentLoopConfig,
+        usage: &mut Usage,
+        manifest: &mut SubagentManifest,
+    ) -> Result<ChildOutcome, ChildRunError> {
+        let mut fin_messages = input.messages;
+        fin_messages.push(Message::User(UserMessage {
+            content: UserContent::Text(FINALIZE_PROMPT.to_string()),
+            timestamp: now_ms(),
+        }));
+        let fin_ctx = Context {
+            system_prompt: base_config.system_prompt.clone(),
+            messages: fin_messages,
+            tools: None,
+        };
+        if ctx.cancel.is_cancelled() {
+            return Err(ChildRunError::Aborted);
+        }
+        let finalize_budget = finalize_wait_budget(
+            ctx.deadline
+                .saturating_duration_since(tokio::time::Instant::now()),
+        );
+        if finalize_budget.is_zero() {
+            return Err(ChildRunError::TimedOut(ctx.timeout));
+        }
+        if let Some(lw) = ctx.lead_worker {
+            let target = {
+                let m = lw.lock().unwrap_or_else(PoisonError::into_inner);
+                (m.active_model(), m.active_provider(), m.active_api_key())
+            };
+            self.apply_lead_worker_target(target, ctx.mode, base_config, manifest)
+                .await?;
+        }
+        let mut stream = base_config.provider.stream(
+            &base_config.model,
+            &fin_ctx,
+            &base_config.stream_options,
+            ctx.child_cancel.clone(),
+        );
+        let mut turns_used = input.turns_used;
+        let mut summary = match tokio::time::timeout(
+            finalize_budget,
+            stream.collect_final_message(),
+        )
+        .await
+        {
+            Err(_) => {
+                if ctx.cancel.is_cancelled() {
+                    return Err(ChildRunError::Aborted);
+                }
+                return Err(ChildRunError::TimedOut(ctx.timeout));
+            }
+            Ok(Ok(fin)) => {
+                usage.saturating_add_assign(&fin.usage);
+                if fin.stop_reason == StopReason::Aborted || ctx.cancel.is_cancelled() {
+                    return Err(ChildRunError::Aborted);
+                }
+                if fin.stop_reason.is_error_like() {
+                    return Err(assistant_error_from_message(
+                        &fin,
+                        "Subagent finalization call failed",
+                    ));
+                }
+                if !fin.text_content().trim().is_empty() {
+                    turns_used += 1;
+                    fin.text_content()
+                } else {
+                    input.fallback_text
+                }
+            }
+            Ok(Err(e)) => {
+                if ctx.cancel.is_cancelled() {
+                    return Err(ChildRunError::Aborted);
+                }
+                if ctx
+                    .deadline
+                    .saturating_duration_since(tokio::time::Instant::now())
+                    .is_zero()
+                {
+                    return Err(ChildRunError::TimedOut(ctx.timeout));
+                }
+                return Err(ChildRunError::ModelError(e.to_string()));
+            }
+        };
+        if summary.trim().is_empty() {
+            summary = "(subagent produced no summary)".to_string();
+        }
+        Ok(ChildOutcome {
+            summary,
+            status: if input.budget_reached {
+                "budget_exhausted"
+            } else {
+                "partial"
+            },
+            turns_used,
+            usage: usage.clone(),
+            files_touched: input.files_touched,
+        })
+    }
+
+    pub(super) async fn run_child_prompt(
+        &self,
+        params: ChildRunParams<'_>,
+        cancel: CancellationToken,
+        on_update: Option<AgentToolUpdateCallback>,
+        manifest: &mut SubagentManifest,
+        events: Arc<Mutex<Vec<SubagentEvent>>>,
+    ) -> Result<ChildOutcome, ChildRunFailure> {
+        // The caller owns the shared event log so it can still finalize the
+        // manifest (including in-flight tool events) if this task panics.
+        let child_agent_id = manifest.agent_id.clone();
+        let task_prefix = params
+            .task_id
+            .map(|i| format!("#{}:", i + 1))
+            .unwrap_or_default();
+        let identity = ChildRunIdentity {
+            agent_id: &child_agent_id,
+            mode: params.mode,
+            task_prefix: &task_prefix,
+        };
+
+        let (mut base_config, lead_worker) =
+            self.build_child_loop_config(&params, &child_agent_id, manifest);
+
+        let started_event = SubagentEvent {
+            kind: SubagentEventKind::Started,
+            at_ms: now_ms(),
+            detail: None,
+        };
+        if let Some(ref cb) = on_update {
+            cb(prefixed_update(
+                identity.agent_id,
+                identity.mode,
+                &started_event,
+                identity.task_prefix,
+            ));
+        }
+
+        let listener = self.wire_child_hooks(
+            &mut base_config,
+            &identity,
+            lead_worker.as_ref(),
+            &events,
+            on_update.as_ref(),
+        );
+
         let user_msg = Message::User(UserMessage {
-            content: UserContent::Text(task_prompt.to_string()),
+            content: UserContent::Text(params.prompt.to_string()),
             timestamp: now_ms(),
         });
 
         let mut usage = Usage::default();
         let outcome: Result<ChildOutcome, ChildRunError> = async {
-            if lead_worker.is_none() {
-                if let Some(ref key) = self.api_key {
-                    base_config.stream_options.api_key = Some(key.clone());
-                } else if self.model.provider != "faux" && self.model.api != "faux" {
-                    if let Some(key) = self
-                        .resolved_api_key(&self.model.provider)
-                        .await
-                        .map_err(ChildRunError::ModelError)?
-                    {
-                        base_config.stream_options.api_key = Some(key);
-                    }
-                }
-            } else if base_config.stream_options.api_key.is_none()
-                && base_config.model.provider != "faux"
-                && base_config.model.api != "faux"
-            {
-                if let Some(key) = self
-                    .resolved_api_key(&base_config.model.provider)
-                    .await
-                    .map_err(ChildRunError::ModelError)?
-                {
-                    base_config.stream_options.api_key = Some(key);
-                }
-            }
+            self.resolve_initial_child_api_key(&mut base_config, lead_worker.is_some())
+                .await?;
 
             let child_cancel = cancel.child_token();
             let _cancel_guard = child_cancel.clone().drop_guard();
             base_config.cancel = child_cancel.clone();
 
-            let deadline = tokio::time::Instant::now() + timeout;
-            let mut all_messages: Vec<Message> = Vec::new();
-            let mut prompts = vec![user_msg];
-            let mut history: Vec<Message> = Vec::new();
-            let mut turns_used = 0usize;
-            let switch_auth_err: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+            let deadline = tokio::time::Instant::now() + params.timeout;
+            let attempt_ctx = AttemptLoopContext {
+                mode: params.mode,
+                max_turns: params.max_turns,
+                timeout: params.timeout,
+                deadline,
+                cancel: &cancel,
+                child_cancel: &child_cancel,
+                lead_worker: lead_worker.as_ref(),
+                listener: &listener,
+            };
 
-            loop {
-                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-                if remaining.is_zero() {
-                    return Err(ChildRunError::TimedOut(timeout));
-                }
-                let attempt_budget = max_turns.saturating_sub(turns_used).max(1);
-                let mut config = base_config.clone();
-                config.max_turns = Some(attempt_budget);
+            let attempt = self
+                .run_child_attempt_loop(
+                    user_msg,
+                    &attempt_ctx,
+                    &mut base_config,
+                    &mut usage,
+                    manifest,
+                )
+                .await?;
 
-                // Soft landing (steer to finalize two turns before the cap)
-                // plus per-turn Lead/Worker routing for this attempt.
-                {
-                    let budget = attempt_budget;
-                    let lw_hook = lead_worker.clone();
-                    let api_key_cache_hook = self.api_key_cache.clone();
-                    let api_key_inflight_hook = self.api_key_inflight.clone();
-                    let auth_file_hook = self.auth_file.clone();
-                    let models_file_hook = self.models_file.clone();
-                    let switch_auth_err_hook = switch_auth_err.clone();
-                    let hook_cancel = child_cancel.clone();
-                    let mode_for_hook = mode.to_string();
-                    config.prepare_next_turn = Some(Arc::new(move |turn_ctx, _cancel| {
-                        let lw_hook = lw_hook.clone();
-                        let api_key_cache_hook = api_key_cache_hook.clone();
-                        let api_key_inflight_hook = api_key_inflight_hook.clone();
-                        let auth_file_hook = auth_file_hook.clone();
-                        let models_file_hook = models_file_hook.clone();
-                        let switch_auth_err_hook = switch_auth_err_hook.clone();
-                        let hook_cancel = hook_cancel.clone();
-                        let mode_for_hook = mode_for_hook.clone();
-                        Box::pin(async move {
-                            if turn_ctx.assistant_message.stop_reason == StopReason::PauseTurn {
-                                return None;
-                            }
-                            let mut update = AgentLoopTurnUpdate::default();
-                            if budget >= 3 && turn_ctx.turn_index == budget - 2 {
-                                update.messages = Some(vec![Message::User(UserMessage {
-                                    content: UserContent::Text(
-                                        "Budget notice: you have 2 assistant turns left. Stop expanding the search; finalize your answer now with exact file paths and concrete findings.".to_string(),
-                                    ),
-                                    timestamp: now_ms(),
-                                })]);
-                            }
-                            if let Some(ref lw) = lw_hook {
-                                let switch: Option<
-                                    (mehh_ai::Model, Arc<dyn LlmProvider>, Option<String>),
-                                > = {
-                                    // The guard ends with this block so the
-                                    // future stays `Send` across the credential
-                                    // await below.
-                                    let mut m = lw.lock().unwrap_or_else(PoisonError::into_inner);
-                                    let is_empty_assistant =
-                                        turn_ctx.assistant_message.content.is_empty();
-                                    let repetition_detected = turn_ctx
-                                        .tool_results
-                                        .iter()
-                                        .any(crate::tool_inspection::is_repetition_block_result);
-                                    m.record_turn_outcome(
-                                        turn_ctx.assistant_message.stop_reason,
-                                        is_empty_assistant || repetition_detected,
-                                    );
-                                    if m.is_active() {
-                                        let next_model = m.active_model();
-                                        if next_model.id != turn_ctx.assistant_message.model
-                                            || next_model.provider
-                                                != turn_ctx.assistant_message.provider
-                                        {
-                                            Some((
-                                                next_model,
-                                                m.active_provider(),
-                                                m.active_api_key(),
-                                            ))
-                                        } else {
-                                            None
-                                        }
-                                    } else {
-                                        None
-                                    }
-                                };
-                                if let Some((next_model, next_provider, active_key)) = switch {
-                                    let next_key = match active_key {
-                                        Some(key) => Some(key),
-                                        None if next_model.provider == "faux" => None,
-                                        None => match Self::resolve_cached_api_key(
-                                            &api_key_cache_hook,
-                                            &api_key_inflight_hook,
-                                            &next_model.provider,
-                                            auth_file_hook.as_deref(),
-                                            models_file_hook.as_deref(),
-                                        )
-                                        .await
-                                        {
-                                            Ok(key) => key,
-                                            Err(e) => {
-                                                *mehh_ai::lock_recover(&switch_auth_err_hook) =
-                                                    Some(e);
-                                                hook_cancel.cancel();
-                                                return None;
-                                            }
-                                        },
-                                    };
-                                    let next_thinking =
-                                        default_subagent_reasoning(&next_model, &mode_for_hook);
-                                    update.model = Some(next_model);
-                                    update.provider = Some(next_provider);
-                                    update.api_key = Some(next_key);
-                                    update.thinking_level = Some(next_thinking);
-                                }
-                            }
-                            if update.messages.is_some() || update.model.is_some() {
-                                Some(update)
-                            } else {
-                                None
-                            }
-                        })
-                    }));
-                }
-
-                let loop_fut = run_agent_loop(prompts, history, config, Some(listener.clone()));
-                tokio::pin!(loop_fut);
-                let sleep = tokio::time::sleep(remaining);
-                tokio::pin!(sleep);
-                let messages = tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => {
-                        child_cancel.cancel();
-                        if let Ok(msgs) = tokio::time::timeout(SUBAGENT_KILL_GRACE, &mut loop_fut).await {
-                            for m in &msgs {
-                                if let Message::Assistant(a) = m {
-                                    usage.saturating_add_assign(&a.usage);
-                                }
-                            }
-                        }
-                        return Err(ChildRunError::Aborted);
-                    }
-                    msgs = &mut loop_fut => msgs,
-                    _ = &mut sleep => {
-                        // Cancel BEFORE dropping the loop future so cancellation-aware
-                        // tools (bash process trees, MCP requests) can clean up; only
-                        // drop after the grace period if the loop fails to unwind.
-                        child_cancel.cancel();
-                        if let Ok(msgs) = tokio::time::timeout(SUBAGENT_CANCEL_GRACE, &mut loop_fut).await {
-                            for m in &msgs {
-                                if let Message::Assistant(a) = m {
-                                    usage.saturating_add_assign(&a.usage);
-                                }
-                            }
-                        }
-                        return Err(ChildRunError::TimedOut(timeout));
-                    }
-                };
-                // Cancellation can also arrive after the loop future became
-                // ready. Do not finalize that result as Completed, and never
-                // re-poll `loop_fut` after it already completed in `select!`.
-                for m in &messages {
-                    if let Message::Assistant(a) = m {
-                        turns_used += 1;
-                        usage.saturating_add_assign(&a.usage);
-                    }
-                }
-                if cancel.is_cancelled() {
-                    child_cancel.cancel();
-                    return Err(ChildRunError::Aborted);
-                }
-                if let Some(auth_err) = mehh_ai::lock_recover(&switch_auth_err).take() {
-                    return Err(ChildRunError::ModelError(auth_err));
-                }
-                all_messages.extend(messages);
-
-                let last_ast = all_messages.iter().rev().find_map(|m| match m {
-                    Message::Assistant(a) => Some(a),
-                    _ => None,
-                });
-                match last_ast {
-                    Some(a) if a.stop_reason.is_error_like() => {
-                        // Rescue: a failed Worker turn may hand the run to the Lead
-                        // for a bounded window, continuing from the same evidence.
-                        let mut rescued = false;
-                        if let Some(ref lw) = lead_worker {
-                            let rescue_target = {
-                                let mut m = lw.lock().unwrap_or_else(PoisonError::into_inner);
-                                // Capture the role of the turn that actually failed BEFORE
-                                // recording its outcome: a failing Lead turn is not a Worker
-                                // escalation and must never hand the run back to itself.
-                                let was_worker = m.should_use_worker();
-                                m.record_turn_outcome(a.stop_reason, false);
-                                if was_worker
-                                    && (m.lead_rescue_remaining > 0 || m.locked_to_lead)
-                                    && turns_used < max_turns
-                                {
-                                    Some((m.active_model(), m.active_provider(), m.active_api_key()))
-                                } else {
-                                    None
-                                }
-                            };
-                            if let Some((next_model, next_provider, active_key)) = rescue_target {
-                                // A different provider may have no key on the manager
-                                // (auth.json/OAuth only); resolve it before using it.
-                                let rescue_key = match active_key {
-                                    Some(key) => Some(key),
-                                    None if next_model.provider == "faux" => None,
-                                    None => self
-                                        .resolved_api_key(&next_model.provider)
-                                        .await
-                                        .map_err(ChildRunError::ModelError)?,
-                                };
-                                base_config.model = next_model;
-                                base_config.provider = next_provider;
-                                base_config.stream_options.api_key = rescue_key;
-                                base_config.stream_options.reasoning =
-                                    default_subagent_reasoning(&base_config.model, mode);
-                                manifest.model_id = base_config.model.id.clone();
-                                rescued = true;
-                            }
-                        }
-                        if rescued {
-                            while let Some(Message::Assistant(last_a)) = all_messages.last() {
-                                if last_a.stop_reason.is_error_like()
-                                    && last_a.text_content().trim().is_empty()
-                                    && !last_a
-                                        .content
-                                        .iter()
-                                        .any(|b| matches!(b, mehh_ai::AssistantContentBlock::ToolCall(_)))
-                                {
-                                    all_messages.pop();
-                                } else {
-                                    break;
-                                }
-                            }
-                            history = all_messages.clone();
-                            prompts = vec![Message::User(UserMessage {
-                                content: UserContent::Text(RESCUE_PROMPT.to_string()),
-                                timestamp: now_ms(),
-                            })];
-                            continue;
-                        }
-                        return Err(ChildRunError::ModelError(
-                            a.error_message
-                                .as_deref()
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                                .map(str::to_string)
-                                .unwrap_or_else(|| match a.stop_reason {
-                                    StopReason::ContextExceeded => {
-                                        "Model context window exceeded".to_string()
-                                    }
-                                    StopReason::Refusal => {
-                                        "Request refused by model safety policy".to_string()
-                                    }
-                                    _ => format!("Subagent model call failed ({:?})", a.stop_reason),
-                                }),
-                        ));
-                    }
-                    Some(a) if a.stop_reason == StopReason::Aborted => {
-                        return Err(ChildRunError::Aborted);
-                    }
-                    _ => break,
-                }
-            }
-
-            let files_touched = collect_files_touched(&all_messages);
-            let budget_reached = turns_used >= max_turns;
-            let final_ast = all_messages.iter().rev().find_map(|m| match m {
+            let files_touched = collect_files_touched(&attempt.messages);
+            let budget_reached = attempt.turns_used >= params.max_turns;
+            let final_ast = attempt.messages.iter().rev().find_map(|m| match m {
                 Message::Assistant(a) => Some(a),
                 _ => None,
             });
-
             match final_ast {
                 Some(a) => {
                     let text = a.text_content();
                     if !text.trim().is_empty() {
-                        return Ok(ChildOutcome {
+                        Ok(ChildOutcome {
                             summary: text,
-                            status: if budget_reached { "budget_exhausted" } else { "completed" },
-                            turns_used,
+                            status: if budget_reached {
+                                "budget_exhausted"
+                            } else {
+                                "completed"
+                            },
+                            turns_used: attempt.turns_used,
                             usage: usage.clone(),
                             files_touched,
-                        });
+                        })
+                    } else {
+                        // Force-finalize: the budget ended on a tool-call-only message.
+                        // One extra LLM call with no tools must produce a usable summary.
+                        self.force_finalize_child_response(
+                            ForceFinalizeInput {
+                                messages: attempt.messages,
+                                fallback_text: text,
+                                turns_used: attempt.turns_used,
+                                budget_reached,
+                                files_touched,
+                            },
+                            &attempt_ctx,
+                            &mut base_config,
+                            &mut usage,
+                            manifest,
+                        )
+                        .await
                     }
-                    // Force-finalize: the budget ended on a tool-call-only message.
-                    // One extra LLM call with no tools must produce a usable summary.
-                    // The history is consumed here; nothing after this point needs it.
-                    let mut fin_messages = all_messages;
-                    fin_messages.push(Message::User(UserMessage {
-                        content: UserContent::Text(FINALIZE_PROMPT.to_string()),
-                        timestamp: now_ms(),
-                    }));
-                    let fin_ctx = Context {
-                        system_prompt: base_config.system_prompt.clone(),
-                        messages: fin_messages,
-                        tools: None,
-                    };
-                    if cancel.is_cancelled() {
-                        return Err(ChildRunError::Aborted);
-                    }
-                    let finalize_budget = finalize_wait_budget(
-                        deadline.saturating_duration_since(tokio::time::Instant::now()),
-                    );
-                    if finalize_budget.is_zero() {
-                        return Err(ChildRunError::TimedOut(timeout));
-                    }
-                    if let Some(ref lw) = lead_worker {
-                        let (next_model, next_provider, active_key) = {
-                            let m = lw.lock().unwrap_or_else(PoisonError::into_inner);
-                            (m.active_model(), m.active_provider(), m.active_api_key())
-                        };
-                        let fin_key = match active_key {
-                            Some(key) => Some(key),
-                            None if next_model.provider == "faux" => None,
-                            None => self
-                                .resolved_api_key(&next_model.provider)
-                                .await
-                                .map_err(ChildRunError::ModelError)?,
-                        };
-                        base_config.model = next_model;
-                        base_config.provider = next_provider;
-                        base_config.stream_options.api_key = fin_key;
-                        base_config.stream_options.reasoning =
-                            default_subagent_reasoning(&base_config.model, mode);
-                        manifest.model_id = base_config.model.id.clone();
-                    }
-                    let mut stream = base_config.provider.stream(
-                        &base_config.model,
-                        &fin_ctx,
-                        &base_config.stream_options,
-                        child_cancel.clone(),
-                    );
-                    let mut summary = match tokio::time::timeout(
-                        finalize_budget,
-                        stream.collect_final_message(),
-                    )
-                    .await
-                    {
-                        Err(_) => {
-                            if cancel.is_cancelled() {
-                                return Err(ChildRunError::Aborted);
-                            }
-                            return Err(ChildRunError::TimedOut(timeout));
-                        }
-                        Ok(Ok(fin)) => {
-                            usage.saturating_add_assign(&fin.usage);
-                            if fin.stop_reason == StopReason::Aborted || cancel.is_cancelled() {
-                                return Err(ChildRunError::Aborted);
-                            }
-                            if fin.stop_reason.is_error_like() {
-                                return Err(ChildRunError::ModelError(
-                                    fin.error_message
-                                        .as_deref()
-                                        .map(str::trim)
-                                        .filter(|s| !s.is_empty())
-                                        .map(str::to_string)
-                                        .unwrap_or_else(|| match fin.stop_reason {
-                                            StopReason::ContextExceeded => {
-                                                "Model context window exceeded".to_string()
-                                            }
-                                            StopReason::Refusal => {
-                                                "Request refused by model safety policy"
-                                                    .to_string()
-                                            }
-                                            _ => format!(
-                                                "Subagent finalization call failed ({:?})",
-                                                fin.stop_reason
-                                            ),
-                                        }),
-                                ));
-                            }
-                            if !fin.text_content().trim().is_empty() {
-                                turns_used += 1;
-                                fin.text_content()
-                            } else {
-                                text
-                            }
-                        }
-                        Ok(Err(e)) => {
-                            if cancel.is_cancelled() {
-                                return Err(ChildRunError::Aborted);
-                            }
-                            if deadline
-                                .saturating_duration_since(tokio::time::Instant::now())
-                                .is_zero()
-                            {
-                                return Err(ChildRunError::TimedOut(timeout));
-                            }
-                            return Err(ChildRunError::ModelError(e.to_string()));
-                        }
-                    };
-                    if summary.trim().is_empty() {
-                        summary = "(subagent produced no summary)".to_string();
-                    }
-                    Ok(ChildOutcome {
-                        summary,
-                        status: if budget_reached { "budget_exhausted" } else { "partial" },
-                        turns_used,
-                        usage: usage.clone(),
-                        files_touched,
-                    })
                 }
                 None => Err(ChildRunError::NoResponse),
             }

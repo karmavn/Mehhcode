@@ -1558,3 +1558,176 @@ async fn part3_subagent_validation_and_undo_edit_exclusion() {
         .await
         .is_err());
 }
+
+#[tokio::test]
+async fn run_child_prompt_preserves_partial_usage_on_force_finalize_error() {
+    let dir = crate::TempTestDir::new("subagent_fin_partial_usage");
+    let faux = Arc::new(FauxProvider::new());
+
+    let mut turn1 = mehh_ai::faux_tool_call_message(vec![mehh_ai::faux_tool_call(
+        "c1",
+        "ls",
+        json!({ "path": "." }),
+    )]);
+    turn1.usage = Usage {
+        input: 100,
+        output: 30,
+        total_tokens: 130,
+        ..Default::default()
+    };
+    faux.add_response(turn1);
+
+    let mut fin_err = faux_assistant_message("");
+    fin_err.stop_reason = StopReason::Error;
+    fin_err.error_message = Some("finalize exploded".to_string());
+    fin_err.usage = Usage {
+        input: 20,
+        output: 10,
+        total_tokens: 30,
+        ..Default::default()
+    };
+    faux.add_response(fin_err);
+
+    let tools = mehh_tools::create_coding_tools(dir.path().to_path_buf());
+    let sub = SubagentTool::new(dir.path().to_path_buf(), faux_model(), faux, None, tools, 0);
+    let mut manifest = new_manifest("sub-fin-usage".into(), "coding".into(), "m".into(), 1000);
+    let events = Arc::new(Mutex::new(manifest.events.clone()));
+
+    let failure = sub
+        .run_child_prompt(
+            ChildRunParams {
+                prompt: "inspect and fail on finalize",
+                mode: "coding",
+                custom_sys: None,
+                max_turns: 1,
+                task_id: None,
+                model_tier: Some("auto"),
+                timeout: Duration::from_secs(5),
+                steering_queue: None,
+            },
+            CancellationToken::new(),
+            None,
+            &mut manifest,
+            events,
+        )
+        .await
+        .err()
+        .expect("force-finalize StopReason::Error must return ChildRunFailure");
+
+    assert_eq!(
+        failure.error,
+        ChildRunError::ModelError("finalize exploded".to_string())
+    );
+    assert_eq!(failure.usage.input, 120);
+    assert_eq!(failure.usage.output, 40);
+    assert_eq!(failure.usage.total_tokens, 160);
+}
+
+#[tokio::test]
+async fn run_child_prompt_drop_guard_cancels_child_token_during_force_finalize() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct HangOnFinalizeProvider {
+        calls: AtomicUsize,
+        finalize_tokens: Mutex<Vec<CancellationToken>>,
+        senders: Mutex<Vec<mehh_ai::AssistantEventSender>>,
+        entered_finalize: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait::async_trait]
+    impl LlmProvider for HangOnFinalizeProvider {
+        fn stream(
+            &self,
+            _model: &mehh_ai::Model,
+            _context: &Context,
+            _options: &mehh_ai::StreamOptions,
+            cancel: CancellationToken,
+        ) -> mehh_ai::AssistantEventStream {
+            let call_idx = self.calls.fetch_add(1, Ordering::SeqCst);
+            let (sender, stream) = mehh_ai::create_event_stream();
+            if call_idx == 0 {
+                let msg = mehh_ai::faux_tool_call_message(vec![mehh_ai::faux_tool_call(
+                    "c1",
+                    "ls",
+                    json!({ "path": "." }),
+                )]);
+                sender.push(mehh_ai::AssistantMessageEvent::Done {
+                    reason: StopReason::ToolUse,
+                    message: msg,
+                });
+            } else {
+                self.finalize_tokens.lock().unwrap().push(cancel);
+                self.senders.lock().unwrap().push(sender);
+                self.entered_finalize.notify_one();
+            }
+            stream
+        }
+    }
+
+    let dir = crate::TempTestDir::new("subagent_drop_guard_fin");
+    let entered_finalize = Arc::new(tokio::sync::Notify::new());
+    let provider = Arc::new(HangOnFinalizeProvider {
+        calls: AtomicUsize::new(0),
+        finalize_tokens: Mutex::new(Vec::new()),
+        senders: Mutex::new(Vec::new()),
+        entered_finalize: entered_finalize.clone(),
+    });
+    let tools = mehh_tools::create_coding_tools(dir.path().to_path_buf());
+    let sub = SubagentTool::new(
+        dir.path().to_path_buf(),
+        faux_model(),
+        provider.clone(),
+        None,
+        tools,
+        0,
+    );
+    let mut manifest = new_manifest("sub-drop-fin".into(), "coding".into(), "m".into(), 1000);
+    let events = Arc::new(Mutex::new(manifest.events.clone()));
+    let parent_cancel = CancellationToken::new();
+    let child_cancel_for_drop = parent_cancel.clone();
+
+    let fin_token = {
+        let notified = entered_finalize.notified();
+        let run_fut = sub.run_child_prompt(
+            ChildRunParams {
+                prompt: "hang on force-finalize",
+                mode: "coding",
+                custom_sys: None,
+                max_turns: 1,
+                task_id: None,
+                model_tier: Some("auto"),
+                timeout: Duration::from_secs(30),
+                steering_queue: None,
+            },
+            child_cancel_for_drop,
+            None,
+            &mut manifest,
+            events,
+        );
+        tokio::pin!(run_fut);
+
+        tokio::select! {
+            _ = &mut run_fut => panic!("run_child_prompt must wait on hanging force-finalize stream"),
+            _ = notified => {}
+        }
+
+        let token = {
+            let tokens = provider.finalize_tokens.lock().unwrap();
+            assert_eq!(tokens.len(), 1);
+            tokens[0].clone()
+        };
+        assert!(
+            !token.is_cancelled(),
+            "child_cancel must stay active while force-finalize is running"
+        );
+        token
+    };
+    assert!(
+        fin_token.is_cancelled(),
+        "_cancel_guard must cancel child_cancel when run_child_prompt is dropped during force-finalize"
+    );
+    assert!(
+        !parent_cancel.is_cancelled(),
+        "dropping child must not cancel the parent token"
+    );
+}
