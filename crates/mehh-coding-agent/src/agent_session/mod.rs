@@ -273,7 +273,7 @@ pub struct AgentSession {
     /// UTC date (`YYYY-MM-DD`) pinned at session creation/switch for prompt cache stability.
     session_date: String,
     /// Non-fatal warnings recorded during the most recent prompt turn (e.g. proactive compaction failure).
-    pending_warnings: Vec<String>,
+    pub(crate) pending_warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -2142,6 +2142,41 @@ impl AgentSession {
     /// Sets the thinking level explicitly from user action, tracking explicit Off choices.
     pub fn set_thinking_level_explicit(&mut self, level: ThinkingLevel) {
         self.set_thinking_level(Some(level));
+    }
+
+    /// Records a user-initiated model switch in the session tree when the session already has entries
+    /// and the provider or model ID actually changed.
+    pub fn record_model_change(&mut self, prev_provider: &str, prev_model_id: &str) {
+        let changed = !self.model.provider.eq_ignore_ascii_case(prev_provider)
+            || self.model.id != prev_model_id;
+        if changed && !self.session.entries().is_empty() {
+            if let Err(err) = self
+                .session
+                .append_entry(crate::session::SessionEntryKind::ModelChange {
+                    provider: self.model.provider.clone(),
+                    model_id: self.model.id.clone(),
+                })
+            {
+                self.pending_warnings
+                    .push(format!("Failed to record model change: {err}"));
+            }
+        }
+    }
+
+    /// Records a user-initiated thinking level change in the session tree when the session already
+    /// has entries and the effective thinking level actually changed.
+    pub fn record_thinking_level_change(&mut self, prev_level: Option<ThinkingLevel>) {
+        let curr = self.effective_thinking_level();
+        if curr != prev_level && !self.session.entries().is_empty() {
+            if let Err(err) = self.session.append_entry(
+                crate::session::SessionEntryKind::ThinkingLevelChange {
+                    thinking_level: curr.unwrap_or(ThinkingLevel::Off),
+                },
+            ) {
+                self.pending_warnings
+                    .push(format!("Failed to record thinking level change: {err}"));
+            }
+        }
     }
 
     /// Synchronizes `thinking_level` with the active model's thinking capability profile.

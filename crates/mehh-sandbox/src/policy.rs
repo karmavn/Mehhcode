@@ -27,6 +27,9 @@ pub enum SandboxPolicy {
 }
 
 impl SandboxPolicy {
+    pub const CLI_HELP: &'static str =
+        "Filesystem sandbox policy: full-access, workspace-write, or read-only";
+
     /// Strictness rank from most restricted (`0`) to unrestricted (`2`).
     pub fn strictness_rank(self) -> u8 {
         match self {
@@ -96,6 +99,9 @@ pub enum NetworkMode {
 }
 
 impl NetworkMode {
+    pub const CLI_HELP: &'static str =
+        "Network access mode inside sandbox: off, allowlist, or full";
+
     /// Strictness rank from most restricted (`0`) to unrestricted (`2`).
     pub fn strictness_rank(self) -> u8 {
         match self {
@@ -158,6 +164,8 @@ pub enum SandboxBackendPreference {
 }
 
 impl SandboxBackendPreference {
+    pub const CLI_HELP: &'static str = "Select OS sandbox backend: auto, native, or none";
+
     /// Strictness rank from disabled (`0`) to required native (`2`).
     pub fn strictness_rank(self) -> u8 {
         match self {

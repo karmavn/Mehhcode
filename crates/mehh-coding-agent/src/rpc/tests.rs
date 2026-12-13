@@ -2195,3 +2195,183 @@ async fn unit4_rpc_set_model_and_get_available_models_honor_custom_auth_and_mode
     assert_eq!(session.model.id, "rpc-custom-1");
     assert_eq!(session.api_key.as_deref(), Some("sk-rpc-custom-auth"));
 }
+
+#[tokio::test]
+async fn rpc_model_and_thinking_changes_record_entries_only_when_non_empty() {
+    let env = IsolatedRpcWs::new("rpc_entry_rec").await;
+    let mut session = AgentSession::new(
+        env.ws.clone(),
+        mehh_ai::faux_model(),
+        Arc::new(FauxProvider::new()),
+        SessionManager::in_memory(&env.ws),
+        Settings::default(),
+    );
+
+    // 1. When session is empty (lazy session), set_model/set_thinking_level must NOT append entries.
+    let (cw1, sr1) = tokio::io::duplex(16384);
+    let (sw1, cr1) = tokio::io::duplex(16384);
+    let mut writer = cw1;
+    let mut reader = BufReader::new(cr1);
+    let h1 = tokio::spawn(async move {
+        let res = run_rpc_mode(&mut session, BufReader::new(sr1), sw1).await;
+        (res, session)
+    });
+    writer
+        .write_all(
+            b"{\"id\":\"t1\",\"type\":\"set_thinking_level\",\"level\":\"high\"}\n{\"id\":\"m1\",\"type\":\"set_model\",\"provider\":\"faux\",\"modelId\":\"faux-1\"}\n",
+        )
+        .await
+        .unwrap();
+    writer.flush().await.unwrap();
+    drop(writer);
+    let mut buf = String::new();
+    while reader.read_line(&mut buf).await.unwrap() > 0 {
+        buf.clear();
+    }
+    let (res1, mut session) = h1.await.unwrap();
+    res1.unwrap();
+    assert_eq!(
+        session.session().entries().len(),
+        0,
+        "empty session must stay empty on set_thinking_level/set_model"
+    );
+
+    // 2. Once session has an entry, changing thinking_level and model appends ThinkingLevelChange & ModelChange.
+    session
+        .session_mut()
+        .append_message(Message::User(UserMessage {
+            content: UserContent::Text("hello".into()),
+            timestamp: now_ms(),
+        }))
+        .unwrap();
+    let base_len = session.session().entries().len();
+
+    let (cw2, sr2) = tokio::io::duplex(16384);
+    let (sw2, cr2) = tokio::io::duplex(16384);
+    let mut writer2 = cw2;
+    let mut reader2 = BufReader::new(cr2);
+    let h2 = tokio::spawn(async move {
+        let res = run_rpc_mode(&mut session, BufReader::new(sr2), sw2).await;
+        (res, session)
+    });
+    writer2
+        .write_all(
+            b"{\"id\":\"t2\",\"type\":\"set_thinking_level\",\"level\":\"low\"}\n{\"id\":\"m2\",\"type\":\"set_model\",\"provider\":\"anthropic\",\"modelId\":\"claude-sonnet-4-5\"}\n",
+        )
+        .await
+        .unwrap();
+    writer2.flush().await.unwrap();
+    drop(writer2);
+    while reader2.read_line(&mut buf).await.unwrap() > 0 {
+        buf.clear();
+    }
+    let (res2, session) = h2.await.unwrap();
+    res2.unwrap();
+    let new_entries = &session.session().entries()[base_len..];
+    assert!(
+        new_entries.iter().any(|e| matches!(
+            e.kind,
+            crate::session::SessionEntryKind::ThinkingLevelChange { .. }
+        )),
+        "non-empty session must record ThinkingLevelChange, got: {new_entries:?}"
+    );
+    assert!(
+        new_entries.iter().any(|e| matches!(
+            &e.kind,
+            crate::session::SessionEntryKind::ModelChange { model_id, .. } if model_id == "claude-sonnet-4-5"
+        )),
+        "non-empty session must record ModelChange, got: {new_entries:?}"
+    );
+}
+
+#[tokio::test]
+async fn rpc_switch_session_rejects_protected_path_and_compact_drains_warnings() {
+    let env = IsolatedRpcWs::new("rpc_switch_sec").await;
+    let env_file = env.ws.join(".env");
+    std::fs::write(&env_file, "{\"type\":\"session\",\"version\":3,\"id\":\"x\",\"timestamp\":\"2026-01-01T00:00:00Z\",\"cwd\":\".\"}\n").unwrap();
+
+    let mut session = AgentSession::new_with_trust(
+        env.ws.clone(),
+        make_test_model(),
+        Arc::new(FauxProvider::new()),
+        SessionManager::in_memory(&env.ws),
+        Settings::default(),
+        true,
+    );
+    session.pending_warnings.push("warn-from-before-compact".to_string());
+
+    let (cw, sr) = tokio::io::duplex(16384);
+    let (sw, cr) = tokio::io::duplex(16384);
+    let mut writer = cw;
+    let mut reader = BufReader::new(cr);
+    let h = tokio::spawn(async move {
+        let res = run_rpc_mode(&mut session, BufReader::new(sr), sw).await;
+        (res, session)
+    });
+
+    let switch_cmd = serde_json::json!({
+        "id": "sw_env",
+        "type": "switch_session",
+        "sessionPath": env_file.to_string_lossy(),
+    });
+    writer
+        .write_all(format!("{switch_cmd}\n{{\"id\":\"cmp\",\"type\":\"compact\"}}\n").as_bytes())
+        .await
+        .unwrap();
+    writer.flush().await.unwrap();
+    drop(writer);
+
+    let mut lines = Vec::new();
+    let mut line = String::new();
+    while reader.read_line(&mut line).await.unwrap() > 0 {
+        lines.push(serde_json::from_str::<serde_json::Value>(&line).unwrap());
+        line.clear();
+    }
+    let (res, mut session) = h.await.unwrap();
+    res.unwrap();
+
+    let sw_resp = lines.iter().find(|v| v["id"] == "sw_env").unwrap();
+    assert_eq!(sw_resp["success"], false, "switch_session to .env must fail closed: {sw_resp}");
+    assert!(
+        lines.iter().any(|v| v["type"] == "warning" && v["message"] == "warn-from-before-compact"),
+        "compact must drain and emit pending warnings: {lines:?}"
+    );
+    assert!(session.take_warnings().is_empty(), "warnings must be drained by compact");
+}
+
+#[test]
+fn rpc_event_queue_drops_old_deltas_and_preserves_boundary_events() {
+    let mut queue = RpcEventQueue::default();
+    for i in 0..MAX_QUEUED_OUTBOUND_EVENTS {
+        let partial = AssistantMessage {
+            content: vec![],
+            api: "faux".into(),
+            provider: "faux".into(),
+            model: "faux".into(),
+            response_id: None,
+            usage: Usage::default(),
+            stop_reason: StopReason::Stop,
+            error_message: None,
+            timestamp: 0,
+        };
+        queue.push_bounded(AgentEvent::MessageUpdate {
+            message: partial.clone(),
+            assistant_message_event: AssistantMessageEvent::TextDelta {
+                content_index: 0,
+                delta: format!("d{i}"),
+                partial,
+            },
+        });
+    }
+    queue.push_bounded(AgentEvent::AgentEnd {
+        messages: Vec::new(),
+    });
+    assert!(
+        queue
+            .events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::AgentEnd { .. })),
+        "AgentEnd boundary event must never be dropped under MessageUpdate flood"
+    );
+    assert_eq!(queue.events.len(), MAX_QUEUED_OUTBOUND_EVENTS);
+}

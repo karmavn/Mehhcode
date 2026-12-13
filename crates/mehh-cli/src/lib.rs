@@ -79,7 +79,7 @@ pub struct CliArgs {
     #[arg(
         long = "permission-mode",
         value_name = "MODE",
-        help = "Approval mode (e.g. default, plan, accept-edits, bypass)",
+        help = mehh_coding_agent::PermissionMode::CLI_HELP,
         help_heading = "Sandbox & Permissions"
     )]
     pub permission_mode: Option<String>,
@@ -180,7 +180,7 @@ pub struct CliArgs {
 
     #[arg(
         long = "list-models",
-        help = "Print available catalog and custom models as JSON lines and exit",
+        help = "Print available catalog and custom models and exit",
         help_heading = "Model & Provider"
     )]
     pub list_models: bool,
@@ -227,7 +227,7 @@ pub struct CliArgs {
     #[arg(
         long = "models",
         value_name = "MODELS",
-        help = "Comma/space-separated list of scoped models for Ctrl+P cycling",
+        help = "Comma/space-separated list of scoped models for Alt+M model cycling",
         help_heading = "Model & Provider"
     )]
     pub models: Option<String>,
@@ -258,7 +258,7 @@ pub struct CliArgs {
     #[arg(
         long = "export",
         value_name = "SESSION_FILE",
-        help = "Export a saved session .jsonl file to standalone HTML",
+        help = "Export a saved session .jsonl file to JSONL",
         help_heading = "Session"
     )]
     pub export: Option<PathBuf>,
@@ -308,7 +308,7 @@ pub struct CliArgs {
 
     #[arg(
         long = "no-context-files",
-        help = "Skip loading AGENTS.md / MEHH.md context files",
+        help = "Skip loading AGENTS.override.md / AGENTS.md / CLAUDE.md context files",
         help_heading = "Model & Provider"
     )]
     pub no_context_files: bool,
@@ -323,7 +323,7 @@ pub struct CliArgs {
 
     #[arg(
         long = "approve",
-        help = "Approve workspace trust/project commands automatically",
+        help = "Auto-approve tool calls in this session without granting workspace trust",
         help_heading = "Sandbox & Permissions"
     )]
     pub approve: bool,
@@ -338,7 +338,7 @@ pub struct CliArgs {
     #[arg(
         long = "sandbox",
         value_name = "POLICY",
-        help = "Filesystem sandbox policy: off, workspace-write, or read-only",
+        help = mehh_coding_agent::SandboxPolicy::CLI_HELP,
         help_heading = "Sandbox & Permissions"
     )]
     pub sandbox: Option<String>,
@@ -346,7 +346,7 @@ pub struct CliArgs {
     #[arg(
         long = "sandbox-net",
         value_name = "MODE",
-        help = "Network access mode inside sandbox: off, allowlist, or full",
+        help = mehh_coding_agent::NetworkMode::CLI_HELP,
         help_heading = "Sandbox & Permissions"
     )]
     pub sandbox_net: Option<String>,
@@ -369,7 +369,7 @@ pub struct CliArgs {
     #[arg(
         long = "sandbox-backend",
         value_name = "BACKEND",
-        help = "Select OS sandbox backend: auto, native, or none",
+        help = mehh_coding_agent::SandboxBackendPreference::CLI_HELP,
         help_heading = "Sandbox & Permissions"
     )]
     pub sandbox_backend: Option<String>,
@@ -1605,5 +1605,36 @@ mod tests {
             suggest_closest("bogus", &["text", "json", "rpc", "interactive"]),
             None
         );
+    }
+
+    #[test]
+    fn cli_help_uses_accurate_flags_and_no_drifted_terms() {
+        use clap::CommandFactory;
+        let help = CliArgs::command().render_long_help().to_string();
+        for forbidden in [
+            "accept-edits",
+            "bypass",
+            "standalone HTML",
+            "as JSON lines",
+            "MEHH.md",
+            "Ctrl+P cycling",
+            "Approve workspace trust",
+        ] {
+            assert!(
+                !help.contains(forbidden),
+                "drifted help text '{forbidden}' must not appear in:\n{help}"
+            );
+        }
+        for expected in [
+            "smart_approve",
+            "full-access",
+            "AGENTS.override.md",
+            "Alt+M",
+        ] {
+            assert!(
+                help.contains(expected),
+                "expected '{expected}' in CLI help:\n{help}"
+            );
+        }
     }
 }

@@ -777,6 +777,80 @@ impl SessionManager {
         Self::load_existing_file(resolved)
     }
 
+    /// Opens an existing session file on disk after validating session-store and security boundaries.
+    ///
+    /// Direct non-symlink `.jsonl` files inside `session_dir_for_cwd(cwd)` or `active_session_dir`
+    /// (excluding `~/.mehh/agent/*`) are permitted without requiring workspace-only containment.
+    /// All other paths must pass both `path_policy.validate` and `!is_protected_resolved_path`.
+    pub fn open_session_checked(
+        raw_path: &Path,
+        cwd: &Path,
+        active_session_dir: Option<&Path>,
+        path_policy: &mehh_tools::core::context::PathPolicy,
+        _trusted: bool,
+    ) -> Result<Self> {
+        let resolved = if raw_path.is_absolute() {
+            raw_path.to_path_buf()
+        } else {
+            cwd.join(raw_path)
+        };
+
+        let norm_target = mehh_tools::core::context::normalize_path_for_comparison(
+            &mehh_tools::core::context::canonicalize_lossy(&resolved),
+        );
+        let agent_dir_norm = crate::user_home_dir().map(|h| {
+            mehh_tools::core::context::normalize_path_for_comparison(
+                &mehh_tools::core::context::canonicalize_lossy(&h.join(".mehh").join("agent")),
+            )
+        });
+        let in_agent_dir = agent_dir_norm
+            .as_ref()
+            .is_some_and(|ad| norm_target == *ad || norm_target.starts_with(ad));
+        if in_agent_dir {
+            anyhow::bail!("Session path points to a protected directory or credential file");
+        }
+
+        let is_direct_non_symlink_jsonl = std::fs::symlink_metadata(&resolved)
+            .ok()
+            .is_some_and(|meta| !meta.file_type().is_symlink() && meta.file_type().is_file())
+            && resolved
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("jsonl"));
+
+        let in_allowed_session_dir = if is_direct_non_symlink_jsonl {
+            let parent_norm = resolved.parent().map(|p| {
+                mehh_tools::core::context::normalize_path_for_comparison(
+                    &mehh_tools::core::context::canonicalize_lossy(p),
+                )
+            });
+            let default_dir_norm = session_dir_for_cwd(cwd).ok().map(|d| {
+                mehh_tools::core::context::normalize_path_for_comparison(
+                    &mehh_tools::core::context::canonicalize_lossy(&d),
+                )
+            });
+            let active_dir_norm = active_session_dir.map(|d| {
+                mehh_tools::core::context::normalize_path_for_comparison(
+                    &mehh_tools::core::context::canonicalize_lossy(d),
+                )
+            });
+            parent_norm.is_some_and(|pn| {
+                default_dir_norm.as_ref() == Some(&pn) || active_dir_norm.as_ref() == Some(&pn)
+            })
+        } else {
+            false
+        };
+
+        if !in_allowed_session_dir {
+            path_policy.validate(&resolved).map_err(|e| anyhow!("{e}"))?;
+            if crate::tool_inspection::is_protected_resolved_path(&norm_target.to_string_lossy()) {
+                anyhow::bail!("Session path points to a protected directory or credential file");
+            }
+        }
+
+        Self::load_existing_file(resolved)
+    }
+
     fn init_file_with_id(file_path: PathBuf, cwd_buf: &Path, id: String) -> Result<Self> {
         let header = SessionHeader {
             kind: "session".to_string(),

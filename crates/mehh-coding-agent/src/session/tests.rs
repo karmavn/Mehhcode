@@ -2123,3 +2123,94 @@ fn list_sessions_handles_large_tool_result_subsequent_rename_branch_and_reordere
     assert_eq!(listed_bad.len(), 1);
     assert_eq!(listed_bad[0].entry_count, 1);
 }
+
+#[test]
+fn open_session_checked_enforces_session_dir_and_protected_path_boundaries() {
+    let _env_lock = crate::ENV_MUTEX.blocking_lock();
+    let temp = crate::TempTestDir::new("open_session_checked");
+    let fake_home = temp.path().join("home");
+    let ws = temp.path().join("ws");
+    create_dir_all(&fake_home).unwrap();
+    create_dir_all(&ws).unwrap();
+    let _home_guard = crate::HomeGuard::enter(&fake_home, &_env_lock);
+
+    // 1. Direct non-symlink .jsonl inside session_dir_for_cwd(&ws) is allowed even under WorkspaceOnly.
+    let default_sess_dir = session_dir_for_cwd(&ws).unwrap();
+    create_dir_all(&default_sess_dir).unwrap();
+    let default_sess_file = default_sess_dir.join("s1.jsonl");
+    let _ = SessionManager::open_file(&default_sess_file, &ws).unwrap();
+    let ws_policy = mehh_tools::core::context::PathPolicy::WorkspaceOnly(vec![ws.clone()]);
+    assert!(
+        SessionManager::open_session_checked(&default_sess_file, &ws, None, &ws_policy, false)
+            .is_ok(),
+        "direct .jsonl in session_dir_for_cwd must be allowed"
+    );
+
+    // 2. Custom active_session_dir (--session-dir) direct .jsonl is allowed.
+    let custom_dir = temp.path().join("custom_sessions");
+    create_dir_all(&custom_dir).unwrap();
+    let custom_file = custom_dir.join("s2.jsonl");
+    let _ = SessionManager::open_file(&custom_file, &ws).unwrap();
+    assert!(
+        SessionManager::open_session_checked(
+            &custom_file,
+            &ws,
+            Some(&custom_dir),
+            &ws_policy,
+            false
+        )
+        .is_ok(),
+        "direct .jsonl in custom active_session_dir must be allowed"
+    );
+
+    // 3. Protected file under ~/.mehh/agent/auth.json is ALWAYS rejected even with Unrestricted policy.
+    let agent_dir = fake_home.join(".mehh").join("agent");
+    create_dir_all(&agent_dir).unwrap();
+    let auth_jsonl = agent_dir.join("auth.jsonl");
+    let _ = SessionManager::open_file(&auth_jsonl, &ws).unwrap();
+    assert!(
+        SessionManager::open_session_checked(
+            &auth_jsonl,
+            &ws,
+            Some(&agent_dir),
+            &mehh_tools::core::context::PathPolicy::Unrestricted,
+            true,
+        )
+        .is_err(),
+        "files under ~/.mehh/agent must always be rejected"
+    );
+
+    // 4. Protected .env inside workspace is rejected even when trusted.
+    let env_file = ws.join(".env");
+    std::fs::write(&env_file, "{\"type\":\"session\",\"version\":3,\"id\":\"x\",\"timestamp\":\"2026-01-01T00:00:00Z\",\"cwd\":\".\"}\n").unwrap();
+    assert!(
+        SessionManager::open_session_checked(
+            &env_file,
+            &ws,
+            None,
+            &mehh_tools::core::context::PathPolicy::Unrestricted,
+            true,
+        )
+        .is_err(),
+        "protected .env file must fail closed"
+    );
+
+    // 5. Symlink inside session_dir pointing to ~/.mehh/agent/auth.json must be rejected.
+    #[cfg(unix)]
+    let linked = std::os::unix::fs::symlink(&auth_jsonl, default_sess_dir.join("sneaky.jsonl")).is_ok();
+    #[cfg(windows)]
+    let linked = std::os::windows::fs::symlink_file(&auth_jsonl, default_sess_dir.join("sneaky.jsonl")).is_ok();
+    if linked {
+        assert!(
+            SessionManager::open_session_checked(
+                &default_sess_dir.join("sneaky.jsonl"),
+                &ws,
+                None,
+                &ws_policy,
+                false
+            )
+            .is_err(),
+            "symlink inside session_dir pointing to protected file must be rejected"
+        );
+    }
+}

@@ -177,7 +177,6 @@ fn dir_has_local_trust_targets(dir: &Path) -> bool {
     let mehh_dir = dir.join(".mehh");
     if mehh_dir.is_dir()
         && (mehh_dir.join("mcp.json").exists()
-            || mehh_dir.join("models.json").exists()
             || mehh_dir.join("settings.json").exists()
             || mehh_dir.join("permissions.json").exists()
             || mehh_dir.join("MOIM.md").exists()
@@ -411,7 +410,6 @@ mod tests {
             "CLAUDE.md",
             "CLAUDE.MD",
             ".mehh/MOIM.md",
-            ".mehh/models.json",
             ".mehh/permissions.json",
         ] {
             let full = cwd.join(rel);
@@ -670,5 +668,17 @@ mod tests {
         let reloaded = TrustStore::load_from(&store_path).unwrap();
         assert_eq!(reloaded.get(&proj_a), Some(TrustLevel::Trusted));
         assert_eq!(reloaded.get(&proj_b), Some(TrustLevel::Untrusted));
+    }
+
+    #[test]
+    fn mehh_models_json_alone_does_not_trigger_local_trust_targets() {
+        let dir = crate::TempTestDir::new("trust_models_json");
+        std::fs::create_dir_all(dir.path().join(".git")).unwrap();
+        std::fs::create_dir_all(dir.path().join(".mehh")).unwrap();
+        std::fs::write(dir.path().join(".mehh").join("models.json"), "{}").unwrap();
+        assert!(
+            !dir_has_local_trust_targets(dir.path()),
+            ".mehh/models.json is not loaded by models_config.rs and must not trigger local trust prompt"
+        );
     }
 }

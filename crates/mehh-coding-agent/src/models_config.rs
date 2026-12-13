@@ -632,18 +632,34 @@ pub fn lookup_provider_api_key(provider: &str, models_file: Option<&Path>) -> Re
     let clean = mehh_ai::strip_utf8_bom(&raw);
     let parsed: ModelsFile = serde_json::from_str(clean)
         .with_context(|| format!("Failed to parse models config '{}'", resolved.display()))?;
+    let mut seen_providers = HashSet::new();
+    let mut matched_key = None;
     for (provider_name, cfg) in parsed.providers {
-        if provider_name.trim().eq_ignore_ascii_case(provider.trim()) {
-            let key = cfg
+        let provider_trimmed = provider_name.trim();
+        if provider_trimmed.is_empty() {
+            bail!(
+                "Provider key in models config '{}' cannot be empty",
+                resolved.display()
+            );
+        }
+        let provider_key = provider_trimmed.to_ascii_lowercase();
+        if !seen_providers.insert(provider_key) {
+            bail!(
+                "Duplicate provider entry '{}' in models config '{}'",
+                provider_trimmed,
+                resolved.display()
+            );
+        }
+        if provider_trimmed.eq_ignore_ascii_case(provider.trim()) {
+            matched_key = cfg
                 .api_key
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
-            return Ok(key);
         }
     }
-    Ok(None)
+    Ok(matched_key)
 }
 
 impl ModelRegistry {
@@ -2306,6 +2322,28 @@ mod tests {
                 .resolve_exact("openai", "discovered-test-99")
                 .map(|m| m.name),
             Some("Discovered 99".to_string())
+        );
+    }
+
+    #[test]
+    fn lookup_provider_api_key_rejects_case_insensitive_duplicate_providers() {
+        let dir = crate::TempTestDir::new("models_dup_lookup");
+        let path = dir.path().join("models.json");
+        std::fs::write(
+            &path,
+            r#"{
+                "providers": {
+                    "OpenAI": { "apiKey": "sk-first" },
+                    "openai": { "apiKey": "sk-second" }
+                }
+            }"#,
+        )
+        .unwrap();
+        let err = lookup_provider_api_key("openai", Some(&path)).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("Duplicate provider entry"),
+            "expected duplicate provider error, got: {msg}"
         );
     }
 }

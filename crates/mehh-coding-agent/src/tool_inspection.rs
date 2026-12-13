@@ -68,6 +68,11 @@ pub enum PermissionMode {
     Chat,
 }
 
+impl PermissionMode {
+    pub const CLI_HELP: &'static str =
+        "Approval mode: auto, smart_approve (smart), approve, or chat";
+}
+
 impl std::str::FromStr for PermissionMode {
     type Err = String;
 
