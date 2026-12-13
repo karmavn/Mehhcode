@@ -21,7 +21,7 @@ use super::html_markdown::{
     strip_markdown_to_text,
 };
 use super::mcp_rpc::{read_bounded_body, send_cancellable_request};
-use super::output::format_fetch_content_async;
+use super::output::format_fetch_content_with_intent_async;
 use super::router::ProgressFn;
 use super::types::{ProviderError, WebProviderChoice};
 use super::{LazyWebRuntime, WebRuntime, WebRuntimeHandle};
@@ -174,6 +174,10 @@ impl AgentTool for WebFetchTool {
                 "timeout": {
                     "type": "integer",
                     "description": "Optional timeout in seconds (default: 30, max: 120)"
+                },
+                "intent": {
+                    "type": "string",
+                    "description": "Optional question or focus keywords; for long markdown/text pages (> 8000 chars), extracts relevant passages inline while still saving the full page to disk."
                 }
             },
             "required": ["url"]
@@ -335,8 +339,23 @@ impl AgentTool for WebFetchTool {
             }
         };
 
+        let intent = params
+            .get("intent")
+            .filter(|v| !v.is_null())
+            .or_else(|| params.get("query").filter(|v| !v.is_null()))
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+
         let ext = format.spill_extension(&content_type).to_string();
-        let formatted = format_fetch_content_async(content, ext).await?;
+        let raw_bytes = content.len();
+        let formatted = format_fetch_content_with_intent_async(
+            content,
+            ext,
+            intent,
+            format != FetchFormat::Html,
+        )
+        .await?;
+        let sent_bytes = formatted.text.len();
         Ok(AgentToolResult {
             content: vec![mehh_ai::ToolResultContentBlock::Text(mehh_ai::TextContent {
                 text: formatted.text,
@@ -347,6 +366,10 @@ impl AgentTool for WebFetchTool {
                 "contentType": content_type,
                 "truncated": formatted.truncated,
                 "spilledPath": formatted.spilled_path.map(|p| p.to_string_lossy().replace('\\', "/")),
+                "contextSavings": {
+                    "rawBytes": raw_bytes,
+                    "sentBytes": sent_bytes,
+                },
             })),
             ..Default::default()
         })

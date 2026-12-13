@@ -187,6 +187,66 @@ pub fn format_fetch_content(content: &str, extension: &str) -> Result<FormattedO
     ))
 }
 
+const INTENT_EXTRACT_MIN_CHARS: usize = 8_000;
+const INTENT_EXTRACT_MAX_CHARS: usize = 3_600;
+
+/// Async fetch formatter with optional intent-focused passage extraction (`> 8,000` chars
+/// for non-HTML outputs): always writes the full spill file to `spill_dir()` and returns
+/// ~3–4 KB relevant passages when `intent` hits, falling back cleanly to `format_fetch_content`.
+pub(crate) async fn format_fetch_content_with_intent_async(
+    content: String,
+    extension: String,
+    intent: Option<String>,
+    allow_intent_extract: bool,
+) -> Result<FormattedOutput, String> {
+    let intent_trimmed = intent
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    if allow_intent_extract {
+        if let Some(intent_str) = intent_trimmed {
+            if content.len() > INTENT_EXTRACT_MIN_CHARS
+                && content.chars().count() > INTENT_EXTRACT_MIN_CHARS
+            {
+                return tokio::task::spawn_blocking(move || {
+                    let terms = crate::web::native::rank::tokenize_query_terms(&intent_str);
+                    if !terms.is_empty() {
+                        if let Some(passages) =
+                            crate::web::native::rank::extract_relevant_passages_scored(
+                                &terms,
+                                &content,
+                                INTENT_EXTRACT_MAX_CHARS,
+                            )
+                        {
+                            let spilled_path = write_spill_file(&content, &extension)?;
+                            let path_display = spilled_path.to_string_lossy().replace('\\', "/");
+                            let body = format!(
+                                "[Intent-filtered passages for \"{}\". Full content ({} bytes) saved to {}]\n\n{}",
+                                intent_str,
+                                content.len(),
+                                path_display,
+                                passages.text
+                            );
+                            return Ok(FormattedOutput {
+                                text: body,
+                                truncated: true,
+                                spilled_path: Some(spilled_path),
+                            });
+                        }
+                    }
+                    format_fetch_content(&content, &extension)
+                })
+                .await
+                .map_err(|e| format!("Failed joining web fetch intent extraction task: {e}"))?;
+            }
+        }
+    }
+
+    format_fetch_content_async(content, extension).await
+}
+
 /// Async version of [`format_fetch_content`] that offloads disk spill I/O to a blocking worker thread.
 pub(crate) async fn format_fetch_content_async(
     content: String,
@@ -236,6 +296,18 @@ fn byte_index_at_char_from_end(s: &str, tail_chars: usize) -> usize {
         .nth(tail_chars - 1)
         .map(|(idx, _)| idx)
         .unwrap_or(0)
+}
+
+/// Returns the canonical per-user directory used by `web_fetch` spill files.
+pub fn spill_dir() -> PathBuf {
+    #[cfg(unix)]
+    {
+        unix_spill_dir()
+    }
+    #[cfg(not(unix))]
+    {
+        std::env::temp_dir().join("mehh-web-fetch")
+    }
 }
 
 #[cfg(unix)]
@@ -318,7 +390,7 @@ fn write_spill_file(content: &str, extension: &str) -> Result<PathBuf, String> {
         use std::io::Write;
         use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 
-        let dir = unix_spill_dir();
+        let dir = spill_dir();
         if let Err(e) = std::fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
@@ -365,7 +437,7 @@ fn write_spill_file(content: &str, extension: &str) -> Result<PathBuf, String> {
     #[cfg(not(unix))]
     let path = {
         use std::io::Write;
-        let dir = std::env::temp_dir().join("mehh-web-fetch");
+        let dir = spill_dir();
         std::fs::create_dir_all(&dir)
             .map_err(|e| format!("Failed creating web fetch spill directory: {e}"))?;
         let dir_meta = std::fs::symlink_metadata(&dir)
@@ -459,6 +531,46 @@ mod tests {
         assert!(read_back.contains(mid_line.trim_end()));
         assert!(read_back.contains(tail_line.trim_end()));
         let _ = std::fs::remove_file(spilled);
+    }
+
+    #[tokio::test]
+    async fn test_intent_extract_spills_full_page_and_returns_compact_passages() {
+        let mut md = String::new();
+        for i in 0..120 {
+            md.push_str(&format!(
+                "## Section {i}\nUnrelated boilerplate paragraph number {i} discussing general web navigation and cookies.\n\n"
+            ));
+        }
+        md.push_str("## Tokyon Configuration Guide\nTo configure `max_keepalive_connections` and `tokio::time::sleep` timeouts cleanly, pass explicit timeout durations.\n\n");
+        assert!(md.chars().count() > 8_000);
+
+        let out = format_fetch_content_with_intent_async(
+            md.clone(),
+            "md".to_string(),
+            Some("tokio sleep timeouts".to_string()),
+            true,
+        )
+        .await
+        .unwrap();
+        assert!(out.truncated);
+        let spilled = out.spilled_path.clone().unwrap();
+        assert!(spilled.starts_with(spill_dir()));
+        assert!(out.text.len() < md.len() / 2, "expected huge reduction: {}", out.text.len());
+        assert!(out.text.contains("tokio::time::sleep"), "{}", out.text);
+        let _ = std::fs::remove_file(spilled);
+
+        // When allow_intent_extract is false (e.g. Html), must skip intent filtering.
+        let small_html = format!("<html><body><p>tokio sleep timeouts</p>{}</body></html>", "x".repeat(8_500));
+        let html_out = format_fetch_content_with_intent_async(
+            small_html.clone(),
+            "html".to_string(),
+            Some("tokio sleep timeouts".to_string()),
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(!html_out.truncated);
+        assert_eq!(html_out.text, small_html);
     }
 
     #[test]

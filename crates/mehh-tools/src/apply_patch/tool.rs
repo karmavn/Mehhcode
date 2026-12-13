@@ -1114,6 +1114,7 @@ impl AgentTool for ApplyPatchTool {
 
             execute_patch_phase2_with_undo_guard(&prepared, undo_store.as_deref(), &touched_keys)
                 .await?;
+            crate::core::index::invalidate_workspace_index_for_path(&self.cwd);
 
             let file_count = prepared.len();
             let (summary_lines, files_json, undo_ops, diff_inputs) =

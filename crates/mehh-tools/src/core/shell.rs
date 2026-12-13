@@ -784,6 +784,8 @@ pub(crate) async fn execute_shell_tool(
     )
     .await?;
 
+    crate::core::index::invalidate_workspace_index_for_path(cwd);
+
     finalize_shell_tool_result(outcome, sandbox_cfg.policy)
 }
 

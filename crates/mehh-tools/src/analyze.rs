@@ -768,6 +768,155 @@ fn extract_symbols_for_file(path: &Path, content: &str) -> Vec<SymbolSpan> {
     extract_symbols_from_lines(path, &lines)
 }
 
+fn analyze_repo_map(
+    cwd: &Path,
+    dir_path: &Path,
+    cancel: &CancellationToken,
+) -> Result<String, String> {
+    const MAX_REPO_MAP_BYTES: usize = 6_000;
+    const REPO_MAP_TRUNCATED_FOOTER: &str = "\n... [repo_map truncated at 6000 byte cap]\n";
+    let explicit_protected = context::path_targets_protected_credential(cwd, dir_path);
+
+    let is_supported_src = |p: &Path| -> bool {
+        matches!(
+            p.extension().and_then(|e| e.to_str()).unwrap_or(""),
+            "rs" | "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "py" | "go"
+        )
+    };
+
+    let canon_cwd = context::canonicalize_lossy(cwd);
+    let canon_dir = context::canonicalize_lossy(dir_path);
+    let mut candidates: Vec<(String, PathBuf)> = Vec::new();
+
+    let mut used_shared = false;
+    if let Ok(sub_rel) = canon_dir.strip_prefix(&canon_cwd) {
+        let sub_prefix = sub_rel
+            .to_string_lossy()
+            .replace('\\', "/")
+            .trim_matches('/')
+            .to_string();
+        let snap = crate::core::index::get_or_build_workspace_index(
+            cwd,
+            explicit_protected,
+            Some(cancel),
+        )?;
+        if !(snap.truncated && !sub_prefix.is_empty()) {
+            used_shared = true;
+            let prefix_with_slash = if sub_prefix.is_empty() {
+                None
+            } else {
+                Some(format!("{sub_prefix}/"))
+            };
+            for entry in snap.entries.iter() {
+                if cancel.is_cancelled() {
+                    return Err("Tool execution cancelled".to_string());
+                }
+                let rel_str = match prefix_with_slash.as_deref() {
+                    Some(pfx) => match entry.rel_path.strip_prefix(pfx) {
+                        Some(s) => s,
+                        None => continue,
+                    },
+                    None => entry.rel_path.as_str(),
+                };
+                if is_supported_src(&entry.abs_path) {
+                    candidates.push((rel_str.to_string(), entry.abs_path.clone()));
+                }
+            }
+        }
+    }
+
+    if !used_shared {
+        let mut builder = WalkBuilder::new(dir_path);
+        builder
+            .standard_filters(true)
+            .require_git(false)
+            .sort_by_file_name(|a, b| a.cmp(b))
+            .filter_entry(move |entry| {
+                let name = entry.file_name().to_string_lossy();
+                if name == ".git" {
+                    return false;
+                }
+                explicit_protected || !context::is_protected_credential_name(&name)
+            });
+        for entry in builder.build().flatten() {
+            if cancel.is_cancelled() {
+                return Err("Tool execution cancelled".to_string());
+            }
+            if !entry.file_type().is_some_and(|ft| ft.is_file()) {
+                continue;
+            }
+            let abs = entry.into_path();
+            if !is_supported_src(&abs) {
+                continue;
+            }
+            let rel = abs
+                .strip_prefix(dir_path)
+                .unwrap_or(&abs)
+                .to_string_lossy()
+                .replace('\\', "/");
+            candidates.push((rel, abs));
+            if candidates.len() >= MAX_WALK_ENTRIES {
+                break;
+            }
+        }
+    }
+
+    let mut out = format!("Repo Map ({}):\n", dir_path.display());
+    let cap_budget = MAX_REPO_MAP_BYTES.saturating_sub(REPO_MAP_TRUNCATED_FOOTER.len());
+    let mut truncated = false;
+    let mut mapped_files = 0usize;
+
+    for (rel, abs) in &candidates {
+        if cancel.is_cancelled() {
+            return Err("Tool execution cancelled".to_string());
+        }
+        let Ok(meta) = std::fs::metadata(abs) else {
+            continue;
+        };
+        if meta.len() > MAX_ANALYZE_FILE_BYTES {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(abs) else {
+            continue;
+        };
+        if bytes.contains(&0) {
+            continue;
+        }
+        let Ok(content) = std::str::from_utf8(&bytes) else {
+            continue;
+        };
+        let syms = extract_symbols_for_file(abs, content);
+        if syms.is_empty() {
+            continue;
+        }
+        let sym_list: Vec<String> = syms
+            .iter()
+            .take(12)
+            .map(|s| format!("{} {}", s.kind, s.name))
+            .collect();
+        let extra = if syms.len() > 12 {
+            format!(" (+{})", syms.len() - 12)
+        } else {
+            String::new()
+        };
+        let line = format!("{rel}: {}{extra}\n", sym_list.join(", "));
+        if out.len().saturating_add(line.len()) > cap_budget {
+            truncated = true;
+            break;
+        }
+        out.push_str(&line);
+        mapped_files += 1;
+    }
+
+    if mapped_files == 0 && !truncated {
+        out.push_str("(no recognized source symbols found)\n");
+    }
+    if truncated {
+        out.push_str(REPO_MAP_TRUNCATED_FOOTER.trim_start_matches('\n'));
+    }
+    Ok(out)
+}
+
 fn analyze_structure(
     cwd: &Path,
     dir_path: &Path,
@@ -1034,8 +1183,8 @@ impl AgentTool for AnalyzeTool {
                 },
                 "mode": {
                     "type": "string",
-                    "enum": ["symbols", "structure", "focus"],
-                    "description": "Analysis mode: 'symbols', 'structure', or 'focus'"
+                    "enum": ["symbols", "structure", "focus", "repo_map"],
+                    "description": "Analysis mode: 'symbols', 'structure', 'focus', or 'repo_map'"
                 },
                 "symbol": {
                     "type": "string",
@@ -1154,9 +1303,26 @@ impl AgentTool for AnalyzeTool {
                     .await
                     .map_err(|e| format!("Analyze task failed: {e}"))??
             }
+            "repo_map" => {
+                if meta.is_none() {
+                    return Err(format!("Directory not found: {}", resolved_path.display()));
+                }
+                if !is_dir {
+                    return Err(format!(
+                        "Path is not a directory: {}",
+                        resolved_path.display()
+                    ));
+                }
+                let cwd = self.cwd.clone();
+                let path = resolved_path.clone();
+                let token = cancellation_token.clone();
+                tokio::task::spawn_blocking(move || analyze_repo_map(&cwd, &path, &token))
+                    .await
+                    .map_err(|e| format!("Analyze task failed: {e}"))??
+            }
             unknown => {
                 return Err(format!(
-                    "Unknown analysis mode '{}'. Supported modes: 'symbols', 'structure', 'focus'",
+                    "Unknown analysis mode '{}'. Supported modes: 'symbols', 'structure', 'focus', 'repo_map'",
                     unknown
                 ));
             }
@@ -1374,5 +1540,38 @@ mod tests {
         assert_eq!(names, vec!["real_fn", "after"]);
         assert_eq!(py_syms[0].start_line, 9);
         assert_eq!(py_syms[0].end_line, 16);
+    }
+
+    #[tokio::test]
+    async fn analyze_repo_map_builds_compact_symbol_index_under_6kb() {
+        let dir = crate::TempTestDir::new("analyze_repo_map");
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(
+            dir.path().join("src/mod_a.rs"),
+            "pub struct Engine {}\npub fn start_engine() {}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join(".env"),
+            "fn secret_leak() {}\n",
+        )
+        .unwrap();
+
+        let tool = AnalyzeTool::new(dir.path().to_path_buf());
+        let params = json!({ "path": ".", "mode": "repo_map" })
+            .as_object()
+            .unwrap()
+            .clone();
+        let res = tool
+            .execute("tc", params, CancellationToken::new(), None)
+            .await
+            .unwrap();
+        let txt = match &res.content[0] {
+            mehh_ai::ToolResultContentBlock::Text(t) => t.text.clone(),
+            _ => panic!("expected text"),
+        };
+        assert!(txt.len() <= 6_000, "repo_map exceeded 6KB: {}", txt.len());
+        assert!(txt.contains("src/mod_a.rs: struct Engine, fn start_engine"), "{txt}");
+        assert!(!txt.contains("secret_leak"), "protected files must be excluded: {txt}");
     }
 }

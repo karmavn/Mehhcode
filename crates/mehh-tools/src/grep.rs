@@ -141,9 +141,83 @@ fn search_in_file(
     (output_lines, match_count, match_cut_ends)
 }
 
-fn read_grep_file_bounded(path: &std::path::Path) -> std::io::Result<Option<Vec<u8>>> {
+enum BoundedGrepFile {
+    Text(Vec<u8>),
+    Binary,
+    TooLarge,
+}
+
+const GREP_PROBE_BYTES: usize = 8 * 1024;
+
+fn is_known_binary_extension(path: &std::path::Path) -> bool {
+    let Some(ext) = path.extension().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "png"
+            | "jpg"
+            | "jpeg"
+            | "gif"
+            | "webp"
+            | "ico"
+            | "pdf"
+            | "zip"
+            | "tar"
+            | "gz"
+            | "bz2"
+            | "xz"
+            | "7z"
+            | "wasm"
+            | "exe"
+            | "dll"
+            | "so"
+            | "dylib"
+            | "pdb"
+            | "o"
+            | "a"
+            | "rlib"
+            | "rmeta"
+            | "class"
+            | "jar"
+            | "pyc"
+            | "ttf"
+            | "otf"
+            | "woff"
+            | "woff2"
+            | "mp3"
+            | "mp4"
+            | "mov"
+            | "avi"
+            | "sqlite"
+            | "db"
+            | "bin"
+    )
+}
+
+fn read_grep_file_probed(path: &std::path::Path) -> std::io::Result<BoundedGrepFile> {
     use std::io::Read;
-    let file = std::fs::File::open(path)?;
+    let mut file = std::fs::File::open(path)?;
+    let mut probe = [0u8; GREP_PROBE_BYTES];
+    let mut probe_len = 0usize;
+    while probe_len < GREP_PROBE_BYTES {
+        match file.read(&mut probe[probe_len..]) {
+            Ok(0) => break,
+            Ok(n) => probe_len += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    if probe[..probe_len].contains(&0) {
+        return Ok(BoundedGrepFile::Binary);
+    }
+    if (probe_len as u64) > GREP_MAX_FILE_BYTES {
+        return Ok(BoundedGrepFile::TooLarge);
+    }
+    if probe_len < GREP_PROBE_BYTES {
+        return Ok(BoundedGrepFile::Text(probe[..probe_len].to_vec()));
+    }
+
     let cap = file
         .metadata()
         .map(|m| {
@@ -151,14 +225,56 @@ fn read_grep_file_bounded(path: &std::path::Path) -> std::io::Result<Option<Vec<
                 .saturating_add(1)
                 .min(GREP_MAX_FILE_BYTES.saturating_add(1)) as usize
         })
-        .unwrap_or(0);
+        .unwrap_or(GREP_PROBE_BYTES)
+        .max(GREP_PROBE_BYTES);
     let mut buf = Vec::with_capacity(cap);
-    file.take(GREP_MAX_FILE_BYTES.saturating_add(1))
-        .read_to_end(&mut buf)?;
+    buf.extend_from_slice(&probe[..probe_len]);
+    let rem_cap = GREP_MAX_FILE_BYTES.saturating_sub(probe_len as u64).saturating_add(1);
+    file.take(rem_cap).read_to_end(&mut buf)?;
     if buf.len() as u64 > GREP_MAX_FILE_BYTES {
-        return Ok(None);
+        return Ok(BoundedGrepFile::TooLarge);
     }
-    Ok(Some(buf))
+    // Continue scanning bytes beyond the initial 8 KiB probe for NUL bytes.
+    if buf[probe_len..].contains(&0) {
+        return Ok(BoundedGrepFile::Binary);
+    }
+    Ok(BoundedGrepFile::Text(buf))
+}
+
+fn read_grep_file_bounded(path: &std::path::Path) -> std::io::Result<Option<Vec<u8>>> {
+    match read_grep_file_probed(path)? {
+        BoundedGrepFile::Text(b) => Ok(Some(b)),
+        BoundedGrepFile::Binary => {
+            // Preserve NUL marker for direct single-file invocations that report "appears to be binary".
+            Ok(Some(vec![0]))
+        }
+        BoundedGrepFile::TooLarge => Ok(None),
+    }
+}
+
+fn extract_literal_prefilter(pattern: &str, literal: bool, ignore_case: bool) -> Option<(String, bool)> {
+    if pattern.is_empty() {
+        return None;
+    }
+    let is_plain_literal = literal
+        || !pattern.chars().any(|c| {
+            matches!(
+                c,
+                '\\' | '.' | '+' | '*' | '?' | '(' | ')' | '|' | '[' | ']' | '{' | '}' | '^' | '$'
+            )
+        });
+    if !is_plain_literal {
+        return None;
+    }
+    if ignore_case {
+        if pattern.is_ascii() {
+            Some((pattern.to_ascii_lowercase(), true))
+        } else {
+            None
+        }
+    } else {
+        Some((pattern.to_string(), false))
+    }
 }
 
 const GREP_MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;
@@ -303,6 +419,7 @@ impl AgentTool for GrepTool {
             None
         };
 
+        let literal_prefilter = extract_literal_prefilter(pattern, literal, ignore_case);
         let target_path = self.resolve_path(&search_path_str)?;
         let explicit_protected = context::path_targets_protected_credential(&self.cwd, &target_path);
         let cwd = self.cwd.clone();
@@ -421,6 +538,9 @@ impl AgentTool for GrepTool {
                             }
 
                             let file_path = entry.path();
+                            if is_known_binary_extension(file_path) {
+                                continue;
+                            }
                             // glob is relative to the requested search path, not cwd.
                             let rel_path =
                                 file_path.strip_prefix(self.target_path).unwrap_or(file_path);
@@ -485,19 +605,29 @@ impl AgentTool for GrepTool {
                                 display: &str,
                                 batch_limit: usize|
                  -> Option<(Vec<String>, usize, Vec<usize>)> {
-                    // Check the whole bounded file for NUL bytes,
-                    // not just the first 1 KB: a NUL past byte
-                    // 1024 still means the file is binary.
-                    let bytes = match read_grep_file_bounded(file_path) {
-                        Ok(Some(b)) => b,
-                        Ok(None) => {
+                    if is_known_binary_extension(file_path) {
+                        return None;
+                    }
+                    // Probe the first 8 KiB first for NUL bytes, then still scan the remaining
+                    // bounded bytes for NUL past byte 8 KiB.
+                    let bytes = match read_grep_file_probed(file_path) {
+                        Ok(BoundedGrepFile::Text(b)) => b,
+                        Ok(BoundedGrepFile::TooLarge) => {
                             saw_large_in_read.store(true, std::sync::atomic::Ordering::Relaxed);
                             return None;
                         }
-                        Err(_) => return None,
+                        Ok(BoundedGrepFile::Binary) | Err(_) => return None,
                     };
-                    if bytes.contains(&0) {
-                        return None;
+                    if let Some((ref needle, ascii_ci)) = literal_prefilter {
+                        let maybe_hit = if ascii_ci {
+                            crate::core::text::contains_ascii_ci(&bytes, needle.as_bytes())
+                        } else {
+                            let needle_bytes = needle.as_bytes();
+                            bytes.windows(needle_bytes.len()).any(|w| w == needle_bytes)
+                        };
+                        if !maybe_hit {
+                            return None;
+                        }
                     }
                     let content = std::str::from_utf8(&bytes).ok()?;
                     Some(search_in_file(display, content, &re, context, batch_limit))
@@ -1110,5 +1240,39 @@ line13\r
         assert_eq!(&lines[..cuts[0]], &lines[..4]);
         // Cut after hit_two stops at line 7 (no dropped_ctx_before or hit_three).
         assert_eq!(&lines[..cuts[1]], &lines[..7]);
+    }
+
+    #[tokio::test]
+    async fn grep_skips_binary_extensions_probes_8k_and_detects_late_nul_with_prefilter() {
+        let dir = crate::TempTestDir::new("grep_8k_probe");
+        // Known binary extension with matchable bytes inside must be skipped in dir walk.
+        std::fs::write(dir.path().join("image.png"), b"needle inside binary ext").unwrap();
+        // File with NUL inside first 8 KiB
+        let mut early_nul = vec![b'a'; 1024];
+        early_nul.push(0);
+        early_nul.extend_from_slice(b"needle after early nul");
+        std::fs::write(dir.path().join("early_nul.txt"), &early_nul).unwrap();
+        // File with NUL AFTER 8 KiB (byte 10,000) must also be skipped
+        let mut late_nul = vec![b'b'; 10_000];
+        late_nul.push(0);
+        late_nul.extend_from_slice(b"needle after late nul");
+        std::fs::write(dir.path().join("late_nul.txt"), &late_nul).unwrap();
+        // Clean text file matching case-insensitively
+        std::fs::write(dir.path().join("ok.rs"), "fn NeedLe_hit() {}\n").unwrap();
+
+        let tool = GrepTool::new(dir.path().to_path_buf());
+        let params = json!({ "pattern": "needle", "ignoreCase": true })
+            .as_object()
+            .unwrap()
+            .clone();
+        let res = tool
+            .execute("tc", params, CancellationToken::new(), None)
+            .await
+            .unwrap();
+        let txt = match &res.content[0] {
+            mehh_ai::ToolResultContentBlock::Text(t) => t.text.clone(),
+            _ => panic!("expected text"),
+        };
+        assert_eq!(txt, "ok.rs:1:fn NeedLe_hit() {}");
     }
 }

@@ -163,6 +163,7 @@ impl AgentTool for FindTool {
 
         let search_path = self.resolve_path(&search_path_str)?;
         let explicit_protected = context::path_targets_protected_credential(&self.cwd, &search_path);
+        let cwd = self.cwd.clone();
         let cancel_clone = cancel.clone();
 
         tokio::task::spawn_blocking(move || {
@@ -188,25 +189,6 @@ impl AgentTool for FindTool {
                 None
             };
 
-            let mut walker = ignore::WalkBuilder::new(&search_path);
-            walker.hidden(false);
-            walker.git_ignore(true);
-            // Apply .gitignore even when there is no .git directory.
-            walker.require_git(false);
-            walker.sort_by_file_name(|a, b| a.cmp(b));
-            walker.filter_entry(move |e| {
-                if e.depth() == 0 {
-                    return true;
-                }
-                let Some(name) = e.file_name().to_str() else {
-                    return true;
-                };
-                if name == ".git" {
-                    return false;
-                }
-                explicit_protected || !context::is_protected_credential_name(name)
-            });
-
             let mut top_paths = BoundedSortedPaths::new(limit);
             let mut total_matched = 0usize;
             let mut total_bytes = 0usize;
@@ -220,103 +202,138 @@ impl AgentTool for FindTool {
             };
             let pat_is_ascii = pat_lower.as_deref().is_some_and(str::is_ascii);
 
-            for entry_res in walker.build() {
-                if cancel_clone.is_cancelled() {
-                    return Err("Tool execution cancelled".to_string());
-                }
-
-                let entry = match entry_res {
-                    Ok(e) => e,
-                    Err(_) => continue,
-                };
-
-                if entry.depth() == 0 {
-                    continue;
-                }
-
-                // This tool finds files; directories are not results.
-                if !entry.file_type().is_some_and(|ft| ft.is_file()) {
-                    continue;
-                }
-
-                let file_path = entry.path();
-                let file_name = file_path
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("");
-
-                let mut matched = false;
-                // Fast-accept on file_name before formatting rel_str when pattern has no '/'.
-                if !pattern_has_slash {
-                    if let Some(ref matcher) = glob_matcher {
-                        if matcher.is_match(file_name) {
-                            matched = true;
-                        }
+            let matches_candidate = |rel_str: &str, file_name: &str| -> bool {
+                if let Some(ref matcher) = glob_matcher {
+                    if matcher.is_match(rel_str) || matcher.is_match(file_name) {
+                        return true;
                     }
-                    if !matched {
-                        if let Some(ref pat_lower) = pat_lower {
-                            if pat_is_ascii {
-                                if crate::core::text::contains_ascii_ci(
-                                    file_name.as_bytes(),
-                                    pat_lower.as_bytes(),
-                                ) {
-                                    matched = true;
-                                }
-                            } else if file_name.to_lowercase().contains(pat_lower) {
-                                matched = true;
+                }
+                if let Some(ref pat_l) = pat_lower {
+                    if !pattern_has_slash {
+                        if pat_is_ascii {
+                            if crate::core::text::contains_ascii_ci(
+                                file_name.as_bytes(),
+                                pat_l.as_bytes(),
+                            ) {
+                                return true;
                             }
+                        } else if file_name.to_lowercase().contains(pat_l) {
+                            return true;
+                        }
+                    }
+                    if pat_is_ascii {
+                        return crate::core::text::contains_ascii_ci(
+                            file_name.as_bytes(),
+                            pat_l.as_bytes(),
+                        ) || crate::core::text::contains_ascii_ci(
+                            rel_str.as_bytes(),
+                            pat_l.as_bytes(),
+                        );
+                    }
+                    return file_name.to_lowercase().contains(pat_l)
+                        || rel_str.to_lowercase().contains(pat_l);
+                }
+                false
+            };
+
+            // Try shared workspace index when search_path is inside cwd; fall back to
+            // targeted WalkBuilder if search_path is outside cwd or index truncated a subdir search.
+            let canon_cwd = context::canonicalize_lossy(&cwd);
+            let canon_search = context::canonicalize_lossy(&search_path);
+            let mut used_shared_index = false;
+            if let Ok(sub_rel) = canon_search.strip_prefix(&canon_cwd) {
+                let sub_prefix = sub_rel
+                    .to_string_lossy()
+                    .replace('\\', "/")
+                    .trim_matches('/')
+                    .to_string();
+                let snap = crate::core::index::get_or_build_workspace_index(
+                    &cwd,
+                    explicit_protected,
+                    Some(&cancel_clone),
+                )?;
+                if !(snap.truncated && !sub_prefix.is_empty()) {
+                    used_shared_index = true;
+                    let prefix_with_slash = if sub_prefix.is_empty() {
+                        None
+                    } else {
+                        Some(format!("{sub_prefix}/"))
+                    };
+                    for entry in snap.entries.iter() {
+                        if cancel_clone.is_cancelled() {
+                            return Err("Tool execution cancelled".to_string());
+                        }
+                        let rel_str = match prefix_with_slash.as_deref() {
+                            Some(pfx) => match entry.rel_path.strip_prefix(pfx) {
+                                Some(stripped) => stripped,
+                                None => continue,
+                            },
+                            None => entry.rel_path.as_str(),
+                        };
+                        let file_name = rel_str.rsplit('/').next().unwrap_or(rel_str);
+                        if matches_candidate(rel_str, file_name) {
+                            if total_matched >= FIND_MAX_RESULTS {
+                                result_cap_reached = true;
+                                break;
+                            }
+                            total_matched += 1;
+                            top_paths.push_cow(std::borrow::Cow::Borrowed(rel_str));
                         }
                     }
                 }
+            }
 
-                let compute_rel_str = || {
+            if !used_shared_index {
+                let mut walker = ignore::WalkBuilder::new(&search_path);
+                walker.hidden(false);
+                walker.git_ignore(true);
+                walker.require_git(false);
+                walker.sort_by_file_name(|a, b| a.cmp(b));
+                walker.filter_entry(move |e| {
+                    if e.depth() == 0 {
+                        return true;
+                    }
+                    let Some(name) = e.file_name().to_str() else {
+                        return true;
+                    };
+                    if name == ".git" {
+                        return false;
+                    }
+                    explicit_protected || !context::is_protected_credential_name(name)
+                });
+
+                for entry_res in walker.build() {
+                    if cancel_clone.is_cancelled() {
+                        return Err("Tool execution cancelled".to_string());
+                    }
+
+                    let entry = match entry_res {
+                        Ok(e) => e,
+                        Err(_) => continue,
+                    };
+
+                    if entry.depth() == 0 || !entry.file_type().is_some_and(|ft| ft.is_file()) {
+                        continue;
+                    }
+
+                    let file_path = entry.path();
+                    let file_name = file_path.file_name().and_then(|s| s.to_str()).unwrap_or("");
                     let rel_path = file_path.strip_prefix(&search_path).unwrap_or(file_path);
                     let raw_lossy = rel_path.to_string_lossy();
-                    if raw_lossy.contains('\\') {
+                    let rel_str: std::borrow::Cow<'_, str> = if raw_lossy.contains('\\') {
                         std::borrow::Cow::Owned(raw_lossy.replace('\\', "/"))
                     } else {
                         raw_lossy
-                    }
-                };
+                    };
 
-                let rel_str = if matched {
-                    compute_rel_str()
-                } else {
-                    let candidate = compute_rel_str();
-                    if let Some(ref matcher) = glob_matcher {
-                        if matcher.is_match(candidate.as_ref()) || matcher.is_match(file_name) {
-                            matched = true;
+                    if matches_candidate(rel_str.as_ref(), file_name) {
+                        if total_matched >= FIND_MAX_RESULTS {
+                            result_cap_reached = true;
+                            break;
                         }
+                        total_matched += 1;
+                        top_paths.push_cow(rel_str);
                     }
-                    if !matched {
-                        if let Some(ref pat_lower) = pat_lower {
-                            if pat_is_ascii {
-                                if crate::core::text::contains_ascii_ci(
-                                    file_name.as_bytes(),
-                                    pat_lower.as_bytes(),
-                                ) || crate::core::text::contains_ascii_ci(
-                                    candidate.as_bytes(),
-                                    pat_lower.as_bytes(),
-                                ) {
-                                    matched = true;
-                                }
-                            } else if file_name.to_lowercase().contains(pat_lower)
-                                || candidate.to_lowercase().contains(pat_lower)
-                            {
-                                matched = true;
-                            }
-                        }
-                    }
-                    candidate
-                };
-
-                if matched {
-                    if total_matched >= FIND_MAX_RESULTS {
-                        result_cap_reached = true;
-                        break;
-                    }
-                    total_matched += 1;
-                    top_paths.push_cow(rel_str);
                 }
             }
 

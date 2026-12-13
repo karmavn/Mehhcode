@@ -1718,8 +1718,19 @@ Keybindings:
             let m_id = &session.model().id;
             let m_prov = &session.model().provider;
             let thinking = session.effective_thinking_level();
+            let savings = session.context_savings_snapshot();
+            let savings_line = if savings.raw_bytes_produced > 0 {
+                let saved = savings.saved_bytes();
+                let pct = (saved as f64 / savings.raw_bytes_produced as f64) * 100.0;
+                format!(
+                    "\nContext Savings: {saved} / {} bytes ({pct:.1}% saved)",
+                    savings.raw_bytes_produced
+                )
+            } else {
+                String::new()
+            };
             state.push_item(TranscriptItem::System(format!(
-                "Session: {s_id}\nPath: {s_file}\nEntries: {entries_count} ({msg_count} active messages)\nEstimated Context Tokens: {tokens}\nTokens: {total_input} in / {output} out\nCache: {cache_read} read, {cache_write} write ({hit_pct:.1}% hit)\nModel: {m_prov}/{m_id}\nThinking Level: {thinking:?}"
+                "Session: {s_id}\nPath: {s_file}\nEntries: {entries_count} ({msg_count} active messages)\nEstimated Context Tokens: {tokens}\nTokens: {total_input} in / {output} out\nCache: {cache_read} read, {cache_write} write ({hit_pct:.1}% hit)\nModel: {m_prov}/{m_id}\nThinking Level: {thinking:?}{savings_line}"
             )));
             SlashCommandOutcome::Handled
         }

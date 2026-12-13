@@ -214,6 +214,11 @@ fn build_system_prompt_with_context_slice(
             "Shell commands support a `timeout` parameter up to 600000ms (10m); pass a generous timeout for long builds or tests instead of polling loops",
         );
     }
+    if tool_names.contains(&"analyze") {
+        rules.push(
+            "Prefer `analyze` (`repo_map`, `symbols`, or `focus`) to inspect structure or symbol definitions before reading entire large files",
+        );
+    }
     match (has_web_search, has_web_fetch) {
         (true, true) => rules.push(
             "You have live internet access via web_search and web_fetch. Do not claim you lack internet access; use web_search for external/current queries and web_fetch for URLs.",

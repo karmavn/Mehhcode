@@ -1353,6 +1353,10 @@ impl AgentSession {
         *mehh_ai::lock_recover(&self.context_savings)
     }
 
+    pub fn record_context_savings(&self, raw_bytes: usize, sent_bytes: usize) {
+        mehh_ai::lock_recover(&self.context_savings).record(raw_bytes, sent_bytes);
+    }
+
     pub fn clear_pending_context_prunes(&self) {
         mehh_ai::lock_recover(&self.context_prune_state).clear_pending_queues();
     }

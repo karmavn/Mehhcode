@@ -7163,6 +7163,18 @@ async fn session_command_reports_cache_hit_percentage_and_handles_zero_tokens() 
         with_usage_out.contains("Cache: 2400 read, 100 write (80.0% hit)"),
         "expected 80.0% hit including Usage entry, got: {with_usage_out}"
     );
+    assert!(!with_usage_out.contains("Context Savings:"));
+
+    session.record_context_savings(10_000, 2_000);
+    handle_slash_command("/session", &mut session, &mut state, None, false).await;
+    let with_savings_out = match state.items.last() {
+        Some(TranscriptItem::System(s)) => s.clone(),
+        other => panic!("expected system item with Context Savings, got {other:?}"),
+    };
+    assert!(
+        with_savings_out.contains("Context Savings: 8000 / 10000 bytes (80.0% saved)"),
+        "expected Context Savings summary, got: {with_savings_out}"
+    );
 }
 
 #[tokio::test]
