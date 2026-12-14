@@ -438,8 +438,7 @@ pub fn disconnect_provider_in_models_file(provider: &str, path: Option<&Path>) -
         None => default_models_path()?,
     };
     let is_builtin = mehh_ai::find_provider_spec(&provider_key).is_some()
-        || default_base_url(&provider_key).is_some()
-        || is_env_endpoint_provider(&provider_key);
+        || default_base_url(&provider_key).is_some();
 
     with_config_file_lock(&resolved, || {
         if !resolved.exists() {
@@ -597,10 +596,6 @@ pub struct ModelRegistry {
     discovered_fetched_at_ms: HashMap<String, i64>,
     explicit_base_url_providers: HashSet<String>,
     lookup_index: OnceLock<ModelLookupIndex>,
-}
-
-fn is_env_endpoint_provider(_provider_key: &str) -> bool {
-    false
 }
 
 impl Default for ModelRegistry {
@@ -786,11 +781,7 @@ impl ModelRegistry {
                 None => None,
             };
 
-            let default_base = if is_env_endpoint_provider(&provider_key) {
-                None
-            } else {
-                default_base_url(&provider_key)
-            };
+            let default_base = default_base_url(&provider_key);
             if validated_explicit_base.as_deref().is_some_and(|explicit| {
                 default_base.is_none_or(|default| !same_http_endpoint(explicit, default))
             }) {
@@ -876,7 +867,7 @@ impl ModelRegistry {
                     .clone()
                     .or_else(|| existing_idx.map(|i| models[i].base_url.clone()))
                     .unwrap_or_default();
-                if base_url.trim().is_empty() && !is_env_endpoint_provider(&provider_key) {
+                if base_url.trim().is_empty() {
                     bail!(
                         "Custom model '{}/{}' in '{}' requires a non-empty baseUrl",
                         provider_trimmed,
@@ -1170,22 +1161,6 @@ impl ModelRegistry {
                     model.base_url = base.to_string();
                 } else if let Some(builtin_base) = default_base_url(&provider_key) {
                     model.base_url = builtin_base.to_string();
-                } else if is_env_endpoint_provider(&provider_key) {
-                    if !model.base_url.trim().is_empty() {
-                        let valid_cached_url =
-                            mehh_ai::http_safety::normalize_and_validate_http_url(&model.base_url)
-                                .and_then(|u| {
-                                    mehh_ai::http_safety::check_url_host_policy(
-                                        mehh_ai::http_safety::DnsPolicy::AllowPrivate,
-                                        &u,
-                                    )
-                                    .map(|()| u.as_str().trim_end_matches('/').to_string())
-                                });
-                        match valid_cached_url {
-                            Ok(normalized) => model.base_url = normalized,
-                            Err(_) => continue,
-                        }
-                    }
                 } else {
                     if model.base_url.trim().is_empty() {
                         continue;
@@ -1395,17 +1370,8 @@ impl ModelRegistry {
             .filter(|s| !s.is_empty())
             .map(str::to_string);
 
-        let base_url = if is_env_endpoint_provider(&prov_key) {
-            if self.provider_has_explicit_endpoint(&prov_key)
-                || self.provider_has_explicit_endpoint(&prov_lower)
-            {
-                explicit_base.unwrap_or_default()
-            } else {
-                String::new()
-            }
-        } else {
-            explicit_base.or_else(|| default_base_url(&prov_key).map(str::to_string))?
-        };
+        let base_url = explicit_base
+            .or_else(|| default_base_url(&prov_key).map(str::to_string))?;
         let api = cfg_opt
             .and_then(|c| c.api.as_deref())
             .map(str::trim)
@@ -1454,7 +1420,6 @@ mod tests {
         assert_eq!(default_api_for_provider("openai-codex"), "openai-responses");
         assert_eq!(default_api_for_provider("openai-chatgpt"), "openai-responses");
         assert_eq!(default_api_for_provider("anthropic"), "anthropic-messages");
-        assert!(!is_env_endpoint_provider("openai"));
     }
 
     #[test]

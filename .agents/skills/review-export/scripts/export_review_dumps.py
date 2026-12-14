@@ -12,7 +12,6 @@ CRATE_ORDER = [
     "mehh-ai",
     "mehh-tui",
     "mehh-mcp",
-    "mehh-codemode",
     "mehh-tools",
     "mehh-coding-agent",
     "mehh-cli",

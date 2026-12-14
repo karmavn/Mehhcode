@@ -1175,40 +1175,6 @@ impl McpManager {
         }
     }
 
-    /// Returns true if any enabled or active stdio MCP server is managed.
-    pub fn has_stdio_servers(&self) -> bool {
-        self.configs
-            .values()
-            .any(|c| c.command.is_some() && c.is_enabled())
-            || self
-                .clients
-                .iter()
-                .any(|(n, _)| self.configs.get(n).is_some_and(|c| c.command.is_some()))
-    }
-
-    /// Builds a reconnect plan targeting enabled stdio MCP servers (whose OS sandbox/proxy is baked at spawn).
-    pub fn prepare_stdio_reconnect_plan(&self) -> McpReconnectPlan {
-        let targets = self
-            .configured_server_names()
-            .into_iter()
-            .filter_map(|srv| {
-                self.configs
-                    .get(&srv)
-                    .filter(|cfg| cfg.command.is_some() && cfg.is_enabled())
-                    .cloned()
-                    .map(|config| McpReconnectTarget { server: srv, config })
-            })
-            .collect();
-        McpReconnectPlan {
-            cwd: self.cwd.clone(),
-            auth_store: self.auth_store.clone(),
-            trusted: self.trusted,
-            sandbox_config: self.sandbox_config.clone(),
-            sandbox_explicit_network_off: self.sandbox_explicit_network_off.clone(),
-            targets,
-        }
-    }
-
     /// Reloads `~/.mehh/agent/mcp.json` (and `<cwd>/.mehh/mcp.json` when trusted), pruning removed, changed, or disabled servers.
     pub async fn reload_configs_from_disk(&mut self) -> anyhow::Result<bool> {
         let fresh = load_mcp_configs_async(self.cwd.clone(), self.trusted).await?;
@@ -2742,14 +2708,14 @@ mod tests {
             .insert("local_stdio".to_string(), dummy_tools);
         mgr.rebuild_tools();
 
-        assert!(mgr.has_stdio_servers());
-        let stdio_plan = mgr.prepare_stdio_reconnect_plan();
-        let target_names: Vec<&str> = stdio_plan
+        assert!(mgr.has_sandbox_affected_servers());
+        let sandbox_plan = mgr.prepare_sandbox_reconnect_plan();
+        let target_names: Vec<&str> = sandbox_plan
             .targets
             .iter()
             .map(|t| t.server.as_str())
             .collect();
-        assert_eq!(target_names, vec!["local_stdio"]);
+        assert_eq!(target_names, vec!["local_stdio", "remote_http"]);
 
         // Failing normal reconnect preserves existing client (drop_on_failure=false).
         let _ = mgr

@@ -4206,10 +4206,12 @@ mod tests {
         assert_eq!(read_count.load(Ordering::SeqCst), 6, "4 speculative + 5th read + 1 post-barrier, zero double execution");
         assert_eq!(before_count.load(Ordering::SeqCst), 7, "before_tool_call must run once per call");
         assert!(msgs.iter().any(|m| format!("{m:?}").contains("spec-read:f1.txt")));
-        let recorded = events.lock().unwrap();
-        let pos_start_1 = recorded.iter().position(|s| s == "start:r1").unwrap();
-        let pos_end_1 = recorded.iter().position(|s| s == "end:r1").unwrap();
-        assert!(pos_start_1 < pos_end_1);
+        {
+            let recorded = events.lock().unwrap();
+            let pos_start_1 = recorded.iter().position(|s| s == "start:r1").unwrap();
+            let pos_end_1 = recorded.iter().position(|s| s == "end:r1").unwrap();
+            assert!(pos_start_1 < pos_end_1);
+        }
 
         // 2. Non-ToolUse StopReason (Length) discards speculative results without returning them
         let rc2 = Arc::new(AtomicUsize::new(0));

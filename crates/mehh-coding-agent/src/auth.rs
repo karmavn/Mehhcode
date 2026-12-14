@@ -214,16 +214,7 @@ fn is_key_like_env_name(name: &str) -> bool {
         || upper.ends_with("_TOKEN")
         || upper.ends_with("_SECRET")
         || upper.ends_with("_ACCESS_KEY_ID")
-        || matches!(
-            upper.as_str(),
-            "KEY"
-                | "TOKEN"
-                | "SECRET"
-                | "AWS_ACCESS_KEY_ID"
-                | "AWS_SECRET_ACCESS_KEY"
-                | "AWS_SESSION_TOKEN"
-                | "AWS_BEARER_TOKEN_BEDROCK"
-        )
+        || matches!(upper.as_str(), "KEY" | "TOKEN" | "SECRET")
 }
 
 fn resolve_stored_api_key(
@@ -1467,8 +1458,7 @@ mod tests {
     async fn stored_api_key_env_map_is_resolved_and_connected_consistently() {
         let _env_lock = crate::ENV_MUTEX.lock().await;
         let prev_openai = std::env::var_os("OPENAI_API_KEY");
-        let prev_bedrock = std::env::var_os("AWS_ACCESS_KEY_ID");
-        let prev_bedrock_bearer = std::env::var_os("AWS_BEARER_TOKEN_BEDROCK");
+        let prev_anthropic = std::env::var_os("ANTHROPIC_API_KEY");
         struct EnvRestore {
             vars: Vec<(&'static str, Option<std::ffi::OsString>)>,
         }
@@ -1488,15 +1478,13 @@ mod tests {
         let _guard = EnvRestore {
             vars: vec![
                 ("OPENAI_API_KEY", prev_openai),
-                ("AWS_ACCESS_KEY_ID", prev_bedrock),
-                ("AWS_BEARER_TOKEN_BEDROCK", prev_bedrock_bearer),
+                ("ANTHROPIC_API_KEY", prev_anthropic),
             ],
         };
         // SAFETY: Held under crate::ENV_MUTEX.
         unsafe {
             std::env::remove_var("OPENAI_API_KEY");
-            std::env::remove_var("AWS_ACCESS_KEY_ID");
-            std::env::remove_var("AWS_BEARER_TOKEN_BEDROCK");
+            std::env::remove_var("ANTHROPIC_API_KEY");
         }
 
         let dir = crate::TempTestDir::new("auth_env_map");
@@ -1518,9 +1506,9 @@ mod tests {
         .unwrap();
 
         let mut blank_env = HashMap::new();
-        blank_env.insert("AWS_PROFILE".to_string(), "   ".to_string());
+        blank_env.insert("ANTHROPIC_PROFILE".to_string(), "   ".to_string());
         save_credential(
-            "amazon-bedrock",
+            "anthropic",
             &StoredCredential::ApiKey {
                 key: None,
                 env: Some(blank_env),
@@ -1540,10 +1528,7 @@ mod tests {
                 .as_deref(),
             Some("sk-from-auth-env")
         );
-        assert_eq!(
-            resolve_api_key("amazon-bedrock", None, Some(&auth_file)),
-            None
-        );
+        assert_eq!(resolve_api_key("anthropic", None, Some(&auth_file)), None);
 
         let connected = list_connected_providers(Some(&auth_file), &reg).unwrap();
         assert!(
@@ -1555,7 +1540,7 @@ mod tests {
         assert!(
             !connected
                 .iter()
-                .any(|p| p.provider_id == "amazon-bedrock" && p.source == CredentialSource::AuthFile),
+                .any(|p| p.provider_id == "anthropic" && p.source == CredentialSource::AuthFile),
             "blank env map value must not be connected: {connected:?}"
         );
     }
@@ -1873,14 +1858,11 @@ mod tests {
             Some("sk-custom-ok")
         );
 
-        let mut bedrock_env = HashMap::new();
-        bedrock_env.insert(
-            "AWS_BEARER_TOKEN_BEDROCK".to_string(),
-            "ABSK-test-bearer".to_string(),
-        );
+        let mut anthropic_env = HashMap::new();
+        anthropic_env.insert("ANTHROPIC_API_KEY".to_string(), "sk-ant-test-key".to_string());
         assert_eq!(
-            resolve_stored_api_key("amazon-bedrock", None, Some(&bedrock_env)).as_deref(),
-            Some("ABSK-test-bearer")
+            resolve_stored_api_key("anthropic", None, Some(&anthropic_env)).as_deref(),
+            Some("sk-ant-test-key")
         );
 
         let dir = crate::TempTestDir::new("wave4a_auth_missing_del");

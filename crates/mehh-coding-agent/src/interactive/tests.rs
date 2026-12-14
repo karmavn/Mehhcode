@@ -9114,7 +9114,7 @@ async fn sandbox_command_and_reload_schedule_mcp_reconnect_and_session_scope() {
         Some(session.sandbox_config.clone()),
     )
     .await;
-    assert!(mcp_mgr.has_stdio_servers());
+    assert!(mcp_mgr.has_sandbox_affected_servers());
 
     state.pending_mcp_reconnect = None;
     handle_slash_command(
