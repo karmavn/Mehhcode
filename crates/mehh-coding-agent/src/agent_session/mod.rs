@@ -19,8 +19,7 @@ use tokio_util::sync::CancellationToken;
 
 use mehh_agent::AgentTool;
 use mehh_ai::{
-    default_http_client, now_ms, AnthropicProvider, AzureOpenAiResponsesProvider, BedrockProvider,
-    FauxProvider, GoogleProvider, LlmProvider, Message, MistralProvider, Model,
+    default_http_client, now_ms, AnthropicProvider, FauxProvider, LlmProvider, Message, Model,
     OpenAiCompletionsProvider, OpenAiResponsesProvider, ThinkingLevel, UserContent, UserMessage,
 };
 
@@ -2468,10 +2467,6 @@ impl AgentSession {
             Arc::new(FauxProvider::default())
         } else if !api.is_empty() {
             match api.as_str() {
-                "mistral-conversations" => Arc::new(MistralProvider::new()),
-                "azure-openai-responses" => Arc::new(AzureOpenAiResponsesProvider::new()),
-                "bedrock-converse-stream" => Arc::new(BedrockProvider::new()),
-                "google-vertex" | "google-generative-ai" => Arc::new(GoogleProvider::new()),
                 "anthropic-messages" => Arc::new(AnthropicProvider::new(default_http_client())),
                 "openai-responses" => Arc::new(OpenAiResponsesProvider::new()),
                 "openai-completions" => Arc::new(OpenAiCompletionsProvider::new(default_http_client())),
@@ -2483,15 +2478,7 @@ impl AgentSession {
     }
 
     fn default_provider_by_provider_name(provider: &str) -> Arc<dyn LlmProvider> {
-        if provider == "mistral" {
-            Arc::new(MistralProvider::new())
-        } else if mehh_ai::is_azure_openai_provider(provider) {
-            Arc::new(AzureOpenAiResponsesProvider::new())
-        } else if provider == "amazon-bedrock" || provider == "bedrock" {
-            Arc::new(BedrockProvider::new())
-        } else if provider == "google" || provider == "gemini" || provider == "google-vertex" {
-            Arc::new(GoogleProvider::new())
-        } else if provider == "anthropic" {
+        if provider == "anthropic" {
             Arc::new(AnthropicProvider::new(default_http_client()))
         } else if matches!(
             provider,

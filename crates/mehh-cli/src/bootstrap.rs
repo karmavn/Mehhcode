@@ -1100,42 +1100,21 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn empty_azure_endpoint_env_falls_back_and_resolves_custom_model() {
+    async fn unknown_provider_fails_closed_without_openai_fallback() {
         let _lock = ENV_LOCK.lock().await;
-        let _env = TempEnv::new("empty_azure_ep", None);
-        let prev_ep = std::env::var_os("AZURE_OPENAI_ENDPOINT");
-        struct Restore(Option<OsString>);
-        impl Drop for Restore {
-            fn drop(&mut self) {
-                // SAFETY: Held under bootstrap::tests::ENV_LOCK.
-                unsafe {
-                    match &self.0 {
-                        Some(v) => std::env::set_var("AZURE_OPENAI_ENDPOINT", v),
-                        None => std::env::remove_var("AZURE_OPENAI_ENDPOINT"),
-                    }
-                }
-            }
-        }
-        let _restore = Restore(prev_ep);
-        // SAFETY: Held under bootstrap::tests::ENV_LOCK.
-        unsafe {
-            std::env::set_var("AZURE_OPENAI_ENDPOINT", "   ");
-        }
-
+        let _env = TempEnv::new("unknown_prov_fail_closed", None);
         let reg = ModelRegistry::builtin_only();
-        assert_eq!(
-            crate::base_url_for_provider("azure-openai-responses"),
-            "https://api.openai.com/v1"
-        );
-        let resolved = crate::resolve_or_custom_model_with_registry(
-            &reg,
-            Some("my-gpt-deploy"),
-            Some("azure-openai-responses"),
-            None,
-        );
+        assert_eq!(crate::base_url_for_provider("antropic"), "");
+        assert_eq!(crate::base_url_for_provider("azure-openai-responses"), "");
         assert!(
-            resolved.is_some(),
-            "empty AZURE_OPENAI_ENDPOINT must not break Azure custom model resolution"
+            crate::resolve_or_custom_model_with_registry(
+                &reg,
+                Some("claude-custom"),
+                Some("antropic"),
+                None,
+            )
+            .is_none(),
+            "unknown provider without models.json baseUrl must fail closed"
         );
     }
 

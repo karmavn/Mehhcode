@@ -184,40 +184,24 @@ pub fn parse_thinking_level(s: &str) -> anyhow::Result<ThinkingLevel> {
 
 /// Returns the request format used for a provider's API.
 pub fn api_for_provider(provider: &str) -> &'static str {
-    if mehh_ai::is_azure_openai_provider(provider) {
-        return "azure-openai-responses";
-    }
     match provider.to_ascii_lowercase().as_str() {
         "anthropic" => "anthropic-messages",
-        "google" | "gemini" => "google-generative-ai",
-        "google-vertex" => "google-vertex",
         "openai" | "openai-responses" | "openai-codex" | "openai-chatgpt" => "openai-responses",
-        "mistral" => "mistral-conversations",
-        "amazon-bedrock" | "bedrock" => "bedrock-converse-stream",
         _ => "openai-completions",
     }
 }
 
 /// Returns the default base URL for a provider.
-///
-/// Azure deployments carry the resource name in their URL and therefore have no
-/// generic default; they fall back to the OpenAI endpoint.
 pub fn base_url_for_provider(provider: &str) -> String {
     let provider = provider.to_ascii_lowercase();
     if let Some(url) = catalog::default_base_url(&provider) {
         return url.to_string();
     }
-    if mehh_ai::is_azure_openai_provider(&provider) {
-        return std::env::var("AZURE_OPENAI_ENDPOINT")
-            .ok()
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty())
-            .unwrap_or_else(|| "https://api.openai.com/v1".to_string());
-    }
     match provider.as_str() {
-        "gemini" => "https://generativelanguage.googleapis.com/v1beta".to_string(),
-        "google-vertex" | "amazon-bedrock" | "bedrock" => String::new(),
-        _ => "https://api.openai.com/v1".to_string(),
+        "openai" | "openai-responses" | "openai-chatgpt" | "openai-codex" => {
+            "https://api.openai.com/v1".to_string()
+        }
+        _ => String::new(),
     }
 }
 
@@ -365,11 +349,7 @@ pub fn resolve_or_custom_model_with_registry(
             .and_then(|c| c.base_url.clone())
             .unwrap_or_else(|| base_url_for_provider(&provider));
         let headers = custom_cfg.and_then(|c| c.headers.clone());
-        let is_env_endpoint = matches!(
-            provider.as_str(),
-            "amazon-bedrock" | "bedrock" | "google-vertex"
-        ) || mehh_ai::is_azure_openai_provider(&provider);
-        if base_url.trim().is_empty() && !is_env_endpoint {
+        if base_url.trim().is_empty() {
             return None;
         }
 
@@ -1172,11 +1152,6 @@ mod tests {
         assert_eq!(m.max_tokens, 16_384);
         assert!(!m.reasoning);
 
-        let m_google = resolve_or_custom_model(Some("custom-gemini"), Some("google"), None).unwrap();
-        assert_eq!(m_google.provider, "google");
-        assert_eq!(m_google.api, "google-generative-ai");
-        assert_eq!(m_google.base_url, "https://generativelanguage.googleapis.com/v1beta");
-
         let m_resp = resolve_or_custom_model(Some("my-model"), Some("openai-responses"), None).unwrap();
         assert_eq!(m_resp.provider, "openai-responses");
         assert_eq!(m_resp.api, "openai-responses");
@@ -1191,16 +1166,6 @@ mod tests {
         assert_eq!(m_claude.base_url, "https://api.anthropic.com/v1");
         assert!(m_claude.reasoning);
 
-        // Gemini prefix
-        let m_gemini = resolve_or_custom_model(Some("gemini-3.0-pro"), None, None).unwrap();
-        assert_eq!(m_gemini.provider, "google");
-        assert_eq!(m_gemini.api, "google-generative-ai");
-        assert_eq!(m_gemini.base_url, "https://generativelanguage.googleapis.com/v1beta");
-        assert!(m_gemini.reasoning);
-
-        let m_gemini_25 = resolve_or_custom_model(Some("gemini-2.5-custom"), None, None).unwrap();
-        assert!(m_gemini_25.reasoning);
-
         // Reasoning prefixes: o1, o3, o4
         let m_o1 = resolve_or_custom_model(Some("o1-custom"), None, None).unwrap();
         assert_eq!(m_o1.provider, "openai");
@@ -1214,10 +1179,10 @@ mod tests {
         let m_o4 = resolve_or_custom_model(Some("o4-custom"), None, None).unwrap();
         assert!(m_o4.reasoning);
 
-        // Inferred from settings default_provider
-        let m_default_prov = resolve_or_custom_model(Some("custom-llm"), None, Some("gemini")).unwrap();
-        assert_eq!(m_default_prov.provider, "gemini");
-        assert_eq!(m_default_prov.api, "google-generative-ai");
+        // Inferred from settings default_provider (known provider)
+        let m_default_prov = resolve_or_custom_model(Some("custom-llm"), None, Some("openai")).unwrap();
+        assert_eq!(m_default_prov.provider, "openai");
+        assert_eq!(m_default_prov.api, "openai-responses");
 
         // Fallback to openai when no inference applies
         let m_openai_default = resolve_or_custom_model(Some("unlisted-model"), None, None).unwrap();
@@ -1226,11 +1191,34 @@ mod tests {
         assert_eq!(m_openai_default.base_url, "https://api.openai.com/v1");
         assert!(!m_openai_default.reasoning);
 
-        // Slash notation
-        let m_slash = resolve_or_custom_model(Some("custom-org/llama-70b"), None, None).unwrap();
+        // Slash notation with unknown provider fails closed without models.json baseUrl
+        assert!(resolve_or_custom_model(Some("custom-org/llama-70b"), None, None).is_none());
+
+        // Slash notation resolves when configured with explicit baseUrl in models.json
+        let dir = std::env::temp_dir().join(format!(
+            "mehh_custom_org_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let models_file = dir.join("models.json");
+        std::fs::write(
+            &models_file,
+            r#"{"providers":{"custom-org":{"baseUrl":"https://custom.example/v1","api":"openai-completions"}}}"#,
+        )
+        .unwrap();
+        let reg = ModelRegistry::load_or_default(Some(&models_file)).unwrap();
+        let m_slash =
+            resolve_or_custom_model_with_registry(&reg, Some("custom-org/llama-70b"), None, None)
+                .unwrap();
         assert_eq!(m_slash.provider, "custom-org");
         assert_eq!(m_slash.id, "llama-70b");
         assert_eq!(m_slash.api, "openai-completions");
+        assert_eq!(m_slash.base_url, "https://custom.example/v1");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1241,31 +1229,17 @@ mod tests {
         let m_prov = resolve_or_custom_model(None, Some("openai"), None).unwrap();
         assert_eq!(m_prov.id, "gpt-6.2-sol");
 
-        let m_dp = resolve_or_custom_model(None, None, Some("google")).unwrap();
-        assert_eq!(m_dp.id, "gemini-3.8-flash");
+        let m_dp = resolve_or_custom_model(None, None, Some("openrouter")).unwrap();
+        assert_eq!(m_dp.provider, "openrouter");
     }
 
     #[test]
     fn test_api_for_provider_covers_every_request_format() {
         assert_eq!(api_for_provider("anthropic"), "anthropic-messages");
-        assert_eq!(api_for_provider("google"), "google-generative-ai");
-        assert_eq!(api_for_provider("gemini"), "google-generative-ai");
-        assert_eq!(api_for_provider("google-vertex"), "google-vertex");
         assert_eq!(api_for_provider("openai"), "openai-responses");
         assert_eq!(api_for_provider("openai-responses"), "openai-responses");
         assert_eq!(api_for_provider("openai-codex"), "openai-responses");
         assert_eq!(api_for_provider("openai-chatgpt"), "openai-responses");
-        assert_eq!(api_for_provider("mistral"), "mistral-conversations");
-        assert_eq!(api_for_provider("azure"), "azure-openai-responses");
-        assert_eq!(api_for_provider("azure-openai"), "azure-openai-responses");
-        assert_eq!(
-            api_for_provider("azure-openai-responses"),
-            "azure-openai-responses"
-        );
-        assert_eq!(
-            api_for_provider("amazon-bedrock"),
-            "bedrock-converse-stream"
-        );
         assert_eq!(api_for_provider("openrouter"), "openai-completions");
     }
 
@@ -1283,26 +1257,6 @@ mod tests {
                 "openai-responses",
                 "openai-responses",
                 "https://api.openai.com/v1",
-            ),
-            (
-                "google",
-                "google-generative-ai",
-                "https://generativelanguage.googleapis.com/v1beta",
-            ),
-            (
-                "google-vertex",
-                "google-vertex",
-                "",
-            ),
-            (
-                "amazon-bedrock",
-                "bedrock-converse-stream",
-                "",
-            ),
-            (
-                "mistral",
-                "mistral-conversations",
-                "https://api.mistral.ai/v1",
             ),
             ("openrouter", "openai-completions", "https://openrouter.ai/api/v1"),
             ("groq", "openai-completions", "https://api.groq.com/openai/v1"),
@@ -1356,14 +1310,16 @@ mod tests {
     #[test]
     fn test_base_url_for_provider_aliases() {
         assert_eq!(
-            base_url_for_provider("gemini"),
-            "https://generativelanguage.googleapis.com/v1beta"
-        );
-        assert_eq!(base_url_for_provider("bedrock"), "");
-        assert_eq!(
-            base_url_for_provider("unknown-provider"),
+            base_url_for_provider("openai-chatgpt"),
             "https://api.openai.com/v1"
         );
+        assert_eq!(
+            base_url_for_provider("openai-codex"),
+            "https://api.openai.com/v1"
+        );
+        assert_eq!(base_url_for_provider("anthropic"), "https://api.anthropic.com/v1");
+        assert_eq!(base_url_for_provider("unknown-provider"), "");
+        assert_eq!(base_url_for_provider("antropic"), "");
     }
 
     #[test]

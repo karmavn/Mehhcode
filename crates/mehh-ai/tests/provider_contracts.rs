@@ -4,9 +4,8 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use mehh_ai::{
-    default_http_client, AnthropicProvider, AzureOpenAiResponsesProvider, BedrockProvider, Context,
-    GoogleProvider, LlmProvider, MistralProvider, Model, ModelCost, OpenAiCompletionsProvider,
-    OpenAiResponsesProvider, StopReason, StreamOptions,
+    default_http_client, AnthropicProvider, Context, LlmProvider, Model, ModelCost,
+    OpenAiCompletionsProvider, OpenAiResponsesProvider, StopReason, StreamOptions,
 };
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
@@ -78,41 +77,6 @@ fn provider_matrix() -> Vec<ProviderCase> {
             provider_name: "anthropic",
             model_id: "claude-sonnet-4-5",
             instance: Box::new(AnthropicProvider::new(client.clone())),
-        },
-        ProviderCase {
-            label: "azure-openai-responses",
-            api: "azure-openai-responses",
-            provider_name: "azure-openai-responses",
-            model_id: "gpt-4.1",
-            instance: Box::new(AzureOpenAiResponsesProvider::new()),
-        },
-        ProviderCase {
-            label: "bedrock",
-            api: "bedrock-converse-stream",
-            provider_name: "amazon-bedrock",
-            model_id: "anthropic.claude-sonnet-4-5-v1:0",
-            instance: Box::new(BedrockProvider::new()),
-        },
-        ProviderCase {
-            label: "google-generative-ai",
-            api: "google-generative-ai",
-            provider_name: "google",
-            model_id: "gemini-2.5-flash",
-            instance: Box::new(GoogleProvider::new()),
-        },
-        ProviderCase {
-            label: "google-vertex",
-            api: "google-vertex",
-            provider_name: "google-vertex",
-            model_id: "gemini-2.5-flash",
-            instance: Box::new(GoogleProvider::new()),
-        },
-        ProviderCase {
-            label: "mistral",
-            api: "mistral-conversations",
-            provider_name: "mistral",
-            model_id: "mistral-large-latest",
-            instance: Box::new(MistralProvider::new()),
         },
         ProviderCase {
             label: "openai-completions",

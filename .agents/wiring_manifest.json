@@ -11,10 +11,6 @@
       "search_scope": "crates/mehh-ai/src",
       "members": [
         "crates/mehh-ai/src/anthropic.rs",
-        "crates/mehh-ai/src/azure_openai.rs",
-        "crates/mehh-ai/src/bedrock.rs",
-        "crates/mehh-ai/src/google.rs",
-        "crates/mehh-ai/src/mistral.rs",
         "crates/mehh-ai/src/openai.rs",
         "crates/mehh-ai/src/openai_responses.rs"
       ]

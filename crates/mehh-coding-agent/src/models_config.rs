@@ -604,9 +604,8 @@ pub struct ModelRegistry {
     lookup_index: OnceLock<ModelLookupIndex>,
 }
 
-fn is_env_endpoint_provider(provider_key: &str) -> bool {
-    matches!(provider_key, "amazon-bedrock" | "bedrock" | "google-vertex")
-        || mehh_ai::is_azure_openai_provider(provider_key)
+fn is_env_endpoint_provider(_provider_key: &str) -> bool {
+    false
 }
 
 impl Default for ModelRegistry {
@@ -1315,18 +1314,8 @@ impl ModelRegistry {
         let index = self.lookup_index();
         index
             .by_pair
-            .get(&(p_lower, id_lower.clone()))
+            .get(&(p_lower, id_lower))
             .map(|&idx| self.models[idx].clone())
-            .or_else(|| {
-                mehh_ai::is_azure_openai_provider(p)
-                    .then(|| {
-                        index
-                            .by_pair
-                            .get(&("azure-openai-responses".to_string(), id_lower))
-                            .map(|&idx| self.models[idx].clone())
-                    })
-                    .flatten()
-            })
     }
 
     /// Resolves `(provider_or_id, Some(model_id))` or a single specifier (`provider/id`, `id`, or `provider`).
@@ -1364,11 +1353,7 @@ impl ModelRegistry {
                 .get(target_lower)
                 .map(|&idx| self.models[idx].clone())
         };
-        find_provider_default(&needle_lower).or_else(|| {
-            mehh_ai::is_azure_openai_provider(needle)
-                .then(|| find_provider_default("azure-openai-responses"))
-                .flatten()
-        })
+        find_provider_default(&needle_lower)
     }
 
     /// Resolves from catalog / `models.json` / `discovered-models.json`, or synthesizes an enriched

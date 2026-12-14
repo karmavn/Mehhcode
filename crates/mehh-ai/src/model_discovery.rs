@@ -243,9 +243,7 @@ pub fn model_thinking_profile(model: &Model) -> ModelThinkingProfile {
         || model.provider.eq_ignore_ascii_case("openai-responses")
         || model.provider.eq_ignore_ascii_case("openai-codex")
         || model.provider.eq_ignore_ascii_case("openai-chatgpt")
-        || crate::is_azure_openai_provider(&model.provider)
-        || model.api.eq_ignore_ascii_case("openai-responses")
-        || model.api.eq_ignore_ascii_case("azure-openai-responses");
+        || model.api.eq_ignore_ascii_case("openai-responses");
 
     if is_openai_family_provider && is_openai_o_series(bare_id) {
         return ModelThinkingProfile {
@@ -1669,35 +1667,18 @@ pub async fn fetch_provider_models(
         .await
 }
 
-/// Fetches and enriches the live model list from a provider API endpoint, including validated custom headers.
 /// Returns true when `provider` (and optional `api_override`) uses a `/models`-style
-/// HTTP discovery endpoint rather than cloud-specific control planes (Bedrock, Vertex, Azure)
-/// or synthetic test providers (`faux`).
+/// HTTP discovery endpoint rather than synthetic test providers (`faux`).
 pub fn provider_supports_live_models_api(provider: &str, api_override: Option<&str>) -> bool {
     let p = provider.trim().to_ascii_lowercase();
-    if p.is_empty()
-        || matches!(
-            p.as_str(),
-            "faux" | "google-vertex" | "amazon-bedrock" | "bedrock"
-        )
-        || crate::azure_openai::is_azure_openai_provider(&p)
-    {
+    if p.is_empty() || p == "faux" {
         return false;
     }
     let api = api_override
         .map(str::trim)
         .filter(|a| !a.is_empty())
         .map(str::to_ascii_lowercase);
-    !matches!(
-        api.as_deref(),
-        Some(
-            "faux"
-                | "google-vertex"
-                | "bedrock-converse-stream"
-                | "azure-openai-responses"
-                | "azure-openai"
-        )
-    )
+    !matches!(api.as_deref(), Some("faux"))
 }
 
 pub async fn fetch_provider_models_with_headers(
@@ -1735,36 +1716,9 @@ pub async fn fetch_provider_models_with_headers(
         .map(str::trim)
         .filter(|a| !a.is_empty())
         .or_else(|| find_provider_spec(&provider_norm).map(|s| s.api))
-        .or_else(|| match provider_norm.as_str() {
-            "google-vertex" => Some("google-vertex"),
-            "amazon-bedrock" | "bedrock" => Some("bedrock-converse-stream"),
-            p if crate::azure_openai::is_azure_openai_provider(p) => Some("azure-openai-responses"),
-            _ => None,
-        })
         .unwrap_or("openai-completions")
         .to_ascii_lowercase();
 
-    match canonical_api.as_str() {
-        "google-vertex" => {
-            return Err(
-                "Google Vertex AI does not support /v1/models live discovery; configure Vertex models in models.json or use the built-in catalog"
-                    .to_string(),
-            );
-        }
-        "bedrock-converse-stream" => {
-            return Err(
-                "AWS Bedrock does not support /v1/models live discovery; configure Bedrock models in models.json or use the built-in catalog"
-                    .to_string(),
-            );
-        }
-        "azure-openai-responses" | "azure-openai" => {
-            return Err(
-                "Azure OpenAI does not support OpenAI /v1/models live discovery; configure deployment models in models.json or use the built-in catalog"
-                    .to_string(),
-            );
-        }
-        _ => {}
-    }
     if !provider_supports_live_models_api(&provider_norm, Some(&canonical_api)) {
         return Err(format!(
             "Provider '{provider_norm}' does not support /v1/models live discovery"

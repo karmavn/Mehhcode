@@ -256,8 +256,7 @@ fn normalize_openai_tool_call_id(id: &str, model: &Model) -> String {
         || prov.eq_ignore_ascii_case("openai-chatgpt")
         || prov.eq_ignore_ascii_case("opencode")
         || prov.eq_ignore_ascii_case("openrouter")
-        || prov.eq_ignore_ascii_case("github-copilot")
-        || crate::is_azure_openai_provider(prov);
+        || prov.eq_ignore_ascii_case("github-copilot");
     if needs_trim {
         let sanitized = sanitize_openai_id_chars(id);
         return cap_openai_40(id, &sanitized);
@@ -289,7 +288,6 @@ fn supports_reasoning_effort(model: &Model) -> bool {
         || provider.eq_ignore_ascii_case("openai-codex")
         || provider.eq_ignore_ascii_case("openai-chatgpt")
         || provider.eq_ignore_ascii_case("opencode")
-        || crate::is_azure_openai_provider(provider)
         || provider.eq_ignore_ascii_case("github-copilot")
         || (provider.eq_ignore_ascii_case("xai") && bare_id.starts_with("grok-3-mini"))
         || (model.reasoning
@@ -523,7 +521,6 @@ pub(crate) fn apply_openai_cache_params(
                     && is_openai_24h_cache_model(&model.id)
             });
         let host_allows_24h = !is_chatgpt_oauth_host
-            && !crate::is_azure_openai_provider(&model.provider)
             && (is_official_host
                 || model
                     .compat
@@ -596,8 +593,8 @@ pub(crate) fn build_openai_request_ref(
                 )
             });
     let use_developer_role = is_reasoning
-        && ((is_official_openai_provider(&model.provider) && openai_host_ok)
-            || crate::azure_openai::is_azure_openai_provider(&model.provider));
+        && is_official_openai_provider(&model.provider)
+        && openai_host_ok;
     let sys_role = if use_developer_role {
         "developer"
     } else {
@@ -969,8 +966,7 @@ pub(crate) fn build_openai_request_ref(
     let use_max_completion_tokens = matches!(
         prov_lower.as_str(),
         "openai" | "openai-codex" | "openai-chatgpt" | "github-copilot"
-    ) || crate::azure_openai::is_azure_openai_provider(&prov_lower)
-        || crate::model_discovery::is_openai_o_series(bare_id_lower);
+    ) || crate::model_discovery::is_openai_o_series(bare_id_lower);
     if let Some(max_tokens) = options.max_tokens {
         if use_max_completion_tokens && (is_reasoning || is_gpt5_or_codex) {
             req_map.insert(

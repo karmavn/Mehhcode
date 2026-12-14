@@ -222,7 +222,6 @@ pub fn normalize_responses_tool_call_id(
     if !ALLOWED_PROVIDERS
         .iter()
         .any(|p| target_prov.eq_ignore_ascii_case(p))
-        && !crate::is_azure_openai_provider(target_prov)
     {
         return normalize_id_part(id);
     }

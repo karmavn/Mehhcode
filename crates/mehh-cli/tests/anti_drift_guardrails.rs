@@ -2219,8 +2219,8 @@ fn all_llm_providers_enforce_security_session_wiring_and_contract_tests() {
     }
 
     assert!(
-        providers.len() >= 7,
-        "Expected at least 7 real LlmProvider impls, found {}: {:?}",
+        providers.len() >= 3,
+        "Expected at least 3 real LlmProvider impls, found {}: {:?}",
         providers.len(),
         providers.iter().map(|(r, t, _)| (r, t)).collect::<Vec<_>>()
     );
