@@ -617,7 +617,11 @@ fn sync_thinking_for_model_handles_reasoning_non_reasoning_and_explicit_off() {
     let dir = crate::TempTestDir::new("sync_thinking_for_model");
     let reg = crate::models_config::ModelRegistry::builtin_only();
     let claude = reg.resolve("anthropic", Some("claude-sonnet-5-5")).unwrap();
-    let o3 = reg.resolve("google", Some("gemini-3.8-flash")).unwrap();
+    let mut o3 = claude.clone();
+    o3.id = "o3".to_string();
+    o3.provider = "openai".to_string();
+    o3.api = "openai-responses".to_string();
+    o3.reasoning = true;
     let mut gpt41 = o3.clone();
     gpt41.id = "gpt-4.1".to_string();
     gpt41.reasoning = false;
@@ -826,8 +830,12 @@ fn test_agent_session_applies_web_settings() {
 fn thinking_normalization_prevents_invalid_off_and_non_reasoning_leak() {
     let dir = crate::TempTestDir::new("thinking_norm");
     let reg = crate::models_config::ModelRegistry::builtin_only();
-    let gemini_pro = reg.resolve("google", Some("gemini-3.8-flash")).unwrap();
     let claude = reg.resolve("anthropic", Some("claude-sonnet-5-5")).unwrap();
+    let mut gemini_pro = claude.clone();
+    gemini_pro.id = "o3".to_string();
+    gemini_pro.provider = "openai".to_string();
+    gemini_pro.api = "openai-responses".to_string();
+    gemini_pro.reasoning = true;
     let gpt4o = reg.resolve("openai", Some("gpt-4.1")).unwrap();
 
     let mut session = AgentSession::new_with_trust(
@@ -884,7 +892,9 @@ fn cycle_model_syncs_thinking_level() {
     let reg = crate::models_config::ModelRegistry::builtin_only();
     let claude = reg.resolve("anthropic", Some("claude-sonnet-5-5")).unwrap();
     let gpt4o = reg.resolve("openai", Some("gpt-4.1")).unwrap();
-    let o3 = reg.resolve("google", Some("gemini-3.8-flash")).unwrap();
+    let mut o3 = gpt4o.clone();
+    o3.id = "o3".to_string();
+    o3.reasoning = true;
 
     let mut session = AgentSession::new_with_trust(
         dir.path().to_path_buf(),
@@ -905,7 +915,7 @@ fn cycle_model_syncs_thinking_level() {
 
     // gpt-4o -> o3 (always-on reasoning): must restore Medium
     let next = session.cycle_model().unwrap().unwrap();
-    assert_eq!(next.id, "gemini-3.8-flash");
+    assert_eq!(next.id, "o3");
     assert_eq!(session.thinking_level(), Some(ThinkingLevel::Medium));
 }
 
@@ -915,7 +925,9 @@ async fn prepare_next_turn_normalizes_thinking_across_lead_and_worker_transition
     let reg = crate::models_config::ModelRegistry::builtin_only();
     let claude = reg.resolve("anthropic", Some("claude-sonnet-5-5")).unwrap();
     let gpt4o = reg.resolve("openai", Some("gpt-4.1")).unwrap();
-    let o3 = reg.resolve("google", Some("gemini-3.8-flash")).unwrap();
+    let mut o3 = gpt4o.clone();
+    o3.id = "o3".to_string();
+    o3.reasoning = true;
 
     let mut session = AgentSession::new_with_trust(
         dir.path().to_path_buf(),
@@ -980,7 +992,7 @@ async fn prepare_next_turn_normalizes_thinking_across_lead_and_worker_transition
     )
     .await
     .expect("turn 1 should switch from claude lead to o3 worker");
-    assert_eq!(update2.model.as_ref().unwrap().id, "gemini-3.8-flash");
+    assert_eq!(update2.model.as_ref().unwrap().id, "o3");
     assert_eq!(
         update2.thinking_level,
         Some(Some(ThinkingLevel::Medium)),

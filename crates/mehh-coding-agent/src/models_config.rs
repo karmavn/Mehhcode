@@ -1460,14 +1460,10 @@ mod tests {
         assert!(reg
             .resolve_exact("openai", "nonexistent-model-xyz")
             .is_none());
-        let az = reg.resolve("azure", None).unwrap();
-        assert_eq!(az.provider, "azure-openai-responses");
-        let az_exact = reg.resolve_exact("azure-openai", "gpt-6.2-sol").unwrap();
-        assert_eq!(az_exact.provider, "azure-openai-responses");
         assert_eq!(default_api_for_provider("openai-codex"), "openai-responses");
         assert_eq!(default_api_for_provider("openai-chatgpt"), "openai-responses");
-        assert_eq!(default_api_for_provider("bedrock"), "bedrock-converse-stream");
-        assert!(is_env_endpoint_provider("bedrock"));
+        assert_eq!(default_api_for_provider("anthropic"), "anthropic-messages");
+        assert!(!is_env_endpoint_provider("openai"));
     }
 
     #[test]
@@ -2022,82 +2018,9 @@ mod tests {
             "cache older than DISCOVERED_MODELS_TTL_MS must refresh automatically"
         );
 
-        let bedrock_fut = reg_fresh
-            .resolve_or_infer_known_family("amazon-bedrock", Some("global.anthropic.claude-mythos-6-0"))
-            .expect("bedrock future claude model");
-        assert!(bedrock_fut.base_url.is_empty());
-        assert_eq!(bedrock_fut.context_window, 1_000_000);
         assert!(reg_fresh
             .resolve_or_infer_known_family("openai", Some("nonexistent-model-xyz"))
             .is_none());
-
-        // Vertex and Azure without explicit custom baseUrl must keep base_url="" and preserve native API.
-        let env_models_path = dir.path().join("env_providers_models.json");
-        std::fs::write(
-            &env_models_path,
-            r#"{
-                "providers": {
-                    "google-vertex": {
-                        "headers": { "X-Vertex-Test": "1" }
-                    },
-                    "azure-openai-responses": {
-                        "headers": { "X-Azure-Test": "1" }
-                    }
-                }
-            }"#,
-        )
-        .unwrap();
-        let reg_env = ModelRegistry::load_with_discovered(Some(&env_models_path), Some(&disc_path)).unwrap();
-        let vertex_fut = reg_env
-            .resolve_or_infer_known_family("google-vertex/gemini-4.0-pro", None)
-            .expect("google-vertex future Gemini model must resolve");
-        assert_eq!(vertex_fut.api, "google-vertex");
-        assert!(
-            vertex_fut.base_url.is_empty(),
-            "google-vertex without explicit baseUrl must stay empty so project/location env resolves: {}",
-            vertex_fut.base_url
-        );
-        assert_eq!(vertex_fut.context_window, 1_000_000);
-        assert!(vertex_fut.reasoning);
-
-        let azure_fut = reg_env
-            .resolve_or_infer_known_family("azure-openai-responses", Some("gpt-6-astra"))
-            .expect("azure-openai-responses future GPT-6 model must resolve");
-        assert_eq!(azure_fut.api, "azure-openai-responses");
-        assert!(azure_fut.base_url.is_empty());
-        assert_eq!(azure_fut.context_window, 1_050_000);
-        assert_eq!(azure_fut.max_tokens, 128_000);
-        assert!(azure_fut.reasoning);
-
-        let azure_alias = reg_env
-            .resolve_or_infer_known_family("azure-openai", Some("gpt-6-astra"))
-            .expect("azure-openai alias future GPT-6 model must resolve");
-        assert_eq!(azure_alias.api, "azure-openai-responses");
-        assert!(azure_alias.base_url.is_empty());
-
-        // Built-in Vertex models must also keep empty base_url when only headers are configured in models.json.
-        if let Some(builtin_vertex) = reg_env.models().iter().find(|m| m.provider == "google-vertex") {
-            assert!(
-                builtin_vertex.base_url.is_empty(),
-                "headers-only config must not overwrite built-in google-vertex empty base_url: {}",
-                builtin_vertex.base_url
-            );
-        }
-
-        // Explicit proxy baseUrl on google-vertex must still be honored.
-        upsert_custom_provider(
-            "google-vertex",
-            "https://vertex-proxy.example.com/v1",
-            None,
-            Some(&env_models_path),
-        )
-        .unwrap();
-        let reg_proxy = ModelRegistry::load_with_discovered(Some(&env_models_path), Some(&disc_path)).unwrap();
-        let vertex_proxy = reg_proxy
-            .resolve_or_infer_known_family("google-vertex", Some("gemini-4.0-pro"))
-            .expect("proxied google-vertex model");
-        assert_eq!(vertex_proxy.api, "google-vertex");
-        assert_eq!(vertex_proxy.base_url, "https://vertex-proxy.example.com/v1");
 
         // Whitespace-only models.json must fail closed just like load_with_path / lookup_provider_api_key.
         let ws_path = dir.path().join("whitespace_models.json");
@@ -2154,14 +2077,9 @@ mod tests {
             &models_path,
             r#"{
                 "providers": {
-                    "amazon-bedrock": {
-                        "models": [{ "id": "custom-bedrock-profile" }]
-                    },
-                    "google-vertex": {
-                        "models": [{ "id": "custom-vertex-model" }]
-                    },
-                    "azure-openai-responses": {
-                        "models": [{ "id": "custom-azure-deploy" }]
+                    "custom-openai": {
+                        "baseUrl": "https://oai-proxy.example.com/v1",
+                        "models": [{ "id": "custom-oai-model" }]
                     }
                 }
             }"#,
@@ -2171,23 +2089,11 @@ mod tests {
         save_discovered_provider_models("openai", &[], Some(&disc_path)).unwrap();
 
         let reg = ModelRegistry::load_with_discovered(Some(&models_path), Some(&disc_path)).unwrap();
-        assert!(
-            reg.resolve("amazon-bedrock", Some("custom-bedrock-profile"))
+        assert_eq!(
+            reg.resolve("custom-openai", Some("custom-oai-model"))
                 .unwrap()
-                .base_url
-                .is_empty()
-        );
-        assert!(
-            reg.resolve("google-vertex", Some("custom-vertex-model"))
-                .unwrap()
-                .base_url
-                .is_empty()
-        );
-        assert!(
-            reg.resolve("azure-openai-responses", Some("custom-azure-deploy"))
-                .unwrap()
-                .base_url
-                .is_empty()
+                .base_url,
+            "https://oai-proxy.example.com/v1"
         );
 
         let now = mehh_ai::now_ms();
@@ -2237,20 +2143,12 @@ mod tests {
             &models_path,
             r#"{
                 "providers": {
-                    "amazon-bedrock": { "baseUrl": "https://bedrock-proxy.example.com" },
-                    "google-vertex": { "baseUrl": "https://vertex-proxy.example.com" },
-                    "azure-openai-responses": { "baseUrl": "https://azure-proxy.example.com" },
-                    "custom-azure": { "baseUrl": "https://gw.example.com", "api": "azure-openai-responses" },
                     "custom-openai": { "baseUrl": "https://oai-proxy.example.com/v1" }
                 }
             }"#,
         )
         .unwrap();
         let reg = ModelRegistry::load_with_path(&models_path).unwrap();
-        assert!(!reg.provider_supports_live_discovery("amazon-bedrock"));
-        assert!(!reg.provider_supports_live_discovery("google-vertex"));
-        assert!(!reg.provider_supports_live_discovery("azure-openai-responses"));
-        assert!(!reg.provider_supports_live_discovery("custom-azure"));
         assert!(reg.provider_supports_live_discovery("custom-openai"));
     }
 
@@ -2271,11 +2169,7 @@ mod tests {
             "empty models.json must stay borrowed without cloning"
         );
 
-        // Linear tie-breaking & Azure fallback parity check
-        assert_eq!(
-            reg.resolve_exact("azure", "gpt-6.2-sol").map(|m| m.provider),
-            Some("azure-openai-responses".to_string())
-        );
+        // Linear tie-breaking check
         let direct = reg.resolve("claude-sonnet-5-5", None).unwrap();
         assert_ne!(direct.provider, "openrouter");
         assert_ne!(direct.provider, "github-copilot");

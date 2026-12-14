@@ -670,10 +670,8 @@ pub(in crate::interactive) async fn apply_interactive_resolved_model(
     let provider_changed = !session.model.provider.eq_ignore_ascii_case(&m.provider);
     let prov = AgentSession::default_provider_for_model(&m);
     session.set_model(m.clone(), prov);
-    if let Some(key) = resolved_key {
-        if provider_changed || !session.has_explicit_api_key() {
-            session.set_api_key(Some(key));
-        }
+    if provider_changed || !session.has_explicit_api_key() {
+        session.set_api_key(resolved_key);
     }
     session.sync_thinking_for_model(true);
     session.record_model_change(&prev_provider, &prev_model_id);

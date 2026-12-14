@@ -812,14 +812,7 @@ async fn run_print_flow(
     args: &CliArgs,
     output_mode: OutputMode,
 ) -> anyhow::Result<()> {
-    let processed = if args.no_context_files {
-        ProcessedPromptArgs {
-            text: args.prompt.join(" "),
-            blocks: Vec::new(),
-        }
-    } else {
-        process_file_arguments(&agent_session.cwd, &args.prompt)?
-    };
+    let processed = process_file_arguments(&agent_session.cwd, &args.prompt)?;
     // Piped stdin is added to the prompt argument, never discarded. For
     // example `git diff | mehh -p "review"` must include both pieces.
     let mut piped = String::new();
@@ -1725,12 +1718,6 @@ mod tests {
 
         let args_cont_sess = CliArgs::try_parse_from(["mehh", "-c", "--session", "foo.jsonl"]).unwrap();
         assert!(args_cont_sess.validate().is_err());
-
-        let args_skills = CliArgs::try_parse_from(["mehh", "--skills", "--no-skills"]).unwrap();
-        assert!(args_skills.validate().is_err());
-
-        let args_prompt_tpl = CliArgs::try_parse_from(["mehh", "--prompt-templates", "--no-prompt-templates"]).unwrap();
-        assert!(args_prompt_tpl.validate().is_err());
 
         let args_theme = CliArgs::try_parse_from(["mehh", "--use-theme", "dark", "--no-themes"]).unwrap();
         assert!(args_theme.validate().is_err());

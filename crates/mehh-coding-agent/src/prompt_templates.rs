@@ -300,7 +300,11 @@ pub fn load_prompt_templates_with_trust(cwd: &Path, trusted: bool) -> Vec<Prompt
 
 /// Expands `/<name> [args]` command input into substituted template content.
 pub fn expand_prompt_template(input: &str, templates: &[PromptTemplate]) -> Option<String> {
-    if !input.starts_with('/') || input.starts_with("/skill:") {
+    if !input.starts_with('/')
+        || input
+            .get(.."/skill:".len())
+            .is_some_and(|p| p.eq_ignore_ascii_case("/skill:"))
+    {
         return None;
     }
 
@@ -310,7 +314,9 @@ pub fn expand_prompt_template(input: &str, templates: &[PromptTemplate]) -> Opti
         None => (without_slash, ""),
     };
 
-    let template = templates.iter().find(|t| t.name == cmd)?;
+    let template = templates
+        .iter()
+        .find(|t| t.name.eq_ignore_ascii_case(cmd))?;
     let args = parse_command_args(args_str);
     let expanded = substitute_args(&template.content, &args);
 

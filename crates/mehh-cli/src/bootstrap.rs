@@ -65,6 +65,9 @@ pub(crate) fn resolve_trust_and_settings(
             settings.permission_mode = Some(PermissionMode::Chat);
         }
         if !trusted {
+            if settings.permission_mode.is_none() {
+                settings.permission_mode = Some(PermissionMode::Chat);
+            }
             session_overrides.default_permission_mode = Some(PermissionMode::Chat);
         }
     }

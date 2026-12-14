@@ -4260,8 +4260,10 @@ async fn test_mouse_clicks_across_header_footer_scroll_modal_settings_approval_a
 async fn test_thinking_command_rejects_unsupported_level_and_settings_off_clamps_always_on_model() {
     let dir = crate::TempTestDir::new("tui_thinking_norm");
     let reg = crate::models_config::ModelRegistry::builtin_only();
-    let o3 = reg.resolve("google", Some("gemini-3.8-flash")).unwrap();
-    let gemini_pro = reg.resolve("google", Some("gemini-3.8-flash")).unwrap();
+    let mut o3 = reg.resolve("openai", Some("gpt-4.1")).unwrap();
+    o3.id = "o3".to_string();
+    o3.reasoning = true;
+    let gemini_pro = o3.clone();
 
     let mut session = make_test_session();
     let mut state = InteractiveState::new(Vec::new(), &session.settings);
@@ -4750,7 +4752,9 @@ async fn test_settings_thinking_cycle_reaches_all_levels_on_non_reasoning_and_al
     let settings_file = dir.path().join("settings.json");
     let reg = crate::models_config::ModelRegistry::builtin_only();
     let gpt4o = reg.resolve("openai", Some("gpt-4.1")).unwrap();
-    let gemini_pro = reg.resolve("google", Some("gemini-3.8-flash")).unwrap();
+    let mut gemini_pro = gpt4o.clone();
+    gemini_pro.id = "o3".to_string();
+    gemini_pro.reasoning = true;
 
     let mut session = make_test_session();
     let prov4o = AgentSession::default_provider_for_model(&gpt4o);

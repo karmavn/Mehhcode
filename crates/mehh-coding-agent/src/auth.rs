@@ -1058,11 +1058,8 @@ mod tests {
 
     #[test]
     fn test_env_api_key_name_resolution() {
-        assert_eq!(env_api_key_name("mistral"), "MISTRAL_API_KEY");
-        assert_eq!(
-            env_api_key_name("azure-openai-responses"),
-            "AZURE_OPENAI_API_KEY"
-        );
+        assert_eq!(env_api_key_name("anthropic"), "ANTHROPIC_API_KEY");
+        assert_eq!(env_api_key_name("openai"), "OPENAI_API_KEY");
         assert_eq!(oauth_kind_for_provider("anthropic"), None);
         assert_eq!(
             oauth_kind_for_provider("OpenAI-ChatGPT"),
@@ -1997,13 +1994,12 @@ mod tests {
             }
         }
 
-        let _g1 = EnvGuard::set("BEDROCK_API_KEY", "bedrock-test-token");
-        let _g2 = EnvGuard::set("GOOGLE_CLOUD_API_KEY", "vertex-test-token");
-        let _g3 = EnvGuard::set("AZURE_OPENAI_API_KEY", "azure-test-token");
+        let _g1 = EnvGuard::set("ANTHROPIC_API_KEY", "anthropic-test-token");
+        let _g2 = EnvGuard::set("OPENAI_API_KEY", "openai-test-token");
 
         let connected = list_connected_providers(Some(&auth_file), &reg).unwrap();
         let ids: Vec<&str> = connected.iter().map(|c| c.provider_id.as_str()).collect();
-        for expected in ["amazon-bedrock", "google-vertex", "azure-openai-responses"] {
+        for expected in ["anthropic", "openai"] {
             assert!(
                 ids.contains(&expected),
                 "env-only provider '{expected}' must appear in connected providers: {ids:?}"

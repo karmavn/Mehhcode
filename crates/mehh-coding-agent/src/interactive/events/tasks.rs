@@ -368,6 +368,19 @@ pub(in crate::interactive) fn start_turn_preparation(
     let model = session.model.clone();
     let provider = session.provider.clone();
     let worker_snapshot = snapshot_worker_target(session, &provider_name, &existing_key);
+    let auxiliary_snapshot: Option<WorkerTargetSnapshot> = session.auxiliary_target().map(|aux| {
+        let is_same_provider = aux.model.provider.eq_ignore_ascii_case(&provider_name);
+        let aux_existing_key = aux
+            .api_key
+            .clone()
+            .or_else(|| is_same_provider.then(|| existing_key.clone()).flatten());
+        WorkerTargetSnapshot {
+            model: aux.model.clone(),
+            provider: aux.provider.clone(),
+            existing_key: aux_existing_key,
+            is_same_provider,
+        }
+    });
     let worker_info = worker_snapshot
         .as_ref()
         .filter(|w| !w.is_same_provider)
@@ -535,31 +548,52 @@ pub(in crate::interactive) fn start_turn_preparation(
                 };
                 let estimated_input_tokens =
                     crate::compaction::estimated_compaction_input_tokens(&prep);
-                let worker_target = worker_snapshot.as_ref().and_then(|w| {
-                    let fits = usize::try_from(w.model.context_window).unwrap_or(usize::MAX)
+                let aux_target = auxiliary_snapshot.as_ref().and_then(|a| {
+                    let fits = usize::try_from(a.model.context_window).unwrap_or(usize::MAX)
                         >= estimated_input_tokens.saturating_add(8192);
                     if !fits {
                         return None;
                     }
-                    let effective_worker_key: Option<&str> = if w.is_same_provider {
-                        match &new_api_key {
-                            crate::agent_session::ApiKeyRefreshOutcome::Resolved(k) => k.as_deref(),
-                            crate::agent_session::ApiKeyRefreshOutcome::Skip => {
-                                w.existing_key.as_deref()
-                            }
-                        }
-                    } else if let Some((_, ref k)) = new_worker_api_key {
-                        k.as_deref()
-                    } else if worker_warning.is_some() {
-                        return None;
+                    let effective_aux_key: Option<&str> = if a.is_same_provider {
+                        effective_lead_key
                     } else {
-                        w.existing_key.as_deref()
+                        a.existing_key.as_deref()
                     };
-                    (effective_worker_key.is_some()
-                        || crate::agent_session::provider_allows_missing_api_key(&w.model))
-                    .then_some((&w.model, w.provider.as_ref(), effective_worker_key))
+                    (effective_aux_key.is_some()
+                        || crate::agent_session::provider_allows_missing_api_key(&a.model))
+                    .then_some((&a.model, a.provider.as_ref(), effective_aux_key))
                 });
-                let (sum_model, sum_provider, sum_key) = worker_target.unwrap_or((
+                let worker_target = if aux_target.is_none() {
+                    worker_snapshot.as_ref().and_then(|w| {
+                        let fits = usize::try_from(w.model.context_window).unwrap_or(usize::MAX)
+                            >= estimated_input_tokens.saturating_add(8192);
+                        if !fits {
+                            return None;
+                        }
+                        let effective_worker_key: Option<&str> = if w.is_same_provider {
+                            match &new_api_key {
+                                crate::agent_session::ApiKeyRefreshOutcome::Resolved(k) => {
+                                    k.as_deref()
+                                }
+                                crate::agent_session::ApiKeyRefreshOutcome::Skip => {
+                                    w.existing_key.as_deref()
+                                }
+                            }
+                        } else if let Some((_, ref k)) = new_worker_api_key {
+                            k.as_deref()
+                        } else if worker_warning.is_some() {
+                            return None;
+                        } else {
+                            w.existing_key.as_deref()
+                        };
+                        (effective_worker_key.is_some()
+                            || crate::agent_session::provider_allows_missing_api_key(&w.model))
+                        .then_some((&w.model, w.provider.as_ref(), effective_worker_key))
+                    })
+                } else {
+                    None
+                };
+                let (sum_model, sum_provider, sum_key) = aux_target.or(worker_target).unwrap_or((
                     &model,
                     provider.as_ref(),
                     effective_lead_key,

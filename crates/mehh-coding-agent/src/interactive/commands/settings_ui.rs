@@ -1395,6 +1395,12 @@ pub(in crate::interactive) async fn apply_setting_value(
                 session.set_auxiliary_model_setting(None);
                 "Auxiliary model → none".to_string()
             } else {
+                let (reg, _warn) = super::load_interactive_registry(state);
+                if reg.resolve(val, None).is_none() {
+                    anyhow::bail!(
+                        "Unknown auxiliary model '{val}'. Use /model to list available models or 'none' to clear."
+                    );
+                }
                 session.set_auxiliary_model_setting(Some(val.to_string()));
                 format!("Auxiliary model → {val}")
             }

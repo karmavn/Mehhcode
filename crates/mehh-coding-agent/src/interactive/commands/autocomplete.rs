@@ -172,6 +172,7 @@ fn settings_value_autocomplete_items_cached(
     current_theme: Option<&str>,
     cached_themes: Option<&mut Option<Vec<String>>>,
     effective_models_file: Option<&Path>,
+    discovered_models_file: Option<&Path>,
     cached_models: Option<&mut Option<(std::time::Instant, Vec<SelectItem>)>>,
 ) -> Vec<SelectItem> {
     match canonical_setting_key(key) {
@@ -339,6 +340,7 @@ fn settings_value_autocomplete_items_cached(
             )];
             items.extend(model_autocomplete_items_cached(
                 effective_models_file,
+                discovered_models_file,
                 cached_models,
             ));
             items
@@ -466,10 +468,12 @@ struct AutocompleteCaches<'a> {
     models: Option<&'a mut Option<(std::time::Instant, Vec<SelectItem>)>>,
     resume: Option<&'a mut Option<(std::time::Instant, (PathBuf, Option<PathBuf>), Vec<SelectItem>)>>,
     models_file: Option<&'a Path>,
+    discovered_models_file: Option<&'a Path>,
 }
 
 fn model_autocomplete_items_cached(
     effective_models_file: Option<&Path>,
+    discovered_models_file: Option<&Path>,
     cache: Option<&mut Option<(std::time::Instant, Vec<SelectItem>)>>,
 ) -> Vec<SelectItem> {
     if let Some(slot) = cache.as_ref() {
@@ -479,8 +483,12 @@ fn model_autocomplete_items_cached(
             }
         }
     }
-    let reg = crate::models_config::ModelRegistry::load_or_default(effective_models_file)
-        .unwrap_or_else(|_| crate::models_config::ModelRegistry::builtin_only());
+    let reg = crate::models_config::ModelRegistry::load_with_discovered_or_default(
+        effective_models_file,
+        discovered_models_file,
+    )
+    .map(|(r, _)| r)
+    .unwrap_or_else(|_| crate::models_config::ModelRegistry::builtin_only());
     let mut seen = std::collections::HashSet::new();
     let mut out = Vec::new();
     for m in reg.models() {
@@ -593,6 +601,7 @@ fn slash_argument_candidates_cached(
                     current_theme,
                     caches.available_themes.take(),
                     effective_models_file,
+                    caches.discovered_models_file,
                     caches.models.take(),
                 );
                 Some(ArgAutocompletePlan {
@@ -714,7 +723,11 @@ fn slash_argument_candidates_cached(
                     let effective_models_file = caches
                         .models_file
                         .or_else(|| session.and_then(|s| s.models_file()));
-                    model_autocomplete_items_cached(effective_models_file, caches.models.take())
+                    model_autocomplete_items_cached(
+                        effective_models_file,
+                        caches.discovered_models_file,
+                        caches.models.take(),
+                    )
                 }
                 "/resume" => resume_autocomplete_items_cached(session, caches.resume.take()),
                 "/tree" => session
@@ -924,6 +937,7 @@ pub(in crate::interactive) fn update_autocomplete_for_state(
             models: Some(&mut state.cached_model_items),
             resume: Some(&mut state.cached_resume_items),
             models_file: state.models_file.as_deref().or_else(|| session.models_file()),
+            discovered_models_file: state.discovered_models_file.as_deref(),
         },
     );
     state.bump_autocomplete_generation();

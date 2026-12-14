@@ -287,7 +287,8 @@ pub fn format_skills_for_prompt(skills: &[Skill]) -> String {
 
 /// Expands `/skill:<name> [args]` command input into full skill prompt markdown.
 pub fn expand_skill_command(input: &str, skills: &[Skill]) -> Option<String> {
-    if !input.starts_with("/skill:") {
+    let prefix = input.get(.."/skill:".len())?;
+    if !prefix.eq_ignore_ascii_case("/skill:") {
         return None;
     }
 
@@ -297,7 +298,9 @@ pub fn expand_skill_command(input: &str, skills: &[Skill]) -> Option<String> {
         None => (rest, ""),
     };
 
-    let skill = skills.iter().find(|s| s.name == skill_name)?;
+    let skill = skills
+        .iter()
+        .find(|s| s.name.eq_ignore_ascii_case(skill_name))?;
     let meta = std::fs::symlink_metadata(&skill.file_path).ok()?;
     let canon_file = std::fs::canonicalize(&skill.file_path).ok()?;
     if let Some(ref canon_root) = skill.root_dir {
