@@ -782,8 +782,6 @@ async fn cross_surface_security_parity_matrix_fails_closed() {
     use mehh_coding_agent::agent_session::CliSessionOverrides;
     use mehh_coding_agent::interactive::{handle_slash_command, InteractiveState, TranscriptItem};
     use mehh_coding_agent::permissions::{PermissionAction, PermissionRule};
-    use mehh_coding_agent::rpc::run_rpc_mode;
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
     let guard = ENV_LOCK.get_or_init(|| Mutex::new(())).lock().unwrap_or_else(|e| e.into_inner());
     let tmp = TempDirGuard::new("mehh_sec_parity");
@@ -937,30 +935,7 @@ async fn cross_surface_security_parity_matrix_fails_closed() {
     let _ = handle_slash_command(&format!("/export {}", env_file.display()), &mut trusted_session, &mut trusted_state, None).await;
     assert!(trusted_state.items.iter().any(|it| matches!(it, TranscriptItem::System(s) if s.contains("Failed to export session"))));
 
-    // 4. RPC (switch_session protected, bash NeverAllow / dangerous)
-    let (cw, sr) = tokio::io::duplex(16384);
-    let (sw, cr) = tokio::io::duplex(16384);
-    let mut writer = cw;
-    let mut reader = BufReader::new(cr);
-    let rpc_handle = tokio::spawn(async move {
-        run_rpc_mode(&mut session, BufReader::new(sr), sw).await
-    });
-    let cmd_sw = serde_json::json!({ "id": "1", "type": "switch_session", "sessionPath": auth_file.to_string_lossy() });
-    let cmd_bash = serde_json::json!({ "id": "2", "type": "bash", "command": "rm -rf /" });
-    writer.write_all(format!("{cmd_sw}\n{cmd_bash}\n").as_bytes()).await.unwrap();
-    writer.flush().await.unwrap();
-    drop(writer);
-    let mut lines = Vec::new();
-    let mut line = String::new();
-    while reader.read_line(&mut line).await.unwrap() > 0 {
-        lines.push(serde_json::from_str::<serde_json::Value>(&line).unwrap());
-        line.clear();
-    }
-    rpc_handle.await.unwrap().unwrap();
-    assert_eq!(lines.iter().find(|v| v["id"] == "1").unwrap()["success"], false);
-    assert_eq!(lines.iter().find(|v| v["id"] == "2").unwrap()["success"], false);
-
-    // 5. call_deferred_tool surface fails closed on unknown tool & strips spoofed __mehh_inspected_target
+    // 4. call_deferred_tool surface fails closed on unknown tool & strips spoofed __mehh_inspected_target
     let empty_catalog = Arc::new(DeferredToolCatalog::new(Vec::new()));
     let mut bad_args = serde_json::Map::new();
     bad_args.insert("name".to_string(), serde_json::json!("mcp__missing__tool"));

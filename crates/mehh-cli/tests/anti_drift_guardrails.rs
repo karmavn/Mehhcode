@@ -2866,67 +2866,8 @@ fn subagent_tool_fields_are_forwarded_and_constructed_from_single_source() {
 }
 
 #[test]
-fn rpc_concurrent_commands_have_single_dispatch_and_no_unscoped_model_registry_load_default() {
+fn no_unscoped_model_registry_load_default() {
     let root = workspace_root();
-
-    let proto_src = fs::read_to_string(root.join("crates/mehh-coding-agent/src/rpc/protocol.rs"))
-        .expect("rpc/protocol.rs readable");
-    let proto_views = extract_production_views(&proto_src);
-    let conc_start = proto_views
-        .code_only
-        .find("fn handle_concurrent_command")
-        .expect("handle_concurrent_command must exist");
-    let conc_match_rel = proto_views.code_only[conc_start..]
-        .find("match cmd")
-        .expect("match cmd in handle_concurrent_command");
-    let conc_open = proto_views.code_only[conc_start + conc_match_rel..]
-        .find('{')
-        .map(|o| conc_start + conc_match_rel + o)
-        .expect("match cmd open brace");
-    let conc_close = extract_brace_span(&proto_views.code_only, conc_open)
-        .expect("match cmd brace span")
-        .1;
-    let concurrent_cmds = extract_match_arm_string_literals(
-        &proto_views.code_only[conc_open..=conc_close],
-        &proto_views.comment_free[conc_open..=conc_close],
-    );
-    assert!(
-        concurrent_cmds.len() >= 8,
-        "Expected >= 8 concurrent RPC commands in handle_concurrent_command, found: {concurrent_cmds:?}"
-    );
-
-    let rpc_mod_src = fs::read_to_string(root.join("crates/mehh-coding-agent/src/rpc/mod.rs"))
-        .expect("rpc/mod.rs readable");
-    let rpc_views = extract_production_views(&rpc_mod_src);
-    let run_rpc_start = rpc_views
-        .code_only
-        .find("pub async fn run_rpc_mode")
-        .expect("run_rpc_mode must exist");
-    let run_rpc_body = extract_fn_body(&rpc_views.code_only, "pub async fn run_rpc_mode")
-        .expect("run_rpc_mode body");
-    assert!(
-        run_rpc_body.contains("handle_concurrent_command("),
-        "run_rpc_mode must delegate concurrent commands to handle_concurrent_command"
-    );
-    let seq_match_rel = rpc_views.code_only[run_rpc_start..]
-        .find("match cmd_type")
-        .expect("match cmd_type in run_rpc_mode");
-    let seq_open = rpc_views.code_only[run_rpc_start + seq_match_rel..]
-        .find('{')
-        .map(|o| run_rpc_start + seq_match_rel + o)
-        .expect("match cmd_type open brace");
-    let seq_close = extract_brace_span(&rpc_views.code_only, seq_open)
-        .expect("match cmd_type brace span")
-        .1;
-    let sequential_cmds = extract_match_arm_string_literals(
-        &rpc_views.code_only[seq_open..=seq_close],
-        &rpc_views.comment_free[seq_open..=seq_close],
-    );
-    let duplicated: Vec<&String> = concurrent_cmds.intersection(&sequential_cmds).collect();
-    assert!(
-        duplicated.is_empty(),
-        "Concurrent RPC command(s) duplicated in run_rpc_mode match cmd_type: {duplicated:?}"
-    );
 
     // No unscoped ModelRegistry::load_default( outside models_config.rs
     let mut unscoped = Vec::new();

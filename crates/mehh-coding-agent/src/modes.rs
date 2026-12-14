@@ -12,7 +12,6 @@ use mehh_ai::StopReason;
 use crate::agent_session::AgentSession;
 
 pub use crate::interactive::run_interactive_mode;
-pub use crate::rpc::run_rpc_mode;
 
 /// Output rendering mode for print executions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

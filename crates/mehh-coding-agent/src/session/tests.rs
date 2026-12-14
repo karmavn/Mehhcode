@@ -577,26 +577,22 @@ fn label_entries_track_latest_bookmark_per_target() {
 
     // Set label on m1
     session.append_label(&m1, Some("v1.0".to_string())).unwrap();
-
-    let rpc_tree = session.build_rpc_tree();
-    assert_eq!(rpc_tree.len(), 1);
-    let root = &rpc_tree[0];
-    assert_eq!(root.id, m1);
-    assert_eq!(root.labels, vec!["v1.0".to_string()]);
-
     // Overwrite label on m1 and set label on m2
     session.append_label(&m1, Some("v2.0".to_string())).unwrap();
     session
         .append_label(&m2, Some("feature".to_string()))
         .unwrap();
-
-    let rpc_tree2 = session.build_rpc_tree();
-    assert_eq!(rpc_tree2[0].labels, vec!["v2.0".to_string()]);
-
     // Clear label on m1 (None)
     session.append_label(&m1, None).unwrap();
-    let rpc_tree3 = session.build_rpc_tree();
-    assert!(rpc_tree3[0].labels.is_empty());
+
+    let mut labels = std::collections::HashMap::<String, Option<String>>::new();
+    for entry in session.entries() {
+        if let SessionEntryKind::Label { target_id, label } = &entry.kind {
+            labels.insert(target_id.clone(), label.clone());
+        }
+    }
+    assert_eq!(labels.get(&m1), Some(&None));
+    assert_eq!(labels.get(&m2), Some(&Some("feature".to_string())));
 }
 
 #[test]
@@ -808,16 +804,15 @@ fn cyclic_parent_ids_do_not_hang_context_projection() {
 
 #[test]
 fn cyclic_parent_ids_do_not_overflow_tree_builders() {
-    let (tree, rpc_tree) = run_with_timeout(|| {
+    let tree = run_with_timeout(|| {
         let s = cyclic_session();
-        (s.build_tree(), s.build_rpc_tree())
+        s.build_tree()
     });
     assert!(
         tree.len() <= 2,
         "tree traversal must terminate on a parentId cycle, got {} nodes",
         tree.len()
     );
-    assert!(rpc_tree.len() <= 2);
 }
 
 #[test]
@@ -942,9 +937,8 @@ fn build_tree_and_rpc_tree_handle_rooted_cycles_and_deep_chains() {
     s.by_id.insert("A".into(), 1);
     s.by_id.insert("B".into(), 2);
     s.leaf_id = Some("B".into());
-    let (tree, rpc) = run_with_timeout(move || (s.build_tree(), s.build_rpc_tree()));
+    let tree = run_with_timeout(move || s.build_tree());
     assert_eq!(tree.len(), 3);
-    assert_eq!(rpc.len(), 1);
 
     let mut deep = SessionManager::in_memory(std::env::temp_dir());
     for i in 0..5000usize {
@@ -958,10 +952,8 @@ fn build_tree_and_rpc_tree_handle_rooted_cycles_and_deep_chains() {
         deep.entries.push(mk(&id, parent.as_deref()));
     }
     deep.leaf_id = Some("e4999".into());
-    let (deep_tree, deep_rpc) =
-        run_with_timeout(move || (deep.build_tree(), deep.build_rpc_tree()));
+    let deep_tree = run_with_timeout(move || deep.build_tree());
     assert_eq!(deep_tree.len(), 5000);
-    assert_eq!(deep_rpc.len(), 1);
 }
 
 #[test]

@@ -1,5 +1,4 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
@@ -210,62 +209,6 @@ fn e2e_cli_print_mode_combines_piped_stdin_with_prompt() {
 }
 
 #[test]
-fn e2e_cli_rpc_mode_handles_jsonl_commands_over_stdio() {
-    let env = TempEnv::new("rpc_stdio");
-    let mut cmd = env.cmd();
-    cmd.args(["--provider", "faux", "--no-mcp", "--no-session", "--mode", "rpc"])
-        .env("MEHH_FAUX_SCRIPT", r#"[{"text":"RPC_REPLY_OK"}]"#);
-
-    let script = concat!(
-        "{\"id\":\"s1\",\"type\":\"get_state\"}\n",
-        "{\"id\":\"t1\",\"type\":\"set_thinking_level\",\"level\":\"medium\"}\n",
-        "{\"id\":\"p1\",\"type\":\"prompt\",\"message\":\"hello rpc\"}\n",
-        "{\"id\":\"m1\",\"type\":\"get_messages\"}\n",
-    );
-    let out = run_with_stdin(cmd, script);
-    assert!(
-        out.status.success(),
-        "rpc mode failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let mut responses: HashMap<String, serde_json::Value> = HashMap::new();
-    for line in stdout.lines().filter(|l| !l.trim().is_empty()) {
-        let val: serde_json::Value = serde_json::from_str(line)
-            .unwrap_or_else(|e| panic!("invalid RPC JSONL line '{line}': {e}"));
-        if val.get("type").and_then(|v| v.as_str()) == Some("response") {
-            if let Some(id) = val.get("id").and_then(|v| v.as_str()) {
-                responses.insert(id.to_string(), val);
-            }
-        }
-    }
-
-    assert_eq!(responses["s1"]["success"], true);
-    assert_eq!(responses["s1"]["command"], "get_state");
-    assert!(responses["s1"]["data"].get("thinkingLevel").is_some());
-
-    assert_eq!(responses["t1"]["success"], true);
-    assert_eq!(responses["t1"]["command"], "set_thinking_level");
-
-    assert_eq!(responses["p1"]["success"], true);
-    assert_eq!(responses["p1"]["command"], "prompt");
-
-    assert_eq!(responses["m1"]["success"], true);
-    let messages = responses["m1"]["data"]["messages"]
-        .as_array()
-        .expect("get_messages must return array");
-    assert!(
-        messages.len() >= 2,
-        "expected user + assistant messages, got {}",
-        messages.len()
-    );
-    let serialized = serde_json::to_string(messages).expect("serialize messages");
-    assert!(serialized.contains("hello rpc"));
-    assert!(serialized.contains("RPC_REPLY_OK"));
-}
-
-#[test]
 fn e2e_cli_session_persists_and_reloads_across_invocations() {
     let env = TempEnv::new("session_reload");
     let session_file = env.cwd.join("persisted.jsonl");
@@ -292,39 +235,42 @@ fn e2e_cli_session_persists_and_reloads_across_invocations() {
     );
     assert!(session_file.exists(), "session JSONL file must be created");
 
-    let mut reload_cmd = env.cmd();
-    reload_cmd.args([
-        "--provider",
-        "faux",
-        "--no-mcp",
-        "--session",
-        &session_arg,
-        "--mode",
-        "rpc",
-    ]);
-    let out = run_with_stdin(reload_cmd, "{\"id\":\"g1\",\"type\":\"get_messages\"}\n");
+    let second = env
+        .cmd()
+        .args([
+            "--provider",
+            "faux",
+            "--no-mcp",
+            "--session",
+            &session_arg,
+            "-p",
+            "second turn follow-up",
+        ])
+        .env("MEHH_FAUX_SCRIPT", r#"[{"text":"SECOND_TURN_REPLY"}]"#)
+        .output()
+        .expect("run second session turn");
     assert!(
-        out.status.success(),
+        second.status.success(),
         "session reload failed: {}",
-        String::from_utf8_lossy(&out.stderr)
+        String::from_utf8_lossy(&second.stderr)
     );
 
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let g1 = stdout
-        .lines()
-        .filter(|l| !l.trim().is_empty())
-        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
-        .find(|v| v.get("id").and_then(|x| x.as_str()) == Some("g1"))
-        .expect("g1 response must exist");
-    assert_eq!(g1["success"], true);
-    let messages_json = serde_json::to_string(&g1["data"]["messages"]).expect("serialize messages");
+    let persisted = std::fs::read_to_string(&session_file).expect("read persisted session file");
     assert!(
-        messages_json.contains("first turn question"),
-        "reloaded session missing prompt: {messages_json}"
+        persisted.contains("first turn question"),
+        "reloaded session missing first prompt: {persisted}"
     );
     assert!(
-        messages_json.contains("FIRST_TURN_REPLY"),
-        "reloaded session missing reply: {messages_json}"
+        persisted.contains("FIRST_TURN_REPLY"),
+        "reloaded session missing first reply: {persisted}"
+    );
+    assert!(
+        persisted.contains("second turn follow-up"),
+        "reloaded session missing second prompt: {persisted}"
+    );
+    assert!(
+        persisted.contains("SECOND_TURN_REPLY"),
+        "reloaded session missing second reply: {persisted}"
     );
 }
 

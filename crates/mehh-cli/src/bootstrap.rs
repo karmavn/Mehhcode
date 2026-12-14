@@ -23,7 +23,7 @@ pub(crate) struct BootstrappedSession {
 
 pub(crate) fn resolve_trust_and_settings(
     args: &CliArgs,
-    cli_mode: CliMode,
+    _cli_mode: CliMode,
     cwd: &Path,
     is_interactive: bool,
 ) -> anyhow::Result<(
@@ -58,13 +58,6 @@ pub(crate) fn resolve_trust_and_settings(
         // Keep --approve useful: it auto-approves tools without granting trust to project-local config.
         settings.permission_mode = Some(PermissionMode::Auto);
         session_overrides.permission_mode = Some(PermissionMode::Auto);
-    } else if cli_mode == CliMode::Rpc && trusted && !args.no_approve {
-        // RPC has no approval channel; default to Auto on trusted workspaces without
-        // --no-approve when settings.json omits permissionMode, while preserving Chat/Approve.
-        session_overrides.default_permission_mode = Some(PermissionMode::Auto);
-        if settings.permission_mode.is_none() {
-            settings.permission_mode = Some(PermissionMode::Auto);
-        }
     } else if !trusted || args.no_approve {
         // On untrusted workspaces or --no-approve, never let global settings' Auto mode
         // silently auto-approve tool calls without an explicit --approve flag.
@@ -629,80 +622,6 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn resolve_trust_and_settings_respects_explicit_permission_mode_in_rpc() {
-        let _lock = ENV_LOCK.lock().await;
-        let env = TempEnv::new("rpc_perm", None);
-
-        let args_default_rpc = CliArgs::try_parse_from(["mehh", "--mode", "rpc"]).unwrap();
-        let (_, settings_default, _, _) =
-            resolve_trust_and_settings(&args_default_rpc, CliMode::Rpc, &env.cwd, false).unwrap();
-        assert_eq!(settings_default.permission_mode, Some(PermissionMode::Auto));
-
-        let args_chat_rpc = CliArgs::try_parse_from([
-            "mehh",
-            "--mode",
-            "rpc",
-            "--permission-mode",
-            "chat",
-        ])
-        .unwrap();
-        let (_, settings_chat, _, _) =
-            resolve_trust_and_settings(&args_chat_rpc, CliMode::Rpc, &env.cwd, false).unwrap();
-        assert_eq!(settings_chat.permission_mode, Some(PermissionMode::Chat));
-
-        // Non-faux RPC session must preserve Auto across reload() when settings.json omits permissionMode,
-        // while still honoring an explicit stricter permissionMode later written to disk.
-        let global_dir = std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .unwrap()
-            .join(".mehh")
-            .join("agent");
-        std::fs::create_dir_all(&global_dir).unwrap();
-        std::fs::write(global_dir.join("settings.json"), "{}").unwrap();
-        let args_real_rpc = CliArgs::try_parse_from([
-            "mehh",
-            "--mode",
-            "rpc",
-            "--provider",
-            "openai",
-            "--model",
-            "gpt-4o",
-            "--no-mcp",
-            "--no-session",
-        ])
-        .unwrap();
-        let registry = ModelRegistry::builtin_only();
-        let mut boot = bootstrap_session(
-            &args_real_rpc,
-            CliMode::Rpc,
-            None,
-            env.cwd.clone(),
-            &registry,
-            false,
-        )
-        .await
-        .unwrap();
-        assert_eq!(boot.session.inspection_manager.mode().await, PermissionMode::Auto);
-        boot.session.reload().unwrap();
-        assert_eq!(
-            boot.session.inspection_manager.mode().await,
-            PermissionMode::Auto,
-            "RPC reload must preserve Auto when settings.json omits permissionMode"
-        );
-        std::fs::write(
-            global_dir.join("settings.json"),
-            r#"{"permissionMode":"chat"}"#,
-        )
-        .unwrap();
-        boot.session.reload().unwrap();
-        assert_eq!(
-            boot.session.inspection_manager.mode().await,
-            PermissionMode::Chat,
-            "RPC reload must still honor explicit stricter permissionMode from settings.json"
-        );
-    }
-
-    #[tokio::test]
     async fn resolve_trust_and_settings_untrusted_fails_closed_and_cli_domain_promotes_off() {
         let _lock = ENV_LOCK.lock().await;
         let env = TempEnv::new("sb_cli_override", None);
@@ -781,14 +700,13 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn bootstrap_session_uniformly_configures_all_four_cli_modes() {
+    async fn bootstrap_session_uniformly_configures_all_cli_modes() {
         let _lock = ENV_LOCK.lock().await;
         let env = TempEnv::new("all_modes", Some(r#"[{"text":"BOOTSTRAP_SCRIPT_OK"}]"#));
         let registry = ModelRegistry::builtin_only();
 
         let cases = [
             (CliMode::Interactive, true, "interactive"),
-            (CliMode::Rpc, false, "rpc"),
             (CliMode::Text, false, "text"),
             (CliMode::Json, false, "json"),
         ];
@@ -876,7 +794,7 @@ pub(crate) mod tests {
             "--no-mcp",
             "--no-session",
             "--mode",
-            "rpc",
+            "text",
             "--tools",
             "read,apply_patch,undo_edit",
         ])
@@ -884,7 +802,7 @@ pub(crate) mod tests {
 
         let mut boot = bootstrap_session(
             &args,
-            CliMode::Rpc,
+            CliMode::Text,
             None,
             env.cwd.clone(),
             &registry,
@@ -1238,45 +1156,6 @@ pub(crate) mod tests {
         assert!(
             resolve_trust_and_settings(&untrusted_auto, CliMode::Text, &env.cwd, false).is_err(),
             "I10.3: untrusted workspace must reject --permission-mode auto"
-        );
-
-        // Untrusted workspace + --mode rpc must NOT default to PermissionMode::Auto
-        let untrusted_rpc = CliArgs::try_parse_from(["mehh", "--mode", "rpc"]).unwrap();
-        let (trusted, settings_rpc, overrides_rpc, session_overrides_rpc) =
-            resolve_trust_and_settings(&untrusted_rpc, CliMode::Rpc, &env.cwd, false).unwrap();
-        assert!(!trusted);
-        let _ = overrides_rpc;
-        assert_ne!(
-            settings_rpc.permission_mode,
-            Some(PermissionMode::Auto),
-            "I10.3: untrusted RPC must not default permission_mode to Auto"
-        );
-        assert_ne!(
-            session_overrides_rpc.default_permission_mode,
-            Some(PermissionMode::Auto),
-            "I10.3: untrusted RPC must not set default_permission_mode to Auto"
-        );
-
-        // Trusted workspace with --no-approve + --mode rpc must NOT default to Auto
-        let env_trusted = TempEnv::new("i10_3_no_app_rpc", None);
-        let no_app_rpc = CliArgs::try_parse_from([
-            "mehh",
-            "--no-approve",
-            "--mode",
-            "rpc",
-        ])
-        .unwrap();
-        let (_, settings_no_app, _, session_no_app) =
-            resolve_trust_and_settings(&no_app_rpc, CliMode::Rpc, &env_trusted.cwd, false).unwrap();
-        assert_ne!(
-            settings_no_app.permission_mode,
-            Some(PermissionMode::Auto),
-            "I10.3: --no-approve --mode rpc must not default permission_mode to Auto"
-        );
-        assert_ne!(
-            session_no_app.default_permission_mode,
-            Some(PermissionMode::Auto),
-            "I10.3: --no-approve --mode rpc must not set default_permission_mode to Auto"
         );
     }
 

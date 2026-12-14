@@ -13,7 +13,7 @@ pub use storage::{
 };
 pub use types::{
     now_iso8601, parse_iso8601_or_now, ContextEditReplacement, ContextEditableContent,
-    RpcSessionTreeNode, SessionEntry, SessionEntryKind, SessionHeader, SessionSummary,
+    SessionEntry, SessionEntryKind, SessionHeader, SessionSummary,
     SessionTreeNode,
 };
 pub(crate) use projection::{

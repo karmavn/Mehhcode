@@ -8,7 +8,7 @@ use mehh_ai::{
 use mehh_coding_agent::models_config::ModelRegistry;
 use mehh_coding_agent::{
     process_file_arguments, ProcessedPromptArgs, list_sessions, perform_login_with_prompt,
-    perform_logout, rpc, run_interactive_mode_with_registry, run_print_mode_content,
+    perform_logout, run_interactive_mode_with_registry, run_print_mode_content,
     AgentSession, OutputMode, SessionManager, SessionSummary, Settings,
 };
 pub use mehh_cli::{parse_cli_mode, should_run_interactive, suggest_closest, CliArgs, CliMode};
@@ -799,10 +799,6 @@ async fn run_async_cli(
     } else {
         let headless_fut = async {
             match boot.cli_mode {
-                CliMode::Rpc => {
-                    let reader = tokio::io::BufReader::new(mehh_cli::detached_stdin_reader()?);
-                    rpc::run_rpc_mode(&mut boot.session, reader, tokio::io::stdout()).await
-                }
                 CliMode::Text => {
                     run_print_flow(&mut boot.session, &args, OutputMode::Text).await
                 }
@@ -921,13 +917,6 @@ mod tests {
         assert_eq!(args.mode, "json");
         assert!(args.print);
         assert_eq!(args.prompt, vec!["explain code"]);
-    }
-
-    #[test]
-    fn test_cli_args_mode_rpc() {
-        let args = CliArgs::try_parse_from(["mehh", "--mode", "rpc"]).unwrap();
-        assert_eq!(args.mode, "rpc");
-        assert!(args.prompt.is_empty());
     }
 
     #[test]
@@ -1063,8 +1052,7 @@ mod tests {
         assert_eq!(parse_cli_mode("TEXT").unwrap(), CliMode::Text);
         assert_eq!(parse_cli_mode("json").unwrap(), CliMode::Json);
         assert_eq!(parse_cli_mode("JSON").unwrap(), CliMode::Json);
-        assert_eq!(parse_cli_mode("rpc").unwrap(), CliMode::Rpc);
-        assert_eq!(parse_cli_mode("RPC").unwrap(), CliMode::Rpc);
+        assert!(parse_cli_mode("rpc").is_err());
         assert_eq!(parse_cli_mode("interactive").unwrap(), CliMode::Interactive);
         assert_eq!(parse_cli_mode("INTERACTIVE").unwrap(), CliMode::Interactive);
         assert_eq!(parse_cli_mode("tui").unwrap(), CliMode::Interactive);
@@ -1138,7 +1126,7 @@ mod tests {
     }
 
     #[test]
-    fn test_should_run_interactive_json_and_rpc_modes() {
+    fn test_should_run_interactive_json_mode() {
         // Json mode never runs interactive mode
         let args_json = CliArgs::try_parse_from(["mehh", "--mode", "json"]).unwrap();
         let mode_json = parse_cli_mode(&args_json.mode).unwrap();
@@ -1146,14 +1134,6 @@ mod tests {
         assert!(!should_run_interactive(&args_json, mode_json, true, true));
         assert!(!should_run_interactive(&args_json, mode_json, false, true));
         assert!(!should_run_interactive(&args_json, mode_json, true, false));
-
-        // Rpc mode never runs interactive mode
-        let args_rpc = CliArgs::try_parse_from(["mehh", "--mode", "rpc"]).unwrap();
-        let mode_rpc = parse_cli_mode(&args_rpc.mode).unwrap();
-        assert_eq!(mode_rpc, CliMode::Rpc);
-        assert!(!should_run_interactive(&args_rpc, mode_rpc, true, true));
-        assert!(!should_run_interactive(&args_rpc, mode_rpc, false, true));
-        assert!(!should_run_interactive(&args_rpc, mode_rpc, true, false));
     }
 
     #[test]

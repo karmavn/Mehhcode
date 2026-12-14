@@ -495,17 +495,6 @@ pub struct SessionTreeNode {
     pub is_user_or_branch: bool,
 }
 
-/// Recursive node representing a session entry in an RPC tree projection.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RpcSessionTreeNode {
-    pub id: String,
-    pub parent_id: Option<String>,
-    pub entry: SessionEntryKind,
-    pub labels: Vec<String>,
-    pub children: Vec<RpcSessionTreeNode>,
-}
-
 /// Summary of a stored session on disk.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionSummary {

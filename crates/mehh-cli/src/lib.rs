@@ -71,7 +71,7 @@ pub struct CliArgs {
     #[arg(
         long = "mode",
         default_value = "text",
-        help = "Output mode: text, json, rpc, or interactive",
+        help = "Output mode: text, json, or interactive",
         help_heading = "Output & Automation"
     )]
     pub mode: String,
@@ -483,13 +483,13 @@ impl CliArgs {
             anyhow::bail!("Cannot specify both --login and --logout");
         }
         let cli_mode = parse_cli_mode(&self.mode)?;
-        if self.print && matches!(cli_mode, CliMode::Rpc | CliMode::Interactive) {
+        if self.print && cli_mode == CliMode::Interactive {
             anyhow::bail!(
                 "Cannot specify -p/--print with --mode {}",
                 self.mode.trim()
             );
         }
-        if matches!(cli_mode, CliMode::Rpc | CliMode::Interactive) && !self.prompt.is_empty() {
+        if cli_mode == CliMode::Interactive && !self.prompt.is_empty() {
             anyhow::bail!(
                 "Cannot pass prompt arguments with --mode {}",
                 self.mode.trim()
@@ -563,7 +563,6 @@ impl CliArgs {
 pub enum CliMode {
     Text,
     Json,
-    Rpc,
     Interactive,
 }
 
@@ -573,18 +572,17 @@ pub fn parse_cli_mode(s: &str) -> anyhow::Result<CliMode> {
     match s.trim().to_ascii_lowercase().as_str() {
         "text" => Ok(CliMode::Text),
         "json" => Ok(CliMode::Json),
-        "rpc" => Ok(CliMode::Rpc),
         "interactive" | "tui" => Ok(CliMode::Interactive),
         other => {
-            if let Some(best) = suggest_closest(other, &["text", "json", "rpc", "interactive"]) {
+            if let Some(best) = suggest_closest(other, &["text", "json", "interactive"]) {
                 anyhow::bail!(
-                    "Invalid mode '{}'. Allowed: text, json, rpc, interactive. Did you mean '{}'?",
+                    "Invalid mode '{}'. Allowed: text, json, interactive. Did you mean '{}'?",
                     other,
                     best
                 );
             }
             anyhow::bail!(
-                "Invalid mode '{}'. Allowed: text, json, rpc, interactive",
+                "Invalid mode '{}'. Allowed: text, json, interactive",
                 other
             );
         }
@@ -875,7 +873,7 @@ pub fn build_print_user_content(
 
     if prompt_text.trim().is_empty() && blocks.is_empty() {
         anyhow::bail!(
-            "Prompt is required. Pass a prompt argument, pipe input via stdin, or use --mode rpc."
+            "Prompt is required. Pass a prompt argument or pipe input via stdin."
         );
     }
 
@@ -1181,12 +1179,11 @@ mod tests {
     #[test]
     fn cli_args_validate_rejects_conflicting_flags() {
         let invalid_cases: &[&[&str]] = &[
-            &["mehh", "-p", "--mode", "rpc"],
             &["mehh", "--print", "--mode", "interactive"],
             &["mehh", "-p", "--mode", "tui"],
-            &["mehh", "--mode", "rpc", "prompt-arg"],
             &["mehh", "--mode", "interactive", "prompt-arg"],
             &["mehh", "--mode", "tui", "prompt-arg"],
+            &["mehh", "--mode", "rpc"],
             &["mehh", "--mode", "invalid"],
             &["mehh", "--login", "anthropic", "--logout", "openai"],
             &["mehh", "-r", "--session", "s.jsonl"],
@@ -1225,7 +1222,6 @@ mod tests {
             &["mehh", "--session-id", "abc-123", "--session-dir", "sessions"],
             &["mehh", "-c", "--session-dir", "sessions"],
             &["mehh", "-r", "abc-123", "--session-dir", "sessions"],
-            &["mehh", "--mode", "rpc"],
         ];
         for argv in valid_cases {
             let args = CliArgs::try_parse_from(*argv).unwrap();
@@ -1290,9 +1286,6 @@ mod tests {
             true,
             false
         ));
-
-        let rpc_args = CliArgs::try_parse_from(["mehh", "--mode", "rpc"]).unwrap();
-        assert!(!should_run_interactive(&rpc_args, CliMode::Rpc, true, true));
 
         assert!(validate_interactive_tty(CliMode::Interactive, true, true).is_ok());
         assert!(validate_interactive_tty(CliMode::Interactive, false, true).is_err());
@@ -1535,7 +1528,7 @@ mod tests {
         let (tx, rx) = ChannelReader::pair();
         tx.send(Ok(b"{\"id\":\"1\",\"type\":\"get_state\"}\n".to_vec()))
             .unwrap();
-        // Hold `tx` open without sending EOF to simulate an idle/open pipe on early RPC exit.
+        // Hold `tx` open without sending EOF to simulate an idle/open pipe on early exit.
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .enable_all()
@@ -1593,9 +1586,9 @@ mod tests {
             !unrelated.contains("Did you mean"),
             "unrelated mode must not emit bogus suggestion: {unrelated}"
         );
-        assert!(suggest_closest("jsn", &["text", "json", "rpc", "interactive"]).is_some());
+        assert!(suggest_closest("jsn", &["text", "json", "interactive"]).is_some());
         assert_eq!(
-            suggest_closest("bogus", &["text", "json", "rpc", "interactive"]),
+            suggest_closest("bogus", &["text", "json", "interactive"]),
             None
         );
     }

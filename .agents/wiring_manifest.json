@@ -61,13 +61,6 @@
         "crates/mehh-coding-agent/src/interactive/commands/mod.rs"
       ]
     },
-    "rpc_protocol": {
-      "search_scope": "crates/mehh-coding-agent/src/rpc",
-      "members": [
-        "crates/mehh-coding-agent/src/rpc/mod.rs",
-        "crates/mehh-coding-agent/src/rpc/protocol.rs"
-      ]
-    },
     "subagent_pipeline": {
       "search_scope": "",
       "members": [
@@ -137,7 +130,6 @@
   "directional_wiring": {
     "crates/mehh-coding-agent/src/settings.rs": [
       "crates/mehh-cli/src/bootstrap.rs",
-      "crates/mehh-coding-agent/src/rpc/mod.rs",
       "crates/mehh-coding-agent/src/subagent/runner.rs",
       "crates/mehh-coding-agent/src/agent_session/mod.rs",
       "crates/mehh-coding-agent/src/interactive/commands/settings_ui.rs"
@@ -145,15 +137,13 @@
     "crates/mehh-sandbox/src/policy.rs": [
       "crates/mehh-cli/src/bootstrap.rs",
       "crates/mehh-coding-agent/src/settings.rs",
-      "crates/mehh-coding-agent/src/rpc/mod.rs",
       "crates/mehh-coding-agent/src/subagent/runner.rs",
       "crates/mehh-coding-agent/src/tool_inspection.rs"
     ],
     "crates/mehh-coding-agent/src/trust.rs": [
       "crates/mehh-cli/src/bootstrap.rs",
       "crates/mehh-coding-agent/src/settings.rs",
-      "crates/mehh-coding-agent/src/permissions.rs",
-      "crates/mehh-coding-agent/src/rpc/mod.rs"
+      "crates/mehh-coding-agent/src/permissions.rs"
     ],
     "crates/mehh-cli/src/lib.rs": [
       "crates/mehh-cli/src/main.rs",

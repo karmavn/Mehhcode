@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use mehh_ai::{Message, SystemMessage, UserMessage};
 
 use super::types::{
-    parse_iso8601_or_now, ContextEditReplacement, RpcSessionTreeNode, SessionEntry,
+    parse_iso8601_or_now, ContextEditReplacement, SessionEntry,
     SessionEntryKind, SessionTreeNode,
 };
 use super::SessionManager;
@@ -684,82 +684,6 @@ impl SessionManager {
         }
 
         tree
-    }
-
-    /// Builds a nested RPC session tree iteratively with cycle protection and resolved labels.
-    pub fn build_rpc_tree(&self) -> Vec<RpcSessionTreeNode> {
-        let mut labels_by_target: HashMap<String, Option<String>> = HashMap::new();
-        for entry in &self.entries {
-            if let SessionEntryKind::Label { target_id, label } = &entry.kind {
-                labels_by_target.insert(target_id.clone(), label.clone());
-            }
-        }
-
-        let mut children_map: HashMap<Option<&str>, Vec<usize>> = HashMap::new();
-        for (idx, entry) in self.entries.iter().enumerate() {
-            let p = entry
-                .parent_id
-                .as_deref()
-                .filter(|pid| self.by_id.contains_key(*pid));
-            children_map.entry(p).or_default().push(idx);
-        }
-
-        enum Frame {
-            Enter(usize, Option<usize>),
-            Exit(usize, Option<usize>),
-        }
-
-        let mut visited = vec![false; self.entries.len()];
-        let mut children_slots: Vec<Vec<RpcSessionTreeNode>> = vec![Vec::new(); self.entries.len()];
-        let mut roots = Vec::new();
-        let mut stack = Vec::new();
-
-        if let Some(root_indices) = children_map.get(&None) {
-            for &idx in root_indices.iter().rev() {
-                stack.push(Frame::Enter(idx, None));
-            }
-        }
-
-        while let Some(frame) = stack.pop() {
-            match frame {
-                Frame::Enter(idx, parent_idx) => {
-                    if visited[idx] {
-                        continue;
-                    }
-                    visited[idx] = true;
-                    stack.push(Frame::Exit(idx, parent_idx));
-                    if let Some(child_indices) =
-                        children_map.get(&Some(self.entries[idx].id.as_str()))
-                    {
-                        for &child_idx in child_indices.iter().rev() {
-                            if !visited[child_idx] {
-                                stack.push(Frame::Enter(child_idx, Some(idx)));
-                            }
-                        }
-                    }
-                }
-                Frame::Exit(idx, parent_idx) => {
-                    let entry = &self.entries[idx];
-                    let labels = match labels_by_target.get(&entry.id) {
-                        Some(Some(lbl)) if !lbl.is_empty() => vec![lbl.clone()],
-                        _ => Vec::new(),
-                    };
-                    let node = RpcSessionTreeNode {
-                        id: entry.id.clone(),
-                        parent_id: entry.parent_id.clone(),
-                        entry: entry.kind.clone(),
-                        labels,
-                        children: std::mem::take(&mut children_slots[idx]),
-                    };
-                    match parent_idx {
-                        Some(p) => children_slots[p].push(node),
-                        None => roots.push(node),
-                    }
-                }
-            }
-        }
-
-        roots
     }
 }
 
