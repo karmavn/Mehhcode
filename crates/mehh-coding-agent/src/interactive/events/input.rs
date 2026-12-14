@@ -975,9 +975,6 @@ pub(in crate::interactive) async fn handle_mouse_event_with_mcp(
                 ClickAction::CycleThinking => {
                     cycle_session_thinking(session, state);
                 }
-                ClickAction::OpenThinkingPicker => {
-                    let _ = handle_slash_command("/thinking", session, state, None).await;
-                }
                 ClickAction::OpenModePicker => {
                     let _ = handle_slash_command("/mode", session, state, None).await;
                 }

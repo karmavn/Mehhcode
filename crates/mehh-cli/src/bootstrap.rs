@@ -285,13 +285,6 @@ fn configure_cli_tools_and_flags(
             model.id, model.provider, model.api, model.base_url
         );
     }
-    if args.skills && agent_session.skills.is_empty() {
-        eprintln!("note: --skills is enabled by default; no project skills were found");
-    }
-    if args.prompt_templates && agent_session.prompt_templates.is_empty() {
-        eprintln!("note: --prompt-templates is enabled by default; no templates were found");
-    }
-
     let exclude_contains = |name: &str| {
         args.exclude_tools
             .as_deref()

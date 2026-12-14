@@ -83,7 +83,6 @@ pub enum ClickAction {
     OpenModelPicker,
     OpenConnectProvider,
     CycleThinking,
-    OpenThinkingPicker,
     OpenModePicker,
     OpenSandboxStatus,
     OpenSessionSwitcher,

@@ -257,25 +257,11 @@ pub struct CliArgs {
     pub export: Option<PathBuf>,
 
     #[arg(
-        long = "skills",
-        help = "Explicitly enable loading project and user skills",
-        help_heading = "Model & Provider"
-    )]
-    pub skills: bool,
-
-    #[arg(
         long = "no-skills",
         help = "Disable loading skills",
         help_heading = "Model & Provider"
     )]
     pub no_skills: bool,
-
-    #[arg(
-        long = "prompt-templates",
-        help = "Explicitly enable loading slash prompt templates",
-        help_heading = "Model & Provider"
-    )]
-    pub prompt_templates: bool,
 
     #[arg(
         long = "no-prompt-templates",
@@ -532,12 +518,6 @@ impl CliArgs {
                 );
             }
             validate_session_id(id)?;
-        }
-        if self.skills && self.no_skills {
-            anyhow::bail!("Cannot specify both --skills and --no-skills");
-        }
-        if self.prompt_templates && self.no_prompt_templates {
-            anyhow::bail!("Cannot specify both --prompt-templates and --no-prompt-templates");
         }
         if self.use_theme.is_some() && self.no_themes {
             anyhow::bail!("Cannot specify both --use-theme and --no-themes");
