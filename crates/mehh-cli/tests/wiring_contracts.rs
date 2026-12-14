@@ -604,46 +604,6 @@ fn workspace_meta_tools_classify_safely_under_permission_inspector() {
         smart_inspector.inspect_sync(&sub_ctx),
         InspectionVerdict::RequireApproval { .. }
     ));
-
-    // 4. codemode is constructed through AgentSession hermetically and fails closed (is_read_only == None)
-    let mut session = AgentSession::new_with_options(
-        ws.clone(),
-        mehh_ai::faux_model(),
-        Arc::new(mehh_ai::FauxProvider::new()),
-        SessionManager::in_memory(&ws),
-        Settings::default(),
-        false,
-        SessionInitOptions {
-            skip_skills: true,
-            skip_prompt_templates: true,
-            no_context_files: true,
-            ..Default::default()
-        },
-    );
-    session.enable_mcp_and_codemode(Vec::new(), true);
-    let codemode_tool = session
-        .tools()
-        .iter()
-        .find(|t| t.name() == "codemode")
-        .expect("codemode tool must be registered when enable_mcp_and_codemode(..., true)")
-        .clone();
-    assert_eq!(codemode_tool.is_read_only(), None);
-    let cm_ctx = ToolInspectionContext {
-        tool_call_id: "meta_codemode".to_string(),
-        tool_name: codemode_tool.name().to_string(),
-        args: serde_json::Map::new(),
-        is_read_only: codemode_tool.is_read_only(),
-        cwd: ws,
-        origin: None,
-    };
-    assert!(matches!(
-        chat_inspector.inspect_sync(&cm_ctx),
-        InspectionVerdict::Deny { .. }
-    ));
-    assert!(matches!(
-        smart_inspector.inspect_sync(&cm_ctx),
-        InspectionVerdict::RequireApproval { .. }
-    ));
 }
 
 #[test]
@@ -950,11 +910,11 @@ async fn cross_surface_security_parity_matrix_fails_closed() {
 
     // 3. Interactive (/mode auto, /import protected, /export protected)
     let mut state = InteractiveState::new(Vec::new(), &session.settings);
-    let _ = handle_slash_command("/mode auto", &mut session, &mut state, None, false).await;
+    let _ = handle_slash_command("/mode auto", &mut session, &mut state, None).await;
     assert_ne!(session.inspection_manager.mode().await, PermissionMode::Auto);
-    let _ = handle_slash_command(&format!("/import {}", env_file.display()), &mut session, &mut state, None, false).await;
+    let _ = handle_slash_command(&format!("/import {}", env_file.display()), &mut session, &mut state, None).await;
     assert!(state.items.iter().any(|it| matches!(it, TranscriptItem::System(s) if s.contains("Failed to import session"))));
-    let _ = handle_slash_command(&format!("/export {}", env_file.display()), &mut session, &mut state, None, false).await;
+    let _ = handle_slash_command(&format!("/export {}", env_file.display()), &mut session, &mut state, None).await;
     assert!(state.items.iter().any(|it| matches!(it, TranscriptItem::System(s) if s.contains("Cannot run /export in an untrusted"))));
     let mut trusted_session = AgentSession::new_with_options(
         ws.clone(),
@@ -974,7 +934,7 @@ async fn cross_surface_security_parity_matrix_fails_closed() {
         },
     );
     let mut trusted_state = InteractiveState::new(Vec::new(), &trusted_session.settings);
-    let _ = handle_slash_command(&format!("/export {}", env_file.display()), &mut trusted_session, &mut trusted_state, None, false).await;
+    let _ = handle_slash_command(&format!("/export {}", env_file.display()), &mut trusted_session, &mut trusted_state, None).await;
     assert!(trusted_state.items.iter().any(|it| matches!(it, TranscriptItem::System(s) if s.contains("Failed to export session"))));
 
     // 4. RPC (switch_session protected, bash NeverAllow / dangerous)

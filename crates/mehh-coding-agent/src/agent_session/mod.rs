@@ -163,10 +163,8 @@ impl Drop for ActiveCancelGuard {
     }
 }
 
-/// MCP tool count above which `mcp__*` tools are deferred behind `tool_search` when codemode is disabled.
+/// MCP tool count above which `mcp__*` tools are deferred behind `tool_search`.
 pub const DEFERRED_MCP_TOOL_THRESHOLD: usize = 20;
-/// MCP tool count above which `mcp__*` tools are deferred behind `codemode` when codemode is enabled.
-pub const CODEMODE_DEFERRED_MCP_THRESHOLD: usize = 0;
 
 /// Startup options allowing CLI callers to skip unused default tool, skill, or prompt discovery.
 #[derive(Debug, Clone, Default)]
@@ -250,12 +248,10 @@ pub struct AgentSession {
     pub models_file: Option<PathBuf>,
     dynamic_tools: Arc<RwLock<Vec<Arc<dyn AgentTool>>>>,
     deferred_catalog: Option<Arc<DeferredToolCatalog>>,
-    codemode_tool: Option<Arc<mehh_codemode::CodemodeTool>>,
-    codemode_deferred_tools: Vec<Arc<dyn AgentTool>>,
     pub inspection_manager: Arc<crate::tool_inspection::ToolInspectionManager>,
     pub approval_handler: Option<Arc<dyn crate::tool_inspection::ApprovalHandler>>,
-    /// Shared with the codemode and subagent interceptors so `set_approval_handler` takes
-    /// effect without recreating those tools.
+    /// Shared with the subagent interceptor so `set_approval_handler` takes
+    /// effect without recreating that tool.
     approval_handler_slot: crate::tool_inspection::ApprovalHandlerSlot,
     /// Credential cache shared across `SubagentTool` runs and invalidated on key/model changes.
     subagent_api_key_cache: crate::subagent::ApiKeyCache,
@@ -704,8 +700,6 @@ impl AgentSession {
             models_file: None,
             dynamic_tools: Arc::new(RwLock::new(Vec::new())),
             deferred_catalog: None,
-            codemode_tool: None,
-            codemode_deferred_tools: Vec::new(),
             inspection_manager,
             approval_handler: None,
             approval_handler_slot,
@@ -1393,8 +1387,8 @@ impl AgentSession {
         mehh_ai::lock_recover(&self.context_prune_state).clear_pending_queues();
     }
 
-    /// Resets session-only domain grants/denials, clears activated dynamic tools and
-    /// codemode KV storage, and rotates the audit log onto the active session ID.
+    /// Resets session-only domain grants/denials, clears activated dynamic tools,
+    /// and rotates the audit log onto the active session ID.
     pub fn on_session_switched(&mut self) {
         self.pending_warnings.clear();
         self.session_sandbox_overrides = SessionSandboxOverrides::default();
@@ -1407,9 +1401,6 @@ impl AgentSession {
         self.skills_dirty.store(false, Ordering::Release);
         self.inspection_manager.clear_session_rules();
         mehh_ai::write_recover(&self.dynamic_tools).clear();
-        if let Some(ref codemode) = self.codemode_tool {
-            mehh_ai::lock_recover(&codemode.kv_store()).clear();
-        }
         self.recompute_effective_sandbox_config();
         self.session_date = crate::system_prompt::current_utc_date();
         self.refresh_web_tools();
@@ -1818,10 +1809,6 @@ impl AgentSession {
         self.subagent_child_tools = None;
         self.subagent_reload_filter = None;
         self.deferred_default_subagent = false;
-        if !self.tools.iter().any(|t| t.name() == "codemode") {
-            self.codemode_tool = None;
-            self.codemode_deferred_tools.clear();
-        }
         if self.deferred_catalog.is_some()
             && (!self.tools.iter().any(|t| t.name() == "tool_search")
                 || !self.tools.iter().any(|t| t.name() == "call_deferred_tool"))
@@ -1852,7 +1839,7 @@ impl AgentSession {
     }
 
     /// Marks deferred bootstrap setup complete, attaches any deferred default `subagent` tool,
-    /// refreshes `codemode` backing tools if enabled, and builds `system_prompt` once.
+    /// and builds `system_prompt` once.
     pub fn finish_bootstrap_system_prompt(&mut self) {
         self.system_prompt_deferred = false;
         if std::mem::take(&mut self.deferred_default_subagent) {
@@ -1863,9 +1850,6 @@ impl AgentSession {
                 .position(|t| t.name() == "todo")
                 .unwrap_or(self.tools.len());
             self.tools.insert(insert_pos, subagent);
-            if let Some(ref codemode) = self.codemode_tool {
-                codemode.replace_tools(self.codemode_backing_tools());
-            }
         }
         self.rebuild_system_prompt();
     }
@@ -2227,7 +2211,6 @@ impl AgentSession {
                                 | "context_prune"
                                 | "session_search"
                                 | "memory_skill"
-                                | "codemode"
                         )
                     })
                     .unwrap_or(tools.len());
@@ -2247,9 +2230,6 @@ impl AgentSession {
         }
 
         self.refresh_subagent_tool_only();
-        if let Some(ref codemode) = self.codemode_tool {
-            codemode.replace_tools(self.codemode_backing_tools());
-        }
 
         self.rebuild_system_prompt();
     }

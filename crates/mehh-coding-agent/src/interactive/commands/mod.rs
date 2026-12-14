@@ -402,11 +402,10 @@ pub(crate) fn split_system_prompt(prompt: &str) -> (Option<String>, Option<Strin
 pub(super) fn sync_mcp_tools(
     session: &mut AgentSession,
     mcp_tools: Vec<Arc<dyn AgentTool>>,
-    codemode_enabled: bool,
 ) {
-    // `AgentSession::sync_mcp_tools` preserves the CodemodeTool and deferred
-    // catalog handles. Carry explicit custom prompt overrides into its slots
-    // without freezing the dynamic default preamble across `/reload`.
+    // `AgentSession::sync_mcp_tools` preserves the deferred catalog handle.
+    // Carry explicit custom prompt overrides into its slots without freezing
+    // the dynamic default preamble across `/reload`.
     if session.custom_system_prompt.is_none() && session.append_system_prompt.is_none() {
         let (preamble, addendum) = split_system_prompt(&session.system_prompt);
         if let Some(p) = preamble {
@@ -416,7 +415,7 @@ pub(super) fn sync_mcp_tools(
         }
         session.append_system_prompt = addendum;
     }
-    session.sync_mcp_tools(mcp_tools, codemode_enabled);
+    session.sync_mcp_tools(mcp_tools);
 }
 
 /// Opens the session switcher modal with `+ New session` at the top and current session highlighted.
@@ -551,7 +550,6 @@ pub async fn handle_slash_command(
     session: &mut AgentSession,
     state: &mut InteractiveState,
     mcp_manager: Option<&mut McpManager>,
-    codemode_enabled: bool,
 ) -> SlashCommandOutcome {
     let trimmed = input.trim();
     if !trimmed.starts_with('/') {
@@ -1100,9 +1098,8 @@ Keybindings:
         }
         "/tools" => {
             let tool_names: Vec<&str> = session.tools().iter().map(|t| t.name()).collect();
-            let deferred_cm = session.codemode_deferred_tool_count();
             let deferred_cat_len = session.deferred_catalog().map_or(0, |cat| cat.len());
-            let summary = if tool_names.is_empty() && deferred_cm == 0 && deferred_cat_len == 0 {
+            let summary = if tool_names.is_empty() && deferred_cat_len == 0 {
                 "No active tools.".to_string()
             } else {
                 let mut msg = format!(
@@ -1110,11 +1107,7 @@ Keybindings:
                     tool_names.len(),
                     tool_names.join(", ")
                 );
-                if deferred_cm > 0 {
-                    msg.push_str(&format!(
-                        " (+{deferred_cm} deferred MCP tools inside codemode)"
-                    ));
-                } else if deferred_cat_len > 0 {
+                if deferred_cat_len > 0 {
                     msg.push_str(&format!(
                         " (+{deferred_cat_len} deferred MCP tools via tool_search)"
                     ));
@@ -1752,7 +1745,7 @@ Keybindings:
                         match mgr.reload_configs_from_disk().await {
                             Ok(has_servers) => {
                                 state.mcp_summaries = mgr.summaries().to_vec();
-                                sync_mcp_tools(session, mgr.tools().to_vec(), codemode_enabled);
+                                sync_mcp_tools(session, mgr.tools().to_vec());
                                 if has_servers {
                                     state.queue_mcp_reconnect(
                                         super::state::PendingMcpReconnect::FullReload,

@@ -60,9 +60,7 @@ async fn test_subagent_mode_tool_filtering() {
     let coding_tools = sub.filter_tools_for_mode("coding");
     assert!(coding_tools.iter().any(|t| t.name() == "edit"));
     assert!(coding_tools.iter().any(|t| t.name() == "write"));
-    assert!(coding_tools
-        .iter()
-        .all(|t| t.name() != "subagent" && t.name() != "codemode"));
+    assert!(coding_tools.iter().all(|t| t.name() != "subagent"));
 }
 
 #[test]
@@ -88,10 +86,6 @@ fn test_readonly_modes_filter_by_capability_not_name() {
         name: "subagent",
         read_only: Some(true),
     }));
-    tools.push(std::sync::Arc::new(ProbeTool {
-        name: "codemode",
-        read_only: Some(true),
-    }));
 
     let faux = std::sync::Arc::new(mehh_ai::FauxProvider::new());
     let sub = SubagentTool::new(cwd, mehh_ai::faux_model(), faux, None, tools, 0);
@@ -112,10 +106,6 @@ fn test_readonly_modes_filter_by_capability_not_name() {
             "{mode}: unannotated tool must fail closed"
         );
         assert!(!names.contains(&"write") && !names.contains(&"edit") && !names.contains(&"bash"));
-        assert!(
-            !names.contains(&"todo")
-                && !names.contains(&"subagent")
-                && !names.contains(&"codemode")
-        );
+        assert!(!names.contains(&"todo") && !names.contains(&"subagent"));
     }
 }

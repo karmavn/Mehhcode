@@ -114,7 +114,6 @@
       "crates/mehh-tools/src/write.rs"
     ],
     "workspace_meta_tools": [
-      "crates/mehh-codemode/src/tool.rs",
       "crates/mehh-coding-agent/src/context_prune.rs",
       "crates/mehh-coding-agent/src/memory_skill.rs",
       "crates/mehh-coding-agent/src/session_search.rs",
@@ -172,10 +171,6 @@
     "crates/mehh-coding-agent/src/interactive/commands/settings_ui.rs": [
       "crates/mehh-coding-agent/src/interactive/commands/autocomplete.rs",
       "crates/mehh-coding-agent/src/interactive/commands/mod.rs"
-    ],
-    "crates/mehh-codemode/src/tool.rs": [
-      "crates/mehh-coding-agent/src/agent_session/tools.rs",
-      "crates/mehh-coding-agent/src/tool_inspection.rs"
     ]
   }
 }

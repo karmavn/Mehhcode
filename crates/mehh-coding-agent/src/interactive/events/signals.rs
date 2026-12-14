@@ -1652,7 +1652,6 @@ pub(in crate::interactive) async fn drain_agent_signals_async(
     state: &mut InteractiveState,
     agent_tx: &tokio::sync::mpsc::UnboundedSender<AgentSignal>,
     mcp_manager: Option<&mut McpManager>,
-    codemode_enabled: bool,
 ) -> Option<bool> {
     drain_agent_signals_report_async(
         agent_rx,
@@ -1660,7 +1659,6 @@ pub(in crate::interactive) async fn drain_agent_signals_async(
         state,
         agent_tx,
         mcp_manager,
-        codemode_enabled,
     )
     .await
     .0
@@ -1671,7 +1669,6 @@ pub(in crate::interactive) fn preprocess_prep_signal(
     mcp_manager: Option<&mut McpManager>,
     session: &mut AgentSession,
     state: &mut InteractiveState,
-    codemode_enabled: bool,
 ) {
     match signal {
         AgentSignal::ReadyForTurn(payload) => {
@@ -1692,7 +1689,6 @@ pub(in crate::interactive) fn preprocess_prep_signal(
                             tools,
                             session,
                             state,
-                            codemode_enabled,
                         );
                         if changed {
                             state.mcp_summaries = mgr.summaries().to_vec();
@@ -1751,7 +1747,6 @@ pub(in crate::interactive) async fn drain_agent_signals_report_async(
     state: &mut InteractiveState,
     agent_tx: &tokio::sync::mpsc::UnboundedSender<AgentSignal>,
     mut mcp_manager: Option<&mut McpManager>,
-    codemode_enabled: bool,
 ) -> (Option<bool>, bool) {
     let mut next_running = None;
     let mut running = false;
@@ -1769,7 +1764,6 @@ pub(in crate::interactive) async fn drain_agent_signals_report_async(
             mcp_manager.as_deref_mut(),
             session,
             state,
-            codemode_enabled,
         );
         if let AgentSignal::McpAuthCompleted { server, result } = signal {
             if let Some(handle) = finish_mcp_auth_signal(
@@ -1802,7 +1796,6 @@ pub(in crate::interactive) async fn drain_agent_signals_report_async(
                 mcp_manager.as_deref_mut(),
                 session,
                 state,
-                codemode_enabled,
             )
             .await;
             continue;
@@ -1822,7 +1815,6 @@ pub(in crate::interactive) async fn drain_agent_signals_report_async(
                 mcp_manager.as_deref_mut(),
                 session,
                 state,
-                codemode_enabled,
             )
             .await;
             continue;
@@ -1838,7 +1830,6 @@ pub(in crate::interactive) async fn drain_agent_signals_report_async(
                 mcp_manager.as_deref_mut(),
                 session,
                 state,
-                codemode_enabled,
             )
             .await;
             continue;

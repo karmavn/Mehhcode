@@ -608,8 +608,8 @@ mod tests {
     }
 
     #[test]
-    fn test_agent_session_enable_mcp_and_codemode() {
-        let temp_dir = make_test_dir("mcp_codemode");
+    fn test_agent_session_enable_mcp_tools() {
+        let temp_dir = make_test_dir("mcp_tools");
         let session_mgr = SessionManager::in_memory(&temp_dir);
         let faux = mehh_ai::FauxProvider::new();
         let model = Model {
@@ -660,29 +660,12 @@ mod tests {
             }
         }
 
-        session.enable_mcp_and_codemode(vec![Arc::new(DummyTool)], true);
-
-        // Initial tools + codemode tool (mcp__* tools are deferred inside codemode)
-        assert_eq!(session.tools().len(), initial_count + 1);
-        let tool_names: Vec<&str> = session.tools().iter().map(|t| t.name()).collect();
-        assert!(!tool_names.contains(&"mcp__test__dummy"));
-        assert!(tool_names.contains(&"codemode"));
-        assert_eq!(session.codemode_deferred_tool_count(), 1);
-        let cm = session.codemode_tool().expect("codemode tool must exist");
-        assert!(cm.tools().iter().any(|t| t.name() == "mcp__test__dummy"));
-
-        // Verify system prompt includes codemode while omitting deferred mcp__* tools
-        assert!(!session.system_prompt.contains("- mcp__test__dummy\n"));
-        assert!(session.system_prompt.contains("- codemode\n"));
-
-        // With codemode disabled, 1 mcp__* tool (<= DEFERRED_MCP_TOOL_THRESHOLD) is exposed eagerly
-        session.sync_mcp_tools(vec![Arc::new(DummyTool)], false);
+        // 1 mcp__* tool (<= DEFERRED_MCP_TOOL_THRESHOLD) is exposed eagerly
+        session.enable_mcp_tools(vec![Arc::new(DummyTool)]);
         assert_eq!(session.tools().len(), initial_count + 1);
         let eager_names: Vec<&str> = session.tools().iter().map(|t| t.name()).collect();
         assert!(eager_names.contains(&"mcp__test__dummy"));
-        assert!(!eager_names.contains(&"codemode"));
         assert!(session.system_prompt.contains("- mcp__test__dummy\n"));
-        assert!(!session.system_prompt.contains("- codemode\n"));
 
         let _ = fs::remove_dir_all(temp_dir);
     }

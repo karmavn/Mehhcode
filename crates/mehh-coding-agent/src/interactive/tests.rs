@@ -171,13 +171,13 @@ async fn test_handle_slash_command() {
 
     // 1. Not a command
     assert_eq!(
-        handle_slash_command("hello world", &mut session, &mut state, None, false).await,
+        handle_slash_command("hello world", &mut session, &mut state, None).await,
         SlashCommandOutcome::NotACommand
     );
 
     // 2. /help
     assert_eq!(
-        handle_slash_command("/help", &mut session, &mut state, None, false).await,
+        handle_slash_command("/help", &mut session, &mut state, None).await,
         SlashCommandOutcome::Handled
     );
     assert!(
@@ -186,7 +186,7 @@ async fn test_handle_slash_command() {
 
     // 3. /thinking high
     assert_eq!(
-        handle_slash_command("/thinking high", &mut session, &mut state, None, false).await,
+        handle_slash_command("/thinking high", &mut session, &mut state, None).await,
         SlashCommandOutcome::Handled
     );
     assert_eq!(session.thinking_level(), Some(ThinkingLevel::High));
@@ -196,7 +196,7 @@ async fn test_handle_slash_command() {
 
     // 4. /tools
     assert_eq!(
-        handle_slash_command("/tools", &mut session, &mut state, None, false).await,
+        handle_slash_command("/tools", &mut session, &mut state, None).await,
         SlashCommandOutcome::Handled
     );
     assert!(
@@ -205,7 +205,7 @@ async fn test_handle_slash_command() {
 
     // 5. /mcp
     assert_eq!(
-        handle_slash_command("/mcp", &mut session, &mut state, None, false).await,
+        handle_slash_command("/mcp", &mut session, &mut state, None).await,
         SlashCommandOutcome::Handled
     );
     assert!(
@@ -215,20 +215,20 @@ async fn test_handle_slash_command() {
     // 6. /clear
     assert!(!state.items.is_empty());
     assert_eq!(
-        handle_slash_command("/clear", &mut session, &mut state, None, false).await,
+        handle_slash_command("/clear", &mut session, &mut state, None).await,
         SlashCommandOutcome::Handled
     );
     assert!(state.items.is_empty());
 
     // 7. /exit
     assert_eq!(
-        handle_slash_command("/exit", &mut session, &mut state, None, false).await,
+        handle_slash_command("/exit", &mut session, &mut state, None).await,
         SlashCommandOutcome::Quit
     );
 
     // 8. /quit
     assert_eq!(
-        handle_slash_command("/quit", &mut session, &mut state, None, false).await,
+        handle_slash_command("/quit", &mut session, &mut state, None).await,
         SlashCommandOutcome::Quit
     );
 }
@@ -984,7 +984,7 @@ async fn test_theme_slash_command_sets_and_persists_theme() {
     state.settings_file = Some(settings_file.clone());
 
     assert_eq!(
-        handle_slash_command("/theme light", &mut session, &mut state, None, false).await,
+        handle_slash_command("/theme light", &mut session, &mut state, None).await,
         SlashCommandOutcome::Handled
     );
 
@@ -996,7 +996,7 @@ async fn test_theme_slash_command_sets_and_persists_theme() {
 
     // Without an argument the interactive theme picker opens pre-selected on the active theme.
     assert_eq!(
-        handle_slash_command("/theme", &mut session, &mut state, None, false).await,
+        handle_slash_command("/theme", &mut session, &mut state, None).await,
         SlashCommandOutcome::Handled
     );
     let selector = state.selector.as_ref().expect("theme picker must open");
@@ -1697,7 +1697,7 @@ fn test_sync_mcp_tools_keeps_the_custom_prompt_and_addendum() {
         session.skills(),
     ));
 
-    sync_mcp_tools(&mut session, Vec::new(), false);
+    sync_mcp_tools(&mut session, Vec::new());
 
     assert!(
         session.system_prompt.starts_with("CUSTOM PREAMBLE"),
@@ -1713,21 +1713,8 @@ fn test_sync_mcp_tools_keeps_the_custom_prompt_and_addendum() {
     );
 }
 
-#[test]
-fn test_interactive_sync_preserves_codemode_handle() {
-    let mut session = make_test_session();
-    session.enable_mcp_and_codemode(Vec::new(), true);
-    let before = session.codemode_tool().expect("codemode enabled");
-    sync_mcp_tools(&mut session, Vec::new(), true);
-    let after = session.codemode_tool().expect("codemode still enabled");
-    assert!(
-        Arc::ptr_eq(&before, &after),
-        "interactive sync must reuse the codemode handle to keep its script store"
-    );
-}
-
 #[tokio::test]
-async fn test_tools_command_reports_deferred_mcp_count_in_codemode() {
+async fn test_tools_command_reports_deferred_mcp_count() {
     struct SimpleMcpTool(String);
     #[async_trait::async_trait]
     impl mehh_agent::AgentTool for SimpleMcpTool {
@@ -1756,30 +1743,10 @@ async fn test_tools_command_reports_deferred_mcp_count_in_codemode() {
     let mcp_tools: Vec<Arc<dyn mehh_agent::AgentTool>> = (0..25)
         .map(|i| Arc::new(SimpleMcpTool(format!("mcp__srv__t_{i}"))) as Arc<dyn mehh_agent::AgentTool>)
         .collect();
-    session.enable_mcp_and_codemode(mcp_tools, true);
+    session.enable_mcp_tools(mcp_tools);
 
     assert_eq!(
-        handle_slash_command("/tools", &mut session, &mut state, None, true).await,
-        SlashCommandOutcome::Handled
-    );
-    let msg = match state.items.last() {
-        Some(TranscriptItem::System(s)) => s.clone(),
-        other => panic!("expected system message, got: {other:?}"),
-    };
-    assert!(
-        msg.contains("(+25 deferred MCP tools inside codemode)"),
-        "got: {msg}"
-    );
-
-    // Switching codemode off keeps the 25 tools deferred behind tool_search and /tools reports that count.
-    session.sync_mcp_tools(
-        (0..25)
-            .map(|i| Arc::new(SimpleMcpTool(format!("mcp__srv__t_{i}"))) as Arc<dyn mehh_agent::AgentTool>)
-            .collect(),
-        false,
-    );
-    assert_eq!(
-        handle_slash_command("/tools", &mut session, &mut state, None, false).await,
+        handle_slash_command("/tools", &mut session, &mut state, None).await,
         SlashCommandOutcome::Handled
     );
     let ts_msg = match state.items.last() {
@@ -1854,7 +1821,6 @@ async fn test_follow_up_slash_keeps_full_text() {
         &mut session,
         &mut state,
         None,
-        false,
     )
     .await;
     assert_eq!(session.pending_follow_up_count(), 1);
@@ -1887,7 +1853,6 @@ async fn test_tree_slash_accepts_summarize_flag_from_rest() {
         &mut session,
         &mut state,
         None,
-        false,
     )
     .await;
     assert_eq!(
@@ -2004,9 +1969,7 @@ async fn test_fork_with_unknown_entry_id_keeps_the_current_session() {
             "/fork not-a-real-entry-id",
             &mut session,
             &mut state,
-            None,
-            false
-        )
+            None)
         .await,
         SlashCommandOutcome::Handled
     );
@@ -2036,9 +1999,7 @@ async fn test_theme_command_rejects_unknown_theme_name() {
             "/theme definitely-not-a-theme",
             &mut session,
             &mut state,
-            None,
-            false
-        )
+            None)
         .await,
         SlashCommandOutcome::Handled
     );
@@ -2209,7 +2170,7 @@ async fn test_slash_command_settings_opens_selector_and_cycles_values() {
     state.settings_file = Some(settings_file.clone());
 
     assert_eq!(
-        handle_slash_command("/settings", &mut session, &mut state, None, false).await,
+        handle_slash_command("/settings", &mut session, &mut state, None).await,
         SlashCommandOutcome::Handled
     );
     let selector = state.selector.as_ref().expect("settings selector");
@@ -2277,7 +2238,7 @@ async fn settings_command_cycles_and_sets_cache_retention_without_shifting_exist
     state.settings_file = Some(settings_file.clone());
 
     assert_eq!(
-        handle_slash_command("/settings", &mut session, &mut state, None, false).await,
+        handle_slash_command("/settings", &mut session, &mut state, None).await,
         SlashCommandOutcome::Handled
     );
     let sel = state.selector.as_mut().expect("settings selector");
@@ -2360,7 +2321,7 @@ async fn settings_command_cycles_and_sets_cache_retention_without_shifting_exist
     }));
 
     assert_eq!(
-        handle_slash_command("/settings cache_retention long", &mut session, &mut state, None, false)
+        handle_slash_command("/settings cache_retention long", &mut session, &mut state, None)
             .await,
         SlashCommandOutcome::Handled
     );
@@ -2410,9 +2371,7 @@ async fn test_slash_command_tree_fork_and_clone() {
             &format!("/tree {first}"),
             &mut session,
             &mut state,
-            None,
-            false
-        )
+            None)
         .await,
         SlashCommandOutcome::Handled
     );
@@ -2429,7 +2388,7 @@ async fn test_slash_command_tree_fork_and_clone() {
 
     // /tree without an argument opens the branch selector.
     assert_eq!(
-        handle_slash_command("/tree", &mut session, &mut state, None, false).await,
+        handle_slash_command("/tree", &mut session, &mut state, None).await,
         SlashCommandOutcome::Handled
     );
     let selector = state.selector.as_ref().expect("tree selector");
@@ -2443,9 +2402,7 @@ async fn test_slash_command_tree_fork_and_clone() {
             &format!("/fork {first}"),
             &mut session,
             &mut state,
-            None,
-            false
-        )
+            None)
         .await,
         SlashCommandOutcome::Handled
     );
@@ -2454,7 +2411,7 @@ async fn test_slash_command_tree_fork_and_clone() {
     // /clone copies the active path into a fresh session.
     let forked_id = session.session().session_id().to_string();
     assert_eq!(
-        handle_slash_command("/clone", &mut session, &mut state, None, false).await,
+        handle_slash_command("/clone", &mut session, &mut state, None).await,
         SlashCommandOutcome::Handled
     );
     assert_ne!(session.session().session_id(), forked_id);
@@ -2466,7 +2423,7 @@ async fn test_slash_command_resume_opens_session_selector() {
     let mut state = make_test_state();
 
     assert_eq!(
-        handle_slash_command("/resume", &mut session, &mut state, None, false).await,
+        handle_slash_command("/resume", &mut session, &mut state, None).await,
         SlashCommandOutcome::Handled
     );
 
@@ -2497,9 +2454,7 @@ async fn test_login_and_logout_with_api_key() {
             "/login anthropic sk-test-12345",
             &mut session,
             &mut state,
-            None,
-            false
-        )
+            None)
         .await,
         SlashCommandOutcome::Handled
     );
@@ -2511,7 +2466,7 @@ async fn test_login_and_logout_with_api_key() {
     assert!(entries.contains_key("anthropic"));
 
     assert_eq!(
-        handle_slash_command("/logout anthropic", &mut session, &mut state, None, false).await,
+        handle_slash_command("/logout anthropic", &mut session, &mut state, None).await,
         SlashCommandOutcome::Handled
     );
     let entries = crate::auth::load_auth_entries(Some(&auth_file)).unwrap();
@@ -2537,7 +2492,7 @@ async fn test_mcp_command_without_manager_reports_disabled() {
     let mut state = make_test_state();
 
     assert_eq!(
-        handle_slash_command("/mcp reconnect", &mut session, &mut state, None, false).await,
+        handle_slash_command("/mcp reconnect", &mut session, &mut state, None).await,
         SlashCommandOutcome::Handled
     );
     assert!(
@@ -2545,7 +2500,7 @@ async fn test_mcp_command_without_manager_reports_disabled() {
     );
 
     assert_eq!(
-        handle_slash_command("/mcp resources", &mut session, &mut state, None, false).await,
+        handle_slash_command("/mcp resources", &mut session, &mut state, None).await,
         SlashCommandOutcome::Handled
     );
     assert!(
@@ -2627,12 +2582,11 @@ fn test_sync_mcp_tools_preserves_multi_paragraph_custom_prompt() {
         Some("First paragraph.\n\nSecond paragraph.".to_string()),
         Some("Append line.".to_string()),
     );
-    sync_mcp_tools(&mut session, Vec::new(), true);
+    sync_mcp_tools(&mut session, Vec::new());
     assert!(session
         .system_prompt
         .contains("First paragraph.\n\nSecond paragraph."));
     assert!(session.system_prompt.contains("Append line."));
-    assert!(session.system_prompt.contains("codemode"));
 }
 
 #[test]
@@ -2766,7 +2720,7 @@ async fn slash_name_session_hotkeys_scoped_models_export_import() {
     let mut state = InteractiveState::new(vec![], &session.settings);
 
     // Test /name Demo
-    handle_slash_command("/name Demo Session", &mut session, &mut state, None, false).await;
+    handle_slash_command("/name Demo Session", &mut session, &mut state, None).await;
     assert!(state
         .items
         .iter()
@@ -2774,30 +2728,29 @@ async fn slash_name_session_hotkeys_scoped_models_export_import() {
     assert!(session.session().entries().iter().any(|e| matches!(&e.kind, SessionEntryKind::SessionInfo { name: Some(n) } if n == "Demo Session")));
 
     // Test /name without args reads current name
-    handle_slash_command("/name", &mut session, &mut state, None, false).await;
+    handle_slash_command("/name", &mut session, &mut state, None).await;
     assert!(state.items.iter().any(|it| matches!(it, TranscriptItem::System(s) if s.contains("Session name: 'Demo Session'"))));
 
     // Test /session
-    handle_slash_command("/session", &mut session, &mut state, None, false).await;
+    handle_slash_command("/session", &mut session, &mut state, None).await;
     assert!(state.items.iter().any(
         |it| matches!(it, TranscriptItem::System(s) if s.contains("Estimated Context Tokens:"))
     ));
 
     // Test /hotkeys
-    handle_slash_command("/hotkeys", &mut session, &mut state, None, false).await;
+    handle_slash_command("/hotkeys", &mut session, &mut state, None).await;
     assert!(state
         .items
         .iter()
         .any(|it| matches!(it, TranscriptItem::System(s) if s.contains("Keyboard Shortcuts"))));
 
     // Test /scoped-models
-    handle_slash_command("/scoped-models", &mut session, &mut state, None, false).await;
+    handle_slash_command("/scoped-models", &mut session, &mut state, None).await;
     handle_slash_command(
         "/scoped-models faux/faux-model",
         &mut session,
         &mut state,
         None,
-        false,
     )
     .await;
 
@@ -2808,11 +2761,11 @@ async fn slash_name_session_hotkeys_scoped_models_export_import() {
             "Hello from assistant",
         )))
         .unwrap();
-    handle_slash_command("/copy", &mut session, &mut state, None, false).await;
+    handle_slash_command("/copy", &mut session, &mut state, None).await;
     assert!(state.items.iter().any(|it| matches!(it, TranscriptItem::System(s) if s.contains("Copied message to clipboard"))));
 
     // Test /reload
-    handle_slash_command("/reload", &mut session, &mut state, None, false).await;
+    handle_slash_command("/reload", &mut session, &mut state, None).await;
     assert!(state
         .items
         .iter()
@@ -2826,7 +2779,6 @@ async fn slash_name_session_hotkeys_scoped_models_export_import() {
         &mut session,
         &mut state,
         None,
-        false,
     )
     .await;
     assert!(export_file.exists());
@@ -2840,7 +2792,6 @@ async fn slash_name_session_hotkeys_scoped_models_export_import() {
         &mut session,
         &mut state,
         None,
-        false,
     )
     .await;
     assert!(!session.session().entries().is_empty());
@@ -2854,7 +2805,7 @@ async fn test_slash_command_hotkeys_reflects_configured_keybindings() {
         .keybindings
         .set_bindings(TuiAction::Submit, vec!["ctrl+enter".to_string()]);
 
-    handle_slash_command("/hotkeys", &mut session, &mut state, None, false).await;
+    handle_slash_command("/hotkeys", &mut session, &mut state, None).await;
 
     let last_system_msg = state
         .items
@@ -2995,7 +2946,7 @@ async fn settings_filter_selection_uses_settings_list_to_avoid_desync() {
     let (agent_tx, _agent_rx) = tokio::sync::mpsc::unbounded_channel::<AgentSignal>();
 
     let kb = Keybindings::default_bindings();
-    handle_slash_command("/settings", &mut session, &mut state, None, false).await;
+    handle_slash_command("/settings", &mut session, &mut state, None).await;
 
     // "chat" appears in permission_mode's values (not in its label/description when current is auto)
     for ch in ["c", "h", "a", "t"] {
@@ -3033,7 +2984,7 @@ async fn settings_left_right_cycles_syncs_mode_and_escape_clears_filter_first() 
     let (agent_tx, _agent_rx) = tokio::sync::mpsc::unbounded_channel::<AgentSignal>();
     let kb = Keybindings::default_bindings();
 
-    handle_slash_command("/settings", &mut session, &mut state, None, false).await;
+    handle_slash_command("/settings", &mut session, &mut state, None).await;
     // Right cycles monotonically forward: SmartApprove -> Auto (showing global auto warning)
     handle_non_approval_selector_key("right", &kb, &mut session, &mut state, &agent_tx).await;
     assert_eq!(
@@ -3104,7 +3055,7 @@ async fn settings_command_supports_filter_and_direct_key_value_aliases() {
     state.settings_file = Some(settings_file.clone());
 
     // 1 arg opens /settings pre-filtered
-    handle_slash_command("/settings compact", &mut session, &mut state, None, false).await;
+    handle_slash_command("/settings compact", &mut session, &mut state, None).await;
     let sel = state.selector.take().expect("filtered settings modal");
     assert_eq!(sel.kind, SelectorKind::Settings);
     assert_eq!(sel.list.filter, "compact");
@@ -3117,14 +3068,13 @@ async fn settings_command_supports_filter_and_direct_key_value_aliases() {
     );
 
     // 2 args with friendly aliases update runtime and persist
-    handle_slash_command("/settings compact off", &mut session, &mut state, None, false).await;
-    handle_slash_command("/settings mode chat", &mut session, &mut state, None, false).await;
+    handle_slash_command("/settings compact off", &mut session, &mut state, None).await;
+    handle_slash_command("/settings mode chat", &mut session, &mut state, None).await;
     handle_slash_command(
         "/settings thinking_blocks hide",
         &mut session,
         &mut state,
         None,
-        false,
     )
     .await;
 
@@ -3158,7 +3108,7 @@ async fn mode_thinking_theme_pickers_preselect_and_preview_live() {
     let kb = Keybindings::default_bindings();
 
     // /mode opens picker and applies selection
-    handle_slash_command("/mode", &mut session, &mut state, None, false).await;
+    handle_slash_command("/mode", &mut session, &mut state, None).await;
     assert_eq!(
         state.selector.as_ref().map(|s| s.kind),
         Some(SelectorKind::Mode)
@@ -3182,17 +3132,17 @@ async fn mode_thinking_theme_pickers_preselect_and_preview_live() {
     );
 
     // /thinking high applies session-only level without overwriting persisted settings default
-    handle_slash_command("/thinking high", &mut session, &mut state, None, false).await;
+    handle_slash_command("/thinking high", &mut session, &mut state, None).await;
     assert_eq!(session.thinking_level(), Some(ThinkingLevel::High));
     assert_eq!(session.settings.default_thinking_level, None);
-    handle_slash_command("/thinking", &mut session, &mut state, None, false).await;
+    handle_slash_command("/thinking", &mut session, &mut state, None).await;
     let t_sel = state.selector.take().expect("thinking picker");
     assert_eq!(t_sel.kind, SelectorKind::Thinking);
     assert_eq!(t_sel.list.selected_item().unwrap().id, "high");
 
     // /theme opens picker, previews on navigation, reverts on Esc, persists on Enter
     assert_eq!(state.theme.name, "dark");
-    handle_slash_command("/theme", &mut session, &mut state, None, false).await;
+    handle_slash_command("/theme", &mut session, &mut state, None).await;
     assert_eq!(
         state.selector.as_ref().map(|s| s.kind),
         Some(SelectorKind::Theme)
@@ -3202,7 +3152,7 @@ async fn mode_thinking_theme_pickers_preselect_and_preview_live() {
     handle_non_approval_selector_key("escape", &kb, &mut session, &mut state, &agent_tx).await;
     assert_eq!(state.theme.name, "dark", "escape must revert live preview");
 
-    handle_slash_command("/theme", &mut session, &mut state, None, false).await;
+    handle_slash_command("/theme", &mut session, &mut state, None).await;
     handle_non_approval_selector_key("down", &kb, &mut session, &mut state, &agent_tx).await;
     handle_non_approval_selector_key("enter", &kb, &mut session, &mut state, &agent_tx).await;
     assert_eq!(state.theme.name, "light");
@@ -3276,7 +3226,7 @@ async fn slash_and_argument_autocomplete_suggestions() {
 async fn settings_frame_fits_60x20_and_80x24() {
     let mut session = make_test_session();
     let mut state = make_test_state();
-    handle_slash_command("/settings", &mut session, &mut state, None, false).await;
+    handle_slash_command("/settings", &mut session, &mut state, None).await;
     if let Some(ref mut sl) = state.selector.as_mut().unwrap().settings_list {
         sl.set_status("Saved: Permission mode → smart_approve", false);
     }
@@ -3304,7 +3254,7 @@ async fn settings_frame_fits_60x20_and_80x24() {
 async fn help_command_documents_every_builtin_command() {
     let mut session = make_test_session();
     let mut state = make_test_state();
-    handle_slash_command("/help", &mut session, &mut state, None, false).await;
+    handle_slash_command("/help", &mut session, &mut state, None).await;
     let help = match state.items.last() {
         Some(TranscriptItem::System(text)) => text.as_str(),
         other => panic!("expected /help system message, got {other:?}"),
@@ -3331,7 +3281,7 @@ async fn settings_60x20_lower_rows_with_status_and_scroll_preserve_borders() {
     let (agent_tx, _agent_rx) = tokio::sync::mpsc::unbounded_channel::<AgentSignal>();
     let kb = Keybindings::default_bindings();
 
-    handle_slash_command("/settings", &mut session, &mut state, None, false).await;
+    handle_slash_command("/settings", &mut session, &mut state, None).await;
     for _ in 0..5 {
         handle_non_approval_selector_key("down", &kb, &mut session, &mut state, &agent_tx).await;
     }
@@ -3371,14 +3321,14 @@ async fn settings_thinking_blocks_polarity_matches_key_name() {
     let mut state = make_test_state();
     state.settings_file = Some(settings_file.clone());
 
-    handle_slash_command("/settings thinking_blocks off", &mut session, &mut state, None, false).await;
+    handle_slash_command("/settings thinking_blocks off", &mut session, &mut state, None).await;
     assert_eq!(session.settings.hide_thinking_block, Some(true));
     assert!(matches!(
         state.items.last(),
         Some(TranscriptItem::System(msg)) if msg.contains("Thinking blocks → hide")
     ));
 
-    handle_slash_command("/settings thinking_blocks on", &mut session, &mut state, None, false).await;
+    handle_slash_command("/settings thinking_blocks on", &mut session, &mut state, None).await;
     assert_eq!(session.settings.hide_thinking_block, Some(false));
     assert!(matches!(
         state.items.last(),
@@ -3391,9 +3341,9 @@ async fn settings_thinking_blocks_polarity_matches_key_name() {
         Some(false)
     );
 
-    handle_slash_command("/settings hide_thinking_block true", &mut session, &mut state, None, false).await;
+    handle_slash_command("/settings hide_thinking_block true", &mut session, &mut state, None).await;
     assert_eq!(session.settings.hide_thinking_block, Some(true));
-    handle_slash_command("/settings hide_thinking_block false", &mut session, &mut state, None, false).await;
+    handle_slash_command("/settings hide_thinking_block false", &mut session, &mut state, None).await;
     assert_eq!(session.settings.hide_thinking_block, Some(false));
 
     let _ = std::fs::remove_dir_all(dir);
@@ -3414,7 +3364,7 @@ async fn settings_space_in_nonempty_filter_does_not_mutate_setting() {
     let (agent_tx, _agent_rx) = tokio::sync::mpsc::unbounded_channel::<AgentSignal>();
     let kb = Keybindings::default_bindings();
 
-    handle_slash_command("/settings", &mut session, &mut state, None, false).await;
+    handle_slash_command("/settings", &mut session, &mut state, None).await;
     for key in ["p", "e", "r", "m", "i", "s", "s", "i", "o", "n", " ", "m", "o", "d", "e"] {
         handle_non_approval_selector_key(key, &kb, &mut session, &mut state, &agent_tx).await;
     }
@@ -3448,7 +3398,7 @@ async fn settings_cycling_filtered_by_value_keeps_cursor_on_same_setting() {
     let (agent_tx, _agent_rx) = tokio::sync::mpsc::unbounded_channel::<AgentSignal>();
     let kb = Keybindings::default_bindings();
 
-    handle_slash_command("/settings all", &mut session, &mut state, None, false).await;
+    handle_slash_command("/settings all", &mut session, &mut state, None).await;
     for _ in 0..7 {
         if super::settings_selected_id(state.selector.as_ref().unwrap()).as_deref()
             == Some("steering_mode")
@@ -3486,7 +3436,7 @@ async fn selector_empty_filter_enter_stays_open_and_ctrl_c_reverts_theme() {
     let (agent_tx, _agent_rx) = tokio::sync::mpsc::unbounded_channel::<AgentSignal>();
     let kb = Keybindings::default_bindings();
 
-    handle_slash_command("/theme", &mut session, &mut state, None, false).await;
+    handle_slash_command("/theme", &mut session, &mut state, None).await;
     handle_non_approval_selector_key("down", &kb, &mut session, &mut state, &agent_tx).await;
     assert_eq!(state.theme.name, "light");
 
@@ -3508,7 +3458,7 @@ async fn selector_empty_filter_enter_stays_open_and_ctrl_c_reverts_theme() {
     // Custom Interrupt binding dismisses /settings cleanly
     let mut custom_kb = Keybindings::default_bindings();
     custom_kb.set_bindings(TuiAction::Interrupt, vec!["ctrl+q".to_string()]);
-    handle_slash_command("/settings", &mut session, &mut state, None, false).await;
+    handle_slash_command("/settings", &mut session, &mut state, None).await;
     assert!(state.selector.is_some());
     handle_non_approval_selector_key("ctrl+q", &custom_kb, &mut session, &mut state, &agent_tx).await;
     assert!(state.selector.is_none());
@@ -3526,17 +3476,17 @@ async fn settings_non_mutating_open_extended_thinking_and_narrow_empty_filter() 
     assert!(initial.contains("[auto]"), "{initial}");
 
     // Opening /settings + closing must not mutate session.settings
-    handle_slash_command("/settings", &mut session, &mut state, None, false).await;
+    handle_slash_command("/settings", &mut session, &mut state, None).await;
     state.selector = None;
     assert_eq!(session.settings.permission_mode, None);
 
     // Extended thinking level xhigh is preselected in /thinking and available in /settings
     session.set_thinking_level(Some(ThinkingLevel::Xhigh));
-    handle_slash_command("/thinking", &mut session, &mut state, None, false).await;
+    handle_slash_command("/thinking", &mut session, &mut state, None).await;
     let t_sel = state.selector.take().unwrap();
     assert_eq!(t_sel.list.selected_item().unwrap().id, "xhigh");
     assert!(t_sel.list.selected_item().unwrap().label.contains("(current)"));
-    handle_slash_command("/settings", &mut session, &mut state, None, false).await;
+    handle_slash_command("/settings", &mut session, &mut state, None).await;
     let s_sel = state.selector.as_ref().unwrap();
     let item = s_sel
         .settings_list
@@ -3559,7 +3509,7 @@ async fn settings_non_mutating_open_extended_thinking_and_narrow_empty_filter() 
     assert!(s_plain.contains("Esc to clear"), "{s_plain}");
     assert!(s_plain.contains("Esc Clear filter"), "{s_plain}");
 
-    handle_slash_command("/mode", &mut session, &mut state, None, false).await;
+    handle_slash_command("/mode", &mut session, &mut state, None).await;
     for ch in ["z", "z", "z"] {
         handle_non_approval_selector_key(ch, &kb, &mut session, &mut state, &agent_tx).await;
     }
@@ -3570,7 +3520,7 @@ async fn settings_non_mutating_open_extended_thinking_and_narrow_empty_filter() 
     // Custom theme preselection prefers session.settings.theme over fallback state.theme.name
     session.settings.theme = Some("custom-nord".to_string());
     state.theme = mehh_tui::Theme::dark();
-    handle_slash_command("/theme", &mut session, &mut state, None, false).await;
+    handle_slash_command("/theme", &mut session, &mut state, None).await;
     let theme_sel = state.selector.as_ref().unwrap();
     let selected_theme = theme_sel.list.selected_item().unwrap();
     assert_eq!(selected_theme.id, "custom-nord");
@@ -3750,7 +3700,7 @@ async fn test_model_hides_unconnected_providers_and_opens_connect_when_empty() {
         base_connected.is_empty(),
         "expected clean isolated environment with 0 connected providers, got: {base_connected:?}"
     );
-    handle_slash_command("/model", &mut session, &mut state, None, false).await;
+    handle_slash_command("/model", &mut session, &mut state, None).await;
     assert_eq!(
         state.selector.as_ref().map(|s| s.kind),
         Some(SelectorKind::Login),
@@ -3762,7 +3712,6 @@ async fn test_model_hides_unconnected_providers_and_opens_connect_when_empty() {
         &mut session,
         &mut state,
         None,
-        false,
     )
     .await;
     assert_eq!(state.pending_model_refresh.as_deref(), Some("openrouter"));
@@ -3796,7 +3745,7 @@ async fn test_model_hides_unconnected_providers_and_opens_connect_when_empty() {
     .unwrap();
 
     state.selector = None;
-    handle_slash_command("/model", &mut session, &mut state, None, false).await;
+    handle_slash_command("/model", &mut session, &mut state, None).await;
     let sel = state.selector.as_ref().expect("/model should open Model selector");
     assert_eq!(sel.kind, SelectorKind::Model);
     let ids: Vec<&str> = sel.list.items.iter().map(|i| i.id.as_str()).collect();
@@ -3834,7 +3783,7 @@ async fn test_connect_masked_input_paste_isolation_and_custom_provider() {
     let (agent_tx, _agent_rx) = tokio::sync::mpsc::unbounded_channel();
     let editor = Editor::new();
 
-    handle_slash_command("/connect", &mut session, &mut state, None, false).await;
+    handle_slash_command("/connect", &mut session, &mut state, None).await;
     let google_pos = state
         .selector
         .as_ref()
@@ -3865,7 +3814,7 @@ async fn test_connect_masked_input_paste_isolation_and_custom_provider() {
     );
 
     state.selector = None;
-    handle_slash_command("/connect", &mut session, &mut state, None, false).await;
+    handle_slash_command("/connect", &mut session, &mut state, None).await;
     let custom_pos = state
         .selector
         .as_ref()
@@ -3946,7 +3895,7 @@ async fn test_model_switch_wires_thinking_and_persists_default_model() {
     apply_interactive_model_switch("openai/gpt-4.1", &mut session, &mut state).await;
     assert_eq!(session.thinking_level(), None);
     state.selector = None;
-    handle_slash_command("/thinking", &mut session, &mut state, None, false).await;
+    handle_slash_command("/thinking", &mut session, &mut state, None).await;
     assert!(state.selector.is_none());
     assert!(state.items.iter().any(|it| {
         matches!(it, TranscriptItem::System(s) if s.contains("does not support extended thinking"))
@@ -3996,7 +3945,7 @@ async fn test_session_switcher_lists_new_session_and_switches_saved_sessions() {
     let kb = Keybindings::default_bindings();
     let (agent_tx, _agent_rx) = tokio::sync::mpsc::unbounded_channel();
 
-    handle_slash_command("/sessions", &mut session, &mut state, None, false).await;
+    handle_slash_command("/sessions", &mut session, &mut state, None).await;
     let sel = state.selector.as_ref().expect("/sessions opens Resume selector");
     assert_eq!(sel.kind, SelectorKind::Resume);
     assert_eq!(sel.list.items[0].id, "__action:new_session");
@@ -4020,7 +3969,7 @@ async fn test_session_switcher_lists_new_session_and_switches_saved_sessions() {
             .any(|it| matches!(it, TranscriptItem::User(u) if u == "Second saved session"))
     );
 
-    handle_slash_command("/sessions", &mut session, &mut state, None, false).await;
+    handle_slash_command("/sessions", &mut session, &mut state, None).await;
     state.selector.as_mut().unwrap().list.selected = 0;
     handle_non_approval_selector_key("enter", &kb, &mut session, &mut state, &agent_tx).await;
     assert_ne!(session.session().session_id(), s2_id);
@@ -4239,7 +4188,7 @@ async fn test_mouse_clicks_across_header_footer_scroll_modal_settings_approval_a
     .await;
     assert_eq!(state.scroll_offset, 0);
 
-    handle_slash_command("/settings", &mut session, &mut state, None, false).await;
+    handle_slash_command("/settings", &mut session, &mut state, None).await;
     render_interactive_frame(&state, &editor, &session, 100, 28);
     let (set_r, set_c) = find_click_pos(&state, |a| {
         matches!(a, ClickAction::ClickSettingsRow { setting_id, .. } if setting_id == "hide_thinking_block")
@@ -4323,7 +4272,7 @@ async fn test_thinking_command_rejects_unsupported_level_and_settings_off_clamps
     session.sync_thinking_for_model(true);
     assert_eq!(session.thinking_level(), Some(ThinkingLevel::Medium));
 
-    handle_slash_command("/thinking max", &mut session, &mut state, None, false).await;
+    handle_slash_command("/thinking max", &mut session, &mut state, None).await;
     assert_eq!(
         session.thinking_level(),
         Some(ThinkingLevel::Medium),
@@ -4345,7 +4294,6 @@ async fn test_thinking_command_rejects_unsupported_level_and_settings_off_clamps
         &mut session,
         &mut state,
         None,
-        false,
     )
     .await;
     assert_eq!(session.thinking_level(), Some(ThinkingLevel::Medium));
@@ -4429,7 +4377,7 @@ async fn test_modal_click_and_paste_isolation_blocks_bleed_through() {
     let claude = reg.resolve("anthropic", Some("claude-sonnet-5-5")).unwrap();
     let prov = AgentSession::default_provider_for_model(&claude);
     session.set_model(claude, prov);
-    handle_slash_command("/settings", &mut session, &mut state, None, false).await;
+    handle_slash_command("/settings", &mut session, &mut state, None).await;
     assert_eq!(
         state.selector.as_ref().map(|s| s.kind),
         Some(SelectorKind::Settings)
@@ -4636,13 +4584,13 @@ async fn test_logout_and_disconnect_clear_active_key_and_remove_custom_provider(
     state.discovered_models_file = Some(disc_file);
     state.settings_file = Some(settings_file);
 
-    handle_slash_command("/logout anthropic", &mut session, &mut state, None, false).await;
+    handle_slash_command("/logout anthropic", &mut session, &mut state, None).await;
     assert!(
         session.api_key.is_none(),
         "/logout of active provider must clear session.api_key"
     );
 
-    handle_slash_command("/logout ollama", &mut session, &mut state, None, false).await;
+    handle_slash_command("/logout ollama", &mut session, &mut state, None).await;
     let reloaded = crate::models_config::ModelRegistry::load_with_path(&models_file).unwrap();
     assert!(
         !reloaded.provider_has_explicit_endpoint("ollama"),
@@ -4668,7 +4616,7 @@ async fn test_connect_with_provider_arg_and_scoped_models_uses_discovered_regist
     state.models_file = Some(models_file);
     state.discovered_models_file = Some(disc_file.clone());
 
-    handle_slash_command("/connect openrouter", &mut session, &mut state, None, false).await;
+    handle_slash_command("/connect openrouter", &mut session, &mut state, None).await;
     assert_eq!(
         state.selector.as_ref().map(|s| s.kind),
         Some(SelectorKind::ConnectInput),
@@ -4699,7 +4647,6 @@ async fn test_connect_with_provider_arg_and_scoped_models_uses_discovered_regist
         &mut session,
         &mut state,
         None,
-        false,
     )
     .await;
     assert!(
@@ -4764,7 +4711,7 @@ async fn test_disconnect_preserves_builtin_models_json_and_clears_key_on_corrupt
     state.models_file = Some(models_file.clone());
     state.discovered_models_file = Some(disc_file);
 
-    handle_slash_command("/logout anthropic", &mut session, &mut state, None, false).await;
+    handle_slash_command("/logout anthropic", &mut session, &mut state, None).await;
     assert!(session.api_key.is_none());
     assert!(session.lead_worker.lock().unwrap().worker_api_key.is_none());
 
@@ -4790,7 +4737,7 @@ async fn test_disconnect_preserves_builtin_models_json_and_clears_key_on_corrupt
     session.set_model(gpt4o, prov_o);
     session.set_api_key(Some("sk-openai-1".to_string()));
 
-    handle_slash_command("/logout openai", &mut session, &mut state, None, false).await;
+    handle_slash_command("/logout openai", &mut session, &mut state, None).await;
     assert!(
         session.api_key.is_none(),
         "corrupt models.json must not prevent clearing active session.api_key after auth.json removal"
@@ -4815,7 +4762,7 @@ async fn test_settings_thinking_cycle_reaches_all_levels_on_non_reasoning_and_al
     let kb = Keybindings::default_bindings();
     let (agent_tx, _agent_rx) = tokio::sync::mpsc::unbounded_channel();
 
-    handle_slash_command("/settings", &mut session, &mut state, None, false).await;
+    handle_slash_command("/settings", &mut session, &mut state, None).await;
     let think_idx = state
         .selector
         .as_ref()
@@ -4862,7 +4809,7 @@ async fn test_settings_thinking_cycle_reaches_all_levels_on_non_reasoning_and_al
     session.set_model(gemini_pro, prov_gem);
     session.sync_thinking_for_model(true);
 
-    handle_slash_command("/settings", &mut session, &mut state, None, false).await;
+    handle_slash_command("/settings", &mut session, &mut state, None).await;
     state
         .selector
         .as_mut()
@@ -4904,7 +4851,7 @@ async fn test_scroll_to_bottom_click_isolated_during_modals_and_tool_approval_re
     state.scroll_offset = 3;
 
     // Open /theme and set a simulated live preview theme different from orig.
-    handle_slash_command("/theme", &mut session, &mut state, None, false).await;
+    handle_slash_command("/theme", &mut session, &mut state, None).await;
     let orig_name = state.theme.name.clone();
     state.theme_preview_restore = Some(state.theme.clone());
     state.theme = Theme::light();
@@ -5297,12 +5244,12 @@ async fn non_builtin_slash_commands_return_not_a_command_and_reset_metadata_clea
     let mut state = make_test_state();
 
     assert_eq!(
-        handle_slash_command("/skill:refactor target=lib.rs", &mut session, &mut state, None, false)
+        handle_slash_command("/skill:refactor target=lib.rs", &mut session, &mut state, None)
             .await,
         SlashCommandOutcome::NotACommand
     );
     assert_eq!(
-        handle_slash_command("/custom-template arg1", &mut session, &mut state, None, false).await,
+        handle_slash_command("/custom-template arg1", &mut session, &mut state, None).await,
         SlashCommandOutcome::NotACommand
     );
 
@@ -5313,7 +5260,7 @@ async fn non_builtin_slash_commands_return_not_a_command_and_reset_metadata_clea
     *state.turn_started_at.lock().unwrap() = Some(std::time::Instant::now());
     state.thinking_elapsed.lock().unwrap().insert(0, 1234);
 
-    handle_slash_command("/new", &mut session, &mut state, None, false).await;
+    handle_slash_command("/new", &mut session, &mut state, None).await;
     assert_eq!(state.scroll_offset, 0);
     assert_eq!(state.scroll_anchor.load(Ordering::Relaxed), 0);
     assert_eq!(state.prev_transcript_len.load(Ordering::Relaxed), 0);
@@ -5367,9 +5314,7 @@ async fn idle_case_insensitive_login_and_nested_follow_up_login_are_handled_and_
             "/LOGIN openai sk-secret-123",
             &mut session,
             &mut state,
-            None,
-            false
-        )
+            None)
         .await,
         SlashCommandOutcome::Handled
     );
@@ -5388,7 +5333,7 @@ async fn idle_case_insensitive_login_and_nested_follow_up_login_are_handled_and_
         "/FOLLOW-UP /follow-up /LOGIN openai sk-secret-789",
     ] {
         assert_eq!(
-            handle_slash_command(nested, &mut session, &mut state, None, false).await,
+            handle_slash_command(nested, &mut session, &mut state, None).await,
             SlashCommandOutcome::Handled
         );
         assert!(
@@ -5465,9 +5410,7 @@ async fn import_and_resume_clear_stale_queues() {
             &format!("/import {}", import_path.display()),
             &mut session,
             &mut state,
-            None,
-            false
-        )
+            None)
         .await,
         SlashCommandOutcome::Handled
     );
@@ -5522,9 +5465,7 @@ async fn corrupt_theme_fails_closed_without_mutating_state_or_settings_file() {
             &format!("/theme {}", bad_theme_path.display()),
             &mut session,
             &mut state,
-            None,
-            false
-        )
+            None)
         .await,
         SlashCommandOutcome::Handled
     );
@@ -5541,9 +5482,7 @@ async fn corrupt_theme_fails_closed_without_mutating_state_or_settings_file() {
             &format!("/settings theme {}", bad_theme_path.display()),
             &mut session,
             &mut state,
-            None,
-            false
-        )
+            None)
         .await,
         SlashCommandOutcome::Handled
     );
@@ -6237,7 +6176,6 @@ async fn i26_new_resume_import_tree_clear_todo_and_sync_usage() {
         &mut session,
         &mut state,
         None,
-        false,
     )
     .await;
     assert!(session.todo_state.read().await.items.is_empty());
@@ -6251,7 +6189,7 @@ async fn i26_new_resume_import_tree_clear_todo_and_sync_usage() {
 
     // /new must clear todo_state and reset usage totals
     session.todo_state.write().await.add("todo before new".into());
-    handle_slash_command("/new", &mut session, &mut state, None, false).await;
+    handle_slash_command("/new", &mut session, &mut state, None).await;
     assert!(session.todo_state.read().await.items.is_empty());
     assert_eq!(state.total_input_tokens, 0);
     assert_eq!(state.total_output_tokens, 0);
@@ -6400,7 +6338,7 @@ async fn minor_fixes_tree_summarize_without_id_and_name_uses_active_branch() {
     let mut session = make_test_session();
     let mut state = make_test_state();
 
-    handle_slash_command("/tree --summarize", &mut session, &mut state, None, false).await;
+    handle_slash_command("/tree --summarize", &mut session, &mut state, None).await;
     assert!(
         state.items.iter().any(|it| matches!(it, TranscriptItem::System(s) if s.contains("Usage: /tree"))),
         "missing usage message for /tree --summarize without entry id"
@@ -6409,7 +6347,7 @@ async fn minor_fixes_tree_summarize_without_id_and_name_uses_active_branch() {
     // /name with no argument after setting an empty name should report no name set
     session.session_mut().set_session_name(Some("alpha")).unwrap();
     session.session_mut().set_session_name(Some("   ")).unwrap();
-    handle_slash_command("/name", &mut session, &mut state, None, false).await;
+    handle_slash_command("/name", &mut session, &mut state, None).await;
     assert!(
         matches!(state.items.last(), Some(TranscriptItem::System(s)) if s.contains("no name")),
         "cleared/blank session name must report no name set: {:?}",
@@ -6528,7 +6466,7 @@ fn i22_apply_mcp_refresh_report_surfaces_errors_and_syncs_changes() {
         changed: true,
         errors: vec!["broken-srv: timeout".to_string()],
     };
-    super::events::apply_mcp_refresh_report(report, Vec::new(), &mut session, &mut state, false);
+    super::events::apply_mcp_refresh_report(report, Vec::new(), &mut session, &mut state);
     assert!(state.items.iter().any(|it| matches!(
         it,
         TranscriptItem::System(s) if s == "MCP tools updated via tools/list_changed."
@@ -6601,7 +6539,6 @@ async fn i29_drain_agent_signals_async_updates_turn_timestamps_and_thinking_elap
         &mut state,
         &agent_tx,
         None,
-        false,
     )
     .await;
     assert_eq!(running, Some(false));
@@ -7052,7 +6989,7 @@ async fn session_command_reports_cache_hit_percentage_and_handles_zero_tokens() 
     let mut state = make_test_state();
 
     // 1. Empty session: zero tokens must report 0.0% without NaN.
-    handle_slash_command("/session", &mut session, &mut state, None, false).await;
+    handle_slash_command("/session", &mut session, &mut state, None).await;
     let empty_out = match state.items.last() {
         Some(TranscriptItem::System(s)) => s.clone(),
         other => panic!("expected system item for empty /session, got {other:?}"),
@@ -7094,7 +7031,7 @@ async fn session_command_reports_cache_hit_percentage_and_handles_zero_tokens() 
         .append_message(Message::Assistant(msg2))
         .unwrap();
 
-    handle_slash_command("/session", &mut session, &mut state, None, false).await;
+    handle_slash_command("/session", &mut session, &mut state, None).await;
     let used_out = match state.items.last() {
         Some(TranscriptItem::System(s)) => s.clone(),
         other => panic!("expected system item for /session, got {other:?}"),
@@ -7122,7 +7059,7 @@ async fn session_command_reports_cache_hit_percentage_and_handles_zero_tokens() 
         })
         .unwrap();
 
-    handle_slash_command("/session", &mut session, &mut state, None, false).await;
+    handle_slash_command("/session", &mut session, &mut state, None).await;
     let post_compact_out = match state.items.last() {
         Some(TranscriptItem::System(s)) => s.clone(),
         other => panic!("expected system item post-compaction, got {other:?}"),
@@ -7150,7 +7087,7 @@ async fn session_command_reports_cache_hit_percentage_and_handles_zero_tokens() 
         )
         .unwrap();
     // Totals: input = 500, output = 150, cache_read = 2400, cache_write = 100 => total_input = 3000, hit = 80.0%.
-    handle_slash_command("/session", &mut session, &mut state, None, false).await;
+    handle_slash_command("/session", &mut session, &mut state, None).await;
     let with_usage_out = match state.items.last() {
         Some(TranscriptItem::System(s)) => s.clone(),
         other => panic!("expected system item with SessionEntryKind::Usage, got {other:?}"),
@@ -7166,7 +7103,7 @@ async fn session_command_reports_cache_hit_percentage_and_handles_zero_tokens() 
     assert!(!with_usage_out.contains("Context Savings:"));
 
     session.record_context_savings(10_000, 2_000);
-    handle_slash_command("/session", &mut session, &mut state, None, false).await;
+    handle_slash_command("/session", &mut session, &mut state, None).await;
     let with_savings_out = match state.items.last() {
         Some(TranscriptItem::System(s)) => s.clone(),
         other => panic!("expected system item with Context Savings, got {other:?}"),
@@ -7292,7 +7229,7 @@ async fn slash_undo_reverts_last_edit_handles_force_busy_chat_and_clears_on_sess
 
     // 2. Invalid arguments reject cleanly without touching undo_store or files.
     assert_eq!(
-        handle_slash_command("/undo --bad", &mut session, &mut state, None, false).await,
+        handle_slash_command("/undo --bad", &mut session, &mut state, None).await,
         SlashCommandOutcome::Handled
     );
     let Some(TranscriptItem::System(msg)) = state.items.last() else {
@@ -7303,7 +7240,7 @@ async fn slash_undo_reverts_last_edit_handles_force_busy_chat_and_clears_on_sess
 
     // 3. Busy state refuses /undo cleanly (both direct handle_slash_command and queue_busy_submission).
     state.is_busy = true;
-    handle_slash_command("/undo", &mut session, &mut state, None, false).await;
+    handle_slash_command("/undo", &mut session, &mut state, None).await;
     state.is_busy = false;
     let Some(TranscriptItem::System(msg)) = state.items.last() else {
         panic!("expected busy refusal");
@@ -7328,7 +7265,7 @@ async fn slash_undo_reverts_last_edit_handles_force_busy_chat_and_clears_on_sess
         .inspection_manager
         .set_mode(crate::tool_inspection::PermissionMode::Chat)
         .await;
-    handle_slash_command("/undo", &mut session, &mut state, None, false).await;
+    handle_slash_command("/undo", &mut session, &mut state, None).await;
     let Some(TranscriptItem::System(msg)) = state.items.last() else {
         panic!("expected chat refusal");
     };
@@ -7341,7 +7278,7 @@ async fn slash_undo_reverts_last_edit_handles_force_busy_chat_and_clears_on_sess
 
     // 5. External drift blocks /undo without --force, then /undo --force reverts and clears tx.
     std::fs::write(&existing_path, "drifted externally\n").unwrap();
-    handle_slash_command("/undo", &mut session, &mut state, None, false).await;
+    handle_slash_command("/undo", &mut session, &mut state, None).await;
     let Some(TranscriptItem::System(msg)) = state.items.last() else {
         panic!("expected drift refusal");
     };
@@ -7349,7 +7286,7 @@ async fn slash_undo_reverts_last_edit_handles_force_busy_chat_and_clears_on_sess
     assert!(session.undo_store().has_transaction());
     assert!(added_path.exists());
 
-    handle_slash_command("/undo --force", &mut session, &mut state, None, false).await;
+    handle_slash_command("/undo --force", &mut session, &mut state, None).await;
     let Some(TranscriptItem::System(msg)) = state.items.last() else {
         panic!("expected undo report");
     };
@@ -7391,7 +7328,7 @@ async fn slash_undo_reverts_last_edit_handles_force_busy_chat_and_clears_on_sess
         .unwrap();
     assert!(session.undo_store().has_transaction());
     assert!(session.undo_store().has_snapshot(&dir.path().join("reset_new.txt")));
-    handle_slash_command("/new", &mut session, &mut state, None, false).await;
+    handle_slash_command("/new", &mut session, &mut state, None).await;
     assert!(!session.undo_store().has_transaction());
     assert!(!session.undo_store().has_snapshot(&dir.path().join("reset_new.txt")));
 
@@ -7414,7 +7351,6 @@ async fn slash_undo_reverts_last_edit_handles_force_busy_chat_and_clears_on_sess
         &mut session,
         &mut state,
         None,
-        false,
     )
     .await;
     assert!(!session.undo_store().has_transaction());
@@ -7614,7 +7550,7 @@ async fn sandbox_command_and_settings_rows_preserve_indices_and_enforce_trust() 
     );
     let mut state = make_test_state();
 
-    handle_slash_command("/sandbox status", &mut session, &mut state, None, false).await;
+    handle_slash_command("/sandbox status", &mut session, &mut state, None).await;
     let status_out = match state.items.last() {
         Some(TranscriptItem::System(s)) => s.clone(),
         other => panic!("expected system status output, got {other:?}"),
@@ -7622,12 +7558,12 @@ async fn sandbox_command_and_settings_rows_preserve_indices_and_enforce_trust() 
     assert!(status_out.contains("Sandbox Status:"));
     assert!(status_out.contains("Policy: workspace_write"));
 
-    handle_slash_command("/sandbox policy read-only", &mut session, &mut state, None, false).await;
+    handle_slash_command("/sandbox policy read-only", &mut session, &mut state, None).await;
     assert_eq!(
         session.sandbox_config_snapshot().policy,
         mehh_sandbox::SandboxPolicy::ReadOnly
     );
-    handle_slash_command("/sandbox allow api.github.com", &mut session, &mut state, None, false).await;
+    handle_slash_command("/sandbox allow api.github.com", &mut session, &mut state, None).await;
     assert_eq!(
         session.sandbox_config_snapshot().allowed_domains,
         vec!["api.github.com".to_string()]
@@ -7659,16 +7595,16 @@ async fn sandbox_command_and_settings_rows_preserve_indices_and_enforce_trust() 
         !persisted.contains("allowlist"),
         "transient /sandbox allow promotion must not leak into saved settings: {persisted}"
     );
-    handle_slash_command("/sandbox deny api.github.com", &mut session, &mut state, None, false).await;
+    handle_slash_command("/sandbox deny api.github.com", &mut session, &mut state, None).await;
     assert!(session.sandbox_config_snapshot().allowed_domains.is_empty());
     assert_eq!(
         session.sandbox_config_snapshot().network,
         mehh_sandbox::NetworkMode::Off,
         "denying last auto-promoted domain must restore NetworkMode::Off"
     );
-    handle_slash_command("/sandbox strict on", &mut session, &mut state, None, false).await;
+    handle_slash_command("/sandbox strict on", &mut session, &mut state, None).await;
     assert!(session.sandbox_config_snapshot().strict);
-    handle_slash_command("/sandbox audit", &mut session, &mut state, None, false).await;
+    handle_slash_command("/sandbox audit", &mut session, &mut state, None).await;
     let audit_out = match state.items.last() {
         Some(TranscriptItem::System(s)) => s.clone(),
         other => panic!("expected audit output, got {other:?}"),
@@ -7722,12 +7658,12 @@ async fn sandbox_command_and_settings_rows_preserve_indices_and_enforce_trust() 
         false,
     );
     let mut u_state = make_test_state();
-    handle_slash_command("/sandbox policy full-access", &mut untrusted, &mut u_state, None, false).await;
+    handle_slash_command("/sandbox policy full-access", &mut untrusted, &mut u_state, None).await;
     assert_eq!(
         untrusted.sandbox_config_snapshot().policy,
         mehh_sandbox::SandboxPolicy::ReadOnly
     );
-    handle_slash_command("/sandbox net full", &mut untrusted, &mut u_state, None, false).await;
+    handle_slash_command("/sandbox net full", &mut untrusted, &mut u_state, None).await;
     assert_eq!(
         untrusted.sandbox_config_snapshot().network,
         mehh_sandbox::NetworkMode::Off
@@ -7804,7 +7740,7 @@ async fn sandbox_status_case_insensitive_and_fork_clone_clear_ephemeral_state() 
     );
     let mut state = make_test_state();
 
-    handle_slash_command("/sandbox STATUS", &mut session, &mut state, None, false).await;
+    handle_slash_command("/sandbox STATUS", &mut session, &mut state, None).await;
     let out = match state.items.last() {
         Some(TranscriptItem::System(s)) => s.clone(),
         other => panic!("expected sandbox status output, got {other:?}"),
@@ -7834,7 +7770,7 @@ async fn sandbox_status_case_insensitive_and_fork_clone_clear_ephemeral_state() 
     session.todo_state.write().await.add("old todo".to_string());
     session.steer("queued steer");
 
-    handle_slash_command(&format!("/fork {first_id}"), &mut session, &mut state, None, false).await;
+    handle_slash_command(&format!("/fork {first_id}"), &mut session, &mut state, None).await;
     assert!(!session.undo_store.has_transaction(), "/fork must clear undo_store");
     assert!(session.todo_state.read().await.items.is_empty(), "/fork must clear todo_state");
     assert_eq!(session.pending_steering_count(), 0, "/fork must clear steering queue");
@@ -7850,7 +7786,7 @@ async fn sandbox_status_case_insensitive_and_fork_clone_clear_ephemeral_state() 
     session.todo_state.write().await.add("clone todo".to_string());
     session.follow_up("queued followup");
 
-    handle_slash_command("/clone", &mut session, &mut state, None, false).await;
+    handle_slash_command("/clone", &mut session, &mut state, None).await;
     assert!(!session.undo_store.has_transaction(), "/clone must clear undo_store");
     assert!(session.todo_state.read().await.items.is_empty(), "/clone must clear todo_state");
     assert_eq!(session.pending_follow_up_count(), 0, "/clone must clear follow_up queue");
@@ -7893,7 +7829,6 @@ async fn slash_model_switches_to_unlisted_future_generation_and_rejects_garbage(
         &mut session,
         &mut state,
         None,
-        false,
     )
     .await;
     assert_eq!(session.model.provider, "anthropic");
@@ -7908,7 +7843,6 @@ async fn slash_model_switches_to_unlisted_future_generation_and_rejects_garbage(
         &mut session,
         &mut state,
         None,
-        false,
     )
     .await;
     assert_eq!(session.model.provider, "openai");
@@ -7922,7 +7856,6 @@ async fn slash_model_switches_to_unlisted_future_generation_and_rejects_garbage(
         &mut session,
         &mut state,
         None,
-        false,
     )
     .await;
     assert_eq!(session.model.id, "gpt-7-astra", "garbage model must not switch");
@@ -8097,7 +8030,7 @@ async fn step3_commands_theme_and_sync_mcp_tools() {
     state.models_file = Some(models_file);
 
     // [I8.4] sync_mcp_tools on a default session must not freeze custom_system_prompt
-    sync_mcp_tools(&mut session, Vec::new(), false);
+    sync_mcp_tools(&mut session, Vec::new());
     assert!(
         session.custom_system_prompt.is_none(),
         "I8.4: sync_mcp_tools on default prompt must keep custom_system_prompt == None"
@@ -8109,7 +8042,6 @@ async fn step3_commands_theme_and_sync_mcp_tools() {
         &mut session,
         &mut state,
         None,
-        false,
     )
     .await;
     assert_eq!(
@@ -8136,14 +8068,14 @@ async fn step3_commands_theme_and_sync_mcp_tools() {
         .unwrap();
     super::state::sync_state_from_session(&mut state, &session);
     assert_eq!(state.total_input_tokens, 120);
-    handle_slash_command("/clear", &mut session, &mut state, None, false).await;
+    handle_slash_command("/clear", &mut session, &mut state, None).await;
     assert_eq!(
         state.total_input_tokens, 120,
         "M8.1: /clear must keep live session token totals instead of zeroing footer"
     );
 
     state.status = Some("stale status".to_string());
-    handle_slash_command("/new", &mut session, &mut state, None, false).await;
+    handle_slash_command("/new", &mut session, &mut state, None).await;
     assert_eq!(state.status, None, "M8.1: /new must clear stale status");
 
     // [M8.4] cycling skips corrupt theme file without stalling on it or storing it,
@@ -8170,11 +8102,11 @@ async fn step3_commands_theme_and_sync_mcp_tools() {
     // [M8.6] /mcp reconnect & /mcp resources return async outcomes instead of blocking the UI loop
     let mut mcp_mgr = McpManager::default();
     assert_eq!(
-        handle_slash_command("/mcp reconnect", &mut session, &mut state, Some(&mut mcp_mgr), false).await,
+        handle_slash_command("/mcp reconnect", &mut session, &mut state, Some(&mut mcp_mgr)).await,
         SlashCommandOutcome::StartMcpReconnect(None)
     );
     assert_eq!(
-        handle_slash_command("/mcp resources", &mut session, &mut state, Some(&mut mcp_mgr), false).await,
+        handle_slash_command("/mcp resources", &mut session, &mut state, Some(&mut mcp_mgr)).await,
         SlashCommandOutcome::StartMcpResources
     );
     let (agent_tx, mut agent_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -8406,7 +8338,6 @@ async fn step4_signals_busy_guards_and_error_preview_cap() {
         &mut busy_state,
         &sig_tx,
         None,
-        false,
     )
     .await;
     assert_eq!(next_running, None);
@@ -8638,7 +8569,6 @@ async fn wave4b_2_async_signals_and_key_clearing() {
         Some(&mut mcp_mgr),
         &mut session,
         &mut state,
-        false,
     )
     .await;
     assert!(matches!(
@@ -8679,7 +8609,6 @@ async fn wave4b_2_async_signals_and_key_clearing() {
         &mut state,
         &agent_tx,
         None,
-        false,
     )
     .await;
     assert!(state.file_completion_warmed);
@@ -8919,7 +8848,6 @@ async fn wave4b_3_commands_transcript_and_render_fixes() {
         &mut session,
         &mut state,
         None,
-        false,
     )
     .await;
     assert_eq!(session.scoped_models().len(), 1);
@@ -8928,7 +8856,6 @@ async fn wave4b_3_commands_transcript_and_render_fixes() {
         &mut session,
         &mut state,
         None,
-        false,
     )
     .await;
     assert_eq!(
@@ -9031,13 +8958,12 @@ async fn wave4b_3_commands_transcript_and_render_fixes() {
 
     // 7. /follow-up /undo is rejected
     let fu_before = session.pending_follow_up_count();
-    handle_slash_command("/follow-up /undo", &mut session, &mut state, None, false).await;
+    handle_slash_command("/follow-up /undo", &mut session, &mut state, None).await;
     handle_slash_command(
         "/follow-up /follow-up /undo --force",
         &mut session,
         &mut state,
         None,
-        false,
     )
     .await;
     assert_eq!(session.pending_follow_up_count(), fu_before);
@@ -9052,7 +8978,6 @@ async fn wave4b_3_commands_transcript_and_render_fixes() {
         &mut session,
         &mut state,
         None,
-        false,
     )
     .await;
     assert!(matches!(
@@ -9070,7 +8995,7 @@ async fn wave4b_3_commands_transcript_and_render_fixes() {
         .keybindings
         .set_bindings(TuiAction::Interrupt, vec!["ctrl+q".to_string()]);
     state.connected_provider_count = 0;
-    handle_slash_command("/reload", &mut session, &mut state, None, false).await;
+    handle_slash_command("/reload", &mut session, &mut state, None).await;
     assert!(state.keybindings.matches("ctrl+q", TuiAction::Interrupt));
     assert!(
         state.connected_provider_count >= 1,
@@ -9125,7 +9050,7 @@ async fn sandbox_command_and_reload_schedule_mcp_reconnect_and_session_scope() {
     let mut state = make_test_state();
 
     // 1. /sandbox policy full-access is session-scoped and must not mutate settings.sandbox or erase CLI override across /new.
-    handle_slash_command("/sandbox policy full-access", &mut session, &mut state, None, false)
+    handle_slash_command("/sandbox policy full-access", &mut session, &mut state, None)
         .await;
     assert_eq!(
         session.sandbox_config_snapshot().policy,
@@ -9137,7 +9062,7 @@ async fn sandbox_command_and_reload_schedule_mcp_reconnect_and_session_scope() {
         "/sandbox must not overwrite persistent session.settings.sandbox"
     );
 
-    handle_slash_command("/new", &mut session, &mut state, None, false).await;
+    handle_slash_command("/new", &mut session, &mut state, None).await;
     assert_eq!(
         session.sandbox_config_snapshot().policy,
         mehh_sandbox::SandboxPolicy::ReadOnly,
@@ -9150,13 +9075,13 @@ async fn sandbox_command_and_reload_schedule_mcp_reconnect_and_session_scope() {
         session.sandbox_config_snapshot().policy,
         mehh_sandbox::SandboxPolicy::WorkspaceWrite
     );
-    handle_slash_command("/sandbox policy read-only", &mut session, &mut state, None, false)
+    handle_slash_command("/sandbox policy read-only", &mut session, &mut state, None)
         .await;
     assert_eq!(
         session.sandbox_config_snapshot().policy,
         mehh_sandbox::SandboxPolicy::ReadOnly
     );
-    handle_slash_command("/reload", &mut session, &mut state, None, false).await;
+    handle_slash_command("/reload", &mut session, &mut state, None).await;
     assert_eq!(
         session.sandbox_config_snapshot().policy,
         mehh_sandbox::SandboxPolicy::ReadOnly,
@@ -9193,7 +9118,6 @@ async fn sandbox_command_and_reload_schedule_mcp_reconnect_and_session_scope() {
         &mut session,
         &mut state,
         Some(&mut mcp_mgr),
-        false,
     )
     .await;
     assert_eq!(
@@ -9218,7 +9142,6 @@ async fn sandbox_command_and_reload_schedule_mcp_reconnect_and_session_scope() {
         queued,
         Some(&mut mcp_mgr),
         &mut session,
-        false,
         &mut state,
         &tx,
     )
@@ -9233,7 +9156,7 @@ async fn sandbox_command_and_reload_schedule_mcp_reconnect_and_session_scope() {
     );
 
     state.pending_mcp_reconnect = None;
-    handle_slash_command("/reload", &mut session, &mut state, Some(&mut mcp_mgr), false).await;
+    handle_slash_command("/reload", &mut session, &mut state, Some(&mut mcp_mgr)).await;
     assert_eq!(
         state.pending_mcp_reconnect,
         Some(super::state::PendingMcpReconnect::FullReload),
@@ -9252,7 +9175,7 @@ async fn sandbox_command_and_reload_schedule_mcp_reconnect_and_session_scope() {
     .unwrap();
     std::fs::write(ws.join(".mehh").join("mcp.json"), "{invalid").unwrap();
     state.pending_mcp_reconnect = None;
-    handle_slash_command("/reload", &mut session, &mut state, Some(&mut mcp_mgr), false).await;
+    handle_slash_command("/reload", &mut session, &mut state, Some(&mut mcp_mgr)).await;
     assert_eq!(
         session.sandbox_config_snapshot().policy,
         mehh_sandbox::SandboxPolicy::ReadOnly
@@ -9301,7 +9224,7 @@ async fn unit4_review_fixes_interactive_guards_and_reconnect_generation() {
     session
         .set_session_sandbox_policy(mehh_sandbox::SandboxPolicy::ReadOnly)
         .unwrap();
-    handle_slash_command("/undo", &mut session, &mut state, None, false).await;
+    handle_slash_command("/undo", &mut session, &mut state, None).await;
     let last_msg = match state.items.last() {
         Some(TranscriptItem::System(s)) => s.as_str(),
         other => panic!("expected system message, got {other:?}"),
@@ -9336,7 +9259,6 @@ async fn unit4_review_fixes_interactive_guards_and_reconnect_generation() {
         Some(&mut mgr),
         &mut session,
         &mut state,
-        false,
     )
     .await;
     assert!(mgr.summaries().is_empty(), "stale generation must not mutate manager");
@@ -9349,7 +9271,6 @@ async fn unit4_review_fixes_interactive_guards_and_reconnect_generation() {
         Some(&mut mgr),
         &mut session,
         &mut state,
-        false,
     )
     .await;
     assert!(mgr.summaries().is_empty(), "stale /mcp reconnect generation must discard");
@@ -9480,7 +9401,6 @@ async fn unit4_review_fixes_interactive_guards_and_reconnect_generation() {
         &mut sb_session,
         &mut sb_state,
         Some(&mut mgr_http),
-        false,
     )
     .await;
     assert_eq!(
@@ -9519,7 +9439,7 @@ async fn unit4_review_fixes_interactive_guards_and_reconnect_generation() {
         changed: true,
         errors: Vec::new(),
     };
-    events::apply_mcp_refresh_report(report, Vec::new(), &mut sb_session, &mut sb_state, false);
+    events::apply_mcp_refresh_report(report, Vec::new(), &mut sb_session, &mut sb_state);
     assert!(sb_state.items.iter().any(|i| matches!(i, TranscriptItem::System(s) if s.contains("tools/list_changed"))));
 }
 
@@ -9593,12 +9513,12 @@ async fn part3_interactive_security_and_edge_cases() {
         false,
     );
     let mut u_state = make_test_state();
-    handle_slash_command("/mode auto", &mut untrusted, &mut u_state, None, false).await;
+    handle_slash_command("/mode auto", &mut untrusted, &mut u_state, None).await;
     assert_ne!(
         untrusted.inspection_manager.mode().await,
         crate::tool_inspection::PermissionMode::Auto
     );
-    handle_slash_command("/export out.jsonl", &mut untrusted, &mut u_state, None, false).await;
+    handle_slash_command("/export out.jsonl", &mut untrusted, &mut u_state, None).await;
     assert!(!ws.join("out.jsonl").exists());
 
     // 5. refresh_settings_selector_with_status syncs sel.list filter alongside detail.
@@ -9938,7 +9858,7 @@ async fn regression_untrusted_sandbox_strict_and_locked_settings_fail_closed() {
     assert!(session.sandbox_config_snapshot().strict);
     assert!(super::commands::apply_setting_value("sandbox_strict", "off", &mut session, &mut state).await.is_err());
     assert!(session.sandbox_config_snapshot().strict);
-    let _ = handle_slash_command("/sandbox strict off", &mut session, &mut state, None, false).await;
+    let _ = handle_slash_command("/sandbox strict off", &mut session, &mut state, None).await;
     assert!(session.sandbox_config_snapshot().strict);
 
     // Locked sandbox_policy / sandbox_network cycle must return Err and not write settings.json.
@@ -10545,7 +10465,7 @@ async fn phase3_and_4_autocomplete_settings_and_event_regressions() {
     state.settings_file = Some(settings_file);
     let kb = Keybindings::default_bindings();
     let (agent_tx, _agent_rx) = tokio::sync::mpsc::unbounded_channel();
-    handle_slash_command("/settings", &mut session, &mut state, None, false).await;
+    handle_slash_command("/settings", &mut session, &mut state, None).await;
     // Focus auto_compact (find index in settings_list)
     let compact_idx = state
         .selector
@@ -10804,7 +10724,6 @@ async fn post_review_fixes_regressions() {
         &mut state,
         &agent_tx,
         None,
-        false,
     )
     .await;
     assert!(state.fg_op_handle.is_none());
@@ -10830,7 +10749,6 @@ async fn post_review_fixes_regressions() {
         &mut state,
         &agent_tx,
         None,
-        false,
     )
     .await;
     assert!(state.is_busy, "stale PrepFailed panic must not clobber active turn");
@@ -10990,7 +10908,6 @@ async fn startup_mcp_signal_attaches_tools_after_first_frame_and_before_first_tu
         &mut mcp_slot,
         &mut session,
         &mut state,
-        false,
         &agent_tx,
         &mut turn_running,
     )
@@ -11051,7 +10968,6 @@ async fn stale_startup_mcp_signal_is_ignored_and_duplicate_submit_is_rejected_wh
         &mut mcp_slot,
         &mut session,
         &mut state,
-        false,
         &agent_tx,
         &mut turn_running,
     )
@@ -11179,7 +11095,7 @@ async fn retry_command_replays_last_prompt_and_reports_empty_when_none() {
     let mut session = make_test_session();
     let mut state = make_test_state();
 
-    let outcome = handle_slash_command("/retry", &mut session, &mut state, None, false).await;
+    let outcome = handle_slash_command("/retry", &mut session, &mut state, None).await;
     assert_eq!(outcome, SlashCommandOutcome::RetryLastPrompt);
 
     let err_msg = super::events::prepare_retry_submission(&state).unwrap_err();
@@ -11247,7 +11163,7 @@ async fn tools_command_renders_clean_empty_state_when_zero_tools() {
     let mut session = make_test_session();
     session.set_tools(Vec::new());
     let mut state = make_test_state();
-    let outcome = handle_slash_command("/tools", &mut session, &mut state, None, false).await;
+    let outcome = handle_slash_command("/tools", &mut session, &mut state, None).await;
     assert_eq!(outcome, SlashCommandOutcome::Handled);
     assert!(
         matches!(state.items.last(), Some(TranscriptItem::System(s)) if s == "No active tools."),
@@ -11359,7 +11275,7 @@ fn slash_argument_autocomplete_completes_model_ids_and_sandbox_backend() {
 async fn help_and_hotkeys_list_kill_ring_and_newline_bindings() {
     let mut session = make_test_session();
     let mut state = make_test_state();
-    let outcome = handle_slash_command("/help", &mut session, &mut state, None, false).await;
+    let outcome = handle_slash_command("/help", &mut session, &mut state, None).await;
     assert_eq!(outcome, SlashCommandOutcome::Handled);
     let Some(TranscriptItem::System(help_out)) = state.items.last() else {
         panic!("expected help system message");
@@ -12529,7 +12445,6 @@ async fn w0_3_resume_slash_command_opens_by_id_or_prefix_and_import_checks_prote
         &mut session,
         &mut state,
         None,
-        false,
     )
     .await;
     assert_eq!(out, SlashCommandOutcome::Handled);
@@ -12615,7 +12530,7 @@ fn w0_3_tool_approval_hides_always_for_unscopeable_and_prep_failed_pops_past_sys
         had_mcp_refresh: false,
     };
     let mut sess2 = session;
-    super::events::preprocess_prep_signal(&mut prep_failed, None, &mut sess2, &mut state2, false);
+    super::events::preprocess_prep_signal(&mut prep_failed, None, &mut sess2, &mut state2);
     assert!(
         !state2.items.iter().any(|it| matches!(it, TranscriptItem::User(u) if u == "my prompt")),
         "PrepFailed must remove matching User bubble past intervening SystemMessage"
@@ -12716,11 +12631,11 @@ async fn ui_affordance_runtime_contract_slash_args_hotkeys_and_approvals() {
         let mut st_noarg = make_test_state();
         st_noarg.settings_file = Some(settings_file.clone());
         st_noarg.auth_file = Some(auth_file.clone());
-        let out_noarg = super::commands::handle_slash_command(cmd, &mut session, &mut st_noarg, None, false).await;
+        let out_noarg = super::commands::handle_slash_command(cmd, &mut session, &mut st_noarg, None).await;
         let mut st_arg = make_test_state();
         st_arg.settings_file = Some(settings_file.clone());
         st_arg.auth_file = Some(auth_file.clone());
-        let out_arg = super::commands::handle_slash_command(&format!("{cmd} {sample_arg}"), &mut session, &mut st_arg, None, false).await;
+        let out_arg = super::commands::handle_slash_command(&format!("{cmd} {sample_arg}"), &mut session, &mut st_arg, None).await;
         assert!(
             out_noarg != out_arg
                 || st_noarg.selector.as_ref().map(|s| s.kind)
@@ -12755,7 +12670,6 @@ async fn ui_affordance_runtime_contract_slash_args_hotkeys_and_approvals() {
         ("web_fetch", serde_json::json!({"url": "https://example.com/page"})),
         ("web_search", serde_json::json!({"query": "rust"})),
         ("apply_patch", serde_json::json!({"patch": "*** Begin Patch\n*** End Patch\n"})),
-        ("codemode", serde_json::json!({"code": "1+1"})),
         ("subagent", serde_json::json!({"task": "hi"})),
     ] {
         cases.push((name, json_args.as_object().unwrap().clone()));
@@ -12849,7 +12763,6 @@ async fn w1_1a_autocomplete_cache_ttl_invalidation_and_async_history() {
         &mut session,
         &mut state,
         None,
-        false,
     )
     .await;
     assert!(matches!(outcome, SlashCommandOutcome::Handled));

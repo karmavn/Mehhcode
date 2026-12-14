@@ -109,7 +109,7 @@ pub fn configure_cli_subagent(
     for tool in agent_session
         .tools()
         .iter()
-        .filter(|t| t.name() != "subagent" && t.name() != "codemode")
+        .filter(|t| t.name() != "subagent")
     {
         if seen.insert(tool.name().to_string()) {
             child_tools.push(tool.clone());
@@ -792,7 +792,6 @@ async fn run_async_cli(
             &summaries,
             &mut boot.mcp_manager,
             boot.connect_mcp_in_background,
-            args.codemode,
             (!is_faux_fast).then_some(model_registry),
         ))
         .await;
@@ -894,26 +893,15 @@ mod tests {
         assert_eq!(args.mode, "text");
         assert!(!args.list_models);
         assert!(!args.no_mcp);
-        assert!(!args.codemode);
     }
 
     #[test]
-    fn test_cli_args_no_mcp_and_codemode_flags() {
+    fn test_cli_args_no_mcp_flag() {
         let args_default = CliArgs::try_parse_from(["mehh", "test query"]).unwrap();
         assert!(!args_default.no_mcp);
-        assert!(!args_default.codemode);
 
         let args_no_mcp = CliArgs::try_parse_from(["mehh", "--no-mcp", "test query"]).unwrap();
         assert!(args_no_mcp.no_mcp);
-        assert!(!args_no_mcp.codemode);
-
-        let args_codemode = CliArgs::try_parse_from(["mehh", "--codemode", "test query"]).unwrap();
-        assert!(!args_codemode.no_mcp);
-        assert!(args_codemode.codemode);
-
-        let args_both = CliArgs::try_parse_from(["mehh", "--no-mcp", "--codemode", "test query"]).unwrap();
-        assert!(args_both.no_mcp);
-        assert!(args_both.codemode);
     }
 
     #[test]

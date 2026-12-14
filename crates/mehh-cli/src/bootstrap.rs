@@ -521,8 +521,8 @@ pub(crate) async fn bootstrap_session(
         Vec::new()
     };
 
-    if !args.no_tools && (!mcp_tools.is_empty() || args.codemode) {
-        agent_session.enable_mcp_and_codemode(mcp_tools, args.codemode);
+    if !args.no_tools && !mcp_tools.is_empty() {
+        agent_session.enable_mcp_tools(mcp_tools);
     }
 
     if skip_default_tools && include_subagent {
@@ -1387,7 +1387,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn bootstrap_with_mcp_or_codemode_does_not_build_subagent_before_finish_when_deferred() {
+    async fn bootstrap_with_mcp_does_not_build_subagent_before_finish_when_deferred() {
         let _lock = ENV_LOCK.lock().await;
         let script = serde_json::json!([
             {
@@ -1401,14 +1401,14 @@ pub(crate) mod tests {
                 }]
             },
             { "text": "SUBAGENT_CHILD_OK" },
-            { "text": "BOOTSTRAP_CODEMODE_SUBAGENT_OK" }
+            { "text": "BOOTSTRAP_SUBAGENT_OK" }
         ])
         .to_string();
-        let env = TempEnv::new("deferred_subagent_codemode", Some(&script));
+        let env = TempEnv::new("deferred_subagent_mcp", Some(&script));
         let registry = ModelRegistry::builtin_only();
 
-        // 1. Direct deferred AgentSession + enable_mcp_and_codemode must keep subagent absent
-        // until finish_bootstrap_system_prompt(), then attach it before todo and update codemode.
+        // 1. Direct deferred AgentSession + enable_mcp_tools must keep subagent absent
+        // until finish_bootstrap_system_prompt(), then attach it before todo.
         let mut session = AgentSession::new_with_options(
             env.cwd.clone(),
             mehh_ai::faux::faux_model(),
@@ -1429,15 +1429,10 @@ pub(crate) mod tests {
             !session.tools().iter().any(|t| t.name() == "subagent"),
             "subagent must be deferred before finish_bootstrap_system_prompt"
         );
-        session.enable_mcp_and_codemode(Vec::new(), true);
+        session.enable_mcp_tools(Vec::new());
         assert!(
             !session.tools().iter().any(|t| t.name() == "subagent"),
-            "enable_mcp_and_codemode must not attach subagent while deferred"
-        );
-        let cm_before = session.codemode_tool().expect("codemode tool present");
-        assert!(
-            !cm_before.tools().iter().any(|t| t.name() == "subagent"),
-            "codemode backing tools must not include subagent before finish_bootstrap_system_prompt"
+            "enable_mcp_tools must not attach subagent while deferred"
         );
 
         session.finish_bootstrap_system_prompt();
@@ -1452,19 +1447,12 @@ pub(crate) mod tests {
             .position(|t| t.name() == "todo")
             .expect("todo present");
         assert_eq!(sub_pos + 1, todo_pos);
-        let cm_after = session.codemode_tool().expect("codemode tool still present");
-        assert!(
-            cm_after.tools().iter().any(|t| t.name() == "subagent"),
-            "codemode backing tools must include subagent after finish_bootstrap_system_prompt"
-        );
 
-        // 2. Full bootstrap_session with --codemode produces subagent before todo, includes
-        // subagent in codemode backing tools, and executes subagent cleanly.
+        // 2. Full bootstrap_session produces subagent before todo and executes cleanly.
         let args = CliArgs::try_parse_from([
             "mehh",
             "--provider",
             "faux",
-            "--codemode",
             "--no-mcp",
             "--no-session",
         ])
@@ -1485,7 +1473,7 @@ pub(crate) mod tests {
             .tools()
             .iter()
             .position(|t| t.name() == "subagent")
-            .expect("bootstrap_session with --codemode must attach subagent");
+            .expect("bootstrap_session must attach subagent");
         let boot_todo_pos = boot
             .session
             .tools()
@@ -1493,14 +1481,6 @@ pub(crate) mod tests {
             .position(|t| t.name() == "todo")
             .expect("bootstrap_session must include todo");
         assert_eq!(boot_sub_pos + 1, boot_todo_pos);
-        let boot_cm = boot
-            .session
-            .codemode_tool()
-            .expect("bootstrap_session --codemode must create CodemodeTool");
-        assert!(
-            boot_cm.tools().iter().any(|t| t.name() == "subagent"),
-            "bootstrap_session --codemode backing tools must include subagent"
-        );
 
         let reply = boot.session.prompt("run subagent", None).await.unwrap();
         let serialized = serde_json::to_string(&reply).unwrap();
@@ -1510,18 +1490,17 @@ pub(crate) mod tests {
         );
         assert!(
             serialized.contains("SUBAGENT_CHILD_OK")
-                && serialized.contains("BOOTSTRAP_CODEMODE_SUBAGENT_OK"),
+                && serialized.contains("BOOTSTRAP_SUBAGENT_OK"),
             "bootstrapped session must complete subagent call: {serialized}"
         );
 
-        // 3. Explicit --tools read,subagent --codemode also keeps subagent in tools and codemode.
+        // 3. Explicit --tools read,subagent also keeps subagent in tools.
         let filtered_args = CliArgs::try_parse_from([
             "mehh",
             "--provider",
             "faux",
             "--tools",
             "read,subagent",
-            "--codemode",
             "--no-mcp",
             "--no-session",
         ])
@@ -1538,13 +1517,6 @@ pub(crate) mod tests {
         .unwrap();
         assert!(boot_filtered
             .session
-            .tools()
-            .iter()
-            .any(|t| t.name() == "subagent"));
-        assert!(boot_filtered
-            .session
-            .codemode_tool()
-            .expect("codemode must be enabled")
             .tools()
             .iter()
             .any(|t| t.name() == "subagent"));

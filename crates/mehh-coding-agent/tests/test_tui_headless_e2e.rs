@@ -290,7 +290,7 @@ async fn tui_slash_commands_update_state_and_render_cleanly() {
     let mut renderer = TuiRenderer::new();
     let mut term = MockTerminal::new(100, 32);
 
-    let help_out = handle_slash_command("/help", &mut session, &mut state, None, false).await;
+    let help_out = handle_slash_command("/help", &mut session, &mut state, None).await;
     assert!(matches!(help_out, SlashCommandOutcome::Handled));
     let help_frame = render_to_mock(&state, &editor, &session, &mut renderer, &mut term);
     assert!(
@@ -298,7 +298,7 @@ async fn tui_slash_commands_update_state_and_render_cleanly() {
         "expected /help output in frame:\n{help_frame}"
     );
 
-    let tools_out = handle_slash_command("/tools", &mut session, &mut state, None, false).await;
+    let tools_out = handle_slash_command("/tools", &mut session, &mut state, None).await;
     assert!(matches!(tools_out, SlashCommandOutcome::Handled));
     let tools_frame = render_to_mock(&state, &editor, &session, &mut renderer, &mut term);
     assert!(
@@ -307,7 +307,7 @@ async fn tui_slash_commands_update_state_and_render_cleanly() {
     );
 
     let settings_out =
-        handle_slash_command("/settings", &mut session, &mut state, None, false).await;
+        handle_slash_command("/settings", &mut session, &mut state, None).await;
     assert!(matches!(settings_out, SlashCommandOutcome::Handled));
     assert_eq!(
         state.selector.as_ref().map(|s| s.kind),
@@ -320,7 +320,7 @@ async fn tui_slash_commands_update_state_and_render_cleanly() {
     );
     state.close_modal();
 
-    let mode_out = handle_slash_command("/mode", &mut session, &mut state, None, false).await;
+    let mode_out = handle_slash_command("/mode", &mut session, &mut state, None).await;
     assert!(matches!(mode_out, SlashCommandOutcome::Handled));
     assert_eq!(
         state.selector.as_ref().map(|s| s.kind),
@@ -334,7 +334,7 @@ async fn tui_slash_commands_update_state_and_render_cleanly() {
     state.close_modal();
 
     // With isolated empty HOME and cleared provider env vars, /model must not leak host credentials.
-    let model_out = handle_slash_command("/model", &mut session, &mut state, None, false).await;
+    let model_out = handle_slash_command("/model", &mut session, &mut state, None).await;
     assert!(matches!(model_out, SlashCommandOutcome::Handled));
     assert!(
         state.selector.is_some(),
@@ -357,7 +357,7 @@ async fn tui_slash_commands_update_state_and_render_cleanly() {
     state.close_modal();
 
     let clear_outcome =
-        handle_slash_command("/clear", &mut session, &mut state, None, false).await;
+        handle_slash_command("/clear", &mut session, &mut state, None).await;
     assert!(matches!(clear_outcome, SlashCommandOutcome::Handled));
     assert!(state.items.is_empty(), "/clear must empty transcript items");
     let cleared = render_to_mock(&state, &editor, &session, &mut renderer, &mut term);
@@ -582,7 +582,7 @@ async fn cache_opt_on_session_switched_clears_dynamic_tools() {
     let tools_25: Vec<Arc<dyn mehh_agent::AgentTool>> = (0..25)
         .map(|i| Arc::new(DummyDeferredMcpTool(format!("mcp__srv__tool_{i}"))) as Arc<dyn mehh_agent::AgentTool>)
         .collect();
-    session.enable_mcp_and_codemode(tools_25, false);
+    session.enable_mcp_tools(tools_25);
 
     let catalog = session.deferred_catalog().expect("deferred catalog active");
     let (activated, missing) = catalog.activate_by_names(&["mcp__srv__tool_0".to_string()]);

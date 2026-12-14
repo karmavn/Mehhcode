@@ -26,7 +26,7 @@ async fn test_mode_slash_command_switches_mode() {
     let mut state =
         mehh_coding_agent::interactive::InteractiveState::new(vec![], &session.settings);
 
-    let outcome = handle_slash_command("/mode chat", &mut session, &mut state, None, false).await;
+    let outcome = handle_slash_command("/mode chat", &mut session, &mut state, None).await;
 
     assert_eq!(outcome, SlashCommandOutcome::Handled);
     assert_eq!(
@@ -108,12 +108,12 @@ async fn test_non_builtin_skill_and_template_slash_commands_return_not_a_command
     let mut state = InteractiveState::new(vec![], &session.settings);
 
     assert_eq!(
-        handle_slash_command("/skill:deploy env=prod", &mut session, &mut state, None, false)
+        handle_slash_command("/skill:deploy env=prod", &mut session, &mut state, None)
             .await,
         SlashCommandOutcome::NotACommand
     );
     assert_eq!(
-        handle_slash_command("/review src/lib.rs", &mut session, &mut state, None, false).await,
+        handle_slash_command("/review src/lib.rs", &mut session, &mut state, None).await,
         SlashCommandOutcome::NotACommand
     );
 }

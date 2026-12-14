@@ -172,13 +172,6 @@ pub struct CliArgs {
     pub no_mcp: bool,
 
     #[arg(
-        long = "codemode",
-        help = "Expose bundled JS sandbox codemode execution tool",
-        help_heading = "Tools & MCP"
-    )]
-    pub codemode: bool,
-
-    #[arg(
         long = "list-models",
         help = "Print available catalog and custom models and exit",
         help_heading = "Model & Provider"

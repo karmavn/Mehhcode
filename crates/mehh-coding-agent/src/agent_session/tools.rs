@@ -2,9 +2,7 @@ use std::sync::Arc;
 
 use mehh_agent::AgentTool;
 
-use super::{
-    subagent_api_key, AgentSession, CODEMODE_DEFERRED_MCP_THRESHOLD, DEFERRED_MCP_TOOL_THRESHOLD,
-};
+use super::{subagent_api_key, AgentSession, DEFERRED_MCP_TOOL_THRESHOLD};
 use crate::subagent::SubagentTool;
 use crate::tool_search::{DeferredCallTool, DeferredToolCatalog, ToolSearchTool};
 
@@ -27,56 +25,22 @@ fn strip_mcp_tools(tools: &mut Vec<Arc<dyn AgentTool>>) {
             && t.name() != "read_mcp_resource"
             && t.name() != "tool_search"
             && t.name() != "call_deferred_tool"
-            && t.name() != "codemode"
     });
 }
 
 impl AgentSession {
-    /// Injects MCP tools (deferring large `mcp__*` toolsets behind `codemode` or `tool_search`)
-    /// and optionally wraps all tools in `CodemodeTool`, rebuilding the system prompt.
-    pub fn enable_mcp_and_codemode(
-        &mut self,
-        mcp_tools: Vec<Arc<dyn AgentTool>>,
-        enable_codemode: bool,
-    ) {
-        self.sync_mcp_tools(mcp_tools, enable_codemode);
+    /// Injects MCP tools (deferring large `mcp__*` toolsets behind `tool_search`)
+    /// and rebuilds the system prompt.
+    pub fn enable_mcp_tools(&mut self, mcp_tools: Vec<Arc<dyn AgentTool>>) {
+        self.sync_mcp_tools(mcp_tools);
     }
 
-    pub(super) fn codemode_backing_tools(&self) -> Vec<Arc<dyn AgentTool>> {
-        let mut backing =
-            Vec::with_capacity(self.tools.len() + self.codemode_deferred_tools.len());
-        for tool in &self.tools {
-            if !matches!(
-                tool.name(),
-                "codemode"
-                    | "tool_search"
-                    | "call_deferred_tool"
-                    | "context_prune"
-                    | "session_search"
-                    | "memory_skill"
-            ) {
-                backing.push(Arc::clone(tool));
-            }
-        }
-        backing.extend(self.codemode_deferred_tools.iter().cloned());
-        backing
-    }
-
-    fn apply_mcp_and_codemode(
-        &mut self,
-        mcp_tools: Vec<Arc<dyn AgentTool>>,
-        enable_codemode: bool,
-    ) {
+    fn apply_mcp_tools(&mut self, mcp_tools: Vec<Arc<dyn AgentTool>>) {
         let mcp_server_tool_count = mcp_tools
             .iter()
             .filter(|t| t.name().starts_with("mcp__"))
             .count();
-        let defer_threshold = if enable_codemode {
-            CODEMODE_DEFERRED_MCP_THRESHOLD
-        } else {
-            DEFERRED_MCP_TOOL_THRESHOLD
-        };
-        let defer_mcp = mcp_server_tool_count > defer_threshold;
+        let defer_mcp = mcp_server_tool_count > DEFERRED_MCP_TOOL_THRESHOLD;
 
         let (visible_mcp, deferred_mcp) = if defer_mcp {
             let mut eager = Vec::new();
@@ -98,168 +62,25 @@ impl AgentSession {
         }
         self.tools.extend(visible_mcp);
 
-        if enable_codemode {
+        if defer_mcp {
+            self.enable_deferred_mcp_tools(deferred_mcp);
+            self.refresh_subagent_tool_only();
+        } else {
             if self.deferred_catalog.is_some() {
                 self.clear_deferred_mcp_tools();
             }
-            self.codemode_deferred_tools = deferred_mcp;
-            self.tools.retain(|t| t.name() != "codemode");
-            self.refresh_subagent_tool_only();
-            let backing = self.codemode_backing_tools();
-            if let Some(ref codemode) = self.codemode_tool {
-                codemode.replace_tools(backing);
-                self.tools.push(codemode.clone());
-            } else {
-                let codemode_tool = self.create_codemode_tool(backing);
-                self.codemode_tool = Some(codemode_tool.clone());
-                self.tools.push(codemode_tool);
-            }
             self.rebuild_system_prompt_if_ready();
-        } else {
-            self.codemode_tool = None;
-            self.codemode_deferred_tools.clear();
-            self.tools.retain(|t| t.name() != "codemode");
-            if defer_mcp {
-                self.enable_deferred_mcp_tools(deferred_mcp);
-                self.refresh_subagent_tool_only();
-            } else {
-                if self.deferred_catalog.is_some() {
-                    self.clear_deferred_mcp_tools();
-                }
-                self.rebuild_system_prompt_if_ready();
-                self.refresh_subagent_tool_only();
-            }
+            self.refresh_subagent_tool_only();
         }
     }
 
-    pub(super) fn create_codemode_tool(
-        &self,
-        tools: Vec<Arc<dyn AgentTool>>,
-    ) -> Arc<mehh_codemode::CodemodeTool> {
-        let inspection_mgr = self.inspection_manager.clone();
-        let approval_slot = self.approval_handler_slot.clone();
-        let session_cwd = self.cwd.clone();
-        let active_cancel_slot = self.active_cancel.clone();
-        let audit_log = self.audit_log.clone();
-        let sandbox_config = self.sandbox_config.clone();
-
-        let mut codemode = mehh_codemode::CodemodeTool::new(tools);
-        // Read the live tool list on every call: `replace_tools` must be able to
-        // refresh `is_read_only` without rebuilding the interceptor.
-        let live_tools = codemode.tools_handle();
-        let intercept_audit = audit_log.clone();
-        let intercept_sb = sandbox_config.clone();
-        let interceptor: mehh_codemode::ToolCallInterceptor =
-            Arc::new(move |call_id, name, args, call_cancel| {
-                let inspection_mgr = inspection_mgr.clone();
-                let approval_slot = approval_slot.clone();
-                let session_cwd = session_cwd.clone();
-                let active_cancel_slot = active_cancel_slot.clone();
-                let live_tools = live_tools.clone();
-                let intercept_audit = intercept_audit.clone();
-                let intercept_sb = intercept_sb.clone();
-                let call_id_str = call_id.to_string();
-                let name_str = name.to_string();
-                let args_map = args.clone();
-                Box::pin(async move {
-                    let is_read_only = live_tools.is_safe_for_auto_approve(&name_str, &args_map);
-                    // Approval may be installed after the tool was created (TUI
-                    // calls set_approval_handler on session startup).
-                    let approval_h = mehh_ai::read_recover(&approval_slot).clone();
-                    // Link both `call_cancel` (codemode timeout / direct execute cancel)
-                    // and `active_cancel_slot` (session.abort()) without leaking tasks.
-                    let (effective_cancel, _bridge_guard) =
-                        match mehh_ai::lock_recover(&active_cancel_slot).clone() {
-                            Some(active) if active.is_cancelled() => (active, None),
-                            Some(_) if call_cancel.is_cancelled() => (call_cancel, None),
-                            Some(active) => {
-                                let combined = call_cancel.child_token();
-                                let bridge_tok = combined.clone();
-                                tokio::spawn(async move {
-                                    tokio::select! {
-                                        _ = active.cancelled() => bridge_tok.cancel(),
-                                        _ = bridge_tok.cancelled() => {}
-                                    }
-                                });
-                                let guard = combined.clone().drop_guard();
-                                (combined, Some(guard))
-                            }
-                            None => (call_cancel, None),
-                        };
-                    let inspect_ctx = crate::tool_inspection::ToolInspectionContext {
-                        tool_call_id: call_id_str,
-                        tool_name: name_str,
-                        args: args_map,
-                        is_read_only,
-                        cwd: session_cwd,
-                        origin: Some("codemode".to_string()),
-                    };
-                    let res = inspection_mgr
-                        .inspect_and_authorize_cancellable(
-                            &inspect_ctx,
-                            approval_h.as_deref(),
-                            &effective_cancel,
-                        )
-                        .await;
-                    if res.block {
-                        crate::audit::record_blocked_tool_call(
-                            Some(&intercept_audit),
-                            Some(&intercept_sb),
-                            &inspect_ctx.tool_call_id,
-                            &inspect_ctx.tool_name,
-                            &inspect_ctx.args,
-                            "",
-                        );
-                        Err(res.reason.unwrap_or_else(|| {
-                            "Tool call blocked by inspection policy".to_string()
-                        }))
-                    } else {
-                        // Hand the approved target(s) back so the codemode executor can
-                        // bind them into the nested call before the tool writes.
-                        Ok(mehh_codemode::ApprovedTargets {
-                            single: res.approved_path,
-                            multi: res.approved_paths,
-                        })
-                    }
-                })
-            });
-
-        let post_processor: mehh_codemode::ToolResultPostProcessor =
-            Arc::new(move |call_id, tool_name, args, outcome| {
-                crate::audit::redact_and_audit_tool_outcome(
-                    call_id,
-                    tool_name,
-                    args,
-                    outcome,
-                    Some(&sandbox_config),
-                    Some(&audit_log),
-                    "",
-                    None,
-                )
-            });
-
-        codemode.set_interceptor(Some(interceptor));
-        codemode.set_post_processor(Some(post_processor));
-        Arc::new(codemode)
-    }
-
-    /// Synchronizes updated MCP tools into the session, updating deferred catalog and codemode bindings in-place.
-    pub fn sync_mcp_tools(&mut self, mcp_tools: Vec<Arc<dyn AgentTool>>, enable_codemode: bool) {
+    /// Synchronizes updated MCP tools into the session, updating the deferred catalog in-place.
+    pub fn sync_mcp_tools(&mut self, mcp_tools: Vec<Arc<dyn AgentTool>>) {
         strip_mcp_tools(&mut self.tools);
         if let Some(ref mut custom) = self.subagent_child_tools {
             strip_mcp_tools(custom);
         }
-        self.apply_mcp_and_codemode(mcp_tools, enable_codemode);
-    }
-
-    /// Returns the number of deferred MCP tools held inside `CodemodeTool`.
-    pub fn codemode_deferred_tool_count(&self) -> usize {
-        self.codemode_deferred_tools.len()
-    }
-
-    /// Returns the active CodemodeTool handle, if enabled.
-    pub fn codemode_tool(&self) -> Option<Arc<mehh_codemode::CodemodeTool>> {
-        self.codemode_tool.clone()
+        self.apply_mcp_tools(mcp_tools);
     }
 
     /// Returns the deferred tool catalog handle, if active.
@@ -311,7 +132,6 @@ impl AgentSession {
                 !matches!(
                     t.name(),
                     "subagent"
-                        | "codemode"
                         | "tool_search"
                         | "call_deferred_tool"
                         | "context_prune"
@@ -400,9 +220,6 @@ impl AgentSession {
         } else {
             self.tools.push(updated);
         }
-        if let Some(ref codemode) = self.codemode_tool {
-            codemode.replace_tools(self.codemode_backing_tools());
-        }
         self.rebuild_system_prompt_if_ready();
     }
 
@@ -427,9 +244,6 @@ impl AgentSession {
 
     pub(super) fn refresh_subagent_tool(&mut self) {
         self.refresh_subagent_tool_only();
-        if let Some(ref codemode) = self.codemode_tool {
-            codemode.replace_tools(self.codemode_backing_tools());
-        }
     }
 
     pub fn set_cache_retention(&mut self, retention: Option<mehh_ai::CacheRetention>) {

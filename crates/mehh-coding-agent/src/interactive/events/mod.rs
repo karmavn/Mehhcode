@@ -303,10 +303,9 @@ pub(super) fn apply_mcp_refresh_report(
     tools: Vec<Arc<dyn AgentTool>>,
     session: &mut AgentSession,
     state: &mut InteractiveState,
-    codemode_enabled: bool,
 ) {
     if report.changed {
-        sync_mcp_tools(session, tools, codemode_enabled);
+        sync_mcp_tools(session, tools);
         state.push_item(TranscriptItem::System(
             "MCP tools updated via tools/list_changed.".to_string(),
         ));
@@ -556,7 +555,6 @@ pub(in crate::interactive) async fn apply_startup_mcp_signal(
     mcp_slot: &mut Option<McpManager>,
     session: &mut AgentSession,
     state: &mut InteractiveState,
-    codemode_enabled: bool,
     agent_tx: &tokio::sync::mpsc::UnboundedSender<AgentSignal>,
     turn_running: &mut bool,
 ) {
@@ -573,7 +571,7 @@ pub(in crate::interactive) async fn apply_startup_mcp_signal(
     match result {
         Ok(mgr) => {
             state.mcp_summaries = mgr.summaries().to_vec();
-            sync_mcp_tools(session, mgr.tools().to_vec(), codemode_enabled);
+            sync_mcp_tools(session, mgr.tools().to_vec());
             for summary in mgr.summaries() {
                 if let Some(ref err) = summary.error {
                     state.push_item(TranscriptItem::System(format!(
@@ -629,7 +627,6 @@ impl McpManagerSlot<'_> {
         completion: (u64, Result<McpManager, String>),
         session: &mut AgentSession,
         state: &mut InteractiveState,
-        codemode_enabled: bool,
         agent_tx: &tokio::sync::mpsc::UnboundedSender<AgentSignal>,
         turn_running: &mut bool,
     ) {
@@ -641,7 +638,6 @@ impl McpManagerSlot<'_> {
                     slot,
                     session,
                     state,
-                    codemode_enabled,
                     agent_tx,
                     turn_running,
                 )
@@ -664,7 +660,6 @@ impl McpManagerSlot<'_> {
         &mut self,
         session: &mut AgentSession,
         state: &mut InteractiveState,
-        codemode_enabled: bool,
         agent_tx: &tokio::sync::mpsc::UnboundedSender<AgentSignal>,
         turn_running: &mut bool,
     ) {
@@ -673,7 +668,6 @@ impl McpManagerSlot<'_> {
                 completion,
                 session,
                 state,
-                codemode_enabled,
                 agent_tx,
                 turn_running,
             )
@@ -689,7 +683,6 @@ async fn drain_signals_before_input(
     state: &mut InteractiveState,
     agent_tx: &tokio::sync::mpsc::UnboundedSender<AgentSignal>,
     mcp_manager: &mut McpManagerSlot<'_>,
-    codemode_enabled: bool,
     background_tasks: &mut TaskAbortGuard,
     turn_running: &mut bool,
     background_busy: &mut bool,
@@ -700,7 +693,6 @@ async fn drain_signals_before_input(
         state,
         agent_tx,
         mcp_manager.as_deref_mut(),
-        codemode_enabled,
     )
     .await;
     for handle in state.pending_bg_handles.drain(..) {
@@ -710,14 +702,13 @@ async fn drain_signals_before_input(
         state,
         mcp_manager.as_deref_mut(),
         session,
-        codemode_enabled,
         agent_tx,
         background_tasks,
     )
     .await;
     apply_running_transition(running_opt, turn_running, background_busy);
     mcp_manager
-        .drain_pending_startup(session, state, codemode_enabled, agent_tx, turn_running)
+        .drain_pending_startup(session, state, agent_tx, turn_running)
         .await;
     (drained_any, reconnected)
 }
@@ -784,14 +775,12 @@ pub async fn run_interactive_mode(
     session: &mut AgentSession,
     mcp_summaries: &[McpConnectionSummary],
     mcp_manager: Option<&mut McpManager>,
-    codemode_enabled: bool,
 ) -> anyhow::Result<()> {
     run_interactive_mode_inner(
         session,
         mcp_summaries,
         McpManagerSlot::Borrowed(mcp_manager),
         false,
-        codemode_enabled,
         None,
     )
     .await
@@ -803,7 +792,6 @@ pub async fn run_interactive_mode_with_registry(
     mcp_summaries: &[McpConnectionSummary],
     mcp_manager: &mut Option<McpManager>,
     connect_mcp_on_startup: bool,
-    codemode_enabled: bool,
     startup_registry: Option<crate::models_config::ModelRegistry>,
 ) -> anyhow::Result<()> {
     run_interactive_mode_inner(
@@ -811,7 +799,6 @@ pub async fn run_interactive_mode_with_registry(
         mcp_summaries,
         McpManagerSlot::Owned(mcp_manager),
         connect_mcp_on_startup,
-        codemode_enabled,
         startup_registry,
     )
     .await
@@ -822,7 +809,6 @@ async fn run_interactive_mode_inner(
     mcp_summaries: &[McpConnectionSummary],
     mut mcp_manager: McpManagerSlot<'_>,
     connect_mcp_on_startup: bool,
-    codemode_enabled: bool,
     startup_registry: Option<crate::models_config::ModelRegistry>,
 ) -> anyhow::Result<()> {
     let _panic_hook = ScopedPanicHook::install();
@@ -1119,7 +1105,6 @@ async fn run_interactive_mode_inner(
                             &mut state,
                             &agent_tx,
                             &mut mcp_manager,
-                            codemode_enabled,
                             &mut background_tasks,
                             &mut turn_running,
                             &mut background_busy,
@@ -1159,7 +1144,6 @@ async fn run_interactive_mode_inner(
                             &keybindings,
                             &agent_tx,
                             mcp_manager.as_deref_mut(),
-                            codemode_enabled,
                         )
                         .await;
                         keybindings = state.keybindings.clone();
@@ -1171,7 +1155,6 @@ async fn run_interactive_mode_inner(
                             &mut state,
                             mcp_manager.as_deref_mut(),
                             session,
-                            codemode_enabled,
                             &agent_tx,
                             &mut background_tasks,
                         )
@@ -1201,7 +1184,6 @@ async fn run_interactive_mode_inner(
                                             &keybindings,
                                             &agent_tx,
                                             mcp_manager.as_deref_mut(),
-                                            codemode_enabled,
                                         )
                                         .await;
                                         dirty |= d2;
@@ -1235,7 +1217,6 @@ async fn run_interactive_mode_inner(
                             &mut state,
                             &agent_tx,
                             &mut mcp_manager,
-                            codemode_enabled,
                             &mut background_tasks,
                             &mut turn_running,
                             &mut background_busy,
@@ -1293,7 +1274,6 @@ async fn run_interactive_mode_inner(
                             &mut state,
                             &agent_tx,
                             &mut mcp_manager,
-                            codemode_enabled,
                             &mut background_tasks,
                             &mut turn_running,
                             &mut background_busy,
@@ -1370,7 +1350,6 @@ async fn run_interactive_mode_inner(
                                     &mut state,
                                     &agent_tx,
                                     mcp_manager.as_deref_mut(),
-                                    codemode_enabled,
                                 )
                                 .await
                                 {
@@ -1381,7 +1360,6 @@ async fn run_interactive_mode_inner(
                                     &mut state,
                                     mcp_manager.as_deref_mut(),
                                     session,
-                                    codemode_enabled,
                                     &agent_tx,
                                     &mut background_tasks,
                                 )
@@ -1705,7 +1683,6 @@ async fn run_interactive_mode_inner(
                                         session,
                                         &mut state,
                                         mcp_manager.as_deref_mut(),
-                                        codemode_enabled,
                                     )
                                     .await
                                     {
@@ -1733,7 +1710,6 @@ async fn run_interactive_mode_inner(
                                                 &mut state,
                                                 mcp_manager.as_deref_mut(),
                                                 session,
-                                                codemode_enabled,
                                                 &agent_tx,
                                                 &mut background_tasks,
                                             )
@@ -1793,7 +1769,6 @@ async fn run_interactive_mode_inner(
                                                     &mut state,
                                                     mcp_manager.as_deref_mut(),
                                                     session,
-                                                    codemode_enabled,
                                                     &agent_tx,
                                                     &mut background_tasks,
                                                 )
@@ -2125,7 +2100,6 @@ async fn run_interactive_mode_inner(
                             mcp_manager.as_deref_mut(),
                             session,
                             &mut state,
-                            codemode_enabled,
                         )
                         .await;
                         should_render = true;
@@ -2143,7 +2117,6 @@ async fn run_interactive_mode_inner(
                             mcp_manager.as_deref_mut(),
                             session,
                             &mut state,
-                            codemode_enabled,
                         )
                         .await;
                         should_render = true;
@@ -2158,7 +2131,6 @@ async fn run_interactive_mode_inner(
                             mcp_manager.as_deref_mut(),
                             session,
                             &mut state,
-                            codemode_enabled,
                         )
                         .await;
                         should_render = true;
@@ -2168,7 +2140,6 @@ async fn run_interactive_mode_inner(
                             (generation, *result),
                             session,
                             &mut state,
-                            codemode_enabled,
                             &agent_tx,
                             &mut turn_running,
                         )
@@ -2197,7 +2168,6 @@ async fn run_interactive_mode_inner(
                                 mcp_manager.as_deref_mut(),
                                 session,
                                 &mut state,
-                                codemode_enabled,
                             );
                         }
                         let render_immediately = matches!(
@@ -2229,7 +2199,6 @@ async fn run_interactive_mode_inner(
                         &mut state,
                         mcp_manager.as_deref_mut(),
                         session,
-                        codemode_enabled,
                         &agent_tx,
                         &mut background_tasks,
                     )
@@ -2298,7 +2267,6 @@ async fn drain_pending_mcp_reconnect(
     state: &mut InteractiveState,
     mcp_manager: Option<&mut McpManager>,
     session: &mut AgentSession,
-    codemode_enabled: bool,
     agent_tx: &tokio::sync::mpsc::UnboundedSender<AgentSignal>,
     background_tasks: &mut TaskAbortGuard,
 ) -> bool {
@@ -2316,7 +2284,6 @@ async fn drain_pending_mcp_reconnect(
             kind,
             mcp_manager,
             session,
-            codemode_enabled,
             state,
             agent_tx,
         )

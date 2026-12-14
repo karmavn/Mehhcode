@@ -7,7 +7,6 @@ members = [
     "crates/mehh-coding-agent",
     "crates/mehh-tui",
     "crates/mehh-mcp",
-    "crates/mehh-codemode",
     "crates/mehh-execpolicy",
     "crates/mehh-sandbox",
     "crates/mehh-cli",
@@ -46,7 +45,6 @@ mehh-tools = { path = "crates/mehh-tools", version = "0.1.0" }
 mehh-coding-agent = { path = "crates/mehh-coding-agent", version = "0.1.0" }
 mehh-tui = { path = "crates/mehh-tui", version = "0.1.0" }
 mehh-mcp = { path = "crates/mehh-mcp", version = "0.1.0" }
-mehh-codemode = { path = "crates/mehh-codemode", version = "0.1.0" }
 mehh-execpolicy = { path = "crates/mehh-execpolicy", version = "0.1.0" }
 mehh-sandbox = { path = "crates/mehh-sandbox", version = "0.1.0" }
 

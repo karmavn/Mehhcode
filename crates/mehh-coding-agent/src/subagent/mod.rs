@@ -433,7 +433,7 @@ impl SubagentTool {
 
     /// Filters available tools for the specified execution mode.
     /// Coding excludes recursive and deferred-discovery tools
-    /// (`subagent`, `codemode`, `todo`, `tool_search`, `call_deferred_tool`).
+    /// (`subagent`, `todo`, `tool_search`, `call_deferred_tool`).
     /// Research/review admit any tool annotated read-only (including read-only
     /// MCP tools), fail closed on unannotated tools, and always exclude
     /// recursive/stateful/deferred-discovery tools regardless of their annotation.
@@ -449,7 +449,6 @@ impl SubagentTool {
                     !matches!(
                         t.name(),
                         "subagent"
-                            | "codemode"
                             | "todo"
                             | "tool_search"
                             | "call_deferred_tool"
@@ -468,7 +467,6 @@ impl SubagentTool {
                     !matches!(
                         t.name(),
                         "subagent"
-                            | "codemode"
                             | "todo"
                             | "tool_search"
                             | "call_deferred_tool"

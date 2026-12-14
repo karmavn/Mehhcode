@@ -1061,7 +1061,6 @@ pub(in crate::interactive) async fn spawn_pending_mcp_reconnect(
     kind: super::super::state::PendingMcpReconnect,
     mcp_manager: Option<&mut McpManager>,
     session: &mut AgentSession,
-    codemode_enabled: bool,
     state: &mut InteractiveState,
     agent_tx: &tokio::sync::mpsc::UnboundedSender<AgentSignal>,
 ) -> Option<tokio::task::AbortHandle> {
@@ -1143,7 +1142,7 @@ pub(in crate::interactive) async fn spawn_pending_mcp_reconnect(
     // Fail-closed eviction closes old transports and hides their tools before spawning reconnect.
     mgr.evict_clients_for_reconnect(&target_names).await;
     state.mcp_summaries = mgr.summaries().to_vec();
-    sync_mcp_tools(session, mgr.tools().to_vec(), codemode_enabled);
+    sync_mcp_tools(session, mgr.tools().to_vec());
 
     if let Some(text) = notice {
         state.push_item(TranscriptItem::System(text.to_string()));
@@ -1178,7 +1177,6 @@ async fn finish_mcp_reconnect_with_policy(
     mcp_manager: Option<&mut McpManager>,
     session: &mut AgentSession,
     state: &mut InteractiveState,
-    codemode_enabled: bool,
     drop_on_failure: bool,
 ) {
     let Some(mgr) = mcp_manager else {
@@ -1194,7 +1192,7 @@ async fn finish_mcp_reconnect_with_policy(
         .collect();
     state.mcp_summaries = mgr.summaries().to_vec();
     let tools = mgr.tools().to_vec();
-    sync_mcp_tools(session, tools, codemode_enabled);
+    sync_mcp_tools(session, tools);
     let mut msg = format!("Reconnected {count} MCP server(s)");
     if !errors.is_empty() {
         msg.push_str(&format!(" — errors: {}", errors.join(", ")));
@@ -1208,7 +1206,6 @@ pub(in crate::interactive) async fn finish_mcp_reconnect_signal(
     mcp_manager: Option<&mut McpManager>,
     session: &mut AgentSession,
     state: &mut InteractiveState,
-    codemode_enabled: bool,
 ) {
     if generation != state.mcp_reconnect_generation {
         for (_, outcome) in outcomes {
@@ -1228,7 +1225,6 @@ pub(in crate::interactive) async fn finish_mcp_reconnect_signal(
         mcp_manager,
         session,
         state,
-        codemode_enabled,
         false,
     )
     .await;
@@ -1254,7 +1250,6 @@ pub(in crate::interactive) async fn finish_mcp_sandbox_reconnect_signal(
     mcp_manager: Option<&mut McpManager>,
     session: &mut AgentSession,
     state: &mut InteractiveState,
-    codemode_enabled: bool,
 ) {
     if generation != state.mcp_reconnect_generation {
         for (_, outcome) in outcomes {
@@ -1274,7 +1269,6 @@ pub(in crate::interactive) async fn finish_mcp_sandbox_reconnect_signal(
         mcp_manager,
         session,
         state,
-        codemode_enabled,
         true,
     )
     .await;
@@ -1286,7 +1280,6 @@ pub(in crate::interactive) async fn finish_mcp_sandbox_reconnect_panicked_signal
     mcp_manager: Option<&mut McpManager>,
     session: &mut AgentSession,
     state: &mut InteractiveState,
-    codemode_enabled: bool,
 ) {
     if generation != state.mcp_reconnect_generation {
         return;
@@ -1309,7 +1302,6 @@ pub(in crate::interactive) async fn finish_mcp_sandbox_reconnect_panicked_signal
         mcp_manager,
         session,
         state,
-        codemode_enabled,
         true,
     )
     .await;

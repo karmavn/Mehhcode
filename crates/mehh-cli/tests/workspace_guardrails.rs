@@ -283,7 +283,6 @@ fn allowed_crate_layers() -> BTreeMap<&'static str, BTreeSet<&'static str>> {
     // Layer 1: core agent loop
     map.insert("mehh-agent", BTreeSet::from(["mehh-ai"]));
     // Layer 2: capabilities (no cross-dependencies, no mehh-tui or mehh-coding-agent)
-    map.insert("mehh-codemode", BTreeSet::from(["mehh-agent", "mehh-ai"]));
     map.insert(
         "mehh-mcp",
         BTreeSet::from(["mehh-agent", "mehh-ai", "mehh-sandbox"]),
@@ -298,7 +297,6 @@ fn allowed_crate_layers() -> BTreeMap<&'static str, BTreeSet<&'static str>> {
         BTreeSet::from([
             "mehh-agent",
             "mehh-ai",
-            "mehh-codemode",
             "mehh-execpolicy",
             "mehh-mcp",
             "mehh-sandbox",

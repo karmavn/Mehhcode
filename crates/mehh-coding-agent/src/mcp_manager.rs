@@ -1969,14 +1969,13 @@ mod tests {
             settings,
         );
 
-        session.enable_mcp_and_codemode(mgr.tools().to_vec(), true);
+        session.enable_mcp_tools(mgr.tools().to_vec());
         assert!(!mgr.take_tools_dirty());
-        let codemode = session.codemode_tool().expect("codemode should be enabled");
-        assert!(codemode
+        assert!(session
             .tools()
             .iter()
             .any(|t| t.name() == "mcp__mock__initial_tool"));
-        assert!(!codemode
+        assert!(!session
             .tools()
             .iter()
             .any(|t| t.name() == "mcp__mock__new_tool"));
@@ -1999,15 +1998,12 @@ mod tests {
         let refreshed = mgr.refresh_server_tools().await.unwrap();
         assert!(refreshed);
 
-        session.sync_mcp_tools(mgr.tools().to_vec(), true);
-        let updated_codemode = session
-            .codemode_tool()
-            .expect("codemode should still be present");
-        assert!(updated_codemode
+        session.sync_mcp_tools(mgr.tools().to_vec());
+        assert!(session
             .tools()
             .iter()
             .any(|t| t.name() == "mcp__mock__initial_tool"));
-        assert!(updated_codemode
+        assert!(session
             .tools()
             .iter()
             .any(|t| t.name() == "mcp__mock__new_tool"));

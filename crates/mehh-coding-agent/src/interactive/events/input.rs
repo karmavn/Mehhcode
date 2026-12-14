@@ -479,7 +479,6 @@ pub(in crate::interactive) async fn handle_non_approval_selector_key(
         state,
         agent_tx,
         None,
-        false,
     )
     .await
 }
@@ -491,7 +490,6 @@ pub(in crate::interactive) async fn handle_non_approval_selector_key_with_mcp(
     state: &mut InteractiveState,
     agent_tx: &tokio::sync::mpsc::UnboundedSender<AgentSignal>,
     mcp_manager: Option<&mut McpManager>,
-    codemode_enabled: bool,
 ) -> Option<tokio::task::AbortHandle> {
     if key_str != "escape" && keybindings.matches(key_str, TuiAction::Interrupt) {
         state.close_modal();
@@ -661,7 +659,6 @@ pub(in crate::interactive) async fn handle_non_approval_selector_key_with_mcp(
                             session,
                             state,
                             mcp_manager,
-                            codemode_enabled,
                         )
                         .await;
                     } else if item.id == "__action:current_session" {
@@ -846,7 +843,6 @@ pub(in crate::interactive) async fn handle_mouse_event_inner(
         keybindings,
         agent_tx,
         None,
-        false,
     )
     .await
 }
@@ -861,7 +857,6 @@ pub(in crate::interactive) async fn handle_mouse_event_with_mcp(
     keybindings: &Keybindings,
     agent_tx: &tokio::sync::mpsc::UnboundedSender<AgentSignal>,
     mcp_manager: Option<&mut McpManager>,
-    codemode_enabled: bool,
 ) -> (bool, Option<tokio::task::AbortHandle>) {
     match mouse.kind {
         MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
@@ -981,10 +976,10 @@ pub(in crate::interactive) async fn handle_mouse_event_with_mcp(
                     cycle_session_thinking(session, state);
                 }
                 ClickAction::OpenThinkingPicker => {
-                    let _ = handle_slash_command("/thinking", session, state, None, false).await;
+                    let _ = handle_slash_command("/thinking", session, state, None).await;
                 }
                 ClickAction::OpenModePicker => {
-                    let _ = handle_slash_command("/mode", session, state, None, false).await;
+                    let _ = handle_slash_command("/mode", session, state, None).await;
                 }
                 ClickAction::OpenSandboxStatus => {
                     state.push_item(TranscriptItem::System(
@@ -1005,7 +1000,6 @@ pub(in crate::interactive) async fn handle_mouse_event_with_mcp(
                             session,
                             state,
                             mcp_manager,
-                            codemode_enabled,
                         )
                         .await;
                     }
@@ -1016,11 +1010,11 @@ pub(in crate::interactive) async fn handle_mouse_event_with_mcp(
                             "Cannot change settings while a turn is running.".to_string(),
                         ));
                     } else {
-                        let _ = handle_slash_command("/settings", session, state, None, false).await;
+                        let _ = handle_slash_command("/settings", session, state, None).await;
                     }
                 }
                 ClickAction::OpenHelp => {
-                    let _ = handle_slash_command("/help", session, state, None, false).await;
+                    let _ = handle_slash_command("/help", session, state, None).await;
                 }
                 ClickAction::ScrollToBottom => {
                     state.scroll_offset = 0;
@@ -1054,7 +1048,6 @@ pub(in crate::interactive) async fn handle_mouse_event_with_mcp(
                         state,
                         agent_tx,
                         mcp_manager,
-                        codemode_enabled,
                     )
                     .await;
                 }
@@ -1175,7 +1168,7 @@ pub(in crate::interactive) async fn handle_mouse_event_with_mcp(
 
             match action {
                 Some(ClickAction::CycleThinking) if state.selector.is_none() => {
-                    let _ = handle_slash_command("/thinking", session, state, None, false).await;
+                    let _ = handle_slash_command("/thinking", session, state, None).await;
                     (true, None)
                 }
                 Some(ClickAction::SelectModalRow(idx)) => {
