@@ -585,8 +585,13 @@ pub struct InteractiveState {
     pub mcp_connecting: bool,
     /// Monotonic generation ID for startup MCP connection; stale completions after Esc/Ctrl+C are closed and dropped.
     pub(in crate::interactive) startup_mcp_generation: u64,
-    /// Prompt `(trimmed, submitted)` submitted before startup MCP connections finished.
-    pub(in crate::interactive) pending_startup_prompt: Option<(String, String)>,
+    /// Sandbox snapshot captured when the background startup MCP connect task was spawned.
+    pub(in crate::interactive) startup_mcp_sandbox_snapshot:
+        Option<(mehh_sandbox::SandboxConfig, bool)>,
+    /// True when `/reload` ran while startup MCP connections were still in flight.
+    pub(in crate::interactive) startup_mcp_reload_requested: bool,
+    /// Prompt `(trimmed, submitted, expand_input)` submitted before startup MCP connections finished.
+    pub(in crate::interactive) pending_startup_prompt: Option<(String, String, bool)>,
     /// Completed startup MCP connection `(generation, result)` stashed while draining signals between events.
     pub(in crate::interactive) pending_startup_mcp:
         Option<(u64, Result<crate::mcp_manager::McpManager, String>)>,
@@ -720,6 +725,8 @@ impl InteractiveState {
             mcp_reconnect_fail_closed: false,
             mcp_connecting: false,
             startup_mcp_generation: 0,
+            startup_mcp_sandbox_snapshot: None,
+            startup_mcp_reload_requested: false,
             pending_startup_prompt: None,
             pending_startup_mcp: None,
             cached_custom_provider_ids: None,
@@ -964,6 +971,8 @@ impl InteractiveState {
         self.turn_start_idx = None;
         self.last_turn_error = None;
         self.pending_startup_prompt = None;
+        self.startup_mcp_sandbox_snapshot = None;
+        self.startup_mcp_reload_requested = false;
         self.approval_first_rendered_at = None;
         self.streaming_append_only = None;
         mehh_ai::lock_recover(&self.transcript_cache).clear();

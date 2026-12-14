@@ -1769,6 +1769,8 @@ Keybindings:
                                 }
                             }
                         }
+                    } else if state.mcp_connecting {
+                        state.startup_mcp_reload_requested = true;
                     }
                     state.push_item(TranscriptItem::System(reload_msg));
                 }

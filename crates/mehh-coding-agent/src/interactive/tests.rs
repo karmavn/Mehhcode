@@ -10897,7 +10897,8 @@ async fn startup_mcp_signal_attaches_tools_after_first_frame_and_before_first_tu
     session.set_api_key(Some("test-key".to_string()));
     let mut state = make_test_state();
     state.mcp_connecting = true;
-    state.pending_startup_prompt = Some(("hello mcp".to_string(), "hello mcp".to_string()));
+    state.pending_startup_prompt =
+        Some(("hello mcp".to_string(), "hello mcp".to_string(), true));
     assert!(!session.tools().iter().any(|t| t.name().contains("ping")));
 
     let mut mcp_slot: Option<McpManager> = None;
@@ -10938,7 +10939,8 @@ async fn stale_startup_mcp_signal_is_ignored_and_duplicate_submit_is_rejected_wh
     let mut state = make_test_state();
     state.mcp_connecting = true;
     state.startup_mcp_generation = 1;
-    state.pending_startup_prompt = Some(("first prompt".to_string(), "first prompt".to_string()));
+    state.pending_startup_prompt =
+        Some(("first prompt".to_string(), "first prompt".to_string(), true));
 
     // Duplicate prompt while startup MCP already has a queued prompt must be rejected.
     let outcome = super::events::handle_busy_submit_or_notice(
@@ -10953,7 +10955,7 @@ async fn stale_startup_mcp_signal_is_ignored_and_duplicate_submit_is_rejected_wh
     assert!(matches!(outcome, super::events::BusySubmitOutcome::Rejected));
     assert_eq!(
         state.pending_startup_prompt,
-        Some(("first prompt".to_string(), "first prompt".to_string()))
+        Some(("first prompt".to_string(), "first prompt".to_string(), true))
     );
 
     // Simulate Esc/Ctrl+C advancing generation, then a stale generation=1 signal arrives.
@@ -10982,7 +10984,8 @@ async fn stale_startup_mcp_signal_is_ignored_and_duplicate_submit_is_rejected_wh
     }
 
     // Switching sessions (/clear or /new) clears any queued startup prompt.
-    state.pending_startup_prompt = Some(("stale prompt".to_string(), "stale prompt".to_string()));
+    state.pending_startup_prompt =
+        Some(("stale prompt".to_string(), "stale prompt".to_string(), true));
     state.reset_transcript_metadata();
     assert!(state.pending_startup_prompt.is_none());
 }

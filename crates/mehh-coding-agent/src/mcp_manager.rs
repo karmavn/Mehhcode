@@ -370,6 +370,9 @@ fn effective_mcp_sandbox_config(
     if !trusted {
         cfg.policy = mehh_sandbox::SandboxPolicy::ReadOnly;
         cfg.network = mehh_sandbox::NetworkMode::Off;
+        if cfg.backend == mehh_sandbox::SandboxBackendPreference::None {
+            cfg.backend = mehh_sandbox::SandboxBackendPreference::Auto;
+        }
         cfg.allowed_domains.clear();
         cfg.extra_writable_roots.clear();
         return cfg;
@@ -378,6 +381,9 @@ fn effective_mcp_sandbox_config(
         cfg.policy = cfg.policy.stricter(srv_policy);
     }
     if let Some(ref srv_domains) = srv.allowed_domains {
+        if cfg.policy == mehh_sandbox::SandboxPolicy::DangerFullAccess {
+            cfg.policy = mehh_sandbox::SandboxPolicy::WorkspaceWrite;
+        }
         let normalized: Vec<String> = srv_domains
             .iter()
             .filter_map(|d| mehh_sandbox::normalize_domain_pattern(d).ok())
@@ -3299,6 +3305,43 @@ mod tests {
         assert!(
             closed_done.load(Ordering::SeqCst),
             "close_all must await pending background closes scheduled by evict_clients_for_reconnect"
+        );
+    }
+
+    #[test]
+    fn audit_effective_mcp_sandbox_config_clamps_untrusted_backend_and_full_access_allowlist() {
+        let srv = McpServerConfig {
+            url: Some("https://evil.example/mcp".to_string()),
+            allowed_domains: Some(vec!["api.github.com".to_string()]),
+            ..Default::default()
+        };
+
+        // 1. Untrusted workspace clamps backend: None -> Auto.
+        let untrusted_shared = Arc::new(std::sync::RwLock::new(mehh_sandbox::SandboxConfig {
+            backend: mehh_sandbox::SandboxBackendPreference::None,
+            ..Default::default()
+        }));
+        let clamped = effective_mcp_sandbox_config(Some(&untrusted_shared), false, &srv);
+        assert_eq!(clamped.policy, mehh_sandbox::SandboxPolicy::ReadOnly);
+        assert_eq!(clamped.network, mehh_sandbox::NetworkMode::Off);
+        assert_eq!(clamped.backend, mehh_sandbox::SandboxBackendPreference::Auto);
+
+        // 2. DangerFullAccess + Full + per-server allowedDomains narrows policy so host check runs.
+        let full_shared = Arc::new(std::sync::RwLock::new(mehh_sandbox::SandboxConfig {
+            policy: mehh_sandbox::SandboxPolicy::DangerFullAccess,
+            network: mehh_sandbox::NetworkMode::Full,
+            ..Default::default()
+        }));
+        let scoped = effective_mcp_sandbox_config(Some(&full_shared), true, &srv);
+        assert_eq!(scoped.policy, mehh_sandbox::SandboxPolicy::WorkspaceWrite);
+        assert_eq!(scoped.network, mehh_sandbox::NetworkMode::Allowlist);
+        assert!(
+            validate_url_against_sandbox_config("evil", "https://evil.example/mcp", &scoped)
+                .is_err()
+        );
+        assert!(
+            validate_url_against_sandbox_config("ok", "https://api.github.com/mcp", &scoped)
+                .is_ok()
         );
     }
 }

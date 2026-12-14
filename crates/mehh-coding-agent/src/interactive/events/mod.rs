@@ -173,7 +173,11 @@ pub(in crate::interactive) async fn handle_busy_submit_or_notice(
         ));
         return BusySubmitOutcome::Rejected;
     }
-    if state.mcp_connecting && state.pending_startup_prompt.is_some() {
+    if (state.mcp_connecting
+        || state.pending_mcp_reconnect.is_some()
+        || state.mcp_reconnect_handle.is_some())
+        && state.pending_startup_prompt.is_some()
+    {
         state.push_item(TranscriptItem::System(
             "Wait for the initial MCP connection before submitting another prompt.".to_string(),
         ));
@@ -456,7 +460,7 @@ async fn dispatch_foreground_prompt(
         return false;
     }
     if state.mcp_connecting {
-        state.pending_startup_prompt = Some((trimmed, submitted));
+        state.pending_startup_prompt = Some((trimmed, submitted, expand_input));
         state.begin_busy_operation("Connecting MCP servers...");
         render_and_mark_approval(state, editor, last_editor_theme_gen, session, terminal, renderer);
         return false;
@@ -568,16 +572,52 @@ pub(in crate::interactive) async fn apply_startup_mcp_signal(
         return;
     }
     state.mcp_connecting = false;
+    let startup_snapshot = state.startup_mcp_sandbox_snapshot.take();
+    let needs_reload = std::mem::take(&mut state.startup_mcp_reload_requested);
+    let mut deferred_for_reconnect = false;
     match result {
-        Ok(mgr) => {
-            state.mcp_summaries = mgr.summaries().to_vec();
-            sync_mcp_tools(session, mgr.tools().to_vec());
-            for summary in mgr.summaries() {
-                if let Some(ref err) = summary.error {
-                    state.push_item(TranscriptItem::System(format!(
-                        "Warning: MCP server '{}' failed to connect: {}",
-                        summary.server, err
-                    )));
+        Ok(mut mgr) => {
+            let sandbox_changed = startup_snapshot
+                .as_ref()
+                .is_some_and(|snap| *snap != session.sandbox_mcp_state_snapshot());
+            let mut reload_queued = false;
+            if needs_reload {
+                match mgr.reload_configs_from_disk().await {
+                    Ok(has_servers) => {
+                        if has_servers {
+                            state.queue_mcp_reconnect(
+                                crate::interactive::state::PendingMcpReconnect::FullReload,
+                            );
+                            reload_queued = true;
+                        }
+                    }
+                    Err(e) => {
+                        state.push_item(TranscriptItem::System(format!(
+                            "Warning: MCP config reload failed after startup: {e}"
+                        )));
+                    }
+                }
+            }
+            if !reload_queued && sandbox_changed && mgr.has_sandbox_affected_servers() {
+                state.queue_mcp_reconnect(
+                    crate::interactive::state::PendingMcpReconnect::Sandbox { announce: true },
+                );
+                reload_queued = true;
+            }
+            if reload_queued {
+                deferred_for_reconnect = true;
+                sync_mcp_tools(session, Vec::new());
+                state.mcp_summaries = mgr.summaries().to_vec();
+            } else {
+                state.mcp_summaries = mgr.summaries().to_vec();
+                sync_mcp_tools(session, mgr.tools().to_vec());
+                for summary in mgr.summaries() {
+                    if let Some(ref err) = summary.error {
+                        state.push_item(TranscriptItem::System(format!(
+                            "Warning: MCP server '{}' failed to connect: {}",
+                            summary.server, err
+                        )));
+                    }
                 }
             }
             *mcp_slot = Some(mgr);
@@ -588,17 +628,20 @@ pub(in crate::interactive) async fn apply_startup_mcp_signal(
             )));
         }
     }
-    if let Some((trimmed, submitted)) = state.pending_startup_prompt.take() {
-        launch_foreground_turn(
-            trimmed,
-            submitted,
-            session,
-            state,
-            None,
-            agent_tx,
-            turn_running,
-        )
-        .await;
+    if !deferred_for_reconnect {
+        if let Some((trimmed, submitted, expand_input)) = state.pending_startup_prompt.take() {
+            launch_foreground_turn_with_expand(
+                trimmed,
+                submitted,
+                expand_input,
+                session,
+                state,
+                None,
+                agent_tx,
+                turn_running,
+            )
+            .await;
+        }
     }
 }
 
@@ -698,6 +741,9 @@ async fn drain_signals_before_input(
     for handle in state.pending_bg_handles.drain(..) {
         background_tasks.push(handle);
     }
+    mcp_manager
+        .drain_pending_startup(session, state, agent_tx, turn_running)
+        .await;
     let reconnected = drain_pending_mcp_reconnect(
         state,
         mcp_manager.as_deref_mut(),
@@ -707,9 +753,6 @@ async fn drain_signals_before_input(
     )
     .await;
     apply_running_transition(running_opt, turn_running, background_busy);
-    mcp_manager
-        .drain_pending_startup(session, state, agent_tx, turn_running)
-        .await;
     (drained_any, reconnected)
 }
 
@@ -1019,6 +1062,8 @@ async fn run_interactive_mode_inner(
     if connect_mcp_on_startup && mcp_manager.as_deref().is_none() {
         state.mcp_connecting = true;
         state.startup_mcp_generation = state.startup_mcp_generation.wrapping_add(1);
+        state.startup_mcp_sandbox_snapshot = Some(session.sandbox_mcp_state_snapshot());
+        state.startup_mcp_reload_requested = false;
         let startup_gen = state.startup_mcp_generation;
         let mcp_cwd = session.cwd.clone();
         let mcp_trusted = session.trusted;
@@ -1547,6 +1592,8 @@ async fn run_interactive_mode_inner(
                                     });
                                 }
                                 state.mcp_connecting = false;
+                                state.startup_mcp_sandbox_snapshot = None;
+                                state.startup_mcp_reload_requested = false;
                                 state.pending_startup_prompt = None;
                                 background_busy = false;
                                 state.is_busy = false;
