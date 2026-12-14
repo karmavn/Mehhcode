@@ -661,11 +661,13 @@ fn for_each_token_path_candidate(tok: &str, mut f: impl FnMut(&str) -> bool) -> 
     let check_candidate = |raw: &str, f: &mut dyn FnMut(&str) -> bool| -> bool {
         let stripped = strip_outer(raw);
         for part in split_top_level_commas(stripped) {
-            let p = part
-                .trim()
-                .trim_matches(|c| matches!(c, '"' | '\'' | '(' | ')'));
-            if !p.is_empty() && f(p) {
-                return true;
+            for seg in part.split(';') {
+                let p = seg
+                    .trim()
+                    .trim_matches(|c| matches!(c, '"' | '\'' | '(' | ')'));
+                if !p.is_empty() && f(p) {
+                    return true;
+                }
             }
         }
         false

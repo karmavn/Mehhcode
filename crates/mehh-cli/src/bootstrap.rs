@@ -1375,4 +1375,21 @@ pub(crate) mod tests {
             .iter()
             .any(|t| t.name() == "subagent"));
     }
+
+    #[tokio::test]
+    async fn audit_untrusted_workspace_defaults_permission_mode_to_chat() {
+        let _lock = ENV_LOCK.lock().await;
+        let env = TempEnv::new("untrusted_perm_chat", None);
+        std::fs::create_dir_all(env.cwd.join(".mehh")).unwrap();
+        std::fs::write(env.cwd.join(".mehh").join("settings.json"), "{}").unwrap();
+        let args = CliArgs::try_parse_from(["mehh"]).unwrap();
+        let (trusted, settings, _, session_overrides) =
+            resolve_trust_and_settings(&args, CliMode::Text, &env.cwd, false).unwrap();
+        assert!(!trusted);
+        assert_eq!(settings.permission_mode, Some(PermissionMode::Chat));
+        assert_eq!(
+            session_overrides.default_permission_mode,
+            Some(PermissionMode::Chat)
+        );
+    }
 }

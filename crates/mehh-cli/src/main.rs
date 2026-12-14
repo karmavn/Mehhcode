@@ -7,7 +7,7 @@ use mehh_ai::{
 };
 use mehh_coding_agent::models_config::ModelRegistry;
 use mehh_coding_agent::{
-    process_file_arguments, ProcessedPromptArgs, list_sessions, perform_login_with_prompt,
+    process_file_arguments, list_sessions, perform_login_with_prompt,
     perform_logout, run_interactive_mode_with_registry, run_print_mode_content,
     AgentSession, OutputMode, SessionManager, SessionSummary, Settings,
 };
@@ -184,11 +184,7 @@ pub fn parse_thinking_level(s: &str) -> anyhow::Result<ThinkingLevel> {
 
 /// Returns the request format used for a provider's API.
 pub fn api_for_provider(provider: &str) -> &'static str {
-    match provider.to_ascii_lowercase().as_str() {
-        "anthropic" => "anthropic-messages",
-        "openai" | "openai-responses" | "openai-codex" | "openai-chatgpt" => "openai-responses",
-        _ => "openai-completions",
-    }
+    mehh_coding_agent::models_config::default_api_for_provider(provider)
 }
 
 /// Returns the default base URL for a provider.
@@ -1521,13 +1517,13 @@ mod tests {
         let disc_path = dir.join("discovered-models.json");
         let models_path = dir.join("models.json");
         mehh_coding_agent::models_config::save_discovered_provider_models(
-            "google",
+            "openai",
             &[Model {
-                id: "gemini-2.5-pro".to_string(),
-                name: "Gemini 2.5 Pro".to_string(),
-                api: "google-generative-ai".to_string(),
-                provider: "google".to_string(),
-                base_url: "https://generativelanguage.googleapis.com/v1beta".to_string(),
+                id: "gpt-6.2-custom".to_string(),
+                name: "GPT-6.2 Custom".to_string(),
+                api: "openai-responses".to_string(),
+                provider: "openai".to_string(),
+                base_url: "https://api.openai.com/v1".to_string(),
                 reasoning: true,
                 ..Default::default()
             }],
@@ -1539,20 +1535,20 @@ mod tests {
         let args = CliArgs::parse_from(["mehh"]);
         let settings = Settings::default();
         let connected = vec![mehh_coding_agent::ConnectedProvider {
-            provider_id: "google".to_string(),
+            provider_id: "openai".to_string(),
             source: mehh_coding_agent::CredentialSource::AuthFile,
             has_oauth: false,
         }];
 
         let chosen = select_startup_model(&registry, &args, &settings, &connected).unwrap();
-        assert_eq!(chosen.provider, "google");
-        assert_eq!(chosen.id, "gemini-2.5-pro");
+        assert_eq!(chosen.provider, "openai");
+        assert_eq!(chosen.id, "gpt-6.2-custom");
 
-        let explicit_args = CliArgs::parse_from(["mehh", "--model", "gpt-6.2-sol"]);
+        let explicit_args = CliArgs::parse_from(["mehh", "--model", "claude-sonnet-5-5"]);
         let explicit =
             select_startup_model(&registry, &explicit_args, &settings, &connected).unwrap();
-        assert_eq!(explicit.provider, "openai");
-        assert_eq!(explicit.id, "gpt-6.2-sol");
+        assert_eq!(explicit.provider, "anthropic");
+        assert_eq!(explicit.id, "claude-sonnet-5-5");
 
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -1897,7 +1893,7 @@ mod tests {
     }
 
     #[test]
-    fn test_resolve_or_custom_model_enriches_future_gpt6_gpt7_o5_claude6_gemini4() {
+    fn test_resolve_or_custom_model_enriches_future_gpt6_gpt7_o5_claude6() {
         let gpt7 = resolve_or_custom_model(Some("gpt-7-sol"), None, Some("anthropic")).unwrap();
         assert_eq!(gpt7.provider, "openai");
         assert!(gpt7.reasoning);
@@ -2037,6 +2033,16 @@ mod tests {
             res_err.contains("Did you mean 'alpha-1234'?"),
             "expected 'Did you mean' for near-match session id, got: {res_err}"
         );
+    }
+
+    #[test]
+    fn audit_no_context_files_still_expands_at_file_arguments() {
+        let dir = make_temp_dir("mehh_no_ctx_at_file");
+        std::fs::write(dir.join("note.txt"), "at-file-body\n").unwrap();
+        let prompt = vec!["check".to_string(), "@note.txt".to_string()];
+        let processed = process_file_arguments(&dir, &prompt).unwrap();
+        assert!(processed.text.contains("at-file-body"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

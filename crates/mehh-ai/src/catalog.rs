@@ -1085,13 +1085,6 @@ mod tests {
         assert!(ids.contains(&"gpt-6.1-terra"));
         assert!(ids.contains(&"gpt-4.1"));
         assert!(ids.contains(&"gpt-4.1-mini"));
-        assert!(ids.contains(&"gemini-3.8-flash"));
-        assert!(ids.contains(&"gemini-3.5-flash-lite"));
-        assert!(ids.contains(&"global.anthropic.claude-sonnet-5-5"));
-        assert!(ids.contains(&"global.anthropic.claude-opus-5-5"));
-        assert!(ids.contains(&"mistral-large-latest"));
-        assert!(ids.contains(&"codestral-latest"));
-        assert!(ids.contains(&"magistral-medium-latest"));
         assert!(ids.contains(&"openai/gpt-oss-120b"));
         assert!(ids.contains(&"openai/gpt-oss-20b"));
         assert!(ids.contains(&"deepseek-flash"));
@@ -1110,22 +1103,15 @@ mod tests {
         assert_eq!(m2.provider, "openai");
         assert_eq!(m2.api, "openai-responses");
 
-        let m3 = resolve_model("gemini-3.8-flash", None).unwrap();
-        assert_eq!(m3.id, "gemini-3.8-flash");
-        assert_eq!(m3.provider, "google");
-
         let m4 = resolve_model("anthropic", None).unwrap();
         assert_eq!(m4.provider, "anthropic");
 
-        let m_mistral = resolve_model("mistral", Some("codestral-latest")).unwrap();
-        assert_eq!(m_mistral.id, "codestral-latest");
-        assert_eq!(m_mistral.provider, "mistral");
-
-        let m_bedrock = resolve_model("amazon-bedrock", Some("global.anthropic.claude-sonnet-5-5")).unwrap();
-        assert_eq!(m_bedrock.id, "global.anthropic.claude-sonnet-5-5");
-
         let m_openrouter = resolve_model("openrouter", Some("anthropic/claude-sonnet-5.5")).unwrap();
         assert_eq!(m_openrouter.id, "anthropic/claude-sonnet-5.5");
+
+        assert!(resolve_model("google", None).is_none());
+        assert!(resolve_model("mistral", None).is_none());
+        assert!(resolve_model("amazon-bedrock", None).is_none());
 
         let m5 = resolve_model("unknown-provider", Some("unknown-model"));
         assert!(m5.is_none());
@@ -1135,25 +1121,20 @@ mod tests {
     fn test_env_api_key_name() {
         assert_eq!(env_api_key_name("anthropic"), "ANTHROPIC_API_KEY");
         assert_eq!(env_api_key_name("openai"), "OPENAI_API_KEY");
-        assert_eq!(env_api_key_name("google"), "GEMINI_API_KEY");
-        assert_eq!(env_api_key_name("google-vertex"), "GOOGLE_CLOUD_API_KEY");
-        assert_eq!(env_api_key_name("amazon-bedrock"), "AWS_ACCESS_KEY_ID");
-        assert_eq!(env_api_key_name("mistral"), "MISTRAL_API_KEY");
-        assert_eq!(env_api_key_name("azure"), "AZURE_OPENAI_API_KEY");
-        assert_eq!(env_api_key_name("azure-openai"), "AZURE_OPENAI_API_KEY");
-        assert_eq!(env_api_key_name("azure-openai-responses"), "AZURE_OPENAI_API_KEY");
         assert_eq!(env_api_key_name("groq"), "GROQ_API_KEY");
         assert_eq!(env_api_key_name("deepseek"), "DEEPSEEK_API_KEY");
         assert_eq!(env_api_key_name("github-copilot"), "COPILOT_GITHUB_TOKEN");
+        assert_eq!(env_api_key_name("google"), "API_KEY");
     }
 
     #[test]
     fn test_default_base_url() {
         assert_eq!(default_base_url("anthropic"), Some("https://api.anthropic.com/v1"));
         assert_eq!(default_base_url("openai"), Some("https://api.openai.com/v1"));
-        assert_eq!(default_base_url("mistral"), Some("https://api.mistral.ai/v1"));
         assert_eq!(default_base_url("groq"), Some("https://api.groq.com/openai/v1"));
         assert_eq!(default_base_url("deepseek"), Some("https://api.deepseek.com/v1"));
+        assert_eq!(default_base_url("google"), None);
+        assert_eq!(default_base_url("mistral"), None);
         assert_eq!(default_base_url("google-vertex"), None);
         assert_eq!(default_base_url("amazon-bedrock"), None);
         assert_eq!(default_base_url("unknown"), None);
@@ -1228,42 +1209,10 @@ mod tests {
             assert!(m.reasoning, "{prov}/{id} reasoning");
         }
 
-        assert!(resolve_model("amazon-bedrock", Some("global.anthropic.claude-sonnet-5-5")).is_some());
-        assert!(resolve_model("amazon-bedrock", Some("global.anthropic.claude-opus-5-5")).is_some());
-        assert!(resolve_model("amazon-bedrock", Some("global.anthropic.claude-fable-5-2")).is_some());
-
         assert_eq!(resolve_model("anthropic", None).unwrap().id, "claude-sonnet-5-5");
         assert_eq!(resolve_model("openai", None).unwrap().id, "gpt-6.2-sol");
-        assert_eq!(resolve_model("google", None).unwrap().id, "gemini-3.8-flash");
         assert_eq!(resolve_model("groq", None).unwrap().id, "openai/gpt-oss-120b");
         assert_eq!(resolve_model("deepseek", None).unwrap().id, "deepseek-flash");
         assert_eq!(resolve_model("xai", None).unwrap().id, "grok-4.7");
-    }
-
-    #[test]
-    fn test_catalog_includes_gemini_4_and_38_while_keeping_provider_defaults() {
-        for prov in ["google", "google-vertex"] {
-            for id in [
-                "gemini-3.8-flash",
-                "gemini-3.5-flash-lite",
-                "gemini-4-hydrogen",
-                "gemini-4-carbon",
-                "gemini-4-neon",
-            ] {
-                let m = resolve_model(prov, Some(id))
-                    .unwrap_or_else(|| panic!("missing {prov}/{id}"));
-                assert_eq!(m.context_window, 1_048_576, "{prov}/{id} ctx");
-                assert_eq!(m.max_tokens, 65_536, "{prov}/{id} max_tokens");
-                assert!(m.reasoning, "{prov}/{id} reasoning");
-            }
-        }
-        assert_eq!(resolve_model("google", None).unwrap().id, "gemini-3.8-flash");
-        assert_eq!(
-            resolve_model("google-vertex", None).unwrap().id,
-            "gemini-3.8-flash"
-        );
-        let azure = resolve_model(" azure ", Some(" gpt-6.2-sol ")).expect("azure alias resolves");
-        assert_eq!(azure.provider, "azure-openai-responses");
-        assert_eq!(azure.id, "gpt-6.2-sol");
     }
 }

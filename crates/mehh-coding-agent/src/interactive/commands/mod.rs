@@ -434,11 +434,19 @@ pub(super) fn list_session_candidates(
     if candidates.is_empty() {
         candidates = crate::session::list_sessions(&session.cwd).unwrap_or_default();
     } else if let Ok(cwd_list) = crate::session::list_sessions(&session.cwd) {
+        let norm = |p: &Path| {
+            mehh_tools::core::context::normalize_path_for_comparison(
+                &mehh_tools::core::context::canonicalize_lossy(p),
+            )
+        };
+        let mut seen: std::collections::HashSet<PathBuf> =
+            candidates.iter().map(|c| norm(&c.path)).collect();
         for s in cwd_list {
-            if !candidates.iter().any(|c| c.path == s.path) {
+            if seen.insert(norm(&s.path)) {
                 candidates.push(s);
             }
         }
+        candidates.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
     }
     (active_dir, candidates)
 }

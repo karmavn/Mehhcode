@@ -563,4 +563,32 @@ mod tests {
 
         std::fs::remove_dir_all(dir).unwrap();
     }
+
+    #[cfg(windows)]
+    #[test]
+    fn audit_manifest_store_rejects_windows_junction() {
+        let dir = crate::TempTestDir::new("sub_junction");
+        let target = dir.path().join("real_target");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(target.join("sub-1.json"), "{}").unwrap();
+        std::fs::write(target.join("sub-2.json"), "{}").unwrap();
+
+        let junction = dir.path().join("junction_store");
+        let ok = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &junction.to_string_lossy(),
+                &target.to_string_lossy(),
+            ])
+            .status()
+            .is_ok_and(|s| s.success());
+        if ok {
+            let m = new_manifest("sub-junc".into(), "research".into(), "m".into(), 1000);
+            assert!(write_manifest(&junction, &m).is_err());
+            assert_eq!(prune_old_manifests_preserving(&junction, 0, None), 0);
+            assert!(target.join("sub-1.json").exists());
+        }
+    }
 }

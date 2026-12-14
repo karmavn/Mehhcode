@@ -2817,7 +2817,7 @@ mod tests {
             );
         }
 
-        for supported_provider in ["openai", "azure", "github-copilot"] {
+        for supported_provider in ["openai", "openai-codex", "openai-chatgpt", "github-copilot"] {
             let mut m = test_model();
             m.provider = supported_provider.to_string();
             m.id = "o3".to_string();

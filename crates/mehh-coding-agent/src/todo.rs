@@ -880,4 +880,35 @@ mod tests {
             None
         );
     }
+
+    #[cfg(windows)]
+    #[test]
+    fn audit_moim_rejects_windows_junction() {
+        let dir = crate::TempTestDir::new("moim_junction");
+        let target = dir.path().join("target_dir");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(target.join("MOIM.md"), "secret").unwrap();
+
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let junction = ws.join(".mehh");
+        let ok = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &junction.to_string_lossy(),
+                &target.to_string_lossy(),
+            ])
+            .status()
+            .is_ok_and(|s| s.success());
+        if ok {
+            assert_eq!(read_bounded_moim(&ws), None);
+            let mut cache = MoimFileCache::default();
+            assert_eq!(
+                cache.read_cached_at(&ws, std::time::SystemTime::now()),
+                None
+            );
+        }
+    }
 }

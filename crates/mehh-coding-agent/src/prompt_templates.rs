@@ -413,6 +413,12 @@ mod tests {
 
         let skill_passthrough = expand_prompt_template("/skill:review arg", &templates);
         assert!(skill_passthrough.is_none());
+
+        assert!(expand_prompt_template("/SKILL:review arg", &templates).is_none());
+        assert_eq!(
+            expand_prompt_template("/Review src/main.rs", &templates).as_deref(),
+            Some("Please review src/main.rs focusing on performance.")
+        );
     }
 
     #[test]

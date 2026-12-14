@@ -2206,3 +2206,50 @@ fn open_session_checked_enforces_session_dir_and_protected_path_boundaries() {
         );
     }
 }
+
+#[test]
+fn audit_list_and_latest_session_skip_symlink_entries_and_clone_lazy_empty() {
+    let dir = crate::TempTestDir::new("sess_symlink_lazy");
+    let sess_dir = dir.path().join("sessions");
+    let outside_dir = dir.path().join("outside");
+    std::fs::create_dir_all(&sess_dir).unwrap();
+    std::fs::create_dir_all(&outside_dir).unwrap();
+
+    let outside_file = outside_dir.join("secret.jsonl");
+    std::fs::write(
+        &outside_file,
+        "{\"type\":\"session\",\"version\":3,\"id\":\"secret-id\",\"timestamp\":\"2099-01-01T00:00:00Z\",\"cwd\":\"/tmp\"}\n",
+    )
+    .unwrap();
+
+    let real_file = sess_dir.join("real.jsonl");
+    std::fs::write(
+        &real_file,
+        "{\"type\":\"session\",\"version\":3,\"id\":\"real-id\",\"timestamp\":\"2026-01-01T00:00:00Z\",\"cwd\":\"/tmp\"}\n",
+    )
+    .unwrap();
+
+    let link_file = sess_dir.join("leak.jsonl");
+    #[cfg(unix)]
+    let linked = std::os::unix::fs::symlink(&outside_file, &link_file).is_ok();
+    #[cfg(windows)]
+    let linked = std::os::windows::fs::symlink_file(&outside_file, &link_file).is_ok();
+    if linked {
+        let listed = list_sessions_in_dir(&sess_dir).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, "real-id");
+        let latest = latest_session_path_in_dir(&sess_dir).unwrap().unwrap();
+        assert_eq!(latest.file_name().and_then(|n| n.to_str()), Some("real.jsonl"));
+    }
+
+    let lazy = SessionManager::create_file_in_dir(dir.path(), &sess_dir).unwrap();
+    assert!(!lazy.header_persisted);
+    let cloned = lazy.clone_at_leaf().unwrap();
+    assert!(
+        !cloned.header_persisted,
+        "cloning an unpersisted empty lazy session must stay unpersisted"
+    );
+    if let Some(p) = cloned.file_path() {
+        assert!(!p.exists(), "cloning empty lazy session must not create file");
+    }
+}

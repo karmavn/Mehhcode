@@ -3784,33 +3784,33 @@ async fn test_connect_masked_input_paste_isolation_and_custom_provider() {
     let editor = Editor::new();
 
     handle_slash_command("/connect", &mut session, &mut state, None).await;
-    let google_pos = state
+    let anthropic_pos = state
         .selector
         .as_ref()
         .unwrap()
         .list
         .items
         .iter()
-        .position(|i| i.id == "google")
+        .position(|i| i.id == "anthropic")
         .unwrap();
-    state.selector.as_mut().unwrap().list.selected = google_pos;
+    state.selector.as_mut().unwrap().list.selected = anthropic_pos;
     handle_non_approval_selector_key("enter", &kb, &mut session, &mut state, &agent_tx).await;
     assert_eq!(
         state.selector.as_ref().map(|s| s.kind),
         Some(SelectorKind::ConnectInput)
     );
 
-    assert!(handle_connect_input_paste("AIzaSecretPaste\n", &mut state));
+    assert!(handle_connect_input_paste("sk-ant-SecretPaste\n", &mut state));
     assert!(editor.is_empty());
     let frame = render_interactive_frame(&state, &editor, &session, 80, 24).join("\n");
     let plain = mehh_tui::ansi::strip_ansi(&frame);
     assert!(plain.contains("••••••••"), "API key should render masked");
-    assert!(!plain.contains("AIzaSecretPaste"));
+    assert!(!plain.contains("sk-ant-SecretPaste"));
 
     handle_non_approval_selector_key("enter", &kb, &mut session, &mut state, &agent_tx).await;
     assert_eq!(
-        crate::auth::resolve_api_key("google", None, Some(&auth_file)).as_deref(),
-        Some("AIzaSecretPaste")
+        crate::auth::resolve_api_key("anthropic", None, Some(&auth_file)).as_deref(),
+        Some("sk-ant-SecretPaste")
     );
 
     state.selector = None;
@@ -9498,12 +9498,6 @@ async fn part3_interactive_security_and_edge_cases() {
         "closed approval channel must NOT save session permission rule"
     );
 
-    // 3. Ambient auth providers (bedrock, google-vertex) are exempted from empty-key gate.
-    assert!(events::provider_supports_ambient_auth("amazon-bedrock"));
-    assert!(events::provider_supports_ambient_auth("bedrock"));
-    assert!(events::provider_supports_ambient_auth("google-vertex"));
-    assert!(!events::provider_supports_ambient_auth("openai"));
-
     // 4. Untrusted /mode auto, /export, /import outside workspace are blocked.
     let mut untrusted = AgentSession::new_with_trust(
         ws.clone(),
@@ -11858,9 +11852,10 @@ async fn interactive_submit_prunes_old_tool_results_before_start_turn_preparatio
     let mut state = make_test_state();
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let mut turn_running = false;
-    super::events::launch_foreground_turn(
+    super::events::launch_foreground_turn_with_expand(
         "next question".to_string(),
         "next question".to_string(),
+        true,
         &mut session,
         &mut state,
         None,
@@ -12857,4 +12852,154 @@ async fn w1_1d_meter_filtered_from_error_preview_and_settings_keys_work() {
         .await
         .unwrap();
     assert_eq!(session.settings.auxiliary_model, None);
+}
+
+#[tokio::test]
+async fn audit_startup_mcp_reconnect_launches_deferred_prompt_and_preserves_expand_false() {
+    // 1. Deferring due to pending reconnect launches once reconnect finishes.
+    let dir = crate::TempTestDir::new("startup_mcp_defer");
+    let mut session = make_test_session_in(dir.path().to_path_buf());
+    session.set_api_key(Some("test-key".to_string()));
+    let mut state = make_test_state();
+    state.mcp_connecting = true;
+    state.pending_startup_prompt =
+        Some(("/review literal".to_string(), "//review literal".to_string(), false));
+
+    let mut mcp_slot = Some(McpManager::default());
+    let (agent_tx, _agent_rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut turn_running = false;
+    state.queue_mcp_reconnect(super::state::PendingMcpReconnect::Sandbox { announce: true });
+
+    // Simulated apply_startup_mcp_signal when reload is already queued leaves prompt deferred until reconnect finishes.
+    let launched_early = super::events::maybe_launch_pending_startup_prompt(
+        &mut session,
+        &mut state,
+        &agent_tx,
+        &mut turn_running,
+    )
+    .await;
+    assert!(!launched_early);
+    assert!(state.pending_startup_prompt.is_some());
+
+    // Simulate reconnect signal clearing state, then calling maybe_launch_pending_startup_prompt.
+    state.mcp_connecting = false;
+    state.pending_mcp_reconnect = None;
+    state.mcp_reconnect_handle = None;
+    let launched = super::events::maybe_launch_pending_startup_prompt(
+        &mut session,
+        &mut state,
+        &agent_tx,
+        &mut turn_running,
+    )
+    .await;
+    assert!(launched);
+    assert!(turn_running);
+    assert!(state.pending_startup_prompt.is_none());
+    if let Some(h) = state.fg_op_handle.take() {
+        h.abort();
+    }
+    if let Some(mgr) = mcp_slot.take() {
+        mgr.close_all().await;
+    }
+}
+
+#[tokio::test]
+async fn audit_sessions_switcher_autocomplete_discovered_and_settings_validation() {
+    let dir = crate::TempTestDir::new("tui_audit_suite");
+    let ws = dir.path().join("ws");
+    let custom_sess = dir.path().join("custom_sessions");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::create_dir_all(&custom_sess).unwrap();
+
+    let mut sm = crate::session::SessionManager::create_file_in_dir(&ws, &custom_sess).unwrap();
+    sm.append_message(mehh_ai::Message::User(mehh_ai::UserMessage {
+        content: mehh_ai::UserContent::Text("hello custom dir".to_string()),
+        timestamp: mehh_ai::now_ms(),
+    }))
+    .unwrap();
+    let custom_id = sm.session_id().to_string();
+
+    let mut session = make_test_session_in(ws.clone());
+    session.session = sm;
+    let mut state = make_test_state();
+
+    // 1. /sessions switcher and list_session_candidates include --session-dir.
+    super::commands::open_session_switcher(&session, &mut state);
+    if let Some(sel) = state.selector.as_ref() {
+        let joined: String = sel
+            .list
+            .items
+            .iter()
+            .map(|i| format!("{}|{}", i.id, i.description.as_deref().unwrap_or("")))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(joined.contains(&custom_id[..8]), "{joined}");
+    } else {
+        panic!("expected Resume selector");
+    }
+
+    // 2. discovered-models.json appears in both /model and /settings auxiliary_model autocomplete.
+    let disc = dir.path().join("discovered-models.json");
+    crate::models_config::save_discovered_provider_models(
+        "openai",
+        &[mehh_ai::Model {
+            id: "discovered-tui-audit-99".to_string(),
+            name: "Discovered Audit 99".to_string(),
+            api: "openai-responses".to_string(),
+            provider: "openai".to_string(),
+            base_url: "https://api.openai.com/v1".to_string(),
+            ..Default::default()
+        }],
+        Some(&disc),
+    )
+    .unwrap();
+    state.discovered_models_file = Some(disc);
+    state.models_file = Some(dir.path().join("models.json"));
+
+    let mut editor = Editor::new();
+    let text1 = "/model discovered-tui";
+    editor.set_text(text1);
+    editor.cursor_col = text1.len();
+    super::commands::update_autocomplete_for_state(&mut editor, &session, &mut state, None);
+    let ac_models: Vec<String> = editor
+        .autocomplete
+        .as_ref()
+        .expect("model autocomplete popup")
+        .items
+        .iter()
+        .map(|i| i.id.clone())
+        .collect();
+    assert!(
+        ac_models.iter().any(|v| v == "discovered-tui-audit-99"),
+        "/model autocomplete missing discovered model: {ac_models:?}"
+    );
+
+    let text2 = "/settings auxiliary_model discovered-tui";
+    editor.set_text(text2);
+    editor.cursor_col = text2.len();
+    super::commands::update_autocomplete_for_state(&mut editor, &session, &mut state, None);
+    let ac_aux: Vec<String> = editor
+        .autocomplete
+        .as_ref()
+        .expect("auxiliary_model autocomplete popup")
+        .items
+        .iter()
+        .map(|i| i.id.clone())
+        .collect();
+    assert!(
+        ac_aux.iter().any(|v| v == "discovered-tui-audit-99"),
+        "/settings auxiliary_model autocomplete missing discovered model: {ac_aux:?}"
+    );
+
+    // 3. Invalid auxiliary_model is rejected fail-closed.
+    assert!(
+        super::commands::apply_setting_value(
+            "auxiliary_model",
+            "bogus-nonexistent-model-xyz",
+            &mut session,
+            &mut state
+        )
+        .await
+        .is_err()
+    );
 }

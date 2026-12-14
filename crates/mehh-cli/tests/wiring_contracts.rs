@@ -4,7 +4,8 @@ use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
+use tokio::sync::{Mutex, MutexGuard};
 
 use clap::Parser;
 use mehh_agent::AgentTool;
@@ -24,7 +25,7 @@ struct HomeEnvGuard {
 }
 
 impl HomeEnvGuard {
-    fn enter(fake_home: &Path, _lock: &std::sync::MutexGuard<'_, ()>) -> Self {
+    fn enter(fake_home: &Path, _lock: &MutexGuard<'_, ()>) -> Self {
         let saved = [
             ("HOME", std::env::var_os("HOME")),
             ("USERPROFILE", std::env::var_os("USERPROFILE")),
@@ -423,10 +424,7 @@ fn workspace_meta_tools_classify_safely_under_permission_inspector() {
     let tmp = TempDirGuard::new("mehh_wiring_meta_tools");
     let ws = tmp.path().join("ws");
     fs::create_dir_all(ws.join(".git")).expect("create fake .git dir");
-    let env_lock = ENV_LOCK
-        .get_or_init(|| Mutex::new(()))
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let env_lock = ENV_LOCK.get_or_init(|| Mutex::new(())).blocking_lock();
     let _home = HomeEnvGuard::enter(tmp.path(), &env_lock);
 
     let chat_inspector = PermissionInspector::new(PermissionMode::Chat);
@@ -783,7 +781,7 @@ async fn cross_surface_security_parity_matrix_fails_closed() {
     use mehh_coding_agent::interactive::{handle_slash_command, InteractiveState, TranscriptItem};
     use mehh_coding_agent::permissions::{PermissionAction, PermissionRule};
 
-    let guard = ENV_LOCK.get_or_init(|| Mutex::new(())).lock().unwrap_or_else(|e| e.into_inner());
+    let guard = ENV_LOCK.get_or_init(|| Mutex::new(())).lock().await;
     let tmp = TempDirGuard::new("mehh_sec_parity");
     let fake_home = tmp.path().join("home");
     let ws = tmp.path().join("ws");

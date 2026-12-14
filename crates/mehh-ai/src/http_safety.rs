@@ -351,13 +351,6 @@ pub(crate) fn non_empty_trimmed(val: Option<&str>) -> Option<String> {
         .map(str::to_string)
 }
 
-pub(crate) fn non_empty_env(name: &str) -> Option<String> {
-    std::env::var(name)
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-}
-
 pub(crate) fn insert_custom_headers(
     header_map: &mut reqwest::header::HeaderMap,
     headers: Option<&std::collections::HashMap<String, String>>,

@@ -964,93 +964,6 @@ pub(crate) fn apply_after_tool_security(
     }
 }
 
-/// Applies output/error secret redaction and security audit logging for direct tool calls
-/// outside the main `mehh-agent` loop (nested codemode tools and RPC direct `bash`).
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn redact_and_audit_tool_outcome(
-    tool_call_id: &str,
-    tool_name: &str,
-    args: &serde_json::Map<String, serde_json::Value>,
-    mut outcome: Result<mehh_agent::AgentToolResult, String>,
-    sandbox_config: Option<&mehh_tools::SharedSandboxConfig>,
-    audit_log: Option<&SecurityAuditLog>,
-    session_id: &str,
-    duration_ms: Option<u64>,
-) -> Result<mehh_agent::AgentToolResult, String> {
-    let sb = sandbox_config
-        .map(|s| mehh_ai::read_recover(s).clone())
-        .unwrap_or_default();
-    let audit_enabled = audit_log.is_some_and(SecurityAuditLog::is_enabled);
-    if !sb.redact_secrets && !audit_enabled {
-        return outcome;
-    }
-
-    let mut total_redacted = 0usize;
-    if sb.redact_secrets {
-        match outcome {
-            Ok(ref mut res) => {
-                let (content, details, structured, count) = redact_tool_result(res);
-                if let Some(c) = content {
-                    res.content = c;
-                }
-                if let Some(d) = details {
-                    res.details = Some(d);
-                }
-                if let Some(sc) = structured {
-                    res.structured_content = Some(sc);
-                }
-                total_redacted = count;
-            }
-            Err(ref mut err_msg) => {
-                let (redacted, summary) = redact_secrets(err_msg);
-                if summary.count > 0 {
-                    *err_msg = redacted;
-                    total_redacted = summary.count;
-                }
-            }
-        }
-    }
-
-    if let Some(log) = audit_log.filter(|l| l.is_enabled()) {
-        let (is_error, status, violation_kind, blocked_hosts) = match &outcome {
-            Ok(res) => {
-                let (st, vk, bh) = extract_sandbox_audit_fields(tool_name, res.details.as_ref());
-                let pre_redacted = if is_trusted_sandboxed_tool(tool_name) {
-                    res.details
-                        .as_ref()
-                        .and_then(|d| d.get("sandbox"))
-                        .and_then(|s| s.get("secretsRedacted"))
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(0) as usize
-                } else {
-                    0
-                };
-                total_redacted = total_redacted.saturating_add(pre_redacted);
-                (res.is_error.unwrap_or(false), st, vk, bh)
-            }
-            Err(_) => (true, None, None, Vec::new()),
-        };
-        record_executed_audit(
-            log,
-            ExecutedAuditContext {
-                policy: sb.policy,
-                tool_call_id,
-                tool_name,
-                args,
-                session_id,
-                is_error,
-                status,
-                violation_kind,
-                blocked_hosts,
-                secrets_redacted: total_redacted,
-                duration_ms,
-            },
-        );
-    }
-
-    outcome
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1155,35 +1068,54 @@ mod tests {
         ]));
 
         let args = serde_json::Map::new();
-        let out = redact_and_audit_tool_outcome(
-            "tc_deep_1",
-            "powershell",
-            &args,
-            Ok(ok_res),
-            Some(&sb),
-            Some(&log),
-            "",
-            Some(15),
-        )
+        let after_ctx = mehh_agent::types::AfterToolCallContext {
+            assistant_message: mehh_ai::faux_assistant_message("call"),
+            tool_call: mehh_ai::faux_tool_call("tc_deep_1", "powershell", serde_json::json!({})),
+            args: args.clone(),
+            result: ok_res,
+            is_error: false,
+            duration_ms: Some(15),
+            context: mehh_agent::types::AgentContext {
+                messages: std::sync::Arc::new(Vec::new()),
+                tools: None,
+            },
+        };
+        let redacted = apply_after_tool_security(&after_ctx, Some(&sb), Some(&log), "");
+        let dumped = serde_json::to_string(&(
+            &redacted.content,
+            &redacted.details,
+            &redacted.structured_content,
+        ))
         .unwrap();
-        let dumped = serde_json::to_string(&out).unwrap();
         assert!(!dumped.contains("sk-proj-"));
         assert!(!dumped.contains("ghp_123456"));
         assert!(!dumped.contains("eyJhbGciOiJIUzI1Ni"));
 
-        let err_out = redact_and_audit_tool_outcome(
-            "tc_deep_2",
-            "bash",
-            &args,
-            Err("failed with ghp_1234567890abcdefABCDEF1234567890abcd".to_string()),
-            Some(&sb),
-            Some(&log),
-            "",
-            Some(7),
-        )
-        .unwrap_err();
-        assert!(!err_out.contains("ghp_123456"));
-        assert!(err_out.contains("[REDACTED:api_key]"));
+        let mut err_res = mehh_agent::AgentToolResult::text(
+            "failed with ghp_1234567890abcdefABCDEF1234567890abcd",
+        );
+        err_res.is_error = Some(true);
+        let err_ctx = mehh_agent::types::AfterToolCallContext {
+            assistant_message: mehh_ai::faux_assistant_message("call"),
+            tool_call: mehh_ai::faux_tool_call("tc_deep_2", "bash", serde_json::json!({})),
+            args,
+            result: err_res,
+            is_error: true,
+            duration_ms: Some(7),
+            context: mehh_agent::types::AgentContext {
+                messages: std::sync::Arc::new(Vec::new()),
+                tools: None,
+            },
+        };
+        let err_out = apply_after_tool_security(&err_ctx, Some(&sb), Some(&log), "");
+        let err_dumped = serde_json::to_string(&(
+            &err_out.content,
+            &err_out.details,
+            &err_out.structured_content,
+        ))
+        .unwrap();
+        assert!(!err_dumped.contains("ghp_123456"));
+        assert!(err_dumped.contains("[REDACTED:api_key]"));
 
         let stats = log.stats();
         assert_eq!(stats.total_events, 2);
@@ -1335,17 +1267,19 @@ mod tests {
             "sandbox": { "secretsRedacted": 2 }
         }));
 
-        let out = redact_and_audit_tool_outcome(
-            "tc_u3",
-            "bash",
-            &args,
-            Ok(res),
-            Some(&sb),
-            Some(&log),
-            "sess-a",
-            Some(5),
-        )
-        .unwrap();
+        let after_ctx = mehh_agent::types::AfterToolCallContext {
+            assistant_message: mehh_ai::faux_assistant_message("call"),
+            tool_call: mehh_ai::faux_tool_call("tc_u3", "bash", serde_json::Value::Object(args.clone())),
+            args,
+            result: res,
+            is_error: false,
+            duration_ms: Some(5),
+            context: mehh_agent::types::AgentContext {
+                messages: std::sync::Arc::new(Vec::new()),
+                tools: None,
+            },
+        };
+        let out = apply_after_tool_security(&after_ctx, Some(&sb), Some(&log), "sess-a");
         let details_str = serde_json::to_string(&out.details).unwrap();
         assert!(
             !details_str.contains("sk-ant-api03"),

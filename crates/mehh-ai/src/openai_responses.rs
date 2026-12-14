@@ -2197,24 +2197,6 @@ mod tests {
     }
 
     #[test]
-    fn azure_openai_responses_provider_preserves_item_id() {
-        let target_model = Model {
-            id: "gpt-5".to_string(),
-            api: "azure-openai-responses".to_string(),
-            provider: "azure-openai-responses".to_string(),
-            ..Default::default()
-        };
-        let source = AssistantMessage {
-            api: "azure-openai-responses".to_string(),
-            provider: "azure-openai-responses".to_string(),
-            ..AssistantMessage::empty_for_model(&target_model)
-        };
-        let normalized =
-            normalize_responses_tool_call_id("call_123|fc_abc", &target_model, &source);
-        assert_eq!(normalized, "call_123|fc_abc");
-    }
-
-    #[test]
     fn null_error_and_non_object_usage_are_ignored() {
         let model = test_responses_model();
         let (sender, _stream) = create_event_stream();
@@ -2545,13 +2527,7 @@ mod tests {
         assert!(req_none.get("prompt_cache_key").is_none());
         assert!(req_none.get("prompt_cache_retention").is_none());
 
-        // Azure OpenAI Responses and custom localhost base URL must omit both unless opted in.
-        let azure = crate::catalog::resolve_model("azure-openai-responses", Some("gpt-6.2-sol"))
-            .expect("azure model");
-        let req_azure = build_openai_responses_request(&azure, &Context::default(), &long_opts);
-        assert!(req_azure.get("prompt_cache_key").is_none());
-        assert!(req_azure.get("prompt_cache_retention").is_none());
-
+        // Custom localhost base URL must omit both unless opted in.
         let local_resp = Model {
             base_url: "http://localhost:11434/v1".to_string(),
             ..codex_resp

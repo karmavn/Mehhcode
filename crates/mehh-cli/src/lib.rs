@@ -110,7 +110,7 @@ pub struct CliArgs {
 
     #[arg(
         long = "provider",
-        help = "Provider name (e.g. anthropic, openai, openrouter, gemini)",
+        help = "Provider name (e.g. anthropic, openai, openrouter)",
         help_heading = "Model & Provider"
     )]
     pub provider: Option<String>,

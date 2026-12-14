@@ -548,21 +548,42 @@ pub(in crate::interactive) fn start_turn_preparation(
                 };
                 let estimated_input_tokens =
                     crate::compaction::estimated_compaction_input_tokens(&prep);
-                let aux_target = auxiliary_snapshot.as_ref().and_then(|a| {
-                    let fits = usize::try_from(a.model.context_window).unwrap_or(usize::MAX)
-                        >= estimated_input_tokens.saturating_add(8192);
-                    if !fits {
-                        return None;
-                    }
-                    let effective_aux_key: Option<&str> = if a.is_same_provider {
-                        effective_lead_key
+                let aux_target = if let Some(ref a) = auxiliary_snapshot {
+                    if a.is_same_provider {
+                        let fits = usize::try_from(a.model.context_window).unwrap_or(usize::MAX)
+                            >= estimated_input_tokens.saturating_add(8192);
+                        (fits
+                            && (effective_lead_key.is_some()
+                                || crate::agent_session::provider_allows_missing_api_key(&a.model)))
+                        .then_some((
+                            a.model.clone(),
+                            Arc::clone(&a.provider),
+                            effective_lead_key.map(str::to_string),
+                        ))
                     } else {
-                        a.existing_key.as_deref()
-                    };
-                    (effective_aux_key.is_some()
-                        || crate::agent_session::provider_allows_missing_api_key(&a.model))
-                    .then_some((&a.model, a.provider.as_ref(), effective_aux_key))
-                });
+                        match SummarizationTargetSnapshot::resolve_candidate_target(
+                            a,
+                            estimated_input_tokens,
+                            false,
+                            auth_file.as_deref(),
+                            models_file.as_deref(),
+                            &cancel,
+                        )
+                        .await
+                        {
+                            Ok(opt) => opt.map(|(m, p, k, _)| (m, p, k)),
+                            Err(_) => {
+                                let _ = tx.send(AgentSignal::PrepAborted {
+                                    op_generation,
+                                    had_mcp_refresh,
+                                });
+                                return;
+                            }
+                        }
+                    }
+                } else {
+                    None
+                };
                 let worker_target = if aux_target.is_none() {
                     worker_snapshot.as_ref().and_then(|w| {
                         let fits = usize::try_from(w.model.context_window).unwrap_or(usize::MAX)
@@ -588,21 +609,25 @@ pub(in crate::interactive) fn start_turn_preparation(
                         };
                         (effective_worker_key.is_some()
                             || crate::agent_session::provider_allows_missing_api_key(&w.model))
-                        .then_some((&w.model, w.provider.as_ref(), effective_worker_key))
+                        .then_some((
+                            w.model.clone(),
+                            Arc::clone(&w.provider),
+                            effective_worker_key.map(str::to_string),
+                        ))
                     })
                 } else {
                     None
                 };
                 let (sum_model, sum_provider, sum_key) = aux_target.or(worker_target).unwrap_or((
-                    &model,
-                    provider.as_ref(),
-                    effective_lead_key,
+                    model.clone(),
+                    Arc::clone(&provider),
+                    effective_lead_key.map(str::to_string),
                 ));
                 match crate::compaction::compact_with_provider(
                     &prep,
-                    sum_model,
-                    sum_provider,
-                    sum_key,
+                    &sum_model,
+                    sum_provider.as_ref(),
+                    sum_key.as_deref(),
                     None,
                     cancel.clone(),
                 )

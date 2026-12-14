@@ -466,7 +466,7 @@ struct AutocompleteCaches<'a> {
     available_themes: Option<&'a mut Option<Vec<String>>>,
     custom_provider_ids: Option<&'a mut Option<Vec<String>>>,
     models: Option<&'a mut Option<(std::time::Instant, Vec<SelectItem>)>>,
-    resume: Option<&'a mut Option<(std::time::Instant, (PathBuf, Option<PathBuf>), Vec<SelectItem>)>>,
+    resume: Option<&'a mut super::state::CachedResumeItems>,
     models_file: Option<&'a Path>,
     discovered_models_file: Option<&'a Path>,
 }
@@ -507,7 +507,7 @@ fn model_autocomplete_items_cached(
 
 fn resume_autocomplete_items_cached(
     session: Option<&AgentSession>,
-    cache: Option<&mut Option<(std::time::Instant, (PathBuf, Option<PathBuf>), Vec<SelectItem>)>>,
+    cache: Option<&mut super::state::CachedResumeItems>,
 ) -> Vec<SelectItem> {
     let key = session
         .map(|s| {

@@ -606,4 +606,23 @@ Use Clippy and avoid unnecessary allocations.
         assert_eq!(fm_mid.get("description").map(String::as_str), Some("kept"));
         assert_eq!(body_mid, "Real body");
     }
+
+    #[test]
+    fn audit_expand_skill_command_case_insensitive() {
+        let dir = std::env::temp_dir().join(format!("mehh_skill_ci_{}", uuid::Uuid::now_v7()));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("SKILL.md");
+        fs::write(&file, "---\nname: myskill\ndescription: demo\n---\nRun $ARGUMENTS").unwrap();
+        let skills = vec![Skill {
+            name: "myskill".to_string(),
+            description: "demo".to_string(),
+            file_path: file,
+            base_dir: dir.clone(),
+            root_dir: Some(fs::canonicalize(&dir).unwrap()),
+            disable_model_invocation: false,
+        }];
+        let expanded = expand_skill_command("/SKILL:MySkill hello", &skills).unwrap();
+        assert!(expanded.contains("Run $ARGUMENTS"));
+        let _ = fs::remove_dir_all(dir);
+    }
 }

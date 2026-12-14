@@ -44,21 +44,6 @@ pub fn resolve_provider_env_var(provider: &str) -> Option<String> {
         return None;
     }
     let p = trimmed_provider.to_ascii_lowercase();
-    if p == "bedrock" || p == "amazon-bedrock" {
-        if let Some(bearer) = non_empty_env("AWS_BEARER_TOKEN_BEDROCK") {
-            return Some(bearer);
-        }
-        if let Some(api_key) = non_empty_env("BEDROCK_API_KEY") {
-            return Some(api_key);
-        }
-        if let (Some(ak), Some(_sk)) = (
-            non_empty_env("AWS_ACCESS_KEY_ID"),
-            non_empty_env("AWS_SECRET_ACCESS_KEY"),
-        ) {
-            return Some(ak);
-        }
-        return None;
-    }
     let primary_var = env_api_key_name(&p);
     if primary_var != "API_KEY" {
         if let Some(trimmed) = non_empty_env(primary_var) {
@@ -72,13 +57,6 @@ pub fn resolve_provider_env_var(provider: &str) -> Option<String> {
             trimmed_provider.to_ascii_uppercase().replace('-', "_")
         );
         if let Some(trimmed) = non_empty_env(&var_name) {
-            return Some(trimmed);
-        }
-    }
-
-    // Provider aliases and fallbacks
-    if p == "google" || p == "gemini" {
-        if let Some(trimmed) = non_empty_env("GOOGLE_API_KEY") {
             return Some(trimmed);
         }
     }
@@ -1810,11 +1788,6 @@ mod tests {
         .unwrap();
 
         let prev_openai = std::env::var_os("OPENAI_API_KEY");
-        let prev_bearer = std::env::var_os("AWS_BEARER_TOKEN_BEDROCK");
-        let prev_ak = std::env::var_os("AWS_ACCESS_KEY_ID");
-        let prev_sk = std::env::var_os("AWS_SECRET_ACCESS_KEY");
-        let prev_bedrock_api = std::env::var_os("BEDROCK_API_KEY");
-
         std::env::set_var("OPENAI_API_KEY", "env-openai-key");
         let list = list_connected_providers(Some(&auth_file), &reg).unwrap();
         let openai = list.iter().find(|p| p.provider_id == "openai").unwrap();
@@ -1824,48 +1797,11 @@ mod tests {
             "list_connected_providers must prioritize EnvVar over AuthFile to match runtime resolution"
         );
 
-        // I7.4b: AWS_ACCESS_KEY_ID without AWS_SECRET_ACCESS_KEY must NOT resolve for Bedrock/amazon-bedrock.
-        std::env::remove_var("AWS_BEARER_TOKEN_BEDROCK");
-        std::env::remove_var("BEDROCK_API_KEY");
-        std::env::remove_var("AWS_SECRET_ACCESS_KEY");
-        std::env::set_var("AWS_ACCESS_KEY_ID", "AKIAONLYACCESS");
-        assert_eq!(resolve_provider_env_var("amazon-bedrock"), None);
-        assert_eq!(resolve_provider_env_var("bedrock"), None);
-
-        // AWS_PROFILE alone must NOT produce a synthetic Bearer key or shadow auth.json credentials.
-        let prev_profile = std::env::var_os("AWS_PROFILE");
-        std::env::remove_var("AWS_ACCESS_KEY_ID");
-        std::env::set_var("AWS_PROFILE", "prod-profile");
-        assert_eq!(resolve_provider_env_var("amazon-bedrock"), None);
-        assert_eq!(resolve_provider_env_var("bedrock"), None);
-
-        // With AWS_BEARER_TOKEN_BEDROCK + AWS_ACCESS_KEY_ID + AWS_SECRET_ACCESS_KEY, bearer wins on both aliases.
-        std::env::set_var("AWS_ACCESS_KEY_ID", "AKIAONLYACCESS");
-        std::env::set_var("AWS_SECRET_ACCESS_KEY", "secret-key");
-        assert_eq!(
-            resolve_provider_env_var("bedrock").as_deref(),
-            Some("AKIAONLYACCESS")
-        );
-        std::env::set_var("AWS_BEARER_TOKEN_BEDROCK", "bearer-tok");
-        assert_eq!(
-            resolve_provider_env_var("amazon-bedrock").as_deref(),
-            Some("bearer-tok")
-        );
-        assert_eq!(
-            resolve_provider_env_var("bedrock").as_deref(),
-            Some("bearer-tok")
-        );
-
         let restore = |k: &str, v: Option<std::ffi::OsString>| match v {
             Some(val) => std::env::set_var(k, val),
             None => std::env::remove_var(k),
         };
-        restore("AWS_PROFILE", prev_profile);
         restore("OPENAI_API_KEY", prev_openai.clone());
-        restore("AWS_BEARER_TOKEN_BEDROCK", prev_bearer);
-        restore("AWS_ACCESS_KEY_ID", prev_ak);
-        restore("AWS_SECRET_ACCESS_KEY", prev_sk);
-        restore("BEDROCK_API_KEY", prev_bedrock_api);
 
         // I7.4c: Proactive refresh failure while token is still unexpired (< 60s remaining)
         // must fall back to the still-valid access token; expired tokens still fail closed.

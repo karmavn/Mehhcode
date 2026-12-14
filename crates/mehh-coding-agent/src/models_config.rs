@@ -110,12 +110,7 @@ fn insert_header_ci(map: &mut HashMap<String, String>, key: &str, value: String)
 }
 
 fn normalize_catalog_provider(provider: &str) -> String {
-    match provider.trim().to_ascii_lowercase().as_str() {
-        "gemini" => "google".to_string(),
-        "bedrock" => "amazon-bedrock".to_string(),
-        "azure" | "azure-openai" => "azure-openai-responses".to_string(),
-        other => other.to_string(),
-    }
+    provider.trim().to_ascii_lowercase()
 }
 
 fn load_discovered_models_or_heal(
@@ -1435,15 +1430,11 @@ impl ModelRegistry {
     }
 }
 
-fn default_api_for_provider(provider: &str) -> &'static str {
+/// Returns the default API wire protocol for a provider ID.
+pub fn default_api_for_provider(provider: &str) -> &'static str {
     match provider.trim().to_ascii_lowercase().as_str() {
         "anthropic" => "anthropic-messages",
         "openai" | "openai-responses" | "openai-codex" | "openai-chatgpt" => "openai-responses",
-        "google" | "gemini" => "google-generative-ai",
-        "google-vertex" => "google-vertex",
-        "mistral" => "mistral-conversations",
-        "amazon-bedrock" | "bedrock" => "bedrock-converse-stream",
-        "azure" | "azure-openai" | "azure-openai-responses" => "azure-openai-responses",
         _ => "openai-completions",
     }
 }

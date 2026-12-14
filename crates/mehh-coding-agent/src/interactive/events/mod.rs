@@ -107,13 +107,6 @@ fn sync_editor_theme(editor: &mut Editor, state: &InteractiveState, last_gen: &m
     }
 }
 
-pub(super) fn provider_supports_ambient_auth(provider: &str) -> bool {
-    matches!(
-        provider.trim().to_ascii_lowercase().as_str(),
-        "amazon-bedrock" | "bedrock" | "google-vertex"
-    )
-}
-
 fn restore_terminal_best_effort() {
     #[cfg(not(windows))]
     let _ = crossterm::execute!(
@@ -447,7 +440,6 @@ async fn dispatch_foreground_prompt(
     renderer: &mut TuiRenderer,
 ) -> bool {
     if !session.model.provider.eq_ignore_ascii_case("faux")
-        && !provider_supports_ambient_auth(&session.model.provider)
         && session.api_key.is_none()
         && state.connected_provider_count == 0
     {
@@ -483,30 +475,7 @@ async fn dispatch_foreground_prompt(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(in crate::interactive) async fn launch_foreground_turn(
-    trimmed: String,
-    submitted: String,
-    session: &mut AgentSession,
-    state: &mut InteractiveState,
-    mcp_refresh_targets: Option<Vec<crate::mcp_manager::McpToolRefreshTarget>>,
-    agent_tx: &tokio::sync::mpsc::UnboundedSender<AgentSignal>,
-    turn_running: &mut bool,
-) {
-    launch_foreground_turn_with_expand(
-        trimmed,
-        submitted,
-        true,
-        session,
-        state,
-        mcp_refresh_targets,
-        agent_tx,
-        turn_running,
-    )
-    .await;
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn launch_foreground_turn_with_expand(
+pub(in crate::interactive) async fn launch_foreground_turn_with_expand(
     trimmed: String,
     submitted: String,
     expand_input: bool,
@@ -554,6 +523,38 @@ async fn launch_foreground_turn_with_expand(
     *turn_running = true;
 }
 
+/// Launches a deferred `pending_startup_prompt` only after initial startup MCP and any follow-up
+/// MCP reconnect finish cleanly and no foreground turn is already active.
+pub(in crate::interactive) async fn maybe_launch_pending_startup_prompt(
+    session: &mut AgentSession,
+    state: &mut InteractiveState,
+    agent_tx: &tokio::sync::mpsc::UnboundedSender<AgentSignal>,
+    turn_running: &mut bool,
+) -> bool {
+    if state.mcp_connecting
+        || state.pending_mcp_reconnect.is_some()
+        || state.mcp_reconnect_handle.is_some()
+        || *turn_running
+    {
+        return false;
+    }
+    let Some((trimmed, submitted, expand_input)) = state.pending_startup_prompt.take() else {
+        return false;
+    };
+    launch_foreground_turn_with_expand(
+        trimmed,
+        submitted,
+        expand_input,
+        session,
+        state,
+        None,
+        agent_tx,
+        turn_running,
+    )
+    .await;
+    true
+}
+
 pub(in crate::interactive) async fn apply_startup_mcp_signal(
     completion: (u64, Result<McpManager, String>),
     mcp_slot: &mut Option<McpManager>,
@@ -574,7 +575,6 @@ pub(in crate::interactive) async fn apply_startup_mcp_signal(
     state.mcp_connecting = false;
     let startup_snapshot = state.startup_mcp_sandbox_snapshot.take();
     let needs_reload = std::mem::take(&mut state.startup_mcp_reload_requested);
-    let mut deferred_for_reconnect = false;
     match result {
         Ok(mut mgr) => {
             let sandbox_changed = startup_snapshot
@@ -605,9 +605,11 @@ pub(in crate::interactive) async fn apply_startup_mcp_signal(
                 reload_queued = true;
             }
             if reload_queued {
-                deferred_for_reconnect = true;
                 sync_mcp_tools(session, Vec::new());
                 state.mcp_summaries = mgr.summaries().to_vec();
+                if state.pending_startup_prompt.is_some() {
+                    state.begin_busy_operation("Reconnecting MCP servers...");
+                }
             } else {
                 state.mcp_summaries = mgr.summaries().to_vec();
                 sync_mcp_tools(session, mgr.tools().to_vec());
@@ -628,21 +630,7 @@ pub(in crate::interactive) async fn apply_startup_mcp_signal(
             )));
         }
     }
-    if !deferred_for_reconnect {
-        if let Some((trimmed, submitted, expand_input)) = state.pending_startup_prompt.take() {
-            launch_foreground_turn_with_expand(
-                trimmed,
-                submitted,
-                expand_input,
-                session,
-                state,
-                None,
-                agent_tx,
-                turn_running,
-            )
-            .await;
-        }
-    }
+    maybe_launch_pending_startup_prompt(session, state, agent_tx, turn_running).await;
 }
 
 enum McpManagerSlot<'a> {
@@ -753,7 +741,9 @@ async fn drain_signals_before_input(
     )
     .await;
     apply_running_transition(running_opt, turn_running, background_busy);
-    (drained_any, reconnected)
+    let launched =
+        maybe_launch_pending_startup_prompt(session, state, agent_tx, turn_running).await;
+    (drained_any, reconnected || launched)
 }
 
 pub(in crate::interactive) async fn handle_cycle_model_hotkey(
@@ -972,9 +962,7 @@ async fn run_interactive_mode_inner(
     };
     state.set_cached_custom_providers_from_registry(&startup_reg);
     let is_faux_provider = session.model.provider.eq_ignore_ascii_case("faux");
-    let has_direct_or_ambient_auth = is_faux_provider
-        || session.api_key.is_some()
-        || provider_supports_ambient_auth(&session.model.provider);
+    let has_direct_or_ambient_auth = is_faux_provider || session.api_key.is_some();
     if has_direct_or_ambient_auth {
         state.connected_provider_count = usize::from(!is_faux_provider);
         session.sync_thinking_for_model(false);
@@ -2149,9 +2137,23 @@ async fn run_interactive_mode_inner(
                             &mut state,
                         )
                         .await;
+                        maybe_launch_pending_startup_prompt(
+                            session,
+                            &mut state,
+                            &agent_tx,
+                            &mut turn_running,
+                        )
+                        .await;
                         should_render = true;
                     } else if let AgentSignal::McpReconnectPanicked { generation } = sig {
                         finish_mcp_reconnect_panicked_signal(generation, &mut state);
+                        maybe_launch_pending_startup_prompt(
+                            session,
+                            &mut state,
+                            &agent_tx,
+                            &mut turn_running,
+                        )
+                        .await;
                         should_render = true;
                     } else if let AgentSignal::McpSandboxReconnected {
                         generation,
@@ -2166,6 +2168,13 @@ async fn run_interactive_mode_inner(
                             &mut state,
                         )
                         .await;
+                        maybe_launch_pending_startup_prompt(
+                            session,
+                            &mut state,
+                            &agent_tx,
+                            &mut turn_running,
+                        )
+                        .await;
                         should_render = true;
                     } else if let AgentSignal::McpSandboxReconnectPanicked {
                         generation,
@@ -2178,6 +2187,13 @@ async fn run_interactive_mode_inner(
                             mcp_manager.as_deref_mut(),
                             session,
                             &mut state,
+                        )
+                        .await;
+                        maybe_launch_pending_startup_prompt(
+                            session,
+                            &mut state,
+                            &agent_tx,
+                            &mut turn_running,
                         )
                         .await;
                         should_render = true;
@@ -2251,6 +2267,13 @@ async fn run_interactive_mode_inner(
                     )
                     .await;
                 }
+                should_render |= maybe_launch_pending_startup_prompt(
+                    session,
+                    &mut state,
+                    &agent_tx,
+                    &mut turn_running,
+                )
+                .await;
                 if should_render {
                     render_and_mark_approval(
                         &mut state,

@@ -1798,10 +1798,20 @@ pub(in crate::interactive) async fn drain_agent_signals_report_async(
                 state,
             )
             .await;
+            if super::maybe_launch_pending_startup_prompt(session, state, agent_tx, &mut running)
+                .await
+            {
+                next_running = Some(running);
+            }
             continue;
         }
         if let AgentSignal::McpReconnectPanicked { generation } = signal {
             super::tasks::finish_mcp_reconnect_panicked_signal(generation, state);
+            if super::maybe_launch_pending_startup_prompt(session, state, agent_tx, &mut running)
+                .await
+            {
+                next_running = Some(running);
+            }
             continue;
         }
         if let AgentSignal::McpSandboxReconnected {
@@ -1817,6 +1827,11 @@ pub(in crate::interactive) async fn drain_agent_signals_report_async(
                 state,
             )
             .await;
+            if super::maybe_launch_pending_startup_prompt(session, state, agent_tx, &mut running)
+                .await
+            {
+                next_running = Some(running);
+            }
             continue;
         }
         if let AgentSignal::McpSandboxReconnectPanicked {
@@ -1832,6 +1847,11 @@ pub(in crate::interactive) async fn drain_agent_signals_report_async(
                 state,
             )
             .await;
+            if super::maybe_launch_pending_startup_prompt(session, state, agent_tx, &mut running)
+                .await
+            {
+                next_running = Some(running);
+            }
             continue;
         }
         let outcome = handle_agent_signal_async(signal, session, state, agent_tx).await;

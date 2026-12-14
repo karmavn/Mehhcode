@@ -56,15 +56,6 @@ pub const KNOWN_PROVIDERS: &[ProviderSpec] = &[
         supports_live_models: true,
     },
     ProviderSpec {
-        id: "google",
-        display_name: "Google (Gemini)",
-        api: "google-generative-ai",
-        default_base_url: "https://generativelanguage.googleapis.com/v1beta",
-        env_var: "GEMINI_API_KEY",
-        auth_methods: &[ProviderAuthMethod::ApiKey],
-        supports_live_models: true,
-    },
-    ProviderSpec {
         id: "openrouter",
         display_name: "OpenRouter",
         api: "openai-completions",
@@ -106,15 +97,6 @@ pub const KNOWN_PROVIDERS: &[ProviderSpec] = &[
         api: "openai-completions",
         default_base_url: "https://api.x.ai/v1",
         env_var: "XAI_API_KEY",
-        auth_methods: &[ProviderAuthMethod::ApiKey],
-        supports_live_models: true,
-    },
-    ProviderSpec {
-        id: "mistral",
-        display_name: "Mistral",
-        api: "mistral-conversations",
-        default_base_url: "https://api.mistral.ai/v1",
-        env_var: "MISTRAL_API_KEY",
         auth_methods: &[ProviderAuthMethod::ApiKey],
         supports_live_models: true,
     },
@@ -192,11 +174,8 @@ pub fn model_thinking_profile(model: &Model) -> ModelThinkingProfile {
     let id_lower = model.id.trim().to_ascii_lowercase();
     let bare_id = id_lower.rsplit('/').next().unwrap_or(&id_lower);
 
-    let is_bedrock = model.provider.eq_ignore_ascii_case("amazon-bedrock")
-        || model.api.eq_ignore_ascii_case("bedrock-converse-stream");
     if model.provider.eq_ignore_ascii_case("anthropic")
         || model.api.eq_ignore_ascii_case("anthropic-messages")
-        || (is_bedrock && is_anthropic_claude_model(model))
     {
         if let Some(cv) = claude_version_for_model(model) {
             if cv.major >= 5 || (cv.major == 4 && cv.minor.unwrap_or(0) >= 6) {
@@ -309,14 +288,6 @@ pub fn model_thinking_profile(model: &Model) -> ModelThinkingProfile {
                 };
             }
         }
-    }
-
-    if model.provider.eq_ignore_ascii_case("google")
-        || model.provider.eq_ignore_ascii_case("google-vertex")
-        || model.api.eq_ignore_ascii_case("google-generative-ai")
-        || model.api.eq_ignore_ascii_case("google-vertex")
-    {
-        return gemini_thinking_profile(bare_id);
     }
 
     if !model.provider.eq_ignore_ascii_case("openrouter")
@@ -467,143 +438,9 @@ pub(crate) fn parse_claude_version(raw: &str) -> Option<ClaudeVersion> {
     None
 }
 
-/// Returns true when `model` identifies an Anthropic Claude model by ID or display name.
-pub(crate) fn is_anthropic_claude_model(model: &Model) -> bool {
-    let id = model.id.trim().to_ascii_lowercase();
-    let bare = id.rsplit('/').next().unwrap_or(&id);
-    let name = model.name.trim().to_ascii_lowercase();
-    id.contains("anthropic.claude")
-        || id.contains("anthropic/claude")
-        || bare.starts_with("claude-")
-        || name.contains("anthropic.claude")
-        || name.contains("anthropic/claude")
-        || name.contains("claude")
-}
-
-/// Parses Claude generation metadata from `model.id` or `model.name` (supporting Bedrock inference profile ARNs).
+/// Parses Claude generation metadata from `model.id` or `model.name`.
 pub(crate) fn claude_version_for_model(model: &Model) -> Option<ClaudeVersion> {
     parse_claude_version(&model.id).or_else(|| parse_claude_version(&model.name))
-}
-
-pub(crate) fn bare_gemini_id(model_id: &str) -> String {
-    let lower = model_id.trim().to_ascii_lowercase();
-    lower.rsplit('/').next().unwrap_or(&lower).to_string()
-}
-
-/// Returns true for Gemini 3+ and 4+ models that accept string `thinkingLevel`
-/// instead of numeric `thinkingBudget`.
-pub(crate) fn gemini_uses_thinking_level(model_id: &str) -> bool {
-    let bare = bare_gemini_id(model_id);
-    parse_gemini_version(&bare).is_some_and(|(maj, _)| maj >= 3)
-}
-
-/// Returns true for Gemini 3.6+ / 3.5-flash-lite / 4+ models where sampling parameters
-/// (`temperature`, `top_p`, `top_k`) are deprecated/ignored and omitted from payloads.
-pub(crate) fn gemini_ignores_sampling_params(model_id: &str) -> bool {
-    let bare = bare_gemini_id(model_id);
-    parse_gemini_version(&bare).is_some_and(|(maj, min)| {
-        maj >= 4 || (maj == 3 && (min.unwrap_or(0) >= 6 || (min == Some(5) && bare.contains("flash-lite"))))
-    })
-}
-
-fn gemini_thinking_profile(bare_id: &str) -> ModelThinkingProfile {
-    if let Some((maj, min)) = parse_gemini_version(bare_id) {
-        if maj >= 4 {
-            if bare_id.starts_with("gemini-4-neon") || bare_id.starts_with("gemini-4-hydrogen") {
-                return ModelThinkingProfile {
-                    supported: true,
-                    levels: vec![
-                        ThinkingLevel::Low,
-                        ThinkingLevel::Medium,
-                        ThinkingLevel::High,
-                        ThinkingLevel::Xhigh,
-                    ],
-                    default_level: ThinkingLevel::High,
-                    can_disable: false,
-                };
-            }
-            return ModelThinkingProfile {
-                supported: true,
-                levels: vec![
-                    ThinkingLevel::Low,
-                    ThinkingLevel::Medium,
-                    ThinkingLevel::High,
-                ],
-                default_level: ThinkingLevel::Medium,
-                can_disable: false,
-            };
-        }
-
-        if maj == 3 {
-            let is_pro = bare_id.ends_with("-pro") || bare_id.contains("-pro-");
-            let is_flash_lite = bare_id.contains("flash-lite");
-            let is_flash = bare_id.contains("-flash");
-            if is_pro {
-                let levels = if min.is_some_and(|m| m >= 1) {
-                    vec![ThinkingLevel::Low, ThinkingLevel::Medium, ThinkingLevel::High]
-                } else {
-                    vec![ThinkingLevel::Low, ThinkingLevel::High]
-                };
-                return ModelThinkingProfile {
-                    supported: true,
-                    levels,
-                    default_level: ThinkingLevel::High,
-                    can_disable: false,
-                };
-            }
-            if min.is_some_and(|m| m >= 8) && is_flash {
-                return ModelThinkingProfile {
-                    supported: true,
-                    levels: vec![ThinkingLevel::Low, ThinkingLevel::Medium, ThinkingLevel::High],
-                    default_level: ThinkingLevel::Medium,
-                    can_disable: false,
-                };
-            }
-            let default_level = if is_flash_lite {
-                ThinkingLevel::Minimal
-            } else if is_flash && min.is_none_or(|m| m == 0) {
-                ThinkingLevel::High
-            } else {
-                ThinkingLevel::Medium
-            };
-            return ModelThinkingProfile {
-                supported: true,
-                levels: vec![
-                    ThinkingLevel::Minimal,
-                    ThinkingLevel::Low,
-                    ThinkingLevel::Medium,
-                    ThinkingLevel::High,
-                ],
-                default_level,
-                can_disable: false,
-            };
-        }
-    }
-
-    if bare_id.starts_with("gemini-2.5-pro") {
-        return ModelThinkingProfile {
-            supported: true,
-            levels: vec![
-                ThinkingLevel::Low,
-                ThinkingLevel::Medium,
-                ThinkingLevel::High,
-            ],
-            default_level: ThinkingLevel::Medium,
-            can_disable: false,
-        };
-    }
-
-    ModelThinkingProfile {
-        supported: true,
-        levels: vec![
-            ThinkingLevel::Off,
-            ThinkingLevel::Low,
-            ThinkingLevel::Medium,
-            ThinkingLevel::High,
-        ],
-        default_level: ThinkingLevel::Medium,
-        can_disable: true,
-    }
 }
 
 /// Parses OpenAI `gpt-<major>[.<minor>]` chat model versions, excluding utility models (`gpt-image`, `gpt-audio`, `gpt-realtime`).
@@ -636,21 +473,6 @@ pub(crate) fn is_openai_o_series(bare_lower: &str) -> bool {
         return false;
     };
     major >= 1 && (tail.is_empty() || tail.starts_with('-') || tail.starts_with('.'))
-}
-
-fn parse_gemini_version(bare_lower: &str) -> Option<(u32, Option<u32>)> {
-    let rest = bare_lower.strip_prefix("gemini-")?;
-    let (major, tail, _) = parse_leading_u32(rest)?;
-    if tail.is_empty() || tail.starts_with('-') {
-        return Some((major, None));
-    }
-    if let Some(after_dot) = tail.strip_prefix('.') {
-        let (minor, after_minor, digits_len) = parse_leading_u32(after_dot)?;
-        if digits_len <= 2 && (after_minor.is_empty() || after_minor.starts_with('-')) {
-            return Some((major, Some(minor)));
-        }
-    }
-    None
 }
 
 fn parse_grok_version(bare_lower: &str) -> Option<u32> {
@@ -734,7 +556,7 @@ fn is_legacy_non_reasoning_claude(bare_lower: &str) -> bool {
         .any(|p| tail == p.trim_end_matches('-') || tail.starts_with(p))
 }
 
-/// Infers the canonical provider ID (`"anthropic"`, `"openai"`, `"google"`, `"mistral"`, `"xai"`, `"deepseek"`)
+/// Infers the canonical provider ID (`"anthropic"`, `"openai"`, `"xai"`, `"deepseek"`)
 /// from a bare model ID's naming family when unambiguous.
 pub fn infer_provider_from_model_id(model_id: &str) -> Option<&'static str> {
     let lower = model_id.trim().to_ascii_lowercase();
@@ -751,16 +573,6 @@ pub fn infer_provider_from_model_id(model_id: &str) -> Option<&'static str> {
         || is_openai_o_series(bare)
     {
         Some("openai")
-    } else if bare.starts_with("gemini-") {
-        Some("google")
-    } else if bare.starts_with("mistral-")
-        || bare.starts_with("codestral-")
-        || bare.starts_with("pixtral-")
-        || bare.starts_with("magistral-")
-        || bare.starts_with("ministral-")
-        || bare.starts_with("devstral-")
-    {
-        Some("mistral")
     } else if bare.starts_with("grok-") {
         Some("xai")
     } else if bare.starts_with("deepseek-") {
@@ -774,11 +586,7 @@ pub fn infer_provider_from_model_id(model_id: &str) -> Option<&'static str> {
 /// (allowing forward-compatible selection of newly released provider models before catalog/cache refresh).
 pub fn is_known_model_family_id(model_id: &str) -> bool {
     let lower = model_id.trim().to_ascii_lowercase();
-    if infer_provider_from_model_id(&lower).is_some() {
-        return true;
-    }
-    // Bedrock regional / global Claude model IDs (`global.anthropic.claude-...`, `anthropic.claude-...`)
-    lower.contains("anthropic.claude-")
+    infer_provider_from_model_id(&lower).is_some()
 }
 
 /// Infers whether a model ID supports extended thinking / reasoning from naming conventions.
@@ -809,8 +617,6 @@ pub fn infer_reasoning_capability(_provider: &str, model_id: &str) -> bool {
         "gpt-4-",
         "gpt-4",
         "gpt-3.5",
-        "gemini-1.",
-        "gemini-2.0-",
         "deepseek-chat",
         "deepseek-v3",
     ];
@@ -836,12 +642,6 @@ pub fn infer_reasoning_capability(_provider: &str, model_id: &str) -> bool {
 
     if is_openai_o_series(bare)
         || parse_openai_gpt_version(bare).is_some_and(|(maj, _)| maj >= 5)
-    {
-        return true;
-    }
-
-    if parse_gemini_version(bare)
-        .is_some_and(|(maj, min)| maj >= 3 || (maj == 2 && min.unwrap_or(0) >= 5))
     {
         return true;
     }
@@ -911,13 +711,6 @@ fn family_defaults(_provider: &str, model_id: &str) -> (u64, u64, Vec<String>) {
             return (200_000, 8_192, vision);
         }
         return (200_000, 64_000, vision);
-    }
-
-    if let Some((maj, min)) = parse_gemini_version(bare) {
-        if maj >= 3 || (maj == 2 && min.unwrap_or(0) >= 5) {
-            return (1_000_000, 65_536, vision);
-        }
-        return (1_000_000, 8_192, vision);
     }
 
     if let Some((maj, _)) = parse_openai_gpt_version(bare) {
@@ -1126,9 +919,7 @@ fn enrich_discovered_model_indexed(
     if enriched.input.is_empty() {
         enriched.input = default_input;
     }
-    let is_claude_api = enriched.api.eq_ignore_ascii_case("anthropic-messages")
-        || (enriched.api.eq_ignore_ascii_case("bedrock-converse-stream")
-            && is_anthropic_claude_model(&enriched));
+    let is_claude_api = enriched.api.eq_ignore_ascii_case("anthropic-messages");
     if is_claude_api {
         if claude_ver.is_some_and(|v| v.major >= 5 || (v.major == 4 && v.minor.unwrap_or(0) >= 6)) {
             let compat = enriched.compat.get_or_insert_with(ModelCompat::default);
@@ -1220,30 +1011,6 @@ struct AnthropicModelItem {
     id: String,
     #[serde(default)]
     display_name: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct GoogleModelsResponse {
-    models: Vec<GoogleModelItem>,
-    #[serde(default)]
-    next_page_token: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct GoogleModelItem {
-    name: String,
-    #[serde(default)]
-    display_name: Option<String>,
-    #[serde(default)]
-    supported_generation_methods: Vec<String>,
-    #[serde(default)]
-    input_token_limit: Option<u64>,
-    #[serde(default)]
-    output_token_limit: Option<u64>,
-    #[serde(default)]
-    thinking: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1395,69 +1162,6 @@ fn parse_anthropic_models_page(
         })
         .collect();
     Ok((models, next_cursor))
-}
-
-fn parse_google_models_page(
-    bytes: &[u8],
-    provider: &str,
-    base_url: &str,
-    api: &str,
-) -> Result<(Vec<RawDiscoveredModel>, Option<String>), String> {
-    let parsed: GoogleModelsResponse = serde_json::from_slice(bytes)
-        .map_err(|e| format!("Failed to parse Google models response: {e}"))?;
-    let next_token = parsed
-        .next_page_token
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-
-    let mut models = Vec::new();
-    for item in parsed.models {
-        let supports_generate = item
-            .supported_generation_methods
-            .iter()
-            .any(|m| m.eq_ignore_ascii_case("generateContent"));
-        if !supports_generate {
-            continue;
-        }
-        let id = item
-            .name
-            .strip_prefix("models/")
-            .unwrap_or(&item.name)
-            .trim()
-            .to_string();
-        if id.is_empty() {
-            continue;
-        }
-        let lower = id.to_ascii_lowercase();
-        if is_utility_model_id(&lower) || lower.contains("aqa") {
-            continue;
-        }
-        let explicit_reasoning = match &item.thinking {
-            Some(serde_json::Value::Bool(b)) => Some(*b),
-            Some(serde_json::Value::Object(_)) => Some(true),
-            _ => None,
-        };
-        models.push(RawDiscoveredModel {
-            model: Model {
-                id,
-                name: item
-                    .display_name
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_default(),
-                api: api.to_string(),
-                provider: provider.to_string(),
-                base_url: base_url.to_string(),
-                reasoning: explicit_reasoning.unwrap_or(false),
-                context_window: item.input_token_limit.unwrap_or(0),
-                max_tokens: item.output_token_limit.unwrap_or(0),
-                ..Default::default()
-            },
-            explicit_reasoning,
-            explicit_cost: None,
-        });
-    }
-    Ok((models, next_token))
 }
 
 fn parse_openrouter_models(
@@ -1785,27 +1489,6 @@ pub async fn fetch_provider_models_with_headers(
                 }
                 (url, headers)
             }
-            "google-generative-ai" => {
-                let mut query_pairs = vec![("pageSize", "200")];
-                if let Some(ref token) = page_cursor {
-                    query_pairs.push(("pageToken", token.as_str()));
-                }
-                let url = append_discovery_path_and_query(&parsed_url, &["models"], &query_pairs)?;
-                let mut headers = reqwest::header::HeaderMap::new();
-                if let Some(key) = trimmed_key {
-                    let val = reqwest::header::HeaderValue::from_str(key).map_err(|e| {
-                        redact_error_body(
-                            &format!("Invalid x-goog-api-key header for {provider_norm}: {e}"),
-                            secrets,
-                        )
-                    })?;
-                    headers.insert(
-                        reqwest::header::HeaderName::from_static("x-goog-api-key"),
-                        val,
-                    );
-                }
-                (url, headers)
-            }
             _ => {
                 let url = append_discovery_path_and_query(&parsed_url, &["models"], &[])?;
                 let mut headers = reqwest::header::HeaderMap::new();
@@ -1888,9 +1571,6 @@ pub async fn fetch_provider_models_with_headers(
         let (page_models, next_cursor) = match canonical_api.as_str() {
             "anthropic-messages" => {
                 parse_anthropic_models_page(&bytes, &provider_norm, &clean_base, parse_api)?
-            }
-            "google-generative-ai" => {
-                parse_google_models_page(&bytes, &provider_norm, &clean_base, parse_api)?
             }
             _ if provider_norm == "openrouter" => (
                 parse_openrouter_models(&bytes, &provider_norm, &clean_base, parse_api)?,
@@ -2054,50 +1734,6 @@ mod tests {
         let req_lower = rx.await.unwrap().to_ascii_lowercase();
         assert!(req_lower.contains("authorization: bearer sk-ant-oat01-oauth-token"));
         assert!(req_lower.contains("anthropic-beta: oauth-2025-04-20"));
-    }
-
-    #[tokio::test]
-    async fn test_fetch_google_models_strips_prefix_filters_non_chat_and_reads_thinking() {
-        let body = serde_json::json!({
-            "models": [
-                {
-                    "name": "models/gemini-2.5-pro",
-                    "displayName": "Gemini 2.5 Pro",
-                    "supportedGenerationMethods": ["generateContent", "countTokens"],
-                    "inputTokenLimit": 1048576,
-                    "outputTokenLimit": 65536,
-                    "thinking": true
-                },
-                {
-                    "name": "models/text-embedding-004",
-                    "displayName": "Text Embedding 004",
-                    "supportedGenerationMethods": ["embedContent"]
-                },
-                {
-                    "name": "models/imagen-3.0-generate-002",
-                    "displayName": "Imagen 3",
-                    "supportedGenerationMethods": ["generateContent"]
-                }
-            ]
-        })
-        .to_string();
-        let (base_url, rx) = spawn_mock_http_server("200 OK", &body).await;
-        let client = reqwest::Client::new();
-
-        let models =
-            fetch_provider_models(&client, "google", &base_url, Some("AIzaTestKey"), None)
-                .await
-                .expect("google fetch should succeed");
-
-        let req_raw = rx.await.unwrap();
-        assert!(req_raw.starts_with("GET /models?pageSize=200 "));
-        assert!(!req_raw.contains("AIzaTestKey\r\n") || req_raw.to_ascii_lowercase().contains("x-goog-api-key: aizatestkey"));
-        assert!(!req_raw.contains("?key=") && !req_raw.contains("&key="));
-
-        assert_eq!(models.len(), 1);
-        assert_eq!(models[0].id, "gemini-2.5-pro");
-        assert!(models[0].reasoning);
-        assert_eq!(models[0].api, "google-generative-ai");
     }
 
     #[tokio::test]
@@ -2270,19 +1906,6 @@ mod tests {
         assert!(!p_gpt41.supported);
         assert_eq!(p_gpt41.levels, vec![ThinkingLevel::Off]);
 
-        let gem_pro = enrich_discovered_model(
-            "google",
-            Model {
-                id: "gemini-2.5-pro".to_string(),
-                ..Default::default()
-            },
-            catalog,
-        );
-        let p_gem = model_thinking_profile(&gem_pro);
-        assert!(p_gem.supported);
-        assert!(!p_gem.can_disable);
-        assert_eq!(p_gem.default_level, ThinkingLevel::Medium);
-
         assert!(find_provider_spec("OpenRouter").is_some());
     }
 
@@ -2291,10 +1914,8 @@ mod tests {
         let client = reqwest::Client::new();
         for (prov, body) in [
             ("anthropic", r#"{"error":"bad"}"#),
-            ("google", r#"{"error":{"message":"bad"}}"#),
             ("openrouter", r#"{"error":"bad"}"#),
             ("anthropic", "{}"),
-            ("google", "{}"),
             ("openrouter", "{}"),
         ] {
             let (base_url, _rx) = spawn_mock_http_server("200 OK", body).await;
@@ -2335,23 +1956,6 @@ mod tests {
         assert!(!or_models.iter().find(|m| m.id == "qwen/qwen3-coder").unwrap().reasoning);
         assert!(!or_models.iter().find(|m| m.id == "x-ai/grok-3").unwrap().reasoning);
 
-        // Google explicitly declares thinking: false even on gemini-2.5-*
-        let g_body = serde_json::json!({
-            "models": [
-                {
-                    "name": "models/gemini-2.5-custom-nothink",
-                    "supportedGenerationMethods": ["generateContent"],
-                    "thinking": false
-                }
-            ]
-        })
-        .to_string();
-        let (g_url, _rx2) = spawn_mock_http_server("200 OK", &g_body).await;
-        let g_models = fetch_provider_models(&client, "google", &g_url, Some("gk"), None)
-            .await
-            .unwrap();
-        assert!(!g_models[0].reasoning);
-
         // Tightened heuristics: non-thinking qwen3 and non-mini grok-3 stay false;
         // explicit thinking / grok-3-mini / -r1 stay true.
         assert!(!infer_reasoning_capability("openai", "qwen3-coder"));
@@ -2364,8 +1968,8 @@ mod tests {
         assert!(infer_reasoning_capability("openrouter", "zhipu/glm-5"));
         assert!(infer_reasoning_capability("openrouter", "minimax/minimax-m2"));
         assert!(infer_reasoning_capability("deepseek", "deepseek-flash"));
-        assert_eq!(infer_provider_from_model_id("ministral-8b"), Some("mistral"));
-        assert_eq!(infer_provider_from_model_id("devstral-small"), Some("mistral"));
+        assert_eq!(infer_provider_from_model_id("ministral-8b"), None);
+        assert_eq!(infer_provider_from_model_id("gemini-3.8-flash"), None);
 
         let gpt52 = Model {
             id: "gpt-5.2".to_string(),
@@ -2581,18 +2185,6 @@ mod tests {
         assert!(o5.reasoning);
         assert!(!model_thinking_profile(&o5).can_disable);
 
-        let gem4 = enrich_discovered_model(
-            "google",
-            Model {
-                id: "gemini-4.0-pro".to_string(),
-                ..Default::default()
-            },
-            catalog,
-        );
-        assert!(gem4.reasoning);
-        assert_eq!(gem4.context_window, 1_000_000);
-        assert!(!model_thinking_profile(&gem4).can_disable);
-
         let grok5 = enrich_discovered_model(
             "xai",
             Model {
@@ -2603,232 +2195,11 @@ mod tests {
         );
         assert!(grok5.reasoning);
         assert_eq!(grok5.context_window, 256_000);
-
-        for (id, name, expected_default) in [
-            ("anthropic.claude-opus-5-5", "Claude Opus 5.5 (Bedrock)", ThinkingLevel::Medium),
-            ("global.anthropic.claude-fable-5-2", "Claude Fable 5.2 (Bedrock)", ThinkingLevel::High),
-            (
-                "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/p1",
-                "Claude Fable 5.2",
-                ThinkingLevel::High,
-            ),
-        ] {
-            let m = enrich_discovered_model(
-                "amazon-bedrock",
-                Model {
-                    id: id.to_string(),
-                    name: name.to_string(),
-                    api: "bedrock-converse-stream".to_string(),
-                    provider: "amazon-bedrock".to_string(),
-                    reasoning: true,
-                    ..Default::default()
-                },
-                catalog,
-            );
-            assert_eq!(
-                m.compat.as_ref().and_then(|c| c.force_adaptive_thinking),
-                Some(true),
-                "{id} / {name} must enable adaptive thinking compat"
-            );
-            let prof = model_thinking_profile(&m);
-            assert!(!prof.can_disable, "{id} / {name} Bedrock Claude 5+ cannot disable thinking");
-            assert_eq!(prof.default_level, expected_default, "{id} / {name} default effort");
-            assert_eq!(
-                prof.levels,
-                vec![
-                    ThinkingLevel::Low,
-                    ThinkingLevel::Medium,
-                    ThinkingLevel::High,
-                    ThinkingLevel::Xhigh,
-                    ThinkingLevel::Max,
-                ],
-                "{id} / {name} levels"
-            );
-        }
-    }
-
-    #[test]
-    fn test_gemini_3_and_4_profiles_and_utility_excludes() {
-        let cases: &[(&str, bool, ThinkingLevel, &[ThinkingLevel])] = &[
-            (
-                "gemini-4-neon",
-                false,
-                ThinkingLevel::High,
-                &[
-                    ThinkingLevel::Low,
-                    ThinkingLevel::Medium,
-                    ThinkingLevel::High,
-                    ThinkingLevel::Xhigh,
-                ],
-            ),
-            (
-                "gemini-4-hydrogen",
-                false,
-                ThinkingLevel::High,
-                &[
-                    ThinkingLevel::Low,
-                    ThinkingLevel::Medium,
-                    ThinkingLevel::High,
-                    ThinkingLevel::Xhigh,
-                ],
-            ),
-            (
-                "gemini-4-carbon",
-                false,
-                ThinkingLevel::Medium,
-                &[ThinkingLevel::Low, ThinkingLevel::Medium, ThinkingLevel::High],
-            ),
-            (
-                "gemini-4-argon",
-                false,
-                ThinkingLevel::Medium,
-                &[ThinkingLevel::Low, ThinkingLevel::Medium, ThinkingLevel::High],
-            ),
-            (
-                "gemini-3.8-flash",
-                false,
-                ThinkingLevel::Medium,
-                &[ThinkingLevel::Low, ThinkingLevel::Medium, ThinkingLevel::High],
-            ),
-            (
-                "gemini-3.6-flash",
-                false,
-                ThinkingLevel::Medium,
-                &[
-                    ThinkingLevel::Minimal,
-                    ThinkingLevel::Low,
-                    ThinkingLevel::Medium,
-                    ThinkingLevel::High,
-                ],
-            ),
-            (
-                "gemini-3.5-flash",
-                false,
-                ThinkingLevel::Medium,
-                &[
-                    ThinkingLevel::Minimal,
-                    ThinkingLevel::Low,
-                    ThinkingLevel::Medium,
-                    ThinkingLevel::High,
-                ],
-            ),
-            (
-                "gemini-3.5-flash-lite",
-                false,
-                ThinkingLevel::Minimal,
-                &[
-                    ThinkingLevel::Minimal,
-                    ThinkingLevel::Low,
-                    ThinkingLevel::Medium,
-                    ThinkingLevel::High,
-                ],
-            ),
-            (
-                "gemini-3.1-flash-lite",
-                false,
-                ThinkingLevel::Minimal,
-                &[
-                    ThinkingLevel::Minimal,
-                    ThinkingLevel::Low,
-                    ThinkingLevel::Medium,
-                    ThinkingLevel::High,
-                ],
-            ),
-            (
-                "gemini-3.1-pro-preview",
-                false,
-                ThinkingLevel::High,
-                &[ThinkingLevel::Low, ThinkingLevel::Medium, ThinkingLevel::High],
-            ),
-            (
-                "gemini-3-pro-preview",
-                false,
-                ThinkingLevel::High,
-                &[ThinkingLevel::Low, ThinkingLevel::High],
-            ),
-            (
-                "gemini-3-flash-preview",
-                false,
-                ThinkingLevel::High,
-                &[
-                    ThinkingLevel::Minimal,
-                    ThinkingLevel::Low,
-                    ThinkingLevel::Medium,
-                    ThinkingLevel::High,
-                ],
-            ),
-            (
-                "gemini-2.5-pro",
-                false,
-                ThinkingLevel::Medium,
-                &[ThinkingLevel::Low, ThinkingLevel::Medium, ThinkingLevel::High],
-            ),
-            (
-                "gemini-2.5-flash",
-                true,
-                ThinkingLevel::Medium,
-                &[
-                    ThinkingLevel::Off,
-                    ThinkingLevel::Low,
-                    ThinkingLevel::Medium,
-                    ThinkingLevel::High,
-                ],
-            ),
-        ];
-
-        for (id, can_disable, expected_default, expected_levels) in cases {
-            let m = Model {
-                id: (*id).to_string(),
-                api: "google-generative-ai".to_string(),
-                provider: "google".to_string(),
-                reasoning: true,
-                ..Default::default()
-            };
-            let prof = model_thinking_profile(&m);
-            assert!(prof.supported, "{id} must support thinking");
-            assert_eq!(prof.can_disable, *can_disable, "{id} can_disable");
-            assert_eq!(prof.default_level, *expected_default, "{id} default_level");
-            assert_eq!(prof.levels.as_slice(), *expected_levels, "{id} levels");
-        }
-
-        for non_chat in [
-            "gemini-3.5-transcribe",
-            "gemini-omni-1.2-flash",
-            "gemini-decision-1",
-            "gemini-nano-banana-2.1",
-            "gemini-3-pro-image",
-            "gemini-3.1-flash-lite-image",
-            "gemini-3.8-flash-tts",
-            "gemini-embedding-001",
-        ] {
-            assert!(
-                !infer_reasoning_capability("google", non_chat),
-                "{non_chat} must not be classified as a reasoning chat model"
-            );
-            assert_eq!(
-                infer_provider_from_model_id(non_chat),
-                None,
-                "{non_chat} must be excluded from chat family inference"
-            );
-        }
     }
 
     #[tokio::test]
-    async fn discovery_vertex_auth_live_enrichment_and_family_inference_guards() {
-        // 1. google-vertex live discovery fails fast with explicit error instead of hitting AI Studio /v1/models.
-        let client = reqwest::Client::new();
-        let err = fetch_provider_models(
-            &client,
-            "google-vertex",
-            "https://us-central1-aiplatform.googleapis.com/v1",
-            Some("ya29.vertex-token"),
-            None,
-        )
-        .await
-        .expect_err("vertex discovery must fail fast");
-        assert!(err.to_ascii_lowercase().contains("vertex"), "{err}");
-
-        // 1b. OpenAI/OpenRouter omitted upstream name preserves catalog display name; OpenRouter zero pricing & cache pricing update properly.
+    async fn discovery_live_enrichment_and_family_inference_guards() {
+        // 1. OpenAI/OpenRouter omitted upstream name preserves catalog display name; OpenRouter zero pricing & cache pricing update properly.
         let oa_bytes = serde_json::json!({ "data": [{ "id": "gpt-4.1" }] }).to_string();
         let oa_raw = parse_openai_models(oa_bytes.as_bytes(), "openai", "https://api.openai.com/v1", "openai-responses").unwrap();
         let oa_enriched = enrich_discovered_model("openai", oa_raw.into_iter().next().unwrap().model, crate::builtin_models_slice());
@@ -2886,13 +2257,7 @@ mod tests {
 
         // 3. claude-v2 and claude-4-0-haiku are not falsely marked reasoning, while bare claude-3-7-sonnet counts as Anthropic Claude.
         assert!(!infer_reasoning_capability("anthropic", "claude-v2"));
-        assert!(!infer_reasoning_capability("amazon-bedrock", "anthropic.claude-v2:1"));
         assert!(!infer_reasoning_capability("anthropic", "claude-4-0-haiku"));
-        let bare_claude = Model {
-            id: "claude-3-7-sonnet".to_string(),
-            ..Default::default()
-        };
-        assert!(is_anthropic_claude_model(&bare_claude));
     }
 
     #[tokio::test]
@@ -2974,17 +2339,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn live_discovery_rejects_bedrock_azure_and_vertex_without_http_request() {
-        assert!(!provider_supports_live_models_api("google-vertex", None));
-        assert!(!provider_supports_live_models_api("amazon-bedrock", None));
-        assert!(!provider_supports_live_models_api("bedrock", None));
-        assert!(!provider_supports_live_models_api("azure-openai-responses", None));
-        assert!(!provider_supports_live_models_api("azure-openai", None));
-        assert!(!provider_supports_live_models_api("custom", Some("bedrock-converse-stream")));
-        assert!(!provider_supports_live_models_api("custom", Some("azure-openai-responses")));
+    async fn live_discovery_rejects_faux_without_http_request() {
+        assert!(!provider_supports_live_models_api("faux", None));
+        assert!(!provider_supports_live_models_api("custom", Some("faux")));
         assert!(provider_supports_live_models_api("openai", None));
 
-        // Bind a real listener and verify zero TCP connections are attempted.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -2996,23 +2355,17 @@ mod tests {
         });
         let base_url = format!("http://{addr}/v1");
         let client = reqwest::Client::new();
-        for (prov, api_ov) in [
-            ("amazon-bedrock", None),
-            ("azure-openai-responses", None),
-            ("google-vertex", None),
-            ("custom-gw", Some("bedrock-converse-stream")),
-            ("custom-gw", Some("azure-openai-responses")),
-        ] {
+        for (prov, api_ov) in [("faux", None), ("custom-gw", Some("faux"))] {
             let err = fetch_provider_models_with_headers(
                 &client,
                 prov,
                 &base_url,
-                Some("AKIASECRETKEYEXAMPLE"),
+                Some("SECRETKEYEXAMPLE"),
                 api_ov,
                 None,
             )
             .await
-            .expect_err("non-/models cloud provider must fail before HTTP request");
+            .expect_err("faux provider must fail before HTTP request");
             assert!(err.contains("live discovery"), "{prov}: {err}");
         }
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
