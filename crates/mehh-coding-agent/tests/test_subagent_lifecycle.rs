@@ -263,7 +263,7 @@ async fn timeout_secs_is_clamped_to_schema_minimum() {
     let mut params = serde_json::Map::new();
     params.insert("prompt".into(), serde_json::json!("hi"));
     params.insert("timeout_secs".into(), serde_json::json!(0));
-    let res = sub
+    let err = sub
         .execute(
             "tc_clamp",
             params,
@@ -271,15 +271,12 @@ async fn timeout_secs_is_clamped_to_schema_minimum() {
             None,
         )
         .await
-        .unwrap();
-    assert_eq!(
-        res.is_error,
-        Some(true),
-        "timeout must be an is_error result"
+        .expect_err("timeout_secs: 0 must fail closed");
+    assert!(
+        err.to_string().contains("timeout_secs"),
+        "unexpected error: {err}"
     );
-    let text = result_text(&res);
-    assert!(text.contains("timed out after 1s"), "unexpected: {text}");
-    std::fs::remove_dir_all(dir).unwrap();
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[tokio::test]

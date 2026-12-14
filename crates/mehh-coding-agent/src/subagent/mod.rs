@@ -121,6 +121,8 @@ pub struct SubagentTool {
     pub audit_log: Option<Arc<crate::audit::SecurityAuditLog>>,
     /// Post-edit auto-verification settings inherited from parent session.
     pub auto_verify: Option<crate::post_edit_check::AutoVerifyRuntime>,
+    /// Shared sandbox proxy pool inherited from parent session for post-edit checks.
+    pub proxy_pool: Option<Arc<mehh_sandbox::ProxyPool>>,
 }
 
 impl SubagentTool {
@@ -156,6 +158,7 @@ impl SubagentTool {
             sandbox_config: None,
             audit_log: None,
             auto_verify: None,
+            proxy_pool: None,
         }
     }
 
@@ -240,6 +243,12 @@ impl SubagentTool {
         self
     }
 
+    /// Attaches the parent session's sandbox proxy pool for post-edit verification.
+    pub fn with_proxy_pool(mut self, pool: Arc<mehh_sandbox::ProxyPool>) -> Self {
+        self.proxy_pool = Some(pool);
+        self
+    }
+
     fn initial_model_id(&self, mode: &str, model_tier: Option<&str>) -> String {
         if let Some(ref lw) = self.lead_worker {
             let m = mehh_ai::lock_recover(lw);
@@ -281,6 +290,7 @@ impl SubagentTool {
             sandbox_config: self.sandbox_config.clone(),
             audit_log: self.audit_log.clone(),
             auto_verify: self.auto_verify,
+            proxy_pool: self.proxy_pool.clone(),
         }
     }
 

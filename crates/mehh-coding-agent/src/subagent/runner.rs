@@ -727,6 +727,7 @@ impl SubagentTool {
             let auto_verify = self.auto_verify;
             let verify_cwd = self.cwd.clone();
             let verify_insp = self.inspection_manager.clone();
+            let verify_proxy_pool = self.proxy_pool.clone();
             let child_sid = format!("subagent:{}", identity.agent_id);
             let turn_modified = Arc::new(std::sync::Mutex::new(
                 crate::post_edit_check::TurnModifiedFiles::default(),
@@ -737,6 +738,7 @@ impl SubagentTool {
                 let audit = audit.clone();
                 let verify_cwd = verify_cwd.clone();
                 let verify_insp = verify_insp.clone();
+                let verify_proxy_pool = verify_proxy_pool.clone();
                 let child_sid = child_sid.clone();
                 let turn_modified = turn_modified.clone();
                 Box::pin(async move {
@@ -750,8 +752,7 @@ impl SubagentTool {
                         if matches!(
                             after_ctx.tool_call.name.as_str(),
                             "write" | "edit" | "apply_patch"
-                        ) && !after_ctx.is_error
-                        {
+                        ) {
                             if let Some(note) = crate::post_edit_check::verify_modified_files(
                                 &after_ctx,
                                 &verify_cwd,
@@ -760,7 +761,7 @@ impl SubagentTool {
                                 verify_insp.as_deref(),
                                 &turn_modified,
                                 cancel,
-                                None,
+                                verify_proxy_pool.as_ref(),
                             )
                             .await
                             {

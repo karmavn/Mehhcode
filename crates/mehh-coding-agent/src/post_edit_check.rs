@@ -31,12 +31,9 @@ pub fn level1_enabled(rt: AutoVerifyRuntime) -> bool {
         .unwrap_or(matches!(rt.harness_profile, HarnessProfile::Guided))
 }
 
-/// Returns `true` when `after_ctx` is `apply_patch` or the final file-mutation tool
-/// call (`write`/`edit`/`apply_patch`) emitted in the current `AssistantMessage`.
+/// Returns `true` when `after_ctx` is the final file-mutation tool call
+/// (`write`/`edit`/`apply_patch`) emitted in the current `AssistantMessage`.
 pub fn is_last_file_mutation_in_batch(after_ctx: &AfterToolCallContext) -> bool {
-    if after_ctx.tool_call.name == "apply_patch" {
-        return true;
-    }
     let last_id = after_ctx
         .assistant_message
         .content
@@ -213,6 +210,22 @@ impl TurnModifiedFiles {
         }
         snapshot
     }
+
+    pub(crate) fn take_batch_on_last_error(
+        &mut self,
+        after_ctx: &AfterToolCallContext,
+    ) -> (Vec<PathBuf>, bool) {
+        let key = assistant_batch_key(after_ctx);
+        let snapshot = if self.turn_key.as_ref() == Some(&key) {
+            (self.paths.clone(), self.cargo_meta_touched)
+        } else {
+            (Vec::new(), false)
+        };
+        self.paths.clear();
+        self.cargo_meta_touched = false;
+        self.turn_key = None;
+        snapshot
+    }
 }
 
 fn check_rust_raw_string_start(bytes: &[u8], k: usize) -> Option<(usize, usize)> {
@@ -278,12 +291,14 @@ pub(crate) fn check_balanced_delimiters(
         SingleQuote { escaped: bool },
         RustRawString(usize),
         TemplateLiteral { escaped: bool },
+        JsRegex { escaped: bool, in_class: bool },
     }
 
     let bytes = source.as_bytes();
     let mut i = 0usize;
     let mut line = 1usize;
     let mut state = State::Code;
+    let mut regex_allowed = true;
     let mut stack: Vec<(char, usize)> = Vec::new();
     let mut template_expr_depths: Vec<usize> = Vec::new();
 
@@ -329,6 +344,7 @@ pub(crate) fn check_balanced_delimiters(
                     escaped = true;
                 } else if b == b'"' {
                     state = State::Code;
+                    regex_allowed = false;
                     i += 1;
                     continue;
                 }
@@ -345,6 +361,7 @@ pub(crate) fn check_balanced_delimiters(
                     escaped = true;
                 } else if b == b'\'' {
                     state = State::Code;
+                    regex_allowed = false;
                     i += 1;
                     continue;
                 }
@@ -377,15 +394,46 @@ pub(crate) fn check_balanced_delimiters(
                     i += 1;
                 } else if b == b'`' {
                     state = State::Code;
+                    regex_allowed = false;
                     i += 1;
                 } else if b == b'$' && next == Some(b'{') {
                     template_expr_depths.push(stack.len());
                     stack.push(('{', line));
                     state = State::Code;
+                    regex_allowed = true;
                     i += 2;
                 } else {
                     i += 1;
                 }
+            }
+            State::JsRegex {
+                mut escaped,
+                mut in_class,
+            } => {
+                if b == b'\n' {
+                    // JS regex literals cannot span unescaped newlines; recover safely.
+                    line += 1;
+                    state = State::Code;
+                    regex_allowed = true;
+                    i += 1;
+                    continue;
+                }
+                if escaped {
+                    escaped = false;
+                } else if b == b'\\' {
+                    escaped = true;
+                } else if b == b'[' {
+                    in_class = true;
+                } else if b == b']' && in_class {
+                    in_class = false;
+                } else if b == b'/' && !in_class {
+                    state = State::Code;
+                    regex_allowed = false;
+                    i += 1;
+                    continue;
+                }
+                state = State::JsRegex { escaped, in_class };
+                i += 1;
             }
             State::Code => {
                 if b == b'\n' {
@@ -449,9 +497,23 @@ pub(crate) fn check_balanced_delimiters(
                 } else if is_js_ts && b == b'`' {
                     state = State::TemplateLiteral { escaped: false };
                     i += 1;
+                } else if is_js_ts && b == b'/' && regex_allowed {
+                    state = State::JsRegex {
+                        escaped: false,
+                        in_class: false,
+                    };
+                    i += 1;
+                } else if is_js_ts && !regex_allowed && (b == b'+' || b == b'-') && next == Some(b)
+                {
+                    // Postfix `++`/`--` yields a numeric value; a following `/` is division.
+                    regex_allowed = false;
+                    i += 2;
                 } else {
                     match b {
-                        b'(' | b'[' | b'{' => stack.push((b as char, line)),
+                        b'(' | b'[' | b'{' => {
+                            stack.push((b as char, line));
+                            regex_allowed = true;
+                        }
                         b')' | b']' | b'}' => {
                             let expected = match b {
                                 b')' => '(',
@@ -464,6 +526,9 @@ pub(crate) fn check_balanced_delimiters(
                                     {
                                         template_expr_depths.pop();
                                         state = State::TemplateLiteral { escaped: false };
+                                        regex_allowed = false;
+                                    } else {
+                                        regex_allowed = b == b'}';
                                     }
                                 }
                                 Some((open, open_line)) => {
@@ -480,7 +545,43 @@ pub(crate) fn check_balanced_delimiters(
                                 }
                             }
                         }
-                        _ => {}
+                        b' ' | b'\t' | b'\r' => {}
+                        b'=' | b',' | b';' | b':' | b'?' | b'!' | b'&' | b'|' | b'^' | b'~'
+                        | b'<' | b'>' | b'+' | b'-' | b'*' | b'%' | b'/' => {
+                            regex_allowed = true;
+                        }
+                        _ if is_js_ts && (b.is_ascii_alphabetic() || b == b'_') => {
+                            // Check if this identifier is a keyword after which a regex literal can start.
+                            let start = i;
+                            while i < bytes.len()
+                                && (bytes[i].is_ascii_alphanumeric()
+                                    || bytes[i] == b'_'
+                                    || bytes[i] == b'$')
+                            {
+                                i += 1;
+                            }
+                            let word = &source[start..i];
+                            regex_allowed = matches!(
+                                word,
+                                "return"
+                                    | "throw"
+                                    | "case"
+                                    | "in"
+                                    | "of"
+                                    | "typeof"
+                                    | "void"
+                                    | "delete"
+                                    | "new"
+                                    | "await"
+                                    | "yield"
+                                    | "else"
+                                    | "do"
+                            );
+                            continue;
+                        }
+                        _ => {
+                            regex_allowed = false;
+                        }
                     }
                     i += 1;
                 }
@@ -784,13 +885,55 @@ pub(crate) async fn verify_modified_files(
     cancel: CancellationToken,
     proxy_pool: Option<&std::sync::Arc<mehh_sandbox::ProxyPool>>,
 ) -> Option<String> {
-    if after_ctx.is_error
-        || !matches!(
-            after_ctx.tool_call.name.as_str(),
-            "write" | "edit" | "apply_patch"
-        )
-    {
+    if !matches!(
+        after_ctx.tool_call.name.as_str(),
+        "write" | "edit" | "apply_patch"
+    ) {
         return None;
+    }
+
+    let is_last = is_last_file_mutation_in_batch(after_ctx);
+    if after_ctx.is_error {
+        if !is_last {
+            return None;
+        }
+        let (batch_paths, cargo_meta_touched) =
+            mehh_ai::lock_recover(turn_modified).take_batch_on_last_error(after_ctx);
+        if batch_paths.is_empty() {
+            return None;
+        }
+        let mut notes = Vec::new();
+        if let Some(insp) = inspector {
+            let mode = insp.current_permission_mode();
+            let sb_cfg = sandbox_config
+                .map(|sb| mehh_ai::read_recover(sb).clone())
+                .unwrap_or_default();
+            if !cancel.is_cancelled()
+                && level1_enabled(rt)
+                && rt.trusted
+                && !rt.no_approve
+            {
+                let l1_notes = check_level1_batch(
+                    &batch_paths,
+                    cargo_meta_touched,
+                    cwd,
+                    rt,
+                    mode,
+                    &sb_cfg,
+                    true,
+                    Some(insp),
+                    &cancel,
+                    proxy_pool,
+                )
+                .await;
+                notes.extend(l1_notes);
+            }
+        }
+        return if notes.is_empty() {
+            None
+        } else {
+            Some(notes.join("\n"))
+        };
     }
 
     let current_paths = extract_current_paths(after_ctx, cwd);
@@ -798,7 +941,6 @@ pub(crate) async fn verify_modified_files(
         return None;
     }
 
-    let is_last = is_last_file_mutation_in_batch(after_ctx);
     let (batch_paths, cargo_meta_touched) =
         mehh_ai::lock_recover(turn_modified).record_succeeded(after_ctx, &current_paths, is_last);
 
@@ -1305,5 +1447,91 @@ fn foo<'a>(x: &'a str) -> &'static str {
             "must report python SyntaxError rather than missing '--': {:?}",
             bad_diag
         );
+    }
+
+    #[test]
+    fn audit_apply_patch_mid_batch_is_not_last_mutation() {
+        let patch_ctx = make_after_ctx(
+            vec![("p1", "apply_patch", ""), ("w2", "write", "src/b.rs")],
+            0,
+            false,
+        );
+        let write_ctx = make_after_ctx(
+            vec![("p1", "apply_patch", ""), ("w2", "write", "src/b.rs")],
+            1,
+            false,
+        );
+        assert!(!is_last_file_mutation_in_batch(&patch_ctx));
+        assert!(is_last_file_mutation_in_batch(&write_ctx));
+    }
+
+    #[tokio::test]
+    async fn audit_last_mutation_error_including_apply_patch_flushes_prior_succeeded_batch() {
+        let dir = crate::TempTestDir::new("pec_last_err");
+        let a = dir.path().join("a.rs");
+        std::fs::write(&a, "fn main() {}\n").unwrap();
+        let tracker = std::sync::Mutex::new(TurnModifiedFiles::default());
+        let first_ok = make_after_ctx(
+            vec![("w1", "write", "a.rs"), ("p2", "apply_patch", "")],
+            0,
+            false,
+        );
+        let off = AutoVerifyRuntime {
+            trusted: true,
+            no_approve: false,
+            harness_profile: HarnessProfile::Guided,
+            auto_verify: Some(false),
+        };
+        let _ = verify_modified_files(
+            &first_ok,
+            dir.path(),
+            off,
+            None,
+            None,
+            &tracker,
+            CancellationToken::new(),
+            None,
+        )
+        .await;
+        assert_eq!(tracker.lock().unwrap().paths.len(), 1);
+
+        let last_err = make_after_ctx(
+            vec![("w1", "write", "a.rs"), ("p2", "apply_patch", "")],
+            1,
+            true,
+        );
+        let _ = verify_modified_files(
+            &last_err,
+            dir.path(),
+            off,
+            None,
+            None,
+            &tracker,
+            CancellationToken::new(),
+            None,
+        )
+        .await;
+        assert!(
+            tracker.lock().unwrap().paths.is_empty(),
+            "last failing apply_patch must flush prior succeeded batch"
+        );
+    }
+
+    #[test]
+    fn audit_js_ts_regex_literal_and_division_balance() {
+        for ok in [
+            r#"const re = /['(]/g;"#,
+            r#"return /\)/i.test(s);"#,
+            r#"const x = a / b / c; const s = "ok";"#,
+            r#"const y = i++ / 2; const s = "(";"#,
+            r#"const z = a / /['(]/.source.length;"#,
+        ] {
+            assert_eq!(
+                check_balanced_delimiters(ok, false, true),
+                None,
+                "valid JS/TS snippet failed: {ok}"
+            );
+        }
+        assert!(check_balanced_delimiters("const bad = (1 + 2;", false, true).is_some());
     }
 }

@@ -615,8 +615,7 @@ impl AgentSession {
                 if matches!(
                     owned_ctx.tool_call.name.as_str(),
                     "write" | "edit" | "apply_patch"
-                ) && !owned_ctx.is_error
-                {
+                ) {
                     if let Some(note) = crate::post_edit_check::verify_modified_files(
                         &owned_ctx,
                         &after_cwd,
