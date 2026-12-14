@@ -600,7 +600,7 @@ pub struct InteractiveState {
     pub(in crate::interactive) cached_model_items:
         Option<(std::time::Instant, Vec<mehh_tui::SelectItem>)>,
     pub(in crate::interactive) cached_resume_items:
-        Option<(std::time::Instant, PathBuf, Vec<mehh_tui::SelectItem>)>,
+        Option<(std::time::Instant, (PathBuf, Option<PathBuf>), Vec<mehh_tui::SelectItem>)>,
     pub(in crate::interactive) streaming_append_only: Option<(usize, u64)>,
     pub(super) cached_compact_cwd: Mutex<Option<(PathBuf, usize, String)>>,
 }

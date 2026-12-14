@@ -91,13 +91,8 @@ pub(crate) fn read_bounded_utf8_file(path: &Path, max_bytes: usize) -> Option<St
     Some(mehh_ai::strip_utf8_bom(&text).to_string())
 }
 
-/// Returns true for symlinks and other reparse points (e.g. Windows junctions).
-/// Following them would let a link cycle recurse forever, so they are skipped.
-pub(crate) fn is_link_entry(path: &Path) -> bool {
-    let Ok(meta) = std::fs::symlink_metadata(path) else {
-        // Fail closed: never follow an entry we cannot inspect.
-        return true;
-    };
+/// Returns true for symlink/reparse-point metadata (including Windows NTFS junctions).
+pub(crate) fn is_link_metadata(meta: &std::fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -108,6 +103,16 @@ pub(crate) fn is_link_entry(path: &Path) -> bool {
     {
         meta.file_type().is_symlink()
     }
+}
+
+/// Returns true for symlinks and other reparse points (e.g. Windows junctions).
+/// Following them would let a link cycle recurse forever, so they are skipped.
+pub(crate) fn is_link_entry(path: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        // Fail closed: never follow an entry we cannot inspect.
+        return true;
+    };
+    is_link_metadata(&meta)
 }
 
 /// Recursively scans a directory for `SKILL.md` files, ignoring hidden dirs, `node_modules`, and `target`.
@@ -299,7 +304,7 @@ pub fn expand_skill_command(input: &str, skills: &[Skill]) -> Option<String> {
         if !canon_file.starts_with(canon_root) || !canon_file.is_file() {
             return None;
         }
-    } else if meta.file_type().is_symlink() || !canon_file.is_file() {
+    } else if is_link_metadata(&meta) || !canon_file.is_file() {
         return None;
     }
     let content = read_bounded_utf8_file(&canon_file, MAX_MARKDOWN_FILE_BYTES)?;

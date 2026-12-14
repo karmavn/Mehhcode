@@ -143,9 +143,16 @@ pub fn list_sessions_in_dir(dir: &Path) -> Result<Vec<SessionSummary>> {
     if !dir.exists() {
         return Ok(Vec::new());
     }
+    if crate::skills::is_link_entry(dir) {
+        return Ok(Vec::new());
+    }
+    let canon_dir = match std::fs::canonicalize(dir) {
+        Ok(d) => d,
+        Err(_) => return Ok(Vec::new()),
+    };
 
     let mut summaries = Vec::new();
-    let read_dir = std::fs::read_dir(dir)
+    let read_dir = std::fs::read_dir(&canon_dir)
         .with_context(|| format!("Failed to read session directory: {}", dir.display()))?;
 
     for entry_res in read_dir {
@@ -153,12 +160,21 @@ pub fn list_sessions_in_dir(dir: &Path) -> Result<Vec<SessionSummary>> {
             Ok(e) => e,
             Err(_) => continue,
         };
-        let path = entry.path();
+        let path = dir.join(entry.file_name());
         if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
             continue;
         }
+        if crate::skills::is_link_entry(&path) {
+            continue;
+        }
+        let Ok(canon_path) = std::fs::canonicalize(&path) else {
+            continue;
+        };
+        if canon_path.parent() != Some(canon_dir.as_path()) || !canon_path.is_file() {
+            continue;
+        }
 
-        let file = match File::open(&path) {
+        let file = match File::open(&canon_path) {
             Ok(f) => f,
             Err(_) => continue,
         };
@@ -555,8 +571,15 @@ pub fn latest_session_path_in_dir(dir: &Path) -> Result<Option<PathBuf>> {
     if !dir.exists() {
         return Ok(None);
     }
+    if crate::skills::is_link_entry(dir) {
+        return Ok(None);
+    }
+    let canon_dir = match std::fs::canonicalize(dir) {
+        Ok(d) => d,
+        Err(_) => return Ok(None),
+    };
 
-    let read_dir = std::fs::read_dir(dir)
+    let read_dir = std::fs::read_dir(&canon_dir)
         .with_context(|| format!("Failed to read session directory: {}", dir.display()))?;
 
     let mut latest: Option<(String, PathBuf)> = None;
@@ -565,11 +588,20 @@ pub fn latest_session_path_in_dir(dir: &Path) -> Result<Option<PathBuf>> {
         let Ok(entry) = entry_res else {
             continue;
         };
-        let path = entry.path();
+        let path = dir.join(entry.file_name());
         if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
             continue;
         }
-        let Ok(file) = File::open(&path) else {
+        if crate::skills::is_link_entry(&path) {
+            continue;
+        }
+        let Ok(canon_path) = std::fs::canonicalize(&path) else {
+            continue;
+        };
+        if canon_path.parent() != Some(canon_dir.as_path()) || !canon_path.is_file() {
+            continue;
+        }
+        let Ok(file) = File::open(&canon_path) else {
             continue;
         };
         let mut reader = BufReader::new(file);
@@ -812,7 +844,7 @@ impl SessionManager {
 
         let is_direct_non_symlink_jsonl = std::fs::symlink_metadata(&resolved)
             .ok()
-            .is_some_and(|meta| !meta.file_type().is_symlink() && meta.file_type().is_file())
+            .is_some_and(|meta| !crate::skills::is_link_metadata(&meta) && meta.file_type().is_file())
             && resolved
                 .extension()
                 .and_then(|e| e.to_str())
@@ -1396,8 +1428,14 @@ impl SessionManager {
             parent_session: None,
         };
 
-        let mut content = Vec::with_capacity(path_indices.len().saturating_mul(256).saturating_add(256));
-        if new_session_path.is_some() {
+        let should_persist =
+            new_session_path.is_some() && (!self.entries.is_empty() || self.header_persisted);
+        let mut content = Vec::with_capacity(if should_persist {
+            path_indices.len().saturating_mul(256).saturating_add(256)
+        } else {
+            0
+        });
+        if should_persist {
             serde_json::to_writer(&mut content, &new_header)?;
             content.push(b'\n');
         }
@@ -1407,21 +1445,23 @@ impl SessionManager {
 
         for &idx in &path_indices {
             let entry = self.entries[idx].clone();
-            if new_session_path.is_some() {
+            if should_persist {
                 serde_json::to_writer(&mut content, &entry)?;
                 content.push(b'\n');
             }
             by_id.insert(entry.id.clone(), entries.len());
             entries.push(entry);
         }
-        if let Some(ref dest_path) = new_session_path {
-            crate::settings::write_file_atomic(dest_path, &content, true).with_context(|| {
-                format!("Failed to create cloned session file: {}", dest_path.display())
-            })?;
+        if should_persist {
+            if let Some(ref dest_path) = new_session_path {
+                crate::settings::write_file_atomic(dest_path, &content, true).with_context(
+                    || format!("Failed to create cloned session file: {}", dest_path.display()),
+                )?;
+            }
         }
 
         let leaf_id = self.leaf_id.clone();
-        let persisted = new_session_path.is_some();
+        let persisted = should_persist;
         Ok(SessionManager {
             header: new_header,
             entries,

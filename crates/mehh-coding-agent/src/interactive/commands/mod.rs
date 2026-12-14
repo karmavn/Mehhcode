@@ -418,6 +418,31 @@ pub(super) fn sync_mcp_tools(
     session.sync_mcp_tools(mcp_tools);
 }
 
+/// Lists session summaries from the active session directory merged with default sessions for `cwd`.
+pub(super) fn list_session_candidates(
+    session: &AgentSession,
+) -> (Option<PathBuf>, Vec<crate::session::SessionSummary>) {
+    let active_dir = session
+        .session()
+        .file_path()
+        .and_then(Path::parent)
+        .map(Path::to_path_buf);
+    let mut candidates = active_dir
+        .as_deref()
+        .and_then(|d| crate::session::list_sessions_in_dir(d).ok())
+        .unwrap_or_default();
+    if candidates.is_empty() {
+        candidates = crate::session::list_sessions(&session.cwd).unwrap_or_default();
+    } else if let Ok(cwd_list) = crate::session::list_sessions(&session.cwd) {
+        for s in cwd_list {
+            if !candidates.iter().any(|c| c.path == s.path) {
+                candidates.push(s);
+            }
+        }
+    }
+    (active_dir, candidates)
+}
+
 /// Opens the session switcher modal with `+ New session` at the top and current session highlighted.
 pub(super) fn open_session_switcher(session: &AgentSession, state: &mut InteractiveState) {
     state.invalidate_context_tokens();
@@ -434,7 +459,8 @@ pub(super) fn open_session_switcher(session: &AgentSession, state: &mut Interact
     });
     let mut matched_current = false;
 
-    match crate::session::list_sessions(&session.cwd) {
+    let (_, sessions) = list_session_candidates(session);
+    match Ok::<Vec<_>, anyhow::Error>(sessions) {
         Ok(sessions) => {
             for summary in &sessions {
                 let sum_norm = mehh_tools::core::context::normalize_path_for_comparison(
@@ -1392,24 +1418,7 @@ Keybindings:
         "/sessions" | "/resume" => {
             if let Some(spec) = full_arg {
                 let trimmed = spec.trim();
-                let active_dir = session
-                    .session()
-                    .file_path()
-                    .and_then(Path::parent)
-                    .map(Path::to_path_buf);
-                let mut candidates = active_dir
-                    .as_deref()
-                    .and_then(|d| crate::session::list_sessions_in_dir(d).ok())
-                    .unwrap_or_default();
-                if candidates.is_empty() {
-                    candidates = crate::session::list_sessions(&session.cwd).unwrap_or_default();
-                } else if let Ok(cwd_list) = crate::session::list_sessions(&session.cwd) {
-                    for s in cwd_list {
-                        if !candidates.iter().any(|c| c.path == s.path) {
-                            candidates.push(s);
-                        }
-                    }
-                }
+                let (active_dir, candidates) = list_session_candidates(session);
                 let lower = trimmed.to_ascii_lowercase();
                 let exact = candidates
                     .iter()

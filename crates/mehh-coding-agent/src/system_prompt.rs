@@ -100,7 +100,7 @@ pub fn discover_context_files(cwd: &Path) -> Vec<(PathBuf, String)> {
                     let Ok(meta) = std::fs::symlink_metadata(&candidate_path) else {
                         continue;
                     };
-                    if meta.file_type().is_symlink() {
+                    if crate::skills::is_link_metadata(&meta) {
                         continue;
                     }
                     let Ok(canon_file) = std::fs::canonicalize(&candidate_path) else {

@@ -664,9 +664,17 @@ pub(in crate::interactive) async fn handle_non_approval_selector_key_with_mcp(
                     } else if item.id == "__action:current_session" {
                         // Already active; nothing to switch.
                     } else {
-                        match SessionManager::open_existing_file(
+                        let active_dir = session
+                            .session()
+                            .file_path()
+                            .and_then(std::path::Path::parent)
+                            .map(std::path::Path::to_path_buf);
+                        match SessionManager::open_session_checked(
                             std::path::Path::new(&item.id),
                             &session.cwd,
+                            active_dir.as_deref(),
+                            &session.path_policy(),
+                            session.trusted,
                         )
                         {
                             Ok(mgr) => {

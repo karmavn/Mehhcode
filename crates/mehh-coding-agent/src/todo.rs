@@ -248,7 +248,7 @@ impl MoimFileCache {
             self.last_content = None;
             return None;
         };
-        if mehh_meta.file_type().is_symlink() {
+        if crate::skills::is_link_metadata(&mehh_meta) {
             self.last_meta = None;
             self.last_content = None;
             return None;
@@ -259,7 +259,7 @@ impl MoimFileCache {
             self.last_content = None;
             return None;
         };
-        if moim_meta.file_type().is_symlink() {
+        if crate::skills::is_link_metadata(&moim_meta) {
             self.last_meta = None;
             self.last_content = None;
             return None;
@@ -291,12 +291,12 @@ pub(crate) fn read_bounded_moim(cwd: &Path) -> Option<String> {
     use std::io::Read;
     let mehh_dir = cwd.join(".mehh");
     let mehh_meta = std::fs::symlink_metadata(&mehh_dir).ok()?;
-    if mehh_meta.file_type().is_symlink() {
+    if crate::skills::is_link_metadata(&mehh_meta) {
         return None;
     }
     let moim_path = mehh_dir.join("MOIM.md");
     let moim_meta = std::fs::symlink_metadata(&moim_path).ok()?;
-    if moim_meta.file_type().is_symlink() {
+    if crate::skills::is_link_metadata(&moim_meta) {
         return None;
     }
     let canon_cwd = std::fs::canonicalize(cwd).ok()?;

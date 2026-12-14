@@ -216,7 +216,7 @@ pub fn validate_agent_id(agent_id: &str) -> Result<(), String> {
 fn ensure_safe_store_dir(dir: &Path) -> Result<(), String> {
     match std::fs::symlink_metadata(dir) {
         Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.is_dir() {
+            if crate::skills::is_link_metadata(&meta) || !meta.is_dir() {
                 return Err(format!(
                     "refusing symlink or non-directory agent store {}",
                     dir.display()
@@ -237,7 +237,7 @@ fn prune_old_manifests_preserving(
     let Ok(dir_meta) = std::fs::symlink_metadata(dir) else {
         return 0;
     };
-    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+    if crate::skills::is_link_metadata(&dir_meta) || !dir_meta.is_dir() {
         return 0;
     }
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -262,7 +262,7 @@ fn prune_old_manifests_preserving(
         let Ok(meta) = std::fs::symlink_metadata(&path) else {
             continue;
         };
-        if !meta.is_file() {
+        if crate::skills::is_link_metadata(&meta) || !meta.is_file() {
             continue;
         }
         let modified = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
@@ -303,7 +303,7 @@ pub fn write_manifest(dir: &Path, manifest: &SubagentManifest) -> Result<PathBuf
     ensure_safe_store_dir(dir)?;
     let path = dir.join(format!("{}.json", manifest.agent_id));
     if let Ok(meta) = std::fs::symlink_metadata(&path) {
-        if meta.file_type().is_symlink() {
+        if crate::skills::is_link_metadata(&meta) {
             return Err(format!(
                 "refusing to write manifest through symlink {}",
                 path.display()

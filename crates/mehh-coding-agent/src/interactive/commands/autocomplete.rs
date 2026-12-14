@@ -464,7 +464,7 @@ struct AutocompleteCaches<'a> {
     available_themes: Option<&'a mut Option<Vec<String>>>,
     custom_provider_ids: Option<&'a mut Option<Vec<String>>>,
     models: Option<&'a mut Option<(std::time::Instant, Vec<SelectItem>)>>,
-    resume: Option<&'a mut Option<(std::time::Instant, PathBuf, Vec<SelectItem>)>>,
+    resume: Option<&'a mut Option<(std::time::Instant, (PathBuf, Option<PathBuf>), Vec<SelectItem>)>>,
     models_file: Option<&'a Path>,
 }
 
@@ -499,18 +499,27 @@ fn model_autocomplete_items_cached(
 
 fn resume_autocomplete_items_cached(
     session: Option<&AgentSession>,
-    cache: Option<&mut Option<(std::time::Instant, PathBuf, Vec<SelectItem>)>>,
+    cache: Option<&mut Option<(std::time::Instant, (PathBuf, Option<PathBuf>), Vec<SelectItem>)>>,
 ) -> Vec<SelectItem> {
-    let cwd = session.map(|s| s.cwd.clone()).unwrap_or_default();
+    let key = session
+        .map(|s| {
+            let active_dir = s
+                .session()
+                .file_path()
+                .and_then(Path::parent)
+                .map(Path::to_path_buf);
+            (s.cwd.clone(), active_dir)
+        })
+        .unwrap_or_default();
     if let Some(slot) = cache.as_ref() {
-        if let Some((ts, cached_cwd, cached)) = slot.as_ref() {
-            if ts.elapsed() < AUTOCOMPLETE_CACHE_TTL && *cached_cwd == cwd {
+        if let Some((ts, cached_key, cached)) = slot.as_ref() {
+            if ts.elapsed() < AUTOCOMPLETE_CACHE_TTL && *cached_key == key {
                 return cached.clone();
             }
         }
     }
     let out: Vec<SelectItem> = session
-        .and_then(|s| crate::session::list_sessions(&s.cwd).ok())
+        .map(|s| super::list_session_candidates(s).1)
         .unwrap_or_default()
         .into_iter()
         .take(30)
@@ -525,7 +534,7 @@ fn resume_autocomplete_items_cached(
         })
         .collect();
     if let Some(slot) = cache {
-        *slot = Some((std::time::Instant::now(), cwd, out.clone()));
+        *slot = Some((std::time::Instant::now(), key, out.clone()));
     }
     out
 }
