@@ -87,30 +87,38 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
 }
 
 /// Reads a single `\n`-terminated line up to `max_bytes`.
-/// Returns `Ok(None)` on EOF, `Ok(Some(None))` when the line exceeds `max_bytes`
-/// (consuming to the end of that line without allocating > `max_bytes`), and
-/// `Ok(Some(Some(s)))` for bounded lines.
+/// Returns `Ok(None)` on EOF, `Ok(Some((consumed, None)))` when the line exceeds `max_bytes`
+/// or hits `max_consume_bytes` (stopping in-loop at `max_consume_bytes` so giant no-newline
+/// lines cannot exceed the file/total read budget), and `Ok(Some((consumed, Some(s))))` for
+/// bounded lines.
 fn read_bounded_line(
     reader: &mut BufReader<File>,
     max_bytes: usize,
-) -> std::io::Result<Option<Option<String>>> {
+    max_consume_bytes: usize,
+) -> std::io::Result<Option<(usize, Option<String>)>> {
     let mut buf = Vec::new();
     let mut oversized = false;
+    let mut consumed = 0usize;
     loop {
+        if consumed >= max_consume_bytes {
+            return Ok(Some((consumed, None)));
+        }
         let available = reader.fill_buf()?;
         if available.is_empty() {
             if buf.is_empty() && !oversized {
                 return Ok(None);
             }
             if oversized {
-                return Ok(Some(None));
+                return Ok(Some((consumed, None)));
             }
-            return Ok(Some(Some(String::from_utf8_lossy(&buf).into_owned())));
+            return Ok(Some((consumed, Some(String::from_utf8_lossy(&buf).into_owned()))));
         }
-        if let Some(nl_pos) = available.iter().position(|&b| b == b'\n') {
+        let allowed = max_consume_bytes.saturating_sub(consumed).min(available.len());
+        let slice = &available[..allowed];
+        if let Some(nl_pos) = slice.iter().position(|&b| b == b'\n') {
             let chunk_len = nl_pos + 1;
             if !oversized && buf.len() + chunk_len <= max_bytes {
-                buf.extend_from_slice(&available[..nl_pos]);
+                buf.extend_from_slice(&slice[..nl_pos]);
                 if buf.ends_with(b"\r") {
                     buf.pop();
                 }
@@ -118,22 +126,26 @@ fn read_bounded_line(
                 oversized = true;
             }
             reader.consume(chunk_len);
+            consumed = consumed.saturating_add(chunk_len);
             if oversized {
-                return Ok(Some(None));
+                return Ok(Some((consumed, None)));
             }
-            return Ok(Some(Some(String::from_utf8_lossy(&buf).into_owned())));
+            return Ok(Some((consumed, Some(String::from_utf8_lossy(&buf).into_owned()))));
         }
         if !oversized {
-            if buf.len() + available.len() <= max_bytes {
-                buf.extend_from_slice(available);
+            if buf.len() + slice.len() <= max_bytes {
+                buf.extend_from_slice(slice);
             } else {
                 buf.clear();
                 buf.shrink_to(0);
                 oversized = true;
             }
         }
-        let len = available.len();
-        reader.consume(len);
+        reader.consume(allowed);
+        consumed = consumed.saturating_add(allowed);
+        if consumed >= max_consume_bytes {
+            return Ok(Some((consumed, None)));
+        }
     }
 }
 
@@ -199,9 +211,9 @@ fn extract_text_from_message(message: &Message) -> Option<(&'static str, String)
 fn inspect_header(path: &Path) -> Option<(String, String)> {
     let file = File::open(path).ok()?;
     let mut reader = BufReader::with_capacity(8 * 1024, file);
-    let first_line = read_bounded_line(&mut reader, MAX_LINE_BYTES).ok()??;
+    let (_consumed, first_line) = read_bounded_line(&mut reader, MAX_LINE_BYTES, MAX_LINE_BYTES).ok()??;
     let line = first_line?;
-    let header: SessionHeader = serde_json::from_str(&line).ok()?;
+    let header: SessionHeader = serde_json::from_str(mehh_ai::strip_utf8_bom(&line)).ok()?;
     Some((header.id, header.timestamp))
 }
 
@@ -320,23 +332,25 @@ fn parse_session_file(
     let mut line_idx = 0usize;
 
     while file_bytes < MAX_FILE_BYTES && *total_bytes_budget < MAX_TOTAL_BYTES {
-        let Ok(line_opt) = read_bounded_line(&mut reader, MAX_LINE_BYTES) else {
+        let remaining_budget = MAX_FILE_BYTES
+            .saturating_sub(file_bytes)
+            .min(MAX_TOTAL_BYTES.saturating_sub(*total_bytes_budget));
+        let Ok(line_opt) = read_bounded_line(&mut reader, MAX_LINE_BYTES, remaining_budget) else {
             break;
         };
-        let Some(maybe_line) = line_opt else {
+        let Some((consumed, maybe_line)) = line_opt else {
             break;
         };
+        file_bytes = file_bytes.saturating_add(consumed);
+        *total_bytes_budget = total_bytes_budget.saturating_add(consumed);
         line_idx += 1;
         let Some(line) = maybe_line else {
-            // Line exceeded MAX_LINE_BYTES (e.g., giant base64 image payload); skip safely.
+            // Line exceeded MAX_LINE_BYTES or remaining read budget; skip safely.
             continue;
         };
-        let line_len = line.len().saturating_add(1);
-        file_bytes = file_bytes.saturating_add(line_len);
-        *total_bytes_budget = total_bytes_budget.saturating_add(line_len);
 
         if line_idx == 1 {
-            if let Ok(header) = serde_json::from_str::<SessionHeader>(&line) {
+            if let Ok(header) = serde_json::from_str::<SessionHeader>(mehh_ai::strip_utf8_bom(&line)) {
                 overview.session_id = header.id;
                 overview.timestamp = header.timestamp;
                 continue;
@@ -1194,5 +1208,68 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_ascii_lowercase().contains("cancel"), "{err}");
+    }
+
+    #[test]
+    fn audit_oversized_lines_and_giant_no_newline_line_respect_byte_budgets() {
+        let dir = crate::TempTestDir::new("ss_budget");
+        let path_many = dir.path().join("many_oversized.jsonl");
+        let big_line = "x".repeat(MAX_LINE_BYTES + 1024);
+        let mut content = String::new();
+        for _ in 0..10 {
+            content.push_str(&big_line);
+            content.push('\n');
+        }
+        std::fs::write(&path_many, content).unwrap();
+
+        let sf_many = SafeSessionFile {
+            path: path_many,
+            session_id: "many".into(),
+            stem: "many_oversized".into(),
+            timestamp: "2026-01-01T00:00:00Z".into(),
+            modified: std::time::SystemTime::UNIX_EPOCH,
+        };
+        let mut budget = 0usize;
+        let (_ov, recs) = parse_session_file(&sf_many, &mut budget);
+        assert!(recs.is_empty());
+        assert_eq!(budget, MAX_FILE_BYTES);
+
+        let path_single = dir.path().join("single_giant.jsonl");
+        std::fs::write(&path_single, "y".repeat(MAX_FILE_BYTES + 1024 * 1024)).unwrap();
+        let sf_single = SafeSessionFile {
+            path: path_single,
+            session_id: "single".into(),
+            stem: "single_giant".into(),
+            timestamp: "2026-01-01T00:00:00Z".into(),
+            modified: std::time::SystemTime::UNIX_EPOCH,
+        };
+        let mut budget2 = 0usize;
+        let (_ov2, recs2) = parse_session_file(&sf_single, &mut budget2);
+        assert!(recs2.is_empty());
+        assert_eq!(budget2, MAX_FILE_BYTES);
+    }
+
+    #[test]
+    fn audit_utf8_bom_header_parsed_in_inspect_header_and_parse_session_file() {
+        let dir = crate::TempTestDir::new("ss_bom");
+        let path = dir.path().join("bom.jsonl");
+        let header_line =
+            "\u{feff}{\"type\":\"session\",\"version\":3,\"id\":\"bom-id-1\",\"timestamp\":\"2026-06-01T12:00:00Z\",\"cwd\":\"/tmp\"}\n";
+        std::fs::write(&path, header_line).unwrap();
+        assert_eq!(
+            inspect_header(&path),
+            Some(("bom-id-1".to_string(), "2026-06-01T12:00:00Z".to_string()))
+        );
+        let sf = SafeSessionFile {
+            path,
+            session_id: "fallback".into(),
+            stem: "bom".into(),
+            timestamp: String::new(),
+            modified: std::time::SystemTime::UNIX_EPOCH,
+        };
+        let mut budget = 0usize;
+        let (ov, _) = parse_session_file(&sf, &mut budget);
+        assert_eq!(ov.session_id, "bom-id-1");
+        assert_eq!(ov.timestamp, "2026-06-01T12:00:00Z");
     }
 }
