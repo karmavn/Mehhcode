@@ -202,13 +202,9 @@ fn expiry_from_ttl_secs(ttl_secs: i64) -> i64 {
     now_ms().saturating_add(ttl_secs.saturating_mul(1000))
 }
 
-// Temporary re-export for provider modules (including concurrently edited OpenAI modules);
-// drop once all callers import crate::retry::redact_error_body_with_limit directly.
-pub(crate) use crate::retry::redact_error_body_with_limit;
-
 /// Removes credentials from a provider error body and caps its length.
 pub(crate) fn redact_error_body(body: &str, secrets: &[&str]) -> String {
-    redact_error_body_with_limit(body, secrets, MAX_OAUTH_ERROR_BODY_CHARS)
+    crate::retry::redact_error_body_with_limit(body, secrets, MAX_OAUTH_ERROR_BODY_CHARS)
 }
 
 /// DANGER: `MEHH_OAUTH_ALLOW_INSECURE_REFRESH=1` (or `true`) permits plain http

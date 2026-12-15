@@ -13,7 +13,6 @@ use crate::types::{Model, ModelCompat, ModelCost, ThinkingLevel};
 
 const MODEL_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_MODEL_LIST_BYTES: usize = 4 * 1024 * 1024;
-const MAX_DISCOVERY_ERROR_BYTES: usize = 32 * 1024;
 const MAX_DISCOVERY_ERROR_CHARS: usize = 512;
 
 /// Authentication mechanisms supported by a known provider.
@@ -971,21 +970,8 @@ async fn read_bounded_bytes(
 }
 
 async fn read_error_snippet(resp: reqwest::Response, secrets: &[&str]) -> String {
-    let mut buf = Vec::new();
-    let mut resp = resp;
-    while let Ok(Some(chunk)) = resp.chunk().await {
-        let remaining = MAX_DISCOVERY_ERROR_BYTES.saturating_sub(buf.len());
-        if remaining == 0 {
-            break;
-        }
-        let take = chunk.len().min(remaining);
-        buf.extend_from_slice(&chunk[..take]);
-        if take < chunk.len() || buf.len() >= MAX_DISCOVERY_ERROR_BYTES {
-            break;
-        }
-    }
-    let raw = String::from_utf8_lossy(&buf);
-    crate::oauth::redact_error_body_with_limit(&raw, secrets, MAX_DISCOVERY_ERROR_CHARS)
+    let raw = crate::retry::read_error_body_bytes_capped(resp).await;
+    crate::retry::redact_error_body_with_limit(&raw, secrets, MAX_DISCOVERY_ERROR_CHARS)
 }
 
 #[derive(Debug, Deserialize)]

@@ -6,7 +6,7 @@ use tokio::sync::mpsc::{channel, Receiver, Sender};
 
 pub(crate) fn redact_stream_error(secrets: &[String], msg: &str) -> String {
     let refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
-    crate::oauth::redact_error_body_with_limit(msg, &refs, 4096)
+    crate::retry::redact_error_body_with_limit(msg, &refs, 4096)
 }
 
 pub(crate) fn mark_stream_status(

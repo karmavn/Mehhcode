@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use crate::oauth::redact_error_body_with_limit;
+use crate::retry::redact_error_body_with_limit;
 use crate::retry::default_http_client;
 use crate::sse::SseEvent;
 use crate::sse_driver::{run_sse_http_stream, SseStreamRequest, SseStreamStateDriver};

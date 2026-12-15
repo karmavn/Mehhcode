@@ -554,7 +554,7 @@ fn has_sensitive_token_prefix(raw: &str) -> bool {
         _ => trimmed,
     };
     match candidate.as_bytes().first() {
-        Some(b's') => candidate.starts_with("sk-"),
+        Some(b's') => candidate.starts_with("sk-") || candidate.starts_with("sk_live_"),
         Some(b'g') => {
             candidate.starts_with("ghp_")
                 || candidate.starts_with("gho_")
@@ -563,6 +563,9 @@ fn has_sensitive_token_prefix(raw: &str) -> bool {
                 || candidate.starts_with("ghr_")
                 || candidate.starts_with("github_pat_")
                 || candidate.starts_with("gsk_")
+                || candidate.starts_with("glpat-")
+                || candidate.starts_with("gloas-")
+                || candidate.starts_with("glrt-")
         }
         Some(b'A') => {
             candidate.starts_with("AKIA")
@@ -581,9 +584,16 @@ fn has_sensitive_token_prefix(raw: &str) -> bool {
         }
         Some(b'f') => candidate.starts_with("fw_"),
         Some(b'c') => candidate.starts_with("csk-"),
-        Some(b'p') => candidate.starts_with("pplx-"),
+        Some(b'p') => candidate.starts_with("pplx-") || candidate.starts_with("pypi-"),
         Some(b'h') => candidate.starts_with("hf_"),
         Some(b'y') => candidate.starts_with("ya29."),
+        Some(b'r') => candidate.starts_with("rk_live_"),
+        Some(b'w') => candidate.starts_with("whsec_"),
+        Some(b'n') => candidate.starts_with("npm_"),
+        Some(b'd') => candidate.starts_with("dop_v1_") || candidate.starts_with("doo_v1_"),
+        Some(b'S') => {
+            candidate.starts_with("SG.") && candidate.len() >= 36 && candidate[3..].contains('.')
+        }
         _ => false,
     }
 }

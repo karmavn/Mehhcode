@@ -267,7 +267,13 @@ fn try_match_pem_block(input: &str, pos: usize, line_prefix: &str) -> Option<usi
         if let Some(rel) = line.find(&end_marker) {
             let before = &line[..rel];
             let after = &line[rel + end_marker.len()..];
-            if after.trim().is_empty()
+            if (after.trim().is_empty()
+                || after.bytes().next().is_some_and(|b| {
+                    matches!(
+                        b,
+                        b'"' | b'\'' | b',' | b';' | b')' | b']' | b'}' | b'\\' | b' ' | b'\t'
+                    )
+                }))
                 && (before.trim().is_empty()
                     || (!line_prefix.is_empty()
                         && (before.starts_with(line_prefix)
@@ -342,6 +348,10 @@ const STRONG_PREFIXES: &[(&str, usize)] = &[
     ("AIza", 28),
     ("hf_", 20),
     ("gsk_", 20),
+    ("xai-", 8),
+    ("fw_", 12),
+    ("csk-", 12),
+    ("pplx-", 12),
 ];
 
 const FAST_PREFIX_BYTES: [bool; 128] = {
@@ -354,8 +364,9 @@ const FAST_PREFIX_BYTES: [bool; 128] = {
         }
         i += 1;
     }
-    // Additional non-STRONG_PREFIXES starters: AKIA/ASIA, sk-, ya29., SG., eyJ
+    // Additional non-STRONG_PREFIXES starters: AKIA/ASIA/ABSK, bedrock-api-key-, sk-, ya29., SG., eyJ
     table[b'A' as usize] = true;
+    table[b'b' as usize] = true;
     table[b's' as usize] = true;
     table[b'y' as usize] = true;
     table[b'S' as usize] = true;
@@ -377,6 +388,17 @@ fn try_match_prefixed_key(input: &str, pos: usize) -> Option<(usize, &'static st
     for &(prefix, min_suffix) in STRONG_PREFIXES {
         if slice.starts_with(prefix) {
             let end = scan_token_end(bytes, pos + prefix.len(), is_token_char);
+            if end - (pos + prefix.len()) >= min_suffix && input.is_char_boundary(end) {
+                return Some((end, "[REDACTED:api_key]", "api_key"));
+            }
+        }
+    }
+
+    for &(prefix, min_suffix) in &[("ABSK", 16), ("bedrock-api-key-", 12)] {
+        if slice.starts_with(prefix) {
+            let end = scan_token_end(bytes, pos + prefix.len(), |b| {
+                is_token_char(b) || matches!(b, b'+' | b'/' | b'=')
+            });
             if end - (pos + prefix.len()) >= min_suffix && input.is_char_boundary(end) {
                 return Some((end, "[REDACTED:api_key]", "api_key"));
             }
@@ -929,6 +951,46 @@ pub fn redact_secrets(input: &str) -> (String, RedactionSummary) {
 #[cfg(test)]
 mod tests {
     use super::redact_secrets;
+
+    #[test]
+    fn redact_pem_block_swallows_footer_with_trailing_json_quote_and_comma() {
+        let input = concat!(
+            "{\"key\":\"-----BEGIN PRIVATE KEY-----\n",
+            "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7\n",
+            "-----END PRIVATE KEY-----\",",
+            "\"ok\":true}",
+        );
+        let (out, summary) = redact_secrets(input);
+        assert!(
+            !out.contains("-----END PRIVATE KEY-----"),
+            "PEM footer must be swallowed with the block: {out}"
+        );
+        assert!(out.contains("[REDACTED:private_key]\","), "{out}");
+        assert!(out.ends_with("\"ok\":true}"), "{out}");
+        assert!(summary.count >= 1);
+    }
+
+    #[test]
+    fn redact_covers_ai_provider_prefixes() {
+        for token in [
+            "xai-abcdefgh",
+            "fw_abcdefghijkl",
+            "csk-abcdefghijkl",
+            "pplx-abcdefghijkl",
+        ] {
+            let (out, summary) = redact_secrets(token);
+            assert_eq!(out, "[REDACTED:api_key]", "token {token}");
+            assert!(summary.count >= 1, "token {token}");
+        }
+        for token in [
+            "ABSKabc+def/ghi=123456",
+            "bedrock-api-key-abc+def/ghi=1234",
+        ] {
+            let (out, summary) = redact_secrets(token);
+            assert_eq!(out, "[REDACTED:api_key]", "token {token}");
+            assert!(summary.count >= 1, "token {token}");
+        }
+    }
 
     #[test]
     fn redact_secrets_handles_multi_redaction_chaining_utf8_and_crlf() {

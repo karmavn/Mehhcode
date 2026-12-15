@@ -248,7 +248,7 @@ pub(crate) fn redact_error_body_with_limit(
     #[expect(clippy::expect_used, reason = "compile-time constant regex")]
     static TOKEN_SHAPED: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(
-            r"(?:\bsk-[A-Za-z0-9_-]{8,}|\bxai-[A-Za-z0-9_-]{8,}|\bgsk_[A-Za-z0-9_-]{12,}|\bfw_[A-Za-z0-9_-]{12,}|\bcsk-[A-Za-z0-9_-]{12,}|\bpplx-[A-Za-z0-9_-]{12,}|\bhf_[A-Za-z0-9_-]{12,}|AIza[0-9A-Za-z_-]{20,}|ya29\.[A-Za-z0-9._-]{10,}|gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|(?:AKIA|ASIA)[0-9A-Z]{16}|ABSK[A-Za-z0-9+/=_-]{16,}|bedrock-api-key-[A-Za-z0-9+/=_-]{12,}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})",
+            r"(?:\bsk-[A-Za-z0-9_-]{8,}|\bxai-[A-Za-z0-9_-]{8,}|\bgsk_[A-Za-z0-9_-]{12,}|\bfw_[A-Za-z0-9_-]{12,}|\bcsk-[A-Za-z0-9_-]{12,}|\bpplx-[A-Za-z0-9_-]{12,}|\bhf_[A-Za-z0-9_-]{12,}|AIza[0-9A-Za-z_-]{20,}|ya29\.[A-Za-z0-9._-]{10,}|gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{16,}|gloas-[A-Za-z0-9_-]{16,}|glrt-[A-Za-z0-9_-]{16,}|npm_[A-Za-z0-9]{24,}|pypi-[A-Za-z0-9_-]{32,}|dop_v1_[0-9a-fA-F]{32,}|doo_v1_[0-9a-fA-F]{32,}|whsec_[A-Za-z0-9_-]{16,}|[sr]k_live_[A-Za-z0-9_-]{16,}|xox[bpsa]-[A-Za-z0-9_-]{15,}|SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}|(?:AKIA|ASIA)[0-9A-Z]{16}|ABSK[A-Za-z0-9+/=_-]{16,}|bedrock-api-key-[A-Za-z0-9+/=_-]{12,}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})",
         )
         .expect("valid token-shaped regex")
     });
@@ -1070,6 +1070,53 @@ mod tests {
         assert!(!capped.contains(&long_secret[..20]), "{capped}");
         assert!(capped.contains("[REDACTED]"), "{capped}");
         assert!(capped.ends_with("...[truncated]"), "{capped}");
+    }
+
+    #[test]
+    fn redact_error_body_covers_all_secret_token_prefixes() {
+        let tokens = [
+            "sk-ant-abcdefghijklmnop",
+            "sk-proj-abcdefghijklmnop",
+            "sk_live_abcdefghijklmnop",
+            "rk_live_abcdefghijklmnop",
+            "whsec_abcdefghijklmnop",
+            "github_pat_abcdefghijklmnopqrst",
+            "ghp_abcdefghijklmnopqrst",
+            "gho_abcdefghijklmnopqrst",
+            "ghu_abcdefghijklmnopqrst",
+            "ghs_abcdefghijklmnopqrst",
+            "ghr_abcdefghijklmnopqrst",
+            "glpat-abcdefghijklmnop",
+            "gloas-abcdefghijklmnop",
+            "glrt-abcdefghijklmnop",
+            "npm_abcdefghijklmnopqrstuvwx",
+            "pypi-abcdefghijklmnopqrstuvwxyzABCDEF",
+            "dop_v1_0123456789abcdef0123456789abcdef",
+            "doo_v1_0123456789abcdef0123456789abcdef",
+            "xoxb-abcdefghijklmno",
+            "xoxp-abcdefghijklmno",
+            "xoxs-abcdefghijklmno",
+            "xoxa-abcdefghijklmno",
+            "AIzaSyA1234567890abcdefghijklmnopQR",
+            "hf_abcdefghijklmnopqrst",
+            "gsk_abcdefghijklmnopqrst",
+            "xai-abcdefgh",
+            "fw_abcdefghijkl",
+            "csk-abcdefghijkl",
+            "pplx-abcdefghijkl",
+            "AKIAIOSFODNN7EXAMPLE",
+            "ASIAIOSFODNN7EXAMPLE",
+            "ABSKabc+def/ghi=123456",
+            "bedrock-api-key-abc+def/ghi=1234",
+            "ya29.abcdefghijklmnopqrst",
+            "SG.abcdefghijklmnop.abcdefghijklmnop",
+            "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signaturePart12345",
+        ];
+        assert!(tokens.len() >= 36);
+        for token in tokens {
+            let out = redact_error_body_with_limit(token, &[], 4096);
+            assert_eq!(out, "[REDACTED]", "token {token}");
+        }
     }
 
     #[tokio::test]
