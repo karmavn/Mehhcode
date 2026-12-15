@@ -83,7 +83,7 @@ fn replace_images_with_placeholder<T: ImageBlock>(content: &[T], placeholder: &s
 }
 
 /// Splits the images out of an error tool result, for APIs that reject images in error results
-/// (Anthropic, and Claude on Bedrock). Returns None if not an error or if there are no images.
+/// (such as Anthropic). Returns None if not an error or if there are no images.
 pub fn split_error_tool_result_images(msg: &ToolResultMessage) -> Option<SplitErrorToolResult> {
     if !msg.is_error {
         return None;
@@ -691,7 +691,7 @@ mod tests {
     #[test]
     fn cross_model_strips_signatures_and_maps_tool_call_ids() {
         let claude = make_test_model("claude-sonnet-4.6", "anthropic", "anthropic-messages", true);
-        let copilot = make_test_model("gpt-5", "github-copilot", "openai-responses", true);
+        let openai = make_test_model("gpt-5", "openai", "openai-responses", true);
 
         let messages = vec![
             Message::User(UserMessage {
@@ -699,7 +699,7 @@ mod tests {
                 timestamp: 1,
             }),
             Message::Assistant(make_assistant_message(
-                &copilot,
+                &openai,
                 vec![
                     AssistantContentBlock::Text(TextContent {
                         text: "executing command".to_string(),

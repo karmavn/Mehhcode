@@ -1167,7 +1167,7 @@ mod tests {
     }
 
     #[test]
-    fn summarize_tool_args_covers_apply_patch_codemode_and_subagent() {
+    fn summarize_tool_args_covers_apply_patch_and_subagent() {
         let patch_args = serde_json::json!({
             "patch": "*** Begin Patch\n*** Update File: src/main.rs\n@@ -1 +1 @@\n-a\n+b\n*** End Patch"
         })

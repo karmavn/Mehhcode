@@ -33,13 +33,13 @@ const QUICKSTART_STEPS = [
   {
     step: "02",
     title: "Authenticate (web_search is keyless)",
-    command: "mehh --login anthropic",
+    command: "mehh --login openai",
     copyLabel: "Copy OAuth login command",
   },
   {
     step: "03",
-    title: "Launch TUI with codemode",
-    command: "mehh --codemode",
+    title: "Launch TUI",
+    command: "mehh",
     copyLabel: "Copy launch command",
   },
 ]
@@ -171,8 +171,8 @@ export function App() {
 
                 <h1 className="text-3xl font-medium tracking-[-0.035em] text-foreground sm:text-4xl lg:text-[2.85rem] lg:leading-[1.08]">
                   <span className="sr-only">
-                    Rust coding agent, with native metasearch, QuickJS codemode,
-                    and 5-layer Rust.
+                    Rust coding agent, with native metasearch, fail-closed
+                    sandboxing, and 5-layer Rust.
                   </span>
                   <span aria-hidden="true">
                     Rust coding agent,{" "}
@@ -180,7 +180,7 @@ export function App() {
                       <TypingAnimation
                         words={[
                           "with native metasearch.",
-                          "with QuickJS codemode.",
+                          "with fail-closed sandboxing.",
                           "built on 5-layer Rust.",
                         ]}
                         loop

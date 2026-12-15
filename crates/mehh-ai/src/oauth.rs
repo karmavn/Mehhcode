@@ -146,29 +146,6 @@ pub fn percent_encode(s: &str) -> String {
 pub enum OAuthProviderKind {
     Anthropic,
     OpenAiChatGpt,
-    GitHubCopilot,
-}
-
-/// Device code flow challenge returned by GitHub Copilot.
-#[derive(Clone, PartialEq, Serialize, Deserialize)]
-pub struct DeviceCodeChallenge {
-    pub device_code: String,
-    pub user_code: String,
-    pub verification_uri: String,
-    pub interval_secs: u64,
-    pub expires_in_secs: u64,
-}
-
-impl std::fmt::Debug for DeviceCodeChallenge {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("DeviceCodeChallenge")
-            .field("device_code", &"[REDACTED]")
-            .field("user_code", &self.user_code)
-            .field("verification_uri", &self.verification_uri)
-            .field("interval_secs", &self.interval_secs)
-            .field("expires_in_secs", &self.expires_in_secs)
-            .finish()
-    }
 }
 
 /// Builds the browser authorization URL for PKCE-based OAuth providers.
@@ -205,9 +182,6 @@ pub fn build_authorize_url(
                 percent_encode(audience),
             ))
         }
-        OAuthProviderKind::GitHubCopilot => {
-            anyhow::bail!("GitHub Copilot uses device code flow, not browser redirect")
-        }
     }
 }
 
@@ -226,12 +200,6 @@ const MAX_OAUTH_RESPONSE_BYTES: usize = 256 * 1024;
 /// saturating instead of overflowing on hostile provider values.
 fn expiry_from_ttl_secs(ttl_secs: i64) -> i64 {
     now_ms().saturating_add(ttl_secs.saturating_mul(1000))
-}
-
-/// Converts a Copilot `expires_at` (seconds) into an expiry (ms) with a
-/// five-minute early refresh margin, saturating on hostile provider values.
-fn copilot_expiry_from_expires_at(expires_at: i64) -> i64 {
-    expires_at.saturating_mul(1000).saturating_sub(300_000)
 }
 
 // Temporary re-export for provider modules (including concurrently edited OpenAI modules);
@@ -565,9 +533,6 @@ pub async fn exchange_code_for_tokens_with_state(
                 available_model_ids: None,
             })
         }
-        OAuthProviderKind::GitHubCopilot => {
-            anyhow::bail!("GitHub Copilot uses device code flow, not authorization code exchange")
-        }
     }
 }
 
@@ -671,164 +636,7 @@ pub async fn refresh_oauth_credential(
                 available_model_ids: models,
             })
         }
-        OAuthProviderKind::GitHubCopilot => {
-            static COPILOT_REFRESH_CLIENT: std::sync::OnceLock<reqwest::Client> =
-                std::sync::OnceLock::new();
-            let client = if let Some(c) = COPILOT_REFRESH_CLIENT.get() {
-                c.clone()
-            } else {
-                let built = build_refresh_client(None, crate::http_safety::DnsPolicy::PublicOnly)?;
-                let _ = COPILOT_REFRESH_CLIENT.set(built.clone());
-                built
-            };
-            let res = send_oauth_request(
-                client
-                    .get("https://api.github.com/copilot_internal/v2/token")
-                    .header("Authorization", format!("Bearer {refresh_token}"))
-                    .header("User-Agent", crate::openai::COPILOT_USER_AGENT)
-                    .header("Editor-Version", crate::openai::COPILOT_EDITOR_VERSION)
-                    .header("Editor-Plugin-Version", crate::openai::COPILOT_PLUGIN_VERSION)
-                    .header("Copilot-Integration-Id", crate::openai::COPILOT_INTEGRATION_ID)
-                    .header("Accept", "application/json"),
-                &[refresh_token.as_str()],
-            )
-            .await?;
-
-            let json: serde_json::Value = read_bounded_oauth_json(res, &[refresh_token.as_str()]).await?;
-            let token = require_non_empty_json_str(&json, "token", "Copilot token response")?;
-            let expires_at = json["expires_at"]
-                .as_i64()
-                .ok_or_else(|| anyhow::anyhow!("Missing expires_at in Copilot token response"))?;
-
-            Ok(StoredCredential::OAuth {
-                access: token,
-                refresh: refresh_token,
-                expires: copilot_expiry_from_expires_at(expires_at),
-                client_id: Some("Iv1.b507a08c87ecfe98".to_string()),
-                scopes,
-                available_model_ids: models,
-            })
-        }
     }
-}
-
-/// Initiates the GitHub Copilot Device Code Flow.
-pub async fn start_copilot_device_flow(client: &reqwest::Client) -> anyhow::Result<DeviceCodeChallenge> {
-    let mut params = HashMap::new();
-    params.insert("client_id", "Iv1.b507a08c87ecfe98");
-    params.insert("scope", "read:user");
-
-    let res = send_oauth_request(
-        client
-            .post("https://github.com/login/device/code")
-            .header("Accept", "application/json")
-            .header("User-Agent", crate::openai::COPILOT_USER_AGENT)
-            .form(&params),
-        &[],
-    )
-    .await?;
-
-    let json: serde_json::Value = read_bounded_oauth_json(res, &[]).await?;
-    let device_code = require_non_empty_json_str(&json, "device_code", "Copilot device code response")?
-        .trim()
-        .to_string();
-    let user_code = require_non_empty_json_str(&json, "user_code", "Copilot device code response")?
-        .trim()
-        .to_string();
-    let verification_uri = json["verification_uri"]
-        .as_str()
-        .unwrap_or("https://github.com/login/device")
-        .to_string();
-    let interval = json["interval"].as_u64().unwrap_or(5).max(1);
-    let expires_in = json["expires_in"].as_u64().unwrap_or(900);
-
-    Ok(DeviceCodeChallenge {
-        device_code,
-        user_code,
-        verification_uri,
-        interval_secs: interval,
-        expires_in_secs: expires_in,
-    })
-}
-
-/// Outcome of a single device-code poll.
-#[derive(Debug)]
-pub enum CopilotDevicePoll {
-    /// Authorization has not been granted yet.
-    Pending,
-    /// RFC 8628 `slow_down`: the caller must increase its poll interval by 5s.
-    SlowDown,
-    /// Authorization completed.
-    Complete(StoredCredential),
-}
-
-/// Polls GitHub for token completion during Copilot Device Code Flow.
-pub async fn poll_copilot_device_token(
-    client: &reqwest::Client,
-    device_code: &str,
-) -> anyhow::Result<CopilotDevicePoll> {
-    let mut params = HashMap::new();
-    params.insert("client_id", "Iv1.b507a08c87ecfe98");
-    params.insert("device_code", device_code);
-    params.insert("grant_type", "urn:ietf:params:oauth:grant-type:device_code");
-
-    let res = send_oauth_request(
-        client
-            .post("https://github.com/login/oauth/access_token")
-            .header("Accept", "application/json")
-            .header("User-Agent", crate::openai::COPILOT_USER_AGENT)
-            .form(&params),
-        &[device_code],
-    )
-    .await?;
-
-    let json: serde_json::Value = read_bounded_oauth_json(res, &[device_code]).await?;
-
-    if let Some(err) = json.get("error").and_then(|e| e.as_str()) {
-        match err {
-            "authorization_pending" => return Ok(CopilotDevicePoll::Pending),
-            "slow_down" => return Ok(CopilotDevicePoll::SlowDown),
-            other => {
-                let desc = json
-                    .get("error_description")
-                    .and_then(|d| d.as_str())
-                    .unwrap_or(other);
-                let safe_desc = redact_error_body(desc, &[device_code]);
-                anyhow::bail!("GitHub OAuth device flow error: {safe_desc}");
-            }
-        }
-    }
-
-    let github_token = require_non_empty_json_str(&json, "access_token", "GitHub response")?;
-
-    // Exchange GitHub token for Copilot internal session token
-    let copilot_res = send_oauth_request(
-        client
-            .get("https://api.github.com/copilot_internal/v2/token")
-            .header("Authorization", format!("Bearer {github_token}"))
-            .header("User-Agent", crate::openai::COPILOT_USER_AGENT)
-            .header("Editor-Version", crate::openai::COPILOT_EDITOR_VERSION)
-            .header("Editor-Plugin-Version", crate::openai::COPILOT_PLUGIN_VERSION)
-            .header("Copilot-Integration-Id", crate::openai::COPILOT_INTEGRATION_ID)
-            .header("Accept", "application/json"),
-        &[github_token.as_str()],
-    )
-    .await?;
-
-    let copilot_json: serde_json::Value = read_bounded_oauth_json(copilot_res, &[github_token.as_str()]).await?;
-    let token = require_non_empty_json_str(&copilot_json, "token", "Copilot token exchange")?;
-    let expires_at = copilot_json["expires_at"]
-        .as_i64()
-        .ok_or_else(|| anyhow::anyhow!("Missing expires_at in Copilot token exchange"))?;
-
-    Ok(CopilotDevicePoll::Complete(StoredCredential::OAuth {
-        access: token,
-        refresh: github_token,
-        expires: copilot_expiry_from_expires_at(expires_at),
-        client_id: Some("Iv1.b507a08c87ecfe98".to_string()),
-        scopes: None,
-        available_model_ids: None,
-    }))
 }
 
 /// Listens on the provided loopback listener for an OAuth redirect callback with code and state.
@@ -1365,14 +1173,6 @@ mod tests {
         assert!(openai_url.contains("client_id=dynamic_agent_client"));
         assert!(openai_url.contains("audience="));
         assert!(openai_url.contains("state=state_openai"));
-
-        let copilot_err = build_authorize_url(
-            OAuthProviderKind::GitHubCopilot,
-            &pkce.challenge,
-            "state_copilot",
-            "http://localhost:1234",
-        );
-        assert!(copilot_err.is_err());
     }
 
     #[test]
@@ -1724,8 +1524,6 @@ mod tests {
         // timestamp stays a valid, far-past value without wrapping.
         let min_expiry = expiry_from_ttl_secs(i64::MIN);
         assert!(min_expiry < 0, "{min_expiry}");
-        assert_eq!(copilot_expiry_from_expires_at(i64::MAX), i64::MAX - 300_000);
-        assert_eq!(copilot_expiry_from_expires_at(i64::MIN), i64::MIN);
     }
 
     #[test]

@@ -1270,11 +1270,6 @@ mod tests {
                 "openai-completions",
                 "https://api.fireworks.ai/inference/v1",
             ),
-            (
-                "github-copilot",
-                "openai-completions",
-                "https://api.githubcopilot.com",
-            ),
         ];
 
         for (provider, api, base_url) in expectations {

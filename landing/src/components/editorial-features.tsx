@@ -253,17 +253,8 @@ export function EditorialFeatures() {
             Collapse multi-turn tool loops and MCP schema bloat.
           </h3>
           <p className="text-base leading-relaxed text-muted-foreground">
-            With{" "}
-            <code className="font-mono text-sm text-foreground">
-              --codemode
-            </code>
-            , embedded{" "}
-            <code className="font-mono text-sm text-foreground">rquickjs</code>{" "}
-            executes{" "}
-            <code className="font-mono text-xs text-foreground">
-              await tools.&lt;name&gt;(args)
-            </code>{" "}
-            in one turn, while BM25 indexing defers large MCP schemas,{" "}
+            BM25 indexing defers large local stdio MCP schemas and activates
+            matches on demand, while{" "}
             <code className="font-mono text-xs text-foreground">analyze</code>{" "}
             scans brace-aware symbols, and{" "}
             <code className="font-mono text-xs text-foreground">

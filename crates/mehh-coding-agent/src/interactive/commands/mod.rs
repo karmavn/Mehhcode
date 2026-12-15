@@ -12,9 +12,7 @@ pub(super) use auth::{
     open_model_selector, refresh_connected_state,
 };
 #[cfg(test)]
-pub(super) use auth::{
-    bounded_copilot_device_ttl, next_copilot_poll_interval, oauth_login_http_client,
-};
+pub(super) use auth::oauth_login_http_client;
 
 pub use settings_ui::{copy_toggle, persist_settings, theme_source_exists, thinking_level_label};
 pub(super) use settings_ui::{

@@ -65,15 +65,6 @@ pub const KNOWN_PROVIDERS: &[ProviderSpec] = &[
         supports_live_models: true,
     },
     ProviderSpec {
-        id: "github-copilot",
-        display_name: "GitHub Copilot",
-        api: "openai-completions",
-        default_base_url: "https://api.githubcopilot.com",
-        env_var: "COPILOT_GITHUB_TOKEN",
-        auth_methods: &[ProviderAuthMethod::OAuth, ProviderAuthMethod::ApiKey],
-        supports_live_models: true,
-    },
-    ProviderSpec {
         id: "deepseek",
         display_name: "DeepSeek",
         api: "openai-completions",
@@ -403,7 +394,7 @@ pub(crate) fn parse_claude_version(raw: &str) -> Option<ClaudeVersion> {
         }
     }
 
-    // Fallback for Bedrock inference profile display names (e.g. "Claude Fable 5.2", "Claude Sonnet 6.1").
+    // Fallback for display names containing "claude <major>" (e.g. "Claude Fable 5.2", "Claude Sonnet 6.1").
     let after_claude = lower.find("claude ").map(|idx| lower[idx + 7..].trim_start())?;
     if let Some((major, tail, _)) = parse_leading_u32(after_claude) {
         if tail.is_empty() || matches!(tail.as_bytes()[0], b'.' | b'-' | b' ') {
@@ -1501,9 +1492,6 @@ pub async fn fetch_provider_models_with_headers(
                             )
                         })?;
                     headers.insert(reqwest::header::AUTHORIZATION, val);
-                }
-                if provider_norm == "github-copilot" {
-                    crate::openai::insert_default_copilot_headers(&mut headers, &provider_norm);
                 }
                 (url, headers)
             }

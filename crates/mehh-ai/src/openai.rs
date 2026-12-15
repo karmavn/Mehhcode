@@ -29,35 +29,6 @@ impl OpenAiCompletionsProvider {
     }
 }
 
-pub(crate) const COPILOT_INTEGRATION_ID: &str = "vscode-chat";
-pub(crate) const COPILOT_EDITOR_VERSION: &str = "vscode/1.105.0";
-pub(crate) const COPILOT_PLUGIN_VERSION: &str = "copilot-chat/0.35.0";
-pub(crate) const COPILOT_USER_AGENT: &str = "GitHubCopilotChat/0.35.0";
-
-pub(crate) fn insert_default_copilot_headers(
-    header_map: &mut reqwest::header::HeaderMap,
-    provider: &str,
-) {
-    if provider.eq_ignore_ascii_case("github-copilot") {
-        header_map.insert(
-            reqwest::header::HeaderName::from_static("copilot-integration-id"),
-            reqwest::header::HeaderValue::from_static(COPILOT_INTEGRATION_ID),
-        );
-        header_map.insert(
-            reqwest::header::HeaderName::from_static("editor-version"),
-            reqwest::header::HeaderValue::from_static(COPILOT_EDITOR_VERSION),
-        );
-        header_map.insert(
-            reqwest::header::HeaderName::from_static("editor-plugin-version"),
-            reqwest::header::HeaderValue::from_static(COPILOT_PLUGIN_VERSION),
-        );
-        header_map.insert(
-            reqwest::header::USER_AGENT,
-            reqwest::header::HeaderValue::from_static(COPILOT_USER_AGENT),
-        );
-    }
-}
-
 pub(crate) const DEFAULT_OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
 
 fn openai_chat_completions_url(base_url: &str) -> String {
@@ -171,7 +142,6 @@ impl LlmProvider for OpenAiCompletionsProvider {
                     }
                 }
             }
-            insert_default_copilot_headers(&mut header_map, &model.provider);
             if let Err(e) = insert_custom_headers(&mut header_map, model.headers.as_ref())
                 .and_then(|_| insert_custom_headers(&mut header_map, options.headers.as_ref()))
             {
@@ -255,8 +225,7 @@ fn normalize_openai_tool_call_id(id: &str, model: &Model) -> String {
         || prov.eq_ignore_ascii_case("openai-codex")
         || prov.eq_ignore_ascii_case("openai-chatgpt")
         || prov.eq_ignore_ascii_case("opencode")
-        || prov.eq_ignore_ascii_case("openrouter")
-        || prov.eq_ignore_ascii_case("github-copilot");
+        || prov.eq_ignore_ascii_case("openrouter");
     if needs_trim {
         let sanitized = sanitize_openai_id_chars(id);
         return cap_openai_40(id, &sanitized);
@@ -288,7 +257,6 @@ fn supports_reasoning_effort(model: &Model) -> bool {
         || provider.eq_ignore_ascii_case("openai-codex")
         || provider.eq_ignore_ascii_case("openai-chatgpt")
         || provider.eq_ignore_ascii_case("opencode")
-        || provider.eq_ignore_ascii_case("github-copilot")
         || (provider.eq_ignore_ascii_case("xai") && bare_id.starts_with("grok-3-mini"))
         || (model.reasoning
             && matches!(
@@ -965,7 +933,7 @@ pub(crate) fn build_openai_request_ref(
             .is_some_and(|(maj, _)| maj >= 5);
     let use_max_completion_tokens = matches!(
         prov_lower.as_str(),
-        "openai" | "openai-codex" | "openai-chatgpt" | "github-copilot"
+        "openai" | "openai-codex" | "openai-chatgpt"
     ) || crate::model_discovery::is_openai_o_series(bare_id_lower);
     if let Some(max_tokens) = options.max_tokens {
         if use_max_completion_tokens && (is_reasoning || is_gpt5_or_codex) {
@@ -2200,7 +2168,7 @@ mod tests {
                         thought_signature: None,
                     })],
                     api: "openai-responses".to_string(),
-                    provider: "github-copilot".to_string(),
+                    provider: "openai".to_string(),
                     model: "gpt-5.2-codex".to_string(),
                     response_id: None,
                     usage: Usage::default(),
@@ -2688,112 +2656,6 @@ mod tests {
     }
 
     #[test]
-    fn insert_default_copilot_headers_sets_defaults_and_allows_overrides() {
-        let mut headers = reqwest::header::HeaderMap::new();
-        insert_default_copilot_headers(&mut headers, "GitHub-Copilot");
-        assert_eq!(headers.get("copilot-integration-id").unwrap(), "vscode-chat");
-        assert_eq!(headers.get("editor-version").unwrap(), "vscode/1.105.0");
-        assert_eq!(
-            headers.get("editor-plugin-version").unwrap(),
-            "copilot-chat/0.35.0"
-        );
-        assert_eq!(
-            headers.get(reqwest::header::USER_AGENT).unwrap(),
-            "GitHubCopilotChat/0.35.0"
-        );
-
-        let model_headers = HashMap::from([("Editor-Version".to_string(), "vscode/2.0".to_string())]);
-        let opt_headers = HashMap::from([("User-Agent".to_string(), "MyAgent/1.0".to_string())]);
-        insert_custom_headers(&mut headers, Some(&model_headers)).unwrap();
-        insert_custom_headers(&mut headers, Some(&opt_headers)).unwrap();
-        assert_eq!(headers.get("editor-version").unwrap(), "vscode/2.0");
-        assert_eq!(
-            headers.get(reqwest::header::USER_AGENT).unwrap(),
-            "MyAgent/1.0"
-        );
-
-        let mut non_copilot = reqwest::header::HeaderMap::new();
-        insert_default_copilot_headers(&mut non_copilot, "openai");
-        assert!(non_copilot.is_empty());
-    }
-
-    #[tokio::test]
-    async fn copilot_default_headers_inserted_and_overridden_by_custom_headers() {
-        use std::time::Duration;
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        use tokio::net::TcpListener;
-
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let (tx, rx) = tokio::sync::oneshot::channel::<String>();
-        tokio::spawn(async move {
-            if let Ok((mut socket, _)) = listener.accept().await {
-                let mut buf = [0u8; 8192];
-                let n = socket.read(&mut buf).await.unwrap_or(0);
-                let raw_req = String::from_utf8_lossy(&buf[..n]).to_string();
-                let _ = tx.send(raw_req);
-                let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-                let _ = socket.write_all(resp.as_bytes()).await;
-            }
-        });
-
-        let mut model = test_model();
-        model.provider = "github-copilot".to_string();
-        model.base_url = format!("http://{addr}/v1");
-        model.headers = Some(HashMap::from([(
-            "Editor-Version".to_string(),
-            "vscode/custom-1.0".to_string(),
-        )]));
-        let context = Context {
-            system_prompt: None,
-            messages: vec![Message::User(UserMessage {
-                content: UserContent::Text("hi".to_string()),
-                timestamp: 1,
-            })],
-            tools: None,
-        };
-        let options = StreamOptions {
-            api_key: Some("ghu_test".to_string()),
-            headers: Some(HashMap::from([(
-                "User-Agent".to_string(),
-                "CustomCopilotAgent/2.0".to_string(),
-            )])),
-            ..Default::default()
-        };
-
-        let provider = OpenAiCompletionsProvider::default();
-        let stream = provider.stream(
-            &model,
-            &context,
-            &options,
-            tokio_util::sync::CancellationToken::new(),
-        );
-        let raw_req = tokio::time::timeout(Duration::from_secs(3), rx)
-            .await
-            .expect("request timeout")
-            .expect("request channel");
-        drop(stream);
-
-        let lower = raw_req.to_ascii_lowercase();
-        assert!(
-            lower.contains("copilot-integration-id: vscode-chat\r\n"),
-            "missing Copilot-Integration-Id default in:\n{raw_req}"
-        );
-        assert!(
-            lower.contains("editor-plugin-version: copilot-chat/0.35.0\r\n"),
-            "missing Editor-Plugin-Version default in:\n{raw_req}"
-        );
-        assert!(
-            lower.contains("editor-version: vscode/custom-1.0\r\n"),
-            "model.headers must override Editor-Version in:\n{raw_req}"
-        );
-        assert!(
-            lower.contains("user-agent: customcopilotagent/2.0\r\n"),
-            "options.headers must override User-Agent in:\n{raw_req}"
-        );
-    }
-
-    #[test]
     fn openai_only_sends_reasoning_effort_when_supported() {
         let ctx = Context::default();
         let opts = StreamOptions {
@@ -2817,7 +2679,7 @@ mod tests {
             );
         }
 
-        for supported_provider in ["openai", "openai-codex", "openai-chatgpt", "github-copilot"] {
+        for supported_provider in ["openai", "openai-codex", "openai-chatgpt"] {
             let mut m = test_model();
             m.provider = supported_provider.to_string();
             m.id = "o3".to_string();

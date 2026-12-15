@@ -81,14 +81,12 @@ export const MARQUEE_CAPABILITIES: ReadonlyArray<string> = [
   "RRF k=60 Fusion",
   "Stage-2 Auto-Enrich",
   "7 Keyless Providers",
-  "QuickJS Codemode",
   "BM25 Deferred MCP",
   "Brace-Aware Analyzer",
   "Lead / Worker Routing",
   "5-Layer Rust DAG",
   "JSONL v3 /tree & /fork",
   "30 Slash Commands",
-  "Headless JSON-RPC",
 ]
 
 export const TERMINAL_MODES: ReadonlyArray<TuiScenario> = [
@@ -144,50 +142,6 @@ export const TERMINAL_MODES: ReadonlyArray<TuiScenario> = [
     costSummary: "$0.0280",
   },
   {
-    id: "codemode",
-    tabLabel: "Codemode",
-    modelLabel: "Gemini 2.5 Pro",
-    providerSlug: "google",
-    modeTag: "[smart]",
-    sessionId: "7f3a88d1",
-    cwd: "D:/Mehhcode",
-    userPrompt: "scan mehh-agent symbols and abort tasks on cancel",
-    thoughtSummary: "Thought for 2.1s (2 lines · Ctrl+T to expand)",
-    thoughtExpandedLines: [
-      "Batching analyze() + grep() in one QuickJS turn (40 KB cap).",
-      "Patching cancellation arm in crates/mehh-agent/src/agent_loop.rs.",
-    ],
-    toolCalls: [
-      {
-        toolName: "codemode",
-        argsSummary: "2 tools in 1 turn",
-        meta: "rquickjs · 180ms",
-        detail:
-          'tools.analyze({ path: "crates/mehh-agent/src/agent_loop.rs", mode: "symbols" }) + tools.grep({ pattern: "is_cancelled", path: "crates/mehh-agent" })',
-      },
-      {
-        toolName: "edit",
-        argsSummary: "crates/mehh-agent/src/agent_loop.rs",
-        meta: "+1 -1",
-        diffLines: [
-          { kind: "del", text: "- if cancel.is_cancelled() { break; }" },
-          {
-            kind: "add",
-            text: "+ if cancel.is_cancelled() { set.abort_all(); break; }",
-          },
-        ],
-      },
-    ],
-    assistantLines: [
-      "Scanned public symbols in 1 turn and updated cancellation to abort active tasks.",
-    ],
-    copyCommand: "mehh --codemode",
-    thinkingStatus: "high",
-    ctxPct: 14,
-    usageSummary: "11.8k in / 310 out",
-    costSummary: "$0.0164",
-  },
-  {
     id: "lead_worker",
     tabLabel: "Lead / Worker",
     modelLabel: "Claude Sonnet 4.5",
@@ -199,7 +153,7 @@ export const TERMINAL_MODES: ReadonlyArray<TuiScenario> = [
     thoughtSummary: "Thought for 1.8s (2 lines · Ctrl+T to expand)",
     thoughtExpandedLines: [
       "Turns 0..1 [Lead]: claude-sonnet-4-5 set name=3x, schema=1x BM25 boost.",
-      "Turns 2..3 [Worker]: gemini-2.5-flash edited tool_search.rs & ran cargo test.",
+      "Turns 2..3 [Worker]: gpt-4.1-mini edited tool_search.rs & ran cargo test.",
     ],
     toolCalls: [
       {
@@ -213,7 +167,7 @@ export const TERMINAL_MODES: ReadonlyArray<TuiScenario> = [
       "Lead planned in 2 turns; Worker applied edits and passed tests (0 rescues).",
     ],
     copyCommand:
-      "mehh -m anthropic/claude-sonnet-4-5 --worker-model google/gemini-2.5-flash --lead-turns 2",
+      "mehh -m anthropic/claude-sonnet-4-5 --worker-model openai/gpt-4.1-mini --lead-turns 2",
     thinkingStatus: "medium",
     ctxPct: 18,
     usageSummary: "14.6k in / 380 out",
@@ -264,24 +218,6 @@ export const SEARCH_PIPELINE_MODES: ReadonlyArray<SearchPipelineMode> = [
 
 export const CONTEXT_ENGINE_TABS: ReadonlyArray<ContextEngineTab> = [
   {
-    id: "codemode",
-    label: "QuickJS Codemode",
-    sourceFile: "crates/mehh-codemode/src/tool.rs",
-    summary:
-      "Runs multi-tool JS scripts in one rquickjs sandbox turn (40 KB cap).",
-    codeLines: [
-      'const syms = await tools.analyze({ path: "crates/mehh-agent/src/agent_loop.rs", mode: "symbols" });',
-      'const refs = await tools.grep({ pattern: "CancellationToken", path: "crates/mehh-agent" });',
-      'store("snapshot", { syms, refs });',
-      'return load("snapshot");',
-    ],
-    copyText:
-      'const syms = await tools.analyze({ path: "crates/mehh-agent/src/agent_loop.rs", mode: "symbols" });\nconst refs = await tools.grep({ pattern: "CancellationToken", path: "crates/mehh-agent" });\nstore("snapshot", { syms, refs });\nreturn load("snapshot");',
-    copyLabel: "Copy QuickJS codemode script",
-    footnote:
-      "Exposes tools.<name>(), searchTools(), describeTool(), and models.list()",
-  },
-  {
     id: "bm25_tools",
     label: "BM25 Tool Search",
     sourceFile: "crates/mehh-coding-agent/src/tool_search.rs",
@@ -306,10 +242,10 @@ export const CONTEXT_ENGINE_TABS: ReadonlyArray<ContextEngineTab> = [
     codeLines: [
       "// Brace-aware spans for Rust, TS/JS, Python, Go",
       "mehh -m anthropic/claude-sonnet-4-5 \\",
-      "  --worker-model google/gemini-2.5-flash --lead-turns 2",
+      "  --worker-model openai/gpt-4.1-mini --lead-turns 2",
     ],
     copyText:
-      "mehh -m anthropic/claude-sonnet-4-5 --worker-model google/gemini-2.5-flash --lead-turns 2",
+      "mehh -m anthropic/claude-sonnet-4-5 --worker-model openai/gpt-4.1-mini --lead-turns 2",
     copyLabel: "Copy Lead/Worker command",
     footnote: "Auto-grants a 2-turn Lead rescue window after >= 2 tool errors",
   },
@@ -327,7 +263,7 @@ export const ARCHITECTURE_LAYERS: ReadonlyArray<ArchitectureLayer> = [
     crates: [
       {
         name: "mehh-coding-agent",
-        role: "JSONL v3 sessions, 30 slash commands, RPC, Lead/Worker, BM25",
+        role: "JSONL v3 sessions, 30 slash commands, Lead/Worker, BM25",
       },
     ],
   },
@@ -339,8 +275,7 @@ export const ARCHITECTURE_LAYERS: ReadonlyArray<ArchitectureLayer> = [
         name: "mehh-tools",
         role: "MehhNative search, Auto-Enrich, analyze, undo_edit, grep/bash",
       },
-      { name: "mehh-codemode", role: "Embedded QuickJS (rquickjs) sandbox" },
-      { name: "mehh-mcp", role: "Stdio & streamable HTTP MCP + OAuth" },
+      { name: "mehh-mcp", role: "Local stdio MCP & resource meta-tools" },
     ],
   },
   {

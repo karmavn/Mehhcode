@@ -571,7 +571,7 @@ impl ModelLookupIndex {
             by_pair
                 .entry((p_lower.clone(), id_lower.clone()))
                 .or_insert(idx);
-            if p_lower != "github-copilot" && p_lower != "openrouter" {
+            if p_lower != "openrouter" {
                 by_id_direct.entry(id_lower.clone()).or_insert(idx);
             }
             by_id_any.entry(id_lower).or_insert(idx);
@@ -2128,7 +2128,6 @@ mod tests {
         // Linear tie-breaking check
         let direct = reg.resolve("claude-sonnet-5-5", None).unwrap();
         assert_ne!(direct.provider, "openrouter");
-        assert_ne!(direct.provider, "github-copilot");
 
         // Index invalidation when discovered models are merged
         let mut reg_disc = ModelRegistry::builtin_only();

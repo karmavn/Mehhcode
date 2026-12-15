@@ -26,7 +26,6 @@ pub fn oauth_kind_for_provider(provider: &str) -> Option<OAuthProviderKind> {
         "openai" | "openai-codex" | "openai-chatgpt" | "openai-responses" => {
             Some(OAuthProviderKind::OpenAiChatGpt)
         }
-        "github-copilot" => Some(OAuthProviderKind::GitHubCopilot),
         _ => None,
     }
 }
@@ -1033,10 +1032,6 @@ mod tests {
         assert_eq!(
             oauth_kind_for_provider("OpenAI-ChatGPT"),
             Some(OAuthProviderKind::OpenAiChatGpt)
-        );
-        assert_eq!(
-            oauth_kind_for_provider("github-copilot"),
-            Some(OAuthProviderKind::GitHubCopilot)
         );
         assert_eq!(oauth_kind_for_provider("mistral"), None);
     }

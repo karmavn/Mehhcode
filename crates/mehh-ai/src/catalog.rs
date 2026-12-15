@@ -941,36 +941,6 @@ fn build_builtin_models() -> Vec<Model> {
             headers: None,
             ..Default::default()
         },
-
-        // 16. GitHub Copilot models (openai-completions)
-        Model {
-            id: "gpt-4.1".to_string(),
-            name: "GPT-4.1 (GitHub Copilot)".to_string(),
-            api: "openai-completions".to_string(),
-            provider: "github-copilot".to_string(),
-            base_url: "https://api.githubcopilot.com".to_string(),
-            reasoning: false,
-            input: vec!["text".to_string(), "image".to_string()],
-            cost: ModelCost::default(),
-            context_window: 1_047_576,
-            max_tokens: 32_768,
-            headers: None,
-            ..Default::default()
-        },
-        Model {
-            id: "claude-sonnet-5.5".to_string(),
-            name: "Claude Sonnet 5.5 (GitHub Copilot)".to_string(),
-            api: "openai-completions".to_string(),
-            provider: "github-copilot".to_string(),
-            base_url: "https://api.githubcopilot.com".to_string(),
-            reasoning: true,
-            input: vec!["text".to_string(), "image".to_string()],
-            cost: ModelCost::default(),
-            context_window: 1_000_000,
-            max_tokens: 64_000,
-            headers: None,
-            ..Default::default()
-        },
     ]
 }
 
@@ -986,7 +956,6 @@ pub fn env_api_key_name(provider: &str) -> &'static str {
         "cerebras" => "CEREBRAS_API_KEY",
         "together" => "TOGETHER_API_KEY",
         "fireworks" => "FIREWORKS_API_KEY",
-        "github-copilot" => "COPILOT_GITHUB_TOKEN",
         _ => "API_KEY",
     }
 }
@@ -1003,7 +972,6 @@ pub fn default_base_url(provider: &str) -> Option<&'static str> {
         "cerebras" => Some("https://api.cerebras.ai/v1"),
         "together" => Some("https://api.together.xyz/v1"),
         "fireworks" => Some("https://api.fireworks.ai/inference/v1"),
-        "github-copilot" => Some("https://api.githubcopilot.com"),
         _ => None,
     }
 }
@@ -1046,7 +1014,6 @@ pub fn resolve_model(provider_or_id: &str, model_id: Option<&str>) -> Option<Mod
     if prefer_direct {
         if let Some(found) = models.iter().find(|m| {
             m.id.eq_ignore_ascii_case(trimmed)
-                && !m.provider.eq_ignore_ascii_case("github-copilot")
                 && !m.provider.eq_ignore_ascii_case("openrouter")
         }) {
             return Some(found.clone());
@@ -1123,7 +1090,6 @@ mod tests {
         assert_eq!(env_api_key_name("openai"), "OPENAI_API_KEY");
         assert_eq!(env_api_key_name("groq"), "GROQ_API_KEY");
         assert_eq!(env_api_key_name("deepseek"), "DEEPSEEK_API_KEY");
-        assert_eq!(env_api_key_name("github-copilot"), "COPILOT_GITHUB_TOKEN");
         assert_eq!(env_api_key_name("google"), "API_KEY");
     }
 

@@ -1,8 +1,5 @@
 use super::*;
 
-const MAX_COPILOT_DEVICE_TTL_SECS: u64 = 3600;
-const MAX_COPILOT_POLL_INTERVAL: Duration = Duration::from_secs(60);
-
 pub(in crate::interactive) fn oauth_login_http_client() -> anyhow::Result<reqwest::Client> {
     mehh_ai::http_safety::build_safe_http_client(
         mehh_ai::http_safety::DnsPolicy::PublicOnly,
@@ -11,18 +8,8 @@ pub(in crate::interactive) fn oauth_login_http_client() -> anyhow::Result<reqwes
     )
 }
 
-pub(in crate::interactive) fn bounded_copilot_device_ttl(expires_in_secs: u64) -> Duration {
-    Duration::from_secs(expires_in_secs.clamp(1, MAX_COPILOT_DEVICE_TTL_SECS))
-}
-
-pub(in crate::interactive) fn next_copilot_poll_interval(current: Duration) -> Duration {
-    current
-        .saturating_add(Duration::from_secs(5))
-        .min(MAX_COPILOT_POLL_INTERVAL)
-}
-
 /// Logs into a provider and stores the resulting credential, delivering any interactive
-/// OAuth URL or device code through `on_prompt` instead of writing directly to stdout.
+/// OAuth URL through `on_prompt` instead of writing directly to stdout.
 pub async fn perform_login_with_prompt<F>(
     provider: &str,
     api_key: Option<&str>,
@@ -50,9 +37,6 @@ where
         OAuthProviderKind::Anthropic | OAuthProviderKind::OpenAiChatGpt => {
             login_via_pkce_with_prompt(&client, kind, on_prompt).await?
         }
-        OAuthProviderKind::GitHubCopilot => {
-            login_via_device_flow_with_prompt(&client, on_prompt).await?
-        }
     };
 
     crate::auth::save_credential_async(provider, &cred, auth_file).await?;
@@ -61,9 +45,8 @@ where
 
 /// Logs into a provider and stores the resulting credential without writing to stdout.
 ///
-/// An explicit API key is stored verbatim; otherwise the provider's OAuth flow is
-/// used (PKCE for ChatGPT, device code for GitHub Copilot).
-/// CLI callers that want OAuth URLs/device codes printed to stdout should use [`perform_login_with_prompt`].
+/// An explicit API key is stored verbatim; otherwise the provider's OAuth PKCE flow is used.
+/// CLI callers that want OAuth URLs printed to stdout should use [`perform_login_with_prompt`].
 pub async fn perform_login(
     provider: &str,
     api_key: Option<&str>,
@@ -162,38 +145,6 @@ where
         Some(&state),
     )
     .await
-}
-
-/// Runs the GitHub Copilot device code flow until the user approves or the code expires.
-pub(super) async fn login_via_device_flow_with_prompt<F>(
-    client: &reqwest::Client,
-    on_prompt: F,
-) -> anyhow::Result<StoredCredential>
-where
-    F: FnOnce(String),
-{
-    let challenge = oauth::start_copilot_device_flow(client).await?;
-    on_prompt(format!(
-        "Enter code {} at {}",
-        challenge.user_code, challenge.verification_uri
-    ));
-
-    let deadline =
-        tokio::time::Instant::now() + bounded_copilot_device_ttl(challenge.expires_in_secs);
-    let mut poll_interval =
-        Duration::from_secs(challenge.interval_secs.max(1)).min(MAX_COPILOT_POLL_INTERVAL);
-    while tokio::time::Instant::now() < deadline {
-        tokio::time::sleep(poll_interval).await;
-        match oauth::poll_copilot_device_token(client, &challenge.device_code).await? {
-            oauth::CopilotDevicePoll::Complete(cred) => return Ok(cred),
-            oauth::CopilotDevicePoll::SlowDown => {
-                poll_interval = next_copilot_poll_interval(poll_interval);
-            }
-            oauth::CopilotDevicePoll::Pending => {}
-        }
-    }
-
-    anyhow::bail!("Device code login timed out before it was approved")
 }
 
 /// Loads `ModelRegistry` with optional discovered-models cache, surfacing non-fatal warnings.

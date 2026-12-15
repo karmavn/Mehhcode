@@ -138,7 +138,7 @@ fn parse_at_header(line_trim_start: &str) -> Option<Option<String>> {
     if after_delim.trim().is_empty() {
         return Some(None);
     }
-    // Tolerate standard unified-diff `-l[,s] +l[,s] @@ [ctx]` headers emitted by Claude/Gemini.
+    // Tolerate standard unified-diff `-l[,s] +l[,s] @@ [ctx]` headers emitted by models.
     let trimmed_for_range = after_delim.trim_start();
     if let Some(after_minus) = trimmed_for_range.strip_prefix('-') {
         if let Some(closing_idx) = after_minus.find("@@") {

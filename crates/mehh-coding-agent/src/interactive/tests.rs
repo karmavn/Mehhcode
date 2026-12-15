@@ -7866,7 +7866,7 @@ async fn slash_model_switches_to_unlisted_future_generation_and_rejects_garbage(
 }
 
 #[tokio::test]
-async fn m8_5_oauth_login_client_blocks_loopback_and_copilot_ttl_and_poll_are_bounded() {
+async fn m8_5_oauth_login_client_blocks_loopback() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let srv = tokio::spawn(async move {
@@ -7882,19 +7882,6 @@ async fn m8_5_oauth_login_client_blocks_loopback_and_copilot_ttl_and_poll_are_bo
     assert!(
         res.is_err(),
         "OAuth login HTTP client must use PublicOnly policy and reject loopback targets"
-    );
-
-    assert_eq!(
-        super::commands::bounded_copilot_device_ttl(u64::MAX),
-        std::time::Duration::from_secs(3600)
-    );
-    assert_eq!(
-        super::commands::bounded_copilot_device_ttl(0),
-        std::time::Duration::from_secs(1)
-    );
-    assert_eq!(
-        super::commands::next_copilot_poll_interval(std::time::Duration::from_secs(58)),
-        std::time::Duration::from_secs(60)
     );
 }
 

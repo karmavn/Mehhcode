@@ -12,6 +12,6 @@
 ## Out of Scope (Pruned for v0.1; preserved on tag `pre-prune`)
 - Codemode (`crates/mehh-codemode`, `rquickjs`, `--codemode`).
 - RPC mode (`--mode rpc`, `rpc/`, `CliMode::Rpc`, `test_subagent_rpc.rs`, RPC parity tests).
-- Non-target providers: Bedrock, Azure OpenAI, Google/Gemini/Vertex, Mistral.
+- Non-target providers: Bedrock, Azure OpenAI, Google/Gemini/Vertex, Mistral, GitHub Copilot.
 - MCP HTTP transport & MCP OAuth.
 - Dead pre-1.0 CLI flags and UI knobs (`CliArgs::skills`, `CliArgs::prompt_templates`, `ClickAction::OpenThinkingPicker`).

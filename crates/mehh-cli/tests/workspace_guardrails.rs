@@ -291,7 +291,7 @@ fn allowed_crate_layers() -> BTreeMap<&'static str, BTreeSet<&'static str>> {
         "mehh-tools",
         BTreeSet::from(["mehh-agent", "mehh-ai", "mehh-sandbox"]),
     );
-    // Layer 3: session/TUI/RPC orchestration
+    // Layer 3: session/TUI orchestration
     map.insert(
         "mehh-coding-agent",
         BTreeSet::from([
@@ -2150,7 +2150,7 @@ fn helper_detects_stale_agents_md_tokens() {
 }
 
 #[test]
-fn helper_extracts_feature_map_paths() {
+fn helper_extracts_repo_markdown_paths() {
     let sample = "See `crates/mehh-cli/src/main.rs#L656` and `crates/*/Cargo.toml` and `Cargo.toml:10` and `other/file.txt`.";
     assert_eq!(
         extract_repo_paths_from_markdown(sample),
