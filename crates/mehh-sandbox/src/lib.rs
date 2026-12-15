@@ -279,8 +279,8 @@ mod tests {
     use super::*;
     use crate::backend::bwrap::linux_wrapper_args;
     use crate::backend::seatbelt::{
-        escape_sbpl_string, prune_stale_seatbelt_profiles, seatbelt_profile, seatbelt_profile_path,
-        ProfileGuard,
+        escape_posix_ere, escape_sbpl_string, prune_stale_seatbelt_profiles, seatbelt_profile,
+        seatbelt_profile_path,
     };
     use crate::backend::{cwd_access, CwdAccess};
     use crate::prepare::{find_env_files, home_dir, PROTECTED_NAMES};
@@ -454,21 +454,10 @@ mod tests {
     }
 
     #[test]
-    fn profile_guard_removes_profile_on_drop() {
-        let path = std::env::temp_dir().join(format!(
-            "mehh-sandbox-guard-{}-{}.sbp",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::write(&path, b"(version 1)").unwrap();
-        {
-            let _guard = ProfileGuard(path.clone());
-            assert!(path.exists());
-        }
-        assert!(!path.exists(), "profile file must not leak after use");
+    fn seatbelt_escape_posix_ere_double_escapes_backslashes_for_sbpl() {
+        assert_eq!(escape_posix_ere(r"/tmp/a\b"), r"/tmp/a\\\\b");
+        assert_eq!(escape_posix_ere(r#"/tmp/a"b"#), r#"/tmp/a\"b"#);
+        assert_eq!(escape_posix_ere(r"/tmp/a\.b"), r"/tmp/a\\\\\.b");
     }
 
     #[test]

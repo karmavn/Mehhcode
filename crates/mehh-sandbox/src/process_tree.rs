@@ -176,8 +176,12 @@ pub fn kill_pgid(pid: u32) {
 
 /// Kills a spawned child process and its descendants across Windows and Unix.
 ///
-/// `Child::id()` becomes `None` after `wait()` completes, so callers that kill
-/// after exit must pass the PID captured at spawn time.
+/// On Unix, passing the spawn-time PID lets `kill_pgid` clean up background
+/// descendants in the process group even after the child exits
+/// (`child.id() == None`). On Windows, `taskkill /T /F` is intentionally gated
+/// on `child.id() == Some(pid)` to avoid terminating a recycled PID after
+/// reap; post-exit descendant containment is handled by `ProcessTreeGuard`
+/// (Windows Job Object).
 pub async fn kill_process_tree(child: &mut Child, pid: Option<u32>) {
     #[cfg(windows)]
     if let Some(pid) = pid.filter(|&p| child.id() == Some(p)) {

@@ -69,17 +69,6 @@ pub(crate) fn prune_stale_seatbelt_profiles(dir: &std::path::Path, max_age: std:
 #[cfg(any(target_os = "macos", test))]
 static PROFILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-#[cfg(any(target_os = "macos", test))]
-#[allow(dead_code)]
-pub(crate) struct ProfileGuard(pub(crate) PathBuf);
-
-#[cfg(any(target_os = "macos", test))]
-impl Drop for ProfileGuard {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
-}
-
 #[cfg(target_os = "macos")]
 pub(crate) fn create_private_seatbelt_tmpdir() -> Result<PathBuf, crate::prepare::SandboxError> {
     use std::collections::hash_map::RandomState;
@@ -148,32 +137,21 @@ pub(crate) fn escape_sbpl_string(value: &str) -> String {
 }
 
 #[cfg(any(target_os = "macos", test))]
-fn escape_posix_ere(value: &str) -> String {
+pub(crate) fn escape_posix_ere(value: &str) -> String {
     let mut out = String::with_capacity(value.len() + 8);
     for ch in value.chars() {
         if matches!(ch, '\n' | '\r' | '\0') {
             continue;
         }
-        if matches!(
-            ch,
-            '\\' | '.'
-                | '^'
-                | '$'
-                | '*'
-                | '+'
-                | '?'
-                | '('
-                | ')'
-                | '['
-                | ']'
-                | '{'
-                | '}'
-                | '|'
-                | '"'
-        ) {
-            out.push('\\');
+        match ch {
+            '\\' => out.push_str("\\\\\\\\"),
+            '"' => out.push_str("\\\""),
+            '.' | '^' | '$' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '|' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            c => out.push(c),
         }
-        out.push(ch);
     }
     out
 }

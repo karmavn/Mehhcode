@@ -583,7 +583,10 @@ fn token_user_sid(token: Handle) -> Option<String> {
     sid_to_string(user_sid_ptr)
 }
 
-fn token_has_enabled_sid(token: Handle, target_sid: &str) -> bool {
+fn find_token_group<T>(
+    token: Handle,
+    mut pred: impl FnMut(*mut c_void, Dword) -> Option<T>,
+) -> Option<T> {
     let mut needed: Dword = 0;
     // SAFETY: First query with null buffer asks for required `TOKEN_GROUPS` byte length.
     unsafe {
@@ -591,7 +594,7 @@ fn token_has_enabled_sid(token: Handle, target_sid: &str) -> bool {
     }
     let groups_offset = std::mem::offset_of!(TokenGroupsHeader, groups);
     if (needed as usize) < groups_offset {
-        return false;
+        return None;
     }
     let words = (needed as usize).div_ceil(std::mem::size_of::<u64>());
     let mut buf = vec![0u64; words];
@@ -607,7 +610,7 @@ fn token_has_enabled_sid(token: Handle, target_sid: &str) -> bool {
         )
     };
     if ok == 0 || (returned as usize) < groups_offset {
-        return false;
+        return None;
     }
     // SAFETY: Header is initialized within `returned` bytes; bound `count` to buffer capacity before slicing.
     let count = unsafe { std::ptr::read_unaligned(buf.as_ptr().cast::<Dword>()) } as usize;
@@ -618,51 +621,23 @@ fn token_has_enabled_sid(token: Handle, target_sid: &str) -> bool {
         let base = buf.as_ptr().cast::<u8>().add(groups_offset);
         std::slice::from_raw_parts(base.cast::<SidAndAttributes>(), bounded_count)
     };
-    groups.iter().any(|g| {
-        (g.attributes & SE_GROUP_ENABLED) != 0
-            && sid_to_string(g.sid).is_some_and(|s| s.eq_ignore_ascii_case(target_sid))
+    groups.iter().find_map(|g| pred(g.sid, g.attributes))
+}
+
+fn token_has_enabled_sid(token: Handle, target_sid: &str) -> bool {
+    find_token_group(token, |sid, attributes| {
+        ((attributes & SE_GROUP_ENABLED) != 0
+            && sid_to_string(sid).is_some_and(|s| s.eq_ignore_ascii_case(target_sid)))
+        .then_some(())
     })
+    .is_some()
 }
 
 fn token_logon_sid(token: Handle) -> Option<String> {
-    let mut needed: Dword = 0;
-    // SAFETY: First query with null buffer asks for required `TOKEN_GROUPS` byte length.
-    unsafe {
-        GetTokenInformation(token, TOKEN_GROUPS, std::ptr::null_mut(), 0, &mut needed);
-    }
-    let groups_offset = std::mem::offset_of!(TokenGroupsHeader, groups);
-    if (needed as usize) < groups_offset {
-        return None;
-    }
-    let words = (needed as usize).div_ceil(std::mem::size_of::<u64>());
-    let mut buf = vec![0u64; words];
-    let mut returned: Dword = 0;
-    // SAFETY: `buf` is 8-byte aligned and sized at least `needed` bytes.
-    let ok = unsafe {
-        GetTokenInformation(
-            token,
-            TOKEN_GROUPS,
-            buf.as_mut_ptr().cast(),
-            needed,
-            &mut returned,
-        )
-    };
-    if ok == 0 || (returned as usize) < groups_offset {
-        return None;
-    }
-    // SAFETY: Header is initialized within `returned` bytes; bound `count` to buffer capacity before slicing.
-    let count = unsafe { std::ptr::read_unaligned(buf.as_ptr().cast::<Dword>()) } as usize;
-    let max_entries = (returned as usize - groups_offset) / std::mem::size_of::<SidAndAttributes>();
-    let bounded_count = count.min(max_entries);
-    // SAFETY: Slice covers `bounded_count` aligned entries wholly inside `buf[groups_offset..returned]`.
-    let groups = unsafe {
-        let base = buf.as_ptr().cast::<u8>().add(groups_offset);
-        std::slice::from_raw_parts(base.cast::<SidAndAttributes>(), bounded_count)
-    };
-    groups
-        .iter()
-        .find(|g| (g.attributes & SE_GROUP_LOGON_ID) == SE_GROUP_LOGON_ID)
-        .and_then(|g| sid_to_string(g.sid))
+    find_token_group(token, |sid, attributes| {
+        ((attributes & SE_GROUP_LOGON_ID) == SE_GROUP_LOGON_ID).then(|| sid_to_string(sid))
+    })
+    .flatten()
 }
 
 fn current_token_sids() -> Option<(String, Option<String>)> {
