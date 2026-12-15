@@ -217,9 +217,6 @@ fn needs_transform(messages: &[Message], model: &Model) -> bool {
                 }
             }
             Message::ToolResult(tr) => {
-                if tr.details.is_some() {
-                    return true;
-                }
                 if !model_supports_image
                     && tr
                         .content
@@ -297,6 +294,10 @@ fn needs_transform(messages: &[Message], model: &Model) -> bool {
 
 /// Zero-clone `Cow` variant of [`transform_messages`]. Borrows `messages` unchanged
 /// whenever no normalization, stripping, or synthetic repair is needed.
+///
+/// A borrowed result preserves `ToolResultMessage.details` untouched because the
+/// provider wire encoders (`anthropic`, `openai`, `openai_responses`) never
+/// serialize `details`.
 pub fn transform_messages_cow<'a, F>(
     messages: &'a [Message],
     model: &Model,
@@ -1646,23 +1647,36 @@ mod tests {
         );
         assert_eq!(borrowed.as_ref(), clean.as_slice());
 
-        let mut dirty = clean.clone();
-        if let Message::ToolResult(ref mut tr) = dirty[2] {
+        let mut with_details = clean.clone();
+        if let Message::ToolResult(ref mut tr) = with_details[2] {
             tr.details = Some(serde_json::json!({"heavy": true}));
         }
+        let borrowed_with_details = transform_messages_cow(
+            &with_details,
+            &model,
+            None::<fn(&str, &Model, &AssistantMessage) -> String>,
+        );
+        assert!(
+            matches!(borrowed_with_details, Cow::Borrowed(_)),
+            "clean same-model history with ToolResult.details must still borrow without cloning"
+        );
+        assert_eq!(borrowed_with_details.as_ref(), with_details.as_slice());
+
+        // Actual wire-mutating case: orphaned tool result needs repair and must clone.
+        let orphaned = vec![clean[2].clone()];
         let owned = transform_messages_cow(
-            &dirty,
+            &orphaned,
             &model,
             None::<fn(&str, &Model, &AssistantMessage) -> String>,
         );
         assert!(
             matches!(owned, Cow::Owned(_)),
-            "tool result with details must clone and strip details"
+            "orphaned tool result must clone and repair"
         );
         assert_eq!(
             owned.as_ref(),
             transform_messages(
-                &dirty,
+                &orphaned,
                 &model,
                 None::<fn(&str, &Model, &AssistantMessage) -> String>,
             )
