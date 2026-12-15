@@ -93,14 +93,19 @@ fn is_reserved_shell_keyword(token: &str) -> bool {
     )
 }
 
+/// Command-position tokens that do not name an executable: reserved POSIX
+/// keywords and PowerShell dot-sourcing (`.`).
+fn is_non_executable_command_head(tok: &str, dialect: ShellDialect) -> bool {
+    is_reserved_shell_keyword(tok) || (dialect.is_powershell() && tok == ".")
+}
+
 /// Push a completed token, refusing assignment words, globs, or reserved shell
 /// keywords in executable position, and refusing PowerShell stop-parsing `--%`.
 fn push_token(current: &mut Vec<String>, token: &mut String, dialect: ShellDialect) -> bool {
     if current.is_empty()
         && (is_assignment_word(token)
-            || is_reserved_shell_keyword(token)
+            || is_non_executable_command_head(token, dialect)
             || (!dialect.is_cmd() && token.starts_with('='))
-            || (dialect.is_powershell() && token == ".")
             || token.contains(['*', '?', '[', ']']))
     {
         return false;
@@ -489,10 +494,7 @@ fn push_best_effort_token(
             tok = stripped.to_string();
         }
     }
-    if current.is_empty() && dialect.is_powershell() && tok == "." {
-        return;
-    }
-    if current.is_empty() && (is_assignment_word(&tok) || is_reserved_shell_keyword(&tok)) {
+    if current.is_empty() && (is_assignment_word(&tok) || is_non_executable_command_head(&tok, dialect)) {
         return;
     }
     current.push(tok);
@@ -859,7 +861,7 @@ fn collect_balanced_parens(
                         }
                     }
                     at_word_start = true;
-                    case_tracker.at_cmd_pos = true;
+                    case_tracker.set_at_cmd_pos(true);
                 }
                 '\'' if dialect.is_cmd() => {
                     inner.push(c);
@@ -881,7 +883,7 @@ fn collect_balanced_parens(
                 }
                 '\'' => {
                     if dialect == ShellDialect::Posix {
-                        case_tracker.word_buf.push('\0');
+                        case_tracker.mark_non_keyword();
                     }
                     inner.push(c);
                     quote = Some(BestEffortQuote::Single);
@@ -889,7 +891,7 @@ fn collect_balanced_parens(
                 }
                 '"' => {
                     if dialect == ShellDialect::Posix {
-                        case_tracker.word_buf.push('\0');
+                        case_tracker.mark_non_keyword();
                     }
                     inner.push(c);
                     quote = Some(BestEffortQuote::Double);
@@ -915,7 +917,7 @@ fn collect_balanced_parens(
                             at_word_start = false;
                             continue;
                         }
-                        case_tracker.at_cmd_pos = true;
+                        case_tracker.set_at_cmd_pos(true);
                     }
                     depth += 1;
                     inner.push(c);
@@ -940,7 +942,7 @@ fn collect_balanced_parens(
                 }
                 '\\' if dialect.uses_backslash_escape() => {
                     if dialect == ShellDialect::Posix {
-                        case_tracker.word_buf.push('\0');
+                        case_tracker.mark_non_keyword();
                     }
                     inner.push(c);
                     if let Some(esc) = chars.next() {
@@ -966,7 +968,7 @@ fn collect_balanced_parens(
                     at_word_start = false;
                 }
                 '`' if dialect == ShellDialect::Posix => {
-                    case_tracker.word_buf.push('\0');
+                    case_tracker.mark_non_keyword();
                     inner.push(c);
                     let nested = collect_until_backtick(chars);
                     inner.push_str(&nested);
@@ -987,7 +989,7 @@ fn collect_balanced_parens(
                 }
                 '$' if !dialect.is_cmd() && chars.peek() == Some(&'{') => {
                     if dialect == ShellDialect::Posix {
-                        case_tracker.word_buf.push('\0');
+                        case_tracker.mark_non_keyword();
                     }
                     inner.push(c);
                     if let Some(open) = chars.next() {
@@ -1003,7 +1005,7 @@ fn collect_balanced_parens(
                     if dialect == ShellDialect::Posix {
                         case_tracker.flush_word();
                         if matches!(c, ';' | '&' | '|' | '\n' | '\r' | '{') {
-                            case_tracker.at_cmd_pos = true;
+                            case_tracker.set_at_cmd_pos(true);
                         }
                     }
                     inner.push(c);
@@ -1011,7 +1013,7 @@ fn collect_balanced_parens(
                 }
                 _ => {
                     if dialect == ShellDialect::Posix {
-                        case_tracker.word_buf.push(c);
+                        case_tracker.push_char(c);
                     }
                     inner.push(c);
                     at_word_start = false;
@@ -1426,7 +1428,7 @@ impl ParsedCommand {
                 count += 1;
             }
             if !overflow {
-                if count == 0 || is_reserved_shell_keyword(fast_buf[0]) {
+                if count == 0 || is_non_executable_command_head(fast_buf[0], self.dialect) {
                     return PrefixEval {
                         matched: false,
                         all_covered: false,
@@ -2528,5 +2530,14 @@ mod tests {
             !check_prefix_for_dialect("Get-ChildItem", r"Get-ChildItem src,C:\Windows", ShellDialect::PowerShell).safe_parse,
             "PowerShell comma array must not safe-parse under AlwaysAllow"
         );
+    }
+
+    #[test]
+    fn check_prefix_powershell_fast_path_rejects_dot_source_prefix() {
+        let eval = ParsedCommand::parse_with_dialect("echo hi", ShellDialect::PowerShell)
+            .check_prefix(". ./script.ps1");
+        assert!(!eval.matched);
+        assert!(!eval.all_covered);
+        assert!(!eval.safe_parse);
     }
 }

@@ -58,6 +58,7 @@ pub struct Agent {
     steering_mode: QueueMode,
     follow_up_mode: QueueMode,
     listeners: Vec<(usize, EventListener)>,
+    next_listener_id: usize,
     before_tool_call: Option<BeforeToolCallHook>,
     max_turns: Option<usize>,
     prepare_request: Option<PrepareRequestHook>,
@@ -92,6 +93,7 @@ impl Agent {
             steering_mode: QueueMode::default(),
             follow_up_mode: QueueMode::default(),
             listeners: Vec::new(),
+            next_listener_id: 0,
             before_tool_call: None,
             max_turns: Some(crate::agent_loop::DEFAULT_MAX_AGENT_TURNS),
             prepare_request: None,
@@ -219,7 +221,8 @@ impl Agent {
     }
 
     pub fn subscribe(&mut self, listener: impl Fn(AgentEvent) + Send + Sync + 'static) -> usize {
-        let id = self.listeners.last().map_or(0, |(id, _)| id + 1);
+        let id = self.next_listener_id;
+        self.next_listener_id = self.next_listener_id.wrapping_add(1);
         self.listeners.push((id, Arc::new(listener)));
         id
     }
@@ -1050,6 +1053,26 @@ mod tests {
 
         let _ = agent.prompt_text("hi").await;
         assert_eq!(received.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn subscribe_never_reuses_unsubscribed_listener_id() {
+        let provider = Arc::new(FauxProvider::new());
+        let mut agent = Agent::new(faux_model(), provider);
+        let id0 = agent.subscribe(|_| {});
+        let id1 = agent.subscribe(|_| {});
+        agent.unsubscribe(id1);
+        let id2 = agent.subscribe(|_| {});
+        assert!(id0 < id1);
+        assert!(
+            id2 > id1,
+            "listener ids must be monotonic: id1={id1}, id2={id2}"
+        );
+        agent.unsubscribe(id1);
+        assert!(
+            agent.listeners.iter().any(|(id, _)| *id == id2),
+            "stale unsubscribe of id1={id1} must not remove id2={id2}"
+        );
     }
 
     #[tokio::test]

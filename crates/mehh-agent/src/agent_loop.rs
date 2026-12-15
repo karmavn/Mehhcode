@@ -697,13 +697,7 @@ fn find_tool_def<'a>(
             .or_else(|| defs.iter().find(|d| d.name == tool.name()))
     }) {
         Some(d) => d,
-        None => {
-            *owned = Some(tool_to_definition(tool.as_ref()));
-            match owned.as_ref() {
-                Some(d) => d,
-                None => unreachable!(),
-            }
-        }
+        None => owned.insert(tool_to_definition(tool.as_ref())),
     }
 }
 
