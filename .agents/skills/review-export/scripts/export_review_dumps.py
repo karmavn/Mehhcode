@@ -22,7 +22,7 @@ ROOT_CONFIGS = [
     "deny.toml",
     "clippy.toml",
     "README.md",
-    "FEATURE_MAP.md",
+    "SCOPE.md",
     "AGENTS.md",
 ]
 

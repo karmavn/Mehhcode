@@ -10,7 +10,7 @@ pub fn builtin_models_slice() -> &'static [Model] {
     &BUILTIN_MODELS
 }
 
-/// Builtin catalog of popular LLM models across 16 providers.
+/// Builtin catalog of popular LLM models for supported providers.
 pub fn builtin_models() -> Vec<Model> {
     BUILTIN_MODELS.clone()
 }

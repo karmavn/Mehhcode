@@ -41,8 +41,9 @@ Configure provider credentials via environment variables or stored credentials:
 
 ```bash
 export ANTHROPIC_API_KEY="your-api-key"
-# Or log in via OAuth / save an API key to ~/.mehh/agent/auth.json:
-mehh --login anthropic
+# Or log in via OAuth (OpenAI) / save an API key to ~/.mehh/agent/auth.json:
+mehh --login openai
+mehh --login anthropic --api-key "your-api-key"
 ```
 
 Common usage examples:

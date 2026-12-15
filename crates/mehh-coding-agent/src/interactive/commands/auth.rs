@@ -62,7 +62,7 @@ where
 /// Logs into a provider and stores the resulting credential without writing to stdout.
 ///
 /// An explicit API key is stored verbatim; otherwise the provider's OAuth flow is
-/// used (PKCE for Anthropic and ChatGPT, device code for GitHub Copilot).
+/// used (PKCE for ChatGPT, device code for GitHub Copilot).
 /// CLI callers that want OAuth URLs/device codes printed to stdout should use [`perform_login_with_prompt`].
 pub async fn perform_login(
     provider: &str,

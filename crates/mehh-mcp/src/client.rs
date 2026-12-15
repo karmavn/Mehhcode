@@ -609,8 +609,6 @@ impl McpClient {
                 );
             }
 
-            // Inform the transport so subsequent HTTP requests carry MCP-Protocol-Version.
-            transport.on_protocol_negotiated(&negotiated_version).await;
             {
                 let mut pv_guard = server_protocol_version.write().await;
                 *pv_guard = Some(negotiated_version);
@@ -1111,9 +1109,9 @@ impl Drop for McpClient {
                 handle.abort();
             }
         }
-        // Aborting the tasks alone leaves HTTP SSE tasks and the server-side
-        // MCP session alive. Best-effort close on the runtime if one is still
-        // available; skip it otherwise so Drop never panics at shutdown.
+        // Aborting the tasks alone does not tear down the stdio child process
+        // or cleanup its temporary sandbox directory. Best-effort close on the
+        // runtime if available; skip it otherwise so Drop never panics at shutdown.
         if !was_closed {
             if let Ok(runtime) = tokio::runtime::Handle::try_current() {
                 let transport = self.transport.clone();

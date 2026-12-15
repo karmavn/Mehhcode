@@ -69,7 +69,7 @@ const BUILTIN_SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/import", "Import session from JSONL file"),
     ("/tools", "List active tools"),
     ("/undo", "Revert the last file edit transaction (--force to override drift)"),
-    ("/mcp", "MCP server status, reconnect, auth, and resources"),
+    ("/mcp", "MCP server status, reconnect, and resources"),
     ("/login", "Log in to a provider (OAuth or API key)"),
     ("/logout", "Remove stored provider credential"),
     ("/follow-up", "Queue a follow-up message after current turn"),

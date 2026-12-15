@@ -635,12 +635,8 @@ fn summarize_tool_args_with_count(args: &serde_json::Map<String, serde_json::Val
         };
         return sanitize_and_redact_summary_with_count(&line);
     }
-    if let Some(code) = args
-        .get("code")
-        .or_else(|| args.get("input"))
-        .and_then(|v| v.as_str())
-    {
-        let first_line = code.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
+    if let Some(input) = args.get("input").and_then(|v| v.as_str()) {
+        let first_line = input.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
         return sanitize_and_redact_summary_with_count(first_line);
     }
     if let Some(target_name) = args
@@ -1183,15 +1179,15 @@ mod tests {
             "*** Update File: src/main.rs"
         );
 
-        let code_args = serde_json::json!({
-            "code": "\n  const x = await tools.read({ path: 'a.rs' });\n  return x;"
+        let input_args = serde_json::json!({
+            "input": "\n  *** Begin Patch\n  *** End Patch"
         })
         .as_object()
         .unwrap()
         .clone();
         assert_eq!(
-            summarize_tool_args(&code_args),
-            "const x = await tools.read({ path: 'a.rs' });"
+            summarize_tool_args(&input_args),
+            "*** Begin Patch"
         );
 
         let subagent_single = serde_json::json!({ "prompt": "Audit auth module" })

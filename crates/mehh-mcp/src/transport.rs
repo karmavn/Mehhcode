@@ -26,10 +26,6 @@ pub trait McpTransport: Send + Sync {
     /// Receives the next JSON-RPC message, or None if the transport has closed.
     async fn recv(&self) -> Option<anyhow::Result<JsonRpcMessage>>;
 
-    /// Notifies the transport of the negotiated MCP protocol version so that
-    /// protocol-specific headers can be attached to subsequent requests.
-    async fn on_protocol_negotiated(&self, _version: &str) {}
-
     /// Closes the transport and cleans up associated resources.
     async fn close(&self) -> anyhow::Result<()>;
 }

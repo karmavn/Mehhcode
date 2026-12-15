@@ -1327,7 +1327,7 @@ impl ModelRegistry {
     }
 
     /// Resolves from catalog / `models.json` / `discovered-models.json`, or synthesizes an enriched
-    /// [`Model`] when the specifier names a recognized model family (`claude-*`, `gpt-*`, `o*`, `gemini-*`, `grok-*`, `deepseek-*`, `mistral-*`)
+    /// [`Model`] when the specifier names a recognized model family (`claude-*`, `gpt-*`, `o*`, `grok-*`, `deepseek-*`)
     /// on a configured or built-in provider—allowing immediate selection of newly released provider models
     /// while still failing closed on unknown/typo IDs.
     pub fn resolve_or_infer_known_family(
