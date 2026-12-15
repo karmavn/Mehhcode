@@ -1094,15 +1094,6 @@ impl McpManager {
         Ok(summary)
     }
 
-    /// Reconnects all configured servers concurrently.
-    pub async fn reconnect_all(&mut self) -> Vec<McpConnectionSummary> {
-        let Ok(plan) = self.prepare_reconnect_plan(None) else {
-            return Vec::new();
-        };
-        let outcomes = Self::execute_reconnect_plan(plan).await;
-        self.apply_reconnect_outcomes(outcomes).await
-    }
-
     /// Gracefully closes all active MCP client connections concurrently with a per-client timeout,
     /// and drains any tracked background client close tasks.
     pub async fn close_all(&self) {

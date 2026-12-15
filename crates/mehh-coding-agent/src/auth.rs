@@ -258,11 +258,6 @@ pub struct FileCredentialStore {
 }
 
 impl FileCredentialStore {
-    /// Creates a store targeting the default auth path (`~/.mehh/agent/auth.json`).
-    pub fn try_new() -> anyhow::Result<Self> {
-        Ok(Self::for_path(default_auth_path()?))
-    }
-
     /// Creates a store for a specific auth file path.
     pub fn for_path(path: impl Into<PathBuf>) -> Self {
         let path = path.into();

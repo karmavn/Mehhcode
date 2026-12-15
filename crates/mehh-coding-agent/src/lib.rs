@@ -40,7 +40,7 @@ pub use mehh_sandbox::run_linux_uds_bridge;
 pub use mehh_tui::suggest_closest;
 pub use mehh_sandbox::{register_sandbox_bridge_exe, SANDBOX_BRIDGE_FLAG};
 pub use mehh_sandbox::{
-    normalize_domain_pattern, probe_status_for_config, probe_status_for_sandbox_config,
+    normalize_domain_pattern, probe_status_for_sandbox_config,
     BlockedNetworkAttempt, NetworkMode, SandboxBackendPreference, SandboxConfig, SandboxPolicy,
     SandboxStatus, SandboxViolation, ViolationKind,
 };

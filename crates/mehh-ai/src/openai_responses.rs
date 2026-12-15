@@ -21,11 +21,6 @@ impl OpenAiResponsesProvider {
     pub fn new() -> Self {
         Self::default()
     }
-
-    /// Creates a new OpenAI Responses provider with the given HTTP client.
-    pub fn with_client(client: reqwest::Client) -> Self {
-        Self { client }
-    }
 }
 
 impl Default for OpenAiResponsesProvider {

@@ -979,21 +979,6 @@ impl McpClient {
         .await
     }
 
-    /// Reads a specified resource by its URI.
-    pub async fn read_resource(&self, uri: &str) -> anyhow::Result<serde_json::Value> {
-        let params = serde_json::json!({ "uri": uri });
-        let res = self.request("resources/read", Some(params), None).await?;
-        Ok(res)
-    }
-
-    /// Fetches the complete list of resource templates from the server, traversing paginated cursors.
-    pub async fn list_resource_templates(&self) -> anyhow::Result<Vec<serde_json::Value>> {
-        self.paginate_cursor("resources/templates/list", "resourceTemplates", |v| {
-            Ok(v.clone())
-        })
-        .await
-    }
-
     /// Returns the roots configured for this client.
     pub fn roots(&self) -> &[McpRoot] {
         &self.roots

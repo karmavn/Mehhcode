@@ -42,15 +42,6 @@ impl AssistantEventSender {
         self.sender.send(event).await.is_ok()
     }
 
-    pub async fn send_batch(&self, events: Vec<AssistantMessageEvent>) -> bool {
-        for event in events {
-            if self.sender.send(event).await.is_err() {
-                return false;
-            }
-        }
-        true
-    }
-
     /// Drains and sends all queued events while retaining `events`'s backing allocation.
     pub async fn send_drain(&self, events: &mut Vec<AssistantMessageEvent>) -> bool {
         for event in events.drain(..) {

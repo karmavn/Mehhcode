@@ -1404,15 +1404,6 @@ impl AnthropicStreamState {
         }
     }
 
-    /// Processes a single SSE event.
-    pub fn process_event(&mut self, sse_event: &SseEvent, sender: &AssistantEventSender) {
-        let mut out = Vec::new();
-        self.process_event_into(sse_event, &mut out);
-        for ev in out {
-            sender.push(ev);
-        }
-    }
-
     /// Processes a single SSE event and appends emitted `AssistantMessageEvent`s into `out`.
     pub fn process_event_into(&mut self, sse_event: &SseEvent, out: &mut Vec<AssistantMessageEvent>) {
         if self.done {

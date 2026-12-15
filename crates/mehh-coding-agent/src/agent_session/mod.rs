@@ -1060,37 +1060,6 @@ impl AgentSession {
         );
     }
 
-    /// Replaces the live sandbox configuration in-place, clamping untrusted workspaces fail-closed.
-    pub fn update_sandbox_config(&mut self, mut cfg: mehh_sandbox::SandboxConfig) {
-        self.reload_sandbox_ratchet = ReloadSandboxRatchet::default();
-        if !self.trusted || self.cli_session_overrides.no_approve {
-            cfg.policy = mehh_sandbox::SandboxPolicy::ReadOnly;
-            cfg.network = mehh_sandbox::NetworkMode::Off;
-            cfg.allowed_domains.clear();
-            cfg.extra_writable_roots.clear();
-            if cfg.backend == mehh_sandbox::SandboxBackendPreference::None {
-                cfg.backend = mehh_sandbox::SandboxBackendPreference::Auto;
-            }
-        }
-        self.session_sandbox_overrides.policy = Some(cfg.policy);
-        self.session_sandbox_overrides.network = Some(cfg.network);
-        self.session_sandbox_overrides.strict = Some(cfg.strict);
-        self.session_sandbox_overrides.backend = Some(cfg.backend);
-        let audit_enabled = cfg.audit_log;
-        let explicit_net_off = !self.trusted
-            || self.cli_session_overrides.no_approve
-            || cfg.network == mehh_sandbox::NetworkMode::Off;
-        *mehh_ai::write_recover(&self.sandbox_config) = cfg;
-        self.sandbox_explicit_network_off
-            .store(explicit_net_off, std::sync::atomic::Ordering::Release);
-        self.audit_log.set_enabled(audit_enabled);
-        self.inspection_manager.set_sandbox_web_guard(
-            self.sandbox_config.clone(),
-            self.trusted,
-            explicit_net_off,
-        );
-    }
-
     /// Applies CLI `--sandbox*` overrides on top of disk settings and updates runtime state.
     pub fn set_cli_sandbox_overrides(&mut self, mut overrides: CliSandboxOverrides) {
         overrides.allowed_domains = overrides
@@ -1626,13 +1595,6 @@ impl AgentSession {
         }
         self.sync_thinking_for_model(true);
         Ok(Some(next_model))
-    }
-
-    /// Aborts any currently running bash tool command.
-    pub fn abort_bash(&self) {
-        if let Some(tok) = mehh_ai::lock_recover(&self.active_bash_cancel).take() {
-            tok.cancel();
-        }
     }
 
     /// Returns the shared steering queue.
