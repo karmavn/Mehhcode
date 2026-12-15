@@ -80,6 +80,7 @@ fn is_public_ipv6(ip: Ipv6Addr) -> bool {
     let is_doc = seg[0] == 0x2001 && seg[1] == 0x0db8;
     let is_6to4 = seg[0] == 0x2002;
     let is_rfc9637_doc = seg[0] == 0x3fff && (seg[1] & 0xf000) == 0x0000;
+    let is_isatap = (seg[4] & 0xfcff) == 0 && seg[5] == 0x5efe;
     !(ip.is_loopback()
         || ip.is_unspecified()
         || ip.is_multicast()
@@ -88,7 +89,8 @@ fn is_public_ipv6(ip: Ipv6Addr) -> bool {
         || is_orchid
         || is_doc
         || is_6to4
-        || is_rfc9637_doc)
+        || is_rfc9637_doc
+        || is_isatap)
 }
 
 #[derive(Clone)]
@@ -1728,6 +1730,21 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_public_ip_blocks_isatap_inside_global_unicast() {
+        for raw in [
+            "2001:4860::5efe:127.0.0.1",
+            "2001:4860::5efe:169.254.169.254",
+            "2001:4860::0200:5efe:10.0.0.1",
+        ] {
+            let ip: IpAddr = raw.parse().unwrap();
+            assert!(
+                !default_public_ip_allowed(ip),
+                "ISATAP address {raw} must be blocked"
+            );
+        }
+    }
 
     #[tokio::test]
     async fn proxy_pool_reuses_live_proxy_spawns_ephemeral_on_contention_and_slices_cursor() {

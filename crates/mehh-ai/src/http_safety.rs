@@ -231,30 +231,33 @@ pub fn is_private_or_local_ip(ip: IpAddr) -> bool {
                 || is_reserved
         }
         IpAddr::V6(v6) => {
-            if v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() {
-                return true;
-            }
-            if let Some(v4) = embedded_v4_from_v6(v6) {
-                if is_private_or_local_ip(IpAddr::V4(v4)) {
-                    return true;
-                }
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_private_or_local_ip(IpAddr::V4(v4));
             }
             let segs = v6.segments();
-            // Local NAT64 (64:ff9b:1::/48), 6to4 (2002::/16), Teredo (2001:0000::/32),
-            // Discard-only (100::/64), Benchmarking (2001:2::/48), ORCHIDv2 (2001:20::/28),
-            // Documentation (2001:db8::/32), ULA (fc00::/7), link-local (fe80::/10),
-            // site-local (fec0::/10)
-            (segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 0x0001)
-                || segs[0] == 0x2002
-                || (segs[0] == 0x2001 && segs[1] == 0x0000)
-                || (segs[0] == 0x0100 && segs[1..4] == [0, 0, 0])
-                || (segs[0] == 0x2001 && segs[1] == 0x0002 && segs[2] == 0)
-                || (segs[0] == 0x2001 && (segs[1] & 0xfff0) == 0x0020)
-                || (segs[0] == 0x2001 && segs[1] == 0x0db8)
-                || (segs[0] == 0x3fff && (segs[1] & 0xf000) == 0)
-                || (segs[0] & 0xfe00) == 0xfc00
-                || (segs[0] & 0xffc0) == 0xfe80
-                || (segs[0] & 0xffc0) == 0xfec0
+            // Fail-closed: only Global Unicast 2000::/3 may be public.
+            if (segs[0] & 0xe000) != 0x2000 {
+                return true;
+            }
+            let is_teredo = segs[0] == 0x2001 && segs[1] == 0x0000;
+            let is_benchmark =
+                segs[0] == 0x2001 && segs[1] == 0x0002 && segs[2] == 0x0000;
+            let is_orchid = segs[0] == 0x2001
+                && ((segs[1] & 0xfff0) == 0x0010 || (segs[1] & 0xfff0) == 0x0020);
+            let is_doc = segs[0] == 0x2001 && segs[1] == 0x0db8;
+            let is_6to4 = segs[0] == 0x2002;
+            let is_rfc9637_doc = segs[0] == 0x3fff && (segs[1] & 0xf000) == 0x0000;
+            let is_isatap = (segs[4] & 0xfcff) == 0 && segs[5] == 0x5efe;
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || is_teredo
+                || is_benchmark
+                || is_orchid
+                || is_doc
+                || is_6to4
+                || is_rfc9637_doc
+                || is_isatap
         }
     }
 }
@@ -796,6 +799,18 @@ mod tests {
             assert!(is_always_blocked_hostname(host));
             let dummy = reqwest::Url::parse(&format!("http://{host}/")).unwrap();
             assert!(check_url_host_policy(DnsPolicy::AllowPrivate, &dummy).is_err());
+        }
+    }
+
+    #[test]
+    fn is_private_or_local_ip_blocks_non_global_unicast_reserved_ipv6() {
+        for raw in ["4000::1", "8000::1", "c000::1", "0200::1", "2001:10::1"] {
+            let ip: IpAddr = raw.parse().unwrap();
+            assert!(is_private_or_local_ip(ip), "expected {raw} blocked");
+        }
+        for raw in ["::ffff:1.1.1.1", "3ffe::1", "2606:4700:4700::1111"] {
+            let ip: IpAddr = raw.parse().unwrap();
+            assert!(!is_private_or_local_ip(ip), "expected {raw} allowed");
         }
     }
 
