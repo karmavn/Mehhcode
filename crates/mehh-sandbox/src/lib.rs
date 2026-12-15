@@ -1195,6 +1195,78 @@ mod tests {
     }
 
     #[test]
+    fn bwrap_workspace_write_allowlist_bounds_and_remounts_run_and_proxy_dir_ro() {
+        let dir = std::env::temp_dir().join(format!(
+            "sandbox-bwrap-ro-tmpfs-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut plan = SandboxPlan::new(SandboxPolicy::WorkspaceWrite, dir.clone());
+        plan.network_mode = NetworkMode::Allowlist;
+        plan.proxy_uds_path = Some(PathBuf::from("/tmp/host-proxy.sock"));
+        plan.bridge_exe = Some(PathBuf::from("/usr/local/bin/mehh"));
+        let prepared = plan.prepare().unwrap();
+        let args =
+            backend::bwrap::linux_wrapper_args_with_wsl_drives(&plan, &prepared, &[]);
+        assert!(
+            args.windows(4)
+                .any(|w| w == ["--size", "1048576", "--tmpfs", "/run"]),
+            "missing bounded tmpfs /run: {args:?}"
+        );
+        assert!(
+            args.windows(4)
+                .any(|w| w == ["--size", "1048576", "--tmpfs", "/run/mehh-sandbox"]),
+            "missing bounded tmpfs /run/mehh-sandbox: {args:?}"
+        );
+        let bind_proxy = args
+            .windows(3)
+            .position(|w| w == ["--bind", "/tmp/host-proxy.sock", "/run/mehh-sandbox/proxy.sock"])
+            .expect("missing proxy socket bind");
+        let remount_proxy = args
+            .windows(2)
+            .position(|w| w == ["--remount-ro", "/run/mehh-sandbox"])
+            .expect("missing --remount-ro /run/mehh-sandbox");
+        let remount_run = args
+            .windows(2)
+            .position(|w| w == ["--remount-ro", "/run"])
+            .expect("missing --remount-ro /run");
+        assert!(
+            bind_proxy < remount_proxy,
+            "proxy dir must be remounted ro after binding proxy socket: {args:?}"
+        );
+        assert!(
+            remount_proxy < remount_run,
+            "/run must be remounted ro after proxy dir: {args:?}"
+        );
+        assert!(
+            !args.windows(2).any(|w| w == ["--remount-ro", "/tmp"]),
+            "WorkspaceWrite must keep /tmp writable: {args:?}"
+        );
+
+        let mut ro_plan = SandboxPlan::new(SandboxPolicy::ReadOnly, dir.clone());
+        ro_plan.network_mode = NetworkMode::Allowlist;
+        ro_plan.proxy_uds_path = Some(PathBuf::from("/tmp/host-proxy.sock"));
+        ro_plan.bridge_exe = Some(PathBuf::from("/tmp/test-mehh"));
+        let ro_prepared = ro_plan.prepare().unwrap();
+        let ro_args =
+            backend::bwrap::linux_wrapper_args_with_wsl_drives(&ro_plan, &ro_prepared, &[]);
+        let bridge_bind = ro_args
+            .windows(3)
+            .position(|w| w == ["--ro-bind", "/tmp/test-mehh", "/tmp/test-mehh"])
+            .expect("missing bridge_exe ro-bind under /tmp");
+        let tmp_remount = ro_args
+            .windows(2)
+            .position(|w| w == ["--remount-ro", "/tmp"])
+            .expect("missing --remount-ro /tmp");
+        assert!(
+            bridge_bind < tmp_remount,
+            "bridge_exe under /tmp must be bound before remounting /tmp ro: {ro_args:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn seatbelt_allowlist_permits_only_loopback_proxy_port() {
         let dir = std::env::temp_dir().join(format!("sandbox-seatbelt-proxy-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);

@@ -11,6 +11,9 @@ use crate::prepare::{PreparedSandbox, SandboxPlan};
 #[cfg(any(target_os = "linux", test))]
 pub(crate) const CONTAINER_PROXY_SOCKET_PATH: &str = "/run/mehh-sandbox/proxy.sock";
 
+#[cfg(any(target_os = "linux", test))]
+const SMALL_TMPFS_SIZE_BYTES: &str = "1048576";
+
 #[cfg(target_os = "linux")]
 pub(crate) fn find_in_path(binary: &str) -> Option<PathBuf> {
     use std::os::unix::fs::PermissionsExt;
@@ -152,6 +155,8 @@ pub(crate) fn linux_wrapper_args_with_wsl_drives(
         && !host_binds_run;
     if mounted_run_tmpfs {
         // `/run` must be writable before creating `/run/mehh-sandbox` under `--ro-bind / /`.
+        args.push("--size".to_string());
+        args.push(SMALL_TMPFS_SIZE_BYTES.to_string());
         args.push("--tmpfs".to_string());
         args.push("/run".to_string());
     }
@@ -257,29 +262,29 @@ pub(crate) fn linux_wrapper_args_with_wsl_drives(
             };
             // Mount the proxy socket in an isolated tmpfs directory independent of `/tmp`,
             // falling back to `/tmp/mehh-sandbox` or `/dev/mehh-sandbox` when host mounts collide.
+            args.push("--size".to_string());
+            args.push(SMALL_TMPFS_SIZE_BYTES.to_string());
             args.push("--tmpfs".to_string());
             args.push(proxy_dir.to_string());
             args.push("--bind".to_string());
             args.push(uds_str);
             args.push(proxy_sock.to_string());
-            if !writable_cwd {
-                args.push("--remount-ro".to_string());
-                args.push(proxy_dir.to_string());
-                if mounted_run_tmpfs {
-                    args.push("--remount-ro".to_string());
-                    args.push("/run".to_string());
-                }
-                if !host_binds_tmp {
-                    args.push("--remount-ro".to_string());
-                    args.push("/tmp".to_string());
-                }
-            }
 
             let bridge_str = bridge.to_string_lossy().into_owned();
             if !bridge_str.starts_with("/usr/") && !bridge_str.starts_with("/bin/") {
                 args.push("--ro-bind".to_string());
                 args.push(bridge_str.clone());
                 args.push(bridge_str.clone());
+            }
+            args.push("--remount-ro".to_string());
+            args.push(proxy_dir.to_string());
+            if mounted_run_tmpfs {
+                args.push("--remount-ro".to_string());
+                args.push("/run".to_string());
+            }
+            if !writable_cwd && !host_binds_tmp {
+                args.push("--remount-ro".to_string());
+                args.push("/tmp".to_string());
             }
             for mnt_path in &masked_wsl_drives {
                 args.push("--remount-ro".to_string());
