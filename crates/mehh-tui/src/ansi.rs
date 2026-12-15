@@ -928,7 +928,7 @@ pub fn truncate_to_width(s: &str, max_width: usize, ellipsis: &str, pad: bool) -
 }
 
 /// Helper to test if a character is CJK for wrapping purposes.
-fn is_cjk(c: char) -> bool {
+pub(crate) fn is_cjk(c: char) -> bool {
     matches!(c,
         '\u{2E80}'..='\u{2EFF}' | // CJK Radicals Supplement
         '\u{2F00}'..='\u{2FDF}' | // Kangxi Radicals
@@ -1588,6 +1588,7 @@ pub(crate) fn slice_by_column_with_width(
     let mut pending_apc = String::new();
     let mut pending_ansi = String::new();
     let mut tracker = AnsiCodeTracker::default();
+    let mut tracker_dirty = false;
     let mut emitted_tracker = AnsiCodeTracker::default();
     let mut i = 0usize;
 
@@ -1598,6 +1599,7 @@ pub(crate) fn slice_by_column_with_width(
             if code_len > 0 {
                 let code = &line[i..i + code_len];
                 tracker.process(code);
+                tracker_dirty = true;
                 if current_col >= start_col && current_col < end_col {
                     if code.starts_with("\x1b_") {
                         pending_apc.push_str(code);
@@ -1629,7 +1631,10 @@ pub(crate) fn slice_by_column_with_width(
                     result.push_str(&pending_apc);
                     pending_apc.clear();
                 }
-                emitted_tracker = tracker.clone();
+                if tracker_dirty {
+                    emitted_tracker = tracker.clone();
+                    tracker_dirty = false;
+                }
                 let skip = vis_start - current_col;
                 let take_end = vis_end - current_col;
                 result.push_str(&chunk[skip..take_end]);
@@ -1659,7 +1664,10 @@ pub(crate) fn slice_by_column_with_width(
                         result.push_str(&pending_apc);
                         pending_apc.clear();
                     }
-                    emitted_tracker = tracker.clone();
+                    if tracker_dirty {
+                        emitted_tracker = tracker.clone();
+                        tracker_dirty = false;
+                    }
                     result.extend(std::iter::repeat_n(' ', overlap));
                     emitted_width += overlap;
                 }
@@ -1681,7 +1689,10 @@ pub(crate) fn slice_by_column_with_width(
                         result.push_str(&pending_apc);
                         pending_apc.clear();
                     }
-                    emitted_tracker = tracker.clone();
+                    if tracker_dirty {
+                        emitted_tracker = tracker.clone();
+                        tracker_dirty = false;
+                    }
                     result.push_str(g);
                     emitted_width += w;
                 }
@@ -1945,6 +1956,23 @@ mod tests {
         let s2 = "\u{4E16}\x1b[31m\u{754C}";
         let out2 = truncate_to_width(s2, 3, "\u{2026}", false);
         assert_eq!(out2, "\u{4E16}\u{2026}");
+    }
+
+    #[test]
+    fn slice_by_column_with_width_preserves_osc8_and_sgr_across_runs() {
+        let line = "\x1b[31mab\x1b]8;;https://example.com\x07cd\u{4E16}\x1b]8;;\x07\x1b[0m";
+        let (out, width) = slice_by_column_with_width(line, 1, 6);
+        assert_eq!(
+            out,
+            "\x1b[31mb\x1b]8;;https://example.com\x07cd\u{4E16}\x1b]8;;\x07\x1b[0m"
+        );
+        assert_eq!(width, 5);
+        assert_eq!(slice_by_column(line, 1, 6), out);
+
+        // Plain ASCII runs take the tracker-dirty shortcut unchanged.
+        let (plain, plain_width) = slice_by_column_with_width("plain text", 2, 6);
+        assert_eq!(plain, "ain ");
+        assert_eq!(plain_width, 4);
     }
 
     #[test]

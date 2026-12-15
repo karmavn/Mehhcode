@@ -1,3 +1,4 @@
+mod filter_cache;
 pub mod basic;
 pub mod editor;
 pub mod markdown;

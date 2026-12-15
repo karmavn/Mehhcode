@@ -9,6 +9,8 @@ const MAX_UNDO_SNAPSHOTS: usize = 100;
 const MAX_HISTORY_ENTRIES: usize = 500;
 const TYPING_COALESCE_WINDOW: Duration = Duration::from_millis(500);
 
+type VisualWrapChunk = (usize, usize, usize);
+
 use crate::ansi::{sanitize_terminal_text_cow, visible_width, wrap_text_with_ansi};
 use crate::components::basic::{SelectItem, SelectList};
 use crate::keys::{Keybindings, TuiAction};
@@ -1254,18 +1256,13 @@ impl Editor {
         }
     }
 
-    fn vertical_cursor_context(&mut self) -> (usize, usize, Vec<(usize, usize)>, usize, usize) {
+    fn vertical_cursor_context(&mut self) -> (usize, usize, Vec<VisualWrapChunk>, usize, usize) {
         let (prefix_w, total_w) = self.visual_wrap_params();
         let line = &self.lines[self.cursor_row];
         let clamped_col = self.cursor_col.min(line.chars().count());
         let chunks = visual_wrap_chunks(line, prefix_w, total_w);
         let cur_chunk_idx = chunk_index_for_char_col(&chunks, clamped_col);
-        let (cur_start, _) = chunks[cur_chunk_idx];
-        let cur_indent = if total_w > 0 && cur_chunk_idx == 0 {
-            prefix_w
-        } else {
-            0
-        };
+        let (cur_start, _, cur_indent) = chunks[cur_chunk_idx];
         let target_screen_x = *self.preferred_display_col.get_or_insert_with(|| {
             cur_indent + display_col_in_chunk(line, cur_start, clamped_col)
         });
@@ -1324,6 +1321,8 @@ impl Editor {
                     }
                     self.cursor_row = self.lines.len() - 1;
                     self.cursor_col = self.lines[self.cursor_row].chars().count();
+                    self.history_idx = None;
+                    self.history_draft = None;
                 } else {
                     let (lines, row, col) = hs.saved_draft;
                     self.lines = lines;
@@ -1474,12 +1473,7 @@ impl Editor {
             if cur_chunk_idx > 0 {
                 let line = &self.lines[self.cursor_row];
                 let prev_chunk_idx = cur_chunk_idx - 1;
-                let (prev_start, prev_end) = chunks[prev_chunk_idx];
-                let prev_indent = if total_w > 0 && prev_chunk_idx == 0 {
-                    prefix_w
-                } else {
-                    0
-                };
+                let (prev_start, prev_end, prev_indent) = chunks[prev_chunk_idx];
                 let target_local = target_screen_x.saturating_sub(prev_indent);
                 let raw_target =
                     char_col_for_display_col(line, prev_start, prev_end, target_local);
@@ -1494,13 +1488,8 @@ impl Editor {
                 self.cursor_row -= 1;
                 let prev_line = &self.lines[self.cursor_row];
                 let prev_chunks = visual_wrap_chunks(prev_line, prefix_w, total_w);
-                let last_idx = prev_chunks.len().saturating_sub(1);
-                let (last_start, last_end) = prev_chunks.last().copied().unwrap_or((0, 0));
-                let last_indent = if total_w > 0 && last_idx == 0 {
-                    prefix_w
-                } else {
-                    0
-                };
+                let (last_start, last_end, last_indent) =
+                    prev_chunks.last().copied().unwrap_or((0, 0, 0));
                 let target_local = target_screen_x.saturating_sub(last_indent);
                 self.cursor_col =
                     char_col_for_display_col(prev_line, last_start, last_end, target_local);
@@ -1522,8 +1511,8 @@ impl Editor {
             if cur_chunk_idx + 1 < chunks.len() {
                 let line = &self.lines[self.cursor_row];
                 let next_idx = cur_chunk_idx + 1;
-                let (next_start, next_end) = chunks[next_idx];
-                let target_local = target_screen_x; // continuation chunks start at indent 0
+                let (next_start, next_end, next_indent) = chunks[next_idx];
+                let target_local = target_screen_x.saturating_sub(next_indent);
                 let raw_target =
                     char_col_for_display_col(line, next_start, next_end, target_local);
                 let is_last = next_idx + 1 == chunks.len();
@@ -1538,8 +1527,8 @@ impl Editor {
                 self.cursor_row += 1;
                 let next_line = &self.lines[self.cursor_row];
                 let next_chunks = visual_wrap_chunks(next_line, prefix_w, total_w);
-                let (first_start, first_end) = next_chunks.first().copied().unwrap_or((0, 0));
-                let first_indent = if total_w > 0 { prefix_w } else { 0 };
+                let (first_start, first_end, first_indent) =
+                    next_chunks.first().copied().unwrap_or((0, 0, 0));
                 let target_local = target_screen_x.saturating_sub(first_indent);
                 let raw_target =
                     char_col_for_display_col(next_line, first_start, first_end, target_local);
@@ -1907,64 +1896,97 @@ fn next_grapheme_char_col(line: &str, cursor_col: usize) -> usize {
     char_pos
 }
 
-fn visual_wrap_chunks(line: &str, prefix_w: usize, total_width: usize) -> Vec<(usize, usize)> {
+fn visual_wrap_chunks(
+    line: &str,
+    prefix_w: usize,
+    total_width: usize,
+) -> Vec<(usize, usize, usize)> {
     if line.is_empty() {
-        return vec![(0, 0)];
+        return vec![(0, 0, prefix_w.min(total_width))];
     }
     if total_width == 0 {
-        return vec![(0, line.chars().count())];
+        return vec![(0, line.chars().count(), 0)];
     }
 
-    // Tokenize into alternating whitespace / non-whitespace spans matching `wrap_text_with_ansi`,
-    // keeping chunks contiguous across char indices `[0..total_chars]`.
+    // Tokenize into alternating whitespace / non-whitespace spans matching
+    // `wrap_text_with_ansi`, splitting CJK graphemes into individual tokens.
+    // Chunks stay contiguous across char indices `[0..total_chars]` and carry
+    // the rendered `row_indent` for each visual row.
     let mut tokens: Vec<(usize, usize, usize, usize, usize, bool)> = Vec::new();
     let mut total_chars = 0usize;
-    let mut iter = line.char_indices().peekable();
-    while let Some(&(start_byte, first)) = iter.peek() {
-        let is_space = first.is_whitespace();
-        let start_c = total_chars;
-        while let Some(&(_, c)) = iter.peek() {
-            if c.is_whitespace() != is_space {
+    let mut iter = line.grapheme_indices(true).peekable();
+    while let Some((start_byte, first_g)) = iter.next() {
+        let first_chars = first_g.chars().count();
+        let tok_start = total_chars;
+        let is_space = first_g == " " || first_g == "\t";
+        let is_cjk_grapheme =
+            !is_space && first_g.chars().next().is_some_and(crate::ansi::is_cjk);
+        let mut tok_end = tok_start + first_chars;
+        let mut end_byte = start_byte + first_g.len();
+        let mut tok_w = visible_width(first_g);
+        total_chars = tok_end;
+        if is_cjk_grapheme {
+            tokens.push((tok_start, tok_end, start_byte, end_byte, tok_w, false));
+            continue;
+        }
+        while let Some(&(next_byte, next_g)) = iter.peek() {
+            let next_is_space = next_g == " " || next_g == "\t";
+            let next_is_cjk =
+                !next_is_space && next_g.chars().next().is_some_and(crate::ansi::is_cjk);
+            if next_is_space != is_space || next_is_cjk {
                 break;
             }
             iter.next();
-            total_chars += 1;
+            let next_chars = next_g.chars().count();
+            tok_end += next_chars;
+            end_byte = next_byte + next_g.len();
+            tok_w += visible_width(next_g);
+            total_chars = tok_end;
         }
-        let end_byte = iter.peek().map_or(line.len(), |&(b, _)| b);
-        let vis_w = visible_width(&line[start_byte..end_byte]);
-        tokens.push((start_c, total_chars, start_byte, end_byte, vis_w, is_space));
+        tokens.push((tok_start, tok_end, start_byte, end_byte, tok_w, is_space));
     }
 
     let mut chunks = Vec::new();
     let mut chunk_start = 0usize;
-    let mut cur_w = prefix_w.min(total_width);
+    let mut row_indent = prefix_w.min(total_width);
+    let mut cur_w = row_indent;
     let mut row_min_w = cur_w;
     let mut has_content = false;
 
-    for (tok_start, tok_end, slice_start, slice_end, tok_w, is_space) in tokens {
+    for (tok_start, tok_end, tok_byte_start, tok_byte_end, tok_w, is_space) in tokens {
         if tok_w > total_width {
             if has_content {
-                chunks.push((chunk_start, tok_start));
+                chunks.push((chunk_start, tok_start, row_indent));
                 chunk_start = tok_start;
+                row_indent = 0;
                 cur_w = 0;
                 row_min_w = 0;
                 has_content = false;
+            } else if cur_w > 0 {
+                // `wrap_text_with_ansi` trims a prefix-only row away; drop it
+                // rather than emitting an empty `(0, 0, _)` chunk that traps
+                // cursor movement on chunk 0.
+                row_indent = 0;
+                cur_w = 0;
+                row_min_w = 0;
             }
             if is_space {
-                chunks.push((chunk_start, tok_end));
+                chunks.push((chunk_start, tok_end, row_indent));
                 chunk_start = tok_end;
+                row_indent = 0;
                 cur_w = 0;
                 row_min_w = 0;
                 continue;
             }
             // Long non-space word > total_width: wrap by grapheme cluster.
             let mut g_char = tok_start;
-            for g in line[slice_start..slice_end].graphemes(true) {
+            for g in line[tok_byte_start..tok_byte_end].graphemes(true) {
                 let g_chars = g.chars().count();
                 let gw = visible_width(g);
                 if cur_w > row_min_w && cur_w + gw > total_width {
-                    chunks.push((chunk_start, g_char));
+                    chunks.push((chunk_start, g_char, row_indent));
                     chunk_start = g_char;
+                    row_indent = 0;
                     cur_w = 0;
                     row_min_w = 0;
                 }
@@ -1975,20 +1997,29 @@ fn visual_wrap_chunks(line: &str, prefix_w: usize, total_width: usize) -> Vec<(u
             continue;
         }
 
-        if has_content && cur_w + tok_w > total_width {
-            if is_space {
-                chunks.push((chunk_start, tok_end));
-                chunk_start = tok_end;
-                cur_w = 0;
-                row_min_w = 0;
-                has_content = false;
-            } else {
-                chunks.push((chunk_start, tok_start));
+        if !is_space && cur_w + tok_w > total_width {
+            if has_content {
+                chunks.push((chunk_start, tok_start, row_indent));
                 chunk_start = tok_start;
+                row_indent = 0;
+                cur_w = tok_w;
+                row_min_w = 0;
+                has_content = true;
+            } else {
+                // Token fits total_width, but prefix + token overflows: start on
+                // a fresh row at indent 0 without emitting an empty prefix chunk.
+                row_indent = 0;
                 cur_w = tok_w;
                 row_min_w = 0;
                 has_content = true;
             }
+        } else if has_content && cur_w + tok_w > total_width {
+            chunks.push((chunk_start, tok_end, row_indent));
+            chunk_start = tok_end;
+            row_indent = 0;
+            cur_w = 0;
+            row_min_w = 0;
+            has_content = false;
         } else {
             cur_w += tok_w;
             has_content = true;
@@ -1996,13 +2027,13 @@ fn visual_wrap_chunks(line: &str, prefix_w: usize, total_width: usize) -> Vec<(u
     }
 
     if chunk_start < total_chars || chunks.is_empty() {
-        chunks.push((chunk_start, total_chars.max(chunk_start)));
+        chunks.push((chunk_start, total_chars.max(chunk_start), row_indent));
     }
     chunks
 }
 
-fn chunk_index_for_char_col(chunks: &[(usize, usize)], cursor_col: usize) -> usize {
-    for (idx, &(start, end)) in chunks.iter().enumerate() {
+fn chunk_index_for_char_col(chunks: &[(usize, usize, usize)], cursor_col: usize) -> usize {
+    for (idx, &(start, end, _)) in chunks.iter().enumerate() {
         let is_last = idx + 1 == chunks.len();
         if cursor_col >= start && (cursor_col < end || (is_last && cursor_col <= end)) {
             return idx;
@@ -3084,10 +3115,118 @@ mod tests {
     #[test]
     fn visual_wrap_chunks_handles_vietnamese_nfd_and_wide_cjk() {
         let nfd = "tie\u{0302}\u{0301}ng vie\u{0323}\u{0302}t";
-        assert_eq!(visual_wrap_chunks(nfd, 2, 10), vec![(0, 8), (8, 14)]);
+        assert_eq!(visual_wrap_chunks(nfd, 2, 10), vec![(0, 8, 2), (8, 14, 0)]);
 
         let mixed_long = "tie\u{0302}\u{0301}ng\u{65e5}\u{672c}\u{8a9e}";
-        assert_eq!(visual_wrap_chunks(mixed_long, 0, 8), vec![(0, 8), (8, 10)]);
+        assert_eq!(visual_wrap_chunks(mixed_long, 0, 8), vec![(0, 8, 0), (8, 10, 0)]);
+    }
+
+    #[test]
+    fn visual_wrap_chunks_matches_wrap_text_with_ansi_for_cjk_and_long_word_after_prefix() {
+        let slice_chunks = |text: &str, chunks: &[(usize, usize, usize)]| -> Vec<String> {
+            chunks
+                .iter()
+                .map(|&(start, end, _)| text.chars().skip(start).take(end - start).collect())
+                .collect()
+        };
+
+        // Prefix width 2, total width 10: overflowing a prefix-only row must drop that row
+        // instead of emitting an empty (0, 0, _) chunk, matching wrap_text_with_ansi.
+        for line in ["https://example.com/path", "abcdefghi"] {
+            let chunks = visual_wrap_chunks(line, 2, 10);
+            assert!(!chunks.is_empty(), "no chunks for {line:?}");
+            assert_eq!(chunks[0].2, 0, "prefix-only row must be dropped: {chunks:?}");
+            assert!(
+                chunks.iter().all(|&(start, end, _)| end > start),
+                "non-empty line emitted an empty chunk: {chunks:?}"
+            );
+            let prefixed = format!("  {line}");
+            assert_eq!(
+                slice_chunks(line, &chunks),
+                wrap_text_with_ansi(&prefixed, 10),
+                "chunks for {line:?} must match wrap_text_with_ansi"
+            );
+        }
+
+        // ASCII + CJK tokenization must split CJK graphemes identically to ANSI wrapping.
+        let mixed = "abc日本語テストdef";
+        let chunks = visual_wrap_chunks(mixed, 0, 8);
+        assert!(
+            chunks.iter().all(|&(start, end, _)| end > start),
+            "non-empty line emitted an empty chunk: {chunks:?}"
+        );
+        assert_eq!(
+            slice_chunks(mixed, &chunks),
+            wrap_text_with_ansi(mixed, 8),
+            "CJK chunks must match wrap_text_with_ansi: {chunks:?}"
+        );
+    }
+
+    #[test]
+    fn up_key_from_wrapped_long_url_after_prefix_escapes_to_previous_line_and_history() {
+        let kb = Keybindings::default_bindings();
+        let url = "https://example.com/very/long/path";
+        let mut ed = Editor::new().with_prefix("> ");
+        ed.set_history(vec!["from-history".to_string()]);
+        ed.lines = vec!["first".to_string(), url.to_string()];
+        ed.cursor_row = 1;
+        ed.cursor_col = 12;
+        let _ = ed.render_with_options(12, &Theme::dark(), 5);
+        assert_eq!(
+            visual_wrap_chunks(url, 2, 12),
+            vec![(0, 12, 0), (12, 24, 0), (24, 34, 0)]
+        );
+
+        // Visual row 1 (second wrapped row) -> row 0 char 0 -> previous logical line.
+        let _ = ed.handle_editor_key_action("up", &kb);
+        assert_eq!(ed.cursor_row, 1);
+        assert_eq!(ed.cursor_col, 0);
+        let _ = ed.handle_editor_key_action("up", &kb);
+        assert_eq!(ed.cursor_row, 0, "wrapped URL row must escape to previous line");
+        assert_eq!(ed.cursor_col, 0);
+
+        // Up from the first line continues into history.
+        let _ = ed.handle_editor_key_action("up", &kb);
+        assert_eq!(ed.history_idx, Some(0));
+        assert_eq!(ed.text(), "from-history");
+    }
+
+    #[test]
+    fn ctrl_r_accept_resets_history_idx_and_history_draft() {
+        let kb = Keybindings::default_bindings();
+        let mut ed = Editor::new();
+        ed.set_history(vec!["older".to_string(), "newer".to_string()]);
+        let _ = ed.handle_editor_key_action("up", &kb);
+        assert!(ed.history_idx.is_some());
+        assert!(ed.history_draft.is_some());
+        assert_eq!(ed.text(), "newer");
+
+        let _ = ed.handle_editor_key_action("ctrl+r", &kb);
+        assert!(ed.in_history_search());
+        let _ = ed.handle_editor_key_action("enter", &kb);
+        assert!(!ed.in_history_search());
+        assert_eq!(ed.text(), "newer");
+        assert!(
+            ed.history_idx.is_none(),
+            "accepting Ctrl+R must clear history_idx"
+        );
+        assert!(
+            ed.history_draft.is_none(),
+            "accepting Ctrl+R must clear history_draft"
+        );
+
+        // Down must not resurrect the stale pre-history-search draft.
+        let _ = ed.handle_editor_key_action("down", &kb);
+        assert_eq!(ed.text(), "newer");
+
+        // Tab acceptance follows the same cleanup path.
+        let _ = ed.handle_editor_key_action("up", &kb);
+        let _ = ed.handle_editor_key_action("ctrl+r", &kb);
+        let _ = ed.handle_editor_key_action("tab", &kb);
+        assert!(ed.history_idx.is_none());
+        assert!(ed.history_draft.is_none());
+        let _ = ed.handle_editor_key_action("down", &kb);
+        assert_eq!(ed.text(), "newer");
     }
 
     #[test]

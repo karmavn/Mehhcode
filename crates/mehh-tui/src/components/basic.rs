@@ -6,6 +6,7 @@ use crate::ansi::{
     ansi_code_len, sanitize_terminal_text_cow, truncate_to_width, visible_width,
     wrap_text_with_ansi,
 };
+use super::filter_cache::ListFilterCache;
 use crate::theme::Theme;
 use crate::tui::{Component, CURSOR_MARKER};
 
@@ -451,47 +452,19 @@ impl SelectItem {
     }
 }
 
-#[derive(Default)]
-struct SelectFilterCacheInner {
-    filter: String,
-    fingerprint: u64,
-    indices: Vec<usize>,
-}
-
-#[derive(Default)]
-struct SelectFilterCache(std::sync::Mutex<Option<SelectFilterCacheInner>>);
-
-impl Clone for SelectFilterCache {
-    fn clone(&self) -> Self {
-        Self::default()
-    }
-}
-
-impl std::fmt::Debug for SelectFilterCache {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SelectFilterCache").finish()
-    }
-}
-
-#[inline]
-fn fnv_feed(hash: &mut u64, bytes: &[u8]) {
-    for &b in bytes {
-        *hash ^= u64::from(b);
-        *hash = hash.wrapping_mul(0x100000001b3);
-    }
-    *hash ^= 0xff;
-    *hash = hash.wrapping_mul(0x100000001b3);
-}
-
 /// Interactive scrollable selection list with filtering.
 #[derive(Debug, Clone)]
 pub struct SelectList {
+    /// The selectable items. Mutating this directly (for example with `push`)
+    /// requires calling [`Self::invalidate_filter_cache`] so cached filtered
+    /// indices are recomputed.
     pub items: Vec<SelectItem>,
     pub filter: String,
     pub selected: usize,
     pub max_visible: usize,
     pub theme: Theme,
-    filtered_cache: SelectFilterCache,
+    items_version: u64,
+    filter_cache: ListFilterCache,
 }
 
 impl SelectList {
@@ -506,7 +479,8 @@ impl SelectList {
             selected: 0,
             max_visible: max_visible.max(1),
             theme,
-            filtered_cache: SelectFilterCache::default(),
+            items_version: 0,
+            filter_cache: ListFilterCache::default(),
         }
     }
 
@@ -515,28 +489,15 @@ impl SelectList {
         self
     }
 
-    fn invalidate_filter_cache(&self) {
-        if let Ok(mut guard) = self.filtered_cache.0.lock() {
-            *guard = None;
-        }
-    }
-
-    fn items_fingerprint(&self) -> u64 {
-        let mut h: u64 = 0xcbf29ce484222325;
-        fnv_feed(&mut h, &self.items.len().to_le_bytes());
-        for item in &self.items {
-            fnv_feed(&mut h, item.id.as_bytes());
-            fnv_feed(&mut h, item.label.as_bytes());
-            if let Some(ref d) = item.description {
-                fnv_feed(&mut h, d.as_bytes());
-            }
-        }
-        h
+    /// Clears the cached filtered indices so the next query recomputes them.
+    pub fn invalidate_filter_cache(&self) {
+        self.filter_cache.invalidate();
     }
 
     pub fn set_items(&mut self, items: Vec<SelectItem>) {
         self.items = items;
         self.selected = 0;
+        self.items_version = self.items_version.wrapping_add(1);
         self.invalidate_filter_cache();
     }
 
@@ -547,18 +508,11 @@ impl SelectList {
     }
 
     pub fn filtered_indices(&self) -> Vec<usize> {
-        if self.filter.trim().is_empty() {
-            return (0..self.items.len()).collect();
-        }
-        let fp = self.items_fingerprint();
-        if let Ok(guard) = self.filtered_cache.0.lock() {
-            if let Some(ref cached) = *guard {
-                if cached.fingerprint == fp && cached.filter == self.filter {
-                    return cached.indices.clone();
-                }
-            }
-        }
-        let indices: Vec<usize> = crate::fuzzy::fuzzy_filter_indexed(&self.items, &self.filter, |item| {
+        self.with_filtered_indices(<[usize]>::to_vec)
+    }
+
+    fn compute_filtered_indices(&self) -> Vec<usize> {
+        crate::fuzzy::fuzzy_filter_indexed(&self.items, &self.filter, |item| {
             if let Some(desc) = &item.description {
                 format!("{} {} {}", item.label, item.id, desc)
             } else {
@@ -567,23 +521,28 @@ impl SelectList {
         })
         .into_iter()
         .map(|(idx, _)| idx)
-        .collect();
-        if let Ok(mut guard) = self.filtered_cache.0.lock() {
-            *guard = Some(SelectFilterCacheInner {
-                filter: self.filter.clone(),
-                fingerprint: fp,
-                indices: indices.clone(),
-            });
-        }
-        indices
+        .collect()
+    }
+
+    fn with_filtered_indices<R>(&self, f: impl FnOnce(&[usize]) -> R) -> R {
+        let filter_is_empty = self.filter.trim().is_empty();
+        self.filter_cache.with_indices(
+            &self.filter,
+            self.items_version,
+            self.items.len(),
+            || {
+                if filter_is_empty {
+                    (0..self.items.len()).collect()
+                } else {
+                    self.compute_filtered_indices()
+                }
+            },
+            f,
+        )
     }
 
     fn filtered_len(&self) -> usize {
-        if self.filter.trim().is_empty() {
-            self.items.len()
-        } else {
-            self.filtered_indices().len()
-        }
+        self.with_filtered_indices(<[usize]>::len)
     }
 
     pub fn move_up(&mut self) {
@@ -625,19 +584,13 @@ impl SelectList {
     }
 
     pub fn selected_item(&self) -> Option<&SelectItem> {
-        if self.filter.trim().is_empty() {
-            if self.items.is_empty() {
+        self.with_filtered_indices(|filtered| {
+            if filtered.is_empty() {
                 return None;
             }
-            let sel = self.selected.min(self.items.len() - 1);
-            return self.items.get(sel);
-        }
-        let filtered = self.filtered_indices();
-        if filtered.is_empty() {
-            return None;
-        }
-        let sel = self.selected.min(filtered.len() - 1);
-        self.items.get(filtered[sel])
+            let sel = self.selected.min(filtered.len() - 1);
+            self.items.get(filtered[sel])
+        })
     }
 
     /// Returns `(start, end, filtered_indices)` for the currently visible viewport rows.
@@ -827,9 +780,10 @@ impl SelectList {
 
 impl Component for SelectList {
     fn render(&self, width: usize) -> Vec<String> {
-        let filtered = self.filtered_indices();
-        self.render_with_filtered(width, &self.theme, self.max_visible, &filtered)
-            .0
+        self.with_filtered_indices(|filtered| {
+            self.render_with_filtered(width, &self.theme, self.max_visible, filtered)
+                .0
+        })
     }
 
     fn handle_key(&mut self, key: &str) -> bool {
@@ -1195,5 +1149,41 @@ mod tests {
         let mut osc_only_out = String::new();
         close_trailing_styles("\x1b]8;;https://example.com\x07link", &mut osc_only_out);
         assert_eq!(osc_only_out, "\x1b]8;;\x07");
+    }
+
+    #[test]
+    fn filter_cache_serves_navigation_without_recomputing_and_invalidates_on_set_items_or_direct_len_change()
+    {
+        let mut list = SelectList::new(
+            vec![
+                SelectItem::new("item-a", "item-a"),
+                SelectItem::new("alpha", "alpha"),
+            ],
+            5,
+        );
+        list.set_filter("item");
+        assert_eq!(list.filtered_len(), 1);
+        assert_eq!(list.selected_item().map(|i| i.id.as_str()), Some("item-a"));
+        // Repeated navigation/queries reuse cached indices.
+        list.move_down();
+        assert_eq!(list.selected_item().map(|i| i.id.as_str()), Some("item-a"));
+        assert_eq!(list.render(30).len(), 1);
+
+        // set_items with same length must invalidate via items_version.
+        list.set_items(vec![
+            SelectItem::new("alpha", "alpha"),
+            SelectItem::new("item-b", "item-b"),
+        ]);
+        assert_eq!(list.filtered_len(), 1);
+        assert_eq!(list.selected_item().map(|i| i.id.as_str()), Some("item-b"));
+        let rendered = list.render(30);
+        assert!(crate::ansi::strip_ansi(&rendered[0]).contains("item-b"));
+
+        // Direct items.push changes items_len, detecting stale indices without set_items.
+        list.items.push(SelectItem::new("item-c", "item-c"));
+        assert_eq!(list.filtered_len(), 2);
+        list.move_down();
+        assert_eq!(list.selected_item().map(|i| i.id.as_str()), Some("item-c"));
+        assert_eq!(list.selected_item().map(|i| i.id.as_str()), Some("item-c"));
     }
 }

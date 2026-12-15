@@ -3,6 +3,7 @@
 
 use std::borrow::Cow;
 
+use super::filter_cache::ListFilterCache;
 use crate::ansi::{
     sanitize_terminal_text_cow, truncate_to_width, visible_width, wrap_text_with_ansi,
 };
@@ -70,41 +71,11 @@ impl SettingItem {
     }
 }
 
-#[derive(Default)]
-struct SettingsFilterCacheInner {
-    filter: String,
-    fingerprint: u64,
-    indices: Vec<usize>,
-}
-
-#[derive(Default)]
-struct SettingsFilterCache(std::sync::Mutex<Option<SettingsFilterCacheInner>>);
-
-impl Clone for SettingsFilterCache {
-    fn clone(&self) -> Self {
-        Self::default()
-    }
-}
-
-impl std::fmt::Debug for SettingsFilterCache {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SettingsFilterCache").finish()
-    }
-}
-
-#[inline]
-fn fnv_feed(hash: &mut u64, bytes: &[u8]) {
-    for &b in bytes {
-        *hash ^= u64::from(b);
-        *hash = hash.wrapping_mul(0x100000001b3);
-    }
-    *hash ^= 0xff;
-    *hash = hash.wrapping_mul(0x100000001b3);
-}
-
 /// Two-column interactive settings list.
 #[derive(Debug, Clone)]
 pub struct SettingsList {
+    /// The settings shown by the list. Mutating this directly requires calling
+    /// [`Self::invalidate_filter_cache`] so cached filtered indices are recomputed.
     pub items: Vec<SettingItem>,
     pub selected: usize,
     pub max_visible: usize,
@@ -112,7 +83,8 @@ pub struct SettingsList {
     pub filter: String,
     pub theme: Theme,
     pub status_message: Option<(String, bool)>,
-    filtered_cache: SettingsFilterCache,
+    items_version: u64,
+    filter_cache: ListFilterCache,
 }
 
 impl SettingsList {
@@ -125,7 +97,8 @@ impl SettingsList {
             filter: String::new(),
             theme: Theme::default(),
             status_message: None,
-            filtered_cache: SettingsFilterCache::default(),
+            items_version: 0,
+            filter_cache: ListFilterCache::default(),
         }
     }
 
@@ -144,36 +117,15 @@ impl SettingsList {
         self.status_message = None;
     }
 
-    fn invalidate_filter_cache(&self) {
-        if let Ok(mut guard) = self.filtered_cache.0.lock() {
-            *guard = None;
-        }
-    }
-
-    fn items_fingerprint(&self) -> u64 {
-        let mut h: u64 = 0xcbf29ce484222325;
-        fnv_feed(&mut h, &self.items.len().to_le_bytes());
-        for item in &self.items {
-            fnv_feed(&mut h, item.id.as_bytes());
-            fnv_feed(&mut h, item.label.as_bytes());
-            if let Some(ref c) = item.category {
-                fnv_feed(&mut h, c.as_bytes());
-            }
-            if let Some(ref d) = item.description {
-                fnv_feed(&mut h, d.as_bytes());
-            }
-            fnv_feed(&mut h, &item.values.len().to_le_bytes());
-            for v in &item.values {
-                fnv_feed(&mut h, v.as_bytes());
-            }
-            fnv_feed(&mut h, item.current_value.as_bytes());
-        }
-        h
+    /// Clears the cached filtered indices so the next query recomputes them.
+    pub fn invalidate_filter_cache(&self) {
+        self.filter_cache.invalidate();
     }
 
     pub fn set_items(&mut self, items: Vec<SettingItem>) {
         self.items = items;
         self.selected = self.selected.min(self.items.len().saturating_sub(1));
+        self.items_version = self.items_version.wrapping_add(1);
         self.invalidate_filter_cache();
     }
 
@@ -184,18 +136,11 @@ impl SettingsList {
     }
 
     pub fn filtered_indices(&self) -> Vec<usize> {
-        if self.filter.trim().is_empty() {
-            return (0..self.items.len()).collect();
-        }
-        let fp = self.items_fingerprint();
-        if let Ok(guard) = self.filtered_cache.0.lock() {
-            if let Some(ref cached) = *guard {
-                if cached.fingerprint == fp && cached.filter == self.filter {
-                    return cached.indices.clone();
-                }
-            }
-        }
-        let indices: Vec<usize> = fuzzy_filter_indexed(&self.items, &self.filter, |item| {
+        self.with_filtered_indices(<[usize]>::to_vec)
+    }
+
+    fn compute_filtered_indices(&self) -> Vec<usize> {
+        fuzzy_filter_indexed(&self.items, &self.filter, |item| {
             let extra_cap = item.category.as_ref().map_or(0, |s| s.len() + 1)
                 + item.description.as_ref().map_or(0, |s| s.len() + 1)
                 + item.values.iter().map(|v| v.len() + 1).sum::<usize>()
@@ -225,23 +170,28 @@ impl SettingsList {
         })
         .into_iter()
         .map(|(idx, _)| idx)
-        .collect();
-        if let Ok(mut guard) = self.filtered_cache.0.lock() {
-            *guard = Some(SettingsFilterCacheInner {
-                filter: self.filter.clone(),
-                fingerprint: fp,
-                indices: indices.clone(),
-            });
-        }
-        indices
+        .collect()
+    }
+
+    fn with_filtered_indices<R>(&self, f: impl FnOnce(&[usize]) -> R) -> R {
+        let filter_is_empty = self.filter.trim().is_empty();
+        self.filter_cache.with_indices(
+            &self.filter,
+            self.items_version,
+            self.items.len(),
+            || {
+                if filter_is_empty {
+                    (0..self.items.len()).collect()
+                } else {
+                    self.compute_filtered_indices()
+                }
+            },
+            f,
+        )
     }
 
     fn filtered_len(&self) -> usize {
-        if self.filter.trim().is_empty() {
-            self.items.len()
-        } else {
-            self.filtered_indices().len()
-        }
+        self.with_filtered_indices(<[usize]>::len)
     }
 
     pub fn move_up(&mut self) {
@@ -283,35 +233,23 @@ impl SettingsList {
     }
 
     pub fn selected_item(&self) -> Option<&SettingItem> {
-        if self.filter.trim().is_empty() {
-            if self.items.is_empty() {
-                return None;
-            }
-            let sel = self.selected.min(self.items.len() - 1);
-            return self.items.get(sel);
-        }
-        let filtered = self.filtered_indices();
-        if filtered.is_empty() {
-            return None;
-        }
-        let sel = self.selected.min(filtered.len() - 1);
-        self.items.get(filtered[sel])
-    }
-
-    fn cycle_with_delta(&mut self, forward: bool) -> Option<(String, String)> {
-        let idx = if self.filter.trim().is_empty() {
-            if self.items.is_empty() {
-                return None;
-            }
-            self.selected.min(self.items.len() - 1)
-        } else {
-            let filtered = self.filtered_indices();
+        self.with_filtered_indices(|filtered| {
             if filtered.is_empty() {
                 return None;
             }
             let sel = self.selected.min(filtered.len() - 1);
-            filtered[sel]
-        };
+            self.items.get(filtered[sel])
+        })
+    }
+
+    fn cycle_with_delta(&mut self, forward: bool) -> Option<(String, String)> {
+        let idx = self.with_filtered_indices(|filtered| {
+            if filtered.is_empty() {
+                return None;
+            }
+            let sel = self.selected.min(filtered.len() - 1);
+            Some(filtered[sel])
+        })?;
         let item = self.items.get_mut(idx)?;
 
         if item.values.is_empty() {
@@ -342,6 +280,7 @@ impl SettingsList {
         };
         let new_val = item.values[next_idx].clone();
         item.current_value = new_val.clone();
+        self.items_version = self.items_version.wrapping_add(1);
         Some((item.id.clone(), new_val))
     }
 
@@ -772,7 +711,18 @@ impl SettingsList {
         if width == 0 {
             return (Vec::new(), Vec::new(), 0);
         }
-        let filtered = self.filtered_indices();
+        self.with_filtered_indices(|filtered| {
+            self.render_with_row_map_themed_filtered(width, theme, max_height, filtered)
+        })
+    }
+
+    fn render_with_row_map_themed_filtered(
+        &self,
+        width: usize,
+        theme: &Theme,
+        max_height: Option<usize>,
+        filtered: &[usize],
+    ) -> (Vec<String>, SettingsListRowMap, usize) {
         let total = filtered.len();
         let label_cap = width.saturating_sub(2).clamp(1, 36);
         let max_label_width = self
@@ -789,7 +739,7 @@ impl SettingsList {
                 self.max_visible,
                 true,
                 true,
-                &filtered,
+                filtered,
                 max_label_width,
                 theme,
                 None,
@@ -805,7 +755,7 @@ impl SettingsList {
                 self.max_visible,
                 true,
                 true,
-                &filtered,
+                filtered,
                 max_label_width,
                 theme,
                 None,
@@ -856,13 +806,13 @@ impl SettingsList {
                 (footer_no_desc, 0)
             };
             for vis in (1..=start_vis).rev() {
-                if self.layout_line_count(width, vis, cats, &filtered, f_base, d_rows) <= budget {
+                if self.layout_line_count(width, vis, cats, filtered, f_base, d_rows) <= budget {
                     let (lines, row_map) = self.render_with_layout_and_map(
                         width,
                         vis,
                         cats,
                         desc,
-                        &filtered,
+                        filtered,
                         max_label_width,
                         theme,
                         Some(precomputed),
@@ -876,7 +826,7 @@ impl SettingsList {
             1,
             false,
             false,
-            &filtered,
+            filtered,
             max_label_width,
             theme,
             Some(precomputed),
@@ -1334,5 +1284,56 @@ mod tests {
                 "wrapped option chip vanished at width {w}: {plain_narrow:?}"
             );
         }
+    }
+
+    #[test]
+    fn filter_cache_serves_navigation_without_recomputing_and_invalidates_on_set_items_or_direct_len_change()
+    {
+        let mut list = SettingsList::new(
+            vec![
+                SettingItem::new("item-a", "item-a", "off"),
+                SettingItem::new("alpha", "alpha", "off"),
+            ],
+            5,
+        );
+        list.set_filter("item");
+        assert_eq!(list.filtered_len(), 1);
+        assert_eq!(list.selected_item().map(|i| i.id.as_str()), Some("item-a"));
+        list.move_down();
+        assert_eq!(list.selected_item().map(|i| i.id.as_str()), Some("item-a"));
+        assert!(crate::ansi::strip_ansi(&list.render(50).join("\n")).contains("item-a"));
+
+        // set_items with same length must invalidate via items_version.
+        list.set_items(vec![
+            SettingItem::new("alpha", "alpha", "off"),
+            SettingItem::new("item-b", "item-b", "off"),
+        ]);
+        assert_eq!(list.filtered_len(), 1);
+        assert_eq!(list.selected_item().map(|i| i.id.as_str()), Some("item-b"));
+        assert!(crate::ansi::strip_ansi(&list.render(50).join("\n")).contains("item-b"));
+
+        // Direct items.push changes items_len, detecting stale indices without set_items.
+        list.items.push(SettingItem::new("item-c", "item-c", "off"));
+        assert_eq!(list.filtered_len(), 2);
+        list.move_down();
+        assert_eq!(list.selected_item().map(|i| i.id.as_str()), Some("item-c"));
+
+        // cycle_with_delta bumps items_version so changed current_value no longer matches stale cache.
+        let mut cycle_list = SettingsList::new(
+            vec![SettingItem::new("target", "Target", "needle")
+                .with_values(vec!["alpha".into(), "beta".into()])],
+            5,
+        );
+        cycle_list.set_filter("needle");
+        assert_eq!(cycle_list.filtered_len(), 1);
+        assert_eq!(
+            cycle_list.cycle_current(),
+            Some(("target".to_string(), "alpha".to_string()))
+        );
+        assert_eq!(
+            cycle_list.filtered_len(),
+            0,
+            "cycle_with_delta must invalidate cached filtered indices"
+        );
     }
 }
