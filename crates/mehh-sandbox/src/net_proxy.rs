@@ -24,6 +24,9 @@ const QUEUE_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 const OVERLOAD_WRITE_TIMEOUT: Duration = Duration::from_secs(1);
 const MAX_QUEUED_CONN_TASKS: usize = 256;
 const MAX_OVERLOAD_RESPONSE_TASKS: usize = 32;
+const MAX_HTTP_CHUNK_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_HTTP_TRAILER_LINES: usize = 64;
+const MAX_HTTP_TRAILER_BYTES: usize = 16 * 1024;
 const MAX_BLOCKED_RECORDED: usize = 64;
 #[cfg(unix)]
 const MAX_UNIX_SUN_PATH_BYTES: usize = 100;
@@ -780,6 +783,10 @@ impl ProxyPool {
         unix_prefix: &str,
     ) -> Result<PooledProxyLease, SandboxError> {
         let key = ProxyPolicyKey::from_config_and_policy(cfg, &policy)?;
+        if policy.ip_validator.is_some() {
+            let proxy = SandboxNetworkProxy::start_for_sandbox(cfg, policy, unix_prefix).await?;
+            return Ok(PooledProxyLease::ephemeral(proxy));
+        }
         let stale_proxy = {
             let mut slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
             match slot.take() {
@@ -1418,38 +1425,73 @@ where
                     .read_line_crlf(1024)
                     .await
                     .map_err(|_| "Malformed chunked request body")?;
+                if !size_line.ends_with(b"\r\n") {
+                    return Err("Malformed chunked request body");
+                }
+                if size_line[..size_line.len() - 2].contains(&b'\r') {
+                    return Err("Malformed chunked request body");
+                }
+                let size_text = std::str::from_utf8(&size_line[..size_line.len() - 2])
+                    .map_err(|_| "Malformed chunked size")?;
+                let hex_part = size_text
+                    .split(';')
+                    .next()
+                    .unwrap_or("")
+                    .trim_end_matches([' ', '\t']);
+                if hex_part.is_empty() || !hex_part.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err("Invalid chunked hex size");
+                }
+                let chunk_len = u64::from_str_radix(hex_part, 16)
+                    .map_err(|_| "Invalid chunked hex size")?;
+                if chunk_len > MAX_HTTP_CHUNK_BYTES {
+                    return Err("Chunked payload exceeds limit");
+                }
                 upstream
                     .write_all(&size_line)
                     .await
                     .map_err(|_| "Upstream write failed")?;
-                let size_text = std::str::from_utf8(&size_line)
-                    .map_err(|_| "Malformed chunked size")?
-                    .trim_end_matches(['\r', '\n']);
-                let hex_part = size_text.split(';').next().unwrap_or("").trim();
-                let chunk_len = usize::from_str_radix(hex_part, 16)
-                    .map_err(|_| "Invalid chunked hex size")?;
                 if chunk_len == 0 {
+                    let mut trailer_lines: usize = 0;
+                    let mut trailer_bytes: usize = 0;
                     loop {
                         let trailer = reader
                             .read_line_crlf(4096)
                             .await
                             .map_err(|_| "Malformed chunked trailer")?;
+                        if !trailer.ends_with(b"\r\n") {
+                            return Err("Malformed chunked trailer");
+                        }
+                        if trailer[..trailer.len() - 2].contains(&b'\r') {
+                            return Err("Malformed chunked trailer");
+                        }
+                        if trailer == b"\r\n" {
+                            upstream
+                                .write_all(&trailer)
+                                .await
+                                .map_err(|_| "Upstream write failed")?;
+                            break;
+                        }
+                        if trailer_lines >= MAX_HTTP_TRAILER_LINES {
+                            return Err("Too many chunked trailers");
+                        }
+                        trailer_lines += 1;
+                        trailer_bytes += trailer.len();
+                        if trailer_bytes > MAX_HTTP_TRAILER_BYTES {
+                            return Err("Chunked trailers exceed limit");
+                        }
                         upstream
                             .write_all(&trailer)
                             .await
                             .map_err(|_| "Upstream write failed")?;
-                        if trailer == b"\r\n" || trailer == b"\n" {
-                            break;
-                        }
                     }
                     if !reader.remaining_prefix().is_empty() {
                         return Err("Pipelined HTTP requests are not supported by sandbox proxy");
                     }
                     break;
                 }
-                let mut rem = chunk_len + 2; // payload + trailing CRLF
+                let mut rem = chunk_len;
                 while rem > 0 {
-                    let to_read = rem.min(buf.len());
+                    let to_read = (rem.min(buf.len() as u64)) as usize;
                     let n = reader
                         .read_more(&mut buf[..to_read])
                         .await
@@ -1461,8 +1503,27 @@ where
                         .write_all(&buf[..n])
                         .await
                         .map_err(|_| "Upstream write failed")?;
-                    rem -= n;
+                    rem -= n as u64;
                 }
+                let mut crlf = [0u8; 2];
+                let mut got = 0usize;
+                while got < 2 {
+                    let n = reader
+                        .read_more(&mut crlf[got..])
+                        .await
+                        .map_err(|_| "Truncated chunked payload")?;
+                    if n == 0 {
+                        return Err("Truncated chunked payload");
+                    }
+                    got += n;
+                }
+                if crlf != *b"\r\n" {
+                    return Err("Malformed chunked terminator");
+                }
+                upstream
+                    .write_all(&crlf)
+                    .await
+                    .map_err(|_| "Upstream write failed")?;
             }
             Ok(())
         }
@@ -1734,5 +1795,193 @@ mod tests {
         let lease4 = pool.acquire(&cfg, policy2_again, "test-sb").await.unwrap();
         assert!(lease4.proxy().unwrap().is_alive());
         drop(lease4);
+    }
+
+    async fn run_chunked_proxy(input: &[u8]) -> (Result<(), &'static str>, Vec<u8>) {
+        let mut upstream = Vec::new();
+        let mut client = tokio::io::empty();
+        let result = forward_single_http_body(
+            &mut client,
+            &mut upstream,
+            input,
+            RequestBodyFraming::Chunked,
+        )
+        .await;
+        (result, upstream)
+    }
+
+    #[tokio::test]
+    async fn forward_chunked_rejects_overflow_size_and_does_not_forward_smuggled_request() {
+        let (result, upstream) =
+            run_chunked_proxy(b"fffffffffffffffe\r\nGET /smuggled HTTP/1.1\r\n\r\n").await;
+        assert!(result.is_err());
+        assert!(
+            upstream.is_empty(),
+            "nothing must be forwarded before chunk size validation"
+        );
+    }
+
+    #[tokio::test]
+    async fn forward_chunked_rejects_oversized_chunk_bare_cr_bare_lf_and_excessive_trailers() {
+        let (result, _) = run_chunked_proxy(b"4000001\r\n").await;
+        assert!(result.is_err(), "chunk larger than 64 MiB must be rejected");
+
+        for input in [
+            &b"+5\r\nhello\r\n0\r\n\r\n"[..],
+            &b" 5\r\nhello\r\n0\r\n\r\n"[..],
+            &b"5;ext=a\rb\r\nhello\r\n0\r\n\r\n"[..],
+            &b"5\nhello\r\n0\r\n\r\n"[..],
+        ] {
+            let (result, _) = run_chunked_proxy(input).await;
+            assert!(
+                result.is_err(),
+                "must reject malformed chunk framing {:?}",
+                String::from_utf8_lossy(input)
+            );
+        }
+
+        let (result, _) = run_chunked_proxy(b"5\r\nhello\n0\r\n\r\n").await;
+        assert_eq!(result, Err("Malformed chunked terminator"));
+
+        let mut ok_trailers = b"0\r\n".to_vec();
+        for _ in 0..64 {
+            ok_trailers.extend_from_slice(b"X-T: 1\r\n");
+        }
+        ok_trailers.extend_from_slice(b"\r\n");
+        let (result, upstream) = run_chunked_proxy(&ok_trailers).await;
+        assert_eq!(result, Ok(()));
+        assert_eq!(upstream, ok_trailers);
+
+        let mut too_many_trailers = b"0\r\n".to_vec();
+        for _ in 0..65 {
+            too_many_trailers.extend_from_slice(b"X-T: 1\r\n");
+        }
+        too_many_trailers.extend_from_slice(b"\r\n");
+        let (result, _) = run_chunked_proxy(&too_many_trailers).await;
+        assert!(result.is_err(), "65 trailer lines must be rejected");
+
+        let mut oversized_trailers = b"0\r\n".to_vec();
+        for _ in 0..5 {
+            oversized_trailers.extend_from_slice(b"X-T: ");
+            oversized_trailers.extend_from_slice(&vec![b'a'; 3900]);
+            oversized_trailers.extend_from_slice(b"\r\n");
+        }
+        oversized_trailers.extend_from_slice(b"\r\n");
+        let (result, _) = run_chunked_proxy(&oversized_trailers).await;
+        assert!(result.is_err(), "trailers exceeding 16 KiB must be rejected");
+
+        let valid = b"5;ext=1\r\nhello\r\n0\r\n\r\n";
+        let (result, upstream) = run_chunked_proxy(valid).await;
+        assert_eq!(result, Ok(()));
+        assert_eq!(upstream, valid);
+    }
+
+    async fn proxy_connect_status(bind_addr: SocketAddr, target: SocketAddr) -> String {
+        use tokio::io::AsyncReadExt;
+        let mut stream = TcpStream::connect(bind_addr).await.unwrap();
+        let request = format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n");
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut buf = [0u8; 256];
+        let n = stream.read(&mut buf).await.unwrap();
+        String::from_utf8_lossy(&buf[..n])
+            .lines()
+            .next()
+            .unwrap_or("")
+            .to_string()
+    }
+
+    #[tokio::test]
+    async fn proxy_pool_does_not_reuse_proxy_with_custom_ip_validator() {
+        let pool = Arc::new(ProxyPool::new());
+        let mut cfg = SandboxConfig::default();
+        cfg.network = NetworkMode::Allowlist;
+        let custom_policy = ProxyPolicy {
+            mode: NetworkMode::Allowlist,
+            allowed_domains: vec!["example.com".to_string()],
+            ip_validator: Some(Arc::new(|_| true)),
+            ..Default::default()
+        };
+
+        let lease = pool.acquire(&cfg, custom_policy.clone(), "test-sb").await.unwrap();
+        assert!(lease.proxy().is_some());
+        drop(lease);
+        assert!(
+            format!("{pool:?}").contains("has_parked_proxy: false"),
+            "custom-validator proxy must never be parked: {pool:?}"
+        );
+
+        let default_policy = ProxyPolicy {
+            mode: NetworkMode::Allowlist,
+            allowed_domains: vec!["example.com".to_string()],
+            ..Default::default()
+        };
+        let lease_default = pool
+            .acquire(&cfg, default_policy.clone(), "test-sb")
+            .await
+            .unwrap();
+        let default_addr = lease_default.proxy().unwrap().bind_addr().unwrap();
+        drop(lease_default);
+        assert!(format!("{pool:?}").contains("has_parked_proxy: true"));
+
+        let lease_custom = pool.acquire(&cfg, custom_policy.clone(), "test-sb").await.unwrap();
+        let custom_addr = lease_custom.proxy().unwrap().bind_addr().unwrap();
+        assert_ne!(
+            custom_addr, default_addr,
+            "custom-validator caller must not receive a proxy parked under default policy"
+        );
+        assert!(
+            format!("{pool:?}").contains("has_parked_proxy: true"),
+            "parked default proxy must stay parked when custom-validator lease begins"
+        );
+        drop(lease_custom);
+        assert!(format!("{pool:?}").contains("has_parked_proxy: true"));
+
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream.local_addr().unwrap();
+        let allow_lease = pool
+            .acquire(
+                &cfg,
+                ProxyPolicy {
+                    mode: NetworkMode::Full,
+                    ip_validator: Some(Arc::new(|_| true)),
+                    ..Default::default()
+                },
+                "test-sb",
+            )
+            .await
+            .unwrap();
+        let deny_lease = pool
+            .acquire(
+                &cfg,
+                ProxyPolicy {
+                    mode: NetworkMode::Full,
+                    ip_validator: Some(Arc::new(|_| false)),
+                    ..Default::default()
+                },
+                "test-sb",
+            )
+            .await
+            .unwrap();
+        let allow_status = proxy_connect_status(
+            allow_lease.proxy().unwrap().bind_addr().unwrap(),
+            upstream_addr,
+        )
+        .await;
+        let deny_status = proxy_connect_status(
+            deny_lease.proxy().unwrap().bind_addr().unwrap(),
+            upstream_addr,
+        )
+        .await;
+        assert!(
+            allow_status.contains("200"),
+            "allowing validator must connect: {allow_status}"
+        );
+        assert!(
+            deny_status.contains("403"),
+            "denying validator must block: {deny_status}"
+        );
+        drop(allow_lease);
+        drop(deny_lease);
+        drop(upstream);
     }
 }
