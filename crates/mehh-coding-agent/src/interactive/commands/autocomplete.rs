@@ -801,8 +801,6 @@ fn slash_argument_candidates_cached(
                         .with_description("Show MCP connection and tool counts"),
                     SelectItem::new("reconnect", "reconnect")
                         .with_description("Reconnect all or one MCP server"),
-                    SelectItem::new("auth", "auth")
-                        .with_description("Authenticate an MCP server via OAuth"),
                     SelectItem::new("resources", "resources")
                         .with_description("List resources exposed by MCP servers"),
                 ],

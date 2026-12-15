@@ -959,7 +959,6 @@ dependencies = [
  "mehh-agent",
  "mehh-ai",
  "mehh-sandbox",
- "reqwest",
  "serde",
  "serde_json",
  "sha2",

@@ -1015,53 +1015,6 @@ pub(super) fn spawn_oauth_login(
     handle.abort_handle()
 }
 
-/// Spawns an MCP OAuth PKCE flow off the TUI event loop.
-pub(super) fn spawn_mcp_auth(
-    name: &str,
-    mcp_manager: Option<&McpManager>,
-    state: &mut InteractiveState,
-    agent_tx: &tokio::sync::mpsc::UnboundedSender<AgentSignal>,
-) -> Option<tokio::task::AbortHandle> {
-    let Some(mgr) = mcp_manager else {
-        state.push_item(TranscriptItem::System(
-            "MCP is not enabled for this session.".to_string(),
-        ));
-        return None;
-    };
-    let (url, auth_store, sandbox) = match mgr.prepare_server_oauth_with_sandbox(name) {
-        Ok(v) => v,
-        Err(e) => {
-            state.push_item(TranscriptItem::System(format!(
-                "MCP authentication failed for '{name}': {e}"
-            )));
-            return None;
-        }
-    };
-    let server = name.to_string();
-    state.push_item(TranscriptItem::System(format!(
-        "Starting MCP OAuth authentication for '{server}'..."
-    )));
-    let tx_prompt = agent_tx.clone();
-    let tx_done = agent_tx.clone();
-    let handle = tokio::spawn(async move {
-        let res = McpManager::complete_server_oauth_flow_with_sandbox(
-            &server,
-            &url,
-            &auth_store,
-            sandbox.as_ref(),
-            |auth_url| {
-                let _ = tx_prompt.send(AgentSignal::SystemMessage(format!(
-                    "Open the following URL to authenticate:\n{auth_url}"
-                )));
-            },
-        )
-        .await
-        .map_err(|e| e.to_string());
-        let _ = tx_done.send(AgentSignal::McpAuthCompleted { server, result: res });
-    });
-    Some(handle.abort_handle())
-}
-
 /// Spawns MCP server reconnection off the TUI event loop so rendering and Ctrl+C stay live.
 pub(in crate::interactive) fn spawn_mcp_reconnect(
     target: Option<&str>,
@@ -1124,52 +1077,6 @@ pub(in crate::interactive) async fn spawn_pending_mcp_reconnect(
     agent_tx: &tokio::sync::mpsc::UnboundedSender<AgentSignal>,
 ) -> Option<tokio::task::AbortHandle> {
     let mgr = mcp_manager?;
-    if let super::super::state::PendingMcpReconnect::Servers(names) = kind {
-        let plan = match mgr.prepare_reconnect_plan_for_servers(&names) {
-            Ok(p) if !p.targets.is_empty() => p,
-            Ok(_) => return None,
-            Err(e) => {
-                state.push_item(TranscriptItem::System(format!(
-                    "Reconnected 0 MCP server(s) — errors: {e}"
-                )));
-                return None;
-            }
-        };
-        let label = if plan.targets.len() == 1 {
-            plan.targets[0].server.clone()
-        } else {
-            format!("{} servers", plan.targets.len())
-        };
-        state.push_item(TranscriptItem::System(format!(
-            "Reconnecting MCP ({label})..."
-        )));
-        state.mcp_reconnect_generation = state.mcp_reconnect_generation.wrapping_add(1);
-        state.mcp_reconnect_fail_closed = false;
-        let generation = state.mcp_reconnect_generation;
-        if let Some(prev) = state.mcp_reconnect_handle.take() {
-            prev.abort();
-        }
-        let tx_done = agent_tx.clone();
-        let handle = tokio::spawn(async move {
-            let res = AssertUnwindSafe(McpManager::execute_reconnect_plan(plan))
-                .catch_unwind()
-                .await;
-            match res {
-                Ok(outcomes) => {
-                    let _ = tx_done.send(AgentSignal::McpReconnected {
-                        generation,
-                        outcomes,
-                    });
-                }
-                Err(_) => {
-                    let _ = tx_done.send(AgentSignal::McpReconnectPanicked { generation });
-                }
-            }
-        });
-        let abort = handle.abort_handle();
-        state.mcp_reconnect_handle = Some(abort.clone());
-        return Some(abort);
-    }
     let (plan, notice) = match kind {
         super::super::state::PendingMcpReconnect::Sandbox { announce } => (
             mgr.prepare_sandbox_reconnect_plan(),
@@ -1185,7 +1092,6 @@ pub(in crate::interactive) async fn spawn_pending_mcp_reconnect(
                 return None;
             }
         },
-        super::super::state::PendingMcpReconnect::Servers(_) => unreachable!(),
     };
     if plan.targets.is_empty() {
         state.cancel_active_mcp_reconnect();
@@ -1414,63 +1320,6 @@ pub(in crate::interactive) fn spawn_mcp_resources(
     });
     Some(handle.abort_handle())
 }
-
-pub(in crate::interactive) fn finish_mcp_auth_signal(
-    server: String,
-    result: Result<(), String>,
-    mcp_manager: Option<&McpManager>,
-    state: &mut InteractiveState,
-    agent_tx: &tokio::sync::mpsc::UnboundedSender<AgentSignal>,
-) -> Option<tokio::task::AbortHandle> {
-    match result {
-        Ok(()) => {
-            if mcp_manager.is_some() {
-                if state.mcp_reconnect_fail_closed
-                    || matches!(
-                        state.pending_mcp_reconnect,
-                        Some(
-                            super::super::state::PendingMcpReconnect::Sandbox { .. }
-                                | super::super::state::PendingMcpReconnect::FullReload
-                        )
-                    )
-                {
-                    state.push_item(TranscriptItem::System(format!(
-                        "Authenticated MCP server '{server}'; queued fail-closed reconnect for all configured servers..."
-                    )));
-                    state.queue_mcp_reconnect(super::super::state::PendingMcpReconnect::FullReload);
-                    None
-                } else if state.mcp_reconnect_handle.is_some()
-                    || state.pending_mcp_reconnect.is_some()
-                {
-                    state.push_item(TranscriptItem::System(format!(
-                        "Authenticated MCP server '{server}'; queued reconnect..."
-                    )));
-                    state.queue_mcp_reconnect(super::super::state::PendingMcpReconnect::Servers(
-                        vec![server],
-                    ));
-                    None
-                } else {
-                    state.push_item(TranscriptItem::System(format!(
-                        "Authenticated MCP server '{server}'; reconnecting..."
-                    )));
-                    spawn_mcp_reconnect(Some(&server), mcp_manager, state, agent_tx)
-                }
-            } else {
-                state.push_item(TranscriptItem::System(format!(
-                    "Authenticated MCP server '{server}'"
-                )));
-                None
-            }
-        }
-        Err(e) => {
-            state.push_item(TranscriptItem::System(format!(
-                "MCP authentication failed for '{server}': {e}"
-            )));
-            None
-        }
-    }
-}
-
 
 /// Applies one cycle step on a setting row, syncs runtime state, persists it,
 /// and updates the inline status banner inside `SettingsList`.

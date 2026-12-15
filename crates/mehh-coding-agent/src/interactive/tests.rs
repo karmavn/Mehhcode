@@ -8536,9 +8536,6 @@ async fn wave4b_2_async_signals_and_key_clearing() {
     assert_eq!(sw_session.model.provider, "openrouter");
 
     // 4. finish_mcp_reconnect_signal counts only error-free servers
-    let mcp_store = Arc::new(
-        mehh_mcp::McpAuthStore::try_with_path(dir.join("mcp-auth.json")).unwrap(),
-    );
     let mut mcp_configs = std::collections::HashMap::new();
     mcp_configs.insert(
         "ok_srv".to_string(),
@@ -8556,7 +8553,7 @@ async fn wave4b_2_async_signals_and_key_clearing() {
             ..Default::default()
         },
     );
-    let mut mcp_mgr = McpManager::connect_with_configs(&dir, mcp_configs, mcp_store).await;
+    let mut mcp_mgr = McpManager::connect_with_configs(&dir, mcp_configs).await;
     let outcomes = vec![
         (
             "ok_srv".to_string(),
@@ -8616,23 +8613,6 @@ async fn wave4b_2_async_signals_and_key_clearing() {
     )
     .await;
     assert!(state.file_completion_warmed);
-
-    // 7. finish_mcp_auth_signal spawns reconnect instead of awaiting inline
-    let auth_handle = super::events::finish_mcp_auth_signal(
-        "ok_srv".to_string(),
-        Ok(()),
-        Some(&mcp_mgr),
-        &mut state,
-        &agent_tx,
-    );
-    assert!(auth_handle.is_some());
-    if let Some(h) = auth_handle {
-        h.abort();
-    }
-    assert!(state.items.iter().any(|it| matches!(
-        it,
-        TranscriptItem::System(s) if s.contains("Authenticated MCP server 'ok_srv'; reconnecting")
-    )));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -9109,7 +9089,6 @@ async fn sandbox_command_and_reload_schedule_mcp_reconnect_and_session_scope() {
     let mut mcp_mgr = McpManager::connect_with_configs_and_sandbox(
         &ws,
         init_configs,
-        Arc::new(mehh_mcp::McpAuthStore::ephemeral()),
         true,
         Some(session.sandbox_config.clone()),
     )
@@ -9279,44 +9258,7 @@ async fn unit4_review_fixes_interactive_guards_and_reconnect_generation() {
     .await;
     assert!(mgr.summaries().is_empty(), "stale /mcp reconnect generation must discard");
 
-    // 5. McpAuthCompleted while a multi-server reconnect handle is active reconnects all servers instead of single server.
-    let cfg_a = mehh_mcp::McpServerConfig {
-        url: Some("https://a.invalid/mcp".to_string()),
-        ..Default::default()
-    };
-    let cfg_b = mehh_mcp::McpServerConfig {
-        url: Some("https://b.invalid/mcp".to_string()),
-        ..Default::default()
-    };
-    let mut cfgs = std::collections::HashMap::new();
-    cfgs.insert("a".to_string(), cfg_a);
-    cfgs.insert("b".to_string(), cfg_b);
-    let mgr_auth = McpManager::connect_with_configs(
-        &ws,
-        cfgs,
-        Arc::new(mehh_mcp::McpAuthStore::ephemeral()),
-    )
-    .await;
-    let dummy_handle = tokio::spawn(async { tokio::time::sleep(std::time::Duration::from_secs(60)).await }).abort_handle();
-    state.mcp_reconnect_handle = Some(dummy_handle);
     let (auth_tx, _auth_rx) = tokio::sync::mpsc::unbounded_channel();
-    if let Some(h) = events::finish_mcp_auth_signal(
-        "a".to_string(),
-        Ok(()),
-        Some(&mgr_auth),
-        &mut state,
-        &auth_tx,
-    ) {
-        h.abort();
-    }
-    let auth_msg = match state.items.last() {
-        Some(TranscriptItem::System(s)) => s.as_str(),
-        other => panic!("expected system message, got {other:?}"),
-    };
-    assert!(
-        auth_msg.contains("all configured servers"),
-        "McpAuthCompleted with active multi-server reconnect must reconnect all servers: {auth_msg}"
-    );
 
     // 6. SelectorKind::Login and ConnectInput Enter must be blocked when state.is_busy.
     state.is_busy = true;
@@ -9388,23 +9330,18 @@ async fn unit4_review_fixes_interactive_guards_and_reconnect_generation() {
         true,
     );
     let mut sb_state = InteractiveState::new(Vec::new(), &sb_session.settings);
-    let http_cfg = mehh_mcp::McpServerConfig {
-        url: Some("https://mcp.example.com/mcp".to_string()),
+    let stdio_cfg = mehh_mcp::McpServerConfig {
+        command: Some("echo".to_string()),
         ..Default::default()
     };
-    let mut http_cfgs = std::collections::HashMap::new();
-    http_cfgs.insert("remote".to_string(), http_cfg);
-    let mut mgr_http = McpManager::connect_with_configs(
-        &ws,
-        http_cfgs,
-        Arc::new(mehh_mcp::McpAuthStore::ephemeral()),
-    )
-    .await;
+    let mut stdio_cfgs = std::collections::HashMap::new();
+    stdio_cfgs.insert("local".to_string(), stdio_cfg);
+    let mut mgr_stdio = McpManager::connect_with_configs(&ws, stdio_cfgs).await;
     handle_slash_command(
         "/sandbox net off",
         &mut sb_session,
         &mut sb_state,
-        Some(&mut mgr_http),
+        Some(&mut mgr_stdio),
     )
     .await;
     assert_eq!(
@@ -9414,22 +9351,9 @@ async fn unit4_review_fixes_interactive_guards_and_reconnect_generation() {
     );
     assert!(sb_session.sandbox_mcp_state_snapshot().1);
 
-    // 8. finish_mcp_auth_signal must preserve fail-closed reconnects and handle panics.
+    // 8. finish_mcp_reconnect_panicked_signal clears reconnect state cleanly.
     sb_state.mcp_reconnect_fail_closed = true;
     sb_state.mcp_reconnect_generation = 9;
-    let auth_during_fc = events::finish_mcp_auth_signal(
-        "remote".to_string(),
-        Ok(()),
-        Some(&mgr_http),
-        &mut sb_state,
-        &auth_tx,
-    );
-    assert!(auth_during_fc.is_none(), "fail-closed auth handoff queues FullReload instead of spawning non-evicting reconnect");
-    assert_eq!(
-        sb_state.pending_mcp_reconnect,
-        Some(super::state::PendingMcpReconnect::FullReload)
-    );
-
     sb_state.mcp_reconnect_handle = Some(
         tokio::spawn(async { tokio::time::sleep(std::time::Duration::from_secs(60)).await })
             .abort_handle(),

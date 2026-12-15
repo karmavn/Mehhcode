@@ -27,7 +27,7 @@ pub(super) use tasks::expand_prompt_with_files;
 pub(super) use tasks::{expand_prompt_with_files_async, trigger_model_refresh};
 #[cfg(test)]
 pub(in crate::interactive) use tasks::{
-    cycle_active_setting_and_refresh, finish_mcp_auth_signal, finish_mcp_reconnect_panicked_signal,
+    cycle_active_setting_and_refresh, finish_mcp_reconnect_panicked_signal,
     finish_mcp_reconnect_signal, finish_mcp_sandbox_reconnect_panicked_signal,
     finish_mcp_sandbox_reconnect_signal, spawn_mcp_reconnect, spawn_mcp_resources,
     spawn_pending_mcp_reconnect, start_manual_compaction, start_overflow_compaction,
@@ -38,12 +38,12 @@ pub(in crate::interactive) use tasks::{
 pub(super) use tasks::trigger_providers_model_refresh_with_registry;
 #[cfg(not(test))]
 use tasks::{
-    finish_mcp_auth_signal, finish_mcp_reconnect_panicked_signal, finish_mcp_reconnect_signal,
+    finish_mcp_reconnect_panicked_signal, finish_mcp_reconnect_signal,
     finish_mcp_sandbox_reconnect_panicked_signal, finish_mcp_sandbox_reconnect_signal,
     spawn_mcp_reconnect, spawn_mcp_resources, spawn_pending_mcp_reconnect, start_manual_compaction,
     start_tree_navigation, start_turn_preparation,
 };
-use tasks::{spawn_mcp_auth, spawn_oauth_login};
+use tasks::spawn_oauth_login;
 
 pub(super) use input::{
     handle_interactive_paste_with_tx, handle_mouse_event_with_mcp,
@@ -1056,14 +1056,12 @@ async fn run_interactive_mode_inner(
         let mcp_cwd = session.cwd.clone();
         let mcp_trusted = session.trusted;
         let mcp_sandbox = session.sandbox_config.clone();
-        let mcp_explicit_off = Some(session.sandbox_explicit_network_off());
         let tx_mcp = agent_tx.clone();
         let handle = tokio::spawn(async move {
             let res = McpManager::connect_from_configs_with_sandbox_state(
                 &mcp_cwd,
                 mcp_trusted,
                 mcp_sandbox,
-                mcp_explicit_off,
             )
             .await
             .map_err(|e| format!("{e:#}"));
@@ -1775,24 +1773,6 @@ async fn run_interactive_mode_inner(
                                                 &mut renderer,
                                             );
                                         }
-                                        SlashCommandOutcome::StartMcpAuth(name) => {
-                                            if let Some(handle) = spawn_mcp_auth(
-                                                &name,
-                                                mcp_manager.as_deref(),
-                                                &mut state,
-                                                &agent_tx,
-                                            ) {
-                                                background_tasks.push(handle);
-                                            }
-                                            render_and_mark_approval(
-                                                &mut state,
-                                                &mut editor,
-                                                &mut last_editor_theme_gen,
-                                                session,
-                                                &mut terminal,
-                                                &mut renderer,
-                                            );
-                                        }
                                         SlashCommandOutcome::StartMcpReconnect(target) => {
                                             if state.mcp_reconnect_fail_closed
                                                 || state.pending_mcp_reconnect.is_some()
@@ -2113,18 +2093,7 @@ async fn run_interactive_mode_inner(
                             Err(_) => break,
                         }
                     };
-                    if let AgentSignal::McpAuthCompleted { server, result } = sig {
-                        if let Some(handle) = finish_mcp_auth_signal(
-                            server,
-                            result,
-                            mcp_manager.as_deref(),
-                            &mut state,
-                            &agent_tx,
-                        ) {
-                            background_tasks.push(handle);
-                        }
-                        should_render = true;
-                    } else if let AgentSignal::McpReconnected {
+                    if let AgentSignal::McpReconnected {
                         generation,
                         outcomes,
                     } = sig
@@ -2340,14 +2309,6 @@ async fn drain_pending_mcp_reconnect(
     agent_tx: &tokio::sync::mpsc::UnboundedSender<AgentSignal>,
     background_tasks: &mut TaskAbortGuard,
 ) -> bool {
-    if state.mcp_reconnect_handle.is_some()
-        && matches!(
-            state.pending_mcp_reconnect,
-            Some(super::state::PendingMcpReconnect::Servers(_))
-        )
-    {
-        return false;
-    }
     if let Some(kind) = state.pending_mcp_reconnect.take() {
         let items_before = state.items.len();
         if let Some(handle) = spawn_pending_mcp_reconnect(

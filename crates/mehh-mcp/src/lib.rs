@@ -1,18 +1,16 @@
 //! Model Context Protocol (MCP) implementation for the mehh agent system.
-//! Provides JSON-RPC framing, stdio and streamable HTTP transports, high-level client,
+//! Provides JSON-RPC framing, local stdio transport, high-level client,
 //! configuration management, and `AgentTool` adapters.
 
 pub mod client;
 pub mod config;
 pub mod jsonrpc;
-pub mod oauth;
 pub mod tool_adapter;
 pub mod transport;
 
 pub use client::*;
 pub use config::*;
 pub use jsonrpc::*;
-pub use oauth::*;
 pub use tool_adapter::*;
 pub use transport::*;
 

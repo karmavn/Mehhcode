@@ -610,7 +610,6 @@ pub struct InteractiveState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::interactive) enum PendingMcpReconnect {
     Sandbox { announce: bool },
-    Servers(Vec<String>),
     FullReload,
 }
 
@@ -629,16 +628,6 @@ impl InteractiveState {
                 },
             ) => {
                 *announce |= next_announce;
-            }
-            (Some(PendingMcpReconnect::Servers(existing)), PendingMcpReconnect::Servers(incoming)) => {
-                for srv in incoming {
-                    if !existing.contains(&srv) {
-                        existing.push(srv);
-                    }
-                }
-            }
-            (slot @ Some(_), _) => {
-                *slot = Some(PendingMcpReconnect::FullReload);
             }
             (slot @ None, next) => {
                 *slot = Some(next);
@@ -1091,7 +1080,6 @@ pub enum SlashCommandOutcome {
     Handled,
     Compact(Option<String>),
     StartOAuthLogin(String),
-    StartMcpAuth(String),
     StartMcpReconnect(Option<String>),
     StartMcpResources,
     StartTreeNavigate { entry_id: String, summarize: bool },

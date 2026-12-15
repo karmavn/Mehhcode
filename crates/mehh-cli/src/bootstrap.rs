@@ -464,7 +464,6 @@ pub(crate) async fn bootstrap_session(
                     &cwd,
                     trusted,
                     agent_session.sandbox_config.clone(),
-                    Some(agent_session.sandbox_explicit_network_off()),
                 )
                 .await
                 .map(Some)

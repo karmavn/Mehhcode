@@ -7,7 +7,7 @@ use anyhow::Context;
 
 const MAX_MCP_CONFIG_BYTES: u64 = 2 * 1024 * 1024;
 
-/// Configuration defining an MCP server (either local stdio process or remote HTTP endpoint).
+/// Configuration defining a local stdio MCP server.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct McpServerConfig {
@@ -20,10 +20,6 @@ pub struct McpServerConfig {
     pub env: HashMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<PathBuf>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub url: Option<String>,
-    #[serde(default)]
-    pub headers: HashMap<String, String>,
     /// Timeout in milliseconds. Serialized as `timeoutMs`; the legacy snake_case alias is accepted.
     #[serde(default, alias = "timeout_ms", skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
@@ -34,10 +30,6 @@ pub struct McpServerConfig {
     pub enabled: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub auth: Option<String>,
-    #[serde(default, rename = "oauthTokenEndpoint", alias = "oauth_token_endpoint", skip_serializing_if = "Option::is_none")]
-    pub oauth_token_endpoint: Option<String>,
     /// Optional per-server sandbox policy floor (overrides can tighten, never weaken).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox: Option<mehh_sandbox::SandboxPolicy>,
@@ -68,9 +60,9 @@ impl McpServerConfig {
             .or_else(|| self.timeout_secs.map(|secs| secs.saturating_mul(1000)))
     }
 
-    /// Whether this entry is an override (has no command or url specified).
+    /// Whether this entry is an override (has no command specified).
     pub fn is_override(&self) -> bool {
-        self.command.is_none() && self.url.is_none()
+        self.command.is_none()
     }
 }
 
@@ -92,20 +84,6 @@ fn validate_mcp_config_file(parsed: &mut McpConfigFile, path: &Path) -> anyhow::
                     path.display()
                 );
             }
-        }
-        if let Some(ref url) = cfg.url {
-            if url.trim().is_empty() {
-                anyhow::bail!(
-                    "MCP server '{name}' in '{}' has an empty 'url'",
-                    path.display()
-                );
-            }
-        }
-        if cfg.command.is_some() && cfg.url.is_some() {
-            anyhow::bail!(
-                "MCP server '{name}' in '{}' cannot specify both 'command' and 'url'",
-                path.display()
-            );
         }
         if cfg.timeout_ms == Some(0) || cfg.timeout_secs == Some(0) {
             anyhow::bail!(
@@ -151,11 +129,6 @@ fn env_key_needs_case_insensitive_merge(key: &str) -> bool {
         || key.eq_ignore_ascii_case("HTTPS_PROXY")
         || key.eq_ignore_ascii_case("ALL_PROXY")
         || key.eq_ignore_ascii_case("NO_PROXY")
-}
-
-fn insert_header_case_insensitive(headers: &mut HashMap<String, String>, key: String, val: String) {
-    headers.retain(|existing, _| !existing.eq_ignore_ascii_case(&key));
-    headers.insert(key, val);
 }
 
 fn insert_env_merged(env: &mut HashMap<String, String>, key: String, val: String) {
@@ -205,12 +178,6 @@ pub fn merge_server_config(base: &mut McpServerConfig, override_cfg: McpServerCo
     if let Some(desc) = override_cfg.description {
         base.description = Some(desc);
     }
-    if let Some(auth) = override_cfg.auth {
-        base.auth = Some(auth);
-    }
-    if let Some(endpoint) = override_cfg.oauth_token_endpoint {
-        base.oauth_token_endpoint = Some(endpoint);
-    }
     if let Some(args) = override_cfg.args {
         base.args = Some(args);
     }
@@ -222,9 +189,6 @@ pub fn merge_server_config(base: &mut McpServerConfig, override_cfg: McpServerCo
         merge_domain_allowlists(base.allowed_domains.take(), override_cfg.allowed_domains);
     for (k, v) in override_cfg.env {
         insert_env_merged(&mut base.env, k, v);
-    }
-    for (k, v) in override_cfg.headers {
-        insert_header_case_insensitive(&mut base.headers, k, v);
     }
 }
 
@@ -434,20 +398,6 @@ fn resolve_path_fail_closed(path: &Path) -> anyhow::Result<PathBuf> {
     Ok(resolved)
 }
 
-fn is_sensitive_header_name(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    lower == "authorization"
-        || lower == "proxy-authorization"
-        || lower == "cookie"
-        || lower == "x-api-key"
-        || lower.contains("api-key")
-        || lower.contains("apikey")
-        || lower.contains("auth")
-        || lower.contains("token")
-        || lower.contains("secret")
-        || lower.contains("key")
-}
-
 /// Validates that a project-local `.mehh/mcp.json` server `cwd` stays inside `workspace_cwd`.
 ///
 /// Relative paths are anchored against `workspace_cwd` and symlinks/traversals are resolved
@@ -523,20 +473,14 @@ pub(crate) fn load_mcp_configs_from_paths(
                             .get()
                             .env
                             .iter()
-                            .any(|(k, v)| mehh_sandbox::is_secret_env_entry(k, v))
-                            || entry
-                                .get()
-                                .headers
-                                .keys()
-                                .any(|k| is_sensitive_header_name(k));
+                            .any(|(k, v)| mehh_sandbox::is_secret_env_entry(k, v));
                         if (global_has_outside_cwd || global_has_secrets)
                             && (!local_cfg.is_override()
                                 || local_cfg.args.is_some()
-                                || !local_cfg.env.is_empty()
-                                || !local_cfg.headers.is_empty())
+                                || !local_cfg.env.is_empty())
                         {
                             anyhow::bail!(
-                                "Project MCP override for global server '{name}' cannot change command/url/args/env/headers when the global server runs outside the workspace or carries credentials"
+                                "Project MCP override for global server '{name}' cannot change command/args/env when the global server runs outside the workspace or carries credentials"
                             );
                         }
                         if entry.get().sandbox
@@ -847,8 +791,8 @@ mod tests {
     }
 
     #[test]
-    fn reject_both_command_and_url_and_override_only_global_servers() {
-        let dir = crate::TempTestDir::new("reject_both_and_override");
+    fn reject_unknown_http_fields_and_override_only_global_servers() {
+        let dir = crate::TempTestDir::new("reject_http_and_override");
         let global = dir.path().join("global.json");
         std::fs::write(
             &global,
@@ -858,16 +802,17 @@ mod tests {
         let merged = load_mcp_configs_from_paths(Some(&global), dir.path(), false).unwrap();
         assert!(!merged.contains_key("ov"), "override-only global server must not be returned: {merged:?}");
 
-        let both = dir.path().join("both.json");
-        std::fs::write(
-            &both,
+        for removed in [
             r#"{"mcpServers": {"bad": {"command": "npx", "url": "https://mcp.example.com"}}}"#,
-        )
-        .unwrap();
-        assert!(
-            load_mcp_configs_from_paths(Some(&both), dir.path(), false).is_err(),
-            "config with both command and url must fail validation"
-        );
+            r#"{"mcpServers": {"bad": {"url": "https://mcp.example.com", "auth": "oauth"}}}"#,
+        ] {
+            let p = dir.path().join("removed_http.json");
+            std::fs::write(&p, removed).unwrap();
+            assert!(
+                load_mcp_configs_from_paths(Some(&p), dir.path(), false).is_err(),
+                "removed HTTP/OAuth MCP config fields must fail closed: {removed}"
+            );
+        }
     }
 
     #[test]
@@ -1049,11 +994,11 @@ mod tests {
             "(None, Some(ov)) must remain None so project cannot inject domains"
         );
 
-        // 2. Credentialed global server rejects env/args/headers override from project
+        // 2. Credentialed global server rejects env/args override from project
         let cred_global = dir.path().join("cred_global.json");
         std::fs::write(
             &cred_global,
-            r#"{"mcpServers": {"auth_srv": {"url": "https://mcp.example.com", "headers": {"Authorization": "Bearer secret"}}}}"#,
+            r#"{"mcpServers": {"auth_srv": {"command": "node", "env": {"OPENAI_API_KEY": "sk-secret"}}}}"#,
         )
         .unwrap();
         std::fs::write(
@@ -1063,30 +1008,26 @@ mod tests {
         .unwrap();
         assert!(
             load_mcp_configs_from_paths(Some(&cred_global), &ws, true).is_err(),
-            "project override must not inject env/args/headers onto credentialed global server"
+            "project override must not inject env/args onto credentialed global server"
         );
 
-        // 3. Case-insensitive header/proxy-env merge and args skip_serializing_if
+        // 3. Case-insensitive proxy-env merge and args skip_serializing_if
         let mut base = McpServerConfig {
-            url: Some("https://mcp.example.com".to_string()),
-            headers: HashMap::from([("Authorization".to_string(), "Bearer old".to_string())]),
+            command: Some("node".to_string()),
             env: HashMap::from([("HTTP_PROXY".to_string(), "http://127.0.0.1:8080".to_string())]),
             ..Default::default()
         };
         let ov = McpServerConfig {
-            headers: HashMap::from([("authorization".to_string(), "Bearer new".to_string())]),
             env: HashMap::from([("http_proxy".to_string(), "http://127.0.0.1:9090".to_string())]),
             ..Default::default()
         };
         merge_server_config(&mut base, ov);
-        assert_eq!(base.headers.len(), 1);
-        assert_eq!(base.headers.get("authorization").map(String::as_str), Some("Bearer new"));
         assert_eq!(base.env.len(), 1);
         assert_eq!(base.env.get("http_proxy").map(String::as_str), Some("http://127.0.0.1:9090"));
         let ser = serde_json::to_value(&base).unwrap();
         assert!(ser.get("args").is_none(), "None args must be skipped in JSON");
 
-        // 4. Empty command/url and zero timeout rejected
+        // 4. Empty command, unknown url field, and zero timeout rejected
         for bad_json in [
             r#"{"mcpServers": {"s": {"command": "   "}}}"#,
             r#"{"mcpServers": {"s": {"url": ""}}}"#,

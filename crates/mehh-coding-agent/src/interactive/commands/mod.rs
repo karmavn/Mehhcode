@@ -636,7 +636,7 @@ Commands:
   Tools, Auth & Queue:
     /tools                         List all active tools
     /undo [--force]                Revert the last edit transaction
-    /mcp [status|reconnect|auth|resources]
+    /mcp [status|reconnect|resources]
                                    Inspect and manage MCP servers
     /connect [provider]            Connect a provider (OAuth, API key, or custom URL)
     /login [provider] [key]        Log in to a provider (OAuth or API key)
@@ -848,14 +848,7 @@ Keybindings:
                 state.queue_mcp_reconnect(
                     super::state::PendingMcpReconnect::Sandbox { announce: false },
                 );
-                if mcp_manager
-                    .as_deref()
-                    .is_some_and(McpManager::has_http_servers)
-                {
-                    msg.push_str("; reconnecting MCP server(s) to apply sandbox change.");
-                } else {
-                    msg.push_str("; reconnecting stdio MCP server(s) to apply sandbox change.");
-                }
+                msg.push_str("; reconnecting stdio MCP server(s) to apply sandbox change.");
             }
             state.push_item(TranscriptItem::System(msg));
             SlashCommandOutcome::Handled
@@ -1257,20 +1250,6 @@ Keybindings:
                         }
                     }
                 }
-                Some("auth") => {
-                    let name = rest.trim().to_string();
-                    if name.is_empty() {
-                        state.push_item(TranscriptItem::System(
-                            "Usage: /mcp auth <server>".to_string(),
-                        ));
-                    } else if mcp_manager.is_none() {
-                        state.push_item(TranscriptItem::System(
-                            "MCP is not enabled for this session.".to_string(),
-                        ));
-                    } else {
-                        return SlashCommandOutcome::StartMcpAuth(name);
-                    }
-                }
                 Some("resources") => match mcp_manager {
                     None => state.push_item(TranscriptItem::System(
                         "MCP is not enabled for this session.".to_string(),
@@ -1278,14 +1257,11 @@ Keybindings:
                     Some(_) => return SlashCommandOutcome::StartMcpResources,
                 },
                 Some(other) => {
-                    let hint = mehh_tui::suggest_closest(
-                        other,
-                        &["status", "reconnect", "auth", "resources"],
-                    )
-                    .map(|best| format!(" Did you mean '{best}'?"))
-                    .unwrap_or_default();
+                    let hint = mehh_tui::suggest_closest(other, &["status", "reconnect", "resources"])
+                        .map(|best| format!(" Did you mean '{best}'?"))
+                        .unwrap_or_default();
                     state.push_item(TranscriptItem::System(format!(
-                        "Unknown /mcp subcommand: '{other}'.{hint} Use status, reconnect, auth or resources."
+                        "Unknown /mcp subcommand: '{other}'.{hint} Use status, reconnect or resources."
                     )));
                 }
             }

@@ -1,5 +1,5 @@
 use super::*;
-use super::tasks::{finish_mcp_auth_signal, start_continuation_turn, start_overflow_compaction, start_turn};
+use super::tasks::{start_continuation_turn, start_overflow_compaction, start_turn};
 
 pub(super) fn format_assistant_stop_notice(msg: &mehh_ai::AssistantMessage) -> String {
     let err_text = msg
@@ -732,10 +732,6 @@ pub(crate) enum AgentSignal {
         result: Result<String, String>,
     },
     ModelsDiscovered(Box<ModelsDiscoveredPayload>),
-    McpAuthCompleted {
-        server: String,
-        result: Result<(), String>,
-    },
     McpReconnected {
         generation: u64,
         outcomes: Vec<(String, crate::mcp_manager::McpReconnectTargetResult)>,
@@ -955,7 +951,6 @@ pub(in crate::interactive) fn apply_agent_signal(
         | AgentSignal::TreeNavigated { .. }
         | AgentSignal::LoginCompleted { .. }
         | AgentSignal::ModelsDiscovered { .. }
-        | AgentSignal::McpAuthCompleted { .. }
         | AgentSignal::McpReconnected { .. }
         | AgentSignal::McpReconnectPanicked { .. }
         | AgentSignal::McpSandboxReconnected { .. }
@@ -1765,18 +1760,6 @@ pub(in crate::interactive) async fn drain_agent_signals_report_async(
             session,
             state,
         );
-        if let AgentSignal::McpAuthCompleted { server, result } = signal {
-            if let Some(handle) = finish_mcp_auth_signal(
-                server,
-                result,
-                mcp_manager.as_deref(),
-                state,
-                agent_tx,
-            ) {
-                state.pending_bg_handles.push(handle);
-            }
-            continue;
-        }
         if matches!(signal, AgentSignal::FileCompletionWarmed) {
             state.file_completion_warmed = true;
             continue;
