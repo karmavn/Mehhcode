@@ -168,23 +168,30 @@ fn parse_http_date(value: &str) -> Option<u64> {
     Some(days * 86_400 + hour * 3_600 + minute * 60 + second)
 }
 
-/// Parses `retry-after-ms`, integer `retry-after`, or an HTTP-date, clamped to 60 seconds.
+/// Parses `retry-after-ms`, integer `retry-after`, or an HTTP-date, clamped to 250ms–60s.
 pub fn parse_retry_after(headers: &HeaderMap) -> Option<Duration> {
+    const MIN_RETRY_AFTER_DELAY: Duration = Duration::from_millis(250);
     const MAX_RETRY_DELAY: Duration = Duration::from_secs(60);
     if let Some(val) = headers.get("retry-after-ms").and_then(|v| v.to_str().ok()) {
         if let Ok(ms) = val.trim().parse::<u64>() {
-            return Some(Duration::from_millis(ms).min(MAX_RETRY_DELAY));
+            return Some(
+                Duration::from_millis(ms).clamp(MIN_RETRY_AFTER_DELAY, MAX_RETRY_DELAY),
+            );
         }
     }
     if let Some(val) = headers.get("retry-after").and_then(|v| v.to_str().ok()) {
         let value = val.trim();
         if let Ok(secs) = value.parse::<u64>() {
-            return Some(Duration::from_secs(secs).min(MAX_RETRY_DELAY));
+            return Some(
+                Duration::from_secs(secs).clamp(MIN_RETRY_AFTER_DELAY, MAX_RETRY_DELAY),
+            );
         }
         if let Ok(secs_f) = value.parse::<f64>() {
             if secs_f.is_finite() && secs_f >= 0.0 {
                 let rounded = secs_f.ceil().min(MAX_RETRY_DELAY.as_secs() as f64) as u64;
-                return Some(Duration::from_secs(rounded));
+                return Some(
+                    Duration::from_secs(rounded).clamp(MIN_RETRY_AFTER_DELAY, MAX_RETRY_DELAY),
+                );
             }
         }
         if let Some(epoch) = parse_http_date(value) {
@@ -195,7 +202,8 @@ pub fn parse_retry_after(headers: &HeaderMap) -> Option<Duration> {
                 .unwrap_or_default()
                 .as_secs();
             return Some(
-                Duration::from_secs(epoch.saturating_sub(now)).min(MAX_RETRY_DELAY),
+                Duration::from_secs(epoch.saturating_sub(now))
+                    .clamp(MIN_RETRY_AFTER_DELAY, MAX_RETRY_DELAY),
             );
         }
     }
@@ -315,13 +323,27 @@ pub(crate) fn collect_header_secrets(
     }
 }
 
-fn is_retryable_transport_message(src_lower: &str) -> bool {
-    if src_lower.contains("tls")
+fn is_non_retryable_transport_message(src_lower: &str) -> bool {
+    src_lower.contains("tls")
         || src_lower.contains("certificate")
+        || src_lower.contains("corrupt message")
+        || src_lower.contains("handshake")
+        || src_lower.contains("invalid contenttype")
+        || src_lower.contains("unexpected message")
+        || src_lower.contains("inappropriate message")
+        || src_lower.contains("peer is incompatible")
+        || src_lower.contains("peer misbehaved")
+        || src_lower.contains("bad certificate")
+        || src_lower.contains("unrecognized name")
+        || src_lower.contains("protocol version")
         || src_lower.contains("blocked ")
+        || src_lower.contains("blocked:")
         || src_lower.contains("invalid url")
         || src_lower.contains("decode")
-    {
+}
+
+fn is_retryable_transport_message(src_lower: &str) -> bool {
+    if is_non_retryable_transport_message(src_lower) {
         return false;
     }
     src_lower.contains("connection reset")
@@ -345,20 +367,19 @@ fn is_retryable_transport_error(err: &reqwest::Error) -> bool {
     if err.is_builder() {
         return false;
     }
+    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    while let Some(cur) = source {
+        if is_non_retryable_transport_message(&cur.to_string().to_ascii_lowercase()) {
+            return false;
+        }
+        source = cur.source();
+    }
     if err.is_timeout() || err.is_connect() {
         return true;
     }
     let mut source: Option<&(dyn std::error::Error + 'static)> = Some(err);
     while let Some(cur) = source {
         let src_lower = cur.to_string().to_ascii_lowercase();
-        if src_lower.contains("tls")
-            || src_lower.contains("certificate")
-            || src_lower.contains("blocked ")
-            || src_lower.contains("invalid url")
-            || src_lower.contains("decode")
-        {
-            return false;
-        }
         if let Some(io_err) = cur.downcast_ref::<std::io::Error>() {
             if matches!(
                 io_err.kind(),
@@ -588,6 +609,87 @@ mod tests {
     }
 
     #[test]
+    fn parse_retry_after_enforces_minimum_delay_floor() {
+        let mut headers = HeaderMap::new();
+        headers.insert("retry-after", "0".parse().unwrap());
+        assert_eq!(
+            parse_retry_after(&headers),
+            Some(Duration::from_millis(250))
+        );
+
+        headers.insert("retry-after-ms", "0".parse().unwrap());
+        assert_eq!(
+            parse_retry_after(&headers),
+            Some(Duration::from_millis(250))
+        );
+
+        headers.insert("retry-after-ms", "50".parse().unwrap());
+        assert_eq!(
+            parse_retry_after(&headers),
+            Some(Duration::from_millis(250))
+        );
+
+        headers.insert("retry-after", "0.0".parse().unwrap());
+        assert_eq!(
+            parse_retry_after(&headers),
+            Some(Duration::from_millis(250))
+        );
+
+        headers.insert(
+            "retry-after",
+            "Wed, 21 Oct 2015 07:28:00 GMT".parse().unwrap(),
+        );
+        assert_eq!(
+            parse_retry_after(&headers),
+            Some(Duration::from_millis(250))
+        );
+    }
+
+    #[tokio::test]
+    async fn is_retryable_transport_error_rejects_ssrf_blocked_and_tls_even_when_is_connect() {
+        let client = crate::http_safety::hardened_http_client_builder(
+            crate::http_safety::DnsPolicy::PublicOnly,
+        )
+        .build()
+        .unwrap();
+        for url in [
+            "http://localhost:9/",
+            "http://metadata.google.internal/",
+        ] {
+            let err = client.get(url).send().await.unwrap_err();
+            assert!(
+                !is_retryable_transport_error(&err),
+                "SSRF-blocked request to {url} must not be retryable: {err:#?}"
+            );
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = socket.read(&mut buf).await;
+                let _ = socket.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n").await;
+            }
+        });
+        let tls_client = crate::http_safety::hardened_http_client_builder(
+            crate::http_safety::DnsPolicy::AllowPrivate,
+        )
+        .build()
+        .unwrap();
+        let err = tls_client
+            .get(format!("https://127.0.0.1:{}/", addr.port()))
+            .send()
+            .await
+            .unwrap_err();
+        assert!(
+            !is_retryable_transport_error(&err),
+            "TLS handshake/protocol error must not be retryable: {err:#?}"
+        );
+        let _ = server.await;
+    }
+
+    #[test]
     fn parse_retry_after_accepts_http_date_and_rejects_malformed() {
         let mut headers = HeaderMap::new();
         headers.insert(
@@ -595,7 +697,10 @@ mod tests {
             "Wed, 21 Oct 2015 07:28:00 GMT".parse().unwrap(),
         );
         // A past HTTP-date means retry immediately, not sleep for the clamp.
-        assert_eq!(parse_retry_after(&headers), Some(Duration::from_secs(0)));
+        assert_eq!(
+            parse_retry_after(&headers),
+            Some(Duration::from_millis(250))
+        );
 
         headers.insert(
             "retry-after",
@@ -648,7 +753,10 @@ mod tests {
             "retry-after",
             "Wed, 21 Oct 2015 07:28:00 GMT".parse().unwrap(),
         );
-        assert_eq!(parse_retry_after(&headers), Some(Duration::from_secs(0)));
+        assert_eq!(
+            parse_retry_after(&headers),
+            Some(Duration::from_millis(250))
+        );
 
         let now_secs = SystemTime::now()
             .duration_since(UNIX_EPOCH)
