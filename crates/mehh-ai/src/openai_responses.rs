@@ -911,7 +911,7 @@ impl OpenAiResponsesStreamState {
                                 output_index,
                                 OutputSlot::ToolCall {
                                     content_index,
-                                    stream: Box::new(ToolCallArgumentsStream::new_deferred()),
+                                    stream: Box::new(ToolCallArgumentsStream::new()),
                                 },
                             );
                             events.push(AssistantMessageEvent::ToolCallStart {
@@ -1010,13 +1010,7 @@ impl OpenAiResponsesStreamState {
                     }) = self.slots.get_mut(&output_index)
                     {
                         let ci = *content_index;
-                        if let Some(args) = stream.append_if_changed(delta) {
-                            if let Some(AssistantContentBlock::ToolCall(tc)) =
-                                self.output.content.get_mut(ci)
-                            {
-                                tc.arguments = args.clone();
-                            }
-                        }
+                        stream.push(delta);
                         events.push(AssistantMessageEvent::ToolCallDelta {
                             content_index: ci,
                             delta: delta.to_string(),
@@ -1051,13 +1045,7 @@ impl OpenAiResponsesStreamState {
                         } else {
                             None
                         };
-                        if let Some(args) = stream.replace_if_changed(args_str) {
-                            if let Some(AssistantContentBlock::ToolCall(tc)) =
-                                self.output.content.get_mut(*content_index)
-                            {
-                                tc.arguments = args.clone();
-                            }
-                        }
+                        stream.replace(args_str);
                         if let Some(d) = delta {
                             events.push(AssistantMessageEvent::ToolCallDelta {
                                 content_index: *content_index,

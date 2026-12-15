@@ -297,192 +297,6 @@ fn build_builtin_models() -> Vec<Model> {
             ..Default::default()
         },
 
-        // 3. OpenAI Responses models (openai-responses)
-        Model {
-            id: "gpt-6.2-sol".to_string(),
-            name: "GPT-6.2 Sol (Responses)".to_string(),
-            api: "openai-responses".to_string(),
-            provider: "openai-responses".to_string(),
-            base_url: "https://api.openai.com/v1".to_string(),
-            reasoning: true,
-            input: vec!["text".to_string(), "image".to_string()],
-            cost: ModelCost {
-                input: 2.0,
-                output: 10.0,
-                cache_read: 0.20,
-                cache_write: 0.0,
-            },
-            context_window: 1_050_000,
-            max_tokens: 128_000,
-            headers: None,
-            compat: Some(ModelCompat {
-                supports_long_cache_retention: Some(true),
-                ..Default::default()
-            }),
-            ..Default::default()
-        },
-        Model {
-            id: "gpt-6.2-astra".to_string(),
-            name: "GPT-6.2 Astra (Responses)".to_string(),
-            api: "openai-responses".to_string(),
-            provider: "openai-responses".to_string(),
-            base_url: "https://api.openai.com/v1".to_string(),
-            reasoning: true,
-            input: vec!["text".to_string(), "image".to_string()],
-            cost: ModelCost {
-                input: 8.0,
-                output: 40.0,
-                cache_read: 0.80,
-                cache_write: 0.0,
-            },
-            context_window: 1_050_000,
-            max_tokens: 128_000,
-            headers: None,
-            compat: Some(ModelCompat {
-                supports_long_cache_retention: Some(true),
-                ..Default::default()
-            }),
-            ..Default::default()
-        },
-        Model {
-            id: "gpt-6.1-terra".to_string(),
-            name: "GPT-6.1 Terra (Responses)".to_string(),
-            api: "openai-responses".to_string(),
-            provider: "openai-responses".to_string(),
-            base_url: "https://api.openai.com/v1".to_string(),
-            reasoning: true,
-            input: vec!["text".to_string(), "image".to_string()],
-            cost: ModelCost {
-                input: 1.0,
-                output: 5.0,
-                cache_read: 0.10,
-                cache_write: 0.0,
-            },
-            context_window: 1_050_000,
-            max_tokens: 128_000,
-            headers: None,
-            compat: Some(ModelCompat {
-                supports_long_cache_retention: Some(true),
-                ..Default::default()
-            }),
-            ..Default::default()
-        },
-        Model {
-            id: "gpt-4.1".to_string(),
-            name: "GPT-4.1 (Responses)".to_string(),
-            api: "openai-responses".to_string(),
-            provider: "openai-responses".to_string(),
-            base_url: "https://api.openai.com/v1".to_string(),
-            reasoning: false,
-            input: vec!["text".to_string(), "image".to_string()],
-            cost: ModelCost {
-                input: 2.0,
-                output: 8.0,
-                cache_read: 0.5,
-                cache_write: 0.0,
-            },
-            context_window: 1_047_576,
-            max_tokens: 32_768,
-            headers: None,
-            compat: Some(ModelCompat {
-                supports_long_cache_retention: Some(true),
-                ..Default::default()
-            }),
-            ..Default::default()
-        },
-        Model {
-            id: "gpt-4.1-mini".to_string(),
-            name: "GPT-4.1 Mini (Responses)".to_string(),
-            api: "openai-responses".to_string(),
-            provider: "openai-responses".to_string(),
-            base_url: "https://api.openai.com/v1".to_string(),
-            reasoning: false,
-            input: vec!["text".to_string(), "image".to_string()],
-            cost: ModelCost {
-                input: 0.4,
-                output: 1.6,
-                cache_read: 0.1,
-                cache_write: 0.0,
-            },
-            context_window: 1_047_576,
-            max_tokens: 32_768,
-            headers: None,
-            compat: Some(ModelCompat {
-                supports_long_cache_retention: Some(true),
-                ..Default::default()
-            }),
-            ..Default::default()
-        },
-        Model {
-            id: "gpt-6-astra".to_string(),
-            name: "GPT-6 Astra (Responses)".to_string(),
-            api: "openai-responses".to_string(),
-            provider: "openai-responses".to_string(),
-            base_url: "https://api.openai.com/v1".to_string(),
-            reasoning: true,
-            input: vec!["text".to_string(), "image".to_string()],
-            cost: ModelCost {
-                input: 10.0,
-                output: 50.0,
-                cache_read: 1.0,
-                cache_write: 0.0,
-            },
-            context_window: 1_050_000,
-            max_tokens: 128_000,
-            headers: None,
-            compat: Some(ModelCompat {
-                supports_long_cache_retention: Some(true),
-                ..Default::default()
-            }),
-            ..Default::default()
-        },
-        Model {
-            id: "gpt-6-sol".to_string(),
-            name: "GPT-6 Sol (Responses)".to_string(),
-            api: "openai-responses".to_string(),
-            provider: "openai-responses".to_string(),
-            base_url: "https://api.openai.com/v1".to_string(),
-            reasoning: true,
-            input: vec!["text".to_string(), "image".to_string()],
-            cost: ModelCost {
-                input: 2.0,
-                output: 10.0,
-                cache_read: 0.2,
-                cache_write: 0.0,
-            },
-            context_window: 1_050_000,
-            max_tokens: 128_000,
-            headers: None,
-            compat: Some(ModelCompat {
-                supports_long_cache_retention: Some(true),
-                ..Default::default()
-            }),
-            ..Default::default()
-        },
-        Model {
-            id: "gpt-6-luna".to_string(),
-            name: "GPT-6 Luna (Responses)".to_string(),
-            api: "openai-responses".to_string(),
-            provider: "openai-responses".to_string(),
-            base_url: "https://api.openai.com/v1".to_string(),
-            reasoning: true,
-            input: vec!["text".to_string(), "image".to_string()],
-            cost: ModelCost {
-                input: 0.10,
-                output: 0.50,
-                cache_read: 0.01,
-                cache_write: 0.0,
-            },
-            context_window: 1_050_000,
-            max_tokens: 128_000,
-            headers: None,
-            compat: Some(ModelCompat {
-                supports_long_cache_retention: Some(true),
-                ..Default::default()
-            }),
-            ..Default::default()
-        },
-
         // 9. OpenRouter models (openai-completions)
         Model {
             id: "anthropic/claude-sonnet-5.5".to_string(),
@@ -944,6 +758,18 @@ fn build_builtin_models() -> Vec<Model> {
     ]
 }
 
+/// Maps provider aliases to their canonical built-in catalog provider.
+/// `"openai-responses"` (case-insensitive) is an alias for `"openai"`;
+/// all other providers are preserved.
+pub fn canonical_catalog_provider(provider: &str) -> &str {
+    let trimmed = provider.trim();
+    if trimmed.eq_ignore_ascii_case("openai-responses") {
+        "openai"
+    } else {
+        trimmed
+    }
+}
+
 /// Returns the primary environment variable name storing the API key for a provider.
 pub fn env_api_key_name(provider: &str) -> &'static str {
     match provider.trim().to_ascii_lowercase().as_str() {
@@ -979,33 +805,39 @@ pub fn default_base_url(provider: &str) -> Option<&'static str> {
 /// Resolves a model given either (provider, Some(model_id)) or a single identifier string
 /// (e.g., "anthropic/claude-sonnet-5-5", "gpt-6.2-sol", or "openai").
 pub fn resolve_model(provider_or_id: &str, model_id: Option<&str>) -> Option<Model> {
-    fn normalize_provider(raw: &str) -> &str {
-        raw.trim()
+    fn restore_requested_provider(mut model: Model, raw_provider: &str) -> Model {
+        if raw_provider.trim().eq_ignore_ascii_case("openai-responses") {
+            model.provider = "openai-responses".to_string();
+        }
+        model
     }
     let models = builtin_models_slice();
 
     if let Some(id) = model_id {
-        let prov = normalize_provider(provider_or_id);
+        let raw_prov = provider_or_id.trim();
+        let prov = canonical_catalog_provider(raw_prov);
         let id_trimmed = id.trim();
         return models
             .iter()
             .find(|m| {
                 m.provider.eq_ignore_ascii_case(prov) && m.id.eq_ignore_ascii_case(id_trimmed)
             })
-            .cloned();
+            .cloned()
+            .map(|model| restore_requested_provider(model, raw_prov));
     }
 
     let trimmed = provider_or_id.trim();
 
     // 1. Check slash notation: "provider/model_id"
     if let Some((prov, id)) = trimmed.split_once('/') {
-        let norm_prov = normalize_provider(prov);
+        let raw_prov = prov.trim();
+        let norm_prov = canonical_catalog_provider(raw_prov);
         let id_trimmed = id.trim();
         if let Some(found) = models
             .iter()
             .find(|m| m.provider.eq_ignore_ascii_case(norm_prov) && m.id.eq_ignore_ascii_case(id_trimmed))
         {
-            return Some(found.clone());
+            return Some(restore_requested_provider(found.clone(), raw_prov));
         }
     }
 
@@ -1027,11 +859,13 @@ pub fn resolve_model(provider_or_id: &str, model_id: Option<&str>) -> Option<Mod
     }
 
     // 3. Check provider default fallback
-    let norm_prov = normalize_provider(trimmed);
+    let raw_prov = trimmed;
+    let norm_prov = canonical_catalog_provider(raw_prov);
     models
         .iter()
         .find(|m| m.provider.eq_ignore_ascii_case(norm_prov))
         .cloned()
+        .map(|model| restore_requested_provider(model, raw_prov))
 }
 
 #[cfg(test)]
@@ -1180,5 +1014,33 @@ mod tests {
         assert_eq!(resolve_model("groq", None).unwrap().id, "openai/gpt-oss-120b");
         assert_eq!(resolve_model("deepseek", None).unwrap().id, "deepseek-flash");
         assert_eq!(resolve_model("xai", None).unwrap().id, "grok-4.7");
+    }
+
+    #[test]
+    fn catalog_has_no_duplicate_openai_responses_entries_and_aliases_resolve_model() {
+        assert!(
+            builtin_models_slice()
+                .iter()
+                .all(|m| m.provider != "openai-responses"),
+            "builtin catalog must not duplicate OpenAI models under provider openai-responses"
+        );
+        assert_eq!(canonical_catalog_provider("openai-responses"), "openai");
+        assert_eq!(canonical_catalog_provider("OpenAI-Responses"), "openai");
+        assert_eq!(canonical_catalog_provider("anthropic"), "anthropic");
+
+        let by_pair =
+            resolve_model("openai-responses", Some("gpt-6.2-sol")).expect("pair resolution");
+        assert_eq!(by_pair.api, "openai-responses");
+        assert_eq!(by_pair.provider, "openai-responses");
+
+        let by_slash =
+            resolve_model("openai-responses/gpt-6.2-sol", None).expect("slash resolution");
+        assert_eq!(by_slash.api, "openai-responses");
+        assert_eq!(by_slash.provider, "openai-responses");
+
+        let by_provider = resolve_model("openai-responses", None).expect("provider resolution");
+        assert_eq!(by_provider.id, "gpt-6.2-sol");
+        assert_eq!(by_provider.api, "openai-responses");
+        assert_eq!(by_provider.provider, "openai-responses");
     }
 }

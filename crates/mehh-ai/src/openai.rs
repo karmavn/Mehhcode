@@ -1604,17 +1604,10 @@ impl OpenAiStreamState {
                                     }
                                     _ => (String::new(), false),
                                 };
-                            let updated_args = if is_object_args {
-                                active.stream.replace_if_changed(&delta)
+                            if is_object_args {
+                                active.stream.replace(&delta);
                             } else {
-                                active.stream.append_if_changed(&delta)
-                            };
-                            if let Some(args) = updated_args {
-                                if let Some(AssistantContentBlock::ToolCall(tc)) =
-                                    self.output.content.get_mut(active.content_index)
-                                {
-                                    tc.arguments = args.clone();
-                                }
+                                active.stream.push(&delta);
                             }
                             (active.content_index, delta)
                         } else {
@@ -1642,9 +1635,9 @@ impl OpenAiStreamState {
                                 _ => String::new(),
                             };
 
-                            let mut stream = ToolCallArgumentsStream::new_deferred();
+                            let mut stream = ToolCallArgumentsStream::new();
                             if !delta.is_empty() {
-                                let _ = stream.append_if_changed(&delta);
+                                stream.push(&delta);
                             }
 
                             self.output

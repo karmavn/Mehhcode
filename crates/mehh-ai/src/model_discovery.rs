@@ -6,7 +6,7 @@ use std::time::Duration;
 use serde::Deserialize;
 
 use crate::anthropic::is_oauth_token;
-use crate::catalog::builtin_models_slice;
+use crate::catalog::{builtin_models_slice, canonical_catalog_provider};
 use crate::http_safety::{check_url_host_policy, normalize_and_validate_http_url, DnsPolicy};
 use crate::oauth::redact_error_body;
 use crate::types::{Model, ModelCompat, ModelCost, ThinkingLevel};
@@ -121,7 +121,7 @@ pub const KNOWN_PROVIDERS: &[ProviderSpec] = &[
 
 /// Looks up a built-in provider specification by case-insensitive ID.
 pub fn find_provider_spec(provider: &str) -> Option<&'static ProviderSpec> {
-    let trimmed = provider.trim();
+    let trimmed = canonical_catalog_provider(provider);
     KNOWN_PROVIDERS
         .iter()
         .find(|spec| spec.id.eq_ignore_ascii_case(trimmed))
@@ -776,6 +776,7 @@ fn enrich_discovered_model_indexed(
     let canonical_api = find_provider_spec(&provider_norm)
         .map(|spec| spec.api)
         .unwrap_or("openai-completions");
+    let catalog_provider = canonical_catalog_provider(&provider_norm).to_string();
 
     let catalog_match = if let Some(index_map) = catalog_index {
         let raw_lower = raw_model.id.to_ascii_lowercase();
@@ -795,7 +796,7 @@ fn enrich_discovered_model_indexed(
         builtin_catalog
             .iter()
             .find(|m| {
-                m.provider.eq_ignore_ascii_case(&provider_norm)
+                m.provider.eq_ignore_ascii_case(&catalog_provider)
                     && m.id.eq_ignore_ascii_case(&raw_model.id)
             })
             .or_else(|| {
@@ -804,7 +805,7 @@ fn enrich_discovered_model_indexed(
                     return None;
                 }
                 builtin_catalog.iter().find(|m| {
-                    m.provider.eq_ignore_ascii_case(&provider_norm)
+                    m.provider.eq_ignore_ascii_case(&catalog_provider)
                         && m.id.eq_ignore_ascii_case(stripped)
                 })
             })
@@ -1306,7 +1307,7 @@ fn append_discovery_path_and_query(
             .collect();
         let mut updated = false;
         for &(k, v) in query_pairs {
-            if matches!(k, "after_id" | "pageToken") {
+            if k == "after_id" {
                 existing.retain(|(ek, _)| !ek.eq_ignore_ascii_case(k));
                 existing.push((k.to_string(), v.to_string()));
                 updated = true;
@@ -1569,9 +1570,10 @@ pub async fn fetch_provider_models_with_headers(
     let mut enriched = Vec::with_capacity(raw_models.len());
 
     // Preserve catalog order for known featured models, followed by remaining discovered models.
+    let catalog_provider = canonical_catalog_provider(&provider_norm);
     let mut catalog_index: HashMap<String, usize> = HashMap::new();
     for (idx, m) in catalog.iter().enumerate() {
-        if m.provider.eq_ignore_ascii_case(&provider_norm) {
+        if m.provider.eq_ignore_ascii_case(catalog_provider) {
             catalog_index.entry(m.id.to_ascii_lowercase()).or_insert(idx);
         }
     }
@@ -1881,6 +1883,87 @@ mod tests {
         assert_eq!(p_gpt41.levels, vec![ThinkingLevel::Off]);
 
         assert!(find_provider_spec("OpenRouter").is_some());
+    }
+
+    #[test]
+    fn openai_responses_provider_uses_canonical_catalog_metadata_and_spec() {
+        let catalog = builtin_models_slice();
+
+        let known = enrich_discovered_model(
+            "openai-responses",
+            Model {
+                id: "gpt-6.2-sol".to_string(),
+                ..Default::default()
+            },
+            catalog,
+        );
+        assert_eq!(known.provider, "openai-responses");
+        assert_eq!(known.api, "openai-responses");
+        assert_eq!(known.context_window, 1_050_000);
+        assert_eq!(known.max_tokens, 128_000);
+        assert_eq!(known.cost.input, 2.0);
+        assert_eq!(known.cost.output, 10.0);
+        assert!(known.reasoning);
+
+        let spec = find_provider_spec("openai-responses")
+            .expect("openai-responses must resolve via canonical OpenAI spec");
+        assert_eq!(spec.api, "openai-responses");
+        assert_eq!(spec.default_base_url, "https://api.openai.com/v1");
+
+        let unknown = enrich_discovered_model(
+            "openai-responses",
+            Model {
+                id: "gpt-9-future-unknown".to_string(),
+                ..Default::default()
+            },
+            catalog,
+        );
+        assert_eq!(unknown.provider, "openai-responses");
+        assert_eq!(unknown.api, "openai-responses");
+        assert_eq!(unknown.base_url, "https://api.openai.com/v1");
+    }
+
+    #[tokio::test]
+    async fn fetch_openai_responses_models_uses_canonical_catalog_index() {
+        let body = serde_json::json!({
+            "data": [
+                { "id": "gpt-9-future-unknown" },
+                { "id": "gpt-6.2-sol" }
+            ]
+        })
+        .to_string();
+        let (base_url, _rx) = spawn_mock_http_server("200 OK", &body).await;
+        let client = reqwest::Client::new();
+        let models = fetch_provider_models(
+            &client,
+            "openai-responses",
+            &base_url,
+            Some("sk-openai"),
+            None,
+        )
+        .await
+        .expect("openai-responses fetch should succeed");
+
+        let known = models
+            .iter()
+            .find(|m| m.id == "gpt-6.2-sol")
+            .expect("catalog model present");
+        assert_eq!(known.provider, "openai-responses");
+        assert_eq!(known.api, "openai-responses");
+        assert_eq!(known.context_window, 1_050_000);
+        assert_eq!(known.max_tokens, 128_000);
+        assert_eq!(known.cost.input, 2.0);
+        assert_eq!(known.cost.output, 10.0);
+
+        let unknown = models
+            .iter()
+            .find(|m| m.id == "gpt-9-future-unknown")
+            .expect("unknown model present");
+        assert_eq!(unknown.provider, "openai-responses");
+        assert_eq!(unknown.api, "openai-responses");
+        assert_eq!(unknown.base_url, base_url);
+
+        assert_eq!(models[0].id, "gpt-6.2-sol");
     }
 
     #[tokio::test]

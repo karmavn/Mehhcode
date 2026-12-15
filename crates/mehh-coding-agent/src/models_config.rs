@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::{bail, Context, Result};
-use mehh_ai::catalog::{builtin_models, default_base_url};
+use mehh_ai::catalog::{builtin_models, canonical_catalog_provider, default_base_url};
 use mehh_ai::types::{Model, ModelCompat, ModelCost, ThinkingLevelMap};
 use serde::{Deserialize, Serialize};
 
@@ -1277,15 +1277,29 @@ impl ModelRegistry {
     }
 
     /// Resolves an exact `(provider, model_id)` pair without inventing an empty `base_url`.
+    ///
+    /// Checks the exact requested provider first (so custom `models.json` entries win),
+    /// then falls back through [`canonical_catalog_provider`], preserving
+    /// `provider = "openai-responses"` when that alias was explicitly requested.
     pub fn resolve_exact(&self, provider: &str, model_id: &str) -> Option<Model> {
         let p = provider.trim();
         let id_lower = model_id.trim().to_ascii_lowercase();
         let p_lower = p.to_ascii_lowercase();
         let index = self.lookup_index();
-        index
-            .by_pair
-            .get(&(p_lower, id_lower))
-            .map(|&idx| self.models[idx].clone())
+        if let Some(&idx) = index.by_pair.get(&(p_lower.clone(), id_lower.clone())) {
+            return Some(self.models[idx].clone());
+        }
+        let canonical_lower = canonical_catalog_provider(p).to_ascii_lowercase();
+        if canonical_lower == p_lower {
+            return None;
+        }
+        index.by_pair.get(&(canonical_lower, id_lower)).map(|&idx| {
+            let mut model = self.models[idx].clone();
+            if p_lower == "openai-responses" {
+                model.provider = "openai-responses".to_string();
+            }
+            model
+        })
     }
 
     /// Resolves `(provider_or_id, Some(model_id))` or a single specifier (`provider/id`, `id`, or `provider`).
@@ -1318,10 +1332,20 @@ impl ModelRegistry {
         }
 
         let find_provider_default = |target_lower: &str| {
-            index
-                .by_provider
-                .get(target_lower)
-                .map(|&idx| self.models[idx].clone())
+            if let Some(&idx) = index.by_provider.get(target_lower) {
+                return Some(self.models[idx].clone());
+            }
+            let canonical_lower = canonical_catalog_provider(target_lower).to_ascii_lowercase();
+            if canonical_lower == target_lower {
+                return None;
+            }
+            index.by_provider.get(&canonical_lower).map(|&idx| {
+                let mut model = self.models[idx].clone();
+                if target_lower == "openai-responses" {
+                    model.provider = "openai-responses".to_string();
+                }
+                model
+            })
         };
         find_provider_default(&needle_lower)
     }
@@ -2179,5 +2203,28 @@ mod tests {
             msg.contains("Duplicate provider entry"),
             "expected duplicate provider error, got: {msg}"
         );
+    }
+
+    #[test]
+    fn model_registry_resolves_openai_responses_via_canonical_alias() {
+        let registry = ModelRegistry::builtin_only();
+        for model in [
+            registry
+                .resolve("openai-responses", None)
+                .expect("provider default"),
+            registry
+                .resolve("openai-responses", Some("gpt-6.2-sol"))
+                .expect("provider/model pair"),
+            registry
+                .resolve("openai-responses/gpt-6.2-sol", None)
+                .expect("slash specifier"),
+        ] {
+            assert_eq!(model.provider, "openai-responses");
+            assert_eq!(model.api, "openai-responses");
+            assert_eq!(model.context_window, 1_050_000);
+            assert_eq!(model.max_tokens, 128_000);
+            assert_eq!(model.cost.input, 2.0);
+            assert_eq!(model.cost.output, 10.0);
+        }
     }
 }

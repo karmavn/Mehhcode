@@ -1584,7 +1584,7 @@ impl AnthropicStreamState {
                                 index,
                                 AnthropicOpenBlock::ToolCall {
                                     content_index,
-                                    stream: Box::new(ToolCallArgumentsStream::new_deferred()),
+                                    stream: Box::new(ToolCallArgumentsStream::new()),
                                 },
                             );
                             out.push(AssistantMessageEvent::ToolCallStart {
@@ -1677,13 +1677,7 @@ impl AnthropicStreamState {
                                     .and_then(|v| v.as_str())
                                     .unwrap_or("")
                                     .to_string();
-                                if let Some(args) = stream.append_if_changed(&partial_json) {
-                                    if let Some(AssistantContentBlock::ToolCall(tc)) =
-                                        self.output.content.get_mut(content_index)
-                                    {
-                                        tc.arguments = args.clone();
-                                    }
-                                }
+                                stream.push(&partial_json);
                                 out.push(AssistantMessageEvent::ToolCallDelta {
                                     content_index,
                                     delta: partial_json,
