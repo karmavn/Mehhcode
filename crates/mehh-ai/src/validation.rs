@@ -1,5 +1,38 @@
 use crate::types::{ToolCall, ToolDefinition};
 use serde_json::{Map, Value};
+use std::collections::HashMap;
+use std::sync::{LazyLock, Mutex};
+
+const MAX_CACHED_PATTERN_BYTES: usize = 2048;
+const MAX_PATTERN_CACHE_ENTRIES: usize = 256;
+const REGEX_SIZE_LIMIT: usize = 1 << 20;
+
+static PATTERN_REGEX_CACHE: LazyLock<Mutex<HashMap<String, Option<regex::Regex>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn compile_pattern_regex(pat: &str) -> Option<regex::Regex> {
+    regex::RegexBuilder::new(pat)
+        .size_limit(REGEX_SIZE_LIMIT)
+        .dfa_size_limit(REGEX_SIZE_LIMIT)
+        .build()
+        .ok()
+}
+
+fn get_or_compile_pattern_regex(pat: &str) -> Option<regex::Regex> {
+    if pat.len() > MAX_CACHED_PATTERN_BYTES {
+        return compile_pattern_regex(pat);
+    }
+    let mut cache = crate::lock_recover(&PATTERN_REGEX_CACHE);
+    if let Some(cached) = cache.get(pat) {
+        return cached.clone();
+    }
+    let compiled = compile_pattern_regex(pat);
+    if cache.len() >= MAX_PATTERN_CACHE_ENTRIES {
+        cache.clear();
+    }
+    cache.insert(pat.to_string(), compiled.clone());
+    compiled
+}
 
 fn resolve_local_ref<'a>(root_schema: &'a Value, schema: &'a Value) -> &'a Value {
     let mut cur = schema;
@@ -65,28 +98,31 @@ pub fn validate_tool_arguments(
         return Err(err.clone());
     }
 
-    let mut args = tool_call.arguments.clone();
-
-    let properties = tool
-        .parameters
-        .get("properties")
-        .and_then(|p| p.as_object());
-    let additional_props = tool
-        .parameters
-        .get("additionalProperties")
-        .filter(|v| v.is_object());
-
-    // 1. Coerce values where schema defines expected types
-    for (prop_name, val) in &mut args {
-        if let Some(prop_schema) = properties.and_then(|p| p.get(prop_name)) {
-            coerce_value(&tool.parameters, prop_schema, val);
-        } else if let Some(add_schema) = additional_props {
-            coerce_value(&tool.parameters, add_schema, val);
-        }
+    let root = resolve_local_ref(&tool.parameters, &tool.parameters);
+    let args = tool_call.arguments.clone();
+    if let Some(allowed) = root.as_bool() {
+        return if allowed {
+            Ok(args)
+        } else {
+            Err(format!(
+                "Tool \"{}\" arguments are disallowed by boolean schema false",
+                tool.name
+            ))
+        };
     }
 
+    // 0. Coerce root-level arguments before reading properties for validation.
+    let mut root_val = Value::Object(args);
+    coerce_value(&tool.parameters, root, &mut root_val);
+    let args = match root_val {
+        Value::Object(map) => map,
+        _ => Map::new(),
+    };
+
+    let properties = root.get("properties").and_then(|p| p.as_object());
+
     // 2. Check required properties
-    let required = tool.parameters.get("required").and_then(|r| r.as_array());
+    let required = root.get("required").and_then(|r| r.as_array());
     if let Some(required) = required {
         for req in required {
             if let Some(req_name) = req.as_str() {
@@ -128,12 +164,63 @@ pub fn validate_tool_arguments(
     check_additional_properties(
         None,
         &tool.parameters,
-        &tool.parameters,
+        root,
         properties,
         &args,
         &tool.name,
         0,
     )?;
+
+    // 4. Enforce root-level schema combinators without duplicating property checks.
+    let root_value = Value::Object(args.clone());
+    if let Some(variants) = root.get("allOf").and_then(|v| v.as_array()) {
+        for sub in variants {
+            validate_schema_depth("$", &tool.parameters, sub, &root_value, &tool.name, 0)?;
+        }
+    }
+    if let Some(variants) = root.get("anyOf").and_then(|v| v.as_array()) {
+        if !variants.is_empty() {
+            let mut matched = false;
+            for sub in variants {
+                match validate_schema_depth("$", &tool.parameters, sub, &root_value, &tool.name, 0) {
+                    Ok(()) => {
+                        matched = true;
+                        break;
+                    }
+                    Err(e) if e.contains("Schema validation depth exceeded maximum") => {
+                        return Err(e);
+                    }
+                    Err(_) => {}
+                }
+            }
+            if !matched {
+                return Err(format!(
+                    "Tool \"{}\" arguments did not match any anyOf variant",
+                    tool.name
+                ));
+            }
+        }
+    }
+    if let Some(variants) = root.get("oneOf").and_then(|v| v.as_array()) {
+        if !variants.is_empty() {
+            let mut match_count = 0usize;
+            for sub in variants {
+                match validate_schema_depth("$", &tool.parameters, sub, &root_value, &tool.name, 0) {
+                    Ok(()) => match_count += 1,
+                    Err(e) if e.contains("Schema validation depth exceeded maximum") => {
+                        return Err(e);
+                    }
+                    Err(_) => {}
+                }
+            }
+            if match_count != 1 {
+                return Err(format!(
+                    "Tool \"{}\" arguments matched {match_count} oneOf variants (expected 1)",
+                    tool.name
+                ));
+            }
+        }
+    }
 
     Ok(args)
 }
@@ -314,7 +401,7 @@ fn validate_schema_depth(
             }
         }
         if let Some(pat) = schema.get("pattern").and_then(|p| p.as_str()) {
-            if let Ok(re) = regex::Regex::new(pat) {
+            if let Some(re) = get_or_compile_pattern_regex(pat) {
                 if !re.is_match(s) {
                     return Err(format!(
                         "Property \"{path}\" in tool \"{tool_name}\" did not match pattern \"{pat}\""
@@ -1258,5 +1345,128 @@ mod tests {
             serde_json::json!({ "filter": { "a": "x", "limit": 1 }, "strict_all": null }),
         )
         .is_err());
+    }
+
+    #[test]
+    fn validate_tool_arguments_enforces_root_one_of_any_of_all_of_and_ref() {
+        let one_of = serde_json::json!({
+            "oneOf": [
+                {
+                    "type": "object",
+                    "properties": { "a": { "type": "integer" } },
+                    "required": ["a"]
+                },
+                {
+                    "type": "object",
+                    "properties": { "b": { "type": "integer" } },
+                    "required": ["b"]
+                }
+            ]
+        });
+        assert!(call_with("t", one_of.clone(), serde_json::json!({})).is_err());
+        assert!(call_with("t", one_of.clone(), serde_json::json!({ "a": 1, "b": 2 })).is_err());
+        let ok = call_with("t", one_of.clone(), serde_json::json!({ "a": 1 })).unwrap();
+        assert_eq!(ok.get("a"), Some(&serde_json::json!(1)));
+        let coerced = call_with("t", one_of, serde_json::json!({ "a": "42" })).unwrap();
+        assert_eq!(coerced.get("a"), Some(&serde_json::json!(42)));
+
+        let any_of = serde_json::json!({
+            "anyOf": [
+                {
+                    "type": "object",
+                    "properties": { "a": { "type": "integer" } },
+                    "required": ["a"]
+                },
+                {
+                    "type": "object",
+                    "properties": { "b": { "type": "string" } },
+                    "required": ["b"]
+                }
+            ]
+        });
+        assert!(call_with("t", any_of.clone(), serde_json::json!({ "a": 1 })).is_ok());
+        assert!(call_with("t", any_of.clone(), serde_json::json!({ "b": "ok" })).is_ok());
+        assert!(call_with("t", any_of, serde_json::json!({})).is_err());
+
+        let all_of = serde_json::json!({
+            "allOf": [
+                {
+                    "type": "object",
+                    "properties": { "a": { "type": "integer" } },
+                    "required": ["a"]
+                },
+                {
+                    "type": "object",
+                    "properties": { "b": { "type": "string" } },
+                    "required": ["b"]
+                }
+            ]
+        });
+        assert!(call_with("t", all_of.clone(), serde_json::json!({ "a": 1, "b": "ok" })).is_ok());
+        assert!(call_with("t", all_of.clone(), serde_json::json!({ "a": 1 })).is_err());
+        assert!(call_with("t", all_of, serde_json::json!({ "b": "ok" })).is_err());
+
+        let root_ref = serde_json::json!({
+            "$ref": "#/$defs/Root",
+            "$defs": {
+                "Root": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["x"],
+                    "properties": { "x": { "type": "integer" } }
+                }
+            }
+        });
+        let coerced = call_with("t", root_ref.clone(), serde_json::json!({ "x": "42" })).unwrap();
+        assert_eq!(coerced.get("x"), Some(&serde_json::json!(42)));
+        assert!(call_with("t", root_ref.clone(), serde_json::json!({})).is_err());
+        let extra = call_with(
+            "t",
+            root_ref,
+            serde_json::json!({ "x": 1, "extra": 2 }),
+        )
+        .unwrap_err();
+        assert!(
+            extra.contains("additionalProperties") || extra.contains("extra"),
+            "unexpected error: {extra}"
+        );
+    }
+
+    #[test]
+    fn validate_tool_arguments_handles_oversized_pattern_regex_safely() {
+        let oversized_pattern = "a{1000000}".to_string();
+        let long_pattern = "a".repeat(4096);
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": {
+                "oversized": { "type": "string", "pattern": oversized_pattern },
+                "long": { "type": "string", "pattern": long_pattern.clone() }
+            }
+        });
+        let result = call_with(
+            "t",
+            schema,
+            serde_json::json!({ "oversized": "a", "long": long_pattern }),
+        );
+        assert!(
+            result.is_ok(),
+            "oversized/long pattern must return cleanly: {result:?}"
+        );
+
+        let _ = get_or_compile_pattern_regex(&long_pattern);
+        {
+            let cache = crate::lock_recover(&PATTERN_REGEX_CACHE);
+            assert!(
+                !cache.contains_key(&long_pattern),
+                "patterns longer than 2048 bytes must not enter the cache"
+            );
+            assert!(cache.len() <= 256, "pattern cache must stay bounded");
+        }
+        for i in 0..300 {
+            let pattern = format!("cap_test_{i}");
+            let _ = get_or_compile_pattern_regex(&pattern);
+        }
+        let cache = crate::lock_recover(&PATTERN_REGEX_CACHE);
+        assert!(cache.len() <= 256, "pattern cache must stay bounded: {}", cache.len());
     }
 }

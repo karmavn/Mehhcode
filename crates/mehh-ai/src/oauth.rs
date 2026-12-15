@@ -739,7 +739,11 @@ pub async fn wait_for_loopback_callback(
                                 match k {
                                     "code" => code_opt = Some(decoded),
                                     "state" => state_opt = Some(decoded),
-                                    "error" => error_opt = Some(decoded),
+                                    "error" => {
+                                        if !decoded.trim().is_empty() {
+                                            error_opt = Some(decoded);
+                                        }
+                                    }
                                     "error_description" => error_desc = Some(decoded),
                                     _ => {}
                                 }
@@ -932,6 +936,7 @@ pub fn normalize_lock_path(path: &std::path::Path) -> std::path::PathBuf {
 }
 
 /// RAII file lock guard holding an open file OS lock and an in-process Tokio mutex guard.
+#[derive(Debug)]
 pub struct FileLockGuard {
     file: Option<std::fs::File>,
     _in_process: Option<tokio::sync::OwnedMutexGuard<()>>,
@@ -972,8 +977,46 @@ pub async fn acquire_file_lock(
     lock_path: &std::path::Path,
     in_process_mutex: std::sync::Arc<tokio::sync::Mutex<()>>,
 ) -> anyhow::Result<FileLockGuard> {
+    acquire_file_lock_with_timeout(lock_path, in_process_mutex, Duration::from_secs(30)).await
+}
+
+pub async fn acquire_file_lock_with_timeout(
+    lock_path: &std::path::Path,
+    in_process_mutex: std::sync::Arc<tokio::sync::Mutex<()>>,
+    timeout: Duration,
+) -> anyhow::Result<FileLockGuard> {
     use anyhow::Context;
-    let in_process_guard = in_process_mutex.lock_owned().await;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    struct CancelGuard {
+        flag: Arc<AtomicBool>,
+        armed: bool,
+    }
+
+    impl Drop for CancelGuard {
+        fn drop(&mut self) {
+            if self.armed {
+                self.flag.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+
+    let deadline = tokio::time::Instant::now() + timeout;
+    let in_process_guard = tokio::time::timeout_at(deadline, in_process_mutex.lock_owned())
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "Timed out waiting for in-process file lock on '{}'",
+                lock_path.display()
+            )
+        })?;
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let mut cancel_guard = CancelGuard {
+        flag: cancelled.clone(),
+        armed: true,
+    };
 
     let path_clone = lock_path.to_path_buf();
     let guard = tokio::task::spawn_blocking(move || -> anyhow::Result<FileLockGuard> {
@@ -995,8 +1038,27 @@ pub async fn acquire_file_lock(
         let file = opts
             .open(&path_clone)
             .with_context(|| format!("Failed to open lock file '{}'", path_clone.display()))?;
-        file.lock()
-            .with_context(|| format!("Failed to acquire OS file lock on '{}'", path_clone.display()))?;
+        let os_deadline = std::time::Instant::now() + remaining;
+        loop {
+            match file.try_lock() {
+                Ok(()) => break,
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    if cancelled.load(Ordering::Relaxed) || std::time::Instant::now() >= os_deadline
+                    {
+                        anyhow::bail!(
+                            "Timed out waiting for OS file lock on '{}'",
+                            path_clone.display()
+                        );
+                    }
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+                Err(std::fs::TryLockError::Error(e)) => {
+                    return Err(e).with_context(|| {
+                        format!("Failed to acquire OS file lock on '{}'", path_clone.display())
+                    });
+                }
+            }
+        }
         Ok(FileLockGuard {
             file: Some(file),
             _in_process: Some(in_process_guard),
@@ -1004,6 +1066,7 @@ pub async fn acquire_file_lock(
     })
     .await
     .map_err(|e| anyhow::anyhow!("File lock blocking task failed to join: {e}"))??;
+    cancel_guard.armed = false;
 
     Ok(guard)
 }
@@ -1475,6 +1538,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn wait_for_loopback_callback_ignores_empty_error_param() {
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let waiter = tokio::spawn(async move {
+            wait_for_loopback_callback(listener, "expected-state", Duration::from_secs(5)).await
+        });
+        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        client
+            .write_all(
+                b"GET /callback?code=ok123&state=expected-state&error= HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let code = waiter.await.unwrap().expect("empty error= must not fail callback");
+        assert_eq!(code, "ok123");
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let waiter = tokio::spawn(async move {
+            wait_for_loopback_callback(listener, "expected-state", Duration::from_secs(5)).await
+        });
+        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        client
+            .write_all(
+                b"GET /callback?state=expected-state&error=access_denied&error= HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let result = waiter.await.unwrap();
+        let err = result.expect_err("non-empty error must fail callback");
+        assert!(
+            err.to_string().contains("access_denied"),
+            "empty trailing error= must not erase earlier error: {err}"
+        );
+    }
+
+    #[tokio::test]
     async fn refresh_expiry_saturates_on_overflow() {
         let _env_lock = ENV_MUTEX.lock().await;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1574,6 +1676,69 @@ mod tests {
             assert!(locked, "OS lock still held after FileLockGuard was dropped");
         });
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn acquire_file_lock_times_out_when_os_lock_held() {
+        let dir = std::env::temp_dir().join(format!(
+            "mehh-ai-file-lock-os-held-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("cred.lock");
+        let mutex = get_path_lock_mutex(&path);
+        let holder = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        holder.lock().unwrap();
+
+        let err = acquire_file_lock_with_timeout(&path, mutex.clone(), Duration::from_millis(80))
+            .await
+            .expect_err("held OS lock must time out");
+        assert!(
+            err.to_string().contains("Timed out"),
+            "unexpected timeout error: {err}"
+        );
+        assert!(
+            mutex.try_lock().is_ok(),
+            "in-process mutex must be released after OS lock timeout"
+        );
+
+        let _ = holder.unlock();
+        drop(holder);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn acquire_file_lock_times_out_when_in_process_mutex_held() {
+        let dir = std::env::temp_dir().join(format!(
+            "mehh-ai-file-lock-mutex-held-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("cred.lock");
+        let mutex = get_path_lock_mutex(&path);
+        let _held = mutex.lock().await;
+
+        let started = std::time::Instant::now();
+        let err = acquire_file_lock_with_timeout(&path, mutex.clone(), Duration::from_millis(80))
+            .await
+            .expect_err("held in-process mutex must time out");
+        let elapsed = started.elapsed();
+        assert!(
+            err.to_string().contains("Timed out"),
+            "unexpected timeout error: {err}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "timeout should return promptly, took {elapsed:?}"
+        );
+
+        drop(_held);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
