@@ -612,7 +612,7 @@ impl AgentTool for EditTool {
     }
 
     fn description(&self) -> &str {
-        "Edit a file by replacing unique text (3-tier match: exact, trailing-whitespace, or uniform-indent multi-line fallback) or using `ReadTool` hash anchors (`startAnchor`/`endAnchor`). Never echo `N#xx|` prefixes into oldText or newText."
+        "Edit a file by replacing unique text (3-tier match: exact, trailing-whitespace, or uniform-indent multi-line fallback) or using `ReadTool` hash anchors (`startAnchor`/`endAnchor`). Read the target range first, keep `oldText` minimal yet unique (or anchor-bounded), batch multiple edits to the same file into one `edits` call, and never echo `N#xx|` prefixes into oldText or newText."
     }
 
     fn parameters(&self) -> serde_json::Value {

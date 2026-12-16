@@ -99,7 +99,7 @@ impl AgentTool for FindTool {
     }
 
     fn description(&self) -> &str {
-        "Find files by glob pattern or name (respects .gitignore)."
+        "Find files by glob pattern or name (respects .gitignore). Narrow 'path' or use a more specific 'pattern' on large repositories."
     }
 
     fn parameters(&self) -> serde_json::Value {
@@ -340,15 +340,18 @@ impl AgentTool for FindTool {
             }
             if byte_cap_reached {
                 output.push_str(&format!(
-                    "\n\n[Output truncated at {} byte limit]",
+                    "\n\n[Output truncated at {} byte limit] Narrow with 'path' or a more specific 'pattern'.",
                     FIND_MAX_OUTPUT_BYTES
                 ));
             } else if limit_reached {
-                output.push_str(&format!("\n\n[Reached limit of {} results]", limit));
+                output.push_str(&format!(
+                    "\n\n[Reached limit of {} results] Narrow with 'path' or a more specific 'pattern'.",
+                    limit
+                ));
             }
             if result_cap_reached {
                 output.push_str(&format!(
-                    "\n\n[Stopped after {FIND_MAX_RESULTS} results]"
+                    "\n\n[Stopped after {FIND_MAX_RESULTS} results] Narrow with 'path' or a more specific 'pattern'."
                 ));
             }
 
@@ -558,6 +561,10 @@ mod tests {
             _ => panic!("expected text"),
         };
         assert!(txt.contains("[Reached limit of 3 results]"), "got: {txt}");
+        assert!(
+            txt.contains("] Narrow"),
+            "expected narrowing hint after closing bracket: {txt}"
+        );
         let lines: Vec<&str> = txt.lines().take(3).collect();
         assert_eq!(lines.len(), 3);
 

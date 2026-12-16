@@ -199,17 +199,36 @@ pub(crate) async fn format_fetch_content_with_intent_async(
     intent: Option<String>,
     allow_intent_extract: bool,
 ) -> Result<FormattedOutput, String> {
+    format_fetch_content_with_intent_and_url_async(
+        content,
+        extension,
+        intent,
+        allow_intent_extract,
+        None,
+    )
+    .await
+}
+
+pub(crate) async fn format_fetch_content_with_intent_and_url_async(
+    content: String,
+    extension: String,
+    intent: Option<String>,
+    allow_intent_extract: bool,
+    source_url: Option<&str>,
+) -> Result<FormattedOutput, String> {
     let intent_trimmed = intent
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
+    let source_url_owned = source_url.map(str::to_string);
 
     if allow_intent_extract {
         if let Some(intent_str) = intent_trimmed {
             if content.len() > INTENT_EXTRACT_MIN_CHARS
                 && content.chars().count() > INTENT_EXTRACT_MIN_CHARS
             {
+                let url_for_task = source_url_owned.clone();
                 return tokio::task::spawn_blocking(move || {
                     let terms = crate::web::native::rank::tokenize_query_terms(&intent_str);
                     if !terms.is_empty() {
@@ -221,7 +240,11 @@ pub(crate) async fn format_fetch_content_with_intent_async(
                             )
                             .filter(|p| p.matched_query)
                         {
-                            let spilled_path = write_spill_file(&content, &extension)?;
+                            let spilled_path = write_spill_file_with_url(
+                                &content,
+                                &extension,
+                                url_for_task.as_deref(),
+                            )?;
                             let path_display = spilled_path.to_string_lossy().replace('\\', "/");
                             let body = format!(
                                 "[Intent-filtered passages for \"{}\". Full content ({} bytes) saved to {}]\n\n{}",
@@ -237,7 +260,28 @@ pub(crate) async fn format_fetch_content_with_intent_async(
                             });
                         }
                     }
-                    format_fetch_content(&content, &extension)
+                    if content.len() <= FETCH_INLINE_MAX_CHARS {
+                        return Ok(FormattedOutput {
+                            text: content,
+                            truncated: false,
+                            spilled_path: None,
+                        });
+                    }
+                    let total_chars = content.chars().count();
+                    if total_chars <= FETCH_INLINE_MAX_CHARS {
+                        return Ok(FormattedOutput {
+                            text: content,
+                            truncated: false,
+                            spilled_path: None,
+                        });
+                    }
+                    let spilled_path =
+                        write_spill_file_with_url(&content, &extension, url_for_task.as_deref())?;
+                    Ok(format_truncated_fetch_output(
+                        &content,
+                        total_chars,
+                        spilled_path,
+                    ))
                 })
                 .await
                 .map_err(|e| format!("Failed joining web fetch intent extraction task: {e}"))?;
@@ -245,13 +289,21 @@ pub(crate) async fn format_fetch_content_with_intent_async(
         }
     }
 
-    format_fetch_content_async(content, extension).await
+    format_fetch_content_with_url_async(content, extension, source_url_owned).await
 }
 
 /// Async version of [`format_fetch_content`] that offloads disk spill I/O to a blocking worker thread.
 pub(crate) async fn format_fetch_content_async(
     content: String,
     extension: String,
+) -> Result<FormattedOutput, String> {
+    format_fetch_content_with_url_async(content, extension, None).await
+}
+
+pub(crate) async fn format_fetch_content_with_url_async(
+    content: String,
+    extension: String,
+    source_url: Option<String>,
 ) -> Result<FormattedOutput, String> {
     if content.len() <= FETCH_INLINE_MAX_CHARS {
         return Ok(FormattedOutput {
@@ -270,7 +322,8 @@ pub(crate) async fn format_fetch_content_async(
                 spilled_path: None,
             });
         }
-        let spilled_path = write_spill_file(&content, &extension)?;
+        let spilled_path =
+            write_spill_file_with_url(&content, &extension, source_url.as_deref())?;
         Ok(format_truncated_fetch_output(
             &content,
             total_chars,
@@ -359,7 +412,56 @@ fn prune_spill_dir(dir: &std::path::Path, preserve: Option<&std::path::Path>) {
     }
 }
 
+fn spill_slug_from_url(url: &str) -> Option<String> {
+    let parsed = reqwest::Url::parse(url).ok()?;
+    let mut parts: Vec<&str> = Vec::new();
+    if let Some(host) = parsed.host_str().filter(|h| !h.is_empty()) {
+        parts.push(host);
+    }
+    if let Some(segs) = parsed.path_segments() {
+        for seg in segs.filter(|s| !s.is_empty()) {
+            parts.push(seg);
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    let mut slug = String::with_capacity(48);
+    for part in parts {
+        if !slug.is_empty() && !slug.ends_with('-') && slug.len() < 48 {
+            slug.push('-');
+        }
+        for ch in part.chars() {
+            if slug.len() >= 48 {
+                break;
+            }
+            if ch.is_ascii_alphanumeric() {
+                slug.push(ch.to_ascii_lowercase());
+            } else if !slug.is_empty() && !slug.ends_with('-') {
+                slug.push('-');
+            }
+        }
+        if slug.len() >= 48 {
+            break;
+        }
+    }
+    let trimmed = slug.trim_matches('-').to_string();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
 fn write_spill_file(content: &str, extension: &str) -> Result<PathBuf, String> {
+    write_spill_file_with_url(content, extension, None)
+}
+
+fn write_spill_file_with_url(
+    content: &str,
+    extension: &str,
+    source_url: Option<&str>,
+) -> Result<PathBuf, String> {
     let clean_ext: String = extension
         .chars()
         .filter(|c| c.is_ascii_alphanumeric())
@@ -368,6 +470,10 @@ fn write_spill_file(content: &str, extension: &str) -> Result<PathBuf, String> {
         "txt"
     } else {
         clean_ext.as_str()
+    };
+    let filename = match source_url.and_then(spill_slug_from_url) {
+        Some(slug) => format!("{slug}-{}.{ext}", Uuid::new_v4()),
+        None => format!("{}.{ext}", Uuid::new_v4()),
     };
 
     #[cfg(unix)]
@@ -394,7 +500,7 @@ fn write_spill_file(content: &str, extension: &str) -> Result<PathBuf, String> {
             return Err("Refusing web fetch spill directory with group/world permissions".to_string());
         }
 
-        let path = dir.join(format!("{}.{ext}", Uuid::new_v4()));
+        let path = dir.join(&filename);
         let mut file = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -433,7 +539,7 @@ fn write_spill_file(content: &str, extension: &str) -> Result<PathBuf, String> {
 
         prune_spill_dir(&dir, None);
 
-        let path = dir.join(format!("{}.{ext}", Uuid::new_v4()));
+        let path = dir.join(&filename);
         let mut file = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -621,5 +727,50 @@ mod tests {
             out.text
         );
         assert_eq!(out.text, content);
+    }
+
+    #[tokio::test]
+    async fn format_fetch_content_uses_semantic_url_slug_and_strips_query_userinfo() {
+        let large_md = format!(
+            "# Guide\n\n{}",
+            "Rust async runtime details line.\n\n".repeat(900)
+        );
+        assert!(large_md.len() > FETCH_INLINE_MAX_CHARS);
+
+        let dirty_url = "https://user:secret_pass@docs.rs:8443/tokio/latest/tokio/time/fn.sleep.html?token=SECRET_TOK&foo=bar#frag_secret";
+
+        // Intent miss fallback (>20KB) should still spill using sanitized host+path slug only.
+        let out_miss = format_fetch_content_with_intent_and_url_async(
+            large_md.clone(),
+            "md".to_string(),
+            Some("unrelated kubernetes ingress".to_string()),
+            true,
+            Some(dirty_url),
+        )
+        .await
+        .unwrap();
+        let spilled_miss = out_miss.spilled_path.clone().expect("must spill large miss");
+        let name_miss = spilled_miss.file_name().unwrap().to_string_lossy().to_string();
+        let _ = std::fs::remove_file(&spilled_miss);
+        assert!(name_miss.contains("docs-rs"), "got: {name_miss}");
+        assert!(name_miss.contains("tokio"), "got: {name_miss}");
+        assert!(!name_miss.contains("secret_pass"), "leaked userinfo: {name_miss}");
+        assert!(!name_miss.contains("SECRET_TOK"), "leaked query: {name_miss}");
+        assert!(!name_miss.contains("frag_secret"), "leaked fragment: {name_miss}");
+
+        // Intent match (>20KB) should also spill using sanitized slug.
+        let out_hit = format_fetch_content_with_intent_and_url_async(
+            large_md,
+            "md".to_string(),
+            Some("async runtime".to_string()),
+            true,
+            Some(dirty_url),
+        )
+        .await
+        .unwrap();
+        let spilled_hit = out_hit.spilled_path.clone().expect("must spill large hit");
+        let name_hit = spilled_hit.file_name().unwrap().to_string_lossy().to_string();
+        let _ = std::fs::remove_file(&spilled_hit);
+        assert!(name_hit.contains("docs-rs"), "got: {name_hit}");
     }
 }

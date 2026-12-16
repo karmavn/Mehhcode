@@ -51,7 +51,7 @@ impl WebSearchTool {
     fn with_handle(runtime: WebRuntimeHandle) -> Self {
         let year = current_utc_year();
         let description = format!(
-            "Search the live web for real-time information (weather, news, latest releases), documentation, and external projects/repositories beyond your knowledge cutoff. Use this whenever a question requires live or external information rather than local workspace files. Returns concise markdown search results.\n\nThe current year is {year}. Include {year} when querying recent releases or current events."
+            "Search the live web for real-time information (weather, news, latest releases), documentation, and external projects/repositories beyond your knowledge cutoff. Use this whenever a question requires live or external information rather than local workspace files or MCP resources, and use web_fetch to read promising URLs in depth instead of repeating broad searches. Returns concise markdown search results.\n\nThe current year is {year}. Include {year} when querying recent releases or current events."
         );
         Self {
             runtime,

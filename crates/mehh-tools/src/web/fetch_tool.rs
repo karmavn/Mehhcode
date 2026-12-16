@@ -21,7 +21,7 @@ use super::html_markdown::{
     strip_markdown_to_text,
 };
 use super::mcp_rpc::read_bounded_body;
-use super::output::format_fetch_content_with_intent_async;
+use super::output::format_fetch_content_with_intent_and_url_async;
 use super::router::ProgressFn;
 use super::types::{ProviderError, WebProviderChoice};
 use super::{LazyWebRuntime, WebRuntime, WebRuntimeHandle};
@@ -345,11 +345,12 @@ impl AgentTool for WebFetchTool {
 
         let ext = format.spill_extension(&content_type).to_string();
         let raw_bytes = content.len();
-        let formatted = format_fetch_content_with_intent_async(
+        let formatted = format_fetch_content_with_intent_and_url_async(
             content,
             ext,
             intent,
             format != FetchFormat::Html,
+            Some(url.as_str()),
         )
         .await?;
         let sent_bytes = formatted.text.len();

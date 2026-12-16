@@ -77,6 +77,33 @@ fn save_mcp_output_file_in_dir(
     data: &[u8],
     ext: &str,
 ) -> anyhow::Result<PathBuf> {
+    save_mcp_output_file_in_dir_with_label(base_dir, data, ext, None)
+}
+
+fn sanitize_mcp_output_label(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(48));
+    let mut last_sep = false;
+    for ch in raw.chars() {
+        if out.len() >= 48 {
+            break;
+        }
+        if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-') {
+            out.push(ch);
+            last_sep = false;
+        } else if !last_sep && !out.is_empty() {
+            out.push('-');
+            last_sep = true;
+        }
+    }
+    out.trim_matches(['-', '_']).to_string()
+}
+
+fn save_mcp_output_file_in_dir_with_label(
+    base_dir: &Path,
+    data: &[u8],
+    ext: &str,
+    label: Option<&str>,
+) -> anyhow::Result<PathBuf> {
     if data.len() > MCP_DISK_WRITE_MAX_BYTES {
         anyhow::bail!(
             "MCP output size ({} bytes) exceeds {} byte disk write limit",
@@ -103,7 +130,11 @@ fn save_mcp_output_file_in_dir(
     }
 
     let clean_ext = sanitize_output_ext(ext);
-    let filename = format!("mcp-output-{}{clean_ext}", uuid::Uuid::new_v4());
+    let slug = label.map(sanitize_mcp_output_label).filter(|s| !s.is_empty());
+    let filename = match slug {
+        Some(s) => format!("mcp-output-{s}-{}{clean_ext}", uuid::Uuid::new_v4()),
+        None => format!("mcp-output-{}{clean_ext}", uuid::Uuid::new_v4()),
+    };
     let file_path = base_dir.join(filename);
 
     let mut opts = std::fs::OpenOptions::new();
@@ -183,9 +214,18 @@ pub const MCP_DISK_WRITE_MAX_BYTES: usize = 10 * 1024 * 1024; // 10MB cap for bi
 
 /// Async wrapper so filesystem work never blocks a Tokio worker thread.
 pub async fn save_mcp_output_file_async(data: Vec<u8>, ext: String) -> anyhow::Result<PathBuf> {
+    save_mcp_output_file_async_with_label(data, ext, None).await
+}
+
+/// Saves an MCP tool output payload with an optional semantic server/tool label prefix.
+pub async fn save_mcp_output_file_async_with_label(
+    data: Vec<u8>,
+    ext: String,
+    label: Option<String>,
+) -> anyhow::Result<PathBuf> {
     tokio::task::spawn_blocking(move || {
         let base_dir = mcp_output_base_dir();
-        save_mcp_output_file_in_dir(&base_dir, &data, &ext)
+        save_mcp_output_file_in_dir_with_label(&base_dir, &data, &ext, label.as_deref())
     })
     .await
     .context("MCP output save task panicked")?
@@ -811,7 +851,12 @@ impl AgentTool for McpAgentTool {
             .map_err(|e| e.to_string())?;
 
         let is_error = res.is_error;
-        let tool_res = convert_mcp_result_with_saver(res, None).await;
+        let label = format!("{}_{}", self.server_name, self.tool_name);
+        let saver: McpOutputSaver = Arc::new(move |data, ext| {
+            let label = label.clone();
+            Box::pin(save_mcp_output_file_async_with_label(data, ext, Some(label)))
+        });
+        let tool_res = convert_mcp_result_with_saver(res, Some(saver)).await;
 
         if is_error {
             let mut details: Vec<String> = Vec::new();
@@ -848,18 +893,35 @@ fn should_hide_mcp_app_uri(uri: &str) -> bool {
     uri.starts_with("ui://") || uri.contains("profile=mcp-app")
 }
 
+fn insert_non_empty_opt(
+    map: &mut serde_json::Map<String, serde_json::Value>,
+    src: &serde_json::Value,
+    key: &str,
+) {
+    if let Some(val) = src.get(key) {
+        let keep = match val {
+            serde_json::Value::Null => false,
+            serde_json::Value::String(s) => !s.is_empty(),
+            _ => true,
+        };
+        if keep {
+            map.insert(key.to_string(), val.clone());
+        }
+    }
+}
+
 fn project_mcp_resource_entry(srv: &str, r: &serde_json::Value) -> Option<serde_json::Value> {
     let uri = r.get("uri").and_then(|u| u.as_str()).unwrap_or("");
     if should_hide_mcp_app_uri(uri) {
         return None;
     }
-    Some(serde_json::json!({
-        "server": srv,
-        "uri": uri,
-        "name": r.get("name").cloned().unwrap_or(serde_json::Value::Null),
-        "description": r.get("description").cloned(),
-        "mimeType": r.get("mimeType").cloned(),
-    }))
+    let mut map = serde_json::Map::new();
+    map.insert("server".to_string(), serde_json::json!(srv));
+    map.insert("uri".to_string(), serde_json::json!(uri));
+    insert_non_empty_opt(&mut map, r, "name");
+    insert_non_empty_opt(&mut map, r, "description");
+    insert_non_empty_opt(&mut map, r, "mimeType");
+    Some(serde_json::Value::Object(map))
 }
 
 fn project_mcp_resource_template_entry(
@@ -870,13 +932,13 @@ fn project_mcp_resource_template_entry(
     if should_hide_mcp_app_uri(uri_template) {
         return None;
     }
-    Some(serde_json::json!({
-        "server": srv,
-        "uriTemplate": uri_template,
-        "name": t.get("name").cloned().unwrap_or(serde_json::Value::Null),
-        "description": t.get("description").cloned(),
-        "mimeType": t.get("mimeType").cloned(),
-    }))
+    let mut map = serde_json::Map::new();
+    map.insert("server".to_string(), serde_json::json!(srv));
+    map.insert("uriTemplate".to_string(), serde_json::json!(uri_template));
+    insert_non_empty_opt(&mut map, t, "name");
+    insert_non_empty_opt(&mut map, t, "description");
+    insert_non_empty_opt(&mut map, t, "mimeType");
+    Some(serde_json::Value::Object(map))
 }
 
 async fn execute_mcp_resource_list<F>(
@@ -931,12 +993,9 @@ where
         let mut out = serde_json::Map::new();
         out.insert("server".to_string(), serde_json::json!(srv));
         out.insert(array_key.to_string(), serde_json::Value::Array(entries));
-        out.insert(
-            "nextCursor".to_string(),
-            res.get("nextCursor")
-                .cloned()
-                .unwrap_or(serde_json::Value::Null),
-        );
+        if let Some(next) = res.get("nextCursor").filter(|v| !v.is_null()) {
+            out.insert("nextCursor".to_string(), next.clone());
+        }
         serde_json::Value::Object(out)
     } else {
         let reg = registry.read().await.clone();
@@ -990,15 +1049,19 @@ where
 
         let mut out = serde_json::Map::new();
         out.insert(array_key.to_string(), serde_json::Value::Array(all_entries));
-        out.insert("errors".to_string(), serde_json::Value::Array(errors));
-        out.insert(
-            "nextCursors".to_string(),
-            serde_json::Value::Object(next_cursors),
-        );
+        if !errors.is_empty() {
+            out.insert("errors".to_string(), serde_json::Value::Array(errors));
+        }
+        if !next_cursors.is_empty() {
+            out.insert(
+                "nextCursors".to_string(),
+                serde_json::Value::Object(next_cursors),
+            );
+        }
         serde_json::Value::Object(out)
     };
 
-    let formatted = serde_json::to_string_pretty(&result_json).unwrap_or_default();
+    let formatted = serde_json::to_string(&result_json).unwrap_or_default();
     let output = truncate_middle(&formatted, MCP_OUTPUT_MAX_BYTES).unwrap_or(formatted);
     Ok(AgentToolResult {
         content: vec![ToolResultContentBlock::Text(TextContent {
@@ -2451,5 +2514,72 @@ mod tests {
             "got content blocks: {:?}",
             converted.content
         );
+    }
+
+    #[tokio::test]
+    async fn semantic_mcp_spill_filenames_and_compact_resource_json() {
+        // 1. Semantic spill filename starts with mcp-output-, includes server+tool slug, and expires cleanly.
+        let dir = crate::TempTestDir::new("mcp_semantic_spill");
+        let path = save_mcp_output_file_in_dir_with_label(
+            dir.path(),
+            b"oversized payload",
+            ".txt",
+            Some("github_search_code"),
+        )
+        .unwrap();
+        let fname = path.file_name().unwrap().to_string_lossy().to_string();
+        assert!(
+            fname.starts_with("mcp-output-github_search_code-"),
+            "expected semantic mcp-output prefix, got: {fname}"
+        );
+        cleanup_old_mcp_outputs_with_cutoff(dir.path(), SystemTime::now() + Duration::from_secs(60));
+        assert!(!path.exists(), "expired semantic mcp-output-* file must be cleaned up");
+
+        // 2. Resource listing emits single-line compact JSON in model text (no pretty indentation).
+        use crate::jsonrpc::{JsonRpcMessage, JsonRpcResponse};
+        let (client_tr, server_tr) = crate::transport::InMemoryTransport::pair();
+        let srv = tokio::spawn(async move {
+            while let Some(Ok(msg)) = server_tr.recv().await {
+                let JsonRpcMessage::Request(req) = msg else { continue };
+                let resp = if req.method == "initialize" {
+                    JsonRpcResponse::success(
+                        req.id,
+                        serde_json::json!({
+                            "protocolVersion": "2025-06-18",
+                            "capabilities": {},
+                            "serverInfo": { "name": "test", "version": "1.0" }
+                        }),
+                    )
+                } else {
+                    JsonRpcResponse::success(
+                        req.id,
+                        serde_json::json!({
+                            "resources": [{
+                                "uri": "file:///docs/readme.md",
+                                "name": "Readme",
+                                "mimeType": "text/markdown",
+                                "description": null
+                            }]
+                        }),
+                    )
+                };
+                let _ = server_tr.send(JsonRpcMessage::Response(resp)).await;
+            }
+        });
+        let client = Arc::new(McpClient::connect(Arc::new(client_tr)).await.unwrap());
+        let reg: McpServerRegistry = Arc::new(RwLock::new(vec![("srv".to_string(), client.clone())]));
+        let list_res = ListMcpResourcesTool::new(reg);
+        let res = list_res
+            .execute("r_compact", serde_json::Map::new(), tokio_util::sync::CancellationToken::new(), None)
+            .await
+            .unwrap();
+        let txt = match &res.content[0] {
+            ToolResultContentBlock::Text(t) => &t.text,
+            _ => panic!("expected text"),
+        };
+        assert!(!txt.contains('\n'), "model-facing resource JSON must be compact: {txt}");
+        assert!(!txt.contains("\"description\":null"), "null fields must be omitted: {txt}");
+        client.close().await.unwrap();
+        srv.abort();
     }
 }

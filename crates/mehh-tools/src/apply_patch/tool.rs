@@ -26,7 +26,8 @@ const MAX_DIFF_BYTES: usize = 64 * 1024;
 
 const APPLY_PATCH_DESCRIPTION: &str = concat!(
     "Apply a multi-file patch atomically using the '*** Begin Patch' envelope grammar. ",
-    "Never use standard unified diff '--- a/' / '+++ b/' file headers.\n\n",
+    "Prefer apply_patch for coordinated multi-file edits after reading target lines, and ",
+    "never use standard unified diff '--- a/' / '+++ b/' file headers.\n\n",
     "Supported headers inside '*** Begin Patch' ... '*** End Patch':\n",
     "- *** Add File: <path>    (every content line prefixed with '+')\n",
     "- *** Delete File: <path>\n",

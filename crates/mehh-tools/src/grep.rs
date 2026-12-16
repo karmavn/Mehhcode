@@ -250,6 +250,26 @@ const GREP_MAX_LIMIT: u64 = 5_000;
 const GREP_MAX_CONTEXT: u64 = 50;
 const GREP_BATCH_SIZE: usize = 64;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GrepOutputMode {
+    Content,
+    FilesWithMatches,
+    Count,
+}
+
+impl GrepOutputMode {
+    fn from_param(raw: Option<&str>) -> Result<Self, String> {
+        match raw {
+            None | Some("content") => Ok(Self::Content),
+            Some("files_with_matches") => Ok(Self::FilesWithMatches),
+            Some("count") => Ok(Self::Count),
+            Some(other) => Err(format!(
+                "Invalid output_mode '{other}'; expected 'content', 'files_with_matches', or 'count'"
+            )),
+        }
+    }
+}
+
 #[async_trait]
 impl AgentTool for GrepTool {
     fn name(&self) -> &str {
@@ -257,7 +277,7 @@ impl AgentTool for GrepTool {
     }
 
     fn description(&self) -> &str {
-        "Search file contents for patterns (respects .gitignore)."
+        "Search file contents for patterns (respects .gitignore). Use output_mode: \"files_with_matches\" to locate candidate files, \"count\" for per-file match counts, or \"content\" (default) with narrow 'path'/'glob' filters to inspect lines."
     }
 
     fn parameters(&self) -> serde_json::Value {
@@ -276,6 +296,11 @@ impl AgentTool for GrepTool {
                     "type": "string",
                     "description": "Filter files by glob pattern, e.g. '*.rs' or 'src/**/*.rs'"
                 },
+                "output_mode": {
+                    "type": "string",
+                    "enum": ["content", "files_with_matches", "count"],
+                    "description": "Output mode: 'content' (matching lines, default), 'files_with_matches' (unique matching file paths), or 'count' (per-file match counts)"
+                },
                 "ignoreCase": {
                     "type": "boolean",
                     "description": "Case-insensitive search (default: false)"
@@ -290,7 +315,7 @@ impl AgentTool for GrepTool {
                 },
                 "limit": {
                     "type": "integer",
-                    "description": "Maximum number of matches to return (default: 100)"
+                    "description": "Maximum number of matches (or files for files_with_matches/count) to return (default: 100)"
                 }
             },
             "required": ["pattern"]
@@ -358,6 +383,22 @@ impl AgentTool for GrepTool {
             .and_then(|v| v.as_u64())
             .unwrap_or(100)
             .clamp(1, GREP_MAX_LIMIT) as usize;
+
+        let output_mode_raw = params
+            .get("output_mode")
+            .filter(|v| !v.is_null())
+            .or_else(|| params.get("outputMode").filter(|v| !v.is_null()))
+            .map(|v| {
+                v.as_str()
+                    .ok_or_else(|| "Parameter 'output_mode' must be a string".to_string())
+            })
+            .transpose()?;
+        let output_mode = GrepOutputMode::from_param(output_mode_raw)?;
+        let effective_context = if output_mode == GrepOutputMode::Content {
+            context
+        } else {
+            0
+        };
 
         let regex_pattern = if literal {
             regex::escape(pattern)
@@ -453,9 +494,39 @@ impl AgentTool for GrepTool {
                 let content = std::str::from_utf8(&bytes)
                     .map_err(|_| format!("File {} is not valid UTF-8 text", search_path_str))?;
                 let rel_display = context::display_relative_path(&target_path, &cwd);
-                let (lines, count, _) = search_in_file(&rel_display, content, &re, context, limit);
-                push_lines(lines, &mut output_lines, &mut total_bytes, &mut byte_cap_reached);
-                total_matches += count;
+                let file_match_limit = match output_mode {
+                    GrepOutputMode::Content => limit,
+                    GrepOutputMode::FilesWithMatches => 1,
+                    GrepOutputMode::Count => usize::MAX,
+                };
+                let (lines, count, _) =
+                    search_in_file(&rel_display, content, &re, effective_context, file_match_limit);
+                if count > 0 {
+                    match output_mode {
+                        GrepOutputMode::Content => {
+                            push_lines(lines, &mut output_lines, &mut total_bytes, &mut byte_cap_reached);
+                            total_matches += count;
+                        }
+                        GrepOutputMode::FilesWithMatches => {
+                            push_lines(
+                                vec![rel_display],
+                                &mut output_lines,
+                                &mut total_bytes,
+                                &mut byte_cap_reached,
+                            );
+                            total_matches += 1;
+                        }
+                        GrepOutputMode::Count => {
+                            push_lines(
+                                vec![format!("{rel_display}:{count}")],
+                                &mut output_lines,
+                                &mut total_bytes,
+                                &mut byte_cap_reached,
+                            );
+                            total_matches += 1;
+                        }
+                    }
+                }
             } else {
                 let mut walker = ignore::WalkBuilder::new(&target_path);
                 walker.hidden(false);
@@ -591,7 +662,7 @@ impl AgentTool for GrepTool {
                         }
                     }
                     let content = std::str::from_utf8(&bytes).ok()?;
-                    Some(search_in_file(display, content, &re, context, batch_limit))
+                    Some(search_in_file(display, content, &re, effective_context, batch_limit))
                 };
 
                 if num_workers <= 1 {
@@ -613,25 +684,56 @@ impl AgentTool for GrepTool {
                             if remaining == 0 {
                                 break;
                             }
+                            let batch_limit = match output_mode {
+                                GrepOutputMode::Content => remaining,
+                                GrepOutputMode::FilesWithMatches => 1,
+                                GrepOutputMode::Count => usize::MAX,
+                            };
                             let Some((mut lines, count, match_cut_ends)) =
-                                scan_one(file_path, display, remaining)
+                                scan_one(file_path, display, batch_limit)
                             else {
                                 continue;
                             };
-                            let keep = remaining.min(count);
-                            if keep > 0 {
-                                let cut = match_cut_ends
-                                    .get(keep - 1)
-                                    .copied()
-                                    .unwrap_or(lines.len());
-                                lines.truncate(cut);
-                                push_lines(
-                                    lines,
-                                    &mut output_lines,
-                                    &mut total_bytes,
-                                    &mut byte_cap_reached,
-                                );
-                                total_matches += keep;
+                            match output_mode {
+                                GrepOutputMode::Content => {
+                                    let keep = remaining.min(count);
+                                    if keep > 0 {
+                                        let cut = match_cut_ends
+                                            .get(keep - 1)
+                                            .copied()
+                                            .unwrap_or(lines.len());
+                                        lines.truncate(cut);
+                                        push_lines(
+                                            lines,
+                                            &mut output_lines,
+                                            &mut total_bytes,
+                                            &mut byte_cap_reached,
+                                        );
+                                        total_matches += keep;
+                                    }
+                                }
+                                GrepOutputMode::FilesWithMatches => {
+                                    if count > 0 {
+                                        push_lines(
+                                            vec![display.clone()],
+                                            &mut output_lines,
+                                            &mut total_bytes,
+                                            &mut byte_cap_reached,
+                                        );
+                                        total_matches += 1;
+                                    }
+                                }
+                                GrepOutputMode::Count => {
+                                    if count > 0 {
+                                        push_lines(
+                                            vec![format!("{display}:{count}")],
+                                            &mut output_lines,
+                                            &mut total_bytes,
+                                            &mut byte_cap_reached,
+                                        );
+                                        total_matches += 1;
+                                    }
+                                }
                             }
                         }
                         if byte_cap_reached || total_matches >= limit || cursor.walk_done {
@@ -778,7 +880,11 @@ impl AgentTool for GrepTool {
                                     break;
                                 }
                                 guard.wave_len = wl;
-                                guard.wave_limit = limit.saturating_sub(total_matches);
+                                guard.wave_limit = match output_mode {
+                                    GrepOutputMode::Content => limit.saturating_sub(total_matches),
+                                    GrepOutputMode::FilesWithMatches => 1,
+                                    GrepOutputMode::Count => usize::MAX,
+                                };
                                 guard.done_in_wave = 0;
                                 guard.wave_id += 1;
                                 coord.1.notify_all();
@@ -806,7 +912,9 @@ impl AgentTool for GrepTool {
                                 break;
                             }
 
-                            for slot in &per_file[..wl] {
+                            let wave_guard =
+                                shared_wave.read().unwrap_or_else(|e| e.into_inner());
+                            for (idx, slot) in per_file[..wl].iter().enumerate() {
                                 if byte_cap_reached {
                                     break;
                                 }
@@ -818,25 +926,52 @@ impl AgentTool for GrepTool {
                                 if remaining == 0 {
                                     break;
                                 }
-                                // `remaining` counts matches, not formatted lines: cut right
-                                // after the last kept match's context so dropped matches do
-                                // not leak leading context rows.
-                                let keep = remaining.min(count);
-                                if keep > 0 {
-                                    let cut = match_cut_ends
-                                        .get(keep - 1)
-                                        .copied()
-                                        .unwrap_or(lines.len());
-                                    lines.truncate(cut);
-                                    push_lines(
-                                        lines,
-                                        &mut output_lines,
-                                        &mut total_bytes,
-                                        &mut byte_cap_reached,
-                                    );
-                                    total_matches += keep;
+                                match output_mode {
+                                    GrepOutputMode::Content => {
+                                        // `remaining` counts matches, not formatted lines: cut right
+                                        // after the last kept match's context so dropped matches do
+                                        // not leak leading context rows.
+                                        let keep = remaining.min(count);
+                                        if keep > 0 {
+                                            let cut = match_cut_ends
+                                                .get(keep - 1)
+                                                .copied()
+                                                .unwrap_or(lines.len());
+                                            lines.truncate(cut);
+                                            push_lines(
+                                                lines,
+                                                &mut output_lines,
+                                                &mut total_bytes,
+                                                &mut byte_cap_reached,
+                                            );
+                                            total_matches += keep;
+                                        }
+                                    }
+                                    GrepOutputMode::FilesWithMatches => {
+                                        if count > 0 {
+                                            push_lines(
+                                                vec![wave_guard[idx].1.clone()],
+                                                &mut output_lines,
+                                                &mut total_bytes,
+                                                &mut byte_cap_reached,
+                                            );
+                                            total_matches += 1;
+                                        }
+                                    }
+                                    GrepOutputMode::Count => {
+                                        if count > 0 {
+                                            push_lines(
+                                                vec![format!("{}:{count}", wave_guard[idx].1)],
+                                                &mut output_lines,
+                                                &mut total_bytes,
+                                                &mut byte_cap_reached,
+                                            );
+                                            total_matches += 1;
+                                        }
+                                    }
                                 }
                             }
+                            drop(wave_guard);
 
                             if byte_cap_reached || total_matches >= limit || cursor.walk_done {
                                 break;
@@ -876,15 +1011,24 @@ impl AgentTool for GrepTool {
             let mut output = output_lines.join("\n");
             if byte_cap_reached {
                 output.push_str(&format!(
-                    "\n\n[Output truncated at {} byte limit]",
+                    "\n\n[Output truncated at {} byte limit] Narrow with 'path', 'glob', or output_mode: \"files_with_matches\".",
                     GREP_MAX_OUTPUT_BYTES
                 ));
             } else if total_matches >= limit {
-                output.push_str(&format!("\n\n[Reached limit of {} matches]", limit));
+                match output_mode {
+                    GrepOutputMode::Content => output.push_str(&format!(
+                        "\n\n[Reached limit of {} matches] Narrow with 'path', 'glob', or output_mode: \"files_with_matches\".",
+                        limit
+                    )),
+                    GrepOutputMode::FilesWithMatches | GrepOutputMode::Count => output.push_str(&format!(
+                        "\n\n[Reached limit of {} files] Narrow with 'path', 'glob', or a more specific 'pattern'.",
+                        limit
+                    )),
+                }
             }
             if file_cap_reached {
                 output.push_str(&format!(
-                    "\n\n[Stopped after {} files; later files were not searched]",
+                    "\n\n[Stopped after {} files; later files were not searched] Narrow with 'path' or 'glob'.",
                     GREP_MAX_FILES
                 ));
             }
@@ -1257,5 +1401,79 @@ line13\r
             _ => panic!("expected text"),
         };
         assert_eq!(txt, "u.txt:1:prefix CAF\u{00c9} suffix");
+    }
+
+    #[tokio::test]
+    async fn grep_output_mode_supports_files_with_matches_full_file_count_and_narrowing_hints() {
+        let dir = crate::TempTestDir::new("grep_output_mode");
+        std::fs::write(
+            dir.path().join("a.rs"),
+            "alpha hit\nbeta\nalpha hit\nalpha hit\n",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("b.rs"), "alpha hit\n").unwrap();
+        std::fs::write(dir.path().join("c.rs"), "alpha hit\nalpha hit\n").unwrap();
+
+        let tool = GrepTool::new(dir.path().to_path_buf());
+
+        // 1. files_with_matches returns unique paths capped by limit, with narrowing hint after ']'.
+        let files_params = json!({
+            "pattern": "alpha hit",
+            "output_mode": "files_with_matches",
+            "limit": 2
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let files_res = tool
+            .execute("tc_files", files_params, CancellationToken::new(), None)
+            .await
+            .unwrap();
+        let files_txt = match &files_res.content[0] {
+            mehh_ai::ToolResultContentBlock::Text(t) => t.text.clone(),
+            _ => panic!("expected text"),
+        };
+        let first_lines: Vec<&str> = files_txt.lines().take(2).collect();
+        assert_eq!(first_lines, vec!["a.rs", "b.rs"], "got: {files_txt}");
+        assert!(
+            files_txt.contains("]") && files_txt.contains("Narrow"),
+            "expected narrowing hint after notice: {files_txt}"
+        );
+
+        // 2. count mode must scan full files (a.rs has 3 matches even with limit=2 files).
+        let count_params = json!({
+            "pattern": "alpha hit",
+            "output_mode": "count",
+            "limit": 2
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let count_res = tool
+            .execute("tc_count", count_params, CancellationToken::new(), None)
+            .await
+            .unwrap();
+        let count_txt = match &count_res.content[0] {
+            mehh_ai::ToolResultContentBlock::Text(t) => t.text.clone(),
+            _ => panic!("expected text"),
+        };
+        assert!(
+            count_txt.starts_with("a.rs:3\nb.rs:1"),
+            "count mode must count all matches in file: {count_txt}"
+        );
+
+        // 3. Invalid output_mode returns an explicit error.
+        let bad_params = json!({
+            "pattern": "alpha",
+            "output_mode": "bogus"
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let err = tool
+            .execute("tc_bad", bad_params, CancellationToken::new(), None)
+            .await
+            .unwrap_err();
+        assert!(err.contains("output_mode"), "got: {err}");
     }
 }
