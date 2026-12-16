@@ -1336,7 +1336,7 @@ impl AgentSession {
             anyhow::bail!("Operation aborted");
         }
 
-        let compaction_warning = self.run_proactive_compaction().await;
+        let compaction_warning = self.run_proactive_compaction_inner(false).await;
         if pre_cancel.is_cancelled() {
             anyhow::bail!("Operation aborted");
         }

@@ -3365,7 +3365,8 @@ async fn manual_compact_persists_working_checklist_and_missing_first_kept_does_n
         .await
         .add("Must not attach to missing kept id".to_string());
     broken_session
-        .apply_prepared_compaction("sum".to_string(), "nonexistent-id".to_string(), 100)
+        .apply_prepared_compaction_async("sum".to_string(), "nonexistent-id".to_string(), 100)
+        .await
         .unwrap();
     let has_context_edit = broken_session
         .session
@@ -7009,3 +7010,152 @@ async fn allow_session_domain_works_after_allowlist_reload() {
         "allow_session_domain must not bypass min_denied_domains"
     );
 }
+
+#[tokio::test]
+async fn oversized_kept_tool_result_preserves_trailing_moim_and_records_savings() {
+    let dir = crate::TempTestDir::new("kept_moim_savings");
+    let mut model = faux_model();
+    model.context_window = 2_000;
+
+    let mut sm = SessionManager::in_memory(dir.path());
+    sm.append_message(Message::User(UserMessage {
+        content: UserContent::Text("check oversized output".to_string()),
+        timestamp: now_ms(),
+    }))
+    .unwrap();
+    let mut ast_msg = mehh_ai::faux_assistant_message("reading");
+    ast_msg
+        .content
+        .push(mehh_ai::AssistantContentBlock::ToolCall(mehh_ai::ToolCall {
+            id: "c1".to_string(),
+            name: "read".to_string(),
+            arguments: [("path".to_string(), serde_json::json!("big.log"))]
+                .into_iter()
+                .collect(),
+            arguments_error: None,
+            thought_signature: None,
+        }));
+    sm.append_message(Message::Assistant(ast_msg)).unwrap();
+    let checklist = (1..=8)
+        .map(|i| format!("- [ ] active task item {i} with enough detail to exceed tail bytes cleanly"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let payload = format!(
+        "HEAD\n{}\nTAIL\n\n<working_checklist>\n{checklist}\n</working_checklist>",
+        "é".repeat(3_000)
+    );
+    sm.append_message(Message::ToolResult(mehh_ai::ToolResultMessage {
+        tool_call_id: "c1".to_string(),
+        tool_name: "read".to_string(),
+        content: vec![mehh_ai::ToolResultContentBlock::Text(mehh_ai::TextContent {
+            text: payload,
+            text_signature: None,
+        })],
+        details: None,
+        is_error: false,
+        duration_ms: None,
+        usage: None,
+        timestamp: now_ms(),
+    }))
+    .unwrap();
+
+    let mut session = AgentSession::new_with_trust(
+        dir.path().to_path_buf(),
+        model,
+        Arc::new(FauxProvider::new()),
+        sm,
+        Settings::default(),
+        false,
+    );
+
+    let applied = session
+        .truncate_oversized_kept_tool_results_async()
+        .await
+        .unwrap();
+    assert!(applied, "oversized kept ToolResult should be truncated");
+    let ctx_msgs = session.session().build_context_messages();
+    let tr_text = match ctx_msgs.last().unwrap() {
+        Message::ToolResult(tr) => match &tr.content[0] {
+            mehh_ai::ToolResultContentBlock::Text(t) => t.text.clone(),
+            other => panic!("expected text, got {other:?}"),
+        },
+        other => panic!("expected ToolResult, got {other:?}"),
+    };
+    assert!(
+        tr_text.contains(&format!("<working_checklist>\n{checklist}\n</working_checklist>")),
+        "trailing MOIM checklist (> tail_bytes) must be preserved: {tr_text}"
+    );
+    assert!(
+        tr_text.contains("during overflow recovery"),
+        "overflow recovery notice must be preserved: {tr_text}"
+    );
+    assert!(
+        session.context_savings_snapshot().saved_bytes() > 0,
+        "overflow kept ToolResult truncation must record context_savings"
+    );
+}
+
+#[tokio::test]
+async fn run_proactive_compaction_refreshes_api_key_when_called_directly() {
+    let _env_lock = crate::ENV_MUTEX.lock().await;
+    let dir = crate::TempTestDir::new("proactive_refresh_key");
+    let _home = crate::HomeGuard::enter(dir.path(), &_env_lock);
+    let auth_file = dir.path().join("auth.json");
+    std::fs::write(
+        &auth_file,
+        serde_json::json!({
+            "anthropic": { "type": "api_key", "key": "sk-ant-fresh-proactive" }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let mut model = faux_model();
+    model.provider = "anthropic".to_string();
+    model.api = "anthropic-messages".to_string();
+    model.base_url = "https://api.anthropic.com".to_string();
+    model.context_window = 200_000;
+
+    let mut sm = SessionManager::in_memory(dir.path());
+    sm.append_message(Message::User(UserMessage {
+        content: UserContent::Text("w ".repeat(380_000)),
+        timestamp: now_ms(),
+    }))
+    .unwrap();
+    sm.append_message(Message::Assistant(mehh_ai::faux_assistant_message("ack")))
+        .unwrap();
+    sm.append_message(Message::User(UserMessage {
+        content: UserContent::Text("recent message".to_string()),
+        timestamp: now_ms(),
+    }))
+    .unwrap();
+
+    let faux = Arc::new(FauxProvider::with_responses(vec![
+        mehh_ai::faux_assistant_message("## Goal\nProactive summary"),
+    ]));
+    let mut session = AgentSession::new_with_trust(
+        dir.path().to_path_buf(),
+        model,
+        faux.clone(),
+        sm,
+        Settings::default(),
+        false,
+    );
+    session.set_config_paths(Some(auth_file), None);
+    session.set_api_key(Some("sk-ant-stale".to_string()));
+
+    let warn = session.run_proactive_compaction().await;
+    assert!(warn.is_none(), "unexpected warning: {warn:?}");
+    let reqs = faux.recorded_requests();
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(
+        reqs[0].options.api_key.as_deref(),
+        Some("sk-ant-fresh-proactive"),
+        "direct run_proactive_compaction call must refresh API key before summarizing"
+    );
+    assert_eq!(
+        session.api_key.as_deref(),
+        Some("sk-ant-fresh-proactive")
+    );
+}
+

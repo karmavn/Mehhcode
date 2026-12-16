@@ -17,10 +17,9 @@ pub use types::{
     SessionTreeNode,
 };
 pub(crate) use projection::{
-    collect_context_edits, find_compaction_window, project_entry_with_edits,
+    clean_orphaned_tool_pairs, collect_context_edits, find_compaction_window,
+    project_entry_with_edits,
 };
-#[cfg(test)]
-use projection::clean_orphaned_tool_pairs;
 pub(crate) use types::civil_date_from_unix_days;
 #[cfg(test)]
 use types::PersistedBranchSelection;

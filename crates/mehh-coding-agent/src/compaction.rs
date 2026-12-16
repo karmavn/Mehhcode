@@ -797,6 +797,8 @@ fn prepare_compaction_with<E: std::borrow::Borrow<SessionEntry>>(
         }
     }
 
+    crate::session::clean_orphaned_tool_pairs(&mut messages_to_summarize, &ignored_removed);
+
     if messages_to_summarize.is_empty() {
         return None;
     }
@@ -836,24 +838,22 @@ pub(crate) fn extract_files_from_tool_result_details(
         return Vec::new();
     };
     let mut out = Vec::new();
+    let push_norm = |out: &mut Vec<String>, raw: &str| {
+        let norm = normalized_file_tracking_key(raw.trim());
+        if !norm.is_empty() {
+            out.push(norm);
+        }
+    };
     if let Some(files) = details.get("files").and_then(|v| v.as_array()) {
         for item in files {
             match item {
-                serde_json::Value::String(s) => {
-                    if !s.is_empty() {
-                        out.push(s.clone());
-                    }
-                }
+                serde_json::Value::String(s) => push_norm(&mut out, s),
                 serde_json::Value::Object(map) => {
                     if let Some(from) = map.get("from").and_then(|v| v.as_str()) {
-                        if !from.is_empty() {
-                            out.push(from.to_string());
-                        }
+                        push_norm(&mut out, from);
                     }
                     if let Some(path) = map.get("path").and_then(|v| v.as_str()) {
-                        if !path.is_empty() {
-                            out.push(path.to_string());
-                        }
+                        push_norm(&mut out, path);
                     }
                 }
                 _ => {}
@@ -862,9 +862,7 @@ pub(crate) fn extract_files_from_tool_result_details(
         return out;
     }
     if let Some(path) = details.get("path").and_then(|v| v.as_str()) {
-        if !path.is_empty() {
-            out.push(path.to_string());
-        }
+        push_norm(&mut out, path);
     }
     out
 }
@@ -896,18 +894,18 @@ pub(crate) fn normalized_file_tracking_key(path: &str) -> String {
     rel.to_string()
 }
 
-/// Collects sorted `(read_files, modified_files)` across messages, ignoring tool calls
-/// whose paired `ToolResult` failed (`is_error == true`) and reading multi-file
+/// Collects sorted `(read_files, modified_files)` across messages, only including tool calls
+/// whose paired `ToolResult` succeeded (`is_error == false`) and reading multi-file
 /// `apply_patch` / `undo_edit` paths from successful `ToolResult` details.
 pub(crate) fn collect_read_and_modified_files<'a>(
     messages: impl IntoIterator<Item = &'a Message>,
 ) -> (Vec<String>, Vec<String>) {
     let msgs: Vec<&'a Message> = messages.into_iter().collect();
-    let mut failed_ids: HashSet<&str> = HashSet::new();
+    let mut succeeded_ids: HashSet<&str> = HashSet::new();
     for msg in &msgs {
         if let Message::ToolResult(tr) = msg {
-            if tr.is_error {
-                failed_ids.insert(tr.tool_call_id.as_str());
+            if !tr.is_error {
+                succeeded_ids.insert(tr.tool_call_id.as_str());
             }
         }
     }
@@ -929,7 +927,7 @@ pub(crate) fn collect_read_and_modified_files<'a>(
             Message::Assistant(ast) => {
                 for b in &ast.content {
                     if let AssistantContentBlock::ToolCall(call) = b {
-                        if failed_ids.contains(call.id.as_str()) {
+                        if !succeeded_ids.contains(call.id.as_str()) {
                             continue;
                         }
                         if let Some(path_val) = call.arguments.get("path").and_then(|v| v.as_str()) {
@@ -1192,7 +1190,7 @@ pub struct PlannedContextEdit {
 }
 
 fn normalize_tool_path(p: &str) -> String {
-    p.trim().replace('\\', "/")
+    normalized_file_tracking_key(p.trim())
 }
 
 fn extract_paths_for_tool_call(
@@ -1200,7 +1198,7 @@ fn extract_paths_for_tool_call(
     args: &serde_json::Map<String, serde_json::Value>,
 ) -> Vec<String> {
     match tool_name {
-        "read" | "write" | "edit" => args
+        "read" | "write" | "edit" | "undo_edit" => args
             .get("path")
             .and_then(|v| v.as_str())
             .map(normalize_tool_path)
@@ -1289,11 +1287,29 @@ pub fn plan_epoch_observation_masking(active_entries: &[&SessionEntry]) -> Vec<P
                 message: Message::ToolResult(tr),
             } if !tr.is_error => {
                 // Only successful (non-error) mutations invalidate earlier reads.
-                if let Some((name, paths)) = call_meta.get(&tr.tool_call_id) {
-                    if matches!(name.as_str(), "write" | "edit" | "apply_patch") {
-                        for p in paths {
-                            latest_success_write_pos.insert(p.clone(), chrono_idx);
-                        }
+                let call_entry = call_meta.get(&tr.tool_call_id);
+                let tool_name = call_entry
+                    .map(|(n, _)| n.as_str())
+                    .unwrap_or(tr.tool_name.as_str());
+                if matches!(tool_name, "write" | "edit" | "apply_patch" | "undo_edit") {
+                    let detail_paths: Vec<String> =
+                        if matches!(tool_name, "apply_patch" | "undo_edit") {
+                            extract_files_from_tool_result_details(tr)
+                                .into_iter()
+                                .map(|p| normalized_file_tracking_key(p.trim()))
+                                .filter(|s| !s.is_empty())
+                                .collect()
+                        } else {
+                            Vec::new()
+                        };
+                    let fallback_paths = call_entry.map(|(_, p)| p.as_slice()).unwrap_or(&[]);
+                    let paths: &[String] = if !detail_paths.is_empty() {
+                        &detail_paths
+                    } else {
+                        fallback_paths
+                    };
+                    for p in paths {
+                        latest_success_write_pos.insert(p.clone(), chrono_idx);
                     }
                 }
             }
@@ -1498,11 +1514,31 @@ mod tests {
                 }),
             },
         });
+        entries.push(SessionEntry {
+            id: "e3_w".to_string(),
+            parent_id: Some("e3".to_string()),
+            timestamp: "2026-11-12T10:02:30.000Z".to_string(),
+            kind: SessionEntryKind::Message {
+                message: Message::ToolResult(ToolResultMessage {
+                    tool_call_id: "call_2".to_string(),
+                    tool_name: "write".to_string(),
+                    content: vec![mehh_ai::ToolResultContentBlock::Text(TextContent {
+                        text: "Wrote bar.rs".to_string(),
+                        text_signature: None,
+                    })],
+                    details: None,
+                    is_error: false,
+                    duration_ms: None,
+                    usage: None,
+                    timestamp: now_ms(),
+                }),
+            },
+        });
 
         // 4. User follow-up
         entries.push(SessionEntry {
             id: "e4".to_string(),
-            parent_id: Some("e3".to_string()),
+            parent_id: Some("e3_w".to_string()),
             timestamp: "2026-11-12T10:03:00.000Z".to_string(),
             kind: SessionEntryKind::Message {
                 message: Message::User(UserMessage {
@@ -1878,12 +1914,34 @@ mod tests {
                 }),
             },
         };
-        let mk_ast = |id: &str, parent: &str, text: &str| SessionEntry {
+        let mk_ast_tc = |id: &str, parent: &str, call_id: &str, text: &str| SessionEntry {
             id: id.to_string(),
             parent_id: Some(parent.to_string()),
             timestamp: "2026-11-12T10:01:00.000Z".to_string(),
             kind: SessionEntryKind::Message {
-                message: Message::Assistant(mehh_ai::faux_assistant_message(text)),
+                message: Message::Assistant(AssistantMessage {
+                    content: vec![
+                        AssistantContentBlock::Text(TextContent {
+                            text: text.to_string(),
+                            text_signature: None,
+                        }),
+                        AssistantContentBlock::ToolCall(ToolCall {
+                            id: call_id.to_string(),
+                            name: "read".to_string(),
+                            arguments: serde_json::Map::new(),
+                            arguments_error: None,
+                            thought_signature: None,
+                        }),
+                    ],
+                    api: "faux".to_string(),
+                    provider: "faux".to_string(),
+                    model: "faux".to_string(),
+                    response_id: None,
+                    usage: Usage::default(),
+                    stop_reason: StopReason::ToolUse,
+                    error_message: None,
+                    timestamp: now_ms(),
+                }),
             },
         };
         let mk_tr = |id: &str, parent: &str, text: &str| SessionEntry {
@@ -1910,11 +1968,11 @@ mod tests {
         let big = "x".repeat(4000);
         let entries = vec![
             mk_user("u1", "solve single-turn loop"),
-            mk_ast("a1", "u1", &big),
+            mk_ast_tc("a1", "u1", "call_t1", &big),
             mk_tr("t1", "a1", &big),
-            mk_ast("a2", "t1", &big),
+            mk_ast_tc("a2", "t1", "call_t2", &big),
             mk_tr("t2", "a2", &big),
-            mk_ast("a3", "t2", "recent step"),
+            mk_ast_tc("a3", "t2", "call_t3", "recent step"),
             mk_tr("t3", "a3", "recent output"),
         ];
 
@@ -2079,6 +2137,36 @@ mod tests {
                 message: Message::Assistant(mehh_ai::faux_assistant_message(text)),
             },
         };
+        let mk_ast_tc = |id: &str, parent: &str, call_id: &str, text: &str| SessionEntry {
+            id: id.to_string(),
+            parent_id: Some(parent.to_string()),
+            timestamp: "2026-11-12T10:01:00.000Z".to_string(),
+            kind: SessionEntryKind::Message {
+                message: Message::Assistant(AssistantMessage {
+                    content: vec![
+                        AssistantContentBlock::Text(TextContent {
+                            text: text.to_string(),
+                            text_signature: None,
+                        }),
+                        AssistantContentBlock::ToolCall(ToolCall {
+                            id: call_id.to_string(),
+                            name: "read".to_string(),
+                            arguments: serde_json::Map::new(),
+                            arguments_error: None,
+                            thought_signature: None,
+                        }),
+                    ],
+                    api: "faux".to_string(),
+                    provider: "faux".to_string(),
+                    model: "faux".to_string(),
+                    response_id: None,
+                    usage: Usage::default(),
+                    stop_reason: StopReason::ToolUse,
+                    error_message: None,
+                    timestamp: now_ms(),
+                }),
+            },
+        };
         let mk_tr = |id: &str, parent: &str, text: &str| SessionEntry {
             id: id.to_string(),
             parent_id: Some(parent.to_string()),
@@ -2105,13 +2193,13 @@ mod tests {
             mk_user("u1", None, "first turn"),
             mk_ast("a1", "u1", "first reply"),
             mk_user("u2", Some("a1"), "second turn tool loop"),
-            mk_ast("a2_1", "u2", &format!("EARLY_AST_1 {big}")),
+            mk_ast_tc("a2_1", "u2", "call_t2_1", &format!("EARLY_AST_1 {big}")),
             mk_tr("t2_1", "a2_1", &format!("EARLY_TR_1 {big}")),
-            mk_ast("a2_2", "t2_1", &big),
+            mk_ast_tc("a2_2", "t2_1", "call_t2_2", &big),
             mk_tr("t2_2", "a2_2", &big),
-            mk_ast("a2_3", "t2_2", &big),
+            mk_ast_tc("a2_3", "t2_2", "call_t2_3", &big),
             mk_tr("t2_3", "a2_3", &big),
-            mk_ast("a2_4", "t2_3", "recent step"),
+            mk_ast_tc("a2_4", "t2_3", "call_t2_4", "recent step"),
             mk_tr("t2_4", "a2_4", "recent output"),
         ];
 
@@ -2388,7 +2476,9 @@ mod tests {
                 }),
             ),
             entry("e3", Some("e2"), tr("r_fail", "read", None, true)),
-            entry("e4", Some("e3"), tr("ap1", "apply_patch", Some(patch_res), false)),
+            entry("e3_ok1", Some("e3"), tr("r1", "read", None, false)),
+            entry("e3_ok2", Some("e3_ok1"), tr("r_dup", "read", None, false)),
+            entry("e4", Some("e3_ok2"), tr("ap1", "apply_patch", Some(patch_res), false)),
             entry("e5", Some("e4"), tr("u_mv", "undo_edit", Some(undo_res), false)),
             entry(
                 "e6",
@@ -3169,5 +3259,266 @@ mod tests {
             plan_epoch_observation_masking(&refs_after).is_empty(),
             "epoch observation masking must be idempotent"
         );
+    }
+
+    #[test]
+    fn epoch_masking_invalidates_dot_slash_reads_and_undo_edit_last_tx() {
+        let mk_ast_tc = |id: &str, parent: &str, call_id: &str, name: &str, args: serde_json::Value| SessionEntry {
+            id: id.to_string(),
+            parent_id: Some(parent.to_string()),
+            timestamp: "2026-12-13T10:00:00.000Z".into(),
+            kind: SessionEntryKind::Message {
+                message: Message::Assistant(AssistantMessage {
+                    content: vec![AssistantContentBlock::ToolCall(ToolCall {
+                        id: call_id.to_string(),
+                        name: name.to_string(),
+                        arguments: args.as_object().cloned().unwrap_or_default(),
+                        arguments_error: None,
+                        thought_signature: None,
+                    })],
+                    api: "faux".into(),
+                    provider: "faux".into(),
+                    model: "faux".into(),
+                    response_id: None,
+                    usage: Usage::default(),
+                    stop_reason: StopReason::ToolUse,
+                    error_message: None,
+                    timestamp: now_ms(),
+                }),
+            },
+        };
+        let mk_tr = |id: &str, parent: &str, call_id: &str, name: &str, text: &str, details: Option<serde_json::Value>| SessionEntry {
+            id: id.to_string(),
+            parent_id: Some(parent.to_string()),
+            timestamp: "2026-12-13T10:00:01.000Z".into(),
+            kind: SessionEntryKind::Message {
+                message: Message::ToolResult(ToolResultMessage {
+                    tool_call_id: call_id.to_string(),
+                    tool_name: name.to_string(),
+                    content: vec![mehh_ai::ToolResultContentBlock::Text(TextContent {
+                        text: text.to_string(),
+                        text_signature: None,
+                    })],
+                    details,
+                    is_error: false,
+                    duration_ms: None,
+                    usage: None,
+                    timestamp: now_ms(),
+                }),
+            },
+        };
+
+        let big_read = "line\n".repeat(4000); // > 16KB -> >4k tokens alone
+        let entries = vec![
+            SessionEntry {
+                id: "u1".into(),
+                parent_id: None,
+                timestamp: "2026-12-13T09:59:00.000Z".into(),
+                kind: SessionEntryKind::Message {
+                    message: Message::User(UserMessage {
+                        content: UserContent::Text("check src/a.rs".into()),
+                        timestamp: now_ms(),
+                    }),
+                },
+            },
+            mk_ast_tc("a1", "u1", "c_read", "read", serde_json::json!({ "path": "./src/a.rs" })),
+            mk_tr("t1", "a1", "c_read", "read", &big_read, None),
+            mk_ast_tc("a2", "t1", "c_undo", "undo_edit", serde_json::json!({ "scope": "last_tx" })),
+            mk_tr(
+                "t2",
+                "a2",
+                "c_undo",
+                "undo_edit",
+                "reverted",
+                Some(serde_json::json!({ "files": [{ "op": "update", "path": "src/a.rs" }] })),
+            ),
+            // Keep 4 recent assistant turns after a2 so t1 sits past bulky_cutoff too,
+            // wait: keep only 1 more turn so if t1 were NOT stale it stays within last 4 turns!
+            mk_ast_tc("a3", "t2", "c_pwd", "bash", serde_json::json!({ "command": "pwd" })),
+            mk_tr("t3", "a3", "c_pwd", "bash", "ok", None),
+        ];
+        let refs: Vec<&SessionEntry> = entries.iter().collect();
+        let planned = plan_epoch_observation_masking(&refs);
+        let t1_edit = planned
+            .iter()
+            .find(|p| p.target_id == "t1")
+            .expect("stale read('./src/a.rs') invalidated by undo_edit must be masked even within last 4 turns");
+        let blocks = t1_edit.replacement.to_tool_result_content();
+        let mehh_ai::ToolResultContentBlock::Text(t) = &blocks[0] else {
+            panic!("expected text block");
+        };
+        assert!(
+            t.text.starts_with("[stale read masked: src/a.rs"),
+            "expected stale read notice for src/a.rs, got: {}",
+            t.text
+        );
+    }
+
+    #[test]
+    fn prepare_compaction_cleans_orphaned_tool_calls_hidden_by_context_edit() {
+        let mk_tc = |id: &str, name: &str| {
+            AssistantContentBlock::ToolCall(ToolCall {
+                id: id.to_string(),
+                name: name.to_string(),
+                arguments: serde_json::json!({ "path": "src/x.rs" })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                arguments_error: None,
+                thought_signature: None,
+            })
+        };
+        let mk_tr = |id: &str, parent: &str, call_id: &str| SessionEntry {
+            id: id.to_string(),
+            parent_id: Some(parent.to_string()),
+            timestamp: "2026-12-13T10:00:01.000Z".into(),
+            kind: SessionEntryKind::Message {
+                message: Message::ToolResult(ToolResultMessage {
+                    tool_call_id: call_id.to_string(),
+                    tool_name: "read".into(),
+                    content: vec![mehh_ai::ToolResultContentBlock::Text(TextContent {
+                        text: "ok".into(),
+                        text_signature: None,
+                    })],
+                    details: None,
+                    is_error: false,
+                    duration_ms: None,
+                    usage: None,
+                    timestamp: now_ms(),
+                }),
+            },
+        };
+
+        let entries = vec![
+            SessionEntry {
+                id: "u1".into(),
+                parent_id: None,
+                timestamp: "2026-12-13T10:00:00.000Z".into(),
+                kind: SessionEntryKind::Message {
+                    message: Message::User(UserMessage {
+                        content: UserContent::Text("x ".repeat(200)),
+                        timestamp: now_ms(),
+                    }),
+                },
+            },
+            SessionEntry {
+                id: "a1".into(),
+                parent_id: Some("u1".into()),
+                timestamp: "2026-12-13T10:00:00.500Z".into(),
+                kind: SessionEntryKind::Message {
+                    message: Message::Assistant(AssistantMessage {
+                        content: vec![mk_tc("c_orphan", "read"), mk_tc("c_ok", "read")],
+                        api: "faux".into(),
+                        provider: "faux".into(),
+                        model: "faux".into(),
+                        response_id: None,
+                        usage: Usage::default(),
+                        stop_reason: StopReason::ToolUse,
+                        error_message: None,
+                        timestamp: now_ms(),
+                    }),
+                },
+            },
+            mk_tr("t_orphan", "a1", "c_orphan"),
+            mk_tr("t_ok", "t_orphan", "c_ok"),
+            SessionEntry {
+                id: "ce1".into(),
+                parent_id: Some("t_ok".into()),
+                timestamp: "2026-12-13T10:00:02.000Z".into(),
+                kind: SessionEntryKind::ContextEdit {
+                    target_id: "t_orphan".into(),
+                    replacement: None,
+                },
+            },
+            SessionEntry {
+                id: "u2".into(),
+                parent_id: Some("ce1".into()),
+                timestamp: "2026-12-13T10:00:03.000Z".into(),
+                kind: SessionEntryKind::Message {
+                    message: Message::User(UserMessage {
+                        content: UserContent::Text("keep tail".into()),
+                        timestamp: now_ms(),
+                    }),
+                },
+            },
+        ];
+
+        let prep = prepare_compaction(&entries, 10).expect("prep");
+        let call_ids: Vec<String> = prep
+            .messages_to_summarize
+            .iter()
+            .filter_map(|m| match m {
+                Message::Assistant(a) => Some(
+                    a.content
+                        .iter()
+                        .filter_map(|b| match b {
+                            AssistantContentBlock::ToolCall(tc) => Some(tc.id.clone()),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>(),
+                ),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        assert!(
+            !call_ids.contains(&"c_orphan".to_string()),
+            "orphaned ToolCall whose ToolResult was removed by ContextEdit must be stripped: {call_ids:?}"
+        );
+        assert!(call_ids.contains(&"c_ok".to_string()));
+    }
+
+    #[test]
+    fn collect_read_and_modified_files_ignores_uncompleted_tool_calls() {
+        let mk_tc = |id: &str, name: &str, path: &str| {
+            AssistantContentBlock::ToolCall(ToolCall {
+                id: id.to_string(),
+                name: name.to_string(),
+                arguments: serde_json::json!({ "path": path }).as_object().unwrap().clone(),
+                arguments_error: None,
+                thought_signature: None,
+            })
+        };
+        let msgs = vec![
+            Message::Assistant(AssistantMessage {
+                content: vec![
+                    mk_tc("c_read_ok", "read", "ok.rs"),
+                    mk_tc("c_read_orphan", "read", "aborted_read.rs"),
+                    mk_tc("c_write_orphan", "write", "aborted_write.rs"),
+                    mk_tc("c_edit_err", "edit", "failed_edit.rs"),
+                ],
+                api: "faux".into(),
+                provider: "faux".into(),
+                model: "faux".into(),
+                response_id: None,
+                usage: Usage::default(),
+                stop_reason: StopReason::ToolUse,
+                error_message: None,
+                timestamp: now_ms(),
+            }),
+            Message::ToolResult(ToolResultMessage {
+                tool_call_id: "c_read_ok".into(),
+                tool_name: "read".into(),
+                content: vec![],
+                details: None,
+                is_error: false,
+                duration_ms: None,
+                usage: None,
+                timestamp: now_ms(),
+            }),
+            Message::ToolResult(ToolResultMessage {
+                tool_call_id: "c_edit_err".into(),
+                tool_name: "edit".into(),
+                content: vec![],
+                details: None,
+                is_error: true,
+                duration_ms: None,
+                usage: None,
+                timestamp: now_ms(),
+            }),
+        ];
+        let (reads, mods) = collect_read_and_modified_files(&msgs);
+        assert_eq!(reads, vec!["ok.rs".to_string()]);
+        assert!(mods.is_empty(), "uncompleted/errored mutations must not be recorded: {mods:?}");
     }
 }

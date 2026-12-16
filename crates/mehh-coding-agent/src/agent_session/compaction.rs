@@ -48,10 +48,17 @@ fn clip_utf8_suffix(s: &str, max_bytes: usize) -> &str {
     &s[start..]
 }
 
+#[derive(Clone, Copy)]
+enum TruncationNoticeMode {
+    ProactivePrune,
+    OverflowRecovery,
+}
+
 fn truncate_text_with_byte_caps(
     text: &str,
     head_bytes: usize,
     tail_bytes: usize,
+    notice_mode: TruncationNoticeMode,
 ) -> Option<String> {
     let (body, moim_suffix) = match crate::todo::trailing_closed_moim_span(text) {
         Some((s, e))
@@ -68,9 +75,14 @@ fn truncate_text_with_byte_caps(
     }
     let chars = body.chars().count();
     let bytes = body.len();
-    let mut out = format!(
-        "{head}\n\n[... pruned oversized old tool output ({chars} chars, {bytes} bytes) ...]\n\n{tail}"
-    );
+    let mut out = match notice_mode {
+        TruncationNoticeMode::ProactivePrune => format!(
+            "{head}\n\n[... pruned oversized old tool output ({chars} chars, {bytes} bytes) ...]\n\n{tail}"
+        ),
+        TruncationNoticeMode::OverflowRecovery => format!(
+            "{head}\n\n[... truncated oversized tool output ({chars} chars) during overflow recovery ...]\n\n{tail}"
+        ),
+    };
     if let Some(moim) = moim_suffix {
         out.push_str("\n\n");
         out.push_str(moim);
@@ -114,7 +126,12 @@ fn truncate_tool_result_blocks_for_proactive_prune(
                     crate::todo::is_generated_checklist_block(&t.text[s..e]) && (e - s) <= 4096
                 });
             let (head_bytes, tail_bytes) = if has_moim { (1536, 512) } else { (2048, 1024) };
-            if let Some(updated) = truncate_text_with_byte_caps(&t.text, head_bytes, tail_bytes) {
+            if let Some(updated) = truncate_text_with_byte_caps(
+                &t.text,
+                head_bytes,
+                tail_bytes,
+                TruncationNoticeMode::ProactivePrune,
+            ) {
                 t.text = updated;
             }
         }
@@ -124,7 +141,12 @@ fn truncate_tool_result_blocks_for_proactive_prune(
         let tail_cap = per_block_cap / 3;
         for b in &mut candidate {
             if let mehh_ai::ToolResultContentBlock::Text(t) = b {
-                if let Some(updated) = truncate_text_with_byte_caps(&t.text, head_cap, tail_cap) {
+                if let Some(updated) = truncate_text_with_byte_caps(
+                    &t.text,
+                    head_cap,
+                    tail_cap,
+                    TruncationNoticeMode::ProactivePrune,
+                ) {
                     t.text = updated;
                 }
             }
@@ -301,39 +323,9 @@ impl AgentSession {
         .or_else(|| crate::compaction::prepare_compaction_refs(&active_entries, 1024))
     }
 
-    fn append_compaction_entry(
-        &mut self,
-        summary: String,
-        first_kept_entry_id: String,
-        tokens_before: u64,
-    ) -> Result<()> {
-        self.session
-            .append_entry(crate::session::SessionEntryKind::Compaction {
-                summary,
-                first_kept_entry_id,
-                tokens_before,
-            })?;
-        Ok(())
-    }
-
-    /// Persists a completed compaction entry into the active session branch.
-    /// Returns an optional non-fatal warning if post-compaction working-checklist persistence failed.
-    pub fn apply_prepared_compaction(
-        &mut self,
-        summary: String,
-        first_kept_entry_id: String,
-        tokens_before: u64,
-    ) -> Result<Option<String>> {
-        self.append_compaction_entry(summary, first_kept_entry_id, tokens_before)?;
-        let warn = self
-            .persist_working_checklist_after_compaction()
-            .err()
-            .map(|e| format!("Warning: failed to persist working checklist after compaction: {e}"));
-        Ok(warn)
-    }
-
-    /// Async variant of [`Self::apply_prepared_compaction`] that offloads blocking disk
-    /// `sync_all()` writes to `tokio::task::spawn_blocking`.
+    /// Async helper to persist a completed compaction entry into the active session branch
+    /// off the UI thread. Returns an optional non-fatal warning if post-compaction working-checklist
+    /// persistence failed.
     pub async fn apply_prepared_compaction_async(
         &mut self,
         summary: String,
@@ -362,10 +354,24 @@ impl AgentSession {
     /// Returns a non-fatal warning string if pruning or compaction failed.
     #[must_use]
     pub async fn run_proactive_compaction(&mut self) -> Option<String> {
+        self.run_proactive_compaction_inner(true).await
+    }
+
+    pub(super) async fn run_proactive_compaction_inner(
+        &mut self,
+        refresh_key: bool,
+    ) -> Option<String> {
         if let Err(e) = self.prune_oversized_old_tool_results_async().await {
             return Some(format!("Warning: proactive tool-result pruning failed: {e}"));
         }
         if let Some(prep) = self.prepare_proactive_compaction() {
+            if refresh_key {
+                if let Err(e) = self.ensure_api_key(None).await {
+                    return Some(format!(
+                        "Warning: proactive auto-compaction credential refresh failed: {e}"
+                    ));
+                }
+            }
             if let Err(e) = self.run_prepared_compaction(prep, None).await {
                 return Some(format!("Warning: proactive auto-compaction failed: {e}"));
             }
@@ -391,7 +397,7 @@ impl AgentSession {
 
     fn collect_oversized_kept_tool_result_edits(
         &self,
-    ) -> Vec<(String, crate::session::ContextEditableContent)> {
+    ) -> Vec<(String, crate::session::ContextEditableContent, usize, usize)> {
         if !self.settings.auto_compact.unwrap_or(true) {
             return Vec::new();
         }
@@ -412,9 +418,14 @@ impl AgentSession {
             .map_or(0, |(_, _, first_kept_pos)| first_kept_pos);
         let edits = crate::session::collect_context_edits(&active_entries);
 
-        // Collect oversized kept ToolResult entries (> 1/4 context budget in chars, min 1024 chars).
-        let max_tool_chars = context_window.clamp(1_024, 4_000);
-        let mut pending_edits: Vec<(String, crate::session::ContextEditableContent)> = Vec::new();
+        // Collect oversized kept ToolResult entries exceeding the per-result byte cap (clamped to
+        // [1_024, 4_000] bytes) across kept pre-compaction and post-compaction entries aligned with
+        // `build_context_messages()` (`first_kept_pos..`, skipping `0..first_kept_pos`).
+        let max_tool_bytes = context_window.clamp(1_024, 4_000);
+        let head_bytes = (max_tool_bytes / 2).max(256);
+        let tail_bytes = (max_tool_bytes / 4).max(128);
+        let mut pending_edits: Vec<(String, crate::session::ContextEditableContent, usize, usize)> =
+            Vec::new();
         for entry in &active_entries[kept_start..] {
             if edits.get(entry.id.as_str()).is_some_and(|rep| rep.is_none()) {
                 continue;
@@ -428,48 +439,31 @@ impl AgentSession {
                     || tr.content.clone(),
                     |rep| rep.content.to_tool_result_content(),
                 );
-                let mut total_chars = 0usize;
-                for b in &blocks {
-                    if let mehh_ai::ToolResultContentBlock::Text(t) = b {
-                        total_chars = total_chars.saturating_add(t.text.chars().count());
-                    }
-                }
-                if total_chars <= max_tool_chars {
+                let raw_bytes = total_tool_result_text_bytes(&blocks);
+                if raw_bytes <= max_tool_bytes {
                     continue;
                 }
-                let head_keep = (max_tool_chars / 2).max(256);
-                let tail_keep = (max_tool_chars / 4).max(128);
                 let mut truncated_any_block = false;
                 for b in &mut blocks {
                     if let mehh_ai::ToolResultContentBlock::Text(t) = b {
-                        let len = t.text.chars().count();
-                        if len > head_keep.saturating_add(tail_keep).saturating_add(96) {
-                            let head_end = t
-                                .text
-                                .char_indices()
-                                .nth(head_keep)
-                                .map_or(t.text.len(), |(idx, _)| idx);
-                            let tail_start = t
-                                .text
-                                .char_indices()
-                                .rev()
-                                .nth(tail_keep.saturating_sub(1))
-                                .map_or(0, |(idx, _)| idx);
-                            if head_end < tail_start {
-                                let head = &t.text[..head_end];
-                                let tail = &t.text[tail_start..];
-                                t.text = format!(
-                                    "{head}\n\n[... truncated oversized tool output ({len} chars) during overflow recovery ...]\n\n{tail}"
-                                );
-                                truncated_any_block = true;
-                            }
+                        if let Some(updated) = truncate_text_with_byte_caps(
+                            &t.text,
+                            head_bytes,
+                            tail_bytes,
+                            TruncationNoticeMode::OverflowRecovery,
+                        ) {
+                            t.text = updated;
+                            truncated_any_block = true;
                         }
                     }
                 }
                 if truncated_any_block {
+                    let sent_bytes = total_tool_result_text_bytes(&blocks);
                     pending_edits.push((
                         entry.id.clone(),
                         crate::session::ContextEditableContent::ToolResult(blocks),
+                        raw_bytes,
+                        sent_bytes,
                     ));
                 }
             }
@@ -728,24 +722,26 @@ impl AgentSession {
 
     /// Truncates oversized `ToolResult` entries still kept after the latest compaction
     /// boundary via a single batched `ContextEdit` append when the active tail exceeds
-    /// the context window budget.
-    pub fn truncate_oversized_kept_tool_results(&mut self) -> Result<bool> {
-        let pending_edits = self.collect_oversized_kept_tool_result_edits();
-        if pending_edits.is_empty() {
+    /// the context window budget, offloading blocking disk I/O to `tokio::task::spawn_blocking`.
+    pub async fn truncate_oversized_kept_tool_results_async(&mut self) -> Result<bool> {
+        let collected = self.collect_oversized_kept_tool_result_edits();
+        if collected.is_empty() {
             return Ok(false);
         }
-        let _ = self
-            .session
-            .append_entries(Self::into_context_edit_entries(pending_edits))?;
-        Ok(true)
-    }
-
-    /// Async counterpart to [`Self::truncate_oversized_kept_tool_results`] that batches
-    /// all `ContextEdit` entries and offloads blocking disk I/O + `sync_all` to
-    /// `tokio::task::spawn_blocking`.
-    pub async fn truncate_oversized_kept_tool_results_async(&mut self) -> Result<bool> {
-        let pending_edits = self.collect_oversized_kept_tool_result_edits();
-        self.apply_batched_context_edits_async(pending_edits).await
+        let mut pending_edits = Vec::with_capacity(collected.len());
+        let mut savings_records = Vec::with_capacity(collected.len());
+        for (target_id, replacement, raw_bytes, sent_bytes) in collected {
+            pending_edits.push((target_id, replacement));
+            savings_records.push((raw_bytes, sent_bytes));
+        }
+        let applied = self.apply_batched_context_edits_async(pending_edits).await?;
+        if applied {
+            let mut savings = mehh_ai::lock_recover(&self.context_savings);
+            for (raw_bytes, sent_bytes) in savings_records {
+                savings.record(raw_bytes, sent_bytes);
+            }
+        }
+        Ok(applied)
     }
 
     /// Attempts emergency compaction after a context overflow turn. Propagates provider/cancel errors.
@@ -843,18 +839,15 @@ impl AgentSession {
         )
         .await?;
         guard.disarm_and_clear();
-        let prepared = self.session.prepare_append_entries(std::iter::once(
-            crate::session::SessionEntryKind::Compaction {
-                summary: summary.clone(),
-                first_kept_entry_id: prep.first_kept_entry_id,
-                tokens_before: prep.tokens_before,
-            },
-        ))?;
-        let _ = self.session.execute_prepared_append_async(prepared).await?;
-        if let Err(err) = self.persist_working_checklist_after_compaction_async().await {
-            self.pending_warnings.push(format!(
-                "Warning: failed to persist working checklist after compaction: {err}"
-            ));
+        if let Some(warn) = self
+            .apply_prepared_compaction_async(
+                summary.clone(),
+                prep.first_kept_entry_id,
+                prep.tokens_before,
+            )
+            .await?
+        {
+            self.pending_warnings.push(warn);
         }
         Ok(summary)
     }

@@ -400,9 +400,53 @@ mod tests {
                 message: Message::Assistant(ast),
             },
         });
+        entries.push(SessionEntry {
+            id: "e3".to_string(),
+            parent_id: Some("e2".to_string()),
+            timestamp: "2026-11-15T10:02:00.000Z".to_string(),
+            kind: SessionEntryKind::Message {
+                message: Message::ToolResult(mehh_ai::ToolResultMessage {
+                    tool_call_id: "c1".to_string(),
+                    tool_name: "read".to_string(),
+                    content: vec![mehh_ai::ToolResultContentBlock::Text(
+                        mehh_ai::TextContent {
+                            text: "Contents of src/foo.rs loaded cleanly for inspection.".to_string(),
+                            text_signature: None,
+                        },
+                    )],
+                    details: None,
+                    is_error: false,
+                    duration_ms: None,
+                    usage: None,
+                    timestamp: now_ms(),
+                }),
+            },
+        });
+        entries.push(SessionEntry {
+            id: "e4".to_string(),
+            parent_id: Some("e3".to_string()),
+            timestamp: "2026-11-15T10:03:00.000Z".to_string(),
+            kind: SessionEntryKind::Message {
+                message: Message::ToolResult(mehh_ai::ToolResultMessage {
+                    tool_call_id: "c2".to_string(),
+                    tool_name: "edit".to_string(),
+                    content: vec![mehh_ai::ToolResultContentBlock::Text(
+                        mehh_ai::TextContent {
+                            text: "Updated src/bar.rs successfully with requested change.".to_string(),
+                            text_signature: None,
+                        },
+                    )],
+                    details: None,
+                    is_error: false,
+                    duration_ms: None,
+                    usage: None,
+                    timestamp: now_ms(),
+                }),
+            },
+        });
 
         let prep = prepare_branch_entries(&entries, 100_000);
-        assert_eq!(prep.messages.len(), 2);
+        assert_eq!(prep.messages.len(), 4);
         assert_eq!(prep.read_files, vec!["src/foo.rs"]);
         assert_eq!(prep.modified_files, vec!["src/bar.rs"]);
         assert!(prep.total_tokens > 0);
@@ -876,6 +920,40 @@ mod tests {
                             thought_signature: None,
                         },
                     ])),
+                },
+            },
+            SessionEntry {
+                id: "t1".into(),
+                parent_id: Some("a1".into()),
+                timestamp: "2026-01-01T00:00:02.000Z".into(),
+                kind: SessionEntryKind::Message {
+                    message: Message::ToolResult(mehh_ai::ToolResultMessage {
+                        tool_call_id: "tc_r".into(),
+                        tool_name: "read".into(),
+                        content: vec![],
+                        details: None,
+                        is_error: false,
+                        duration_ms: None,
+                        usage: None,
+                        timestamp: 2,
+                    }),
+                },
+            },
+            SessionEntry {
+                id: "t2".into(),
+                parent_id: Some("t1".into()),
+                timestamp: "2026-01-01T00:00:03.000Z".into(),
+                kind: SessionEntryKind::Message {
+                    message: Message::ToolResult(mehh_ai::ToolResultMessage {
+                        tool_call_id: "tc_w".into(),
+                        tool_name: "write".into(),
+                        content: vec![],
+                        details: None,
+                        is_error: false,
+                        duration_ms: None,
+                        usage: None,
+                        timestamp: 3,
+                    }),
                 },
             },
         ];
