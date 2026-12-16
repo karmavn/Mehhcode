@@ -59,6 +59,33 @@ fn normalize_root_key(path: &Path) -> PathBuf {
     }
 }
 
+/// Builds a sorted workspace `WalkBuilder` that includes dotfiles (except `.git`),
+/// honors repo-local `.gitignore`/`.git/info/exclude`, and excludes protected
+/// credential files unless `include_protected` is `true`.
+pub(crate) fn build_workspace_walker(root: &Path, include_protected: bool) -> WalkBuilder {
+    let mut walker = WalkBuilder::new(root);
+    walker
+        .hidden(false)
+        .git_ignore(true)
+        .git_global(false)
+        .git_exclude(true)
+        .require_git(false)
+        .sort_by_file_name(|a, b| a.cmp(b))
+        .filter_entry(move |e| {
+            if e.depth() == 0 {
+                return true;
+            }
+            let Some(name) = e.file_name().to_str() else {
+                return true;
+            };
+            if name == ".git" {
+                return false;
+            }
+            include_protected || !context::is_protected_credential_name(name)
+        });
+    walker
+}
+
 /// Returns a cached (or freshly walked) bounded workspace file index rooted at `root`.
 /// Skips `.git` always, respects `.gitignore` (even without `.git`), and filters out
 /// protected credential files unless `include_protected` is true.
@@ -89,26 +116,7 @@ pub fn get_or_build_workspace_index(
         }
     }
 
-    let mut walker = WalkBuilder::new(root);
-    walker
-        .hidden(false)
-        .git_ignore(true)
-        .git_global(false)
-        .git_exclude(true)
-        .require_git(false)
-        .sort_by_file_name(|a, b| a.cmp(b))
-        .filter_entry(move |e| {
-            if e.depth() == 0 {
-                return true;
-            }
-            let Some(name) = e.file_name().to_str() else {
-                return true;
-            };
-            if name == ".git" {
-                return false;
-            }
-            include_protected || !context::is_protected_credential_name(name)
-        });
+    let walker = build_workspace_walker(root, include_protected);
 
     let mut built = Vec::new();
     let mut truncated = false;

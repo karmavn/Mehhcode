@@ -692,18 +692,7 @@ fn analyze_repo_map(
     }
 
     if !used_shared {
-        let mut builder = WalkBuilder::new(dir_path);
-        builder
-            .standard_filters(true)
-            .require_git(false)
-            .sort_by_file_name(|a, b| a.cmp(b))
-            .filter_entry(move |entry| {
-                let name = entry.file_name().to_string_lossy();
-                if name == ".git" {
-                    return false;
-                }
-                explicit_protected || !context::is_protected_credential_name(&name)
-            });
+        let builder = crate::core::index::build_workspace_walker(dir_path, explicit_protected);
         for entry in builder.build().flatten() {
             if cancel.is_cancelled() {
                 return Err("Tool execution cancelled".to_string());

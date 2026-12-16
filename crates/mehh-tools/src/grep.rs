@@ -153,46 +153,14 @@ fn is_known_binary_extension(path: &std::path::Path) -> bool {
     let Some(ext) = path.extension().and_then(|s| s.to_str()) else {
         return false;
     };
-    matches!(
-        ext.to_ascii_lowercase().as_str(),
-        "png"
-            | "jpg"
-            | "jpeg"
-            | "gif"
-            | "webp"
-            | "ico"
-            | "pdf"
-            | "zip"
-            | "tar"
-            | "gz"
-            | "bz2"
-            | "xz"
-            | "7z"
-            | "wasm"
-            | "exe"
-            | "dll"
-            | "so"
-            | "dylib"
-            | "pdb"
-            | "o"
-            | "a"
-            | "rlib"
-            | "rmeta"
-            | "class"
-            | "jar"
-            | "pyc"
-            | "ttf"
-            | "otf"
-            | "woff"
-            | "woff2"
-            | "mp3"
-            | "mp4"
-            | "mov"
-            | "avi"
-            | "sqlite"
-            | "db"
-            | "bin"
-    )
+    const BINARY_EXTS: &[&str] = &[
+        "png", "jpg", "jpeg", "gif", "webp", "ico", "pdf", "zip", "tar", "gz", "bz2", "xz", "7z",
+        "wasm", "exe", "dll", "so", "dylib", "pdb", "o", "a", "rlib", "rmeta", "class", "jar",
+        "pyc", "ttf", "otf", "woff", "woff2", "mp3", "mp4", "mov", "avi", "sqlite", "db", "bin",
+    ];
+    BINARY_EXTS
+        .iter()
+        .any(|known| ext.eq_ignore_ascii_case(known))
 }
 
 fn read_grep_file_probed(path: &std::path::Path) -> std::io::Result<BoundedGrepFile> {
@@ -210,9 +178,6 @@ fn read_grep_file_probed(path: &std::path::Path) -> std::io::Result<BoundedGrepF
     }
     if probe[..probe_len].contains(&0) {
         return Ok(BoundedGrepFile::Binary);
-    }
-    if (probe_len as u64) > GREP_MAX_FILE_BYTES {
-        return Ok(BoundedGrepFile::TooLarge);
     }
     if probe_len < GREP_PROBE_BYTES {
         return Ok(BoundedGrepFile::Text(probe[..probe_len].to_vec()));
@@ -252,7 +217,11 @@ fn read_grep_file_bounded(path: &std::path::Path) -> std::io::Result<Option<Vec<
     }
 }
 
-fn extract_literal_prefilter(pattern: &str, literal: bool, ignore_case: bool) -> Option<(String, bool)> {
+fn build_bytes_prefilter(
+    pattern: &str,
+    literal: bool,
+    ignore_case: bool,
+) -> Option<regex::bytes::Regex> {
     if pattern.is_empty() {
         return None;
     }
@@ -266,15 +235,10 @@ fn extract_literal_prefilter(pattern: &str, literal: bool, ignore_case: bool) ->
     if !is_plain_literal {
         return None;
     }
-    if ignore_case {
-        if pattern.is_ascii() {
-            Some((pattern.to_ascii_lowercase(), true))
-        } else {
-            None
-        }
-    } else {
-        Some((pattern.to_string(), false))
-    }
+    regex::bytes::RegexBuilder::new(&regex::escape(pattern))
+        .case_insensitive(ignore_case)
+        .build()
+        .ok()
 }
 
 const GREP_MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;
@@ -423,7 +387,7 @@ impl AgentTool for GrepTool {
             None
         };
 
-        let literal_prefilter = extract_literal_prefilter(pattern, literal, ignore_case);
+        let bytes_prefilter = build_bytes_prefilter(pattern, literal, ignore_case);
         let target_path = self.resolve_path(&search_path_str)?;
         let explicit_protected = context::path_targets_protected_credential(&self.cwd, &target_path);
         let cwd = self.cwd.clone();
@@ -609,9 +573,6 @@ impl AgentTool for GrepTool {
                                 display: &str,
                                 batch_limit: usize|
                  -> Option<(Vec<String>, usize, Vec<usize>)> {
-                    if is_known_binary_extension(file_path) {
-                        return None;
-                    }
                     // Probe the first 8 KiB first for NUL bytes, then still scan the remaining
                     // bounded bytes for NUL past byte 8 KiB.
                     let bytes = match read_grep_file_probed(file_path) {
@@ -622,14 +583,8 @@ impl AgentTool for GrepTool {
                         }
                         Ok(BoundedGrepFile::Binary) | Err(_) => return None,
                     };
-                    if let Some((ref needle, ascii_ci)) = literal_prefilter {
-                        let maybe_hit = if ascii_ci {
-                            crate::core::text::contains_ascii_ci(&bytes, needle.as_bytes())
-                        } else {
-                            let needle_bytes = needle.as_bytes();
-                            bytes.windows(needle_bytes.len()).any(|w| w == needle_bytes)
-                        };
-                        if !maybe_hit {
+                    if let Some(ref prefilter) = bytes_prefilter {
+                        if !prefilter.is_match(&bytes) {
                             return None;
                         }
                     }
@@ -1278,5 +1233,27 @@ line13\r
             _ => panic!("expected text"),
         };
         assert_eq!(txt, "ok.rs:1:fn NeedLe_hit() {}");
+    }
+
+    #[tokio::test]
+    async fn grep_unicode_ignore_case_literal_prefilter_matches_non_ascii() {
+        let dir = crate::TempTestDir::new("grep_unicode_prefilter");
+        std::fs::write(dir.path().join("u.txt"), "prefix CAF\u{00c9} suffix\n").unwrap();
+        std::fs::write(dir.path().join("miss.txt"), "prefix latte suffix\n").unwrap();
+
+        let tool = GrepTool::new(dir.path().to_path_buf());
+        let params = json!({ "pattern": "caf\u{00e9}", "ignoreCase": true, "literal": true })
+            .as_object()
+            .unwrap()
+            .clone();
+        let res = tool
+            .execute("tc_u", params, CancellationToken::new(), None)
+            .await
+            .unwrap();
+        let txt = match &res.content[0] {
+            mehh_ai::ToolResultContentBlock::Text(t) => t.text.clone(),
+            _ => panic!("expected text"),
+        };
+        assert_eq!(txt, "u.txt:1:prefix CAF\u{00c9} suffix");
     }
 }

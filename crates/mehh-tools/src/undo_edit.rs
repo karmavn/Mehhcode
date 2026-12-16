@@ -290,7 +290,7 @@ impl EditUndoStoreInner {
         self.total_bytes = total;
     }
 
-    fn detach_tx_from_snapshots(&mut self, initial_tx_id: u64) {
+    fn detach_tx_from_snapshots(&mut self, initial_tx_id: u64) -> bool {
         let mut worklist = VecDeque::from([initial_tx_id]);
         let mut seen_tids = HashSet::from([initial_tx_id]);
         let mut bytes_changed = false;
@@ -340,9 +340,10 @@ impl EditUndoStoreInner {
         if bytes_changed {
             self.recompute_total_bytes();
         }
+        bytes_changed
     }
 
-    fn remove_tx_by_id(&mut self, tx_id: u64, clear_linked_snapshots: bool) {
+    fn remove_tx_by_id(&mut self, tx_id: u64, clear_linked_snapshots: bool) -> bool {
         self.transactions.retain(|tx| tx.id != tx_id);
         if clear_linked_snapshots {
             let mut empty_keys = Vec::new();
@@ -375,8 +376,9 @@ impl EditUndoStoreInner {
             for key in changed_keys {
                 self.bump_file_revision(&key);
             }
+            false
         } else {
-            self.detach_tx_from_snapshots(tx_id);
+            self.detach_tx_from_snapshots(tx_id)
         }
     }
 
@@ -412,8 +414,9 @@ impl EditUndoStoreInner {
                 self.bump_file_revision(&oldest_key);
             }
             if let Some(old_tid) = evicted_tx_id {
-                self.remove_tx_by_id(old_tid, false);
-                self.recompute_total_bytes();
+                if !self.remove_tx_by_id(old_tid, false) {
+                    self.recompute_total_bytes();
+                }
             } else if needs_recompute {
                 self.recompute_total_bytes();
             } else {
@@ -904,12 +907,18 @@ impl EditUndoStore {
                 .back()
                 .ok_or_else(|| "Undo is unavailable: no previous edit transaction was recorded".to_string())?;
             let mut paths = Vec::with_capacity(tx.ops.len() * 2);
+            let mut seen_paths = HashSet::with_capacity(tx.ops.len() * 2);
+            let mut push_unique = |p: &Path| {
+                if seen_paths.insert(p.to_path_buf()) {
+                    paths.push(p.to_path_buf());
+                }
+            };
             for op in &tx.ops {
                 match op {
                     UndoOp::RestoreExisted { path, target, .. }
                     | UndoOp::DeleteCreated { path, target, .. } => {
-                        paths.push(path.clone());
-                        paths.push(target.clone());
+                        push_unique(path);
+                        push_unique(target);
                     }
                     UndoOp::RevertMove {
                         from_path,
@@ -918,10 +927,10 @@ impl EditUndoStore {
                         to_target,
                         ..
                     } => {
-                        paths.push(from_path.clone());
-                        paths.push(to_path.clone());
-                        paths.push(from_target.clone());
-                        paths.push(to_target.clone());
+                        push_unique(from_path);
+                        push_unique(to_path);
+                        push_unique(from_target);
+                        push_unique(to_target);
                     }
                 }
             }
@@ -3471,5 +3480,48 @@ mod tests {
             std::fs::metadata(&script).unwrap().permissions().mode() & 0o777,
             0o755
         );
+    }
+
+    #[test]
+    fn evict_for_budget_with_shared_tx_snapshots_evicts_only_until_under_budget() {
+        let store = EditUndoStore::new();
+        let big = 3 * 1024 * 1024;
+        // Push 5 single-file transactions (5 * 3 MiB = 15 MiB <= 16 MiB),
+        // each sharing an Arc<[u8]> between snapshots and transactions.
+        for i in 0..5 {
+            let p = PathBuf::from(format!("/virtual/file_{i}.txt"));
+            let k = get_mutation_queue_key(&p);
+            assert!(store.push_single_file_tx(
+                k,
+                p.clone(),
+                p,
+                Some(vec![b'a' + (i as u8); big]),
+                [i as u8; 32],
+                format!("tx {i}"),
+            ));
+        }
+
+        // Now ask evict_for_budget to make room for 4 MiB incoming:
+        // Total = 15 MiB; incoming = 4 MiB -> needs total_bytes <= 12 MiB.
+        // Evicting tx 0 (3 MiB) reduces total_bytes to 12 MiB (12 + 4 = 16 <= 16 MiB),
+        // stopping immediately and preserving files 1..5 untouched.
+        {
+            let mut inner = store.lock_inner();
+            assert_eq!(inner.total_bytes, 5 * big);
+            inner.evict_for_budget(1, 4 * 1024 * 1024);
+            assert!(
+                inner.total_bytes + 4 * 1024 * 1024 <= MAX_TOTAL_UNDO_BYTES,
+                "total_bytes={} must leave room for 4 MiB incoming",
+                inner.total_bytes
+            );
+            assert_eq!(inner.total_bytes, 4 * big);
+            assert_eq!(inner.order.len(), 4);
+            let k0 = get_mutation_queue_key(&PathBuf::from("/virtual/file_0.txt"));
+            assert!(!inner.snapshots.contains_key(&k0), "expected file_0 evicted");
+            for i in 1..5 {
+                let k = get_mutation_queue_key(&PathBuf::from(format!("/virtual/file_{i}.txt")));
+                assert!(inner.snapshots.contains_key(&k), "expected file_{i} kept");
+            }
+        }
     }
 }

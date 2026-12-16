@@ -198,7 +198,6 @@ impl AgentTool for FindTool {
             let mut total_bytes = 0usize;
             let mut byte_cap_reached = false;
             let mut result_cap_reached = false;
-            let pattern_has_slash = pattern_str.contains('/') || pattern_str.contains('\\');
             let pat_lower = if !has_glob_magic {
                 Some(pattern_str.to_lowercase())
             } else {
@@ -206,39 +205,27 @@ impl AgentTool for FindTool {
             };
             let pat_is_ascii = pat_lower.as_deref().is_some_and(str::is_ascii);
 
-            let matches_candidate = |rel_str: &str, file_name: &str| -> bool {
-                if let Some(ref matcher) = glob_matcher {
-                    if matcher.is_match(rel_str) || matcher.is_match(file_name) {
-                        return true;
-                    }
-                }
-                if let Some(ref pat_l) = pat_lower {
-                    if !pattern_has_slash {
-                        if pat_is_ascii {
-                            if crate::core::text::contains_ascii_ci(
-                                file_name.as_bytes(),
-                                pat_l.as_bytes(),
-                            ) {
-                                return true;
-                            }
-                        } else if file_name.to_lowercase().contains(pat_l) {
+            let matches_candidate =
+                |rel_str: &str, file_name: &str, rel_lower_opt: Option<&str>| -> bool {
+                    if let Some(ref matcher) = glob_matcher {
+                        if matcher.is_match(rel_str) || matcher.is_match(file_name) {
                             return true;
                         }
                     }
-                    if pat_is_ascii {
-                        return crate::core::text::contains_ascii_ci(
-                            file_name.as_bytes(),
-                            pat_l.as_bytes(),
-                        ) || crate::core::text::contains_ascii_ci(
-                            rel_str.as_bytes(),
-                            pat_l.as_bytes(),
-                        );
+                    if let Some(ref pat_l) = pat_lower {
+                        if pat_is_ascii {
+                            if let Some(rel_lower_slice) = rel_lower_opt {
+                                return rel_lower_slice.contains(pat_l);
+                            }
+                            return crate::core::text::contains_ascii_ci(
+                                rel_str.as_bytes(),
+                                pat_l.as_bytes(),
+                            );
+                        }
+                        return rel_str.to_lowercase().contains(pat_l);
                     }
-                    return file_name.to_lowercase().contains(pat_l)
-                        || rel_str.to_lowercase().contains(pat_l);
-                }
-                false
-            };
+                    false
+                };
 
             // Try shared workspace index when search_path is inside cwd; fall back to
             // targeted WalkBuilder if search_path is outside cwd or index truncated a subdir search.
@@ -263,19 +250,20 @@ impl AgentTool for FindTool {
                     } else {
                         Some(format!("{sub_prefix}/"))
                     };
+                    let pfx_len = prefix_with_slash.as_deref().map_or(0, str::len);
                     for entry in snap.entries.iter() {
                         if cancel_clone.is_cancelled() {
                             return Err("Tool execution cancelled".to_string());
                         }
-                        let rel_str = match prefix_with_slash.as_deref() {
-                            Some(pfx) => match entry.rel_path.strip_prefix(pfx) {
-                                Some(stripped) => stripped,
-                                None => continue,
-                            },
-                            None => entry.rel_path.as_str(),
-                        };
-                        let file_name = rel_str.rsplit('/').next().unwrap_or(rel_str);
-                        if matches_candidate(rel_str, file_name) {
+                        if let Some(pfx) = prefix_with_slash.as_deref() {
+                            if !entry.rel_path.starts_with(pfx) {
+                                continue;
+                            }
+                        }
+                        let rel_str = &entry.rel_path[pfx_len..];
+                        let file_name = &entry.rel_path[entry.file_name_start..];
+                        let rel_lower_opt = pat_is_ascii.then(|| &entry.rel_lower[pfx_len..]);
+                        if matches_candidate(rel_str, file_name, rel_lower_opt) {
                             if total_matched >= FIND_MAX_RESULTS {
                                 result_cap_reached = true;
                                 break;
@@ -288,23 +276,7 @@ impl AgentTool for FindTool {
             }
 
             if !used_shared_index {
-                let mut walker = ignore::WalkBuilder::new(&search_path);
-                walker.hidden(false);
-                walker.git_ignore(true);
-                walker.require_git(false);
-                walker.sort_by_file_name(|a, b| a.cmp(b));
-                walker.filter_entry(move |e| {
-                    if e.depth() == 0 {
-                        return true;
-                    }
-                    let Some(name) = e.file_name().to_str() else {
-                        return true;
-                    };
-                    if name == ".git" {
-                        return false;
-                    }
-                    explicit_protected || !context::is_protected_credential_name(name)
-                });
+                let walker = crate::core::index::build_workspace_walker(&search_path, explicit_protected);
 
                 for entry_res in walker.build() {
                     if cancel_clone.is_cancelled() {
@@ -330,7 +302,7 @@ impl AgentTool for FindTool {
                         raw_lossy
                     };
 
-                    if matches_candidate(rel_str.as_ref(), file_name) {
+                    if matches_candidate(rel_str.as_ref(), file_name, None) {
                         if total_matched >= FIND_MAX_RESULTS {
                             result_cap_reached = true;
                             break;
@@ -607,5 +579,72 @@ mod tests {
             sub_txt.contains("sub/mid.rs") && sub_txt.contains("sub/Zeta.rs"),
             "no-slash pattern must fall back to rel_str for directory matches: {sub_txt}"
         );
+    }
+
+    #[tokio::test]
+    async fn find_matches_unicode_and_slash_patterns_with_file_name_start() {
+        let dir = crate::TempTestDir::new("find_unicode_subdir");
+        let sub = dir.path().join("subdir_long_prefix");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("CAFÉ.rs"), "pub fn cafe() {}\n").unwrap();
+        std::fs::write(sub.join("a.rs"), "pub fn a() {}\n").unwrap();
+        std::fs::write(dir.path().join("noise.txt"), "noise\n").unwrap();
+
+        let tool = FindTool::new(dir.path().to_path_buf());
+
+        // 1. Subdirectory search with shared index active (entry.file_name_start > rel_str.len() for "a.rs")
+        let sub_res = tool
+            .execute(
+                "tc_sub_short",
+                json!({ "pattern": "a", "path": "subdir_long_prefix" })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                CancellationToken::new(),
+                None,
+            )
+            .await
+            .unwrap();
+        let sub_txt = match &sub_res.content[0] {
+            mehh_ai::ToolResultContentBlock::Text(t) => t.text.clone(),
+            _ => panic!("expected text"),
+        };
+        assert!(sub_txt.contains("a.rs"), "expected a.rs in: {sub_txt}");
+        assert!(!sub_txt.contains("noise.txt"));
+
+        // 2. Non-ASCII case-insensitive pattern ("café" matches "CAFÉ.rs")
+        let uni_res = tool
+            .execute(
+                "tc_uni",
+                json!({ "pattern": "caf\u{00e9}" }).as_object().unwrap().clone(),
+                CancellationToken::new(),
+                None,
+            )
+            .await
+            .unwrap();
+        let uni_txt = match &uni_res.content[0] {
+            mehh_ai::ToolResultContentBlock::Text(t) => t.text.clone(),
+            _ => panic!("expected text"),
+        };
+        assert!(
+            uni_txt.contains("subdir_long_prefix/CAF\u{00c9}.rs"),
+            "expected Unicode casefolded match in: {uni_txt}"
+        );
+
+        // 3. Slash pattern ("prefix/a") must still match relative path inside subdir
+        let slash_res = tool
+            .execute(
+                "tc_slash",
+                json!({ "pattern": "prefix/a" }).as_object().unwrap().clone(),
+                CancellationToken::new(),
+                None,
+            )
+            .await
+            .unwrap();
+        let slash_txt = match &slash_res.content[0] {
+            mehh_ai::ToolResultContentBlock::Text(t) => t.text.clone(),
+            _ => panic!("expected text"),
+        };
+        assert!(slash_txt.contains("subdir_long_prefix/a.rs"), "got: {slash_txt}");
     }
 }
