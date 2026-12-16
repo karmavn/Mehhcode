@@ -235,11 +235,99 @@ fn spawn_cancel_notification(
     }
 }
 
+const RESPONSE_FALLBACK_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_RESPONSE_FALLBACK_TASKS: usize = 32;
+
+fn notify_error_listeners(
+    error_listeners: &Arc<std::sync::Mutex<Vec<ErrorListener>>>,
+    closed: &Arc<AtomicBool>,
+    msg: String,
+) {
+    if closed.load(Ordering::SeqCst) {
+        return;
+    }
+    let listeners = {
+        let list = lock_std(error_listeners);
+        list.clone()
+    };
+    for listener in listeners {
+        listener(msg.clone());
+    }
+}
+
+fn enqueue_response_with_timeout(
+    writer_tx: &tokio::sync::mpsc::Sender<JsonRpcMessage>,
+    resp: JsonRpcResponse,
+    fallback_permits: &Arc<tokio::sync::Semaphore>,
+    error_listeners: &Arc<std::sync::Mutex<Vec<ErrorListener>>>,
+    closed: &Arc<AtomicBool>,
+    timeout: Duration,
+) {
+    match writer_tx.try_send(JsonRpcMessage::Response(resp)) {
+        Ok(()) => {}
+        Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+            notify_error_listeners(
+                error_listeners,
+                closed,
+                "MCP writer channel closed; dropped server response".to_string(),
+            );
+        }
+        Err(tokio::sync::mpsc::error::TrySendError::Full(msg)) => {
+            match (
+                fallback_permits.clone().try_acquire_owned(),
+                tokio::runtime::Handle::try_current(),
+            ) {
+                (Ok(permit), Ok(handle)) => {
+                    let tx = writer_tx.clone();
+                    let err_listeners = error_listeners.clone();
+                    let closed_flag = closed.clone();
+                    handle.spawn(async move {
+                        let _permit = permit;
+                        match tokio::time::timeout(timeout, tx.send(msg)).await {
+                            Ok(Ok(())) => {}
+                            Ok(Err(_)) => notify_error_listeners(
+                                &err_listeners,
+                                &closed_flag,
+                                "MCP writer channel closed while delivering buffered response"
+                                    .to_string(),
+                            ),
+                            Err(_) => notify_error_listeners(
+                                &err_listeners,
+                                &closed_flag,
+                                "Timed out waiting for MCP writer channel capacity; dropped response"
+                                    .to_string(),
+                            ),
+                        }
+                    });
+                }
+                _ => {
+                    notify_error_listeners(
+                        error_listeners,
+                        closed,
+                        "MCP writer fallback capacity exhausted; dropped server response"
+                            .to_string(),
+                    );
+                }
+            }
+        }
+    }
+}
+
 fn enqueue_response(
     writer_tx: &tokio::sync::mpsc::Sender<JsonRpcMessage>,
     resp: JsonRpcResponse,
+    fallback_permits: &Arc<tokio::sync::Semaphore>,
+    error_listeners: &Arc<std::sync::Mutex<Vec<ErrorListener>>>,
+    closed: &Arc<AtomicBool>,
 ) {
-    let _ = writer_tx.try_send(JsonRpcMessage::Response(resp));
+    enqueue_response_with_timeout(
+        writer_tx,
+        resp,
+        fallback_permits,
+        error_listeners,
+        closed,
+        RESPONSE_FALLBACK_TIMEOUT,
+    );
 }
 
 /// RAII cleanup for an in-flight request. If the caller's future is dropped
@@ -376,6 +464,8 @@ impl McpClient {
         let roots_reader = roots_arc.clone();
 
         let incoming_permits = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_SERVER_REQUESTS));
+        let response_fallback_permits =
+            Arc::new(tokio::sync::Semaphore::new(MAX_RESPONSE_FALLBACK_TASKS));
         let reader_handle = tokio::spawn(async move {
             let mut last_transport_err: Option<String> = None;
             while let Some(msg_res) = transport_reader.recv().await {
@@ -416,7 +506,13 @@ impl McpClient {
                                         format!("Duplicate in-flight request id: {key}"),
                                         None,
                                     );
-                                    enqueue_response(&writer_tx, resp);
+                                    enqueue_response(
+                                        &writer_tx,
+                                        resp,
+                                        &response_fallback_permits,
+                                        &err_reader,
+                                        &closed_reader,
+                                    );
                                     continue;
                                 }
                             }
@@ -429,7 +525,13 @@ impl McpClient {
                                         "Too many concurrent server requests",
                                         None,
                                     );
-                                    enqueue_response(&writer_tx, resp);
+                                    enqueue_response(
+                                        &writer_tx,
+                                        resp,
+                                        &response_fallback_permits,
+                                        &err_reader,
+                                        &closed_reader,
+                                    );
                                     continue;
                                 }
                             };
@@ -468,13 +570,25 @@ impl McpClient {
                             tasks_guard.insert(key, handle);
                         } else if req.method == "ping" {
                             let resp = JsonRpcResponse::success(req.id, serde_json::json!({}));
-                            enqueue_response(&writer_tx, resp);
+                            enqueue_response(
+                                &writer_tx,
+                                resp,
+                                &response_fallback_permits,
+                                &err_reader,
+                                &closed_reader,
+                            );
                         } else if req.method == "roots/list" {
                             let resp = JsonRpcResponse::success(
                                 req.id,
                                 serde_json::json!({ "roots": *roots_reader }),
                             );
-                            enqueue_response(&writer_tx, resp);
+                            enqueue_response(
+                                &writer_tx,
+                                resp,
+                                &response_fallback_permits,
+                                &err_reader,
+                                &closed_reader,
+                            );
                         } else {
                             let resp = JsonRpcResponse::error(
                                 req.id,
@@ -482,7 +596,13 @@ impl McpClient {
                                 format!("Method not found: {}", req.method),
                                 None,
                             );
-                            enqueue_response(&writer_tx, resp);
+                            enqueue_response(
+                                &writer_tx,
+                                resp,
+                                &response_fallback_permits,
+                                &err_reader,
+                                &closed_reader,
+                            );
                         }
                     }
                     Ok(JsonRpcMessage::Notification(notif)) => {
@@ -525,13 +645,7 @@ impl McpClient {
                     Err(e) => {
                         let err_msg = format!("MCP transport error: {e}");
                         last_transport_err = Some(err_msg.clone());
-                        let err_listeners = {
-                            let list = lock_std(&err_reader);
-                            list.clone()
-                        };
-                        for listener in err_listeners {
-                            listener(err_msg.clone());
-                        }
+                        notify_error_listeners(&err_reader, &closed_reader, err_msg);
                     }
                 }
             }
@@ -2752,5 +2866,94 @@ mod client_tests {
             "stale transport error must be cleared by subsequent Ok message: {msg}"
         );
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn enqueue_response_full_channel_does_not_block_reader_and_caps_fallback() {
+        let (writer_tx, mut writer_rx) = tokio::sync::mpsc::channel::<JsonRpcMessage>(1);
+        let fallback_permits = Arc::new(tokio::sync::Semaphore::new(1));
+        let err_listeners: Arc<std::sync::Mutex<Vec<ErrorListener>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_errors = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen_clone = seen_errors.clone();
+        err_listeners
+            .lock()
+            .unwrap()
+            .push(Arc::new(move |msg: String| {
+                seen_clone.lock().unwrap().push(msg);
+            }));
+        let closed = Arc::new(AtomicBool::new(false));
+
+        // 1. Fill channel so try_send hits TrySendError::Full.
+        writer_tx
+            .try_send(JsonRpcMessage::Notification(JsonRpcNotification::new(
+                "fill", None,
+            )))
+            .unwrap();
+
+        // 2. Enqueue first fallback response: must return immediately without blocking and deliver once drained.
+        enqueue_response_with_timeout(
+            &writer_tx,
+            JsonRpcResponse::success(serde_json::json!(1), serde_json::json!({ "ok": 1 })),
+            &fallback_permits,
+            &err_listeners,
+            &closed,
+            Duration::from_millis(200),
+        );
+        // Drain filler + confirm fallback response arrives.
+        let _filler = writer_rx.recv().await.unwrap();
+        let delivered = tokio::time::timeout(Duration::from_millis(300), writer_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        match delivered {
+            JsonRpcMessage::Response(r) => assert_eq!(r.id, serde_json::json!(1)),
+            other => panic!("expected Response, got {other:?}"),
+        }
+        assert!(seen_errors.lock().unwrap().is_empty());
+
+        // 3. Fill channel again and saturate the 1 fallback permit without draining:
+        //    first fallback acquires the permit and times out; second immediate call hits permit cap.
+        writer_tx
+            .try_send(JsonRpcMessage::Notification(JsonRpcNotification::new(
+                "fill2", None,
+            )))
+            .unwrap();
+        enqueue_response_with_timeout(
+            &writer_tx,
+            JsonRpcResponse::success(serde_json::json!(2), serde_json::json!({ "ok": 2 })),
+            &fallback_permits,
+            &err_listeners,
+            &closed,
+            Duration::from_millis(25),
+        );
+        enqueue_response_with_timeout(
+            &writer_tx,
+            JsonRpcResponse::success(serde_json::json!(3), serde_json::json!({ "ok": 3 })),
+            &fallback_permits,
+            &err_listeners,
+            &closed,
+            Duration::from_millis(25),
+        );
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let errs = seen_errors.lock().unwrap().clone();
+        assert!(
+            errs.len() >= 2,
+            "expected saturation + timeout errors surfaced to listeners, got {errs:?}"
+        );
+
+        // 4. After closed=true, saturation must NOT emit spurious listener noise.
+        closed.store(true, Ordering::SeqCst);
+        let before = seen_errors.lock().unwrap().len();
+        enqueue_response_with_timeout(
+            &writer_tx,
+            JsonRpcResponse::success(serde_json::json!(4), serde_json::json!({ "ok": 4 })),
+            &fallback_permits,
+            &err_listeners,
+            &closed,
+            Duration::from_millis(25),
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(seen_errors.lock().unwrap().len(), before);
     }
 }

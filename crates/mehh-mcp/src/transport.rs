@@ -303,14 +303,28 @@ fn quote_cmd_arg(arg: &str) -> anyhow::Result<String> {
 }
 
 #[cfg(windows)]
-fn build_stdio_command(command: &str, args: &[String], env: &HashMap<String, String>) -> anyhow::Result<Command> {
+enum WindowsStdioSpec {
+    CmdBatch {
+        cmd_exe: String,
+        inner_args: String,
+    },
+    Direct {
+        program: std::path::PathBuf,
+    },
+}
+
+#[cfg(windows)]
+fn prepare_windows_stdio_spec(
+    command: &str,
+    args: &[String],
+    env: &HashMap<String, String>,
+) -> anyhow::Result<WindowsStdioSpec> {
     let resolved = resolve_windows_command(command, env);
     let ext = resolved
         .extension()
         .and_then(|e| e.to_str())
         .map(|e| e.to_ascii_lowercase());
     if matches!(ext.as_deref(), Some("cmd" | "bat")) {
-        use std::os::windows::process::CommandExt;
         let cmd_exe = std::env::var("SystemRoot")
             .map(|r| format!("{r}\\System32\\cmd.exe"))
             .unwrap_or_else(|_| "cmd.exe".to_string());
@@ -320,15 +334,33 @@ fn build_stdio_command(command: &str, args: &[String], env: &HashMap<String, Str
         for arg in args {
             parts.push(quote_cmd_arg(arg)?);
         }
-        let inner = parts.join(" ");
-        let mut cmd = Command::new(cmd_exe);
-        cmd.args(["/d", "/s", "/v:off", "/c"]);
-        cmd.as_std_mut().raw_arg(format!("\"{inner}\""));
-        Ok(cmd)
+        Ok(WindowsStdioSpec::CmdBatch {
+            cmd_exe,
+            inner_args: parts.join(" "),
+        })
     } else {
-        let mut cmd = Command::new(resolved);
-        cmd.args(args);
-        Ok(cmd)
+        Ok(WindowsStdioSpec::Direct { program: resolved })
+    }
+}
+
+#[cfg(windows)]
+fn build_stdio_command(command: &str, args: &[String], env: &HashMap<String, String>) -> anyhow::Result<Command> {
+    match prepare_windows_stdio_spec(command, args, env)? {
+        WindowsStdioSpec::CmdBatch {
+            cmd_exe,
+            inner_args,
+        } => {
+            use std::os::windows::process::CommandExt;
+            let mut cmd = Command::new(cmd_exe);
+            cmd.args(["/d", "/s", "/v:off", "/c"]);
+            cmd.as_std_mut().raw_arg(format!("\"{inner_args}\""));
+            Ok(cmd)
+        }
+        WindowsStdioSpec::Direct { program } => {
+            let mut cmd = Command::new(program);
+            cmd.args(args);
+            Ok(cmd)
+        }
     }
 }
 
@@ -365,30 +397,19 @@ fn build_windows_raw_stdio_cmdline(
     args: &[String],
     env: &HashMap<String, String>,
 ) -> anyhow::Result<(String, Vec<String>, Option<String>)> {
-    let resolved = resolve_windows_command(command, env);
-    let ext = resolved
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|e| e.to_ascii_lowercase());
-    if matches!(ext.as_deref(), Some("cmd" | "bat")) {
-        let cmd_exe = std::env::var("SystemRoot")
-            .map(|r| format!("{r}\\System32\\cmd.exe"))
-            .unwrap_or_else(|_| "cmd.exe".to_string());
-        let resolved_str = resolved.to_string_lossy();
-        let mut parts = Vec::with_capacity(args.len() + 1);
-        parts.push(quote_cmd_arg(&resolved_str)?);
-        for arg in args {
-            parts.push(quote_cmd_arg(arg)?);
+    match prepare_windows_stdio_spec(command, args, env)? {
+        WindowsStdioSpec::CmdBatch {
+            cmd_exe,
+            inner_args,
+        } => {
+            let raw_cmdline = format!("\"{cmd_exe}\" /d /s /v:off /c \"{inner_args}\"");
+            Ok((cmd_exe, Vec::new(), Some(raw_cmdline)))
         }
-        let inner = parts.join(" ");
-        let raw_cmdline = format!("\"{cmd_exe}\" /d /s /v:off /c \"{inner}\"");
-        Ok((cmd_exe, Vec::new(), Some(raw_cmdline)))
-    } else {
-        Ok((
-            resolved.to_string_lossy().into_owned(),
+        WindowsStdioSpec::Direct { program } => Ok((
+            program.to_string_lossy().into_owned(),
             args.to_vec(),
             None,
-        ))
+        )),
     }
 }
 
@@ -647,15 +668,11 @@ impl StdioTransport {
         let cleanup_guard = inv.take_cleanup_guard();
         let wrapper_used = inv.status.is_enforced() || inv.program != command;
         #[cfg(unix)]
-        let (spawn_env_owned, use_empty_wrapper_env) = if is_bwrap_program(&inv.program) {
-            inject_bwrap_setenv(&mut inv.args, env, &inv.extra_env, strip_proxy_env);
-            (HashMap::new(), true)
-        } else {
-            (HashMap::new(), false)
-        };
+        let empty_env = HashMap::new();
         #[cfg(unix)]
-        let spawn_env_ref = if use_empty_wrapper_env {
-            &spawn_env_owned
+        let spawn_env_ref = if is_bwrap_program(&inv.program) {
+            inject_bwrap_setenv(&mut inv.args, env, &inv.extra_env, strip_proxy_env);
+            &empty_env
         } else {
             env
         };

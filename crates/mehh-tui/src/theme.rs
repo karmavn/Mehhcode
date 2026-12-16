@@ -510,18 +510,22 @@ impl Theme {
         Ok(theme)
     }
 
-    /// Load a theme by name: checks `~/.mehh/agent/themes/<name>.json` (or a direct path),
-    /// supporting `#rrggbb` hex colors converted to `\x1b[38;2;r;g;bm` or valid SGR escapes,
-    /// falling back to `Theme::from_name(...)` / `Theme::dark()`.
-    /// Honors `NO_COLOR` and `TERM=dumb` automatically by downgrading to `ColorProfile::None`.
-    pub fn load(name: Option<&str>) -> Self {
-        let base = match name {
+    fn load_raw(name: Option<&str>) -> Self {
+        match name {
             Some(n) if !n.trim().is_empty() => {
                 let n = n.trim();
                 Self::try_load(n).unwrap_or_else(|_| Self::from_name(n))
             }
             _ => Self::dark(),
-        };
+        }
+    }
+
+    /// Load a theme by name: checks `~/.mehh/agent/themes/<name>.json` (or a direct path),
+    /// supporting `#rrggbb` hex colors converted to `\x1b[38;2;r;g;bm` or valid SGR escapes,
+    /// falling back to `Theme::from_name(...)` / `Theme::dark()`.
+    /// Honors `NO_COLOR` and `TERM=dumb` automatically by downgrading to `ColorProfile::None`.
+    pub fn load(name: Option<&str>) -> Self {
+        let base = Self::load_raw(name);
         if ColorProfile::from_env() == ColorProfile::None {
             base.with_color_profile(ColorProfile::None)
         } else {
@@ -531,7 +535,7 @@ impl Theme {
 
     /// Load a theme configured for the active terminal environment (`ColorProfile::from_env()`).
     pub fn load_for_terminal(name: Option<&str>) -> Self {
-        Self::load(name).with_color_profile(ColorProfile::from_env())
+        Self::load_raw(name).with_color_profile(ColorProfile::from_env())
     }
 
     /// Try to load a theme and adapt it for the active terminal environment (`ColorProfile::from_env()`).
@@ -790,15 +794,16 @@ impl Theme {
         apply_color!(md_link, "mdLink", "md_link", false);
     }
 
-    /// Wrap `text` with `color_code` and reset `\x1b[0m` if `color_code` is non-empty.
+    /// Wrap `text` with `color_code` and `self.reset()` if colored output is active.
     pub fn fg(&self, color_code: &str, text: &str) -> String {
-        if color_code.is_empty() {
+        if self.color_profile == ColorProfile::None || color_code.is_empty() {
             return text.to_string();
         }
-        let mut out = String::with_capacity(color_code.len() + text.len() + 4);
+        let reset = self.reset();
+        let mut out = String::with_capacity(color_code.len() + text.len() + reset.len());
         out.push_str(color_code);
         out.push_str(text);
-        out.push_str("\x1b[0m");
+        out.push_str(reset);
         out
     }
 
@@ -1127,5 +1132,12 @@ mod tests {
         assert_eq!(loaded.color_profile, ColorProfile::None);
         assert_eq!(loaded.accent, "");
         drop(guard);
+    }
+
+    #[test]
+    fn theme_fg_respects_color_profile_none_even_with_non_empty_code() {
+        let plain = Theme::dark().with_color_profile(ColorProfile::None);
+        assert_eq!(plain.fg("\x1b[31m", "hello"), "hello");
+        assert_eq!(plain.bg("\x1b[41m", "world"), "world");
     }
 }

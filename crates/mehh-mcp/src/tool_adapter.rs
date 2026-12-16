@@ -157,8 +157,16 @@ async fn decode_base64_maybe_blocking(blob: &str) -> anyhow::Result<Vec<u8>> {
     }
 }
 
+fn normalize_mime_base(mime: &str) -> String {
+    mime.split(';')
+        .next()
+        .unwrap_or(mime)
+        .trim()
+        .to_ascii_lowercase()
+}
+
 fn is_text_mime_type(mime: &str) -> bool {
-    let clean = mime.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    let clean = normalize_mime_base(mime);
     clean.starts_with("text/")
         || clean == "application/json"
         || clean.ends_with("+json")
@@ -604,7 +612,14 @@ pub async fn convert_mcp_result_with_saver(
                 text_parts.push(text);
             }
             McpContentBlock::Image { data, mime_type } => {
-                push_capped_image(data, mime_type, &mut images, &mut text_parts, &mut total_image_bytes);
+                let mime_base = normalize_mime_base(&mime_type);
+                push_capped_image(
+                    data,
+                    mime_base,
+                    &mut images,
+                    &mut text_parts,
+                    &mut total_image_bytes,
+                );
             }
             McpContentBlock::Audio { mime_type, .. } => {
                 text_parts.push(format!("[audio {mime_type} omitted]"));
@@ -620,10 +635,11 @@ pub async fn convert_mcp_result_with_saver(
                         .get("mimeType")
                         .and_then(|m| m.as_str())
                         .unwrap_or("application/octet-stream");
-                    if mime.starts_with("image/") {
+                    let mime_base = normalize_mime_base(mime);
+                    if mime_base.starts_with("image/") {
                         push_capped_image(
                             blob.to_string(),
-                            mime.to_string(),
+                            mime_base,
                             &mut images,
                             &mut text_parts,
                             &mut total_image_bytes,
@@ -647,7 +663,7 @@ pub async fn convert_mcp_result_with_saver(
                                             data.len(),
                                             MCP_DISK_WRITE_MAX_BYTES
                                         ));
-                                    } else if is_text_mime_type(mime) {
+                                    } else if is_text_mime_type(&mime_base) {
                                         if let Ok(text) = String::from_utf8(data) {
                                             text_parts.push(text);
                                         } else {
@@ -1375,12 +1391,7 @@ impl AgentTool for ReadMcpResourceTool {
                         .get("mimeType")
                         .and_then(|m| m.as_str())
                         .unwrap_or("application/octet-stream");
-                    let mime_base = mime
-                        .split(';')
-                        .next()
-                        .unwrap_or(mime)
-                        .trim()
-                        .to_ascii_lowercase();
+                    let mime_base = normalize_mime_base(mime);
                     if mime_base.starts_with("image/") {
                         push_capped_image(
                             blob.to_string(),
@@ -1422,17 +1433,10 @@ impl AgentTool for ReadMcpResourceTool {
         let mut details = res;
         if let Some(contents_arr) = details.get_mut("contents").and_then(|v| v.as_array_mut()) {
             for item in contents_arr {
-                let mime_owned = item
+                let mime_base = item
                     .get("mimeType")
                     .and_then(|m| m.as_str())
-                    .unwrap_or("application/octet-stream")
-                    .to_string();
-                let mime_base = mime_owned
-                    .split(';')
-                    .next()
-                    .unwrap_or(&mime_owned)
-                    .trim()
-                    .to_ascii_lowercase();
+                    .map_or_else(|| "application/octet-stream".to_string(), normalize_mime_base);
                 if let Some(blob_val) = item.get_mut("blob") {
                     if let Some(s) = blob_val.as_str() {
                         let should_redact = s.len() > 256
@@ -2531,5 +2535,41 @@ mod tests {
 
         client.close().await.unwrap();
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn convert_mcp_result_normalizes_uppercase_and_parameterized_image_mime_in_image_and_resource_blocks() {
+        let res = McpCallToolResult {
+            content: vec![
+                McpContentBlock::Image {
+                    data: "aGVsbG8=".to_string(),
+                    mime_type: "IMAGE/PNG; charset=binary".to_string(),
+                },
+                McpContentBlock::Resource {
+                    resource: serde_json::json!({
+                        "uri": "mem://photo",
+                        "mimeType": "IMAGE/JPEG; quality=90",
+                        "blob": "aGVsbG8=",
+                    }),
+                },
+            ],
+            is_error: false,
+            structured_content: None,
+        };
+        let converted = convert_mcp_result_with_saver(res, None).await;
+        let image_mimes: Vec<String> = converted
+            .content
+            .iter()
+            .filter_map(|block| match block {
+                ToolResultContentBlock::Image(img) => Some(img.mime_type.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            image_mimes,
+            vec!["image/png".to_string(), "image/jpeg".to_string()],
+            "got content blocks: {:?}",
+            converted.content
+        );
     }
 }
