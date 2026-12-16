@@ -523,7 +523,7 @@ pub(crate) fn build_openai_responses_request_ref(
                     serde_json::json!({
                         "type": "function",
                         "name": t.name,
-                        "description": t.description,
+                        "description": crate::types::format_description_with_input_examples(&t.description, &t.input_examples),
                         "parameters": t.parameters,
                         "strict": strict_tools,
                     })
@@ -1517,6 +1517,7 @@ mod tests {
                 name: "factorize".to_string(),
                 description: "Factors an integer".to_string(),
                 parameters: serde_json::Value::Object(params),
+                 input_examples: Vec::new(),
             }]),
         };
 
@@ -2676,6 +2677,7 @@ mod tests {
                 name: "search".to_string(),
                 description: "search".to_string(),
                 parameters: serde_json::json!({"type": "object"}),
+                 input_examples: Vec::new(),
             }]),
         };
         let req = build_openai_responses_request(
@@ -2932,6 +2934,7 @@ mod tests {
                 name: "read".to_string(),
                 description: "Read file".to_string(),
                 parameters: serde_json::json!({"type": "object"}),
+                 input_examples: Vec::new(),
             }]),
         };
         let opts = StreamOptions {

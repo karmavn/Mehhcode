@@ -2112,6 +2112,13 @@ impl AgentTool for UndoEditTool {
         ToolExecutionMode::Sequential
     }
 
+    fn input_examples(&self) -> Vec<serde_json::Value> {
+        vec![
+            json!({ "path": "src/lib.rs", "scope": "file" }),
+            json!({ "scope": "last_tx" }),
+        ]
+    }
+
     fn is_read_only(&self) -> Option<bool> {
         Some(false)
     }

@@ -79,6 +79,10 @@ pub trait AgentTool: Send + Sync {
     fn is_speculatable(&self) -> bool {
         false
     }
+    /// Optional concise example inputs illustrating valid parameter shapes for this tool.
+    fn input_examples(&self) -> Vec<serde_json::Value> {
+        Vec::new()
+    }
     async fn execute(
         &self,
         tool_call_id: &str,
@@ -93,6 +97,7 @@ pub fn tool_to_definition(tool: &dyn AgentTool) -> ToolDefinition {
         name: tool.name().to_string(),
         description: tool.description().to_string(),
         parameters: tool.parameters(),
+        input_examples: tool.input_examples(),
     }
 }
 

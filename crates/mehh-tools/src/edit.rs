@@ -674,6 +674,22 @@ impl AgentTool for EditTool {
         ToolExecutionMode::Sequential
     }
 
+    fn input_examples(&self) -> Vec<serde_json::Value> {
+        vec![
+            json!({
+                "path": "src/lib.rs",
+                "oldText": "let x = 1;",
+                "newText": "let x = 2;"
+            }),
+            json!({
+                "path": "src/lib.rs",
+                "startAnchor": "12#ab34",
+                "endAnchor": "14#cd56",
+                "newText": "return Ok(value);"
+            }),
+        ]
+    }
+
     fn is_read_only(&self) -> Option<bool> {
         Some(false)
     }

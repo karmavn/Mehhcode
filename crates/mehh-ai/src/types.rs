@@ -435,12 +435,40 @@ pub enum Message {
     ToolResult(ToolResultMessage),
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolDefinition {
     pub name: String,
     pub description: String,
     pub parameters: serde_json::Value,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub input_examples: Vec<serde_json::Value>,
+}
+
+/// Formats a compact 1–2 line `Examples:` suffix for providers/proxies that do not natively
+/// support Anthropic's `input_examples` field.
+pub fn format_description_with_input_examples(
+    description: &str,
+    examples: &[serde_json::Value],
+) -> String {
+    if examples.is_empty() {
+        return description.to_string();
+    }
+    let mut rendered = Vec::with_capacity(examples.len().min(2));
+    for ex in examples.iter().take(2) {
+        if let Ok(compact) = serde_json::to_string(ex) {
+            let clipped = crate::truncate_utf8_with_ellipsis(compact, 140);
+            rendered.push(clipped);
+        }
+    }
+    if rendered.is_empty() {
+        return description.to_string();
+    }
+    if description.is_empty() {
+        format!("Examples: {}", rendered.join(" | "))
+    } else {
+        format!("{description}\nExamples: {}", rendered.join(" | "))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]

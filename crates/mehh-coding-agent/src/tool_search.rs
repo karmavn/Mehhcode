@@ -478,6 +478,7 @@ pub fn unwrap_deferred_call_target(
         name: tool.name().to_string(),
         description: tool.description().to_string(),
         parameters: tool.parameters(),
+         input_examples: Vec::new(),
     };
     let synthetic_call = mehh_ai::ToolCall {
         id: String::new(),

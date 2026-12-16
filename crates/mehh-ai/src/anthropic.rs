@@ -62,6 +62,10 @@ impl LlmProvider for AnthropicProvider {
             .get("tools")
             .and_then(|t| t.as_array())
             .is_some_and(|a| !a.is_empty());
+        let has_input_examples = is_official_anthropic_host(&model)
+            && context
+                .tools
+                .is_some_and(|ts| ts.iter().any(|t| !t.input_examples.is_empty()));
         let body_res = serde_json::to_vec(&req_val)
             .map_err(|e| format!("Failed to serialize request body: {e}"));
         let declared_tools = if is_oauth {
@@ -108,7 +112,13 @@ impl LlmProvider for AnthropicProvider {
             crate::retry::collect_header_secrets(&mut secrets_owned, options.headers.as_ref());
             let secret_refs: Vec<&str> = secrets_owned.iter().map(String::as_str).collect();
 
-            let headers_vec = build_anthropic_headers_for_context(&model, has_tools, &options, is_oauth);
+            let headers_vec = build_anthropic_headers_for_context_with_examples(
+                &model,
+                has_tools,
+                has_input_examples,
+                &options,
+                is_oauth,
+            );
             let mut header_map = reqwest::header::HeaderMap::new();
             header_map.insert(
                 reqwest::header::ACCEPT,
@@ -496,10 +506,29 @@ fn resolve_anthropic_thinking_plan(
     }
 }
 
+pub(crate) fn is_official_anthropic_host(model: &Model) -> bool {
+    let trimmed_base = model.base_url.trim();
+    trimmed_base.is_empty()
+        || reqwest::Url::parse(trimmed_base)
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+            .is_some_and(|h| h == "api.anthropic.com")
+}
+
 /// Resolves beta headers for Anthropic API requests given an explicit `has_tools` flag.
 pub fn resolve_anthropic_beta_headers_for_context(
     model: &Model,
     has_tools: bool,
+    options: &StreamOptions,
+    is_oauth: bool,
+) -> String {
+    resolve_anthropic_beta_headers_inner(model, has_tools, false, options, is_oauth)
+}
+
+fn resolve_anthropic_beta_headers_inner(
+    model: &Model,
+    has_tools: bool,
+    has_input_examples: bool,
     options: &StreamOptions,
     is_oauth: bool,
 ) -> String {
@@ -530,6 +559,9 @@ pub fn resolve_anthropic_beta_headers_for_context(
         && options.thinking_display == Some(AnthropicThinkingDisplay::Updates)
     {
         push_unique("thinking-display-updates-2026-08-18");
+    }
+    if has_tools && has_input_examples {
+        push_unique("advanced-tool-use-2025-11-20");
     }
 
     // User-supplied beta headers are additive across both model defaults and
@@ -564,12 +596,27 @@ fn build_anthropic_headers_for_context(
     options: &StreamOptions,
     is_oauth: bool,
 ) -> Vec<(String, String)> {
+    build_anthropic_headers_for_context_with_examples(model, has_tools, false, options, is_oauth)
+}
+
+fn build_anthropic_headers_for_context_with_examples(
+    model: &Model,
+    has_tools: bool,
+    has_input_examples: bool,
+    options: &StreamOptions,
+    is_oauth: bool,
+) -> Vec<(String, String)> {
     let mut headers = Vec::new();
     headers.push(("content-type".to_string(), "application/json".to_string()));
     headers.push(("anthropic-version".to_string(), "2023-06-01".to_string()));
 
-    let beta_headers =
-        resolve_anthropic_beta_headers_for_context(model, has_tools, options, is_oauth);
+    let beta_headers = resolve_anthropic_beta_headers_inner(
+        model,
+        has_tools,
+        has_input_examples,
+        options,
+        is_oauth,
+    );
     if !beta_headers.is_empty() {
         headers.push(("anthropic-beta".to_string(), beta_headers));
     }
@@ -638,12 +685,7 @@ pub(crate) fn build_anthropic_request_ref(
 ) -> serde_json::Value {
     use crate::transform_messages::{split_error_tool_result_images, transform_messages_cow};
 
-    let trimmed_base = model.base_url.trim();
-    let is_official_host = trimmed_base.is_empty()
-        || reqwest::Url::parse(trimmed_base)
-            .ok()
-            .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
-            .is_some_and(|h| h == "api.anthropic.com");
+    let is_official_host = is_official_anthropic_host(model);
 
     let resolved_cache_retention = resolve_cache_retention(options.cache_retention);
 
@@ -1083,14 +1125,28 @@ pub(crate) fn build_anthropic_request_ref(
                     } else {
                         t.name.clone()
                     };
+                    let description = if is_official_host || t.input_examples.is_empty() {
+                        t.description.clone()
+                    } else {
+                        crate::types::format_description_with_input_examples(
+                            &t.description,
+                            &t.input_examples,
+                        )
+                    };
                     let mut tool_obj = serde_json::json!({
                         "name": tool_name,
-                        "description": t.description,
+                        "description": description,
                         "input_schema": t.parameters,
                     });
                     if is_official_host {
                         if let Some(obj) = tool_obj.as_object_mut() {
                             obj.insert("eager_input_streaming".to_string(), serde_json::json!(true));
+                            if !t.input_examples.is_empty() {
+                                obj.insert(
+                                    "input_examples".to_string(),
+                                    serde_json::Value::Array(t.input_examples.clone()),
+                                );
+                            }
                         }
                     }
                     if let Some(ref cc) = tool_cache_control {
@@ -2080,6 +2136,7 @@ mod tests {
                 name: "get_weather".to_string(),
                 description: "Get weather for location".to_string(),
                 parameters: serde_json::Value::Object(params),
+                 input_examples: Vec::new(),
             }]),
         };
 
@@ -2665,11 +2722,13 @@ event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,
                     name: "tool_a".to_string(),
                     description: "Tool A".to_string(),
                     parameters: serde_json::json!({"type": "object"}),
+                     input_examples: Vec::new(),
                 },
                 ToolDefinition {
                     name: "tool_b".to_string(),
                     description: "Tool B".to_string(),
                     parameters: serde_json::json!({"type": "object"}),
+                     input_examples: Vec::new(),
                 },
             ]),
         };
@@ -2793,11 +2852,13 @@ event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,
                     name: "read".to_string(),
                     description: "Read".to_string(),
                     parameters: serde_json::json!({"type": "object"}),
+                     input_examples: Vec::new(),
                 },
                 ToolDefinition {
                     name: "grep".to_string(),
                     description: "Grep".to_string(),
                     parameters: serde_json::json!({"type": "object"}),
+                     input_examples: Vec::new(),
                 },
             ]),
         };
@@ -2962,11 +3023,13 @@ event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,
                 name: "read".to_string(),
                 description: "Read file".to_string(),
                 parameters: serde_json::json!({"type": "object"}),
+                 input_examples: Vec::new(),
             },
             ToolDefinition {
                 name: "custom_tool".to_string(),
                 description: "Custom".to_string(),
                 parameters: serde_json::json!({"type": "object"}),
+                 input_examples: Vec::new(),
             },
         ];
 
@@ -3180,11 +3243,13 @@ event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,
                 name: "web_search".to_string(),
                 description: "Search".to_string(),
                 parameters: serde_json::json!({}),
+                 input_examples: Vec::new(),
             },
             ToolDefinition {
                 name: "web_fetch".to_string(),
                 description: "Fetch".to_string(),
                 parameters: serde_json::json!({}),
+                 input_examples: Vec::new(),
             },
         ];
         assert_eq!(from_claude_code_name("WebSearch", &declared), "web_search");
@@ -3881,6 +3946,7 @@ event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,
                 name: "t".to_string(),
                 description: "d".to_string(),
                 parameters: serde_json::json!({"type": "object"}),
+                 input_examples: Vec::new(),
             }]),
         };
 
@@ -3958,21 +4024,25 @@ event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,
                 name: "read".to_string(),
                 description: "r".to_string(),
                 parameters: serde_json::json!({"type": "object"}),
+                 input_examples: Vec::new(),
             },
             ToolDefinition {
                 name: "Read".to_string(),
                 description: "R".to_string(),
                 parameters: serde_json::json!({"type": "object"}),
+                 input_examples: Vec::new(),
             },
             ToolDefinition {
                 name: "web_fetch".to_string(),
                 description: "wf".to_string(),
                 parameters: serde_json::json!({"type": "object"}),
+                 input_examples: Vec::new(),
             },
             ToolDefinition {
                 name: "webfetch".to_string(),
                 description: "wf2".to_string(),
                 parameters: serde_json::json!({"type": "object"}),
+                 input_examples: Vec::new(),
             },
         ];
         assert_eq!(from_claude_code_name("Read", &tools_collision), "Read");
@@ -4032,11 +4102,13 @@ event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,
                     name: "Read".to_string(),
                     description: "R".to_string(),
                     parameters: serde_json::json!({"type": "object"}),
+                     input_examples: Vec::new(),
                 },
                 ToolDefinition {
                     name: "read".to_string(),
                     description: "r".to_string(),
                     parameters: serde_json::json!({"type": "object"}),
+                     input_examples: Vec::new(),
                 },
             ]),
         };
@@ -4221,16 +4293,19 @@ event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,
                 name: "Read".to_string(),
                 description: "Cap Read".to_string(),
                 parameters: serde_json::json!({"type": "object"}),
+                 input_examples: Vec::new(),
             },
             ToolDefinition {
                 name: "read".to_string(),
                 description: "Lower read".to_string(),
                 parameters: serde_json::json!({"type": "object"}),
+                 input_examples: Vec::new(),
             },
             ToolDefinition {
                 name: "web_fetch".to_string(),
                 description: "Fetch".to_string(),
                 parameters: serde_json::json!({"type": "object"}),
+                 input_examples: Vec::new(),
             },
         ];
         let mut st = AnthropicStreamState::new(&model);
@@ -4265,6 +4340,7 @@ event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,
                 name: "read".to_string(),
                 description: "Read file".to_string(),
                 parameters: serde_json::json!({"type": "object"}),
+                 input_examples: Vec::new(),
             }]),
         };
         let opts = StreamOptions {
@@ -4280,5 +4356,70 @@ event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,
             build_anthropic_request_ref(&model, ContextRef::from(&ctx), &opts, true),
             build_anthropic_request(&model, &ctx, &opts, true)
         );
+    }
+
+    #[test]
+    fn anthropic_serializes_input_examples_only_on_official_host() {
+        let official = Model {
+            id: "claude-sonnet-4-5".to_string(),
+            name: "Claude Sonnet 4.5".to_string(),
+            api: "anthropic-messages".to_string(),
+            provider: "anthropic".to_string(),
+            base_url: "https://api.anthropic.com".to_string(),
+            ..Default::default()
+        };
+        let mut proxy = official.clone();
+        proxy.base_url = "https://proxy.example.com/anthropic".to_string();
+
+        let ctx = Context {
+            system_prompt: None,
+            messages: vec![Message::User(UserMessage {
+                content: UserContent::Text("hi".to_string()),
+                timestamp: 1,
+            })],
+            tools: Some(vec![ToolDefinition {
+                name: "edit".to_string(),
+                description: "Edit a file".to_string(),
+                parameters: serde_json::json!({"type": "object"}),
+                input_examples: vec![serde_json::json!({"path": "src/lib.rs", "oldText": "a", "newText": "b"})],
+            }]),
+        };
+        let opts = StreamOptions::default();
+
+        let official_req = build_anthropic_request(&official, &ctx, &opts, false);
+        let official_tool = &official_req["tools"][0];
+        assert!(official_tool.get("input_examples").is_some(), "official host must emit input_examples");
+        assert_eq!(official_tool["description"].as_str(), Some("Edit a file"));
+
+        let official_headers =
+            build_anthropic_headers_for_context_with_examples(&official, true, true, &opts, false);
+        let beta = official_headers
+            .iter()
+            .find(|(k, _)| k == "anthropic-beta")
+            .map(|(_, v)| v.as_str())
+            .unwrap_or("");
+        assert!(
+            beta.contains("advanced-tool-use-2025-11-20"),
+            "official host with input_examples must emit beta header: {beta}"
+        );
+
+        let proxy_req = build_anthropic_request(&proxy, &ctx, &opts, false);
+        let proxy_tool = &proxy_req["tools"][0];
+        assert!(proxy_tool.get("input_examples").is_none(), "proxy host must omit input_examples");
+        assert!(
+            proxy_tool["description"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Examples:"),
+            "proxy host must append compact Examples: summary to description"
+        );
+        let proxy_headers =
+            build_anthropic_headers_for_context_with_examples(&proxy, true, false, &opts, false);
+        let proxy_beta = proxy_headers
+            .iter()
+            .find(|(k, _)| k == "anthropic-beta")
+            .map(|(_, v)| v.as_str())
+            .unwrap_or("");
+        assert!(!proxy_beta.contains("advanced-tool-use-2025-11-20"));
     }
 }

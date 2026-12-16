@@ -1003,6 +1003,12 @@ impl AgentTool for ApplyPatchTool {
         ToolExecutionMode::Sequential
     }
 
+    fn input_examples(&self) -> Vec<serde_json::Value> {
+        vec![json!({
+            "patch": "*** Begin Patch\n*** Update File: src/lib.rs\n@@ fn greet() {\n-    println!(\"hi\");\n+    println!(\"hello\");\n }\n*** End Patch"
+        })]
+    }
+
     fn is_read_only(&self) -> Option<bool> {
         Some(false)
     }

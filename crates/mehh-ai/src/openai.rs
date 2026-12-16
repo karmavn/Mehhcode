@@ -872,7 +872,7 @@ pub(crate) fn build_openai_request_ref(
                         "type": "function",
                         "function": {
                             "name": t.name,
-                            "description": t.description,
+                            "description": crate::types::format_description_with_input_examples(&t.description, &t.input_examples),
                             "parameters": t.parameters,
                         },
                     })
@@ -1910,6 +1910,7 @@ mod tests {
                 name: "calculator".to_string(),
                 description: "Evaluates expressions".to_string(),
                 parameters: serde_json::Value::Object(params),
+                 input_examples: Vec::new(),
             }]),
         };
 
@@ -3328,6 +3329,7 @@ mod tests {
                 name: "read".to_string(),
                 description: "read".to_string(),
                 parameters: serde_json::json!({"type": "object"}),
+                 input_examples: Vec::new(),
             }]),
         };
         let req_or = build_openai_request(
@@ -3747,6 +3749,7 @@ mod tests {
                 name: "read".to_string(),
                 description: "read".to_string(),
                 parameters: serde_json::json!({"type": "object"}),
+                 input_examples: Vec::new(),
             }]),
         };
 
@@ -3826,6 +3829,7 @@ mod tests {
                 name: "read".to_string(),
                 description: "Read file".to_string(),
                 parameters: serde_json::json!({"type": "object"}),
+                 input_examples: Vec::new(),
             }]),
         };
         let opts = StreamOptions {

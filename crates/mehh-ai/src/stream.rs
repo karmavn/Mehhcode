@@ -315,6 +315,7 @@ mod tests {
                     "properties": { "path": { "type": "string" } },
                     "required": ["path"]
                 }),
+                input_examples: Vec::new(),
             }]),
         };
 

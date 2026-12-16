@@ -1062,6 +1062,13 @@ impl AgentTool for AnalyzeTool {
         ToolExecutionMode::Parallel
     }
 
+    fn input_examples(&self) -> Vec<serde_json::Value> {
+        vec![
+            json!({ "path": "src/main.rs", "mode": "symbols" }),
+            json!({ "path": "src/lib.rs", "mode": "focus", "symbol": "parse_config" }),
+        ]
+    }
+
     fn is_read_only(&self) -> Option<bool> {
         Some(true)
     }

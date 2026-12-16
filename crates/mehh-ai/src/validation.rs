@@ -750,6 +750,7 @@ mod tests {
                 },
                 "required": ["name", "count"]
             }),
+            input_examples: Vec::new(),
         }
     }
 
@@ -849,6 +850,7 @@ mod tests {
             name: name.to_string(),
             description: "test tool".to_string(),
             parameters,
+            input_examples: Vec::new(),
         };
         let call = ToolCall {
             id: "call_constraints".to_string(),
