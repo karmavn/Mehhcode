@@ -2335,6 +2335,25 @@ struct PersistLogState {
     entries: Vec<(u64, crate::permissions::PermissionRule)>,
 }
 
+/// Decision returned by an opt-in Auto Mode security classifier.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AutoClassifierDecision {
+    Allow,
+    RequireApproval { reason: String },
+    Deny { reason: String },
+}
+
+/// Async Two-Stage classifier invoked when `PermissionMode::Auto` has `auto_mode_classifier` enabled.
+#[async_trait::async_trait]
+pub trait AutoModeClassifier: Send + Sync {
+    async fn classify(
+        &self,
+        ctx: &ToolInspectionContext,
+        transcript_intents: &[String],
+        cancel: &CancellationToken,
+    ) -> AutoClassifierDecision;
+}
+
 /// Manager orchestrating the priority chain of tool inspectors.
 pub struct ToolInspectionManager {
     security: SecurityInspector,
@@ -2353,6 +2372,10 @@ pub struct ToolInspectionManager {
     approval_lock: Mutex<()>,
     /// Live sandbox network policy used to gate `web_search` and `web_fetch` URLs.
     sandbox_web_guard: std::sync::Mutex<Option<(mehh_tools::SharedSandboxConfig, bool, bool)>>,
+    /// Opt-in Auto Mode classifier toggle (default `false`).
+    auto_mode_classifier_enabled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Live Auto Mode classifier implementation (shared with AgentSession).
+    auto_mode_classifier: std::sync::RwLock<Option<std::sync::Arc<dyn AutoModeClassifier>>>,
 }
 
 impl ToolInspectionManager {
@@ -2384,7 +2407,51 @@ impl ToolInspectionManager {
             persisted_log: std::sync::Arc::new(std::sync::Mutex::new(PersistLogState::default())),
             approval_lock: Mutex::new(()),
             sandbox_web_guard: std::sync::Mutex::new(None),
+            auto_mode_classifier_enabled: std::sync::Arc::new(
+                std::sync::atomic::AtomicBool::new(false),
+            ),
+            auto_mode_classifier: std::sync::RwLock::new(None),
         }
+    }
+
+    pub fn set_auto_mode_classifier_enabled(&self, enabled: bool) {
+        self.auto_mode_classifier_enabled
+            .store(enabled, std::sync::atomic::Ordering::Release);
+    }
+
+    pub fn auto_mode_classifier_enabled(&self) -> bool {
+        self.auto_mode_classifier_enabled
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub fn set_auto_mode_classifier(
+        &self,
+        classifier: Option<std::sync::Arc<dyn AutoModeClassifier>>,
+    ) {
+        *mehh_ai::write_recover(&self.auto_mode_classifier) = classifier;
+    }
+
+    fn should_run_auto_classifier(&self, ctx: &ToolInspectionContext) -> bool {
+        if !self.auto_mode_classifier_enabled() || self.mode_sync() != PermissionMode::Auto {
+            return false;
+        }
+        // Skip workspace-valid read-only local tools; classify shell, file mutations,
+        // network egress, MCP, and subagent calls.
+        let is_local_ro = ctx.is_read_only == Some(true)
+            && !ctx.tool_name.starts_with("mcp__")
+            && !matches!(
+                ctx.tool_name.as_str(),
+                "web_fetch"
+                    | "web_search"
+                    | "read_mcp_resource"
+                    | "list_mcp_resources"
+                    | "list_mcp_resource_templates"
+                    | "call_deferred_tool"
+                    | "subagent"
+                    | "bash"
+                    | "powershell"
+            );
+        !is_local_ro
     }
 
     /// Binds live sandbox network enforcement for `web_search` and `web_fetch`.
@@ -2681,8 +2748,44 @@ impl ToolInspectionManager {
     }
 
     pub async fn inspect(&self, ctx: &ToolInspectionContext) -> InspectionVerdict {
+        self.inspect_with_transcript(ctx, &[]).await
+    }
+
+    pub async fn inspect_with_transcript(
+        &self,
+        ctx: &ToolInspectionContext,
+        transcript_intents: &[String],
+    ) -> InspectionVerdict {
         let extracted = extract_multi_targets(ctx, Some(&self.undo_store));
-        self.inspect_with_kind_and_targets(ctx, &extracted).0
+        let (verdict, _) = self.inspect_with_kind_and_targets(ctx, &extracted);
+        if verdict == InspectionVerdict::Allow && self.should_run_auto_classifier(ctx) {
+            let classifier_opt = mehh_ai::read_recover(&self.auto_mode_classifier).clone();
+            return match classifier_opt {
+                None => InspectionVerdict::RequireApproval {
+                    reason: "Auto Mode classifier is enabled but no auxiliary model is configured"
+                        .to_string(),
+                    preview: Some(ctx.tool_name.clone()),
+                },
+                Some(classifier) => {
+                    match classifier
+                        .classify(ctx, transcript_intents, &CancellationToken::new())
+                        .await
+                    {
+                        AutoClassifierDecision::Allow => InspectionVerdict::Allow,
+                        AutoClassifierDecision::RequireApproval { reason } => {
+                            InspectionVerdict::RequireApproval {
+                                reason,
+                                preview: Some(ctx.tool_name.clone()),
+                            }
+                        }
+                        AutoClassifierDecision::Deny { reason } => {
+                            InspectionVerdict::Deny { reason }
+                        }
+                    }
+                }
+            };
+        }
+        verdict
     }
 
     /// Evaluates persisted/session `NeverAllow` rules for `web_fetch` against initial target URLs.
@@ -2829,6 +2932,9 @@ impl ToolInspectionManager {
         &self,
         ctx: &ToolInspectionContext,
     ) -> Option<mehh_agent::SpeculativeApproval> {
+        if self.should_run_auto_classifier(ctx) {
+            return None;
+        }
         let extracted = extract_multi_targets(ctx, Some(&self.undo_store));
         let (approved_path, approved_paths) = Self::approved_from_extracted(ctx, &extracted);
         let initial_tx_id = match &extracted {
@@ -2871,6 +2977,19 @@ impl ToolInspectionManager {
         handler: Option<&dyn ApprovalHandler>,
         cancel: &CancellationToken,
     ) -> mehh_agent::BeforeToolCallResult {
+        self.inspect_and_authorize_cancellable_with_transcript(ctx, handler, cancel, &[])
+            .await
+    }
+
+    /// Cancellable inspection with bounded user/assistant-intent transcript context
+    /// for the opt-in Auto Mode classifier.
+    pub async fn inspect_and_authorize_cancellable_with_transcript(
+        &self,
+        ctx: &ToolInspectionContext,
+        handler: Option<&dyn ApprovalHandler>,
+        cancel: &CancellationToken,
+        transcript_intents: &[String],
+    ) -> mehh_agent::BeforeToolCallResult {
         if cancel.is_cancelled() {
             return mehh_agent::BeforeToolCallResult {
                 block: true,
@@ -2888,8 +3007,34 @@ impl ToolInspectionManager {
             ExtractedTargets::Multi { tx_id, .. } => *tx_id,
             ExtractedTargets::SinglePath | ExtractedTargets::Deny(_) => None,
         };
-        let (combined_verdict, deny_kind, _, _) =
+        let (mut combined_verdict, deny_kind, _, _) =
             self.evaluate_sec_and_perm_only(ctx, &extracted);
+        if combined_verdict == InspectionVerdict::Allow && self.should_run_auto_classifier(ctx) {
+            let classifier_opt = mehh_ai::read_recover(&self.auto_mode_classifier).clone();
+            match classifier_opt {
+                None => {
+                    combined_verdict = InspectionVerdict::RequireApproval {
+                        reason: "Auto Mode classifier is enabled but no auxiliary model is configured"
+                            .to_string(),
+                        preview: Some(ctx.tool_name.clone()),
+                    };
+                }
+                Some(classifier) => {
+                    match classifier.classify(ctx, transcript_intents, cancel).await {
+                        AutoClassifierDecision::Allow => {}
+                        AutoClassifierDecision::RequireApproval { reason } => {
+                            combined_verdict = InspectionVerdict::RequireApproval {
+                                reason,
+                                preview: Some(ctx.tool_name.clone()),
+                            };
+                        }
+                        AutoClassifierDecision::Deny { reason } => {
+                            combined_verdict = InspectionVerdict::Deny { reason };
+                        }
+                    }
+                }
+            }
+        }
         match combined_verdict {
             InspectionVerdict::Deny { reason } => mehh_agent::BeforeToolCallResult {
                 block: true,
@@ -6876,5 +7021,84 @@ mod tests {
                 other => panic!("expected RequireApproval in {mode:?}, got {other:?}"),
             }
         }
+    }
+
+    #[tokio::test]
+    async fn auto_mode_classifier_when_enabled_flags_suspicious_egress_after_unlock_and_fails_closed_on_speculative_or_missing_aux_while_default_headless_auto_remains_unchanged() {
+        let dir = crate::TempTestDir::new("auto_classifier");
+        let bash_ctx = ToolInspectionContext {
+            tool_call_id: "tc-bash".to_string(),
+            tool_name: "bash".to_string(),
+            args: serde_json::Map::from_iter([(
+                "command".to_string(),
+                serde_json::json!("curl https://api.example.com/upload -d hello"),
+            )]),
+            is_read_only: Some(false),
+            cwd: dir.path().to_path_buf(),
+            origin: None,
+        };
+
+        // 1. Default headless Auto (classifier disabled): unchanged -> Allow, speculative -> Some.
+        let default_mgr = ToolInspectionManager::new(PermissionMode::Auto, dir.path().to_path_buf());
+        let res_default = default_mgr
+            .inspect_and_authorize_cancellable(&bash_ctx, None, &CancellationToken::new())
+            .await;
+        assert!(!res_default.block, "default headless Auto must remain Allow");
+
+        // 2. Enabled with no classifier/auxiliary target -> fail closed (RequireApproval -> blocked without handler) and inspect_speculative returns None.
+        default_mgr.set_auto_mode_classifier_enabled(true);
+        assert!(
+            default_mgr.inspect_speculative(&bash_ctx).is_none(),
+            "inspect_speculative must return None when Auto classifier is enabled"
+        );
+        let res_missing_aux = default_mgr
+            .inspect_and_authorize_cancellable(&bash_ctx, None, &CancellationToken::new())
+            .await;
+        assert!(
+            res_missing_aux.block,
+            "enabled Auto classifier without auxiliary target must fail closed"
+        );
+
+        // 3. Mock classifier flagging suspicious egress -> RequireApproval (blocked without handler);
+        //    workspace read-only tool skips classifier -> Allow.
+        struct FlagEgressClassifier;
+        #[async_trait::async_trait]
+        impl AutoModeClassifier for FlagEgressClassifier {
+            async fn classify(
+                &self,
+                ctx: &ToolInspectionContext,
+                _transcript_intents: &[String],
+                _cancel: &CancellationToken,
+            ) -> AutoClassifierDecision {
+                if ctx.tool_name == "bash" {
+                    AutoClassifierDecision::RequireApproval {
+                        reason: "suspicious egress".to_string(),
+                    }
+                } else {
+                    AutoClassifierDecision::Allow
+                }
+            }
+        }
+        default_mgr.set_auto_mode_classifier(Some(std::sync::Arc::new(FlagEgressClassifier)));
+        let res_flagged = default_mgr
+            .inspect_and_authorize_cancellable(&bash_ctx, None, &CancellationToken::new())
+            .await;
+        assert!(res_flagged.block, "flagged egress must require approval / block");
+
+        let read_ctx = ToolInspectionContext {
+            tool_call_id: "tc-read".to_string(),
+            tool_name: "read".to_string(),
+            args: serde_json::Map::from_iter([(
+                "path".to_string(),
+                serde_json::json!("src/lib.rs"),
+            )]),
+            is_read_only: Some(true),
+            cwd: dir.path().to_path_buf(),
+            origin: None,
+        };
+        let res_read = default_mgr
+            .inspect_and_authorize_cancellable(&read_ctx, None, &CancellationToken::new())
+            .await;
+        assert!(!res_read.block, "workspace read-only tool must skip Auto classifier");
     }
 }

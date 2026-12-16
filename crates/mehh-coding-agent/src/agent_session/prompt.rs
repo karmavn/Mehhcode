@@ -545,9 +545,63 @@ impl AgentSession {
                     origin,
                 };
 
+                let mut transcript_intents: Vec<String> = Vec::new();
+                for msg in before_ctx.context.messages.iter().rev() {
+                    if transcript_intents.len() >= 12 {
+                        break;
+                    }
+                    match msg {
+                        Message::User(u) => {
+                            let text = match &u.content {
+                                UserContent::Text(t) => t.clone(),
+                                UserContent::Blocks(blocks) => blocks
+                                    .iter()
+                                    .filter_map(|b| match b {
+                                        mehh_ai::UserContentBlock::Text(tc) => {
+                                            Some(tc.text.as_str())
+                                        }
+                                        mehh_ai::UserContentBlock::Image(_) => None,
+                                    })
+                                    .collect::<Vec<_>>()
+                                    .join(" "),
+                            };
+                            let clipped = mehh_ai::truncate_utf8_with_ellipsis(
+                                text.trim().to_string(),
+                                200,
+                            );
+                            if !clipped.is_empty() {
+                                transcript_intents.push(format!("user: {clipped}"));
+                            }
+                        }
+                        Message::Assistant(a) => {
+                            let calls: Vec<String> = a
+                                .content
+                                .iter()
+                                .filter_map(|b| match b {
+                                    mehh_ai::AssistantContentBlock::ToolCall(tc) => {
+                                        Some(tc.name.clone())
+                                    }
+                                    _ => None,
+                                })
+                                .collect();
+                            if !calls.is_empty() {
+                                transcript_intents
+                                    .push(format!("assistant_tools: {}", calls.join(", ")));
+                            }
+                        }
+                        Message::System(_) | Message::ToolResult(_) => {}
+                    }
+                }
+                transcript_intents.reverse();
+
                 let approval_h = mehh_ai::read_recover(&approval_slot).clone();
                 let res = inspection_mgr
-                    .inspect_and_authorize_cancellable(&inspect_ctx, approval_h.as_deref(), &cancel)
+                    .inspect_and_authorize_cancellable_with_transcript(
+                        &inspect_ctx,
+                        approval_h.as_deref(),
+                        &cancel,
+                        &transcript_intents,
+                    )
                     .await;
                 if res.block {
                     crate::audit::record_blocked_tool_call(

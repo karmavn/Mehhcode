@@ -286,12 +286,56 @@ fn prune_old_manifests_preserving(
             continue;
         }
         match std::fs::remove_file(&path) {
-            Ok(()) => removed += 1,
+            Ok(()) => {
+                removed += 1;
+                if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                    let artifact_dir = dir.join(stem);
+                    if let Ok(dmeta) = std::fs::symlink_metadata(&artifact_dir) {
+                        if !crate::skills::is_link_metadata(&dmeta) && dmeta.is_dir() {
+                            let _ = std::fs::remove_dir_all(&artifact_dir);
+                        }
+                    }
+                }
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(_) => {}
         }
     }
     removed
+}
+
+/// Writes a subagent handoff artifact atomically to `<agent_store_dir(cwd)>/<agent_id>/artifact.md`.
+pub fn write_subagent_artifact(cwd: &Path, agent_id: &str, content: &str) -> Result<PathBuf, String> {
+    validate_agent_id(agent_id)?;
+    let store = agent_store_dir(cwd);
+    ensure_safe_store_dir(&store)?;
+    std::fs::create_dir_all(&store)
+        .map_err(|err| format!("failed to create {}: {err}", store.display()))?;
+    ensure_safe_store_dir(&store)?;
+    let artifact_dir = store.join(agent_id);
+    if let Ok(meta) = std::fs::symlink_metadata(&artifact_dir) {
+        if crate::skills::is_link_metadata(&meta) || !meta.is_dir() {
+            return Err(format!(
+                "refusing to write artifact into non-directory or symlink '{}'",
+                artifact_dir.display()
+            ));
+        }
+    } else {
+        std::fs::create_dir_all(&artifact_dir)
+            .map_err(|err| format!("failed to create {}: {err}", artifact_dir.display()))?;
+    }
+    let artifact_path = artifact_dir.join("artifact.md");
+    if let Ok(meta) = std::fs::symlink_metadata(&artifact_path) {
+        if crate::skills::is_link_metadata(&meta) {
+            return Err(format!(
+                "refusing to overwrite symlink artifact '{}'",
+                artifact_path.display()
+            ));
+        }
+    }
+    std::fs::write(&artifact_path, content)
+        .map_err(|err| format!("failed to write {}: {err}", artifact_path.display()))?;
+    Ok(artifact_path)
 }
 
 /// Writes a manifest atomically with restricted permissions to `<dir>/<agent_id>.json`.

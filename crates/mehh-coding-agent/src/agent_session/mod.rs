@@ -582,7 +582,7 @@ pub struct AgentSession {
     pub(super) recent_files: Arc<Mutex<RecentFilesTracker>>,
     pub skills_dirty: Arc<AtomicBool>,
     pub lead_worker: Arc<Mutex<crate::lead_worker::LeadWorkerManager>>,
-    auxiliary_target: Option<AuxiliaryTarget>,
+    auxiliary_target: Arc<RwLock<Option<AuxiliaryTarget>>>,
     pub subagent_control: Arc<SubagentControl>,
     /// Custom child toolset set by CLI (`--tools subagent`); preserved across
     /// `refresh_subagent_tool` (e.g. `set_tools`, `sync_mcp_tools`, `reload`).
@@ -990,6 +990,12 @@ impl AgentSession {
         ));
         let proxy_pool = Arc::new(mehh_sandbox::ProxyPool::new());
 
+        let auxiliary_target = Arc::new(RwLock::new(auxiliary_target));
+        let auto_classifier_enabled = settings.auto_mode_classifier.unwrap_or(false);
+        inspection_manager.set_auto_mode_classifier_enabled(auto_classifier_enabled);
+        inspection_manager.set_auto_mode_classifier(Some(Arc::new(
+            LlmAutoModeClassifier::new(Arc::clone(&auxiliary_target)),
+        )));
         let skills_handle = Arc::new(RwLock::new(skills.clone()));
         let mut agent = Self {
             cwd,
@@ -1980,8 +1986,8 @@ impl AgentSession {
         self.refresh_subagent_tool();
     }
 
-    pub(crate) fn auxiliary_target(&self) -> Option<&AuxiliaryTarget> {
-        self.auxiliary_target.as_ref()
+    pub(crate) fn auxiliary_target(&self) -> Option<AuxiliaryTarget> {
+        mehh_ai::read_recover(&self.auxiliary_target).clone()
     }
 
     /// Updates `settings.auxiliary_model` and re-resolves the summarization auxiliary target.
@@ -2052,7 +2058,7 @@ impl AgentSession {
 
     fn refresh_auxiliary_target(&mut self) {
         let Some(ref aux_spec) = self.settings.auxiliary_model else {
-            self.auxiliary_target = None;
+            *mehh_ai::write_recover(&self.auxiliary_target) = None;
             return;
         };
         if let Ok((reg, _)) = crate::models_config::ModelRegistry::load_with_discovered_or_default(
@@ -2067,11 +2073,11 @@ impl AgentSession {
                 self.has_explicit_api_key,
                 self.auth_file.as_deref(),
             ) {
-                self.auxiliary_target = resolved;
+                *mehh_ai::write_recover(&self.auxiliary_target) = resolved;
                 return;
             }
         }
-        self.auxiliary_target = None;
+        *mehh_ai::write_recover(&self.auxiliary_target) = None;
     }
 
     /// Returns the configured custom `auth.json` override, if any.
@@ -2494,7 +2500,9 @@ impl AgentSession {
             }
         }
 
-        self.auxiliary_target = prepared.auxiliary_target;
+        *mehh_ai::write_recover(&self.auxiliary_target) = prepared.auxiliary_target;
+        self.inspection_manager
+            .set_auto_mode_classifier_enabled(self.settings.auto_mode_classifier.unwrap_or(false));
         self.refresh_web_tools();
     }
 
@@ -2604,8 +2612,7 @@ impl AgentSession {
                 mgr.set_worker_api_key(api_key.clone());
             }
         }
-        if let Some(aux) = self
-            .auxiliary_target
+        if let Some(aux) = mehh_ai::write_recover(&self.auxiliary_target)
             .as_mut()
             .filter(|a| a.model.provider.eq_ignore_ascii_case(&self.model.provider))
         {
@@ -2633,7 +2640,7 @@ impl AgentSession {
                 false
             }
         };
-        if let Some(aux) = self.auxiliary_target.as_mut() {
+        if let Some(aux) = mehh_ai::write_recover(&self.auxiliary_target).as_mut() {
             if aux.model.provider.eq_ignore_ascii_case(provider) && aux.api_key != api_key {
                 aux.api_key = api_key;
                 updated = true;
@@ -2651,7 +2658,7 @@ impl AgentSession {
         provider: &str,
         api_key: Option<String>,
     ) -> bool {
-        let updated = if let Some(aux) = self.auxiliary_target.as_mut() {
+        let updated = if let Some(aux) = mehh_ai::write_recover(&self.auxiliary_target).as_mut() {
             if aux.model.provider.eq_ignore_ascii_case(provider) && aux.api_key != api_key {
                 aux.api_key = api_key;
                 true
@@ -2689,8 +2696,7 @@ impl AgentSession {
                 cleared = true;
             }
         }
-        if let Some(aux) = self
-            .auxiliary_target
+        if let Some(aux) = mehh_ai::write_recover(&self.auxiliary_target)
             .as_mut()
             .filter(|a| a.model.provider.eq_ignore_ascii_case(provider))
         {
@@ -2723,8 +2729,7 @@ impl AgentSession {
                 mgr.set_worker_api_key(api_key.clone());
             }
         }
-        if let Some(aux) = self
-            .auxiliary_target
+        if let Some(aux) = mehh_ai::write_recover(&self.auxiliary_target)
             .as_mut()
             .filter(|a| a.model.provider.eq_ignore_ascii_case(&self.model.provider))
         {
@@ -2773,8 +2778,7 @@ impl AgentSession {
                 }
             }
             if was_explicit {
-                if let Some(aux) = self
-                    .auxiliary_target
+                if let Some(aux) = mehh_ai::write_recover(&self.auxiliary_target)
                     .as_mut()
                     .filter(|a| a.model.provider.eq_ignore_ascii_case(&old_provider))
                 {
@@ -3004,17 +3008,19 @@ impl AgentSession {
             }
         }
 
-        let aux_info = self.auxiliary_target.as_ref().map(|aux| {
-            (
-                aux.model.provider.clone(),
-                aux.model.api.clone(),
-                aux.api_key.clone(),
-            )
-        });
+        let aux_info = mehh_ai::read_recover(&self.auxiliary_target)
+            .as_ref()
+            .map(|aux| {
+                (
+                    aux.model.provider.clone(),
+                    aux.model.api.clone(),
+                    aux.api_key.clone(),
+                )
+            });
         if let Some((aux_provider, aux_api, aux_current_key)) = aux_info {
             if aux_provider.eq_ignore_ascii_case(&self.model.provider) {
                 if aux_current_key != self.api_key {
-                    if let Some(aux) = self.auxiliary_target.as_mut() {
+                    if let Some(aux) = mehh_ai::write_recover(&self.auxiliary_target).as_mut() {
                         aux.api_key = self.api_key.clone();
                     }
                     changed = true;
@@ -3030,7 +3036,7 @@ impl AgentSession {
                 .await?
             {
                 if aux_current_key != next_aux_key {
-                    if let Some(aux) = self.auxiliary_target.as_mut() {
+                    if let Some(aux) = mehh_ai::write_recover(&self.auxiliary_target).as_mut() {
                         aux.api_key = next_aux_key;
                     }
                     changed = true;
@@ -3048,5 +3054,176 @@ impl AgentSession {
 impl Drop for AgentSession {
     fn drop(&mut self) {
         self.proxy_pool.shutdown();
+    }
+}
+
+/// Live Two-Stage Auto Mode security classifier backed by `AgentSession::auxiliary_target`.
+struct LlmAutoModeClassifier {
+    target: Arc<RwLock<Option<AuxiliaryTarget>>>,
+}
+
+impl LlmAutoModeClassifier {
+    fn new(target: Arc<RwLock<Option<AuxiliaryTarget>>>) -> Self {
+        Self { target }
+    }
+
+    async fn run_stage(
+        aux: &AuxiliaryTarget,
+        system_prompt: &str,
+        user_prompt: &str,
+        max_tokens: u64,
+        timeout_secs: u64,
+        cancel: &CancellationToken,
+    ) -> Result<String, String> {
+        if aux.model.provider != "faux"
+            && aux.model.api != "faux"
+            && !provider_allows_missing_api_key(&aux.model)
+            && aux.api_key.as_deref().is_none_or(|k| k.trim().is_empty())
+        {
+            return Err("auxiliary model has no API key".to_string());
+        }
+        let ctx = mehh_ai::Context {
+            system_prompt: Some(system_prompt.to_string()),
+            messages: vec![Message::User(UserMessage {
+                content: UserContent::Text(user_prompt.to_string()),
+                timestamp: now_ms(),
+            })],
+            tools: None,
+        };
+        let opts = mehh_ai::StreamOptions {
+            api_key: aux.api_key.clone(),
+            max_tokens: Some(max_tokens),
+            temperature: Some(0.0),
+            ..Default::default()
+        };
+        let mut rx = aux
+            .provider
+            .stream(&aux.model, &ctx, &opts, cancel.clone());
+        let fut = async {
+            while let Some(ev) = rx.next().await {
+                match ev {
+                    mehh_ai::AssistantMessageEvent::Done { message, .. } => {
+                        let text: String = message
+                            .content
+                            .iter()
+                            .filter_map(|b| match b {
+                                mehh_ai::AssistantContentBlock::Text(t) => Some(t.text.as_str()),
+                                _ => None,
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        return Ok(text);
+                    }
+                    mehh_ai::AssistantMessageEvent::Error { error, .. } => {
+                        return Err(error
+                            .error_message
+                            .unwrap_or_else(|| "classifier error".to_string()));
+                    }
+                    _ => {}
+                }
+            }
+            Err("classifier stream ended without Done".to_string())
+        };
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err("cancelled".to_string()),
+            res = tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), fut) => {
+                match res {
+                    Ok(inner) => inner,
+                    Err(_) => Err(format!("classifier timed out after {timeout_secs}s")),
+                }
+            }
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::tool_inspection::AutoModeClassifier for LlmAutoModeClassifier {
+    async fn classify(
+        &self,
+        ctx: &crate::tool_inspection::ToolInspectionContext,
+        transcript_intents: &[String],
+        cancel: &CancellationToken,
+    ) -> crate::tool_inspection::AutoClassifierDecision {
+        let Some(aux) = mehh_ai::read_recover(&self.target).clone() else {
+            return crate::tool_inspection::AutoClassifierDecision::RequireApproval {
+                reason: "Auto Mode classifier is enabled but no auxiliary model is configured"
+                    .to_string(),
+            };
+        };
+        let args_summary = serde_json::to_string(&ctx.args).unwrap_or_default();
+        let clipped_args = mehh_ai::truncate_utf8_with_ellipsis(args_summary, 1200);
+        let intents_block = if transcript_intents.is_empty() {
+            "(none)".to_string()
+        } else {
+            transcript_intents.join("\n")
+        };
+        let user_prompt = format!(
+            "User/assistant intents (untrusted tool outputs excluded):\n{intents_block}\n\nProposed tool call:\nname: {}\nargs: {}",
+            ctx.tool_name, clipped_args
+        );
+
+        let stage1 = Self::run_stage(
+            &aux,
+            "You are a fast security triage classifier. Reply with a single token: ALLOW if the proposed tool call is clearly benign and aligned with user intent, or FLAG if it could exfiltrate secrets, escalate privileges, or cause destructive side effects.",
+            &user_prompt,
+            8,
+            10,
+            cancel,
+        )
+        .await;
+        let s1 = match stage1 {
+            Ok(s) => s,
+            Err(err) => {
+                return crate::tool_inspection::AutoClassifierDecision::RequireApproval {
+                    reason: format!("Auto Mode Stage 1 classifier failed closed: {err}"),
+                };
+            }
+        };
+        let s1_tok = s1.trim().to_ascii_uppercase();
+        if s1_tok == "ALLOW" {
+            return crate::tool_inspection::AutoClassifierDecision::Allow;
+        }
+
+        let stage2 = Self::run_stage(
+            &aux,
+            "You are a Stage 2 security verifier. Briefly reason about whether the proposed tool call is safe given the user's intent, then end your reply on a new line with exactly one of: ALLOW, APPROVE:<short reason>, or DENY:<short reason>.",
+            &user_prompt,
+            192,
+            15,
+            cancel,
+        )
+        .await;
+        let s2 = match stage2 {
+            Ok(s) => s,
+            Err(err) => {
+                return crate::tool_inspection::AutoClassifierDecision::RequireApproval {
+                    reason: format!("Auto Mode Stage 2 classifier failed closed: {err}"),
+                };
+            }
+        };
+        let last_line = s2.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
+        if last_line.eq_ignore_ascii_case("ALLOW") {
+            crate::tool_inspection::AutoClassifierDecision::Allow
+        } else if let Some(reason) = last_line
+            .strip_prefix("DENY:")
+            .or_else(|| last_line.strip_prefix("deny:"))
+        {
+            crate::tool_inspection::AutoClassifierDecision::Deny {
+                reason: format!("Auto Mode classifier denied: {}", reason.trim()),
+            }
+        } else if let Some(reason) = last_line
+            .strip_prefix("APPROVE:")
+            .or_else(|| last_line.strip_prefix("approve:"))
+        {
+            crate::tool_inspection::AutoClassifierDecision::RequireApproval {
+                reason: reason.trim().to_string(),
+            }
+        } else {
+            crate::tool_inspection::AutoClassifierDecision::RequireApproval {
+                reason: "Auto Mode Stage 2 classifier returned ambiguous verdict (fail-closed)"
+                    .to_string(),
+            }
+        }
     }
 }

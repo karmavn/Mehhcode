@@ -13017,7 +13017,7 @@ async fn cross_provider_auxiliary_revocation_clears_key_via_turn_prep_and_manual
     );
     session.set_config_paths(Some(auth_path.clone()), Some(models_path.clone()));
     assert_eq!(
-        session.auxiliary_target().and_then(|a| a.api_key.as_deref()),
+        session.auxiliary_target().and_then(|a| a.api_key).as_deref(),
         Some("sk-oai-stale")
     );
 
@@ -13066,7 +13066,7 @@ async fn cross_provider_auxiliary_revocation_clears_key_via_turn_prep_and_manual
     drop(h1);
     let _ = handle_agent_signal_async(ready, &mut session, &mut state, &tx).await;
     assert_eq!(
-        session.auxiliary_target().and_then(|a| a.api_key.as_deref()),
+        session.auxiliary_target().and_then(|a| a.api_key).as_deref(),
         None,
         "ReadyForTurn must clear revoked cross-provider auxiliary key"
     );
@@ -13132,7 +13132,7 @@ async fn cross_provider_auxiliary_revocation_clears_key_via_turn_prep_and_manual
     drop(h2);
     let _ = handle_agent_signal_async(manual, &mut session, &mut state, &tx).await;
     assert_eq!(
-        session.auxiliary_target().and_then(|a| a.api_key.as_deref()),
+        session.auxiliary_target().and_then(|a| a.api_key).as_deref(),
         None,
         "ManualCompacted must clear revoked cross-provider auxiliary key even when Lead key refreshes"
     );

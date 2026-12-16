@@ -64,7 +64,7 @@ pub(super) fn default_subagent_reasoning(
                 None
             }
         }
-        "review" => {
+        "review" | "planner" => {
             if profile.levels.contains(&mehh_ai::ThinkingLevel::High) {
                 Some(mehh_ai::ThinkingLevel::High)
             } else if profile.levels.contains(&mehh_ai::ThinkingLevel::Medium) {
@@ -73,6 +73,15 @@ pub(super) fn default_subagent_reasoning(
                 Some(mehh_ai::ThinkingLevel::Low)
             } else if profile.default_level != mehh_ai::ThinkingLevel::Off {
                 Some(profile.default_level)
+            } else {
+                None
+            }
+        }
+        "evaluator" => {
+            if profile.levels.contains(&mehh_ai::ThinkingLevel::Medium) {
+                Some(mehh_ai::ThinkingLevel::Medium)
+            } else if profile.levels.contains(&mehh_ai::ThinkingLevel::Low) {
+                Some(mehh_ai::ThinkingLevel::Low)
             } else {
                 None
             }
@@ -475,6 +484,17 @@ impl SubagentTool {
         on_update: Option<&AgentToolUpdateCallback>,
         prefix: &str,
     ) -> Result<String, String> {
+        if matches!(manifest.mode.as_str(), "planner" | "evaluator") {
+            if let Ok(ref text) = outcome {
+                if !text.trim().is_empty() {
+                    let _ = crate::subagent_lifecycle::write_subagent_artifact(
+                        cwd,
+                        &manifest.agent_id,
+                        text,
+                    );
+                }
+            }
+        }
         Self::finalize_subagent_manifest(
             cwd, manifest, events, &outcome, cancel, on_update, prefix,
         )?;
@@ -573,6 +593,14 @@ impl SubagentTool {
                 "You are an expert code reviewer analyzing {}. Read the code thoroughly and report concrete bugs, design issues, or verification findings with exact file line numbers.",
                 self.cwd.display()
             ),
+            "planner" => format!(
+                "You are a read-only planning subagent working in {}. Inspect the codebase and produce a concise Sprint Contract with exact file scope, invariants, and concrete verification steps.",
+                self.cwd.display()
+            ),
+            "evaluator" => format!(
+                "You are an independent evaluator subagent working in {}. Do not edit source files; run tests, linters, and verification commands via the shell and report concrete pass/fail evidence.",
+                self.cwd.display()
+            ),
             _ => format!(
                 "You are a focused read-only research subagent working in {}. Investigate the request and report concise findings with exact file paths.",
                 self.cwd.display()
@@ -638,7 +666,7 @@ impl SubagentTool {
                     }
                     _ => match params.mode {
                         "research" => m.lead_turns = 0,
-                        "review" => {
+                        "review" | "planner" => {
                             m.worker_model = None;
                             m.worker_provider = None;
                         }

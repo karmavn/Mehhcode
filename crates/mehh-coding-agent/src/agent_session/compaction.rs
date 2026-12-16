@@ -204,7 +204,8 @@ impl AgentSession {
         &self,
         estimated_input_tokens: usize,
     ) -> (Model, Arc<dyn LlmProvider>, Option<String>) {
-        if let Some(ref aux) = self.auxiliary_target {
+        let aux_opt = mehh_ai::read_recover(&self.auxiliary_target).clone();
+        if let Some(ref aux) = aux_opt {
             if let Some(chosen) = self.pick_eligible_summarization_candidate(
                 &aux.model,
                 &aux.provider,

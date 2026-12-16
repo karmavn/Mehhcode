@@ -6826,14 +6826,14 @@ async fn auxiliary_target_tracks_set_explicit_clear_and_refresh_api_key() {
     // 1. set_config_paths resolves auxiliary_target using custom models.json/auth.json
     session.set_config_paths(Some(auth_file.clone()), Some(models_file.clone()));
     assert_eq!(
-        session.auxiliary_target().and_then(|a| a.api_key.as_deref()),
+        session.auxiliary_target().and_then(|a| a.api_key).as_deref(),
         Some("sk-ant-disk-1")
     );
 
     // 2. set_explicit_api_key overrides stale disk key on same-provider auxiliary_target
     session.set_explicit_api_key(Some("sk-ant-explicit".to_string()));
     assert_eq!(
-        session.auxiliary_target().and_then(|a| a.api_key.as_deref()),
+        session.auxiliary_target().and_then(|a| a.api_key).as_deref(),
         Some("sk-ant-explicit")
     );
     let (chosen, _, chosen_key) = session.summarization_target(1000);
@@ -6846,7 +6846,7 @@ async fn auxiliary_target_tracks_set_explicit_clear_and_refresh_api_key() {
     next_lead.api = "openai-responses".to_string();
     session.set_model(next_lead.clone(), Arc::new(FauxProvider::new()));
     assert_eq!(
-        session.auxiliary_target().and_then(|a| a.api_key.as_deref()),
+        session.auxiliary_target().and_then(|a| a.api_key).as_deref(),
         None,
         "switching provider away from explicit CLI key must clear inherited aux key on old provider"
     );
@@ -6863,14 +6863,14 @@ async fn auxiliary_target_tracks_set_explicit_clear_and_refresh_api_key() {
     .unwrap();
     session.ensure_api_key(Some(&auth_file)).await.unwrap();
     assert_eq!(
-        session.auxiliary_target().and_then(|a| a.api_key.as_deref()),
+        session.auxiliary_target().and_then(|a| a.api_key).as_deref(),
         Some("sk-ant-refreshed")
     );
 
     // 5. clear_provider_api_keys clears auxiliary_target key
     assert!(session.clear_provider_api_keys("anthropic"));
     assert_eq!(
-        session.auxiliary_target().and_then(|a| a.api_key.as_deref()),
+        session.auxiliary_target().and_then(|a| a.api_key).as_deref(),
         None
     );
 
@@ -6881,12 +6881,12 @@ async fn auxiliary_target_tracks_set_explicit_clear_and_refresh_api_key() {
     session.set_model(lead_ant, Arc::new(FauxProvider::new()));
     session.set_api_key(Some("sk-ant-manual".to_string()));
     assert_eq!(
-        session.auxiliary_target().and_then(|a| a.api_key.as_deref()),
+        session.auxiliary_target().and_then(|a| a.api_key).as_deref(),
         Some("sk-ant-manual")
     );
     session.ensure_api_key(Some(&auth_file)).await.unwrap();
     assert_eq!(
-        session.auxiliary_target().and_then(|a| a.api_key.as_deref()),
+        session.auxiliary_target().and_then(|a| a.api_key).as_deref(),
         Some("sk-ant-refreshed")
     );
 }

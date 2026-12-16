@@ -397,6 +397,8 @@ pub struct Settings {
     pub cache_retention: Option<mehh_ai::CacheRetention>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox: Option<SandboxSettings>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_mode_classifier: Option<bool>,
 }
 
 impl Settings {
@@ -558,6 +560,7 @@ impl SettingsManager {
             web: merge_web_settings(base.web, overlay.web),
             cache_retention: overlay.cache_retention.or(base.cache_retention),
             sandbox: merge_sandbox_settings(base.sandbox, overlay.sandbox),
+            auto_mode_classifier: overlay.auto_mode_classifier.or(base.auto_mode_classifier),
         }
     }
 
@@ -596,6 +599,9 @@ impl SettingsManager {
             if permission_mode_rank(project_mode) > permission_mode_rank(baseline) {
                 local.permission_mode = None;
             }
+        }
+        if global.auto_mode_classifier == Some(true) && local.auto_mode_classifier == Some(false) {
+            local.auto_mode_classifier = None;
         }
         enforce_web_escalation_guard(&global.web, &mut local.web);
         if global.harness_profile == Some(HarnessProfile::Minimal)
@@ -903,6 +909,7 @@ mod tests {
             web: None,
             cache_retention: None,
             sandbox: None,
+            auto_mode_classifier: None,
         };
 
         SettingsManager::save_file(&file_path, &settings).unwrap();
@@ -937,6 +944,7 @@ mod tests {
             web: None,
             cache_retention: None,
             sandbox: None,
+            auto_mode_classifier: None,
         };
 
         let overlay = Settings {
@@ -960,6 +968,7 @@ mod tests {
             web: None,
             cache_retention: None,
             sandbox: None,
+            auto_mode_classifier: None,
         };
 
         let merged = SettingsManager::merge(base, overlay);

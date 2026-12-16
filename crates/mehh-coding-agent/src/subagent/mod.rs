@@ -252,7 +252,7 @@ impl SubagentTool {
     fn initial_model_id(&self, mode: &str, model_tier: Option<&str>) -> String {
         if let Some(ref lw) = self.lead_worker {
             let m = mehh_ai::lock_recover(lw);
-            let prefer_lead = mode == "review" || model_tier == Some("lead");
+            let prefer_lead = matches!(mode, "review" | "planner") || model_tier == Some("lead");
             if prefer_lead {
                 m.lead_model.id.clone()
             } else {
@@ -396,8 +396,8 @@ impl SubagentTool {
                 },
                 "mode": {
                     "type": "string",
-                    "enum": ["research", "coding", "review"],
-                    "description": "Execution mode: 'research' (read-only code & doc search), 'coding' (full editing & tests, recursion disabled), 'review' (read-only code review)."
+                    "enum": ["research", "coding", "review", "planner", "evaluator"],
+                    "description": "Execution mode: 'research' (read-only code & doc search), 'coding' (full editing & tests, recursion disabled), 'review' (read-only code review), 'planner' (read-only Sprint Contract & implementation plan), 'evaluator' (read-only + shell test verification without file edits)."
                 },
                 "tasks": {
                     "type": "array",
@@ -436,6 +436,22 @@ impl SubagentTool {
                     "type": "string",
                     "maxLength": 2000,
                     "description": "Optional concise parent context handoff notes for the subagent (capped at 2000 characters)."
+                },
+                "objective": {
+                    "type": "string",
+                    "maxLength": 1000,
+                    "description": "Optional concise Sprint Contract objective for planner/evaluator/coding subagents."
+                },
+                "scope_paths": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "maxItems": 16,
+                    "description": "Optional workspace-relative paths defining the subagent's scope (max 16)."
+                },
+                "effort_tier": {
+                    "type": "string",
+                    "enum": ["quick", "standard", "deep"],
+                    "description": "Optional effort tier ('quick', 'standard', or 'deep') tuning turn/reasoning budget."
                 }
             }
         })
@@ -471,7 +487,7 @@ impl SubagentTool {
                 })
                 .cloned()
                 .collect(),
-            "review" | "research" => self
+            "review" | "research" | "planner" => self
                 .tools
                 .iter()
                 .filter(|t| {
@@ -487,6 +503,31 @@ impl SubagentTool {
                             | "load_skill"
                     )
                         && t.is_read_only() == Some(true)
+                })
+                .cloned()
+                .collect(),
+            "evaluator" => self
+                .tools
+                .iter()
+                .filter(|t| {
+                    if matches!(
+                        t.name(),
+                        "subagent"
+                            | "todo"
+                            | "tool_search"
+                            | "call_deferred_tool"
+                            | "context_prune"
+                            | "session_search"
+                            | "memory_skill"
+                            | "load_skill"
+                            | "write"
+                            | "edit"
+                            | "apply_patch"
+                            | "undo_edit"
+                    ) {
+                        return false;
+                    }
+                    t.is_read_only() == Some(true) || mehh_execpolicy::is_shell_tool(t.name())
                 })
                 .cloned()
                 .collect(),
@@ -684,11 +725,65 @@ pub(super) fn sanitize_parent_handoff(
         }
     };
 
-    if context_files.is_empty() && handoff_notes.is_none() {
+    let mut scope_paths: Vec<String> = Vec::new();
+    if let Some(sp_val) = params.get("scope_paths") {
+        if !sp_val.is_null() {
+            let arr = sp_val.as_array().ok_or_else(|| {
+                "Invalid 'scope_paths' parameter: expected an array of strings".to_string()
+            })?;
+            let canon_cwd = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+            let mut seen = std::collections::HashSet::new();
+            for (idx, item) in arr.iter().enumerate() {
+                let raw = item.as_str().ok_or_else(|| {
+                    format!("Invalid entry at scope_paths[{idx}]: expected a string")
+                })?;
+                if scope_paths.len() >= 16 {
+                    break;
+                }
+                if let Some(rel) = sanitize_context_file_entry(cwd, &canon_cwd, raw) {
+                    let dedup_key = if cfg!(windows) {
+                        rel.to_ascii_lowercase()
+                    } else {
+                        rel.clone()
+                    };
+                    if seen.insert(dedup_key) {
+                        scope_paths.push(rel);
+                    }
+                }
+            }
+        }
+    }
+
+    let objective: Option<String> = params
+        .get("objective")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| neutralize_handoff_closing_tag(&s.chars().take(1000).collect::<String>()));
+
+    if context_files.is_empty()
+        && handoff_notes.is_none()
+        && scope_paths.is_empty()
+        && objective.is_none()
+    {
         return Ok(None);
     }
 
     let mut block = String::from("<parent_handoff>\n");
+    if let Some(ref obj) = objective {
+        block.push_str("Objective:\n");
+        block.push_str(obj);
+        block.push_str("\n\n");
+    }
+    if !scope_paths.is_empty() {
+        block.push_str("Scope paths:\n");
+        for path in &scope_paths {
+            block.push_str("- ");
+            block.push_str(path);
+            block.push('\n');
+        }
+        block.push('\n');
+    }
     if !context_files.is_empty() {
         block.push_str("Context files:\n");
         for path in &context_files {
@@ -716,7 +811,7 @@ impl AgentTool for SubagentTool {
     }
 
     fn description(&self) -> &str {
-        "Delegate tasks to an isolated subagent. Supports 'research', 'coding', and 'review' modes, plus parallel 'tasks' batch execution."
+        "Delegate tasks to an isolated subagent. Supports 'research', 'coding', 'review', 'planner', and 'evaluator' modes, plus parallel 'tasks' batch execution."
     }
 
     fn parameters(&self) -> Value {
@@ -751,9 +846,11 @@ impl AgentTool for SubagentTool {
                     "research" => "research".to_string(),
                     "coding" => "coding".to_string(),
                     "review" => "review".to_string(),
+                    "planner" => "planner".to_string(),
+                    "evaluator" => "evaluator".to_string(),
                     other => {
                         return Err(format!(
-                            "Invalid subagent mode '{other}'; expected 'research', 'coding', or 'review'"
+                            "Invalid subagent mode '{other}'; expected 'research', 'coding', 'review', 'planner', or 'evaluator'"
                         ));
                     }
                 }
@@ -765,11 +862,20 @@ impl AgentTool for SubagentTool {
         let model_tier = params.get("model_tier").and_then(|v| v.as_str());
         let parent_handoff = sanitize_parent_handoff(&self.cwd, &params)?;
 
+        let effort_tier = params
+            .get("effort_tier")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_ascii_lowercase());
+        let default_turns = match effort_tier.as_deref() {
+            Some("quick") => 8,
+            Some("deep") => SUBAGENT_MAX_TURNS,
+            _ => SUBAGENT_MAX_TURNS,
+        };
         let max_turns = params
             .get("max_turns")
             .and_then(|v| v.as_u64())
             .map(|n| (n as usize).clamp(1, SUBAGENT_MAX_TURNS))
-            .unwrap_or(SUBAGENT_MAX_TURNS);
+            .unwrap_or(default_turns);
 
         let timeout = match params.get("timeout_secs") {
             None => self.timeout,
@@ -831,9 +937,13 @@ impl AgentTool for SubagentTool {
                 // keep running after the tool call has cancelled or dropped.
                 let batch_cancel = cancel.child_token();
                 let _batch_cancel_guard = batch_cancel.clone().drop_guard();
-                // Coding tasks share one working tree: run them one at a time
-                // to avoid file/build-lock conflicts. Read-only modes fan out.
-                let local_permits = if mode == "coding" { 1 } else { 4 };
+                // Coding and evaluator tasks share one working tree / build cache: run them
+                // one at a time to avoid file/build-lock conflicts. Read-only modes fan out.
+                let local_permits = if matches!(mode, "coding" | "evaluator") {
+                    1
+                } else {
+                    4
+                };
                 let batch_semaphore = Arc::new(tokio::sync::Semaphore::new(local_permits));
                 let batch_pad: Scratchpad = Arc::new(RwLock::new(HashMap::new()));
                 let batch_cache_id = Arc::new(format!("subagent-batch-{}", new_agent_id()));
@@ -1213,5 +1323,96 @@ impl AgentTool for SubagentTool {
         result.structured_content = handoff;
         result.usage = usage;
         Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod mode_artifact_tests {
+    use super::*;
+    use async_trait::async_trait;
+
+    struct DummyRoTool(&'static str);
+    #[async_trait]
+    impl AgentTool for DummyRoTool {
+        fn name(&self) -> &str {
+            self.0
+        }
+        fn description(&self) -> &str {
+            self.0
+        }
+        fn parameters(&self) -> Value {
+            json!({"type":"object"})
+        }
+        fn is_read_only(&self) -> Option<bool> {
+            Some(true)
+        }
+        async fn execute(
+            &self,
+            _: &str,
+            _: Map<String, Value>,
+            _: CancellationToken,
+            _: Option<AgentToolUpdateCallback>,
+        ) -> Result<AgentToolResult, String> {
+            Ok(AgentToolResult::text("ok"))
+        }
+    }
+
+    struct DummyRwTool(&'static str);
+    #[async_trait]
+    impl AgentTool for DummyRwTool {
+        fn name(&self) -> &str {
+            self.0
+        }
+        fn description(&self) -> &str {
+            self.0
+        }
+        fn parameters(&self) -> Value {
+            json!({"type":"object"})
+        }
+        fn is_read_only(&self) -> Option<bool> {
+            Some(false)
+        }
+        async fn execute(
+            &self,
+            _: &str,
+            _: Map<String, Value>,
+            _: CancellationToken,
+            _: Option<AgentToolUpdateCallback>,
+        ) -> Result<AgentToolResult, String> {
+            Ok(AgentToolResult::text("ok"))
+        }
+    }
+
+    #[tokio::test]
+    async fn subagent_supports_planner_and_evaluator_modes_scope_paths_and_disk_artifact() {
+        let dir = crate::TempTestDir::new("subagent_planner_eval");
+        let faux = Arc::new(mehh_ai::FauxProvider::new());
+        let mut model = mehh_ai::Model::default();
+        model.api = "faux".to_string();
+        model.provider = "faux".to_string();
+        let tools: Vec<Arc<dyn AgentTool>> = vec![
+            Arc::new(DummyRoTool("read")),
+            Arc::new(DummyRwTool("bash")),
+            Arc::new(DummyRwTool("edit")),
+            Arc::new(DummyRwTool("write")),
+        ];
+        let sub = SubagentTool::new(dir.path().to_path_buf(), model, faux, None, tools, 0);
+
+        let schema = SubagentTool::parameters_schema();
+        let modes = schema["properties"]["mode"]["enum"].as_array().unwrap();
+        assert!(modes.iter().any(|v| v == "planner"), "schema missing planner");
+        assert!(modes.iter().any(|v| v == "evaluator"), "schema missing evaluator");
+        assert!(schema["properties"].get("scope_paths").is_some());
+        assert!(schema["properties"].get("effort_tier").is_some());
+
+        let planner_tools = sub.filter_tools_for_mode("planner");
+        assert_eq!(planner_tools.iter().map(|t| t.name()).collect::<Vec<_>>(), vec!["read"]);
+
+        let eval_filtered = sub.filter_tools_for_mode("evaluator");
+        let eval_tools: Vec<&str> = eval_filtered.iter().map(|t| t.name()).collect();
+        assert!(eval_tools.contains(&"read"));
+        assert!(eval_tools.contains(&"bash"));
+        assert!(!eval_tools.contains(&"edit"));
+        assert!(!eval_tools.contains(&"write"));
     }
 }
