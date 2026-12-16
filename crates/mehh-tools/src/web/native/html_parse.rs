@@ -6,7 +6,7 @@ use base64::Engine as _;
 use reqwest::Url;
 
 use crate::core::text::contains_ascii_ci;
-use crate::web::html_markdown::{decode_entities, find_attr_decoded, scan_html, HtmlSink};
+use crate::web::html_markdown::{decode_entities, find_attr_decoded, is_void_tag, scan_html, HtmlSink};
 use crate::web::native::rank::{RawHit, SourceId};
 
 /// Checks common CAPTCHA or bot-wall signatures in HTML search responses.
@@ -236,7 +236,7 @@ impl HtmlSink for DdgParser {
         if self.in_title && name == "a" {
             self.title_anchor_depth += 1;
         }
-        if self.in_snippet && !is_html_void_tag(name) {
+        if self.in_snippet && !is_void_tag(name) {
             self.snippet_tag_depth += 1;
         }
     }
@@ -251,7 +251,7 @@ impl HtmlSink for DdgParser {
                 self.in_title = false;
             }
         }
-        if self.in_snippet && !is_html_void_tag(name) {
+        if self.in_snippet && !is_void_tag(name) {
             self.snippet_tag_depth = self.snippet_tag_depth.saturating_sub(1);
             if self.snippet_tag_depth == 0 {
                 self.in_snippet = false;
@@ -273,26 +273,6 @@ impl HtmlSink for DdgParser {
             self.current_snippet.push_str(text);
         }
     }
-}
-
-fn is_html_void_tag(name: &str) -> bool {
-    matches!(
-        name,
-        "area"
-            | "base"
-            | "br"
-            | "col"
-            | "embed"
-            | "hr"
-            | "img"
-            | "input"
-            | "link"
-            | "meta"
-            | "param"
-            | "source"
-            | "track"
-            | "wbr"
-    )
 }
 
 /// Extracts organic web search results from DuckDuckGo HTML SERP responses.

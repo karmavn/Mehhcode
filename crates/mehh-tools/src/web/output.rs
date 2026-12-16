@@ -219,6 +219,7 @@ pub(crate) async fn format_fetch_content_with_intent_async(
                                 &content,
                                 INTENT_EXTRACT_MAX_CHARS,
                             )
+                            .filter(|p| p.matched_query)
                         {
                             let spilled_path = write_spill_file(&content, &extension)?;
                             let path_display = spilled_path.to_string_lossy().replace('\\', "/");
@@ -611,5 +612,30 @@ mod tests {
     fn sanitize_markdown_link_label_escapes_trailing_backslash() {
         assert_eq!(sanitize_markdown_link_label("foo\\"), "foo\\\\");
         assert_eq!(sanitize_markdown_link_label("[a]\\"), "\\[a\\]\\\\");
+    }
+
+    #[tokio::test]
+    async fn format_fetch_content_with_intent_falls_back_when_matched_query_is_false() {
+        let content = "Rust lifetime elision borrows slices safely.\n\n".repeat(260);
+        assert!(content.len() > 10_000 && content.len() < FETCH_INLINE_MAX_CHARS);
+        let out = format_fetch_content_with_intent_async(
+            content.clone(),
+            "md".to_string(),
+            Some("kubernetes ingress controller".to_string()),
+            true,
+        )
+        .await
+        .unwrap();
+        assert!(
+            !out.truncated && out.spilled_path.is_none(),
+            "non-matching intent on <20KB page must fall back inline instead of spilling: {:?}",
+            out
+        );
+        assert!(
+            !out.text.contains("[Intent-filtered passages"),
+            "non-matching intent must not label unrelated passages as intent-filtered: {}",
+            out.text
+        );
+        assert_eq!(out.text, content);
     }
 }

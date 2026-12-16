@@ -38,6 +38,11 @@ pub trait UrlPolicyChecker: Send + Sync {
     }
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static SANDBOX_URL_CHECK_COUNT: std::sync::atomic::AtomicUsize;
+}
+
 /// Checks live [`crate::SharedSandboxConfig`] network rules for web requests.
 /// When `explicit_network_off` is `false`, default `NetworkMode::Off` only isolates sandboxed
 /// subprocesses (`bash`/`powershell`) so built-in host web tools stay available unless
@@ -48,6 +53,10 @@ pub fn check_sandbox_network_for_url(
     explicit_network_off: bool,
     url: Option<&reqwest::Url>,
 ) -> Result<(), String> {
+    #[cfg(test)]
+    let _ = SANDBOX_URL_CHECK_COUNT.try_with(|c| {
+        c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    });
     let cfg = mehh_ai::read_recover(sandbox);
     let host = match url {
         Some(u) => Some(
@@ -109,6 +118,126 @@ impl UrlPolicyChecker for SandboxUrlPolicyChecker {
         }
         Ok(())
     }
+}
+
+pub(crate) struct RedirectLoopResult {
+    pub final_url: reqwest::Url,
+    pub response: reqwest::Response,
+    pub redirect_urls: Vec<String>,
+}
+
+pub(crate) enum RedirectLoopError {
+    Cancelled,
+    Transport {
+        url: String,
+        err: Box<types::ProviderError>,
+    },
+    TooManyRedirects {
+        max_redirects: usize,
+        status: u16,
+    },
+    MissingLocation {
+        status: u16,
+        url: String,
+    },
+    InvalidRedirectTarget(String),
+    RejectedRedirectUrl(String),
+    HostPolicyBlocked(String),
+    UrlPolicyBlocked(String),
+}
+
+/// Shared manual HTTP redirect loop validating DNS/SSRF policy, optional sandbox policy, and
+/// `UrlPolicyChecker::check_redirect_url` on each 3xx hop before following it.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn execute_redirect_loop<F, O>(
+    start_url: &reqwest::Url,
+    max_redirects: usize,
+    dns_policy: DnsPolicy,
+    sandbox_check: Option<(&crate::SharedSandboxConfig, bool)>,
+    url_policy_checker: Option<&Arc<dyn UrlPolicyChecker>>,
+    deadline: tokio::time::Instant,
+    cancel: &tokio_util::sync::CancellationToken,
+    mut build_request: F,
+    mut on_response: O,
+) -> Result<RedirectLoopResult, RedirectLoopError>
+where
+    F: FnMut(usize, &reqwest::Url) -> reqwest::RequestBuilder,
+    O: FnMut(&reqwest::Response),
+{
+    let mut current = start_url.clone();
+    let mut redirect_urls = Vec::new();
+
+    for hop in 0..=max_redirects {
+        let req = build_request(hop, &current);
+        let resp = match mcp_rpc::send_cancellable_request(req, deadline, cancel).await {
+            Ok(r) => r,
+            Err(types::ProviderError::Cancelled) => return Err(RedirectLoopError::Cancelled),
+            Err(err) => {
+                return Err(RedirectLoopError::Transport {
+                    url: current.to_string(),
+                    err: Box::new(err),
+                });
+            }
+        };
+        on_response(&resp);
+
+        let status = resp.status().as_u16();
+        if matches!(status, 301 | 302 | 303 | 307 | 308) {
+            if hop >= max_redirects {
+                return Err(RedirectLoopError::TooManyRedirects {
+                    max_redirects,
+                    status,
+                });
+            }
+            let Some(loc) = resp
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+            else {
+                return Err(RedirectLoopError::MissingLocation {
+                    status,
+                    url: current.to_string(),
+                });
+            };
+            let next_raw = current
+                .join(&loc)
+                .map_err(|e| RedirectLoopError::InvalidRedirectTarget(e.to_string()))?;
+            let next = normalize_and_validate_http_url(next_raw.as_str())
+                .map_err(RedirectLoopError::RejectedRedirectUrl)?;
+            mehh_ai::http_safety::check_url_host_policy(dns_policy, &next)
+                .map_err(RedirectLoopError::HostPolicyBlocked)?;
+            if let Some((sb, explicit_off)) = sandbox_check {
+                check_sandbox_network_for_url(sb, explicit_off, Some(&next))
+                    .map_err(RedirectLoopError::UrlPolicyBlocked)?;
+            }
+            if let Some(checker) = url_policy_checker {
+                checker
+                    .check_redirect_url(next.as_str())
+                    .await
+                    .map_err(RedirectLoopError::UrlPolicyBlocked)?;
+            }
+            let next_str = next.as_str().to_string();
+            if !redirect_urls.iter().any(|existing| existing == &next_str) {
+                redirect_urls.push(next_str);
+            }
+            current = next;
+            continue;
+        }
+
+        return Ok(RedirectLoopResult {
+            final_url: current,
+            response: resp,
+            redirect_urls,
+        });
+    }
+
+    Err(RedirectLoopError::TooManyRedirects {
+        max_redirects,
+        status: 302,
+    })
 }
 
 /// Configuration for the built-in `web_search` and `web_fetch` tools.

@@ -15,12 +15,12 @@ use tokio_util::sync::CancellationToken;
 use crate::web::html_markdown::{
     html_to_markdown, looks_like_binary_bytes, looks_like_empty_spa_shell,
 };
-use crate::web::mcp_rpc::{read_bounded_prefix, send_cancellable_request, WEB_USER_AGENT};
+use crate::web::mcp_rpc::{read_bounded_prefix, WEB_USER_AGENT};
 use crate::web::native::rank::{
     extract_relevant_passages_scored, tokenize_query_terms, ExtractedPassage,
 };
 use crate::web::native::NativeSearchState;
-use crate::web::types::{ProviderError, SearchHit};
+use crate::web::types::SearchHit;
 use crate::web::UrlPolicyChecker;
 
 pub(crate) const MAX_ENRICH_HITS: usize = 3;
@@ -118,7 +118,7 @@ async fn fetch_and_extract_passage(
     let native_state = env.native_state;
     let deadline = env.deadline;
     let cancel = env.cancel;
-    let mut current = normalize_and_validate_http_url(raw_url.trim()).ok()?;
+    let current = normalize_and_validate_http_url(raw_url.trim()).ok()?;
     let initial_url = current.clone();
     check_hop_allowed(dns_policy, url_policy_checker.as_ref(), &current)
         .await
@@ -154,55 +154,39 @@ async fn fetch_and_extract_passage(
         }
     }
 
-    let mut final_resp = None;
-    let mut final_url = current.clone();
     let mut checked_urls = vec![current.as_str().to_string()];
-    for hop in 0..=MAX_ENRICH_REDIRECTS {
-        let req = client
-            .get(current.clone())
-            .header(reqwest::header::USER_AGENT, WEB_USER_AGENT)
-            .header(
-                reqwest::header::ACCEPT,
-                "text/markdown;q=1.0, text/html;q=0.9, text/plain;q=0.8, */*;q=0.1",
-            )
-            .header(reqwest::header::ACCEPT_LANGUAGE, "en-US,en;q=0.9");
-
-        let resp = match send_cancellable_request(req, deadline, &cancel).await {
-            Ok(r) => r,
-            Err(ProviderError::Cancelled) | Err(_) => return None,
-        };
-        let status = resp.status().as_u16();
-        if matches!(status, 301 | 302 | 303 | 307 | 308) {
-            if hop >= MAX_ENRICH_REDIRECTS {
-                return None;
-            }
-            let loc = resp
-                .headers()
-                .get(reqwest::header::LOCATION)
-                .and_then(|v| v.to_str().ok())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())?;
-            let next_raw = current.join(loc).ok()?;
-            let next = normalize_and_validate_http_url(next_raw.as_str()).ok()?;
-            check_hop_allowed(dns_policy, url_policy_checker.as_ref(), &next)
-                .await
-                .ok()?;
-            let next_str = next.as_str().to_string();
-            if !checked_urls.contains(&next_str) {
-                checked_urls.push(next_str);
-            }
-            current = next;
-            final_url = current.clone();
-            continue;
+    let res = crate::web::execute_redirect_loop(
+        &current,
+        MAX_ENRICH_REDIRECTS,
+        dns_policy,
+        None,
+        url_policy_checker.as_ref(),
+        deadline,
+        &cancel,
+        |_hop, url| {
+            client
+                .get(url.clone())
+                .header(reqwest::header::USER_AGENT, WEB_USER_AGENT)
+                .header(
+                    reqwest::header::ACCEPT,
+                    "text/markdown;q=1.0, text/html;q=0.9, text/plain;q=0.8, */*;q=0.1",
+                )
+                .header(reqwest::header::ACCEPT_LANGUAGE, "en-US,en;q=0.9")
+        },
+        |_| {},
+    )
+    .await
+    .ok()?;
+    for next_str in res.redirect_urls {
+        if !checked_urls.contains(&next_str) {
+            checked_urls.push(next_str);
         }
-        if !(200..300).contains(&status) {
-            return None;
-        }
-        final_resp = Some(resp);
-        break;
     }
-
-    let resp = final_resp?;
+    let final_url = res.final_url;
+    let resp = res.response;
+    if !(200..300).contains(&resp.status().as_u16()) {
+        return None;
+    }
     let content_type = resp
         .headers()
         .get(reqwest::header::CONTENT_TYPE)

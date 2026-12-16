@@ -273,11 +273,7 @@ pub fn select_coding_tools_with_options(
             ));
         }
         if wants("web_fetch") {
-            selected.push(Arc::new(
-                WebFetchTool::lazy(runtime)
-                    .with_sandbox_config(sandbox_config)
-                    .with_sandbox_explicit_network_off(sandbox_explicit_network_off),
-            ));
+            selected.push(Arc::new(WebFetchTool::lazy(runtime)));
         }
     }
 

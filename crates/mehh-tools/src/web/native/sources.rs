@@ -12,8 +12,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::web::html_markdown::{decode_entities, html_to_text};
 use crate::web::mcp_rpc::{
-    parse_retry_after, read_bounded_body, read_error_body_snippet, send_cancellable_request,
-    MAX_PROVIDER_ERROR_BODY_BYTES, MAX_PROVIDER_RESPONSE_BYTES,
+    parse_retry_after, read_bounded_body, read_error_body_snippet, MAX_PROVIDER_ERROR_BODY_BYTES,
+    MAX_PROVIDER_RESPONSE_BYTES,
 };
 use crate::web::native::html_parse::{looks_like_captcha, parse_bing_html, parse_ddg_html};
 use crate::web::native::rank::{RawHit, SourceId};
@@ -224,7 +224,7 @@ pub(crate) async fn fetch_source_url(
         deadline,
         cancel,
     } = opts;
-    let mut current_url = match normalize_and_validate_http_url(endpoint) {
+    let current_url = match normalize_and_validate_http_url(endpoint) {
         Ok(url) => url,
         Err(err) => {
             return SourceOutcome::Failed {
@@ -249,151 +249,127 @@ pub(crate) async fn fetch_source_url(
         }
     }
 
-    let mut redirect_urls: Vec<String> = Vec::new();
-    let mut final_resp = None;
-    for hop in 0..=MAX_SOURCE_REDIRECTS {
-        let req = build_source_request(
-            client,
-            current_url.clone(),
-            source,
-            (hop == 0).then_some(query),
-        );
-        let resp = match send_cancellable_request(req, deadline, cancel).await {
-            Ok(r) => r,
-            Err(ProviderError::Cancelled) => return SourceOutcome::Cancelled,
-            Err(err) => {
-                let reason = format!("{}: {err}", source.label());
-                if is_timeout_error(&err, deadline) {
-                    return SourceOutcome::TimedOut { reason };
-                }
-                return SourceOutcome::Failed {
-                    reason,
-                    cooldown: Some(TRANSIENT_SOURCE_COOLDOWN),
-                };
+    let res = match crate::web::execute_redirect_loop(
+        &current_url,
+        MAX_SOURCE_REDIRECTS,
+        dns_policy,
+        None,
+        url_policy_checker,
+        deadline,
+        cancel,
+        |hop, url| build_source_request(client, url.clone(), source, (hop == 0).then_some(query)),
+        |_| {},
+    )
+    .await
+    {
+        Ok(res) => res,
+        Err(crate::web::RedirectLoopError::Cancelled) => return SourceOutcome::Cancelled,
+        Err(crate::web::RedirectLoopError::Transport { err, .. }) => {
+            let reason = format!("{}: {err}", source.label());
+            if is_timeout_error(&err, deadline) {
+                return SourceOutcome::TimedOut { reason };
             }
-        };
-
-        let status = resp.status().as_u16();
-        if matches!(status, 301 | 302 | 303 | 307 | 308) {
-            if hop >= MAX_SOURCE_REDIRECTS {
-                return SourceOutcome::Failed {
-                    reason: format!(
-                        "{} exceeded max redirects (HTTP {status})",
-                        source.label()
-                    ),
-                    cooldown: Some(TRANSIENT_SOURCE_COOLDOWN),
-                };
-            }
-            let Some(loc) = resp
-                .headers()
-                .get(reqwest::header::LOCATION)
-                .and_then(|v| v.to_str().ok())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            else {
-                return SourceOutcome::Failed {
-                    reason: format!(
-                        "{} returned HTTP {status} redirect without Location",
-                        source.label()
-                    ),
-                    cooldown: Some(TRANSIENT_SOURCE_COOLDOWN),
-                };
-            };
-            let next_raw = match current_url.join(loc) {
-                Ok(u) => u,
-                Err(err) => {
-                    return SourceOutcome::Failed {
-                        reason: format!("{} invalid redirect target: {err}", source.label()),
-                        cooldown: Some(TRANSIENT_SOURCE_COOLDOWN),
-                    };
-                }
-            };
-            let next = match normalize_and_validate_http_url(next_raw.as_str()) {
-                Ok(u) => u,
-                Err(reason) => {
-                    return SourceOutcome::Failed {
-                        reason: format!("{} rejected redirect: {reason}", source.label()),
-                        cooldown: Some(TRANSIENT_SOURCE_COOLDOWN),
-                    };
-                }
-            };
-            if let Err(reason) = check_url_host_policy(dns_policy, &next) {
-                return SourceOutcome::Failed {
-                    reason: format!("{} redirect policy blocked: {reason}", source.label()),
-                    cooldown: Some(TRANSIENT_SOURCE_COOLDOWN),
-                };
-            }
-            if let Some(checker) = url_policy_checker {
-                if let Err(reason) = checker.check_redirect_url(next.as_str()).await {
-                    return SourceOutcome::PolicyBlocked {
-                        reason: format!(
-                            "{} redirect blocked by URL policy: {reason}",
-                            source.label()
-                        ),
-                    };
-                }
-            }
-            let next_str = next.as_str().to_string();
-            if !redirect_urls.iter().any(|existing| existing == &next_str) {
-                redirect_urls.push(next_str);
-            }
-            current_url = next;
-            continue;
-        }
-        if status >= 400 {
-            let retry_after = resp
-                .headers()
-                .get(reqwest::header::RETRY_AFTER)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|hdr| parse_retry_after(Some(hdr), SystemTime::now()))
-                .map(|dur| dur.min(MAX_RETRY_AFTER_COOLDOWN));
-            let snippet = match read_error_body_snippet(
-                resp,
-                MAX_PROVIDER_ERROR_BODY_BYTES,
-                deadline,
-                cancel,
-            )
-            .await
-            {
-                Ok(s) => s,
-                Err(ProviderError::Cancelled) => return SourceOutcome::Cancelled,
-                Err(_) => String::new(),
-            };
-            let detail = if snippet.trim().is_empty() {
-                format!("{} returned HTTP {status}", source.label())
-            } else {
-                format!("{} returned HTTP {status}: {}", source.label(), snippet.trim())
-            };
-            let cooldown = if status == 429 {
-                Some(retry_after.unwrap_or(BLOCKED_SOURCE_COOLDOWN))
-            } else if status == 503 {
-                Some(retry_after.unwrap_or(TRANSIENT_SOURCE_COOLDOWN))
-            } else if matches!(status, 401..=403) {
-                Some(BLOCKED_SOURCE_COOLDOWN)
-            } else {
-                Some(TRANSIENT_SOURCE_COOLDOWN)
-            };
             return SourceOutcome::Failed {
-                reason: detail,
-                cooldown,
-            };
-        }
-        if !(200..300).contains(&status) {
-            return SourceOutcome::Failed {
-                reason: format!("{} returned unexpected HTTP {status}", source.label()),
+                reason,
                 cooldown: Some(TRANSIENT_SOURCE_COOLDOWN),
             };
         }
-        final_resp = Some(resp);
-        break;
-    }
-
-    let Some(resp) = final_resp else {
+        Err(crate::web::RedirectLoopError::TooManyRedirects { status, .. }) => {
+            return SourceOutcome::Failed {
+                reason: format!(
+                    "{} exceeded max redirects (HTTP {status})",
+                    source.label()
+                ),
+                cooldown: Some(TRANSIENT_SOURCE_COOLDOWN),
+            };
+        }
+        Err(crate::web::RedirectLoopError::MissingLocation { status, .. }) => {
+            return SourceOutcome::Failed {
+                reason: format!(
+                    "{} returned HTTP {status} redirect without Location",
+                    source.label()
+                ),
+                cooldown: Some(TRANSIENT_SOURCE_COOLDOWN),
+            };
+        }
+        Err(crate::web::RedirectLoopError::InvalidRedirectTarget(err)) => {
+            return SourceOutcome::Failed {
+                reason: format!("{} invalid redirect target: {err}", source.label()),
+                cooldown: Some(TRANSIENT_SOURCE_COOLDOWN),
+            };
+        }
+        Err(crate::web::RedirectLoopError::RejectedRedirectUrl(reason)) => {
+            return SourceOutcome::Failed {
+                reason: format!("{} rejected redirect: {reason}", source.label()),
+                cooldown: Some(TRANSIENT_SOURCE_COOLDOWN),
+            };
+        }
+        Err(crate::web::RedirectLoopError::HostPolicyBlocked(reason)) => {
+            return SourceOutcome::Failed {
+                reason: format!("{} redirect policy blocked: {reason}", source.label()),
+                cooldown: Some(TRANSIENT_SOURCE_COOLDOWN),
+            };
+        }
+        Err(crate::web::RedirectLoopError::UrlPolicyBlocked(reason)) => {
+            return SourceOutcome::PolicyBlocked {
+                reason: format!(
+                    "{} redirect blocked by URL policy: {reason}",
+                    source.label()
+                ),
+            };
+        }
+    };
+    let redirect_urls = res.redirect_urls;
+    let resp = res.response;
+    let status = resp.status().as_u16();
+    if status >= 400 {
+        let retry_after = resp
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|hdr| parse_retry_after(Some(hdr), SystemTime::now()))
+            .map(|dur| dur.min(MAX_RETRY_AFTER_COOLDOWN));
+        let snippet = match read_error_body_snippet(
+            resp,
+            MAX_PROVIDER_ERROR_BODY_BYTES,
+            deadline,
+            cancel,
+        )
+        .await
+        {
+            Ok(s) => s,
+            Err(ProviderError::Cancelled) => return SourceOutcome::Cancelled,
+            Err(_) => String::new(),
+        };
+        let detail = if snippet.trim().is_empty() {
+            format!("{} returned HTTP {status}", source.label())
+        } else {
+            format!(
+                "{} returned HTTP {status}: {}",
+                source.label(),
+                snippet.trim()
+            )
+        };
+        let cooldown = if status == 429 {
+            Some(retry_after.unwrap_or(BLOCKED_SOURCE_COOLDOWN))
+        } else if status == 503 {
+            Some(retry_after.unwrap_or(TRANSIENT_SOURCE_COOLDOWN))
+        } else if matches!(status, 401..=403) {
+            Some(BLOCKED_SOURCE_COOLDOWN)
+        } else {
+            Some(TRANSIENT_SOURCE_COOLDOWN)
+        };
         return SourceOutcome::Failed {
-            reason: format!("{} failed before receiving a final response", source.label()),
+            reason: detail,
+            cooldown,
+        };
+    }
+    if !(200..300).contains(&status) {
+        return SourceOutcome::Failed {
+            reason: format!("{} returned unexpected HTTP {status}", source.label()),
             cooldown: Some(TRANSIENT_SOURCE_COOLDOWN),
         };
-    };
+    }
 
     let bytes = match read_bounded_body(resp, MAX_PROVIDER_RESPONSE_BYTES, deadline, cancel).await {
         Ok(b) => b,

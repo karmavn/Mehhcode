@@ -650,7 +650,7 @@ pub(crate) fn find_attr_decoded<'a>(raw_attrs: &'a str, key: &str) -> Option<Cow
     find_attr_raw(raw_attrs, key).map(decode_entities)
 }
 
-fn is_void_tag(name: &str) -> bool {
+pub(crate) fn is_void_tag(name: &str) -> bool {
     matches!(
         name,
         "area"

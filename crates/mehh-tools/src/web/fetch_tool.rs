@@ -20,7 +20,7 @@ use super::html_markdown::{
     html_to_markdown, html_to_text, looks_like_binary_bytes, looks_like_empty_spa_shell,
     strip_markdown_to_text,
 };
-use super::mcp_rpc::{read_bounded_body, send_cancellable_request};
+use super::mcp_rpc::read_bounded_body;
 use super::output::format_fetch_content_with_intent_async;
 use super::router::ProgressFn;
 use super::types::{ProviderError, WebProviderChoice};
@@ -246,9 +246,6 @@ impl AgentTool for WebFetchTool {
                 .is_some_and(|f| f.load(std::sync::atomic::Ordering::Acquire)),
         };
         let url = normalize_and_validate_http_url(raw_url)?;
-        if let Some(sb) = sandbox_ctx.sandbox_config {
-            super::check_sandbox_network_for_url(sb, sandbox_ctx.explicit_network_off, Some(&url))?;
-        }
         let deadline = Instant::now() + Duration::from_secs(timeout_secs);
 
         let (source, content_type, content) = match run_stage1_local(
@@ -438,94 +435,89 @@ async fn execute_with_manual_redirects(
     initial_is_redirect: bool,
     skip_initial_policy_check: bool,
 ) -> Result<(Url, reqwest::Response, bool), RedirectError> {
-    let mut current = start_url.clone();
     if !skip_initial_policy_check {
         if let Err(err) =
-            check_local_hop_policy(runtime, sandbox_ctx, &current, initial_is_redirect).await
+            check_local_hop_policy(runtime, sandbox_ctx, start_url, initial_is_redirect).await
         {
             return Err(RedirectError::Terminal(Stage1Outcome::TerminalError(err)));
         }
     }
-    let mut remote_extract_allowed = is_hop_remote_extract_eligible(runtime, &current);
-
-    for hop in 0..=MAX_REDIRECTS {
-        let req = runtime
-            .local_fetch_client
-            .get(current.clone())
-            .header(reqwest::header::USER_AGENT, user_agent)
-            .header(reqwest::header::ACCEPT, format.accept_header())
-            .header(reqwest::header::ACCEPT_LANGUAGE, "en-US,en;q=0.9");
-
-        let resp = match send_cancellable_request(req, deadline, cancel).await {
-            Ok(r) => r,
-            Err(ProviderError::Cancelled) => {
-                return Err(RedirectError::Terminal(Stage1Outcome::TerminalError(
-                    "Web fetch aborted".to_string(),
-                )));
-            }
-            Err(err) => {
-                return Err(RedirectError::Transient(format!(
-                    "Unable to fetch {current}: {err}"
-                )));
-            }
-        };
-
-        if let Some(addr) = resp.remote_addr() {
-            let allow_loopback_test = {
-                #[cfg(test)]
-                {
-                    runtime.config.allow_remote_extract_for_loopback_tests
-                }
-                #[cfg(not(test))]
-                {
-                    false
-                }
-            };
-            if !allow_loopback_test && is_private_or_local_ip(addr.ip()) {
-                remote_extract_allowed = false;
-            }
+    let mut remote_extract_allowed = is_hop_remote_extract_eligible(runtime, start_url);
+    let allow_loopback_test = {
+        #[cfg(test)]
+        {
+            runtime.config.allow_remote_extract_for_loopback_tests
         }
-
-        let status = resp.status().as_u16();
-        if matches!(status, 301 | 302 | 303 | 307 | 308) {
-            let Some(loc) = resp
-                .headers()
-                .get(reqwest::header::LOCATION)
-                .and_then(|v| v.to_str().ok())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-            else {
-                return Err(RedirectError::Terminal(Stage1Outcome::TerminalError(format!(
-                    "HTTP {status} redirect from {current} is missing a valid Location header"
-                ))));
-            };
-            if hop >= MAX_REDIRECTS {
-                return Err(RedirectError::Terminal(Stage1Outcome::TerminalError(format!(
-                    "Too many redirects (more than {MAX_REDIRECTS})"
-                ))));
-            }
-            let joined = current.join(&loc).map_err(|e| {
-                RedirectError::Terminal(Stage1Outcome::TerminalError(format!(
-                    "Invalid redirect URL: {e}"
-                )))
-            })?;
-            let next = normalize_and_validate_http_url(joined.as_str())
-                .map_err(|e| RedirectError::Terminal(Stage1Outcome::TerminalError(e)))?;
-            if let Err(err) = check_local_hop_policy(runtime, sandbox_ctx, &next, true).await {
-                return Err(RedirectError::Terminal(Stage1Outcome::TerminalError(err)));
-            }
-            remote_extract_allowed &= is_hop_remote_extract_eligible(runtime, &next);
-            current = next;
-            continue;
+        #[cfg(not(test))]
+        {
+            false
         }
+    };
+    let sandbox_check = sandbox_ctx
+        .sandbox_config
+        .map(|sb| (sb, sandbox_ctx.explicit_network_off));
 
-        return Ok((current, resp, remote_extract_allowed));
+    let res = super::execute_redirect_loop(
+        start_url,
+        MAX_REDIRECTS,
+        runtime.config.local_dns_policy(),
+        sandbox_check,
+        runtime.config.url_policy_checker.as_ref(),
+        deadline,
+        cancel,
+        |_hop, url| {
+            runtime
+                .local_fetch_client
+                .get(url.clone())
+                .header(reqwest::header::USER_AGENT, user_agent)
+                .header(reqwest::header::ACCEPT, format.accept_header())
+                .header(reqwest::header::ACCEPT_LANGUAGE, "en-US,en;q=0.9")
+        },
+        |resp| {
+            if let Some(addr) = resp.remote_addr() {
+                if !allow_loopback_test && is_private_or_local_ip(addr.ip()) {
+                    remote_extract_allowed = false;
+                }
+            }
+        },
+    )
+    .await
+    .map_err(|err| match err {
+        super::RedirectLoopError::Cancelled => {
+            RedirectError::Terminal(Stage1Outcome::TerminalError("Web fetch aborted".to_string()))
+        }
+        super::RedirectLoopError::Transport { url, err } => {
+            RedirectError::Transient(format!("Unable to fetch {url}: {err}"))
+        }
+        super::RedirectLoopError::TooManyRedirects { max_redirects, .. } => {
+            RedirectError::Terminal(Stage1Outcome::TerminalError(format!(
+                "Too many redirects (more than {max_redirects})"
+            )))
+        }
+        super::RedirectLoopError::MissingLocation { status, url } => {
+            RedirectError::Terminal(Stage1Outcome::TerminalError(format!(
+                "HTTP {status} redirect from {url} is missing a valid Location header"
+            )))
+        }
+        super::RedirectLoopError::InvalidRedirectTarget(e) => {
+            RedirectError::Terminal(Stage1Outcome::TerminalError(format!(
+                "Invalid redirect URL: {e}"
+            )))
+        }
+        super::RedirectLoopError::RejectedRedirectUrl(msg)
+        | super::RedirectLoopError::HostPolicyBlocked(msg)
+        | super::RedirectLoopError::UrlPolicyBlocked(msg) => {
+            RedirectError::Terminal(Stage1Outcome::TerminalError(msg))
+        }
+    })?;
+
+    for hop_url in &res.redirect_urls {
+        if let Ok(parsed) = Url::parse(hop_url) {
+            remote_extract_allowed &= is_hop_remote_extract_eligible(runtime, &parsed);
+        }
     }
 
-    Err(RedirectError::Terminal(Stage1Outcome::TerminalError(format!(
-        "Too many redirects (more than {MAX_REDIRECTS})"
-    ))))
+    Ok((res.final_url, res.response, remote_extract_allowed))
 }
 
 async fn run_stage1_local(
@@ -1483,6 +1475,63 @@ mod tests {
         assert!(
             err.to_lowercase().contains("denied") || err.to_lowercase().contains("not allowed"),
             "got: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn select_coding_tools_web_fetch_checks_initial_url_once() {
+        let dir = crate::TempTestDir::new("wf_initial_url_once");
+        let (addr, _) = spawn_one_shot_server(vec![http_resp(
+            "200 OK",
+            "Content-Type: text/plain\r\n",
+            b"ok body",
+        )])
+        .await;
+
+        let sb = Arc::new(std::sync::RwLock::new(mehh_sandbox::SandboxConfig {
+            policy: mehh_sandbox::SandboxPolicy::WorkspaceWrite,
+            network: mehh_sandbox::NetworkMode::Full,
+            ..Default::default()
+        }));
+        let explicit_net_off = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let web = WebConfig {
+            allow_private_urls: true,
+            ..Default::default()
+        };
+        let opts = crate::ToolRuntimeOptions {
+            web,
+            sandbox_config: sb,
+            sandbox_explicit_network_off: explicit_net_off,
+            ..crate::ToolRuntimeOptions::default()
+        };
+        let tools = crate::select_coding_tools_with_options(
+            dir.path().to_path_buf(),
+            Some(&["web_fetch".to_string()]),
+            &[],
+            opts,
+        )
+        .unwrap();
+        let wf = tools
+            .into_iter()
+            .find(|t| t.name() == "web_fetch")
+            .expect("web_fetch selected");
+
+        let checks = std::sync::atomic::AtomicUsize::new(0);
+        let url = format!("http://{addr}/hello");
+        let mut p = Map::new();
+        p.insert("url".into(), json!(url));
+        let (res, count) = crate::web::SANDBOX_URL_CHECK_COUNT
+            .scope(checks, async move {
+                let res = wf.execute("wf_once", p, CancellationToken::new(), None).await;
+                let count = crate::web::SANDBOX_URL_CHECK_COUNT
+                    .with(|c| c.load(std::sync::atomic::Ordering::Relaxed));
+                (res, count)
+            })
+            .await;
+        res.expect("fetch should succeed");
+        assert_eq!(
+            count, 1,
+            "select_coding_tools_with_options web_fetch must check initial URL sandbox policy once, got {count}"
         );
     }
 }
