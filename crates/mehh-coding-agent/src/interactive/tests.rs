@@ -1789,6 +1789,24 @@ fn test_expand_prompt_with_files_reads_at_file() {
 }
 
 #[test]
+fn expand_prompt_with_files_enforces_32mib_total_across_multiple_tokens() {
+    let dir = temp_dir("mehh_tui_file_cap_32mib");
+    let big_len = 17 * 1024 * 1024;
+    let payload = vec![b'P'; big_len];
+    std::fs::write(dir.join("a.png"), &payload).unwrap();
+    std::fs::write(dir.join("b.png"), &payload).unwrap();
+
+    let err = expand_prompt_with_files(&dir, "@a.png @b.png")
+        .unwrap_err()
+        .to_string();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        err.contains("33554432") || err.contains("total attachment limit"),
+        "expected 32 MiB total attachment limit error, got: {err}"
+    );
+}
+
+#[test]
 fn test_expand_prompt_with_files_supports_quoted_paths_and_line_breaks() {
     let dir = temp_dir("mehh_tui_quoted_file_arg");
     std::fs::write(dir.join("notes with spaces.txt"), "spaced body").unwrap();
@@ -11490,6 +11508,7 @@ async fn interactive_compaction_tasks_fall_back_to_lead_when_worker_key_refresh_
         3,
         "hello".to_string(),
         "hello".to_string(),
+        true,
         dir.path().to_path_buf(),
         None,
         Some(&auth_path),
@@ -11677,6 +11696,7 @@ async fn interactive_compaction_tasks_route_to_worker_when_keyed_and_fits() {
         3,
         "hello".to_string(),
         "hello".to_string(),
+        true,
         dir.path().to_path_buf(),
         None,
         Some(&auth_path),

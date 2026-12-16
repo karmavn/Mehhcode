@@ -24,7 +24,7 @@ pub(super) use signals::{
 
 #[cfg(test)]
 pub(super) use tasks::expand_prompt_with_files;
-pub(super) use tasks::{expand_prompt_with_files_async, trigger_model_refresh};
+pub(super) use tasks::{expand_session_input_with_files_async, trigger_model_refresh};
 #[cfg(test)]
 pub(in crate::interactive) use tasks::{
     cycle_active_setting_and_refresh, finish_mcp_reconnect_panicked_signal,
@@ -485,14 +485,9 @@ pub(in crate::interactive) async fn launch_foreground_turn_with_expand(
     agent_tx: &tokio::sync::mpsc::UnboundedSender<AgentSignal>,
     turn_running: &mut bool,
 ) {
-    let expanded_cmd = if expand_input {
-        session.expand_input(&trimmed)
-    } else {
-        trimmed.clone()
-    };
     reset_scroll_to_bottom(state);
     state.push_item(TranscriptItem::User(trimmed.clone()));
-    state.last_prompt_text = Some(trimmed);
+    state.last_prompt_text = Some(trimmed.clone());
     state.last_prompt_content = None;
     state.overflow_retried = false;
     state.begin_busy_operation("Preparing turn...");
@@ -513,8 +508,9 @@ pub(in crate::interactive) async fn launch_foreground_turn_with_expand(
     state.fg_op_handle = Some(start_turn_preparation(
         session,
         state.active_fg_op_gen,
-        expanded_cmd,
+        trimmed,
         submitted,
+        expand_input,
         session.cwd.clone(),
         mcp_refresh_targets,
         state.auth_file.as_deref(),

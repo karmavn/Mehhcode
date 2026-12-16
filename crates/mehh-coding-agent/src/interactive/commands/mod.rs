@@ -1574,8 +1574,7 @@ Keybindings:
                     "Cannot queue /undo as a follow-up; run /undo directly.".to_string(),
                 ));
             } else {
-                let expanded_cmd = session.expand_input(text);
-                match super::events::expand_prompt_with_files_async(&session.cwd, &expanded_cmd)
+                match super::events::expand_session_input_with_files_async(session, text, true)
                     .await
                 {
                     Ok((expanded_text, blocks)) => {

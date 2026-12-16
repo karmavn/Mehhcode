@@ -1481,9 +1481,8 @@ pub(in crate::interactive) async fn queue_busy_submission(
             BusyInput::FollowUp(text) => (true, text),
         }
     };
-    let expanded_cmd = session.expand_input(&raw_msg);
     let (expanded_text, blocks) =
-        match super::tasks::expand_prompt_with_files_async(&session.cwd, &expanded_cmd).await {
+        match super::tasks::expand_session_input_with_files_async(session, &raw_msg, true).await {
             Ok(v) => v,
             Err(e) => {
                 state.push_item(TranscriptItem::System(format!(

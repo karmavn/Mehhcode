@@ -285,8 +285,8 @@ pub fn format_skills_for_prompt(skills: &[Skill]) -> String {
     out
 }
 
-/// Expands `/skill:<name> [args]` command input into full skill prompt markdown.
-pub fn expand_skill_command(input: &str, skills: &[Skill]) -> Option<String> {
+/// Parses `/skill:<name> [args]` into the matching [`Skill`] and raw argument slice.
+pub fn parse_skill_command<'a>(input: &'a str, skills: &'a [Skill]) -> Option<(&'a Skill, &'a str)> {
     let prefix = input.get(.."/skill:".len())?;
     if !prefix.eq_ignore_ascii_case("/skill:") {
         return None;
@@ -301,6 +301,11 @@ pub fn expand_skill_command(input: &str, skills: &[Skill]) -> Option<String> {
     let skill = skills
         .iter()
         .find(|s| s.name.eq_ignore_ascii_case(skill_name))?;
+    Some((skill, args))
+}
+
+/// Validates and renders `<skill ...>...</skill>` from `skill.file_path`.
+pub fn render_skill_block(skill: &Skill) -> Option<String> {
     let meta = std::fs::symlink_metadata(&skill.file_path).ok()?;
     let canon_file = std::fs::canonicalize(&skill.file_path).ok()?;
     if let Some(ref canon_root) = skill.root_dir {
@@ -316,13 +321,19 @@ pub fn expand_skill_command(input: &str, skills: &[Skill]) -> Option<String> {
     let norm_file = skill.file_path.to_string_lossy().replace('\\', "/");
     let norm_base = skill.base_dir.to_string_lossy().replace('\\', "/");
 
-    let skill_block = format!(
+    Some(format!(
         "<skill name=\"{}\" location=\"{}\">\nReferences are relative to {}.\n\n{}\n</skill>",
         escape_xml(&skill.name),
         escape_xml(&norm_file),
         escape_xml(&norm_base),
         body.trim()
-    );
+    ))
+}
+
+/// Expands `/skill:<name> [args]` command input into full skill prompt markdown.
+pub fn expand_skill_command(input: &str, skills: &[Skill]) -> Option<String> {
+    let (skill, args) = parse_skill_command(input, skills)?;
+    let skill_block = render_skill_block(skill)?;
 
     let result = if args.is_empty() {
         skill_block
@@ -331,6 +342,75 @@ pub fn expand_skill_command(input: &str, skills: &[Skill]) -> Option<String> {
     };
 
     Some(result)
+}
+
+/// Expands user `@file` arguments for a `/skill:<name>` invocation before assembling
+/// the `<skill>` wrapper so `@` references inside `SKILL.md` are never expanded.
+pub fn expand_skill_command_with_files(
+    cwd: &Path,
+    skill: &Skill,
+    raw_args: &str,
+    extra_args: &[String],
+    total_bytes: &mut u64,
+    policy: Option<&mehh_tools::core::context::PathPolicy>,
+) -> anyhow::Result<Option<crate::file_args::ProcessedPromptArgs>> {
+    let Some(skill_block) = render_skill_block(skill) else {
+        return Ok(None);
+    };
+
+    let mut blocks: Vec<mehh_ai::UserContentBlock> = Vec::new();
+    let mut arg_parts: Vec<String> = Vec::new();
+
+    if !raw_args.trim().is_empty() {
+        let (expanded_raw, raw_blocks) =
+            crate::file_args::expand_prompt_with_files_with_policy_and_total(
+                cwd,
+                raw_args,
+                total_bytes,
+                policy,
+            )?;
+        for b in raw_blocks {
+            if matches!(b, mehh_ai::UserContentBlock::Image(_)) {
+                blocks.push(b);
+            }
+        }
+        if !expanded_raw.is_empty() {
+            arg_parts.push(expanded_raw);
+        }
+    }
+
+    if !extra_args.is_empty() {
+        let extra = crate::file_args::process_file_arguments_with_policy(
+            cwd,
+            extra_args,
+            total_bytes,
+            policy,
+        )?;
+        for b in extra.blocks {
+            if matches!(b, mehh_ai::UserContentBlock::Image(_)) {
+                blocks.push(b);
+            }
+        }
+        if !extra.text.is_empty() {
+            arg_parts.push(extra.text);
+        }
+    }
+
+    let joined_args = arg_parts.join(" ");
+    let text = if joined_args.is_empty() {
+        skill_block
+    } else {
+        format!("{skill_block}\n\n{joined_args}")
+    };
+    blocks.insert(
+        0,
+        mehh_ai::UserContentBlock::Text(mehh_ai::TextContent {
+            text: text.clone(),
+            text_signature: None,
+        }),
+    );
+
+    Ok(Some(crate::file_args::ProcessedPromptArgs { text, blocks }))
 }
 
 #[cfg(test)]

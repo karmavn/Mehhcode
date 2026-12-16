@@ -38,7 +38,7 @@ pub fn parse_command_args(args_string: &str) -> Vec<String> {
             } else {
                 current.push(c);
             }
-        } else if c == '"' || (c == '\'' && (!has_token || current.ends_with('='))) {
+        } else if c == '"' || (c == '\'' && (!has_token || current.ends_with('=') || current == "@")) {
             in_quote = Some(c);
             has_token = true;
         } else if c.is_whitespace() {
@@ -298,8 +298,12 @@ pub fn load_prompt_templates_with_trust(cwd: &Path, trusted: bool) -> Vec<Prompt
     result
 }
 
-/// Expands `/<name> [args]` command input into substituted template content.
-pub fn expand_prompt_template(input: &str, templates: &[PromptTemplate]) -> Option<String> {
+/// Parses `/<name> [args]` command input into the matching [`PromptTemplate`]
+/// and shell-parsed arguments.
+pub fn parse_prompt_template_invocation<'a>(
+    input: &str,
+    templates: &'a [PromptTemplate],
+) -> Option<(&'a PromptTemplate, Vec<String>)> {
     if !input.starts_with('/')
         || input
             .get(.."/skill:".len())
@@ -318,9 +322,82 @@ pub fn expand_prompt_template(input: &str, templates: &[PromptTemplate]) -> Opti
         .iter()
         .find(|t| t.name.eq_ignore_ascii_case(cmd))?;
     let args = parse_command_args(args_str);
-    let expanded = substitute_args(&template.content, &args);
 
-    Some(expanded)
+    Some((template, args))
+}
+
+/// Expands `/<name> [args]` command input into substituted template content.
+pub fn expand_prompt_template(input: &str, templates: &[PromptTemplate]) -> Option<String> {
+    let (template, args) = parse_prompt_template_invocation(input, templates)?;
+    Some(substitute_args(&template.content, &args))
+}
+
+/// Expands `@`-prefixed user arguments for a parsed prompt template before substituting
+/// into `template.content`, leaving `@` references in the template body literal and
+/// avoiding re-parsing file contents through `parse_command_args`.
+pub fn expand_parsed_prompt_template_with_files(
+    cwd: &Path,
+    template: &PromptTemplate,
+    args: &[String],
+    total_bytes: &mut u64,
+    policy: Option<&mehh_tools::core::context::PathPolicy>,
+) -> anyhow::Result<crate::file_args::ProcessedPromptArgs> {
+    let mut blocks: Vec<mehh_ai::UserContentBlock> = Vec::new();
+    let mut substituted_args = Vec::with_capacity(args.len());
+
+    for arg in args {
+        if arg.starts_with('@') {
+            let processed = crate::file_args::process_file_arguments_with_policy(
+                cwd,
+                std::slice::from_ref(arg),
+                total_bytes,
+                policy,
+            )?;
+            let mut had_image = false;
+            for block in processed.blocks {
+                if matches!(block, mehh_ai::UserContentBlock::Image(_)) {
+                    had_image = true;
+                    blocks.push(block);
+                }
+            }
+            if had_image {
+                substituted_args.push(String::new());
+            } else {
+                substituted_args.push(processed.text);
+            }
+        } else {
+            substituted_args.push(arg.clone());
+        }
+    }
+
+    let text = substitute_args(&template.content, &substituted_args);
+    if !text.is_empty() {
+        blocks.insert(
+            0,
+            mehh_ai::UserContentBlock::Text(mehh_ai::TextContent {
+                text: text.clone(),
+                text_signature: None,
+            }),
+        );
+    }
+
+    Ok(crate::file_args::ProcessedPromptArgs { text, blocks })
+}
+
+/// Parses a `/<name> [args]` template invocation and expands `@`-prefixed user arguments.
+pub fn expand_prompt_template_with_files(
+    cwd: &Path,
+    input: &str,
+    templates: &[PromptTemplate],
+    policy: Option<&mehh_tools::core::context::PathPolicy>,
+) -> anyhow::Result<Option<crate::file_args::ProcessedPromptArgs>> {
+    let Some((template, args)) = parse_prompt_template_invocation(input, templates) else {
+        return Ok(None);
+    };
+    let mut total_bytes = 0u64;
+    let expanded =
+        expand_parsed_prompt_template_with_files(cwd, template, &args, &mut total_bytes, policy)?;
+    Ok(Some(expanded))
 }
 
 #[cfg(test)]

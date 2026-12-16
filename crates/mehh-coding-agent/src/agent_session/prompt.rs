@@ -345,24 +345,38 @@ impl AgentSession {
         &self,
         content: UserContent,
     ) -> (Message, Vec<Message>, AgentLoopConfig) {
+        self.prepare_prompt_content_with_expand(content, true)
+    }
+
+    /// Prepares input, history, and agent loop configuration with explicit control over
+    /// whether `/skill:` and `/template` expansion runs on the input text.
+    pub fn prepare_prompt_content_with_expand(
+        &self,
+        content: UserContent,
+        expand_input: bool,
+    ) -> (Message, Vec<Message>, AgentLoopConfig) {
         // Routing decisions for the first turn must see a fresh prompt counter.
         mehh_ai::lock_recover(&self.lead_worker).reset_for_new_prompt();
-        let expanded_content = match content {
-            UserContent::Text(text) => UserContent::Text(self.expand_input(&text)),
-            UserContent::Blocks(blocks) => {
-                let expanded_blocks = blocks
-                    .into_iter()
-                    .map(|b| match b {
-                        mehh_ai::UserContentBlock::Text(t) => {
-                            mehh_ai::UserContentBlock::Text(mehh_ai::TextContent {
-                                text: self.expand_input(&t.text),
-                                text_signature: t.text_signature,
-                            })
-                        }
-                        image => image,
-                    })
-                    .collect();
-                UserContent::Blocks(expanded_blocks)
+        let expanded_content = if !expand_input {
+            content
+        } else {
+            match content {
+                UserContent::Text(text) => UserContent::Text(self.expand_input(&text)),
+                UserContent::Blocks(blocks) => {
+                    let expanded_blocks = blocks
+                        .into_iter()
+                        .map(|b| match b {
+                            mehh_ai::UserContentBlock::Text(t) => {
+                                mehh_ai::UserContentBlock::Text(mehh_ai::TextContent {
+                                    text: self.expand_input(&t.text),
+                                    text_signature: t.text_signature,
+                                })
+                            }
+                            image => image,
+                        })
+                        .collect();
+                    UserContent::Blocks(expanded_blocks)
+                }
             }
         };
 
@@ -1295,6 +1309,18 @@ impl AgentSession {
         content: UserContent,
         on_event: Option<Arc<dyn Fn(AgentEvent) + Send + Sync>>,
     ) -> Result<Vec<Message>> {
+        self.prompt_content_with_expand(content, on_event, true)
+            .await
+    }
+
+    /// Sends user content through the agent loop with explicit control over whether
+    /// `/skill:` and `/template` expansion runs on the input text.
+    pub async fn prompt_content_with_expand(
+        &mut self,
+        content: UserContent,
+        on_event: Option<Arc<dyn Fn(AgentEvent) + Send + Sync>>,
+        expand_input: bool,
+    ) -> Result<Vec<Message>> {
         self.pending_warnings.clear();
         let (pre_cancel, mut cancel_guard) = ActiveCancelGuard::install_fresh(
             self.active_cancel.clone(),
@@ -1318,7 +1344,8 @@ impl AgentSession {
             self.pending_warnings.push(warning);
         }
 
-        let (user_msg, history, config) = self.prepare_prompt_content(content.clone());
+        let (user_msg, history, config) =
+            self.prepare_prompt_content_with_expand(content.clone(), expand_input);
         let turn_cancel = config.cancel.clone();
         cancel_guard.set_token(turn_cancel.clone());
         let new_messages = run_agent_loop(vec![user_msg], history, config, on_event.clone()).await;
@@ -1338,7 +1365,7 @@ impl AgentSession {
                             anyhow::bail!("Operation aborted");
                         }
                         let (retry_user, retry_history, retry_config) =
-                            self.prepare_prompt_content(content);
+                            self.prepare_prompt_content_with_expand(content, expand_input);
                         let retry_cancel = retry_config.cancel.clone();
                         cancel_guard.set_token(retry_cancel);
                         let retry_messages =
@@ -1374,7 +1401,7 @@ impl AgentSession {
                             anyhow::bail!("Operation aborted");
                         }
                         let (_, retry_history, retry_config) =
-                            self.prepare_prompt_content(UserContent::Text(String::new()));
+                            self.prepare_prompt_content_with_expand(UserContent::Text(String::new()), false);
                         let retry_cancel = retry_config.cancel.clone();
                         cancel_guard.set_token(retry_cancel);
                         let continuation =

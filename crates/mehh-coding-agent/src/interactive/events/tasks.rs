@@ -4,121 +4,120 @@ use super::signals::{
     TreeNavigatedPayload,
 };
 
-/// Scans `text` for `@"..."`, `@'...'`, and bare `@<non-whitespace>` tokens at
-/// token boundaries (start-of-string or after whitespace) and expands them via
-/// `process_file_arguments`, preserving all surrounding quotes, contractions,
-/// newlines, indentation, and mid-word `@` (such as email addresses) verbatim.
+/// Expands `@"..."`, `@'...'`, and bare `@<non-whitespace>` tokens in `text` without a path policy
+/// (used by unit tests; turn preparation and slash commands pass `session.path_policy()`).
+#[cfg(test)]
 pub(in crate::interactive) fn expand_prompt_with_files(
     cwd: &Path,
     text: &str,
 ) -> anyhow::Result<(String, Vec<UserContentBlock>)> {
-    let mut out = String::with_capacity(text.len());
-    let mut blocks: Vec<UserContentBlock> = Vec::new();
-    let mut last_copied = 0usize;
-    let mut saw_at_token = false;
-    let mut any_expanded = false;
-    let mut any_image = false;
-
-    let bytes = text.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'@' {
-            let prev_ch = text[..i].chars().next_back();
-            let at_boundary = crate::file_complete::is_at_token_boundary(prev_ch);
-            if at_boundary {
-                let outer_closer = crate::file_complete::paired_at_closer(prev_ch);
-                let after = &text[i + 1..];
-                let starts_quoted = after.starts_with('"') || after.starts_with('\'');
-                let parsed = if let Some(q) = after.chars().next().filter(|c| *c == '"' || *c == '\'') {
-                    let rest = &after[1..];
-                    rest.find(q).and_then(|end_rel| {
-                        let inner = &rest[..end_rel];
-                        if inner.contains('\n') || inner.contains('\r') {
-                            None
-                        } else {
-                            Some((inner, i + 1 + 1 + end_rel + 1))
-                        }
-                    })
-                } else {
-                    None
-                };
-                if starts_quoted && parsed.is_none() {
-                    i += 1;
-                    continue;
-                }
-                let (path_slice, token_end) = match parsed {
-                    Some(pair) => pair,
-                    None => {
-                        let len = after
-                            .char_indices()
-                            .find(|&(_, c)| c.is_whitespace() || outer_closer == Some(c))
-                            .map(|(idx, _)| idx)
-                            .unwrap_or(after.len());
-                        (&after[..len], i + 1 + len)
-                    }
-                };
-                if !path_slice.is_empty() {
-                    saw_at_token = true;
-                    out.push_str(&text[last_copied..i]);
-                    let token = format!("@{path_slice}");
-                    let processed = crate::process_file_arguments(cwd, std::slice::from_ref(&token))?;
-                    if processed
-                        .blocks
-                        .iter()
-                        .any(|b| matches!(b, UserContentBlock::Image(_)))
-                    {
-                        any_expanded = true;
-                        any_image = true;
-                        for b in processed.blocks {
-                            if matches!(b, UserContentBlock::Image(_)) {
-                                blocks.push(b);
-                            }
-                        }
-                    } else if processed.text != token {
-                        any_expanded = true;
-                        out.push_str(&processed.text);
-                    } else {
-                        out.push_str(&text[i..token_end]);
-                    }
-                    last_copied = token_end;
-                    i = token_end;
-                    continue;
-                }
-            }
-        }
-        let ch_len = text[i..].chars().next().map_or(1, char::len_utf8);
-        i += ch_len;
-    }
-
-    if !saw_at_token {
-        return Ok((text.to_string(), Vec::new()));
-    }
-
-    out.push_str(&text[last_copied..]);
-    if any_image && out.trim().is_empty() {
-        out.clear();
-    }
-    if any_expanded && !out.is_empty() {
-        blocks.insert(
-            0,
-            UserContentBlock::Text(mehh_ai::TextContent {
-                text: out.clone(),
-                text_signature: None,
-            }),
-        );
-    }
-    Ok((out, blocks))
+    crate::file_args::expand_prompt_with_files_with_policy(cwd, text, None)
 }
 
-pub(in crate::interactive) async fn expand_prompt_with_files_async(
+#[derive(Clone)]
+pub(in crate::interactive) enum PreparedInputExpansion {
+    Literal(String),
+    Skill {
+        skill: crate::Skill,
+        raw_args: String,
+        fallback: String,
+    },
+    Template {
+        template: crate::PromptTemplate,
+        args: Vec<String>,
+    },
+}
+
+pub(in crate::interactive) fn prepare_input_expansion(
+    session: &AgentSession,
+    input: &str,
+    expand_input: bool,
+) -> PreparedInputExpansion {
+    if !expand_input {
+        return PreparedInputExpansion::Literal(input.to_string());
+    }
+    if let Some((skill, raw_args)) = crate::skills::parse_skill_command(input, &session.skills) {
+        return PreparedInputExpansion::Skill {
+            skill: skill.clone(),
+            raw_args: raw_args.to_string(),
+            fallback: input.to_string(),
+        };
+    }
+    if let Some((template, args)) =
+        crate::prompt_templates::parse_prompt_template_invocation(input, &session.prompt_templates)
+    {
+        return PreparedInputExpansion::Template {
+            template: template.clone(),
+            args,
+        };
+    }
+    PreparedInputExpansion::Literal(input.to_string())
+}
+
+pub(in crate::interactive) fn expand_prepared_input_with_files(
     cwd: &Path,
-    text: &str,
+    prepared: PreparedInputExpansion,
+    policy: Option<&mehh_tools::core::context::PathPolicy>,
 ) -> anyhow::Result<(String, Vec<UserContentBlock>)> {
-    let cwd_owned = cwd.to_path_buf();
-    let text_owned = text.to_string();
-    tokio::task::spawn_blocking(move || expand_prompt_with_files(&cwd_owned, &text_owned))
-        .await
-        .map_err(|e| anyhow::anyhow!("@file expansion task failed: {e}"))?
+    let mut total_bytes = 0u64;
+    match prepared {
+        PreparedInputExpansion::Literal(text) => {
+            crate::file_args::expand_prompt_with_files_with_policy_and_total(
+                cwd,
+                &text,
+                &mut total_bytes,
+                policy,
+            )
+        }
+        PreparedInputExpansion::Skill {
+            skill,
+            raw_args,
+            fallback,
+        } => {
+            if let Some(processed) = crate::skills::expand_skill_command_with_files(
+                cwd,
+                &skill,
+                &raw_args,
+                &[],
+                &mut total_bytes,
+                policy,
+            )? {
+                Ok((processed.text, processed.blocks))
+            } else {
+                crate::file_args::expand_prompt_with_files_with_policy_and_total(
+                    cwd,
+                    &fallback,
+                    &mut total_bytes,
+                    policy,
+                )
+            }
+        }
+        PreparedInputExpansion::Template { template, args } => {
+            let processed = crate::prompt_templates::expand_parsed_prompt_template_with_files(
+                cwd,
+                &template,
+                &args,
+                &mut total_bytes,
+                policy,
+            )?;
+            Ok((processed.text, processed.blocks))
+        }
+    }
+}
+
+pub(in crate::interactive) async fn expand_session_input_with_files_async(
+    session: &AgentSession,
+    input: &str,
+    expand_input: bool,
+) -> anyhow::Result<(String, Vec<UserContentBlock>)> {
+    let cwd_owned = session.cwd.clone();
+    let prepared = prepare_input_expansion(session, input, expand_input);
+    let policy = session.path_policy();
+    tokio::task::spawn_blocking(move || {
+        expand_prepared_input_with_files(&cwd_owned, prepared, Some(&policy))
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("@file expansion task failed: {e}"))?
 }
 
 #[derive(Clone)]
@@ -340,14 +339,15 @@ fn snapshot_worker_target(
     }
 }
 
-/// Refreshes MCP tools, expands `@file` references, refreshes credentials, and runs optional
-/// proactive compaction off the UI thread so the TUI and Ctrl+C remain responsive.
+/// Refreshes MCP tools, expands templates/skills and `@file` references, refreshes credentials,
+/// and runs optional proactive compaction off the UI thread so the TUI and Ctrl+C remain responsive.
 #[allow(clippy::too_many_arguments)]
 pub(in crate::interactive) fn start_turn_preparation(
     session: &AgentSession,
     op_generation: u64,
-    raw_expanded_cmd: String,
+    raw_input: String,
     original_submitted: String,
+    expand_input: bool,
     cwd: PathBuf,
     mcp_refresh_targets: Option<Vec<crate::mcp_manager::McpToolRefreshTarget>>,
     auth_file: Option<&Path>,
@@ -356,6 +356,8 @@ pub(in crate::interactive) fn start_turn_preparation(
     let cancel = CancellationToken::new();
     session.set_active_cancel_token(cancel.clone());
 
+    let prepared_input = prepare_input_expansion(session, &raw_input, expand_input);
+    let path_policy = session.path_policy();
     let had_mcp_refresh = mcp_refresh_targets.is_some();
     let provider_name = session.model.provider.clone();
     let model_api = session.model.api.clone();
@@ -416,6 +418,14 @@ pub(in crate::interactive) fn start_turn_preparation(
                 None
             };
 
+            let cwd_for_files = cwd.clone();
+            let expand_fut = tokio::task::spawn_blocking(move || {
+                expand_prepared_input_with_files(
+                    &cwd_for_files,
+                    prepared_input,
+                    Some(&path_policy),
+                )
+            });
             let file_res = tokio::select! {
                 _ = cancel.cancelled() => {
                     let _ = tx.send(AgentSignal::PrepAborted {
@@ -424,7 +434,9 @@ pub(in crate::interactive) fn start_turn_preparation(
                     });
                     return;
                 }
-                res = expand_prompt_with_files_async(&cwd, &raw_expanded_cmd) => res,
+                res = expand_fut => res
+                    .map_err(|e| anyhow::anyhow!("@file expansion task failed: {e}"))
+                    .and_then(|inner| inner),
             };
             if cancel.is_cancelled() {
                 let _ = tx.send(AgentSignal::PrepAborted {
@@ -907,7 +919,7 @@ pub(in crate::interactive) fn start_turn(
         );
     }
     let (user_msg, history, config) =
-        session.prepare_prompt_content(UserContent::Blocks(content_blocks));
+        session.prepare_prompt_content_with_expand(UserContent::Blocks(content_blocks), false);
 
     let tx_events = agent_tx.clone();
     let tx_done = agent_tx.clone();
@@ -950,7 +962,7 @@ pub(super) fn start_continuation_turn(
 ) {
     state.last_turn_error = None;
     let (_unused, history, config) =
-        session.prepare_prompt_content(UserContent::Text(String::new()));
+        session.prepare_prompt_content_with_expand(UserContent::Text(String::new()), false);
 
     let tx_events = agent_tx.clone();
     let tx_done = agent_tx.clone();

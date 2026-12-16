@@ -7,10 +7,14 @@ use mehh_ai::{
 };
 use mehh_coding_agent::models_config::ModelRegistry;
 use mehh_coding_agent::{
-    process_file_arguments, list_sessions, perform_login_with_prompt,
-    perform_logout, run_interactive_mode_with_registry, run_print_mode_content,
-    AgentSession, OutputMode, SessionManager, SessionSummary, Settings,
+    expand_parsed_prompt_template_with_files, expand_skill_command_with_files, list_sessions,
+    parse_prompt_template_invocation, parse_skill_command, perform_login_with_prompt,
+    perform_logout, process_file_arguments_with_policy, run_interactive_mode_with_registry,
+    run_print_mode_content, run_print_mode_content_pre_expanded, AgentSession, OutputMode,
+    ProcessedPromptArgs, SessionManager, SessionSummary, Settings,
 };
+#[cfg(test)]
+use mehh_coding_agent::process_file_arguments;
 pub use mehh_cli::{parse_cli_mode, should_run_interactive, suggest_closest, CliArgs, CliMode};
 
 mod bootstrap;
@@ -803,12 +807,55 @@ async fn run_async_cli(
     Ok(interrupted.then_some(130))
 }
 
+fn prepare_print_prompt_args(
+    agent_session: &AgentSession,
+    prompt: &[String],
+) -> anyhow::Result<(ProcessedPromptArgs, bool)> {
+    let policy = agent_session.path_policy();
+    let mut total_bytes = 0u64;
+    if let Some(first) = prompt.first() {
+        if let Some((template, mut parsed_args)) =
+            parse_prompt_template_invocation(first, &agent_session.prompt_templates)
+        {
+            parsed_args.extend(prompt[1..].iter().cloned());
+            let processed = expand_parsed_prompt_template_with_files(
+                &agent_session.cwd,
+                template,
+                &parsed_args,
+                &mut total_bytes,
+                Some(&policy),
+            )?;
+            return Ok((processed, true));
+        }
+        if let Some((skill, raw_args_in_first)) = parse_skill_command(first, &agent_session.skills)
+        {
+            if let Some(processed) = expand_skill_command_with_files(
+                &agent_session.cwd,
+                skill,
+                raw_args_in_first,
+                &prompt[1..],
+                &mut total_bytes,
+                Some(&policy),
+            )? {
+                return Ok((processed, true));
+            }
+        }
+    }
+    let processed = process_file_arguments_with_policy(
+        &agent_session.cwd,
+        prompt,
+        &mut total_bytes,
+        Some(&policy),
+    )?;
+    Ok((processed, false))
+}
+
 async fn run_print_flow(
     agent_session: &mut AgentSession,
     args: &CliArgs,
     output_mode: OutputMode,
 ) -> anyhow::Result<()> {
-    let processed = process_file_arguments(&agent_session.cwd, &args.prompt)?;
+    let (processed, pre_expanded) = prepare_print_prompt_args(agent_session, &args.prompt)?;
     // Piped stdin is added to the prompt argument, never discarded. For
     // example `git diff | mehh -p "review"` must include both pieces.
     let mut piped = String::new();
@@ -817,7 +864,11 @@ async fn run_print_flow(
     }
     let user_content = mehh_cli::build_print_user_content(processed, &piped)?;
 
-    run_print_mode_content(agent_session, user_content, output_mode).await?;
+    if pre_expanded {
+        run_print_mode_content_pre_expanded(agent_session, user_content, output_mode).await?;
+    } else {
+        run_print_mode_content(agent_session, user_content, output_mode).await?;
+    }
     Ok(())
 }
 
@@ -2037,6 +2088,38 @@ mod tests {
         let prompt = vec!["check".to_string(), "@note.txt".to_string()];
         let processed = process_file_arguments(&dir, &prompt).unwrap();
         assert!(processed.text.contains("at-file-body"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prepare_print_prompt_args_handles_template_without_re_splitting_files() {
+        let dir = make_temp_dir("mehh_print_tpl_args");
+        std::fs::write(dir.join(".env"), "SECRET=bad").unwrap();
+        std::fs::write(dir.join("sample.txt"), "let s = \"hello world\";\n").unwrap();
+        let mut session = AgentSession::new_with_trust(
+            dir.clone(),
+            mehh_ai::faux_model(),
+            Arc::new(mehh_ai::FauxProvider::new()),
+            SessionManager::in_memory(&dir),
+            Settings::default(),
+            false,
+        );
+        session.prompt_templates.push(mehh_coding_agent::PromptTemplate {
+            name: "review".to_string(),
+            description: "Review".to_string(),
+            argument_hint: None,
+            content: "Keep @.env literal. File: $1".to_string(),
+            file_path: dir.join("review.md"),
+        });
+
+        let prompt = vec!["/review".to_string(), "@sample.txt".to_string()];
+        let (processed, pre_expanded) = prepare_print_prompt_args(&session, &prompt).unwrap();
+        assert!(pre_expanded);
+        assert!(processed.text.contains("Keep @.env literal."));
+        assert!(!processed.text.contains("SECRET=bad"));
+        assert!(processed
+            .text
+            .contains("<file name=\"sample.txt\">\nlet s = \"hello world\";\n\n</file>"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

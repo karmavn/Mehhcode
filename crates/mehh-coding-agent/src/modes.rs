@@ -103,6 +103,25 @@ pub async fn run_print_mode_content(
     content: mehh_ai::UserContent,
     mode: OutputMode,
 ) -> Result<String> {
+    run_print_mode_content_inner(session, content, mode, true).await
+}
+
+/// Executes pre-expanded user content in print mode without re-running `/template`
+/// or `/skill:` expansion over attached `<file>` blocks.
+pub async fn run_print_mode_content_pre_expanded(
+    session: &mut AgentSession,
+    content: mehh_ai::UserContent,
+    mode: OutputMode,
+) -> Result<String> {
+    run_print_mode_content_inner(session, content, mode, false).await
+}
+
+async fn run_print_mode_content_inner(
+    session: &mut AgentSession,
+    content: mehh_ai::UserContent,
+    mode: OutputMode,
+    expand_input: bool,
+) -> Result<String> {
     let mut text_printer: Option<Arc<Mutex<TextModeStreamPrinter<std::io::Stdout>>>> = None;
     let on_event: Arc<dyn Fn(AgentEvent) + Send + Sync> = match mode {
         OutputMode::Json => {
@@ -128,7 +147,9 @@ pub async fn run_print_mode_content(
         }
     };
 
-    let prompt_res = session.prompt_content(content, Some(on_event)).await;
+    let prompt_res = session
+        .prompt_content_with_expand(content, Some(on_event), expand_input)
+        .await;
     let warnings = session.take_warnings();
     let new_messages = match prompt_res {
         Ok(msgs) => msgs,
