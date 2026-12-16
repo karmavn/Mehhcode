@@ -364,10 +364,21 @@ fn is_retryable_transport_message(src_lower: &str) -> bool {
 }
 
 fn is_retryable_transport_error(err: &reqwest::Error) -> bool {
+    use std::error::Error as _;
+
     if err.is_builder() {
         return false;
     }
-    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    // `reqwest::Error` appends ` for url (<url>)` to its Display output, so a
+    // URL containing "tls", "decode", etc. must not make a transient failure
+    // look non-retryable. Scan only the error kind text at the top level and
+    // the underlying source chain.
+    let top_level = err.to_string();
+    let top_level_kind = top_level.split(" for url (").next().unwrap_or_default();
+    if is_non_retryable_transport_message(&top_level_kind.to_ascii_lowercase()) {
+        return false;
+    }
+    let mut source = err.source();
     while let Some(cur) = source {
         if is_non_retryable_transport_message(&cur.to_string().to_ascii_lowercase()) {
             return false;
@@ -377,7 +388,7 @@ fn is_retryable_transport_error(err: &reqwest::Error) -> bool {
     if err.is_timeout() || err.is_connect() {
         return true;
     }
-    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    let mut source = err.source();
     while let Some(cur) = source {
         let src_lower = cur.to_string().to_ascii_lowercase();
         if let Some(io_err) = cur.downcast_ref::<std::io::Error>() {
@@ -687,6 +698,26 @@ mod tests {
             "TLS handshake/protocol error must not be retryable: {err:#?}"
         );
         let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn is_retryable_transport_error_does_not_scan_url_text() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        let client = crate::http_safety::hardened_http_client_builder(
+            crate::http_safety::DnsPolicy::AllowPrivate,
+        )
+        .build()
+        .unwrap();
+        for path in ["/tls", "/decode", "/blocked:"] {
+            let url = format!("http://{addr}{path}");
+            let err = client.get(&url).send().await.unwrap_err();
+            assert!(
+                is_retryable_transport_error(&err),
+                "transient connect failure to {url} must remain retryable: {err:#?}"
+            );
+        }
     }
 
     #[test]

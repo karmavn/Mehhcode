@@ -1012,6 +1012,7 @@ pub async fn acquire_file_lock_with_timeout(
             )
         })?;
     let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    let os_deadline = std::time::Instant::now() + remaining;
     let cancelled = Arc::new(AtomicBool::new(false));
     let mut cancel_guard = CancelGuard {
         flag: cancelled.clone(),
@@ -1020,6 +1021,18 @@ pub async fn acquire_file_lock_with_timeout(
 
     let path_clone = lock_path.to_path_buf();
     let guard = tokio::task::spawn_blocking(move || -> anyhow::Result<FileLockGuard> {
+        let timed_out = || {
+            cancelled.load(Ordering::Relaxed) || std::time::Instant::now() >= os_deadline
+        };
+        let timeout_error = || {
+            anyhow::anyhow!(
+                "Timed out waiting for OS file lock on '{}'",
+                path_clone.display()
+            )
+        };
+        if timed_out() {
+            return Err(timeout_error());
+        }
         if let Some(parent) = path_clone
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
@@ -1038,18 +1051,13 @@ pub async fn acquire_file_lock_with_timeout(
         let file = opts
             .open(&path_clone)
             .with_context(|| format!("Failed to open lock file '{}'", path_clone.display()))?;
-        let os_deadline = std::time::Instant::now() + remaining;
         loop {
+            if timed_out() {
+                return Err(timeout_error());
+            }
             match file.try_lock() {
                 Ok(()) => break,
                 Err(std::fs::TryLockError::WouldBlock) => {
-                    if cancelled.load(Ordering::Relaxed) || std::time::Instant::now() >= os_deadline
-                    {
-                        anyhow::bail!(
-                            "Timed out waiting for OS file lock on '{}'",
-                            path_clone.display()
-                        );
-                    }
                     std::thread::sleep(Duration::from_millis(15));
                 }
                 Err(std::fs::TryLockError::Error(e)) => {
@@ -1707,6 +1715,66 @@ mod tests {
             mutex.try_lock().is_ok(),
             "in-process mutex must be released after OS lock timeout"
         );
+
+        let _ = holder.unlock();
+        drop(holder);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn acquire_file_lock_timeout_includes_blocking_pool_queue_time() {
+        let dir = std::env::temp_dir().join(format!(
+            "mehh-ai-file-lock-queue-delay-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("cred.lock");
+        let mutex = get_path_lock_mutex(&path);
+        let holder = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        holder.lock().unwrap();
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+
+        runtime.block_on(async {
+            let (started_tx, started_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+            let blocker = tokio::task::spawn_blocking(move || {
+                let _ = started_tx.send(());
+                let _ = release_rx.recv_timeout(Duration::from_millis(600));
+            });
+            started_rx.recv().unwrap();
+
+            let started = std::time::Instant::now();
+            let err = acquire_file_lock_with_timeout(
+                &path,
+                mutex.clone(),
+                Duration::from_millis(300),
+            )
+            .await
+            .expect_err("held OS lock must time out");
+            let elapsed = started.elapsed();
+            let _ = release_tx.send(());
+            blocker.await.unwrap();
+
+            assert!(
+                err.to_string().contains("Timed out"),
+                "unexpected timeout error: {err}"
+            );
+            assert!(
+                elapsed < Duration::from_millis(750),
+                "OS lock wait must share the caller deadline across blocking-pool queue delay, took {elapsed:?}"
+            );
+        });
 
         let _ = holder.unlock();
         drop(holder);
