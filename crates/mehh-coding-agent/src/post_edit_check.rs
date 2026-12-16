@@ -98,15 +98,14 @@ pub(crate) fn level1_precheck_allowed(
         .and_then(|s| s.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-    let cmd_preview = match ext.as_str() {
-        "rs" => "cargo check",
-        "py" => "python -I",
-        _ => return false,
-    };
-    if inspector.is_some_and(|mgr| mgr.is_command_denied_by_rules(cmd_preview, cwd)) {
-        return false;
+    match ext.as_str() {
+        "rs" => !inspector.is_some_and(|mgr| mgr.is_command_denied_by_rules("cargo check", cwd)),
+        "py" => !inspector.is_some_and(|mgr| {
+            mgr.is_command_denied_by_rules("python -I", cwd)
+                && mgr.is_command_denied_by_rules("python3 -I", cwd)
+        }),
+        _ => false,
     }
-    true
 }
 
 fn resolve_rel_or_abs(cwd: &Path, raw: &str) -> PathBuf {
@@ -275,13 +274,60 @@ fn check_rust_char_literal_len(bytes: &[u8], start: usize) -> Option<usize> {
     None
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DelimiterLang {
+    Rust,
+    JsTs,
+    Go,
+    Cpp,
+    Java,
+    Generic,
+}
+
+fn check_cpp_raw_string_start(bytes: &[u8], k: usize) -> Option<(usize, usize, usize)> {
+    if k > 0 && (bytes[k - 1].is_ascii_alphanumeric() || bytes[k - 1] == b'_') {
+        return None;
+    }
+    let r_quote_len = if bytes.get(k..k + 4) == Some(b"u8R\"".as_slice()) {
+        4
+    } else if matches!(bytes.get(k), Some(b'u' | b'U' | b'L'))
+        && bytes.get(k + 1..k + 3) == Some(b"R\"".as_slice())
+    {
+        3
+    } else if bytes.get(k..k + 2) == Some(b"R\"".as_slice()) {
+        2
+    } else {
+        return None;
+    };
+    let delim_start = k + r_quote_len;
+    let mut delim_len = 0usize;
+    while let Some(&ch) = bytes.get(delim_start + delim_len) {
+        if ch == b'(' {
+            return Some((r_quote_len + delim_len + 1, delim_start, delim_len));
+        }
+        if delim_len >= 16
+            || ch.is_ascii_whitespace()
+            || matches!(ch, b')' | b'\\' | b'\r' | b'\n')
+            || ch.is_ascii_control()
+        {
+            return None;
+        }
+        delim_len += 1;
+    }
+    None
+}
+
+fn is_cpp_u8_char_prefix(bytes: &[u8], quote_idx: usize) -> bool {
+    quote_idx >= 2
+        && bytes[quote_idx - 2..quote_idx] == *b"u8"
+        && (quote_idx == 2
+            || !(bytes[quote_idx - 3].is_ascii_alphanumeric() || bytes[quote_idx - 3] == b'_'))
+}
+
 /// Instant (<5ms) bracket/delimiter balance checker respecting comments, strings,
-/// Rust lifetimes/raw strings, and JS/TS template literals.
-pub(crate) fn check_balanced_delimiters(
-    source: &str,
-    is_rust: bool,
-    is_js_ts: bool,
-) -> Option<String> {
+/// Rust lifetimes/raw strings, JS/TS template literals/regexes, Go raw strings,
+/// C++ raw strings/digit separators, and Java text blocks.
+pub(crate) fn check_balanced_delimiters(source: &str, lang: DelimiterLang) -> Option<String> {
     #[derive(Clone, Copy)]
     enum State {
         Code,
@@ -290,10 +336,15 @@ pub(crate) fn check_balanced_delimiters(
         DoubleQuote { escaped: bool },
         SingleQuote { escaped: bool },
         RustRawString(usize),
+        GoRawString,
+        CppRawString { delim_start: usize, delim_len: usize },
+        JavaTextBlock { escaped: bool },
         TemplateLiteral { escaped: bool },
         JsRegex { escaped: bool, in_class: bool },
     }
 
+    let is_rust = lang == DelimiterLang::Rust;
+    let is_js_ts = lang == DelimiterLang::JsTs;
     let bytes = source.as_bytes();
     let mut i = 0usize;
     let mut line = 1usize;
@@ -377,6 +428,52 @@ pub(crate) fn check_balanced_delimiters(
                 {
                     state = State::Code;
                     i += 1 + hashes;
+                } else {
+                    i += 1;
+                }
+            }
+            State::GoRawString => {
+                if b == b'\n' {
+                    line += 1;
+                } else if b == b'`' {
+                    state = State::Code;
+                }
+                i += 1;
+            }
+            State::CppRawString {
+                delim_start,
+                delim_len,
+            } => {
+                if b == b'\n' {
+                    line += 1;
+                    i += 1;
+                } else if b == b')'
+                    && bytes.get(i + 1..i + 1 + delim_len)
+                        == Some(&bytes[delim_start..delim_start + delim_len])
+                    && bytes.get(i + 1 + delim_len) == Some(&b'"')
+                {
+                    state = State::Code;
+                    i += 1 + delim_len + 1;
+                } else {
+                    i += 1;
+                }
+            }
+            State::JavaTextBlock { mut escaped } => {
+                if b == b'\n' {
+                    line += 1;
+                    escaped = false;
+                    state = State::JavaTextBlock { escaped };
+                    i += 1;
+                } else if escaped {
+                    escaped = false;
+                    state = State::JavaTextBlock { escaped };
+                    i += 1;
+                } else if b == b'\\' {
+                    state = State::JavaTextBlock { escaped: true };
+                    i += 1;
+                } else if bytes.get(i..i + 3) == Some(b"\"\"\"".as_slice()) {
+                    state = State::Code;
+                    i += 3;
                 } else {
                     i += 1;
                 }
@@ -488,6 +585,33 @@ pub(crate) fn check_balanced_delimiters(
                         }
                         i += 1;
                     }
+                } else if let Some((prefix_len, delim_start, delim_len)) =
+                    (lang == DelimiterLang::Cpp)
+                        .then(|| check_cpp_raw_string_start(bytes, i))
+                        .flatten()
+                {
+                    state = State::CppRawString {
+                        delim_start,
+                        delim_len,
+                    };
+                    i += prefix_len;
+                } else if lang == DelimiterLang::Cpp
+                    && b == b'\''
+                    && i > 0
+                    && bytes[i - 1].is_ascii_hexdigit()
+                    && next.is_some_and(|n| n.is_ascii_hexdigit())
+                    && !is_cpp_u8_char_prefix(bytes, i)
+                {
+                    // C++14 numeric digit separator (e.g., 1'000'000 or 0xFF'FF).
+                    i += 1;
+                } else if lang == DelimiterLang::Java
+                    && bytes.get(i..i + 3) == Some(b"\"\"\"".as_slice())
+                {
+                    state = State::JavaTextBlock { escaped: false };
+                    i += 3;
+                } else if lang == DelimiterLang::Go && b == b'`' {
+                    state = State::GoRawString;
+                    i += 1;
                 } else if b == b'"' {
                     state = State::DoubleQuote { escaped: false };
                     i += 1;
@@ -604,12 +728,15 @@ async fn check_level0_file(path: &Path, cwd: &Path) -> Option<String> {
         .unwrap_or("")
         .to_ascii_lowercase();
     let is_json = ext == "json";
-    let is_rust = ext == "rs";
-    let is_js_ts = matches!(ext.as_str(), "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs");
-    let is_brace_lang = is_rust
-        || is_js_ts
-        || matches!(ext.as_str(), "go" | "c" | "h" | "cpp" | "hpp" | "cc" | "java");
-    if !is_json && !is_brace_lang {
+    let delimiter_lang = match ext.as_str() {
+        "rs" => Some(DelimiterLang::Rust),
+        "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" => Some(DelimiterLang::JsTs),
+        "go" => Some(DelimiterLang::Go),
+        "c" | "h" | "cpp" | "hpp" | "cc" => Some(DelimiterLang::Cpp),
+        "java" => Some(DelimiterLang::Java),
+        _ => None,
+    };
+    if !is_json && delimiter_lang.is_none() {
         return None;
     }
 
@@ -632,7 +759,8 @@ async fn check_level0_file(path: &Path, cwd: &Path) -> Option<String> {
         return None;
     }
 
-    check_balanced_delimiters(&content, is_rust, is_js_ts)
+    let lang = delimiter_lang.unwrap_or(DelimiterLang::Generic);
+    check_balanced_delimiters(&content, lang)
         .map(|msg| format!("Syntax balance check failed in {rel}: {msg}"))
 }
 
@@ -715,6 +843,12 @@ fn clip_verify_output(s: &str) -> String {
     format!("{}\n... [verification output truncated]", clipped.trim_end())
 }
 
+enum ToolchainCheckOutcome {
+    Passed,
+    Failed(String),
+    NotFound,
+}
+
 async fn run_sandboxed_toolchain_check(
     program: &str,
     args: &[String],
@@ -722,9 +856,9 @@ async fn run_sandboxed_toolchain_check(
     sandbox_cfg: &SandboxConfig,
     cancel: CancellationToken,
     proxy_pool: Option<&std::sync::Arc<mehh_sandbox::ProxyPool>>,
-) -> Option<(bool, String)> {
+) -> ToolchainCheckOutcome {
     if cancel.is_cancelled() {
-        return None;
+        return ToolchainCheckOutcome::Passed;
     }
     match mehh_tools::core::shell::run_program_sandboxed(
         program,
@@ -739,16 +873,34 @@ async fn run_sandboxed_toolchain_check(
     {
         Ok(outcome) => {
             if outcome.aborted_reason.is_some() {
-                return None;
+                return ToolchainCheckOutcome::Passed;
             }
-            let status = outcome.exit_status?;
+            let Some(status) = outcome.exit_status else {
+                return ToolchainCheckOutcome::Passed;
+            };
             if status.success() {
-                None
+                ToolchainCheckOutcome::Passed
+            } else if status.code() == Some(127)
+                || (outcome.text.contains("execvp")
+                    && outcome.text.contains("No such file or directory"))
+            {
+                ToolchainCheckOutcome::NotFound
             } else {
-                Some((false, clip_verify_output(&outcome.text)))
+                ToolchainCheckOutcome::Failed(clip_verify_output(&outcome.text))
             }
         }
-        Err(_) => None,
+        Err(err) => {
+            let lower = err.to_ascii_lowercase();
+            if err.contains("Failed to spawn command")
+                || lower.contains("not found")
+                || lower.contains("no such file")
+                || lower.contains("cannot find")
+            {
+                ToolchainCheckOutcome::NotFound
+            } else {
+                ToolchainCheckOutcome::Passed
+            }
+        }
     }
 }
 
@@ -825,7 +977,7 @@ async fn check_level1_batch(
         if sandbox_cfg.network == NetworkMode::Off {
             args.push("--offline".to_string());
         }
-        if let Some((false, msg)) = run_sandboxed_toolchain_check(
+        if let ToolchainCheckOutcome::Failed(msg) = run_sandboxed_toolchain_check(
             "cargo",
             &args,
             &manifest_dir,
@@ -841,6 +993,10 @@ async fn check_level1_batch(
         }
     }
 
+    let python_denied =
+        inspector.is_some_and(|mgr| mgr.is_command_denied_by_rules("python -I", cwd));
+    let python3_denied =
+        inspector.is_some_and(|mgr| mgr.is_command_denied_by_rules("python3 -I", cwd));
     for py_path in checked_py {
         if cancel.is_cancelled() {
             break;
@@ -853,16 +1009,31 @@ async fn check_level1_batch(
             "import ast, sys; ast.parse(open(sys.argv[1], 'rb').read(), sys.argv[1])".to_string(),
             file_str,
         ];
-        if let Some((false, msg)) = run_sandboxed_toolchain_check(
-            "python",
-            &args,
-            cwd,
-            sandbox_cfg,
-            cancel.clone(),
-            proxy_pool,
-        )
-        .await
-        {
+        let mut outcome = if !python_denied {
+            run_sandboxed_toolchain_check(
+                "python",
+                &args,
+                cwd,
+                sandbox_cfg,
+                cancel.clone(),
+                proxy_pool,
+            )
+            .await
+        } else {
+            ToolchainCheckOutcome::NotFound
+        };
+        if matches!(outcome, ToolchainCheckOutcome::NotFound) && !python3_denied {
+            outcome = run_sandboxed_toolchain_check(
+                "python3",
+                &args,
+                cwd,
+                sandbox_cfg,
+                cancel.clone(),
+                proxy_pool,
+            )
+            .await;
+        }
+        if let ToolchainCheckOutcome::Failed(msg) = outcome {
             if !msg.is_empty() && msg != "(no output)" {
                 diagnostics.push(format!("python ast check failed:\n{msg}"));
             }
@@ -937,12 +1108,11 @@ pub(crate) async fn verify_modified_files(
     }
 
     let current_paths = extract_current_paths(after_ctx, cwd);
-    if current_paths.is_empty() {
-        return None;
-    }
-
     let (batch_paths, cargo_meta_touched) =
         mehh_ai::lock_recover(turn_modified).record_succeeded(after_ctx, &current_paths, is_last);
+    if current_paths.is_empty() && (!is_last || batch_paths.is_empty()) {
+        return None;
+    }
 
     let mut notes = Vec::new();
     for path in &current_paths {
@@ -951,31 +1121,33 @@ pub(crate) async fn verify_modified_files(
         }
     }
 
-    if let Some(insp) = inspector {
-        let mode = insp.current_permission_mode();
-        let sb_cfg = sandbox_config
-            .map(|sb| mehh_ai::read_recover(sb).clone())
-            .unwrap_or_default();
-        if is_last
-            && !cancel.is_cancelled()
-            && level1_enabled(rt)
-            && rt.trusted
-            && !rt.no_approve
-        {
-            let l1_notes = check_level1_batch(
-                &batch_paths,
-                cargo_meta_touched,
-                cwd,
-                rt,
-                mode,
-                &sb_cfg,
-                is_last,
-                Some(insp),
-                &cancel,
-                proxy_pool,
-            )
-            .await;
-            notes.extend(l1_notes);
+    if !batch_paths.is_empty() {
+        if let Some(insp) = inspector {
+            let mode = insp.current_permission_mode();
+            let sb_cfg = sandbox_config
+                .map(|sb| mehh_ai::read_recover(sb).clone())
+                .unwrap_or_default();
+            if is_last
+                && !cancel.is_cancelled()
+                && level1_enabled(rt)
+                && rt.trusted
+                && !rt.no_approve
+            {
+                let l1_notes = check_level1_batch(
+                    &batch_paths,
+                    cargo_meta_touched,
+                    cwd,
+                    rt,
+                    mode,
+                    &sb_cfg,
+                    is_last,
+                    Some(insp),
+                    &cancel,
+                    proxy_pool,
+                )
+                .await;
+                notes.extend(l1_notes);
+            }
         }
     }
 
@@ -1076,18 +1248,18 @@ fn foo<'a>(x: &'a str) -> &'static str {
     x
 }
 "##;
-        assert_eq!(check_balanced_delimiters(valid_rs, true, false), None);
+        assert_eq!(check_balanced_delimiters(valid_rs, DelimiterLang::Rust), None);
 
         // Unbalanced Rust triggers diagnostic
         let bad_rs = "fn foo() {\n  let v = vec![1, 2;\n}\n";
-        assert!(check_balanced_delimiters(bad_rs, true, false).is_some());
+        assert!(check_balanced_delimiters(bad_rs, DelimiterLang::Rust).is_some());
 
         // Valid TS template literal interpolation with strings inside
         let valid_ts = "const s = `hi ${obj['{'] + (() => '}')()}`;";
-        assert_eq!(check_balanced_delimiters(valid_ts, false, true), None);
+        assert_eq!(check_balanced_delimiters(valid_ts, DelimiterLang::JsTs), None);
 
         // Unbalanced TS triggers diagnostic
-        assert!(check_balanced_delimiters("function f() { return [1, 2; }", false, true).is_some());
+        assert!(check_balanced_delimiters("function f() { return [1, 2; }", DelimiterLang::JsTs).is_some());
     }
 
     #[tokio::test]
@@ -1381,11 +1553,13 @@ fn foo<'a>(x: &'a str) -> &'static str {
 
     #[tokio::test]
     async fn level1_python_ast_parse_runs_without_dash_dash_bug() {
-        // Only assert subprocess output when python is installed and runnable in PATH.
-        let has_python = std::process::Command::new("python")
-            .arg("--version")
-            .output()
-            .is_ok_and(|o| o.status.success());
+        // Only assert subprocess output when python or python3 is installed and runnable in PATH.
+        let has_python = ["python", "python3"].iter().any(|bin| {
+            std::process::Command::new(bin)
+                .arg("--version")
+                .output()
+                .is_ok_and(|o| o.status.success())
+        });
         if !has_python {
             return;
         }
@@ -1527,11 +1701,116 @@ fn foo<'a>(x: &'a str) -> &'static str {
             r#"const z = a / /['(]/.source.length;"#,
         ] {
             assert_eq!(
-                check_balanced_delimiters(ok, false, true),
+                check_balanced_delimiters(ok, DelimiterLang::JsTs),
                 None,
                 "valid JS/TS snippet failed: {ok}"
             );
         }
-        assert!(check_balanced_delimiters("const bad = (1 + 2;", false, true).is_some());
+        assert!(check_balanced_delimiters("const bad = (1 + 2;", DelimiterLang::JsTs).is_some());
+    }
+
+    #[tokio::test]
+    async fn delete_only_apply_patch_at_end_of_batch_still_runs_level1_for_earlier_edits() {
+        let has_python = ["python", "python3"].iter().any(|bin| {
+            std::process::Command::new(bin)
+                .arg("--version")
+                .output()
+                .is_ok_and(|o| o.status.success())
+        });
+
+        let dir = crate::TempTestDir::new("pec_delete_last");
+        let broken_py = dir.path().join("broken.py");
+        std::fs::write(&broken_py, "def broken(:\n    pass\n").unwrap();
+
+        let guided = AutoVerifyRuntime {
+            trusted: true,
+            no_approve: false,
+            harness_profile: HarnessProfile::Guided,
+            auto_verify: None,
+        };
+        let sb_cfg = SandboxConfig {
+            policy: SandboxPolicy::WorkspaceWrite,
+            network: NetworkMode::Off,
+            ..SandboxConfig::default()
+        };
+        let sb_shared = std::sync::Arc::new(std::sync::RwLock::new(sb_cfg));
+        let insp = ToolInspectionManager::new_with_store(
+            PermissionMode::SmartApprove,
+            dir.path().to_path_buf(),
+            crate::permissions::PermissionStore::default(),
+        );
+        let tracker = std::sync::Mutex::new(TurnModifiedFiles::default());
+
+        let first_write = make_after_ctx(
+            vec![("w1", "write", "broken.py"), ("p2", "apply_patch", "")],
+            0,
+            false,
+        );
+        let _ = verify_modified_files(
+            &first_write,
+            dir.path(),
+            guided,
+            Some(&sb_shared),
+            Some(&insp),
+            &tracker,
+            CancellationToken::new(),
+            None,
+        )
+        .await;
+        assert_eq!(tracker.lock().unwrap().paths.len(), 1);
+
+        let mut delete_patch = make_after_ctx(
+            vec![("w1", "write", "broken.py"), ("p2", "apply_patch", "")],
+            1,
+            false,
+        );
+        delete_patch.assistant_message = first_write.assistant_message.clone();
+        delete_patch.result.details = Some(serde_json::json!({
+            "files": [{ "op": "delete", "path": "old.txt" }]
+        }));
+
+        let note = verify_modified_files(
+            &delete_patch,
+            dir.path(),
+            guided,
+            Some(&sb_shared),
+            Some(&insp),
+            &tracker,
+            CancellationToken::new(),
+            None,
+        )
+        .await;
+        assert!(
+            tracker.lock().unwrap().paths.is_empty(),
+            "delete-only apply_patch at end of batch must flush TurnModifiedFiles"
+        );
+        if has_python {
+            let note = note.expect("expected Level 1 python ast error from earlier edit in batch");
+            assert!(
+                note.contains("python ast check failed") && note.contains("SyntaxError"),
+                "unexpected note: {note}"
+            );
+        }
+    }
+
+    #[test]
+    fn balanced_delimiters_handles_go_raw_strings_cpp_raw_and_digit_seps_and_java_text_blocks() {
+        let valid_go = "package main\nfunc main() {\n\ts := `{\n\"unclosed\\` + \"${(\"\n\t_ = s\n}\n";
+        assert_eq!(check_balanced_delimiters(valid_go, DelimiterLang::Go), None);
+        assert!(
+            check_balanced_delimiters("package main\nfunc main() { _ = (\n}\n", DelimiterLang::Go)
+                .is_some()
+        );
+
+        let valid_cpp = "int main() {\n  const char* s = R\"foo(({[)foo\";\n  int n = 1'000'000;\n  return 0;\n}\n";
+        assert_eq!(check_balanced_delimiters(valid_cpp, DelimiterLang::Cpp), None);
+        assert!(
+            check_balanced_delimiters("int main() { int x = (1 + 2; }", DelimiterLang::Cpp)
+                .is_some()
+        );
+
+        let valid_java = "class A {\n  String s = \"\"\"\n    { [ ( \\\n    \"\"\";\n}\n";
+        assert_eq!(check_balanced_delimiters(valid_java, DelimiterLang::Java), None);
+        assert!(check_balanced_delimiters("class A { void f( { } }", DelimiterLang::Java).is_some());
     }
 }

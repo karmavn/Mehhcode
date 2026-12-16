@@ -221,7 +221,10 @@ impl SecurityAuditLog {
             if !guard.enabled {
                 return;
             }
-            entry.target_summary = sanitize_and_redact_summary_with_count(&entry.target_summary).0;
+            let (redacted_summary, summary_redactions) =
+                sanitize_and_redact_summary_with_count(&entry.target_summary);
+            entry.target_summary = redacted_summary;
+            entry.secrets_redacted = entry.secrets_redacted.saturating_add(summary_redactions);
             if entry.session_id.is_empty() {
                 entry.session_id = guard.session_id.clone();
             }
@@ -433,7 +436,7 @@ fn sanitize_session_filename(session_id: &str) -> String {
     }
 }
 
-fn sanitize_and_redact_summary_with_count(raw: &str) -> (String, usize) {
+pub(crate) fn sanitize_and_redact_summary_with_count(raw: &str) -> (String, usize) {
     let (redacted, summary) = redact_secrets(raw);
     let single_line: String = redacted
         .chars()
@@ -509,12 +512,128 @@ fn append_jsonl_line(path: &Path, line: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
-fn summarize_tool_args_with_count(args: &serde_json::Map<String, serde_json::Value>) -> (String, usize) {
-    if let Some(op) = args
-        .get("operation")
-        .and_then(|v| v.as_str())
-        .filter(|s| matches!(*s, "save_memory" | "save_skill"))
+pub(crate) fn summarize_tool_args_for_tool_with_count(
+    tool_name: Option<&str>,
+    args: &serde_json::Map<String, serde_json::Value>,
+    compact_ui: bool,
+) -> (String, usize) {
+    if compact_ui && tool_name == Some("apply_patch") {
+        let label = match mehh_tools::apply_patch::extract_patch_input(args) {
+            Some(raw) => match mehh_tools::apply_patch::parse_patch(raw) {
+                Ok(hunks) => {
+                    let Some(first) = hunks.first() else {
+                        return (String::new(), 0);
+                    };
+                    let head = match first {
+                        mehh_tools::apply_patch::PatchHunk::AddFile { path, .. }
+                        | mehh_tools::apply_patch::PatchHunk::DeleteFile { path } => path.clone(),
+                        mehh_tools::apply_patch::PatchHunk::UpdateFile {
+                            path, move_to, ..
+                        } => {
+                            if let Some(dst) = move_to {
+                                format!("{path} -> {dst}")
+                            } else {
+                                path.clone()
+                            }
+                        }
+                    };
+                    if hunks.len() > 1 {
+                        format!("{head} (+{} more)", hunks.len() - 1)
+                    } else {
+                        head
+                    }
+                }
+                Err(_) => "<invalid patch>".to_string(),
+            },
+            None => String::new(),
+        };
+        return sanitize_and_redact_summary_with_count(&label);
+    }
+
+    if tool_name == Some("undo_edit") {
+        let path_arg = match args.get("path") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(serde_json::Value::String(s)) if !s.trim().is_empty() => Some(s.as_str()),
+            Some(_) => return ("<invalid undo_edit args>".to_string(), 0),
+        };
+        let scope_is_last_tx = match args.get("scope") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(serde_json::Value::String(s)) if s == "file" => Some(false),
+            Some(serde_json::Value::String(s)) if s == "last_tx" => Some(true),
+            Some(_) => return ("<invalid undo_edit args>".to_string(), 0),
+        };
+        let force = match args.get("force") {
+            None | Some(serde_json::Value::Null) => false,
+            Some(serde_json::Value::Bool(b)) => *b,
+            Some(_) => return ("<invalid undo_edit args>".to_string(), 0),
+        };
+        let label = match (path_arg, scope_is_last_tx) {
+            (Some(_), Some(true)) | (None, Some(false)) => "<invalid undo_edit args>".to_string(),
+            (Some(p), None | Some(false)) => p.to_string(),
+            (None, None | Some(true)) => {
+                if force {
+                    "last_tx --force".to_string()
+                } else {
+                    "last_tx".to_string()
+                }
+            }
+        };
+        return sanitize_and_redact_summary_with_count(&label);
+    }
+
+    if tool_name == Some("context_prune") {
+        let action = args
+            .get("action")
+            .and_then(|v| v.as_str())
+            .unwrap_or("inspect");
+        let label = if action == "prune" {
+            let count = args
+                .get("targets")
+                .and_then(|v| v.as_array())
+                .map_or(0, Vec::len);
+            format!("action=prune ({count} targets)")
+        } else {
+            format!("action={action}")
+        };
+        return sanitize_and_redact_summary_with_count(&label);
+    }
+
+    if tool_name == Some("call_deferred_tool") {
+        let target = args
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("");
+        if !target.is_empty() && !target.eq_ignore_ascii_case("call_deferred_tool") {
+            if let Some(inner_args) = args.get("arguments").and_then(|v| v.as_object()) {
+                let (inner_summary, inner_count) = summarize_tool_args_for_tool_with_count(
+                    Some(target),
+                    inner_args,
+                    compact_ui,
+                );
+                if !inner_summary.is_empty() {
+                    let (target_clean, target_count) =
+                        sanitize_and_redact_summary_with_count(target);
+                    let combined: String = format!("{target_clean} {inner_summary}")
+                        .chars()
+                        .take(MAX_SUMMARY_CHARS)
+                        .collect();
+                    return (
+                        combined.trim().to_string(),
+                        target_count.saturating_add(inner_count),
+                    );
+                }
+            }
+        }
+        return sanitize_and_redact_summary_with_count(target);
+    }
+
+    let op = args.get("operation").and_then(|v| v.as_str());
+    if tool_name == Some("memory_skill")
+        || op.is_some_and(|s| matches!(s, "save_memory" | "save_skill"))
     {
+        let op = op.unwrap_or("");
         let label = match op {
             "save_memory" => {
                 let action = args
@@ -547,41 +666,93 @@ fn summarize_tool_args_with_count(args: &serde_json::Map<String, serde_json::Val
         };
         return sanitize_and_redact_summary_with_count(&label);
     }
-    if !args.contains_key("path") {
-        if let Some(mode) = args
+
+    if tool_name == Some("session_search")
+        || (!args.contains_key("path")
+            && args
+                .get("mode")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| matches!(s, "search" | "browse" | "read" | "search_spill")))
+    {
+        let mode = args
             .get("mode")
             .and_then(|v| v.as_str())
-            .filter(|s| matches!(*s, "search" | "browse" | "read" | "search_spill"))
-        {
-            let label = match mode {
-                "read" => args
-                    .get("session_id")
+            .unwrap_or("search");
+        let label = match mode {
+            "read" => args
+                .get("session_id")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .map_or_else(
+                    || "mode=read".to_string(),
+                    |id| {
+                        if compact_ui {
+                            format!("read {id}")
+                        } else {
+                            format!("mode=read {id}")
+                        }
+                    },
+                ),
+            "search_spill" => {
+                let sf = args
+                    .get("spill_file")
                     .and_then(|v| v.as_str())
-                    .filter(|s| !s.trim().is_empty())
-                    .map_or_else(|| "mode=read".to_string(), |id| format!("mode=read {id}")),
-                "search_spill" => {
-                    let sf = args
-                        .get("spill_file")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("");
-                    let q = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
-                    match (sf.is_empty(), q.is_empty()) {
-                        (false, false) => format!("mode=search_spill {sf} {q}"),
-                        (false, true) => format!("mode=search_spill {sf}"),
-                        _ => "mode=search_spill".to_string(),
-                    }
+                    .unwrap_or("");
+                let q = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
+                match (sf.is_empty(), q.is_empty()) {
+                    (false, false) if compact_ui => format!("search_spill {sf}: {q}"),
+                    (false, false) => format!("mode=search_spill {sf} {q}"),
+                    (false, true) if compact_ui => format!("search_spill {sf}"),
+                    (false, true) => format!("mode=search_spill {sf}"),
+                    _ => "mode=search_spill".to_string(),
                 }
-                "search" => args
-                    .get("query")
+            }
+            "search" => args
+                .get("query")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .map_or_else(
+                    || "mode=search".to_string(),
+                    |q| {
+                        if compact_ui {
+                            format!("search: {q}")
+                        } else {
+                            format!("mode=search {q}")
+                        }
+                    },
+                ),
+            _ => format!("mode={mode}"),
+        };
+        return sanitize_and_redact_summary_with_count(&label);
+    }
+
+    if compact_ui {
+        if let Some(p) = args
+            .get("path")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+        {
+            return sanitize_and_redact_summary_with_count(p);
+        }
+        if let Some(cmd) = args
+            .get("command")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+        {
+            let (redacted, count) = sanitize_and_redact_summary_with_count(cmd);
+            return (redacted.chars().take(40).collect(), count);
+        }
+        if let Some(raw) = ["query", "pattern", "url", "task", "prompt"]
+            .iter()
+            .find_map(|key| {
+                args.get(*key)
                     .and_then(|v| v.as_str())
                     .filter(|s| !s.trim().is_empty())
-                    .map_or_else(|| "mode=search".to_string(), |q| format!("mode=search {q}")),
-                _ => format!("mode={mode}"),
-            };
-            return sanitize_and_redact_summary_with_count(&label);
+            })
+        {
+            return sanitize_and_redact_summary_with_count(raw);
         }
-    }
-    if let Some(raw) = ["command", "path", "url", "query", "task", "prompt"]
+    } else if let Some(raw) = ["command", "path", "url", "query", "pattern", "task", "prompt"]
         .iter()
         .find_map(|key| {
             args.get(*key)
@@ -591,6 +762,7 @@ fn summarize_tool_args_with_count(args: &serde_json::Map<String, serde_json::Val
     {
         return sanitize_and_redact_summary_with_count(raw);
     }
+
     if let Some(tasks) = args.get("tasks").and_then(|v| v.as_array()) {
         if let Some(first) = tasks.iter().find_map(|v| {
             v.as_str().or_else(|| {
@@ -663,7 +835,7 @@ fn summarize_tool_args_with_count(args: &serde_json::Map<String, serde_json::Val
 
 /// Extracts a concise redacted target summary from tool arguments for audit logging.
 pub fn summarize_tool_args(args: &serde_json::Map<String, serde_json::Value>) -> String {
-    summarize_tool_args_with_count(args).0
+    summarize_tool_args_for_tool_with_count(None, args, false).0
 }
 
 pub(crate) fn record_blocked_tool_call(
@@ -680,7 +852,8 @@ pub(crate) fn record_blocked_tool_call(
     let policy = sandbox_config
         .map(|s| mehh_ai::read_recover(s).policy)
         .unwrap_or(SandboxPolicy::WorkspaceWrite);
-    let (target_summary, summary_redacted) = summarize_tool_args_with_count(args);
+    let (target_summary, summary_redacted) =
+        summarize_tool_args_for_tool_with_count(Some(tool_name), args, false);
     log.record(AuditEntry {
         timestamp_ms: mehh_ai::now_ms().max(0) as u64,
         session_id: session_id.to_string(),
@@ -874,7 +1047,8 @@ fn record_executed_audit(log: &SecurityAuditLog, ctx: ExecutedAuditContext<'_>) 
     } else {
         AuditDecision::Executed
     };
-    let (target_summary, summary_redacted) = summarize_tool_args_with_count(ctx.args);
+    let (target_summary, summary_redacted) =
+        summarize_tool_args_for_tool_with_count(Some(ctx.tool_name), ctx.args, false);
     log.record(AuditEntry {
         timestamp_ms: mehh_ai::now_ms().max(0) as u64,
         session_id: ctx.session_id.to_string(),
@@ -1001,7 +1175,7 @@ mod tests {
         let stats = log.try_stats().expect("try_stats succeeds when unlocked");
         assert_eq!(stats.total_events, 2);
         assert_eq!(stats.blocked_count, 1);
-        assert_eq!(stats.redaction_count, 2);
+        assert_eq!(stats.redaction_count, 3);
         assert_eq!(stats.recent.len(), 2);
 
         let path = stats.log_path.expect("log path created");

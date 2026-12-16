@@ -2005,14 +2005,14 @@ impl PermissionInspector {
             PermissionMode::Approve => {
                 let preview = match extracted {
                     ExtractedTargets::Multi { preview, .. } => preview.clone(),
-                    ExtractedTargets::SinglePath | ExtractedTargets::Deny(_) => ctx
-                        .args
-                        .get("command")
-                        .or_else(|| ctx.args.get("path"))
-                        .or_else(|| ctx.args.get("url"))
-                        .or_else(|| ctx.args.get("query"))
-                        .and_then(|v| v.as_str())
-                        .map(str::to_string),
+                    ExtractedTargets::SinglePath | ExtractedTargets::Deny(_) => {
+                        let (summary, _) = crate::audit::summarize_tool_args_for_tool_with_count(
+                            Some(&ctx.tool_name),
+                            &ctx.args,
+                            false,
+                        );
+                        (!summary.is_empty()).then_some(summary)
+                    }
                 };
                 InspectionVerdict::RequireApproval {
                     reason: format!(
@@ -2081,9 +2081,14 @@ impl PermissionInspector {
                 }
 
                 // Unannotated or unknown tool calls default to requiring approval
+                let (summary, _) = crate::audit::summarize_tool_args_for_tool_with_count(
+                    Some(&ctx.tool_name),
+                    &ctx.args,
+                    false,
+                );
                 InspectionVerdict::RequireApproval {
                     reason: format!("Tool '{}' requires approval", ctx.tool_name),
-                    preview: None,
+                    preview: (!summary.is_empty()).then_some(summary),
                 }
             }
         }
@@ -6834,5 +6839,42 @@ mod tests {
             !matches!(verdict, InspectionVerdict::Allow),
             "expected non-Allow for undo_edit(\" .env\"), got {verdict:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn memory_skill_approval_request_includes_preview_in_approve_and_smart_approve() {
+        let dir = crate::TempTestDir::new("ti_memory_skill_preview");
+        let args = serde_json::json!({
+            "operation": "save_memory",
+            "action": "upsert",
+            "section": "Conventions",
+            "content": "rule"
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let ctx = ToolInspectionContext {
+            tool_call_id: "call_mem".to_string(),
+            tool_name: "memory_skill".to_string(),
+            args,
+            is_read_only: Some(false),
+            cwd: dir.path().to_path_buf(),
+            origin: None,
+        };
+
+        for mode in [PermissionMode::Approve, PermissionMode::SmartApprove] {
+            let inspector = PermissionInspector::new(mode);
+            let verdict = inspector.inspect(&ctx).await;
+            match verdict {
+                InspectionVerdict::RequireApproval { preview, .. } => {
+                    assert_eq!(
+                        preview.as_deref(),
+                        Some("save_memory upsert [Conventions]"),
+                        "expected memory_skill preview in {mode:?}"
+                    );
+                }
+                other => panic!("expected RequireApproval in {mode:?}, got {other:?}"),
+            }
+        }
     }
 }
