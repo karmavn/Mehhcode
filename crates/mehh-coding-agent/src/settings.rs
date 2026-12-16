@@ -651,6 +651,14 @@ impl SettingsManager {
             }
         }
         enforce_web_escalation_guard(&global.web, &mut local.web);
+        if global.harness_profile == Some(HarnessProfile::Minimal)
+            && matches!(
+                local.harness_profile,
+                Some(HarnessProfile::Auto | HarnessProfile::Guided)
+            )
+        {
+            local.harness_profile = None;
+        }
         let global_effective_profile = global.harness_profile.unwrap_or(HarnessProfile::Auto);
         let global_allows_level1 = global
             .auto_verify
@@ -1659,7 +1667,8 @@ mod tests {
         .unwrap();
         let merged_min = SettingsManager::try_load_from_paths(&global_path, &project_path, true)
             .unwrap();
-        assert_eq!(merged_min.auto_verify, Some(false));
+        assert_eq!(merged_min.harness_profile, Some(HarnessProfile::Minimal));
+        assert_eq!(merged_min.auto_verify, None);
 
         // Global harnessProfile="guided" still allows project autoVerify=false tightening.
         SettingsManager::save_file(

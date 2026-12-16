@@ -867,7 +867,7 @@ impl AgentSession {
             cfg.backend = cfg.backend.stricter(min_backend);
         }
         if let Some(ref max_domains) = self.reload_sandbox_ratchet.max_allowed_domains {
-            if cfg.network == mehh_sandbox::NetworkMode::Allowlist {
+            if cfg.network != mehh_sandbox::NetworkMode::Full {
                 cfg.allowed_domains =
                     mehh_sandbox::intersect_domain_allowlists(max_domains, &cfg.allowed_domains);
             }
@@ -978,7 +978,7 @@ impl AgentSession {
             return (cfg, explicit_net_off, false);
         }
 
-        let (mut cfg, mut explicit_net_off) = self.compute_base_sandbox_config(false, false);
+        let (mut cfg, mut explicit_net_off) = self.compute_base_sandbox_config(true, false);
 
         if let Some(policy) = self.session_sandbox_overrides.policy {
             cfg.policy = policy;
@@ -1037,8 +1037,10 @@ impl AgentSession {
         if self.session_sandbox_overrides.network == Some(mehh_sandbox::NetworkMode::Off) {
             explicit_net_off = true;
         }
+        if cfg.network != mehh_sandbox::NetworkMode::Off {
+            explicit_net_off = false;
+        }
 
-        self.apply_reload_sandbox_ratchet(&mut cfg, &mut explicit_net_off);
         (cfg, explicit_net_off, clear_auto_promoted)
     }
 

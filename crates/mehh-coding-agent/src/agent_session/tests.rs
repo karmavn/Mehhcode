@@ -6912,3 +6912,100 @@ fn auxiliary_and_worker_model_resolve_known_family_prefixes() {
     assert_eq!(aux.model.id, "claude-sonnet-99");
 }
 
+#[tokio::test]
+async fn allow_session_domain_works_after_allowlist_reload() {
+    let _env_lock = crate::ENV_MUTEX.lock().await;
+    let dir = crate::TempTestDir::new("allow_session_domain_reload");
+    let home = dir.path().join("home");
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(home.join(".mehh").join("agent")).unwrap();
+    std::fs::create_dir_all(ws.join(".mehh")).unwrap();
+    let _home = crate::HomeGuard::enter(&home, &_env_lock);
+
+    std::fs::write(
+        home.join(".mehh").join("agent").join("settings.json"),
+        serde_json::json!({
+            "sandbox": {
+                "policy": "workspace-write",
+                "network": "allowlist",
+                "allowedDomains": ["github.com"],
+                "deniedDomains": ["blocked.example"],
+                "strict": true
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(ws.join(".mehh").join("settings.json"), "{}").unwrap();
+
+    let mut session = AgentSession::new_with_trust(
+        ws.clone(),
+        faux_model(),
+        Arc::new(FauxProvider::new()),
+        SessionManager::in_memory(&ws),
+        crate::settings::SettingsManager::try_load_with_trust(&ws, true).unwrap(),
+        true,
+    );
+
+    // Reload with relaxed disk settings (adds evil.example, drops deniedDomains, sets strict: false).
+    std::fs::write(
+        home.join(".mehh").join("agent").join("settings.json"),
+        serde_json::json!({
+            "sandbox": {
+                "policy": "workspace-write",
+                "network": "allowlist",
+                "allowedDomains": ["github.com", "evil.example"],
+                "deniedDomains": [],
+                "strict": false
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    session.reload().unwrap();
+
+    // Session grant for crates.io must succeed while disk-added evil.example stays ratcheted out.
+    assert_eq!(
+        session.allow_session_domain("crates.io").unwrap(),
+        "crates.io"
+    );
+    let sb = session.sandbox_config_snapshot();
+    assert!(
+        sb.allowed_domains.iter().any(|d| d == "crates.io"),
+        "allow_session_domain must survive reload ratchet: {:?}",
+        sb.allowed_domains
+    );
+    assert!(
+        !sb.allowed_domains.iter().any(|d| d == "evil.example"),
+        "disk-added evil.example must remain clamped out: {:?}",
+        sb.allowed_domains
+    );
+
+    // Explicit interactive `/sandbox strict off` overrides reload_sandbox_ratchet.strict = true.
+    assert!(sb.strict, "ratchet must hold strict=true before session override");
+    session.set_session_sandbox_strict(false).unwrap();
+    assert!(
+        !session.sandbox_config_snapshot().strict,
+        "explicit /sandbox strict off must override reload_sandbox_ratchet.strict"
+    );
+
+    // min_denied_domains remains enforced even if allow_session_domain is called for it.
+    session.allow_session_domain("blocked.example").unwrap();
+    let sb_after = session.sandbox_config_snapshot();
+    assert!(
+        sb_after
+            .denied_domains
+            .iter()
+            .any(|d| d.eq_ignore_ascii_case("blocked.example")),
+        "min_denied_domains must remain in denied_domains: {:?}",
+        sb_after.denied_domains
+    );
+    assert!(
+        session
+            .inspection_manager
+            .check_url_not_denied("https://blocked.example/")
+            .await
+            .is_err(),
+        "allow_session_domain must not bypass min_denied_domains"
+    );
+}

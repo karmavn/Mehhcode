@@ -1659,7 +1659,7 @@ impl PermissionStore {
         } else {
             match (global_pass.best_match, session_pass.best_match) {
                 (Some((gs, gr)), Some((ss, sr))) => {
-                    if ss > gs {
+                    if (ss.0, ss.1, ss.2, ss.3) >= (gs.0, gs.1, gs.2, gs.3) {
                         sr
                     } else {
                         gr
@@ -3949,5 +3949,55 @@ mod tests {
         );
         assert_eq!(glob_specificity_len("a[]]b"), 2);
         assert_eq!(glob_specificity_len("[!]]"), 0);
+    }
+
+    #[test]
+    fn session_always_allow_overrides_equal_specificity_global_ask_before() {
+        let mut store = PermissionStore::new(
+            vec![PermissionRule {
+                tool_name: "bash".to_string(),
+                arg_prefix: Some("git".to_string()),
+                path_glob: None,
+                action: PermissionAction::AskBefore,
+            }],
+            None,
+        );
+        store
+            .add_session_rule(PermissionRule {
+                tool_name: "bash".to_string(),
+                arg_prefix: Some("git".to_string()),
+                path_glob: None,
+                action: PermissionAction::AlwaysAllow,
+            })
+            .unwrap();
+        let ctx = make_ctx("bash", Some("git status"), None);
+        assert!(
+            matches!(store.evaluate(&ctx), Some(InspectionVerdict::Allow)),
+            "equal-specificity session AlwaysAllow must override global AskBefore, got {:?}",
+            store.evaluate(&ctx)
+        );
+
+        // Global NeverAllow must still override session AlwaysAllow fail-closed.
+        let mut deny_store = PermissionStore::new(
+            vec![PermissionRule {
+                tool_name: "bash".to_string(),
+                arg_prefix: Some("git".to_string()),
+                path_glob: None,
+                action: PermissionAction::NeverAllow,
+            }],
+            None,
+        );
+        deny_store
+            .add_session_rule(PermissionRule {
+                tool_name: "bash".to_string(),
+                arg_prefix: Some("git".to_string()),
+                path_glob: None,
+                action: PermissionAction::AlwaysAllow,
+            })
+            .unwrap();
+        assert!(
+            matches!(deny_store.evaluate(&ctx), Some(InspectionVerdict::Deny { .. })),
+            "global NeverAllow must still beat session AlwaysAllow"
+        );
     }
 }
