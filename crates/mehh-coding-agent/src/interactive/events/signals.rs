@@ -1547,9 +1547,11 @@ pub(in crate::interactive) fn preprocess_prep_signal(
                         let report = mgr.apply_fetched_server_tools(results);
                         let changed = report.changed;
                         let tools = mgr.tools().to_vec();
-                        super::apply_mcp_refresh_report(
+                        let policy = mgr.deferral_policy();
+                        super::apply_mcp_refresh_report_with_policy(
                             report,
                             tools,
+                            policy,
                             session,
                             state,
                         );

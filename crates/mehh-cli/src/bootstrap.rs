@@ -492,7 +492,7 @@ pub(crate) async fn bootstrap_session(
     apply_cli_thinking_override(&mut agent_session, cli_thinking);
     agent_session.sync_thinking_for_model(true);
 
-    let mcp_tools = if let Some(ref mgr) = mcp_manager {
+    let (mcp_tools, mcp_policy) = if let Some(ref mgr) = mcp_manager {
         if !is_interactive {
             for summary in mgr.summaries() {
                 if let Some(ref err) = summary.error {
@@ -503,13 +503,16 @@ pub(crate) async fn bootstrap_session(
                 }
             }
         }
-        mgr.tools().to_vec()
+        (mgr.tools().to_vec(), mgr.deferral_policy())
     } else {
-        Vec::new()
+        (
+            Vec::new(),
+            mehh_coding_agent::McpDeferralPolicy::default(),
+        )
     };
 
     if !args.no_tools && !mcp_tools.is_empty() {
-        agent_session.enable_mcp_tools(mcp_tools);
+        agent_session.enable_mcp_tools_with_policy(mcp_tools, mcp_policy);
     }
 
     if skip_default_tools && include_subagent {

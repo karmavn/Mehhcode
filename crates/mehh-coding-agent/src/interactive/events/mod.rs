@@ -282,14 +282,31 @@ impl Drop for TaskAbortGuard {
     }
 }
 
+#[cfg(test)]
 pub(super) fn apply_mcp_refresh_report(
     report: crate::mcp_manager::McpRefreshReport,
     tools: Vec<Arc<dyn AgentTool>>,
     session: &mut AgentSession,
     state: &mut InteractiveState,
 ) {
+    apply_mcp_refresh_report_with_policy(
+        report,
+        tools,
+        crate::McpDeferralPolicy::default(),
+        session,
+        state,
+    );
+}
+
+pub(super) fn apply_mcp_refresh_report_with_policy(
+    report: crate::mcp_manager::McpRefreshReport,
+    tools: Vec<Arc<dyn AgentTool>>,
+    policy: crate::McpDeferralPolicy,
+    session: &mut AgentSession,
+    state: &mut InteractiveState,
+) {
     if report.changed {
-        sync_mcp_tools(session, tools);
+        sync_mcp_tools_with_policy(session, tools, policy);
         state.push_item(TranscriptItem::System(
             "MCP tools updated via tools/list_changed.".to_string(),
         ));
@@ -602,7 +619,7 @@ pub(in crate::interactive) async fn apply_startup_mcp_signal(
                 }
             } else {
                 state.mcp_summaries = mgr.summaries().to_vec();
-                sync_mcp_tools(session, mgr.tools().to_vec());
+                sync_mcp_tools_with_policy(session, mgr.tools().to_vec(), mgr.deferral_policy());
                 for summary in mgr.summaries() {
                     if let Some(ref err) = summary.error {
                         state.push_item(TranscriptItem::System(format!(

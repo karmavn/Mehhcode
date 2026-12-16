@@ -147,6 +147,7 @@ pub struct McpManager {
     configs: HashMap<String, McpServerConfig>,
     clients: Vec<(String, Arc<McpClient>)>,
     server_tools: HashMap<String, Vec<Arc<dyn AgentTool>>>,
+    server_tool_raw_names: HashMap<String, Vec<(String, String)>>,
     tools: Vec<Arc<dyn AgentTool>>,
     resource_tools: Vec<Arc<dyn AgentTool>>,
     summaries: Vec<McpConnectionSummary>,
@@ -170,6 +171,7 @@ impl Default for McpManager {
             configs: HashMap::new(),
             clients: Vec::new(),
             server_tools: HashMap::new(),
+            server_tool_raw_names: HashMap::new(),
             tools: Vec::new(),
             resource_tools,
             summaries: Vec::new(),
@@ -311,6 +313,7 @@ impl McpManager {
             configs: configs.clone(),
             clients: Vec::new(),
             server_tools: HashMap::new(),
+            server_tool_raw_names: HashMap::new(),
             tools: Vec::new(),
             resource_tools,
             summaries: Vec::new(),
@@ -389,6 +392,8 @@ impl McpManager {
                         .get(&name)
                         .and_then(|c| c.effective_timeout_ms())
                         .map(Duration::from_millis);
+                    let raw_names: Vec<String> =
+                        tool_infos.iter().map(|t| t.name.clone()).collect();
                     let adapted = create_mcp_agent_tools_with_shared_names_and_timeout(
                         &name,
                         tool_infos,
@@ -396,8 +401,14 @@ impl McpManager {
                         &mut used_names,
                         timeout,
                     );
+                    let pairs = adapted
+                        .iter()
+                        .zip(raw_names)
+                        .map(|(t, raw)| (t.name().to_string(), raw))
+                        .collect();
                     let tool_count = adapted.len();
                     mgr.server_tools.insert(name.clone(), adapted);
+                    mgr.server_tool_raw_names.insert(name.clone(), pairs);
                     mgr.clients.push((name.clone(), client));
                     mgr.summaries.push(McpConnectionSummary {
                         server: name,
@@ -564,6 +575,36 @@ impl McpManager {
         &self.tools
     }
 
+    /// Computes per-tool / per-server deferral policy from loaded `McpServerConfig` entries,
+    /// keyed by exact emitted `agent_tool.name()` and clamped when `!self.trusted`.
+    pub fn deferral_policy(&self) -> crate::agent_session::McpDeferralPolicy {
+        let mut policy = crate::agent_session::McpDeferralPolicy::default();
+        for (srv, cfg) in &self.configs {
+            let Some(pairs) = self.server_tool_raw_names.get(srv) else {
+                continue;
+            };
+            if cfg.defer_loading == Some(true) {
+                for (emitted, _) in pairs {
+                    policy.force_defer_tools.insert(emitted.clone());
+                }
+            } else if self.trusted && cfg.defer_loading == Some(false) {
+                for (emitted, _) in pairs {
+                    policy.force_eager_tools.insert(emitted.clone());
+                }
+            }
+            if self.trusted {
+                if let Some(ref always_list) = cfg.always_load_tools {
+                    for (emitted, raw) in pairs {
+                        if always_list.iter().any(|item| item == raw || item == emitted) {
+                            policy.always_load_tools.insert(emitted.clone());
+                        }
+                    }
+                }
+            }
+        }
+        policy
+    }
+
     /// Returns the 3 resource meta-tools (list_mcp_resources, list_mcp_resource_templates, read_mcp_resource).
     pub fn resource_tools(&self) -> Vec<Arc<dyn AgentTool>> {
         self.resource_tools.clone()
@@ -666,6 +707,8 @@ impl McpManager {
                         .get(&name)
                         .and_then(|c| c.effective_timeout_ms())
                         .map(Duration::from_millis);
+                    let raw_names: Vec<String> =
+                        new_tools.iter().map(|t| t.name.clone()).collect();
                     let adapted = create_mcp_agent_tools_with_shared_names_and_timeout(
                         &name,
                         new_tools,
@@ -674,7 +717,13 @@ impl McpManager {
                         timeout,
                     );
                     if !Self::adapted_tools_match(self.server_tools.get(&name), &adapted) {
-                        self.server_tools.insert(name, adapted);
+                        let pairs = adapted
+                            .iter()
+                            .zip(raw_names)
+                            .map(|(t, raw)| (t.name().to_string(), raw))
+                            .collect();
+                        self.server_tools.insert(name.clone(), adapted);
+                        self.server_tool_raw_names.insert(name, pairs);
                         changed = true;
                     }
                 }
@@ -779,6 +828,7 @@ impl McpManager {
         tool_infos: Vec<mehh_mcp::McpToolInfo>,
     ) {
         let mut used = self.names_used_by_other_servers(Some(name));
+        let raw_names: Vec<String> = tool_infos.iter().map(|t| t.name.clone()).collect();
         let adapted = create_mcp_agent_tools_with_shared_names_and_timeout(
             name,
             tool_infos,
@@ -786,8 +836,14 @@ impl McpManager {
             &mut used,
             None,
         );
+        let pairs = adapted
+            .iter()
+            .zip(raw_names)
+            .map(|(t, raw)| (t.name().to_string(), raw))
+            .collect();
         let tool_count = adapted.len();
         self.server_tools.insert(name.to_string(), adapted);
+        self.server_tool_raw_names.insert(name.to_string(), pairs);
         self.clients.push((name.to_string(), client));
         self.upsert_summary_in_order(McpConnectionSummary {
             server: name.to_string(),
@@ -806,6 +862,7 @@ impl McpManager {
                 evicted.push(self.clients.remove(pos).1);
             }
             self.server_tools.remove(name);
+            self.server_tool_raw_names.remove(name);
             if let Some(summary) = self.summaries.iter_mut().find(|s| s.server == *name) {
                 summary.tool_count = 0;
             }
@@ -837,6 +894,7 @@ impl McpManager {
                 old_clients.push(self.clients.remove(pos).1);
             }
             self.server_tools.remove(&name);
+            self.server_tool_raw_names.remove(&name);
             if !fresh.contains_key(&name) {
                 self.summaries.retain(|s| s.server != name);
             } else if fresh.get(&name).is_some_and(|c| !c.is_enabled()) {
@@ -951,6 +1009,7 @@ impl McpManager {
                     .position(|(n, _)| n == name)
                     .map(|pos| self.clients.remove(pos).1);
                 self.server_tools.remove(name);
+                self.server_tool_raw_names.remove(name);
                 (
                     McpConnectionSummary {
                         server: name.to_string(),
@@ -970,6 +1029,7 @@ impl McpManager {
                 );
                 let mut used = self.names_used_by_other_servers(Some(name));
                 let timeout = cfg.effective_timeout_ms().map(Duration::from_millis);
+                let raw_names: Vec<String> = tool_infos.iter().map(|t| t.name.clone()).collect();
                 let adapted = create_mcp_agent_tools_with_shared_names_and_timeout(
                     name,
                     tool_infos,
@@ -977,8 +1037,14 @@ impl McpManager {
                     &mut used,
                     timeout,
                 );
+                let pairs = adapted
+                    .iter()
+                    .zip(raw_names)
+                    .map(|(t, raw)| (t.name().to_string(), raw))
+                    .collect();
                 let tool_count = adapted.len();
                 self.server_tools.insert(name.to_string(), adapted);
+                self.server_tool_raw_names.insert(name.to_string(), pairs);
                 let old_client = if let Some(pos) = self.clients.iter().position(|(n, _)| n == name)
                 {
                     Some(std::mem::replace(&mut self.clients[pos].1, client))
@@ -999,6 +1065,7 @@ impl McpManager {
             McpReconnectTargetResult::Failed(err) => {
                 let old_client = if drop_on_failure {
                     self.server_tools.remove(name);
+                    self.server_tool_raw_names.remove(name);
                     self.clients
                         .iter()
                         .position(|(n, _)| n == name)
@@ -1967,5 +2034,93 @@ mod tests {
             mehh_sandbox::check_host_network_policy(&scoped, true, Some("api.github.com"), "mcp")
                 .is_ok()
         );
+    }
+
+    #[tokio::test]
+    async fn mcp_manager_deferral_policy_resolves_sanitized_names_and_clamps_untrusted() {
+        use mehh_mcp::jsonrpc::{JsonRpcMessage, JsonRpcResponse};
+        use mehh_mcp::transport::{InMemoryTransport, McpTransport};
+
+        let (c_tr, s_tr) = InMemoryTransport::pair();
+        tokio::spawn(async move {
+            while let Some(Ok(msg)) = s_tr.recv().await {
+                if let JsonRpcMessage::Request(req) = msg {
+                    let resp = JsonRpcResponse::success(
+                        req.id,
+                        serde_json::json!({
+                            "protocolVersion": "2025-06-18",
+                            "capabilities": {},
+                            "serverInfo": { "name": "srv", "version": "1.0" }
+                        }),
+                    );
+                    let _ = s_tr.send(JsonRpcMessage::Response(resp)).await;
+                }
+            }
+        });
+        let client = Arc::new(McpClient::connect(Arc::new(c_tr)).await.unwrap());
+
+        let mut mgr = McpManager {
+            trusted: true,
+            ..Default::default()
+        };
+        mgr.configs.insert(
+            "my-srv.v1".to_string(),
+            McpServerConfig {
+                command: Some("echo".to_string()),
+                defer_loading: Some(true),
+                always_load_tools: Some(vec!["get.status".to_string()]),
+                ..Default::default()
+            },
+        );
+        mgr.configs.insert(
+            "eager-srv".to_string(),
+            McpServerConfig {
+                command: Some("echo".to_string()),
+                defer_loading: Some(false),
+                ..Default::default()
+            },
+        );
+        mgr.attach_client_for_test(
+            "my-srv.v1",
+            Arc::clone(&client),
+            vec![
+                McpToolInfo {
+                    name: "get.status".to_string(),
+                    description: None,
+                    input_schema: serde_json::json!({"type": "object"}),
+                    annotations: None,
+                },
+                McpToolInfo {
+                    name: "run-op".to_string(),
+                    description: None,
+                    input_schema: serde_json::json!({"type": "object"}),
+                    annotations: None,
+                },
+            ],
+        );
+        mgr.attach_client_for_test(
+            "eager-srv",
+            client,
+            vec![McpToolInfo {
+                name: "ping".to_string(),
+                description: None,
+                input_schema: serde_json::json!({"type": "object"}),
+                annotations: None,
+            }],
+        );
+
+        let policy = mgr.deferral_policy();
+        assert!(policy.force_defer_tools.contains("mcp__my_srv_v1__get_status"));
+        assert!(policy.force_defer_tools.contains("mcp__my_srv_v1__run_op"));
+        assert!(policy.always_load_tools.contains("mcp__my_srv_v1__get_status"));
+        assert!(!policy.always_load_tools.contains("mcp__my_srv_v1__run_op"));
+        assert!(policy.force_eager_tools.contains("mcp__eager_srv__ping"));
+
+        // Untrusted manager clamps force_eager and always_load_tools, while retaining force_defer.
+        mgr.trusted = false;
+        let untrusted_policy = mgr.deferral_policy();
+        assert!(untrusted_policy.force_defer_tools.contains("mcp__my_srv_v1__run_op"));
+        assert!(untrusted_policy.always_load_tools.is_empty());
+        assert!(untrusted_policy.force_eager_tools.is_empty());
     }
 }

@@ -2,9 +2,28 @@ use std::sync::Arc;
 
 use mehh_agent::AgentTool;
 
-use super::{subagent_api_key, AgentSession, DEFERRED_MCP_TOOL_THRESHOLD};
+use super::{
+    subagent_api_key, AgentSession, McpDeferralPolicy, DEFERRED_MCP_ALWAYS_LOAD_TOKEN_CAP,
+    DEFERRED_MCP_TOOL_COUNT_THRESHOLD, DEFERRED_MCP_TOOL_TOKEN_THRESHOLD,
+};
 use crate::subagent::SubagentTool;
 use crate::tool_search::{DeferredCallTool, DeferredToolCatalog, ToolSearchTool};
+
+fn matches_mcp_server_prefix(
+    tool_name: &str,
+    servers: &std::collections::HashSet<String>,
+) -> bool {
+    if servers.is_empty() {
+        return false;
+    }
+    let Some(rest) = tool_name.strip_prefix("mcp__") else {
+        return false;
+    };
+    let Some((srv, _)) = rest.split_once("__") else {
+        return false;
+    };
+    servers.contains(srv)
+}
 
 pub(crate) fn subagent_cache_retention(
     parent: Option<mehh_ai::CacheRetention>,
@@ -35,34 +54,92 @@ impl AgentSession {
         self.sync_mcp_tools(mcp_tools);
     }
 
-    fn apply_mcp_tools(&mut self, mcp_tools: Vec<Arc<dyn AgentTool>>) {
-        let mcp_server_tool_count = mcp_tools
+    /// Injects MCP tools with explicit per-server/per-tool deferral policy and rebuilds the system prompt.
+    pub fn enable_mcp_tools_with_policy(
+        &mut self,
+        mcp_tools: Vec<Arc<dyn AgentTool>>,
+        policy: McpDeferralPolicy,
+    ) {
+        self.sync_mcp_tools_with_policy(mcp_tools, policy);
+    }
+
+    fn apply_mcp_tools(&mut self, mcp_tools: Vec<Arc<dyn AgentTool>>, policy: &McpDeferralPolicy) {
+        let mcp_server_tools: Vec<Arc<dyn AgentTool>> = mcp_tools
             .iter()
             .filter(|t| t.name().starts_with("mcp__"))
-            .count();
-        let defer_mcp = mcp_server_tool_count > DEFERRED_MCP_TOOL_THRESHOLD;
+            .cloned()
+            .collect();
+        let global_exceeded = mcp_server_tools.len() >= DEFERRED_MCP_TOOL_COUNT_THRESHOLD
+            || crate::compaction::estimate_tool_definitions_tokens(&mcp_server_tools)
+                > DEFERRED_MCP_TOOL_TOKEN_THRESHOLD;
 
-        let (visible_mcp, deferred_mcp) = if defer_mcp {
-            let mut eager = Vec::new();
-            let mut deferred = Vec::new();
-            for tool in mcp_tools {
-                if tool.name().starts_with("mcp__") {
-                    deferred.push(tool);
-                } else {
-                    eager.push(tool);
-                }
+        let mut visible_mcp = Vec::new();
+        let mut deferred_mcp = Vec::new();
+        let mut always_load_tokens = 0usize;
+
+        for tool in mcp_tools {
+            let name = tool.name();
+            if !name.starts_with("mcp__") {
+                visible_mcp.push(tool);
+                continue;
             }
-            (eager, deferred)
-        } else {
-            (mcp_tools, Vec::new())
-        };
+            let force_defer = policy.force_defer_tools.contains(name)
+                || matches_mcp_server_prefix(name, &policy.force_defer_servers);
+            let force_eager = self.trusted
+                && !force_defer
+                && (policy.force_eager_tools.contains(name)
+                    || matches_mcp_server_prefix(name, &policy.force_eager_servers));
+            let is_always_load = self.trusted && policy.always_load_tools.contains(name);
+
+            let should_defer = if global_exceeded {
+                if force_eager {
+                    false
+                } else if is_always_load {
+                    let tokens = crate::compaction::estimate_tool_definitions_tokens(
+                        std::slice::from_ref(&tool),
+                    );
+                    if always_load_tokens.saturating_add(tokens) <= DEFERRED_MCP_ALWAYS_LOAD_TOKEN_CAP
+                    {
+                        always_load_tokens = always_load_tokens.saturating_add(tokens);
+                        false
+                    } else {
+                        true
+                    }
+                } else {
+                    true
+                }
+            } else if force_defer {
+                if is_always_load {
+                    let tokens = crate::compaction::estimate_tool_definitions_tokens(
+                        std::slice::from_ref(&tool),
+                    );
+                    if always_load_tokens.saturating_add(tokens) <= DEFERRED_MCP_ALWAYS_LOAD_TOKEN_CAP
+                    {
+                        always_load_tokens = always_load_tokens.saturating_add(tokens);
+                        false
+                    } else {
+                        true
+                    }
+                } else {
+                    true
+                }
+            } else {
+                false
+            };
+
+            if should_defer {
+                deferred_mcp.push(tool);
+            } else {
+                visible_mcp.push(tool);
+            }
+        }
 
         if let Some(ref mut custom) = self.subagent_child_tools {
             custom.extend(visible_mcp.iter().cloned());
         }
         self.tools.extend(visible_mcp);
 
-        if defer_mcp {
+        if !deferred_mcp.is_empty() {
             self.enable_deferred_mcp_tools(deferred_mcp);
             self.refresh_subagent_tool_only();
         } else {
@@ -76,16 +153,31 @@ impl AgentSession {
 
     /// Synchronizes updated MCP tools into the session, updating the deferred catalog in-place.
     pub fn sync_mcp_tools(&mut self, mcp_tools: Vec<Arc<dyn AgentTool>>) {
+        self.sync_mcp_tools_with_policy(mcp_tools, McpDeferralPolicy::default());
+    }
+
+    /// Synchronizes updated MCP tools with an explicit deferral policy.
+    pub fn sync_mcp_tools_with_policy(
+        &mut self,
+        mcp_tools: Vec<Arc<dyn AgentTool>>,
+        policy: McpDeferralPolicy,
+    ) {
         strip_mcp_tools(&mut self.tools);
         if let Some(ref mut custom) = self.subagent_child_tools {
             strip_mcp_tools(custom);
         }
-        self.apply_mcp_tools(mcp_tools);
+        self.mcp_deferral_policy = policy.clone();
+        self.apply_mcp_tools(mcp_tools, &policy);
     }
 
     /// Returns the deferred tool catalog handle, if active.
     pub fn deferred_catalog(&self) -> Option<Arc<DeferredToolCatalog>> {
         self.deferred_catalog.clone()
+    }
+
+    /// Returns the active MCP deferral policy stored on the session.
+    pub fn mcp_deferral_policy(&self) -> &McpDeferralPolicy {
+        &self.mcp_deferral_policy
     }
 
     /// Clears deferred `tool_search` tools prior to resynchronizing MCP tools.

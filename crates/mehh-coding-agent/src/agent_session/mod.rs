@@ -162,8 +162,24 @@ impl Drop for ActiveCancelGuard {
     }
 }
 
-/// MCP tool count above which `mcp__*` tools are deferred behind `tool_search`.
-pub const DEFERRED_MCP_TOOL_THRESHOLD: usize = 20;
+/// MCP tool count threshold at or above which `mcp__*` tools are deferred behind `tool_search`.
+pub const DEFERRED_MCP_TOOL_COUNT_THRESHOLD: usize = 10;
+/// Estimated MCP tool-definition token budget above which `mcp__*` tools are deferred behind `tool_search`.
+pub const DEFERRED_MCP_TOOL_TOKEN_THRESHOLD: usize = 10_000;
+/// Strict eager token budget cap for `alwaysLoadTools` exemptions when deferring.
+pub const DEFERRED_MCP_ALWAYS_LOAD_TOKEN_CAP: usize = 5_000;
+/// Compatibility alias for [`DEFERRED_MCP_TOOL_COUNT_THRESHOLD`].
+pub const DEFERRED_MCP_TOOL_THRESHOLD: usize = DEFERRED_MCP_TOOL_COUNT_THRESHOLD;
+
+/// Per-tool / per-server deferral exemptions and overrides derived from `McpServerConfig`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct McpDeferralPolicy {
+    pub force_defer_tools: std::collections::HashSet<String>,
+    pub force_defer_servers: std::collections::HashSet<String>,
+    pub force_eager_tools: std::collections::HashSet<String>,
+    pub force_eager_servers: std::collections::HashSet<String>,
+    pub always_load_tools: std::collections::HashSet<String>,
+}
 
 /// Startup options allowing CLI callers to skip unused default tool, skill, or prompt discovery.
 #[derive(Debug, Clone, Default)]
@@ -273,6 +289,7 @@ pub struct AgentSession {
     pub models_file: Option<PathBuf>,
     dynamic_tools: Arc<RwLock<Vec<Arc<dyn AgentTool>>>>,
     deferred_catalog: Option<Arc<DeferredToolCatalog>>,
+    mcp_deferral_policy: McpDeferralPolicy,
     pub inspection_manager: Arc<crate::tool_inspection::ToolInspectionManager>,
     /// Shared with `before_tool_call` and the subagent interceptor so `set_approval_handler`
     /// takes effect dynamically across active hooks.
@@ -724,6 +741,7 @@ impl AgentSession {
             models_file: None,
             dynamic_tools: Arc::new(RwLock::new(Vec::new())),
             deferred_catalog: None,
+            mcp_deferral_policy: McpDeferralPolicy::default(),
             inspection_manager,
             approval_handler_slot,
             subagent_api_key_cache,

@@ -401,7 +401,15 @@ pub(super) fn sync_mcp_tools(
     session: &mut AgentSession,
     mcp_tools: Vec<Arc<dyn AgentTool>>,
 ) {
-    // `AgentSession::sync_mcp_tools` preserves the deferred catalog handle.
+    sync_mcp_tools_with_policy(session, mcp_tools, crate::McpDeferralPolicy::default());
+}
+
+pub(super) fn sync_mcp_tools_with_policy(
+    session: &mut AgentSession,
+    mcp_tools: Vec<Arc<dyn AgentTool>>,
+    policy: crate::McpDeferralPolicy,
+) {
+    // `AgentSession::sync_mcp_tools_with_policy` preserves the deferred catalog handle.
     // Carry explicit custom prompt overrides into its slots without freezing
     // the dynamic default preamble across `/reload`.
     if session.custom_system_prompt.is_none() && session.append_system_prompt.is_none() {
@@ -413,7 +421,7 @@ pub(super) fn sync_mcp_tools(
         }
         session.append_system_prompt = addendum;
     }
-    session.sync_mcp_tools(mcp_tools);
+    session.sync_mcp_tools_with_policy(mcp_tools, policy);
 }
 
 /// Lists session summaries from the active session directory merged with default sessions for `cwd`.
@@ -1761,7 +1769,11 @@ Keybindings:
                         match mgr.reload_configs_from_disk().await {
                             Ok(has_servers) => {
                                 state.mcp_summaries = mgr.summaries().to_vec();
-                                sync_mcp_tools(session, mgr.tools().to_vec());
+                                sync_mcp_tools_with_policy(
+                                    session,
+                                    mgr.tools().to_vec(),
+                                    mgr.deferral_policy(),
+                                );
                                 if has_servers {
                                     state.queue_mcp_reconnect(
                                         super::state::PendingMcpReconnect::FullReload,

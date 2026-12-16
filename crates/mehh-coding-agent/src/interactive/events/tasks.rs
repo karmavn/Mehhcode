@@ -1194,7 +1194,7 @@ pub(in crate::interactive) async fn spawn_pending_mcp_reconnect(
     // Fail-closed eviction closes old transports and hides their tools before spawning reconnect.
     mgr.evict_clients_for_reconnect(&target_names).await;
     state.mcp_summaries = mgr.summaries().to_vec();
-    sync_mcp_tools(session, mgr.tools().to_vec());
+    sync_mcp_tools_with_policy(session, mgr.tools().to_vec(), mgr.deferral_policy());
 
     if let Some(text) = notice {
         state.push_item(TranscriptItem::System(text.to_string()));
@@ -1244,7 +1244,7 @@ async fn finish_mcp_reconnect_with_policy(
         .collect();
     state.mcp_summaries = mgr.summaries().to_vec();
     let tools = mgr.tools().to_vec();
-    sync_mcp_tools(session, tools);
+    sync_mcp_tools_with_policy(session, tools, mgr.deferral_policy());
     let mut msg = format!("Reconnected {count} MCP server(s)");
     if !errors.is_empty() {
         msg.push_str(&format!(" — errors: {}", errors.join(", ")));

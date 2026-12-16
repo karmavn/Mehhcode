@@ -41,6 +41,22 @@ pub struct McpServerConfig {
         skip_serializing_if = "Option::is_none"
     )]
     pub allowed_domains: Option<Vec<String>>,
+    /// Explicitly opt this server into (`true`) or out of (`false`) deferred `tool_search` loading.
+    #[serde(
+        default,
+        rename = "deferLoading",
+        alias = "defer_loading",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub defer_loading: Option<bool>,
+    /// Tool names on this server kept eagerly loaded when deferred loading triggers (bounded by token cap).
+    #[serde(
+        default,
+        rename = "alwaysLoadTools",
+        alias = "always_load_tools",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub always_load_tools: Option<Vec<String>>,
 }
 
 impl McpServerConfig {
@@ -74,7 +90,7 @@ pub struct McpConfigFile {
     pub mcp_servers: HashMap<String, McpServerConfig>,
 }
 
-/// Validates and normalizes `allowed_domains` and basic field invariants fail-closed.
+/// Validates and normalizes `always_load_tools`, `allowed_domains`, and basic field invariants fail-closed.
 fn validate_mcp_config_file(parsed: &mut McpConfigFile, path: &Path) -> anyhow::Result<()> {
     for (name, cfg) in &mut parsed.mcp_servers {
         if let Some(ref cmd) = cfg.command {
@@ -91,22 +107,37 @@ fn validate_mcp_config_file(parsed: &mut McpConfigFile, path: &Path) -> anyhow::
                 path.display()
             );
         }
-        let Some(ref mut domains) = cfg.allowed_domains else {
-            continue;
-        };
-        let mut normalized = Vec::with_capacity(domains.len());
-        for raw in domains.iter() {
-            let clean = mehh_sandbox::normalize_domain_pattern(raw).map_err(|e| {
-                anyhow::anyhow!(
-                    "Invalid allowedDomains entry for MCP server '{name}' in '{}': {e}",
-                    path.display()
-                )
-            })?;
-            if !normalized.contains(&clean) {
-                normalized.push(clean);
+        if let Some(ref mut always_load) = cfg.always_load_tools {
+            let mut normalized = Vec::with_capacity(always_load.len());
+            for raw in always_load.iter() {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    anyhow::bail!(
+                        "Invalid alwaysLoadTools entry for MCP server '{name}' in '{}': empty tool name",
+                        path.display()
+                    );
+                }
+                if !normalized.iter().any(|existing| existing == trimmed) {
+                    normalized.push(trimmed.to_string());
+                }
             }
+            *always_load = normalized;
         }
-        *domains = normalized;
+        if let Some(ref mut domains) = cfg.allowed_domains {
+            let mut normalized = Vec::with_capacity(domains.len());
+            for raw in domains.iter() {
+                let clean = mehh_sandbox::normalize_domain_pattern(raw).map_err(|e| {
+                    anyhow::anyhow!(
+                        "Invalid allowedDomains entry for MCP server '{name}' in '{}': {e}",
+                        path.display()
+                    )
+                })?;
+                if !normalized.contains(&clean) {
+                    normalized.push(clean);
+                }
+            }
+            *domains = normalized;
+        }
     }
     Ok(())
 }
@@ -119,6 +150,29 @@ fn merge_domain_allowlists(
         (None, None) | (None, Some(_)) => None,
         (Some(b), None) => Some(b),
         (Some(b), Some(ov)) => Some(mehh_sandbox::intersect_domain_allowlists(&b, &ov)),
+    }
+}
+
+fn merge_defer_loading(base: Option<bool>, override_defer: Option<bool>) -> Option<bool> {
+    match (base, override_defer) {
+        (Some(true), Some(false)) => Some(true),
+        (Some(prev), None) => Some(prev),
+        (_, Some(ov)) => Some(ov),
+        (None, None) => None,
+    }
+}
+
+fn merge_always_load_tools(
+    effective_defer: Option<bool>,
+    base: Option<Vec<String>>,
+    override_tools: Option<Vec<String>>,
+) -> Option<Vec<String>> {
+    match (base, override_tools) {
+        (Some(b), Some(ov)) => Some(b.into_iter().filter(|t| ov.contains(t)).collect()),
+        (Some(b), None) => Some(b),
+        (None, Some(_)) if effective_defer == Some(true) => None,
+        (None, Some(ov)) => Some(ov),
+        (None, None) => None,
     }
 }
 
@@ -156,12 +210,20 @@ fn clamp_non_escalating_sandbox(
 /// Merges an override configuration into a base server configuration.
 pub fn merge_server_config(base: &mut McpServerConfig, override_cfg: McpServerConfig) {
     if !override_cfg.is_override() {
-        // Non-escalating sandbox floor if base configured a stricter policy.
+        // Non-escalating sandbox and deferral floors if base configured a stricter policy.
         let prev_sandbox = base.sandbox;
         let prev_domains = base.allowed_domains.take();
+        let prev_defer = base.defer_loading;
+        let prev_always = base.always_load_tools.take();
         *base = override_cfg;
         base.sandbox = clamp_non_escalating_sandbox(prev_sandbox, base.sandbox);
         base.allowed_domains = merge_domain_allowlists(prev_domains, base.allowed_domains.take());
+        base.defer_loading = merge_defer_loading(prev_defer, base.defer_loading);
+        base.always_load_tools = merge_always_load_tools(
+            base.defer_loading,
+            prev_always,
+            base.always_load_tools.take(),
+        );
         return;
     }
 
@@ -187,6 +249,12 @@ pub fn merge_server_config(base: &mut McpServerConfig, override_cfg: McpServerCo
     base.sandbox = clamp_non_escalating_sandbox(base.sandbox, override_cfg.sandbox);
     base.allowed_domains =
         merge_domain_allowlists(base.allowed_domains.take(), override_cfg.allowed_domains);
+    base.defer_loading = merge_defer_loading(base.defer_loading, override_cfg.defer_loading);
+    base.always_load_tools = merge_always_load_tools(
+        base.defer_loading,
+        base.always_load_tools.take(),
+        override_cfg.always_load_tools,
+    );
     for (k, v) in override_cfg.env {
         insert_env_merged(&mut base.env, k, v);
     }
@@ -375,6 +443,11 @@ pub(crate) fn load_mcp_configs_from_paths(
                             local_cfg.sandbox =
                                 Some(mehh_sandbox::SandboxPolicy::WorkspaceWrite);
                         }
+                        if entry.get().defer_loading != Some(false)
+                            && local_cfg.defer_loading == Some(false)
+                        {
+                            local_cfg.defer_loading = None;
+                        }
                         merge_server_config(entry.get_mut(), local_cfg);
                     }
                     Entry::Vacant(entry) => {
@@ -385,6 +458,9 @@ pub(crate) fn load_mcp_configs_from_paths(
                             {
                                 local_cfg.sandbox =
                                     Some(mehh_sandbox::SandboxPolicy::WorkspaceWrite);
+                            }
+                            if local_cfg.defer_loading == Some(false) {
+                                local_cfg.defer_loading = None;
                             }
                             entry.insert(local_cfg);
                         }
@@ -930,5 +1006,75 @@ mod tests {
         let resolved = validate_project_mcp_cwd(Path::new("new_dir/../existing"), &ws).unwrap();
         assert!(resolved.ends_with("existing"), "got: {}", resolved.display());
         assert!(validate_project_mcp_cwd(Path::new("new_dir/../../outside"), &ws).is_err());
+    }
+
+    #[test]
+    fn mcp_config_defer_loading_and_always_load_tools_clamp_project_overrides() {
+        let dir = crate::TempTestDir::new("mcp_defer_cfg");
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(ws.join(".mehh")).unwrap();
+
+        let global_path = dir.path().join("global.json");
+        std::fs::write(
+            &global_path,
+            r#"{
+                "mcpServers": {
+                    "locked_defer": {
+                        "command": "node",
+                        "deferLoading": true,
+                        "alwaysLoadTools": ["  ping  ", "ping", "status"]
+                    },
+                    "snake_srv": {
+                        "command": "node",
+                        "defer_loading": false,
+                        "always_load_tools": ["alpha", "beta"]
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+
+        // Empty string in alwaysLoadTools fails closed.
+        let bad_path = dir.path().join("bad_always.json");
+        std::fs::write(
+            &bad_path,
+            r#"{"mcpServers": {"s": {"command": "node", "alwaysLoadTools": ["  "]}}}"#,
+        )
+        .unwrap();
+        assert!(load_mcp_configs_from_paths(Some(&bad_path), &ws, false).is_err());
+
+        // Project override attempts to weaken locked_defer (true -> false), clear snake_srv alwaysLoadTools with [],
+        // and add a project-only server with deferLoading: false.
+        std::fs::write(
+            ws.join(".mehh").join("mcp.json"),
+            r#"{
+                "mcpServers": {
+                    "locked_defer": {
+                        "deferLoading": false,
+                        "alwaysLoadTools": ["status"]
+                    },
+                    "snake_srv": {
+                        "alwaysLoadTools": []
+                    },
+                    "proj_srv": {
+                        "command": "echo",
+                        "deferLoading": false
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let merged = load_mcp_configs_from_paths(Some(&global_path), &ws, true).unwrap();
+        let locked = merged.get("locked_defer").unwrap();
+        assert_eq!(locked.defer_loading, Some(true), "project must not weaken deferLoading: true -> false");
+        assert_eq!(locked.always_load_tools, Some(vec!["status".to_string()]));
+
+        let snake = merged.get("snake_srv").unwrap();
+        assert_eq!(snake.defer_loading, Some(false));
+        assert_eq!(snake.always_load_tools, Some(Vec::new()), "Some([]) must tighten/clear global alwaysLoadTools");
+
+        let proj = merged.get("proj_srv").unwrap();
+        assert_eq!(proj.defer_loading, None, "project-only server must not grant deferLoading: false");
     }
 }

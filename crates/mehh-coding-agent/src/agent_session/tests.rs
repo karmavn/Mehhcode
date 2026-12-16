@@ -7437,4 +7437,188 @@ fn refresh_web_tools_recognizes_powershell_as_core_tool() {
     );
 }
 
+struct HeavyMockMcpTool {
+    name: String,
+    desc: String,
+}
 
+#[async_trait::async_trait]
+impl AgentTool for HeavyMockMcpTool {
+    fn name(&self) -> &str {
+        &self.name
+    }
+    fn description(&self) -> &str {
+        &self.desc
+    }
+    fn parameters(&self) -> serde_json::Value {
+        serde_json::json!({
+            "type": "object",
+            "properties": {
+                "payload": { "type": "string", "description": &self.desc }
+            }
+        })
+    }
+    fn is_read_only(&self) -> Option<bool> {
+        Some(true)
+    }
+    async fn execute(
+        &self,
+        _tool_call_id: &str,
+        _params: serde_json::Map<String, serde_json::Value>,
+        _cancel: CancellationToken,
+        _on_update: Option<mehh_agent::AgentToolUpdateCallback>,
+    ) -> Result<mehh_agent::AgentToolResult, String> {
+        Ok(mehh_agent::AgentToolResult::text("ok"))
+    }
+}
+
+#[test]
+fn mcp_deferral_triggers_on_token_budget_even_below_10_tools() {
+    let dir = crate::TempTestDir::new("mcp_token_budget_defer");
+    let mut session = AgentSession::new_with_trust(
+        dir.path().to_path_buf(),
+        faux_model(),
+        Arc::new(FauxProvider::new()),
+        SessionManager::in_memory(dir.path()),
+        Settings::default(),
+        true,
+    );
+    // 6 tools (< 10 count threshold) each ~3,500+ tokens (~7,000+ chars across description + schema) => > 10,000 tokens total.
+    let heavy_desc = "x".repeat(4_000);
+    let tools_6: Vec<Arc<dyn AgentTool>> = (0..6)
+        .map(|i| {
+            Arc::new(HeavyMockMcpTool {
+                name: format!("mcp__heavy__t_{i}"),
+                desc: heavy_desc.clone(),
+            }) as Arc<dyn AgentTool>
+        })
+        .collect();
+
+    session.enable_mcp_tools(tools_6);
+    let catalog = session
+        .deferred_catalog()
+        .expect("6 heavy tools exceeding 10k tokens must trigger deferred catalog");
+    assert_eq!(catalog.len(), 6);
+    assert!(
+        session.tools().iter().any(|t| t.name() == "tool_search"),
+        "tool_search must be enabled"
+    );
+    assert!(
+        session.tools().iter().all(|t| !t.name().starts_with("mcp__")),
+        "heavy mcp tools must not remain eager when deferred"
+    );
+}
+
+#[test]
+fn mcp_deferral_scopes_per_server_and_clamps_untrusted_or_weakening_overrides() {
+    let dir = crate::TempTestDir::new("mcp_scoped_clamp_defer");
+
+    // 1. Trusted session below global budget: only Server A (deferLoading: true) is deferred; Server B stays eager.
+    let mut trusted = AgentSession::new_with_trust(
+        dir.path().to_path_buf(),
+        faux_model(),
+        Arc::new(FauxProvider::new()),
+        SessionManager::in_memory(dir.path()),
+        Settings::default(),
+        true,
+    );
+    let tools_small: Vec<Arc<dyn AgentTool>> = vec![
+        Arc::new(MockTool {
+            name: "mcp__srv_a__hidden".to_string(),
+        }),
+        Arc::new(MockTool {
+            name: "mcp__srv_a__keep".to_string(),
+        }),
+        Arc::new(MockTool {
+            name: "mcp__srv_b__visible".to_string(),
+        }),
+    ];
+    let mut policy = crate::McpDeferralPolicy::default();
+    policy
+        .force_defer_tools
+        .insert("mcp__srv_a__hidden".to_string());
+    policy
+        .force_defer_tools
+        .insert("mcp__srv_a__keep".to_string());
+    policy
+        .always_load_tools
+        .insert("mcp__srv_a__keep".to_string());
+
+    trusted.sync_mcp_tools_with_policy(tools_small, policy);
+    let cat = trusted
+        .deferred_catalog()
+        .expect("per-server deferLoading: true must populate deferred catalog");
+    assert_eq!(cat.len(), 1);
+    assert!(trusted.tools().iter().any(|t| t.name() == "mcp__srv_a__keep"));
+    assert!(trusted.tools().iter().any(|t| t.name() == "mcp__srv_b__visible"));
+    assert!(trusted.tools().iter().all(|t| t.name() != "mcp__srv_a__hidden"));
+
+    // 2. Untrusted session ignores force_eager and always_load_tools when global threshold triggers.
+    let mut untrusted = AgentSession::new_with_trust(
+        dir.path().to_path_buf(),
+        faux_model(),
+        Arc::new(FauxProvider::new()),
+        SessionManager::in_memory(dir.path()),
+        Settings::default(),
+        false,
+    );
+    let tools_10: Vec<Arc<dyn AgentTool>> = (0..10)
+        .map(|i| {
+            Arc::new(MockTool {
+                name: format!("mcp__srv__t_{i}"),
+            }) as Arc<dyn AgentTool>
+        })
+        .collect();
+    let mut untrusted_policy = crate::McpDeferralPolicy::default();
+    untrusted_policy
+        .force_eager_tools
+        .insert("mcp__srv__t_0".to_string());
+    untrusted_policy
+        .always_load_tools
+        .insert("mcp__srv__t_1".to_string());
+    untrusted.sync_mcp_tools_with_policy(tools_10, untrusted_policy);
+    let untrusted_cat = untrusted
+        .deferred_catalog()
+        .expect("10 tools must trigger global deferral");
+    assert_eq!(
+        untrusted_cat.len(),
+        10,
+        "untrusted session must clamp force_eager and always_load_tools"
+    );
+
+    // 3. Trusted always_load_tools cannot bypass eager token cap (DEFERRED_MCP_ALWAYS_LOAD_TOKEN_CAP).
+    let giant_desc = "y".repeat(25_000);
+    let capped_tools: Vec<Arc<dyn AgentTool>> = (0..10)
+        .map(|i| {
+            if i < 2 {
+                Arc::new(HeavyMockMcpTool {
+                    name: format!("mcp__cap__heavy_{i}"),
+                    desc: giant_desc.clone(),
+                }) as Arc<dyn AgentTool>
+            } else {
+                Arc::new(MockTool {
+                    name: format!("mcp__cap__lite_{i}"),
+                }) as Arc<dyn AgentTool>
+            }
+        })
+        .collect();
+    let mut cap_policy = crate::McpDeferralPolicy::default();
+    cap_policy
+        .always_load_tools
+        .insert("mcp__cap__heavy_0".to_string());
+    cap_policy
+        .always_load_tools
+        .insert("mcp__cap__heavy_1".to_string());
+    cap_policy
+        .always_load_tools
+        .insert("mcp__cap__lite_2".to_string());
+    trusted.sync_mcp_tools_with_policy(capped_tools, cap_policy);
+    assert!(
+        trusted.tools().iter().all(|t| t.name() != "mcp__cap__heavy_0"),
+        "alwaysLoadTools exceeding eager token cap must be clamped to deferred"
+    );
+    assert!(
+        trusted.tools().iter().any(|t| t.name() == "mcp__cap__lite_2"),
+        "small alwaysLoadTools within cap stays eager"
+    );
+}
