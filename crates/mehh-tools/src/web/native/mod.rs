@@ -454,7 +454,7 @@ async fn search_mehh_with_stage1_budget_meta(
         return Err(ProviderError::Cancelled);
     }
 
-    let mut hits = fuse_and_rank(raw_hits, MAX_RETURNED_HITS);
+    let mut hits = fuse_and_rank(raw_hits, query, MAX_RETURNED_HITS);
     if hits.is_empty()
         && (general_ok_count == 0
             || !failures.is_empty()

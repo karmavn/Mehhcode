@@ -134,6 +134,7 @@ struct ParsedSessionRecord {
     role: String,
     timestamp: String,
     text: String,
+    index_text: String,
 }
 
 #[derive(Debug, Clone)]
@@ -424,6 +425,7 @@ fn parse_session_file(
                         role: role.to_string(),
                         timestamp: entry.timestamp,
                         text,
+                        index_text: String::new(),
                     });
                 }
             }
@@ -435,6 +437,7 @@ fn parse_session_file(
                         role: "compaction".to_string(),
                         timestamp: entry.timestamp,
                         text: summary,
+                        index_text: String::new(),
                     });
                 }
             }
@@ -446,6 +449,7 @@ fn parse_session_file(
                         role: "branch_summary".to_string(),
                         timestamp: entry.timestamp,
                         text: summary,
+                        index_text: String::new(),
                     });
                 }
             }
@@ -458,11 +462,24 @@ fn parse_session_file(
                         role: "session_info".to_string(),
                         timestamp: entry.timestamp,
                         text: n,
+                        index_text: String::new(),
                     });
                 }
             }
             _ => {}
         }
+    }
+
+    let title_clean = overview
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    for rec in &mut records {
+        rec.index_text = match title_clean {
+            Some(title) => format!("[{title} | {} | {}] {}", rec.role, rec.timestamp, rec.text),
+            None => format!("[{} | {}] {}", rec.role, rec.timestamp, rec.text),
+        };
     }
 
     (overview, records)
@@ -622,7 +639,7 @@ fn execute_search(
             if recs.is_empty() {
                 return Ok(AgentToolResult::text("No searchable session entries found."));
             }
-            let texts: Vec<&str> = recs.iter().map(|r| r.text.as_str()).collect();
+            let texts: Vec<&str> = recs.iter().map(|r| r.index_text.as_str()).collect();
             let idx = Arc::new(Bm25Index::from_texts(&texts));
             mehh_ai::lock_recover(cache).insert_corpus(
                 single_sig,
@@ -657,7 +674,7 @@ fn execute_search(
             if records.is_empty() {
                 return Ok(AgentToolResult::text("No searchable session entries found."));
             }
-            let texts: Vec<&str> = records.iter().map(|r| r.text.as_str()).collect();
+            let texts: Vec<&str> = records.iter().map(|r| r.index_text.as_str()).collect();
             let idx = Arc::new(Bm25Index::from_texts(&texts));
             let recs_arc = Arc::new(records);
             mehh_ai::lock_recover(cache).insert_corpus(
@@ -715,6 +732,49 @@ struct SpillChunk {
     text: String,
 }
 
+fn parse_spill_fence_open(line: &str) -> Option<(char, usize)> {
+    let trimmed = line.trim_start();
+    let ch = trimmed.chars().next()?;
+    if ch != '`' && ch != '~' {
+        return None;
+    }
+    let count = trimmed.bytes().take_while(|&b| b == ch as u8).count();
+    if count < 3 {
+        return None;
+    }
+    if ch == '`' && trimmed[count..].contains('`') {
+        return None;
+    }
+    Some((ch, count))
+}
+
+fn parse_spill_heading(line: &str) -> Option<(usize, &str)> {
+    let trimmed = line.trim_start();
+    if !trimmed.starts_with('#') {
+        return None;
+    }
+    let level = trimmed.bytes().take_while(|&b| b == b'#').count();
+    if level == 0 || level > 6 {
+        return None;
+    }
+    let after = &trimmed[level..];
+    if !after.is_empty() && !after.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let title = after.trim();
+    (!title.is_empty()).then_some((level, title))
+}
+
+fn format_spill_chunk_text(chunk_heading: Option<&str>, raw_body: &str) -> String {
+    let body = raw_body.trim_end();
+    if let Some(h) = chunk_heading {
+        if !h.is_empty() {
+            return format!("[Section: {h}]\n{body}");
+        }
+    }
+    body.to_string()
+}
+
 fn chunk_spill_text(content: &str) -> Vec<SpillChunk> {
     const MAX_CHUNK_LINES: usize = 25;
     const MAX_CHUNK_CHARS: usize = 1200;
@@ -723,12 +783,12 @@ fn chunk_spill_text(content: &str) -> Vec<SpillChunk> {
     let mut current = String::new();
     let mut start_line = 1usize;
     let mut line_count = 0usize;
+    let mut heading_stack: Vec<(usize, String)> = Vec::new();
+    let mut chunk_heading: Option<String> = None;
+    let mut in_fence: Option<(char, usize)> = None;
 
     for (idx, line) in content.lines().enumerate() {
         let line_no = idx + 1;
-        if line_count == 0 {
-            start_line = line_no;
-        }
         let is_blank = line.trim().is_empty();
         let would_exceed = line_count >= MAX_CHUNK_LINES
             || (current.len() + line.len() + 1 > MAX_CHUNK_CHARS && !current.is_empty());
@@ -738,15 +798,42 @@ fn chunk_spill_text(content: &str) -> Vec<SpillChunk> {
                 chunks.push(SpillChunk {
                     start_line,
                     end_line: line_no.saturating_sub(1).max(start_line),
-                    text: current.trim_end().to_string(),
+                    text: format_spill_chunk_text(chunk_heading.as_deref(), &current),
                 });
             }
             current.clear();
             line_count = 0;
+            chunk_heading = None;
             if is_blank {
                 continue;
             }
+        }
+
+        if line_count == 0 && !is_blank {
             start_line = line_no;
+            chunk_heading = (!heading_stack.is_empty()).then(|| {
+                heading_stack
+                    .iter()
+                    .map(|(_, t)| t.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" > ")
+            });
+        }
+
+        if let Some((fch, flen)) = in_fence {
+            let trimmed = line.trim();
+            if trimmed.len() >= flen && trimmed.bytes().all(|b| b == fch as u8) {
+                in_fence = None;
+            }
+        } else if let Some(fence) = parse_spill_fence_open(line) {
+            in_fence = Some(fence);
+        } else if let Some((level, title)) = parse_spill_heading(line) {
+            heading_stack.retain(|(lvl, _)| *lvl < level);
+            heading_stack.push((level, title.to_string()));
+        }
+
+        if line_count == 0 && is_blank {
+            continue;
         }
 
         if !current.is_empty() {
@@ -761,7 +848,7 @@ fn chunk_spill_text(content: &str) -> Vec<SpillChunk> {
         chunks.push(SpillChunk {
             start_line,
             end_line: total_lines,
-            text: current.trim_end().to_string(),
+            text: format_spill_chunk_text(chunk_heading.as_deref(), &current),
         });
     }
     chunks
@@ -1514,6 +1601,97 @@ mod tests {
             result_text(&res_s2).contains("updated_marker_omega_999"),
             "cache must invalidate when file mtime/len changes: {}",
             result_text(&res_s2)
+        );
+    }
+
+    #[tokio::test]
+    async fn session_search_indexes_role_title_and_spill_heading_context() {
+        let dir = crate::TempTestDir::new("ss_ctx_headers");
+        let custom_dir = dir.path().join("sessions");
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&custom_dir).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let header = SessionHeader {
+            kind: "session".to_string(),
+            version: 3,
+            id: "ctx-sess-1".to_string(),
+            timestamp: "2026-12-15T10:00:00Z".to_string(),
+            cwd: ws.to_string_lossy().to_string(),
+            parent_session: None,
+        };
+        let msg_entry = SessionEntry {
+            id: "m1".to_string(),
+            parent_id: None,
+            timestamp: "2026-12-15T10:01:00Z".to_string(),
+            kind: SessionEntryKind::Message {
+                message: Message::Assistant(mehh_ai::AssistantMessage {
+                    content: vec![mehh_ai::AssistantContentBlock::Text(mehh_ai::TextContent {
+                        text: "Use PKCE verifier rotation during refresh.".to_string(),
+                        text_signature: None,
+                    })],
+                    api: "faux".to_string(),
+                    provider: "faux".to_string(),
+                    model: "faux".to_string(),
+                    response_id: None,
+                    usage: mehh_ai::Usage::default(),
+                    stop_reason: mehh_ai::StopReason::Stop,
+                    error_message: None,
+                    timestamp: 1001,
+                }),
+            },
+        };
+        // Late SessionInfo sets the session title after the assistant message.
+        let info_entry = SessionEntry {
+            id: "i1".to_string(),
+            parent_id: Some("m1".to_string()),
+            timestamp: "2026-12-15T10:02:00Z".to_string(),
+            kind: SessionEntryKind::SessionInfo {
+                name: Some("OAuth Architecture Audit".to_string()),
+            },
+        };
+        let p = custom_dir.join("ctx.jsonl");
+        std::fs::write(
+            &p,
+            format!(
+                "{}\n{}\n{}\n",
+                serde_json::to_string(&header).unwrap(),
+                serde_json::to_string(&msg_entry).unwrap(),
+                serde_json::to_string(&info_entry).unwrap(),
+            ),
+        )
+        .unwrap();
+
+        let slot = Arc::new(RwLock::new(Some(custom_dir)));
+        let tool = SessionSearchTool::with_session_dir_slot(ws, slot);
+        let mut args = Map::new();
+        args.insert("mode".into(), json!("search"));
+        // Query terms match session title + role ("Architecture assistant") plus body ("PKCE")
+        args.insert("query".into(), json!("Architecture assistant PKCE"));
+        let res = tool
+            .execute("ctx1", args, CancellationToken::new(), None)
+            .await
+            .expect("contextual session search");
+        let details = res.details.as_ref().unwrap();
+        let matches = details["matches"].as_array().unwrap();
+        assert_eq!(matches[0]["entry_id"], json!("m1"), "{details:?}");
+        assert_eq!(
+            matches[0]["snippet"],
+            json!("Use PKCE verifier rotation during refresh."),
+            "snippet must stay clean rec.text without index header"
+        );
+
+        // Spill chunking propagates nearest markdown heading stack to continuation chunks.
+        let mut md = String::from("# Security\n\n## Auth\n\n### OAuth Tokens\n\n");
+        for i in 1..=35 {
+            md.push_str(&format!("detail line {i} explaining rotation\n"));
+        }
+        let chunks = chunk_spill_text(&md);
+        assert!(chunks.len() >= 2, "expected multiple spill chunks: {chunks:?}");
+        assert!(
+            chunks[1].text.contains("Security > Auth > OAuth Tokens"),
+            "continuation chunk must inherit heading context, got:\n{}",
+            chunks[1].text
         );
     }
 }
