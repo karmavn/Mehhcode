@@ -6766,3 +6766,149 @@ async fn memory_skill_sets_skills_dirty_reloads_on_finish_prompt_and_respects_sk
     no_skills.finish_prompt_async(&[]).await.unwrap();
     assert!(no_skills.skills.is_empty());
 }
+
+#[tokio::test]
+async fn auxiliary_target_tracks_set_explicit_clear_and_refresh_api_key() {
+    let _env_lock = crate::ENV_MUTEX.lock().await;
+    let dir = crate::TempTestDir::new("aux_lifecycle");
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let _home = crate::HomeGuard::enter(&home, &_env_lock);
+
+    let models_file = dir.path().join("models.json");
+    let auth_file = dir.path().join("auth.json");
+    std::fs::write(
+        &models_file,
+        serde_json::json!({
+            "providers": {
+                "anthropic": {
+                    "api": "anthropic-messages",
+                    "models": [
+                        { "id": "aux-ant", "name": "Aux Ant", "contextWindow": 64000, "maxTokens": 4096 }
+                    ]
+                },
+                "openai": {
+                    "api": "openai-responses",
+                    "models": [
+                        { "id": "aux-oai", "name": "Aux Oai", "contextWindow": 64000, "maxTokens": 4096 }
+                    ]
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        &auth_file,
+        serde_json::json!({
+            "anthropic": { "type": "api_key", "key": "sk-ant-disk-1" },
+            "openai": { "type": "api_key", "key": "sk-oai-disk-1" }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let mut lead = faux_model();
+    lead.provider = "anthropic".to_string();
+    lead.api = "anthropic-messages".to_string();
+    let mut settings = Settings::default();
+    settings.auxiliary_model = Some("anthropic/aux-ant".to_string());
+
+    let mut session = AgentSession::new_with_trust(
+        dir.path().to_path_buf(),
+        lead,
+        Arc::new(FauxProvider::new()),
+        SessionManager::in_memory(dir.path()),
+        settings,
+        true,
+    );
+    // 1. set_config_paths resolves auxiliary_target using custom models.json/auth.json
+    session.set_config_paths(Some(auth_file.clone()), Some(models_file.clone()));
+    assert_eq!(
+        session.auxiliary_target().and_then(|a| a.api_key.as_deref()),
+        Some("sk-ant-disk-1")
+    );
+
+    // 2. set_explicit_api_key overrides stale disk key on same-provider auxiliary_target
+    session.set_explicit_api_key(Some("sk-ant-explicit".to_string()));
+    assert_eq!(
+        session.auxiliary_target().and_then(|a| a.api_key.as_deref()),
+        Some("sk-ant-explicit")
+    );
+    let (chosen, _, chosen_key) = session.summarization_target(1000);
+    assert_eq!(chosen.id, "aux-ant");
+    assert_eq!(chosen_key.as_deref(), Some("sk-ant-explicit"));
+
+    // 3. set_model switching away from explicit Lead provider clears stale aux key on old provider
+    let mut next_lead = faux_model();
+    next_lead.provider = "openai".to_string();
+    next_lead.api = "openai-responses".to_string();
+    session.set_model(next_lead.clone(), Arc::new(FauxProvider::new()));
+    assert_eq!(
+        session.auxiliary_target().and_then(|a| a.api_key.as_deref()),
+        None,
+        "switching provider away from explicit CLI key must clear inherited aux key on old provider"
+    );
+
+    // 4. ensure_api_key refreshes both cross-provider and same-provider auxiliary_target
+    std::fs::write(
+        &auth_file,
+        serde_json::json!({
+            "anthropic": { "type": "api_key", "key": "sk-ant-refreshed" },
+            "openai": { "type": "api_key", "key": "sk-oai-refreshed" }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    session.ensure_api_key(Some(&auth_file)).await.unwrap();
+    assert_eq!(
+        session.auxiliary_target().and_then(|a| a.api_key.as_deref()),
+        Some("sk-ant-refreshed")
+    );
+
+    // 5. clear_provider_api_keys clears auxiliary_target key
+    assert!(session.clear_provider_api_keys("anthropic"));
+    assert_eq!(
+        session.auxiliary_target().and_then(|a| a.api_key.as_deref()),
+        None
+    );
+
+    // 6. Same-provider set_api_key + ensure_api_key sync
+    let mut lead_ant = faux_model();
+    lead_ant.provider = "anthropic".to_string();
+    lead_ant.api = "anthropic-messages".to_string();
+    session.set_model(lead_ant, Arc::new(FauxProvider::new()));
+    session.set_api_key(Some("sk-ant-manual".to_string()));
+    assert_eq!(
+        session.auxiliary_target().and_then(|a| a.api_key.as_deref()),
+        Some("sk-ant-manual")
+    );
+    session.ensure_api_key(Some(&auth_file)).await.unwrap();
+    assert_eq!(
+        session.auxiliary_target().and_then(|a| a.api_key.as_deref()),
+        Some("sk-ant-refreshed")
+    );
+}
+
+#[test]
+fn auxiliary_and_worker_model_resolve_known_family_prefixes() {
+    let reg = crate::models_config::ModelRegistry::default();
+    let worker = AgentSession::resolve_worker_model_from_registry("gpt-99-mini", &reg)
+        .expect("known gpt-* family should resolve for worker_model");
+    assert_eq!(worker.0.provider, "openai");
+    assert_eq!(worker.0.id, "gpt-99-mini");
+
+    let aux = AgentSession::resolve_auxiliary_from_registry(
+        "claude-sonnet-99",
+        &reg,
+        "openai",
+        &None,
+        false,
+        None,
+    )
+    .unwrap()
+    .expect("known claude-* family should resolve for auxiliary_model");
+    assert_eq!(aux.model.provider, "anthropic");
+    assert_eq!(aux.model.id, "claude-sonnet-99");
+}
+

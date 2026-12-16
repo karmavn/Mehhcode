@@ -667,6 +667,7 @@ pub(crate) struct ReadyForTurnPayload {
     pub(crate) provider_name: String,
     pub(crate) new_api_key: crate::agent_session::ApiKeyRefreshOutcome,
     pub(crate) new_worker_api_key: Option<(String, Option<String>)>,
+    pub(crate) new_auxiliary_api_key: Option<(String, Option<String>)>,
     pub(crate) compaction: Option<(String, String, u64)>,
     pub(crate) worker_warning: Option<String>,
     pub(crate) warning: Option<String>,
@@ -681,6 +682,7 @@ pub(crate) struct OverflowCompactedPayload {
     pub(crate) cancelled: bool,
     pub(crate) prefix_persisted: bool,
     pub(crate) refreshed_api_key: Option<(String, Option<String>)>,
+    pub(crate) revoked_providers: Vec<String>,
 }
 
 pub(crate) struct ManualCompactedPayload {
@@ -689,6 +691,7 @@ pub(crate) struct ManualCompactedPayload {
     pub(crate) result: Result<String, String>,
     pub(crate) cancelled: bool,
     pub(crate) refreshed_api_key: Option<(String, Option<String>)>,
+    pub(crate) revoked_providers: Vec<String>,
 }
 
 pub(crate) struct TreeNavigatedPayload {
@@ -698,6 +701,7 @@ pub(crate) struct TreeNavigatedPayload {
     pub(crate) result: Result<String, String>,
     pub(crate) cancelled: bool,
     pub(crate) refreshed_api_key: Option<(String, Option<String>)>,
+    pub(crate) revoked_providers: Vec<String>,
 }
 
 pub(crate) struct ModelsDiscoveredPayload {
@@ -970,11 +974,13 @@ pub(in crate::interactive) fn apply_refreshed_session_key(
                 if session.api_key != key {
                     session.set_api_key(key);
                 } else {
-                    session.set_worker_api_key_for_provider(&provider_name, key);
+                    session.set_worker_api_key_for_provider(&provider_name, key.clone());
+                    session.set_auxiliary_api_key_for_provider(&provider_name, key);
                 }
             }
         } else {
-            session.set_worker_api_key_for_provider(&provider_name, key);
+            session.set_worker_api_key_for_provider(&provider_name, key.clone());
+            session.set_auxiliary_api_key_for_provider(&provider_name, key);
         }
     }
 }
@@ -1002,6 +1008,7 @@ pub(in crate::interactive) async fn handle_agent_signal_async(
                 provider_name,
                 new_api_key,
                 new_worker_api_key,
+                new_auxiliary_api_key,
                 compaction,
                 worker_warning,
                 warning,
@@ -1023,16 +1030,12 @@ pub(in crate::interactive) async fn handle_agent_signal_async(
                 Arc::from(blocks.as_slice()),
             ));
             if let crate::agent_session::ApiKeyRefreshOutcome::Resolved(next_key) = new_api_key {
-                if session.model.provider.eq_ignore_ascii_case(&provider_name)
-                    && !session.has_explicit_api_key()
-                    && session.api_key != next_key
-                {
-                    session.set_api_key(next_key);
+                if session.model.provider.eq_ignore_ascii_case(&provider_name) {
+                    apply_refreshed_session_key(session, Some((provider_name, next_key)));
                 }
             }
-            if let Some((worker_provider, worker_key)) = new_worker_api_key {
-                session.set_worker_api_key_for_provider(&worker_provider, worker_key);
-            }
+            apply_refreshed_session_key(session, new_worker_api_key);
+            apply_refreshed_session_key(session, new_auxiliary_api_key);
             if let Some((summary, first_kept_id, tokens_before)) = compaction {
                 match session
                     .apply_prepared_compaction_async(summary, first_kept_id, tokens_before)
@@ -1179,7 +1182,11 @@ pub(in crate::interactive) async fn handle_agent_signal_async(
                 cancelled,
                 prefix_persisted,
                 refreshed_api_key,
+                revoked_providers,
             } = *payload;
+            for prov in revoked_providers {
+                apply_refreshed_session_key(session, Some((prov, None)));
+            }
             apply_refreshed_session_key(session, refreshed_api_key);
             *mehh_ai::lock_recover(&session.active_cancel_slot()) = None;
             if !cancelled {
@@ -1295,9 +1302,13 @@ pub(in crate::interactive) async fn handle_agent_signal_async(
                 result,
                 cancelled,
                 refreshed_api_key,
+                revoked_providers,
             } = *payload;
             if op_generation != state.active_fg_op_gen {
                 return SignalOutcome::Continuing;
+            }
+            for prov in revoked_providers {
+                apply_refreshed_session_key(session, Some((prov, None)));
             }
             apply_refreshed_session_key(session, refreshed_api_key);
             *mehh_ai::lock_recover(&session.active_cancel_slot()) = None;
@@ -1351,9 +1362,13 @@ pub(in crate::interactive) async fn handle_agent_signal_async(
                 result,
                 cancelled,
                 refreshed_api_key,
+                revoked_providers,
             } = *payload;
             if op_generation != state.active_fg_op_gen {
                 return SignalOutcome::Continuing;
+            }
+            for prov in revoked_providers {
+                apply_refreshed_session_key(session, Some((prov, None)));
             }
             apply_refreshed_session_key(session, refreshed_api_key);
             *mehh_ai::lock_recover(&session.active_cancel_slot()) = None;

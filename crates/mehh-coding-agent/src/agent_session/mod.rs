@@ -767,7 +767,7 @@ impl AgentSession {
         worker_spec: &str,
         reg: &crate::models_config::ModelRegistry,
     ) -> Option<(Model, Option<String>)> {
-        let m = reg.resolve(worker_spec, None)?;
+        let m = reg.resolve_or_infer_known_family(worker_spec, None)?;
         let key = if m.provider == "faux" || m.api == "faux" {
             None
         } else {
@@ -1690,7 +1690,7 @@ impl AgentSession {
         has_explicit_api_key: bool,
         auth_file: Option<&std::path::Path>,
     ) -> Result<Option<AuxiliaryTarget>> {
-        let Some(m) = reg.resolve(spec, None) else {
+        let Some(m) = reg.resolve_or_infer_known_family(spec, None) else {
             return Ok(None);
         };
         let p = Self::default_provider_for_model(&m);
@@ -2071,7 +2071,7 @@ impl AgentSession {
                 self.settings.worker_model.as_deref(),
                 worker_registry.as_ref(),
             ) {
-                if let Some(m) = reg.resolve(wm, None) {
+                if let Some(m) = reg.resolve_or_infer_known_family(wm, None) {
                     let p = Self::default_provider_for_model(&m);
                     let key = Self::resolve_target_api_key_from_registry(
                         &m,
@@ -2214,30 +2214,65 @@ impl AgentSession {
                 .worker_model()
                 .is_some_and(|w| w.provider.eq_ignore_ascii_case(&self.model.provider))
             {
-                mgr.set_worker_api_key(api_key);
+                mgr.set_worker_api_key(api_key.clone());
             }
+        }
+        if let Some(aux) = self
+            .auxiliary_target
+            .as_mut()
+            .filter(|a| a.model.provider.eq_ignore_ascii_case(&self.model.provider))
+        {
+            aux.api_key = api_key;
         }
         self.clear_subagent_api_key_cache();
     }
 
-    /// Updates `worker_api_key` when the configured worker model belongs to `provider`.
+    /// Updates `worker_api_key` and matching `auxiliary_target` when belonging to `provider`.
     pub fn set_worker_api_key_for_provider(
         &mut self,
         provider: &str,
         api_key: Option<String>,
     ) -> bool {
-        let updated = {
+        let mut updated = {
             let mut mgr = mehh_ai::lock_recover(&self.lead_worker);
             if mgr
                 .worker_model()
                 .is_some_and(|w| w.provider.eq_ignore_ascii_case(provider))
                 && mgr.worker_api_key != api_key
             {
-                mgr.set_worker_api_key(api_key);
+                mgr.set_worker_api_key(api_key.clone());
                 true
             } else {
                 false
             }
+        };
+        if let Some(aux) = self.auxiliary_target.as_mut() {
+            if aux.model.provider.eq_ignore_ascii_case(provider) && aux.api_key != api_key {
+                aux.api_key = api_key;
+                updated = true;
+            }
+        }
+        if updated {
+            self.clear_subagent_api_key_cache();
+        }
+        updated
+    }
+
+    /// Updates `auxiliary_target.api_key` when the configured auxiliary model belongs to `provider`.
+    pub(crate) fn set_auxiliary_api_key_for_provider(
+        &mut self,
+        provider: &str,
+        api_key: Option<String>,
+    ) -> bool {
+        let updated = if let Some(aux) = self.auxiliary_target.as_mut() {
+            if aux.model.provider.eq_ignore_ascii_case(provider) && aux.api_key != api_key {
+                aux.api_key = api_key;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
         };
         if updated {
             self.clear_subagent_api_key_cache();
@@ -2245,7 +2280,7 @@ impl AgentSession {
         updated
     }
 
-    /// Clears in-memory credentials for `provider` from both lead and worker state if matched.
+    /// Clears in-memory credentials for `provider` from lead, worker, and auxiliary state if matched.
     pub fn clear_provider_api_keys(&mut self, provider: &str) -> bool {
         let mut cleared = false;
         if self.model.provider.eq_ignore_ascii_case(provider) {
@@ -2264,6 +2299,16 @@ impl AgentSession {
                 && mgr.worker_api_key.is_some()
             {
                 mgr.set_worker_api_key(None);
+                cleared = true;
+            }
+        }
+        if let Some(aux) = self
+            .auxiliary_target
+            .as_mut()
+            .filter(|a| a.model.provider.eq_ignore_ascii_case(provider))
+        {
+            if aux.api_key.is_some() {
+                aux.api_key = None;
                 cleared = true;
             }
         }
@@ -2288,8 +2333,15 @@ impl AgentSession {
                 .worker_model()
                 .is_some_and(|w| w.provider.eq_ignore_ascii_case(&self.model.provider))
             {
-                mgr.set_worker_api_key(api_key);
+                mgr.set_worker_api_key(api_key.clone());
             }
+        }
+        if let Some(aux) = self
+            .auxiliary_target
+            .as_mut()
+            .filter(|a| a.model.provider.eq_ignore_ascii_case(&self.model.provider))
+        {
+            aux.api_key = api_key;
         }
         self.clear_subagent_api_key_cache();
     }
@@ -2318,9 +2370,30 @@ impl AgentSession {
     /// Clears `api_key` whenever switching to a different provider so keys never leak across providers.
     pub fn set_model(&mut self, model: Model, provider: Arc<dyn LlmProvider>) {
         if !self.model.provider.eq_ignore_ascii_case(&model.provider) {
+            let was_explicit = self.has_explicit_api_key;
+            let old_provider = self.model.provider.clone();
             self.api_key = None;
             self.has_explicit_api_key = false;
-            mehh_ai::lock_recover(&self.lead_worker).set_lead_api_key(None);
+            {
+                let mut mgr = mehh_ai::lock_recover(&self.lead_worker);
+                mgr.set_lead_api_key(None);
+                if was_explicit
+                    && mgr
+                        .worker_model()
+                        .is_some_and(|w| w.provider.eq_ignore_ascii_case(&old_provider))
+                {
+                    mgr.set_worker_api_key(None);
+                }
+            }
+            if was_explicit {
+                if let Some(aux) = self
+                    .auxiliary_target
+                    .as_mut()
+                    .filter(|a| a.model.provider.eq_ignore_ascii_case(&old_provider))
+                {
+                    aux.api_key = None;
+                }
+            }
         }
         self.model = model;
         self.provider = provider;
@@ -2539,6 +2612,40 @@ impl AgentSession {
                 let mut mgr = mehh_ai::lock_recover(&self.lead_worker);
                 if mgr.worker_api_key != next_w_key {
                     mgr.set_worker_api_key(next_w_key);
+                    changed = true;
+                }
+            }
+        }
+
+        let aux_info = self.auxiliary_target.as_ref().map(|aux| {
+            (
+                aux.model.provider.clone(),
+                aux.model.api.clone(),
+                aux.api_key.clone(),
+            )
+        });
+        if let Some((aux_provider, aux_api, aux_current_key)) = aux_info {
+            if aux_provider.eq_ignore_ascii_case(&self.model.provider) {
+                if aux_current_key != self.api_key {
+                    if let Some(aux) = self.auxiliary_target.as_mut() {
+                        aux.api_key = self.api_key.clone();
+                    }
+                    changed = true;
+                }
+            } else if let ApiKeyRefreshOutcome::Resolved(next_aux_key) =
+                Self::refresh_resolved_api_key_outcome(
+                    &aux_provider,
+                    &aux_api,
+                    false,
+                    effective_auth,
+                    effective_models,
+                )
+                .await?
+            {
+                if aux_current_key != next_aux_key {
+                    if let Some(aux) = self.auxiliary_target.as_mut() {
+                        aux.api_key = next_aux_key;
+                    }
                     changed = true;
                 }
             }

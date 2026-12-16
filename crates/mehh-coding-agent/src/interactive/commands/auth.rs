@@ -78,31 +78,36 @@ pub async fn refresh_session_api_key(
     let matches_worker = mehh_ai::lock_recover(&session.lead_worker)
         .worker_model()
         .is_some_and(|w| provider.eq_ignore_ascii_case(&w.provider));
-    if !matches_lead && !matches_worker {
+    let matches_aux = session
+        .auxiliary_target()
+        .is_some_and(|a| provider.eq_ignore_ascii_case(&a.model.provider));
+    if !matches_lead && !matches_worker && !matches_aux {
         return Ok(());
     }
 
-    // The credential that was just stored wins over the environment variable.
-    let entries = crate::auth::load_auth_entries(auth_file)?;
-    let key = entries
-        .get(provider)
-        .or_else(|| {
-            entries
-                .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case(provider))
-                .map(|(_, v)| v)
-        })
-        .and_then(|cred| match cred {
-            StoredCredential::ApiKey { key, .. } => key.clone(),
-            StoredCredential::OAuth { access, .. } => Some(access.clone()),
-        });
+    // The credential that was just stored wins over ambient environment variables.
+    use mehh_ai::oauth::CredentialStore;
+    let resolved_path = match auth_file {
+        Some(p) => p.to_path_buf(),
+        None => crate::auth::default_auth_path()?,
+    };
+    let cred = crate::auth::FileCredentialStore::for_path(resolved_path)
+        .read(provider)
+        .await?;
+    let key = cred.as_ref().and_then(|c| {
+        crate::auth::extract_credential_api_key(c, provider, mehh_ai::now_ms())
+    });
 
     if let Some(key) = key {
         if matches_lead {
             session.set_api_key(Some(key.clone()));
-        }
-        if matches_worker && !matches_lead {
-            session.set_worker_api_key_for_provider(provider, Some(key));
+        } else {
+            if matches_worker {
+                session.set_worker_api_key_for_provider(provider, Some(key.clone()));
+            }
+            if matches_aux {
+                session.set_auxiliary_api_key_for_provider(provider, Some(key));
+            }
         }
     }
     Ok(())
@@ -692,3 +697,114 @@ pub(in crate::interactive) async fn apply_interactive_model_switch(
 
     apply_interactive_resolved_model(m, &reg, session, state).await;
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct ScopedEnvVar {
+        key: &'static str,
+        prev: Option<std::ffi::OsString>,
+    }
+
+    impl ScopedEnvVar {
+        fn set(key: &'static str, val: &str, _lock: &tokio::sync::MutexGuard<'_, ()>) -> Self {
+            let prev = std::env::var_os(key);
+            // SAFETY: Caller holds `crate::ENV_MUTEX`.
+            unsafe {
+                std::env::set_var(key, val);
+            }
+            Self { key, prev }
+        }
+    }
+
+    impl Drop for ScopedEnvVar {
+        fn drop(&mut self) {
+            // SAFETY: Guard stays within `crate::ENV_MUTEX` scope.
+            unsafe {
+                match self.prev.take() {
+                    Some(v) => std::env::set_var(self.key, v),
+                    None => std::env::remove_var(self.key),
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn refresh_session_api_key_checks_oauth_expiry_and_env_fallback() {
+        let _env_lock = crate::ENV_MUTEX.lock().await;
+        let dir = crate::TempTestDir::new("refresh_auth_checks");
+        let auth_file = dir.path().join("auth.json");
+
+        let mut model = mehh_ai::faux_model();
+        model.provider = "openai".to_string();
+        model.api = "openai-responses".to_string();
+        let mut session = AgentSession::new_with_trust(
+            dir.path().to_path_buf(),
+            model,
+            Arc::new(mehh_ai::FauxProvider::new()),
+            crate::SessionManager::in_memory(dir.path()),
+            crate::Settings::default(),
+            true,
+        );
+
+        // 1. Expired OAuth token must NOT populate stale access token
+        crate::auth::save_credential_async(
+            "openai",
+            &StoredCredential::OAuth {
+                access: "stale-expired-access".to_string(),
+                refresh: "rt".to_string(),
+                expires: 1,
+                client_id: None,
+                scopes: None,
+                available_model_ids: None,
+            },
+            Some(&auth_file),
+        )
+        .await
+        .unwrap();
+        refresh_session_api_key(&mut session, "openai", Some(&auth_file))
+            .await
+            .unwrap();
+        assert_eq!(
+            session.api_key, None,
+            "expired OAuth token must yield None rather than stale access"
+        );
+
+        // 2. StoredCredential::ApiKey { env: Some(...) } resolves via env map fallback
+        let mut env_map = std::collections::HashMap::new();
+        env_map.insert("OPENAI_API_KEY".to_string(), "sk-from-cred-env".to_string());
+        crate::auth::save_credential_async(
+            "openai",
+            &StoredCredential::ApiKey {
+                key: None,
+                env: Some(env_map),
+            },
+            Some(&auth_file),
+        )
+        .await
+        .unwrap();
+        refresh_session_api_key(&mut session, "openai", Some(&auth_file))
+            .await
+            .unwrap();
+        assert_eq!(session.api_key.as_deref(), Some("sk-from-cred-env"));
+
+        // 3. auth.json key still overrides ambient env var
+        let _ambient = ScopedEnvVar::set("OPENAI_API_KEY", "sk-ambient-env", &_env_lock);
+        crate::auth::save_credential_async(
+            "openai",
+            &StoredCredential::ApiKey {
+                key: Some("sk-auth-json-wins".to_string()),
+                env: None,
+            },
+            Some(&auth_file),
+        )
+        .await
+        .unwrap();
+        refresh_session_api_key(&mut session, "openai", Some(&auth_file))
+            .await
+            .unwrap();
+        assert_eq!(session.api_key.as_deref(), Some("sk-auth-json-wins"));
+    }
+}
+

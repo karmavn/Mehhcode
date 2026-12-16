@@ -181,9 +181,13 @@ impl AgentSession {
         let is_same_provider = candidate_model
             .provider
             .eq_ignore_ascii_case(&self.model.provider);
-        let key = candidate_key
-            .cloned()
-            .or_else(|| is_same_provider.then(|| self.api_key.clone()).flatten());
+        let key = if self.has_explicit_api_key && is_same_provider {
+            self.api_key.clone()
+        } else {
+            candidate_key
+                .cloned()
+                .or_else(|| is_same_provider.then(|| self.api_key.clone()).flatten())
+        };
         if (key.is_some() || provider_allows_missing_api_key(candidate_model))
             && usize::try_from(candidate_model.context_window).unwrap_or(usize::MAX)
                 >= estimated_input_tokens.saturating_add(8192)

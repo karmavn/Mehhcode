@@ -82,6 +82,7 @@ async fn overflow_retry_resends_expanded_file_blocks() {
             cancelled: false,
             prefix_persisted: false,
             refreshed_api_key: None,
+            revoked_providers: Vec::new(),
         })),
         &mut session,
         &mut state,
@@ -2911,6 +2912,7 @@ async fn mid_turn_overflow_failure_persists_only_trailing_error_without_duplicat
             cancelled: false,
             prefix_persisted: true,
             refreshed_api_key: None,
+            revoked_providers: Vec::new(),
         })),
         &mut session,
         &mut state,
@@ -6519,6 +6521,7 @@ async fn i27_ready_for_turn_ignores_stale_provider_api_key() {
                 "stale-openai-key".to_string(),
             )),
             new_worker_api_key: None,
+            new_auxiliary_api_key: None,
             compaction: None,
             worker_warning: None,
             warning: None,
@@ -8447,6 +8450,7 @@ async fn wave4b_2_async_signals_and_key_clearing() {
             provider_name: "openai".to_string(),
             new_api_key: ApiKeyRefreshOutcome::Resolved(None),
             new_worker_api_key: Some(("anthropic".to_string(), None)),
+            new_auxiliary_api_key: None,
             compaction: None,
             worker_warning: None,
             warning: None,
@@ -10567,6 +10571,7 @@ async fn phase3_and_4_autocomplete_settings_and_event_regressions() {
             result: Err("stale error".to_string()),
             cancelled: false,
             refreshed_api_key: None,
+            revoked_providers: Vec::new(),
         })),
         &mut session,
         &mut state,
@@ -10972,6 +10977,7 @@ async fn compaction_bounds_state_items_and_preserves_recent_items() {
                 result: Ok("summary text".to_string()),
                 cancelled: false,
                 refreshed_api_key: None,
+                revoked_providers: Vec::new(),
             },
         )),
         &mut session,
@@ -12410,6 +12416,7 @@ async fn w0_3_ready_for_turn_compaction_bounds_transcript_items() {
             provider_name: "faux".to_string(),
             new_api_key: crate::agent_session::ApiKeyRefreshOutcome::Skip,
             new_worker_api_key: None,
+            new_auxiliary_api_key: None,
             compaction: Some(("compacted".to_string(), kept_id, 500)),
             worker_warning: None,
             warning: None,
@@ -12934,3 +12941,187 @@ async fn audit_sessions_switcher_autocomplete_discovered_and_settings_validation
         .is_err()
     );
 }
+
+#[tokio::test]
+async fn cross_provider_auxiliary_revocation_clears_key_via_turn_prep_and_manual_compaction() {
+    use mehh_ai::{now_ms, UserMessage};
+
+    let _env_lock = crate::ENV_MUTEX.lock().await;
+    let _env_clear = ProviderEnvClearGuard::clear_all();
+    let dir = crate::TempTestDir::new("interactive_aux_revoke");
+    std::fs::create_dir_all(dir.path().join(".git")).unwrap();
+    let _home = crate::HomeGuard::enter(dir.path(), &_env_lock);
+
+    let auth_path = dir.path().join("auth.json");
+    let models_path = dir.path().join("models.json");
+    std::fs::write(
+        &models_path,
+        serde_json::json!({
+            "providers": {
+                "openai": {
+                    "api": "openai-responses",
+                    "models": [
+                        { "id": "aux-oai", "name": "Aux Oai", "contextWindow": 500000, "maxTokens": 4096 }
+                    ]
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        &auth_path,
+        serde_json::json!({
+            "anthropic": { "type": "api_key", "key": "sk-ant-1" },
+            "openai": { "type": "api_key", "key": "sk-oai-stale" }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let lead_provider = Arc::new(mehh_ai::FauxProvider::with_responses(vec![
+        mehh_ai::faux_assistant_message("turn ok"),
+        mehh_ai::faux_assistant_message("## Goal\nLead manual summary"),
+    ]));
+    let mut lead_model = mehh_ai::faux_model();
+    lead_model.id = "claude-lead".to_string();
+    lead_model.provider = "anthropic".to_string();
+    lead_model.api = "anthropic-messages".to_string();
+    lead_model.base_url = "https://api.anthropic.com".to_string();
+    lead_model.context_window = 200_000;
+
+    let mut settings = Settings::default();
+    settings.auxiliary_model = Some("openai/aux-oai".to_string());
+
+    let mut session = AgentSession::new_with_trust(
+        dir.path().to_path_buf(),
+        lead_model,
+        lead_provider,
+        SessionManager::in_memory(dir.path()),
+        settings,
+        true,
+    );
+    session.set_config_paths(Some(auth_path.clone()), Some(models_path.clone()));
+    assert_eq!(
+        session.auxiliary_target().and_then(|a| a.api_key.as_deref()),
+        Some("sk-oai-stale")
+    );
+
+    // Revoke cross-provider openai key while keeping/refreshing anthropic Lead key.
+    std::fs::write(
+        &auth_path,
+        serde_json::json!({
+            "anthropic": { "type": "api_key", "key": "sk-ant-refreshed-1" }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let mut state = make_test_state();
+    state.auth_file = Some(auth_path.clone());
+    state.models_file = Some(models_path.clone());
+    state.discovered_models_file = Some(dir.path().join("discovered-models.json"));
+    state.active_fg_op_gen = 1;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+
+    // 1. start_turn_preparation propagates new_auxiliary_api_key = Some(("openai", None))
+    //    even when proactive_prep is None, and ReadyForTurn clears auxiliary_target.api_key.
+    let h1 = super::events::start_turn_preparation(
+        &session,
+        1,
+        "hi".to_string(),
+        "hi".to_string(),
+        true,
+        dir.path().to_path_buf(),
+        None,
+        Some(&auth_path),
+        &tx,
+    );
+    let ready = rx.recv().await.expect("ReadyForTurn signal");
+    match &ready {
+        AgentSignal::ReadyForTurn(p) => {
+            assert_eq!(
+                p.new_auxiliary_api_key,
+                Some(("openai".to_string(), None)),
+                "turn prep must emit cross-provider auxiliary revocation"
+            );
+            assert!(p.compaction.is_none());
+        }
+        other => panic!("expected ReadyForTurn, got {:?}", std::mem::discriminant(other)),
+    }
+    drop(h1);
+    let _ = handle_agent_signal_async(ready, &mut session, &mut state, &tx).await;
+    assert_eq!(
+        session.auxiliary_target().and_then(|a| a.api_key.as_deref()),
+        None,
+        "ReadyForTurn must clear revoked cross-provider auxiliary key"
+    );
+    assert_eq!(session.api_key.as_deref(), Some("sk-ant-refreshed-1"));
+
+    while let Some(sig) = rx.recv().await {
+        if matches!(sig, AgentSignal::Finished(_) | AgentSignal::Failed(_)) {
+            break;
+        }
+    }
+
+    // 2. start_manual_compaction retains revoked_providers even when Lead also resolves a new key.
+    assert!(session.set_auxiliary_api_key_for_provider("openai", Some("sk-oai-stale-2".to_string())));
+    std::fs::write(
+        &auth_path,
+        serde_json::json!({
+            "anthropic": { "type": "api_key", "key": "sk-ant-refreshed-2" }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    session
+        .session
+        .append_message(Message::User(UserMessage {
+            content: UserContent::Text("x".repeat(800_000)),
+            timestamp: now_ms(),
+        }))
+        .unwrap();
+    session
+        .session
+        .append_message(Message::User(UserMessage {
+            content: UserContent::Text("recent message".to_string()),
+            timestamp: now_ms(),
+        }))
+        .unwrap();
+    let prep = session.prepare_overflow_compaction().expect("prep");
+
+    state.active_fg_op_gen = 2;
+    state.is_busy = true;
+    let h2 = super::events::start_manual_compaction(
+        &session,
+        2,
+        prep,
+        None,
+        Some(&auth_path),
+        &tx,
+    );
+    let manual = rx.recv().await.expect("ManualCompacted signal");
+    match &manual {
+        AgentSignal::ManualCompacted(p) => {
+            assert!(p.result.is_ok(), "expected Ok, got {:?}", p.result);
+            assert_eq!(p.revoked_providers, vec!["openai".to_string()]);
+            assert_eq!(
+                p.refreshed_api_key,
+                Some(("anthropic".to_string(), Some("sk-ant-refreshed-2".to_string())))
+            );
+        }
+        other => panic!(
+            "expected ManualCompacted, got {:?}",
+            std::mem::discriminant(other)
+        ),
+    }
+    drop(h2);
+    let _ = handle_agent_signal_async(manual, &mut session, &mut state, &tx).await;
+    assert_eq!(
+        session.auxiliary_target().and_then(|a| a.api_key.as_deref()),
+        None,
+        "ManualCompacted must clear revoked cross-provider auxiliary key even when Lead key refreshes"
+    );
+    assert_eq!(session.api_key.as_deref(), Some("sk-ant-refreshed-2"));
+}
+

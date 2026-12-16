@@ -588,6 +588,29 @@ pub async fn remove_credential_async(
     .context("Credential removal task panicked")?
 }
 
+/// Extracts an active API key or non-expired OAuth access token from a stored credential,
+/// falling back to the credential's `env` map when `key` is absent.
+pub(crate) fn extract_credential_api_key(
+    cred: &StoredCredential,
+    provider: &str,
+    now_ms_val: i64,
+) -> Option<String> {
+    match cred {
+        StoredCredential::ApiKey { key, env } => {
+            resolve_stored_api_key(provider, key.as_deref(), env.as_ref())
+        }
+        StoredCredential::OAuth {
+            access, expires, ..
+        } => {
+            if now_ms_val >= *expires {
+                None
+            } else {
+                non_empty_trimmed_key(Some(access.as_str()))
+            }
+        }
+    }
+}
+
 /// Resolves an API key for the requested provider synchronously, failing closed
 /// on unreadable or corrupt `auth.json`.
 pub fn try_resolve_api_key(
@@ -622,20 +645,7 @@ pub fn try_resolve_api_key(
         return Ok(None);
     };
 
-    Ok(match cred {
-        StoredCredential::ApiKey { key, env } => {
-            resolve_stored_api_key(provider_trimmed, key.as_deref(), env.as_ref())
-        }
-        StoredCredential::OAuth {
-            access, expires, ..
-        } => {
-            if now_ms() >= *expires {
-                None
-            } else {
-                non_empty_trimmed_key(Some(access.as_str()))
-            }
-        }
-    })
+    Ok(extract_credential_api_key(cred, provider_trimmed, now_ms()))
 }
 
 /// Resolves an API key for the requested provider following priority:

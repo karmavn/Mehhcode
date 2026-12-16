@@ -1396,7 +1396,7 @@ pub(in crate::interactive) async fn apply_setting_value(
                 "Auxiliary model → none".to_string()
             } else {
                 let (reg, _warn) = super::load_interactive_registry(state);
-                if reg.resolve(val, None).is_none() {
+                if reg.resolve_or_infer_known_family(val, None).is_none() {
                     anyhow::bail!(
                         "Unknown auxiliary model '{val}'. Use /model to list available models or 'none' to clear."
                     );

@@ -156,10 +156,13 @@ impl SummarizationTargetSnapshot {
         let models_file = session.models_file().map(Path::to_path_buf);
         let auxiliary = session.auxiliary_target().map(|aux| {
             let is_same_provider = aux.model.provider.eq_ignore_ascii_case(&lead_model.provider);
-            let existing_key = aux
-                .api_key
-                .clone()
-                .or_else(|| is_same_provider.then(|| lead_existing_key.clone()).flatten());
+            let existing_key = if has_explicit_key && is_same_provider {
+                lead_existing_key.clone()
+            } else {
+                aux.api_key
+                    .clone()
+                    .or_else(|| is_same_provider.then(|| lead_existing_key.clone()).flatten())
+            };
             WorkerTargetSnapshot {
                 model: aux.model.clone(),
                 provider: Arc::clone(&aux.provider),
@@ -167,7 +170,12 @@ impl SummarizationTargetSnapshot {
                 is_same_provider,
             }
         });
-        let worker = snapshot_worker_target(session, &lead_model.provider, &lead_existing_key);
+        let worker = snapshot_worker_target(
+            session,
+            &lead_model.provider,
+            &lead_existing_key,
+            has_explicit_key,
+        );
         Self {
             lead_model,
             lead_provider,
@@ -188,19 +196,11 @@ impl SummarizationTargetSnapshot {
         auth_file: Option<&Path>,
         models_file: Option<&Path>,
         cancel: &CancellationToken,
-    ) -> Result<
-        Option<(
-            mehh_ai::Model,
-            Arc<dyn mehh_ai::LlmProvider>,
-            Option<String>,
-            Option<(String, Option<String>)>,
-        )>,
-        String,
-    > {
+    ) -> Result<CandidateResolveOutcome, String> {
         if usize::try_from(candidate.model.context_window).unwrap_or(usize::MAX)
             < estimated_input_tokens.saturating_add(8192)
         {
-            return Ok(None);
+            return Ok(CandidateResolveOutcome::Unavailable);
         }
         let key_outcome = tokio::select! {
             _ = cancel.cancelled() => return Err("Operation aborted".to_string()),
@@ -218,38 +218,41 @@ impl SummarizationTargetSnapshot {
         if let Ok(outcome) = key_outcome {
             match outcome {
                 crate::agent_session::ApiKeyRefreshOutcome::Resolved(Some(k)) => {
-                    return Ok(Some((
-                        candidate.model.clone(),
+                    return Ok(CandidateResolveOutcome::Selected(
+                        Box::new(candidate.model.clone()),
                         Arc::clone(&candidate.provider),
                         Some(k.clone()),
                         Some((candidate.model.provider.clone(), Some(k))),
-                    )));
+                    ));
                 }
                 crate::agent_session::ApiKeyRefreshOutcome::Resolved(None) => {
                     if crate::agent_session::provider_allows_missing_api_key(&candidate.model) {
-                        return Ok(Some((
-                            candidate.model.clone(),
+                        return Ok(CandidateResolveOutcome::Selected(
+                            Box::new(candidate.model.clone()),
                             Arc::clone(&candidate.provider),
                             None,
                             Some((candidate.model.provider.clone(), None)),
-                        )));
+                        ));
                     }
+                    return Ok(CandidateResolveOutcome::Revoked(
+                        candidate.model.provider.clone(),
+                    ));
                 }
                 crate::agent_session::ApiKeyRefreshOutcome::Skip => {
                     if candidate.existing_key.is_some()
                         || crate::agent_session::provider_allows_missing_api_key(&candidate.model)
                     {
-                        return Ok(Some((
-                            candidate.model.clone(),
+                        return Ok(CandidateResolveOutcome::Selected(
+                            Box::new(candidate.model.clone()),
                             Arc::clone(&candidate.provider),
                             candidate.existing_key.clone(),
                             None,
-                        )));
+                        ));
                     }
                 }
             }
         }
-        Ok(None)
+        Ok(CandidateResolveOutcome::Unavailable)
     }
 
     async fn resolve(
@@ -261,14 +264,16 @@ impl SummarizationTargetSnapshot {
             Arc<dyn mehh_ai::LlmProvider>,
             Option<String>,
             Option<(String, Option<String>)>,
+            Vec<String>,
         ),
         String,
     > {
+        let mut revoked_providers: Vec<String> = Vec::new();
         for candidate in [self.auxiliary.as_ref(), self.worker.as_ref()]
             .into_iter()
             .flatten()
         {
-            if let Some(chosen) = Self::resolve_candidate_target(
+            match Self::resolve_candidate_target(
                 candidate,
                 self.estimated_input_tokens,
                 self.has_explicit_key,
@@ -278,7 +283,18 @@ impl SummarizationTargetSnapshot {
             )
             .await?
             {
-                return Ok(chosen);
+                CandidateResolveOutcome::Selected(m, p, k, pair) => {
+                    return Ok((*m, p, k, pair, revoked_providers));
+                }
+                CandidateResolveOutcome::Revoked(prov) => {
+                    if !revoked_providers
+                        .iter()
+                        .any(|p| p.eq_ignore_ascii_case(&prov))
+                    {
+                        revoked_providers.push(prov);
+                    }
+                }
+                CandidateResolveOutcome::Unavailable => {}
             }
         }
 
@@ -311,23 +327,39 @@ impl SummarizationTargetSnapshot {
             self.lead_provider,
             effective_key,
             refreshed_pair,
+            revoked_providers,
         ))
     }
+}
+
+enum CandidateResolveOutcome {
+    Selected(
+        Box<mehh_ai::Model>,
+        Arc<dyn mehh_ai::LlmProvider>,
+        Option<String>,
+        Option<(String, Option<String>)>,
+    ),
+    Revoked(String),
+    Unavailable,
 }
 
 fn snapshot_worker_target(
     session: &AgentSession,
     lead_provider: &str,
     lead_existing_key: &Option<String>,
+    has_explicit_key: bool,
 ) -> Option<WorkerTargetSnapshot> {
     let mgr = mehh_ai::lock_recover(&session.lead_worker);
     match (mgr.worker_model(), mgr.worker_provider()) {
         (Some(w), Some(wp)) => {
             let is_same_provider = w.provider.eq_ignore_ascii_case(lead_provider);
-            let existing_key = mgr
-                .worker_api_key
-                .clone()
-                .or_else(|| is_same_provider.then(|| lead_existing_key.clone()).flatten());
+            let existing_key = if has_explicit_key && is_same_provider {
+                lead_existing_key.clone()
+            } else {
+                mgr.worker_api_key
+                    .clone()
+                    .or_else(|| is_same_provider.then(|| lead_existing_key.clone()).flatten())
+            };
             Some(WorkerTargetSnapshot {
                 model: w.clone(),
                 provider: Arc::clone(wp),
@@ -369,16 +401,20 @@ pub(in crate::interactive) fn start_turn_preparation(
     let existing_key = session.api_key.clone();
     let model = session.model.clone();
     let provider = session.provider.clone();
-    let worker_snapshot = snapshot_worker_target(session, &provider_name, &existing_key);
+    let worker_snapshot =
+        snapshot_worker_target(session, &provider_name, &existing_key, has_explicit_key);
     let auxiliary_snapshot: Option<WorkerTargetSnapshot> = session.auxiliary_target().map(|aux| {
         let is_same_provider = aux.model.provider.eq_ignore_ascii_case(&provider_name);
-        let aux_existing_key = aux
-            .api_key
-            .clone()
-            .or_else(|| is_same_provider.then(|| existing_key.clone()).flatten());
+        let aux_existing_key = if has_explicit_key && is_same_provider {
+            existing_key.clone()
+        } else {
+            aux.api_key
+                .clone()
+                .or_else(|| is_same_provider.then(|| existing_key.clone()).flatten())
+        };
         WorkerTargetSnapshot {
             model: aux.model.clone(),
-            provider: aux.provider.clone(),
+            provider: Arc::clone(&aux.provider),
             existing_key: aux_existing_key,
             is_same_provider,
         }
@@ -387,6 +423,10 @@ pub(in crate::interactive) fn start_turn_preparation(
         .as_ref()
         .filter(|w| !w.is_same_provider)
         .map(|w| (w.model.provider.clone(), w.model.api.clone()));
+    let auxiliary_info = auxiliary_snapshot
+        .as_ref()
+        .filter(|a| !a.is_same_provider)
+        .map(|a| (a.model.provider.clone(), a.model.api.clone()));
     let proactive_prep = session.prepare_proactive_compaction();
     let moim_cache = session.moim_file_cache();
     let moim_trusted = session.trusted;
@@ -551,6 +591,43 @@ pub(in crate::interactive) fn start_turn_preparation(
                 }
             }
 
+            let mut new_auxiliary_api_key = None;
+            let mut aux_refresh_failed = false;
+            if let Some((aux_provider, aux_api)) = auxiliary_info {
+                let a_res = tokio::select! {
+                    _ = cancel.cancelled() => {
+                        let _ = tx.send(AgentSignal::PrepAborted {
+                            op_generation,
+                            had_mcp_refresh,
+                        });
+                        return;
+                    }
+                    res = AgentSession::refresh_resolved_api_key_outcome(
+                        &aux_provider,
+                        &aux_api,
+                        false,
+                        auth_file.as_deref(),
+                        models_file.as_deref(),
+                    ) => res,
+                };
+                if cancel.is_cancelled() {
+                    let _ = tx.send(AgentSignal::PrepAborted {
+                        op_generation,
+                        had_mcp_refresh,
+                    });
+                    return;
+                }
+                match a_res {
+                    Ok(crate::agent_session::ApiKeyRefreshOutcome::Resolved(k)) => {
+                        new_auxiliary_api_key = Some((aux_provider, k));
+                    }
+                    Ok(crate::agent_session::ApiKeyRefreshOutcome::Skip) => {}
+                    Err(_) => {
+                        aux_refresh_failed = true;
+                    }
+                }
+            }
+
             let mut compaction = None;
             let mut warning = None;
             if let Some(prep) = proactive_prep {
@@ -560,42 +637,36 @@ pub(in crate::interactive) fn start_turn_preparation(
                 };
                 let estimated_input_tokens =
                     crate::compaction::estimated_compaction_input_tokens(&prep);
-                let aux_target = if let Some(ref a) = auxiliary_snapshot {
-                    if a.is_same_provider {
-                        let fits = usize::try_from(a.model.context_window).unwrap_or(usize::MAX)
-                            >= estimated_input_tokens.saturating_add(8192);
-                        (fits
-                            && (effective_lead_key.is_some()
-                                || crate::agent_session::provider_allows_missing_api_key(&a.model)))
-                        .then_some((
-                            a.model.clone(),
-                            Arc::clone(&a.provider),
-                            effective_lead_key.map(str::to_string),
-                        ))
-                    } else {
-                        match SummarizationTargetSnapshot::resolve_candidate_target(
-                            a,
-                            estimated_input_tokens,
-                            false,
-                            auth_file.as_deref(),
-                            models_file.as_deref(),
-                            &cancel,
-                        )
-                        .await
-                        {
-                            Ok(opt) => opt.map(|(m, p, k, _)| (m, p, k)),
-                            Err(_) => {
-                                let _ = tx.send(AgentSignal::PrepAborted {
-                                    op_generation,
-                                    had_mcp_refresh,
-                                });
-                                return;
+                let aux_target = auxiliary_snapshot.as_ref().and_then(|a| {
+                    let fits = usize::try_from(a.model.context_window).unwrap_or(usize::MAX)
+                        >= estimated_input_tokens.saturating_add(8192);
+                    if !fits {
+                        return None;
+                    }
+                    let effective_aux_key: Option<&str> = if a.is_same_provider {
+                        match &new_api_key {
+                            crate::agent_session::ApiKeyRefreshOutcome::Resolved(k) => {
+                                k.as_deref()
+                            }
+                            crate::agent_session::ApiKeyRefreshOutcome::Skip => {
+                                a.existing_key.as_deref()
                             }
                         }
-                    }
-                } else {
-                    None
-                };
+                    } else if let Some((_, ref k)) = new_auxiliary_api_key {
+                        k.as_deref()
+                    } else if aux_refresh_failed {
+                        return None;
+                    } else {
+                        a.existing_key.as_deref()
+                    };
+                    (effective_aux_key.is_some()
+                        || crate::agent_session::provider_allows_missing_api_key(&a.model))
+                    .then_some((
+                        a.model.clone(),
+                        Arc::clone(&a.provider),
+                        effective_aux_key.map(str::to_string),
+                    ))
+                });
                 let worker_target = if aux_target.is_none() {
                     worker_snapshot.as_ref().and_then(|w| {
                         let fits = usize::try_from(w.model.context_window).unwrap_or(usize::MAX)
@@ -674,6 +745,7 @@ pub(in crate::interactive) fn start_turn_preparation(
                     provider_name,
                     new_api_key,
                     new_worker_api_key,
+                    new_auxiliary_api_key,
                     compaction,
                     worker_warning,
                     warning,
@@ -717,10 +789,10 @@ pub(in crate::interactive) fn start_overflow_compaction(
 
     let handle = tokio::spawn(async move {
         let res = AssertUnwindSafe(async {
-            let (model, provider, effective_key, refreshed_pair) =
+            let (model, provider, effective_key, refreshed_pair, revoked_providers) =
                 match target_snapshot.resolve(&cancel).await {
                     Ok(v) => v,
-                    Err(e) => return (Err(e), None),
+                    Err(e) => return (Err(e), None, Vec::new()),
                 };
             let compact_res = crate::compaction::compact_with_provider(
                 &prep,
@@ -732,13 +804,13 @@ pub(in crate::interactive) fn start_overflow_compaction(
             )
             .await
             .map_err(|e| e.to_string());
-            (compact_res, refreshed_pair)
+            (compact_res, refreshed_pair, revoked_providers)
         })
         .catch_unwind()
         .await;
 
         match res {
-            Ok((compact_res, refreshed_api_key)) => {
+            Ok((compact_res, refreshed_api_key, revoked_providers)) => {
                 let cancelled = cancel.is_cancelled();
                 let _ = tx.send(AgentSignal::OverflowCompacted(Box::new(
                     OverflowCompactedPayload {
@@ -748,6 +820,7 @@ pub(in crate::interactive) fn start_overflow_compaction(
                         cancelled,
                         prefix_persisted,
                         refreshed_api_key,
+                        revoked_providers,
                     },
                 )));
             }
@@ -781,10 +854,10 @@ pub(in crate::interactive) fn start_manual_compaction(
 
     let handle = tokio::spawn(async move {
         let res = AssertUnwindSafe(async {
-            let (model, provider, effective_key, refreshed_pair) =
+            let (model, provider, effective_key, refreshed_pair, revoked_providers) =
                 match target_snapshot.resolve(&cancel).await {
                     Ok(v) => v,
-                    Err(e) => return (Err(e), None),
+                    Err(e) => return (Err(e), None, Vec::new()),
                 };
             let compact_res = crate::compaction::compact_with_provider(
                 &prep,
@@ -796,13 +869,13 @@ pub(in crate::interactive) fn start_manual_compaction(
             )
             .await
             .map_err(|e| e.to_string());
-            (compact_res, refreshed_pair)
+            (compact_res, refreshed_pair, revoked_providers)
         })
         .catch_unwind()
         .await;
 
         match res {
-            Ok((compact_res, refreshed_api_key)) => {
+            Ok((compact_res, refreshed_api_key, revoked_providers)) => {
                 let cancelled = cancel.is_cancelled();
                 let _ = tx.send(AgentSignal::ManualCompacted(Box::new(
                     ManualCompactedPayload {
@@ -811,6 +884,7 @@ pub(in crate::interactive) fn start_manual_compaction(
                         result: compact_res,
                         cancelled,
                         refreshed_api_key,
+                        revoked_providers,
                     },
                 )));
             }
@@ -848,10 +922,10 @@ pub(in crate::interactive) fn start_tree_navigation(
 
     let handle = tokio::spawn(async move {
         let res = AssertUnwindSafe(async {
-            let (model, provider, effective_key, refreshed_pair) =
+            let (model, provider, effective_key, refreshed_pair, revoked_providers) =
                 match target_snapshot.resolve(&cancel).await {
                     Ok(v) => v,
-                    Err(e) => return (Err(e), None),
+                    Err(e) => return (Err(e), None, Vec::new()),
                 };
             let sum_res = crate::branch_summarization::generate_branch_summary(
                 &entries,
@@ -864,13 +938,13 @@ pub(in crate::interactive) fn start_tree_navigation(
             )
             .await
             .map_err(|e| e.to_string());
-            (sum_res, refreshed_pair)
+            (sum_res, refreshed_pair, revoked_providers)
         })
         .catch_unwind()
         .await;
 
         match res {
-            Ok((result, refreshed_api_key)) => {
+            Ok((result, refreshed_api_key, revoked_providers)) => {
                 let cancelled = cancel.is_cancelled();
                 let _ = tx.send(AgentSignal::TreeNavigated(Box::new(TreeNavigatedPayload {
                     op_generation,
@@ -879,6 +953,7 @@ pub(in crate::interactive) fn start_tree_navigation(
                     result,
                     cancelled,
                     refreshed_api_key,
+                    revoked_providers,
                 })));
             }
             Err(_) => {
