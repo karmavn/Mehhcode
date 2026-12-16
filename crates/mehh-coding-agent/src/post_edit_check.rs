@@ -1201,11 +1201,13 @@ async fn check_level1_batch(
                 temp_gocache.to_string_lossy().into_owned(),
             ),
         ];
+        let mut go_sandbox = sandbox_cfg.clone();
+        go_sandbox.extra_writable_roots.push(temp_gocache.clone());
         let outcome = run_sandboxed_toolchain_check_with_env(
             "go",
             &args,
             &go_mod_dir,
-            sandbox_cfg,
+            &go_sandbox,
             cancel.clone(),
             proxy_pool,
             extra_env,

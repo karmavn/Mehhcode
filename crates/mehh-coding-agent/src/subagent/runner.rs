@@ -484,21 +484,34 @@ impl SubagentTool {
         on_update: Option<&AgentToolUpdateCallback>,
         prefix: &str,
     ) -> Result<String, String> {
+        let mut artifact_note: Option<String> = None;
         if matches!(manifest.mode.as_str(), "planner" | "evaluator") {
             if let Ok(ref text) = outcome {
                 if !text.trim().is_empty() {
-                    let _ = crate::subagent_lifecycle::write_subagent_artifact(
+                    if let Ok(artifact_path) = crate::subagent_lifecycle::write_subagent_artifact(
                         cwd,
                         &manifest.agent_id,
                         text,
-                    );
+                    ) {
+                        artifact_note = Some(format!(
+                            "\n\n[Artifact saved to {}]",
+                            artifact_path.to_string_lossy().replace('\\', "/")
+                        ));
+                    }
                 }
             }
         }
         Self::finalize_subagent_manifest(
             cwd, manifest, events, &outcome, cancel, on_update, prefix,
         )?;
-        outcome.map_err(|e| e.to_string())
+        outcome
+            .map(|mut text| {
+                if let Some(note) = artifact_note {
+                    text.push_str(&note);
+                }
+                text
+            })
+            .map_err(|e| e.to_string())
     }
 
     pub(super) async fn finalize_subagent_run_async(
@@ -868,11 +881,15 @@ impl SubagentTool {
                         cwd: session_cwd,
                         origin: Some(origin_label),
                     };
+                    let transcript_intents = crate::agent_session::extract_transcript_intents(
+                        &before_ctx.context.messages,
+                    );
                     let res = mgr
-                        .inspect_and_authorize_cancellable(
+                        .inspect_and_authorize_cancellable_with_transcript(
                             &inspect_ctx,
                             approval_h.as_deref(),
                             &cancel,
+                            &transcript_intents,
                         )
                         .await;
                     if res.block {

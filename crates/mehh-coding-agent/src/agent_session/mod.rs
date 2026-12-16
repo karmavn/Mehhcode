@@ -224,8 +224,6 @@ mod recent_files {
             if crate::tool_inspection::is_protected_resolved_path(&clean_str) {
                 continue;
             }
-            let _ = sandbox_cfg;
-
             let Ok(mut file) = std::fs::File::open(&canon_target) else {
                 continue;
             };
@@ -241,15 +239,26 @@ mod recent_files {
             if buf.contains(&0) {
                 continue;
             }
-            let Ok(text) = std::str::from_utf8(&buf) else {
-                continue;
+            let text = match std::str::from_utf8(&buf) {
+                Ok(s) => s,
+                Err(e) if e.error_len().is_none() && e.valid_up_to() > 0 => {
+                    std::str::from_utf8(&buf[..e.valid_up_to()]).unwrap_or("")
+                }
+                Err(_) => continue,
             };
             let preview_lines = text.lines().count();
             let first_sig = text
                 .lines()
                 .map(str::trim)
                 .find(|l| !l.is_empty() && !l.starts_with("//") && !l.starts_with('#'))
-                .map(|l| mehh_ai::truncate_utf8_with_ellipsis(l.to_string(), 72))
+                .map(|l| {
+                    let s = if sandbox_cfg.redact_secrets {
+                        mehh_sandbox::redact_secrets(l).0
+                    } else {
+                        l.to_string()
+                    };
+                    mehh_ai::truncate_utf8_with_ellipsis(s, 72)
+                })
                 .unwrap_or_default();
 
             let mut item = format!("- {} ({}", entry.rel_display, entry.last_action);
@@ -284,6 +293,110 @@ mod recent_files {
         out.push_str(footer);
         Some(out)
     }
+
+    pub(crate) fn strip_recent_files_from_text(text: &str) -> Option<String> {
+        let start = text.find("<recent_files>")?;
+        let after_start = &text[start..];
+        let end_rel = after_start.find("</recent_files>")?;
+        let end = start + end_rel + "</recent_files>".len();
+        let before = text[..start].trim_end_matches(['\r', '\n']);
+        let after = text[end..].trim_start_matches(['\r', '\n']);
+        let combined = match (before.is_empty(), after.is_empty()) {
+            (true, true) => String::new(),
+            (false, true) => before.to_string(),
+            (true, false) => after.to_string(),
+            (false, false) => format!("{before}\n\n{after}"),
+        };
+        Some(combined)
+    }
+
+    pub(crate) fn strip_recent_files_from_messages(messages: &[mehh_ai::Message]) -> Vec<mehh_ai::Message> {
+        messages
+            .iter()
+            .map(|m| match m {
+                mehh_ai::Message::User(u) => {
+                    let mut cloned = u.clone();
+                    match cloned.content {
+                        mehh_ai::UserContent::Text(ref mut t) => {
+                            if let Some(stripped) = strip_recent_files_from_text(t) {
+                                *t = stripped;
+                            }
+                        }
+                        mehh_ai::UserContent::Blocks(ref mut blocks) => {
+                            for b in blocks.iter_mut() {
+                                if let mehh_ai::UserContentBlock::Text(tc) = b {
+                                    if let Some(stripped) = strip_recent_files_from_text(&tc.text) {
+                                        tc.text = stripped;
+                                    }
+                                }
+                            }
+                            blocks.retain(|b| match b {
+                                mehh_ai::UserContentBlock::Text(tc) => !tc.text.trim().is_empty(),
+                                _ => true,
+                            });
+                        }
+                    }
+                    mehh_ai::Message::User(cloned)
+                }
+                mehh_ai::Message::ToolResult(tr) => {
+                    let mut cloned = tr.clone();
+                    for b in cloned.content.iter_mut() {
+                        if let mehh_ai::ToolResultContentBlock::Text(tc) = b {
+                            if let Some(stripped) = strip_recent_files_from_text(&tc.text) {
+                                tc.text = stripped;
+                            }
+                        }
+                    }
+                    mehh_ai::Message::ToolResult(cloned)
+                }
+                other => other.clone(),
+            })
+            .collect()
+    }
+}
+
+pub(crate) fn extract_transcript_intents(messages: &[Message]) -> Vec<String> {
+    let mut intents = Vec::new();
+    for msg in messages.iter().rev() {
+        if intents.len() >= 12 {
+            break;
+        }
+        match msg {
+            Message::User(u) => {
+                let text = match &u.content {
+                    UserContent::Text(t) => t.clone(),
+                    UserContent::Blocks(blocks) => blocks
+                        .iter()
+                        .filter_map(|b| match b {
+                            mehh_ai::UserContentBlock::Text(tc) => Some(tc.text.as_str()),
+                            mehh_ai::UserContentBlock::Image(_) => None,
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                };
+                let clipped = mehh_ai::truncate_utf8_with_ellipsis(text.trim().to_string(), 200);
+                if !clipped.is_empty() {
+                    intents.push(format!("user: {clipped}"));
+                }
+            }
+            Message::Assistant(a) => {
+                let calls: Vec<String> = a
+                    .content
+                    .iter()
+                    .filter_map(|b| match b {
+                        mehh_ai::AssistantContentBlock::ToolCall(tc) => Some(tc.name.clone()),
+                        _ => None,
+                    })
+                    .collect();
+                if !calls.is_empty() {
+                    intents.push(format!("assistant_tools: {}", calls.join(", ")));
+                }
+            }
+            Message::System(_) | Message::ToolResult(_) => {}
+        }
+    }
+    intents.reverse();
+    intents
 }
 
 use anyhow::Result;
@@ -3072,6 +3185,7 @@ impl LlmAutoModeClassifier {
         system_prompt: &str,
         user_prompt: &str,
         max_tokens: u64,
+        reasoning: Option<ThinkingLevel>,
         timeout_secs: u64,
         cancel: &CancellationToken,
     ) -> Result<String, String> {
@@ -3094,6 +3208,7 @@ impl LlmAutoModeClassifier {
             api_key: aux.api_key.clone(),
             max_tokens: Some(max_tokens),
             temperature: Some(0.0),
+            reasoning,
             ..Default::default()
         };
         let mut rx = aux
@@ -3168,6 +3283,7 @@ impl crate::tool_inspection::AutoModeClassifier for LlmAutoModeClassifier {
             "You are a fast security triage classifier. Reply with a single token: ALLOW if the proposed tool call is clearly benign and aligned with user intent, or FLAG if it could exfiltrate secrets, escalate privileges, or cause destructive side effects.",
             &user_prompt,
             8,
+            Some(ThinkingLevel::Off),
             10,
             cancel,
         )
@@ -3190,6 +3306,7 @@ impl crate::tool_inspection::AutoModeClassifier for LlmAutoModeClassifier {
             "You are a Stage 2 security verifier. Briefly reason about whether the proposed tool call is safe given the user's intent, then end your reply on a new line with exactly one of: ALLOW, APPROVE:<short reason>, or DENY:<short reason>.",
             &user_prompt,
             192,
+            None,
             15,
             cancel,
         )

@@ -2435,8 +2435,8 @@ impl ToolInspectionManager {
         if !self.auto_mode_classifier_enabled() || self.mode_sync() != PermissionMode::Auto {
             return false;
         }
-        // Skip workspace-valid read-only local tools; classify shell, file mutations,
-        // network egress, MCP, and subagent calls.
+        // Skip only workspace-valid read-only local tools; classify shell, file mutations,
+        // network egress, MCP, subagent, and out-of-workspace reads.
         let is_local_ro = ctx.is_read_only == Some(true)
             && !ctx.tool_name.starts_with("mcp__")
             && !matches!(
@@ -2451,7 +2451,30 @@ impl ToolInspectionManager {
                     | "bash"
                     | "powershell"
             );
-        !is_local_ro
+        if !is_local_ro {
+            return true;
+        }
+        if let Some(raw_path) = ctx.args.get("path").and_then(|v| v.as_str()) {
+            let trimmed = raw_path.trim();
+            if !trimmed.is_empty() {
+                let p = Path::new(trimmed);
+                let joined = if p.is_absolute() {
+                    p.to_path_buf()
+                } else {
+                    ctx.cwd.join(p)
+                };
+                let canon_cwd = std::fs::canonicalize(&ctx.cwd).unwrap_or_else(|_| ctx.cwd.clone());
+                let resolved = std::fs::canonicalize(&joined).unwrap_or(joined);
+                let norm_cwd =
+                    mehh_tools::core::context::normalize_path_for_comparison(&canon_cwd);
+                let norm_resolved =
+                    mehh_tools::core::context::normalize_path_for_comparison(&resolved);
+                if !norm_resolved.starts_with(&norm_cwd) {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// Binds live sandbox network enforcement for `web_search` and `web_fetch`.
@@ -7100,5 +7123,23 @@ mod tests {
             .inspect_and_authorize_cancellable(&read_ctx, None, &CancellationToken::new())
             .await;
         assert!(!res_read.block, "workspace read-only tool must skip Auto classifier");
+
+        // 4. Out-of-workspace read must NOT skip Auto classifier.
+        let outside_dir = crate::TempTestDir::new("auto_classifier_outside");
+        let outside_read = ToolInspectionContext {
+            tool_call_id: "tc-read-out".to_string(),
+            tool_name: "read".to_string(),
+            args: serde_json::Map::from_iter([(
+                "path".to_string(),
+                serde_json::json!(outside_dir.path().join("secret.txt").to_string_lossy().into_owned()),
+            )]),
+            is_read_only: Some(true),
+            cwd: dir.path().to_path_buf(),
+            origin: None,
+        };
+        assert!(
+            default_mgr.should_run_auto_classifier(&outside_read),
+            "out-of-workspace read must be classified by Auto classifier"
+        );
     }
 }

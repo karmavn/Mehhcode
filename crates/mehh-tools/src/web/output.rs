@@ -258,11 +258,16 @@ pub(crate) async fn format_fetch_content_with_options_async(
     if let Some(ref line_spec) = lines_trimmed {
         let (start, end, sliced) = extract_line_range(&content, line_spec)?;
         let spilled_path = if content.len() > FETCH_INLINE_MAX_CHARS {
-            Some(write_spill_file_with_url(
-                &content,
-                &extension,
-                source_url_owned.as_deref(),
-            )?)
+            let content_clone = content.clone();
+            let ext_clone = extension.clone();
+            let url_clone = source_url_owned.clone();
+            Some(
+                tokio::task::spawn_blocking(move || {
+                    write_spill_file_with_url(&content_clone, &ext_clone, url_clone.as_deref())
+                })
+                .await
+                .map_err(|e| format!("Failed joining web fetch spill task: {e}"))??,
+            )
         } else {
             None
         };
@@ -277,14 +282,20 @@ pub(crate) async fn format_fetch_content_with_options_async(
         });
     }
 
+    let mut missing_section_note: Option<String> = None;
     if let Some(ref sec_query) = section_trimmed {
         if let Some((start, end, sliced)) = extract_section_slice(&content, sec_query) {
             let spilled_path = if content.len() > FETCH_INLINE_MAX_CHARS {
-                Some(write_spill_file_with_url(
-                    &content,
-                    &extension,
-                    source_url_owned.as_deref(),
-                )?)
+                let content_clone = content.clone();
+                let ext_clone = extension.clone();
+                let url_clone = source_url_owned.clone();
+                Some(
+                    tokio::task::spawn_blocking(move || {
+                        write_spill_file_with_url(&content_clone, &ext_clone, url_clone.as_deref())
+                    })
+                    .await
+                    .map_err(|e| format!("Failed joining web fetch spill task: {e}"))??,
+                )
             } else {
                 None
             };
@@ -300,6 +311,9 @@ pub(crate) async fn format_fetch_content_with_options_async(
                 spilled_path,
             });
         }
+        missing_section_note = Some(format!(
+            "[Section \"{sec_query}\" not found; showing full page preview/map]"
+        ));
     }
 
     if allow_intent_extract
@@ -310,11 +324,36 @@ pub(crate) async fn format_fetch_content_with_options_async(
         if let Some(map_text) = build_structural_map(&content) {
             let mut formatted =
                 format_fetch_content_with_url_async(content, extension, source_url_owned).await?;
-            formatted.text = format!("{map_text}\n\n{}", formatted.text);
+            let prefix = match missing_section_note {
+                Some(note) => format!("{note}\n\n{map_text}"),
+                None => map_text,
+            };
+            formatted.text = format!("{prefix}\n\n{}", formatted.text);
             return Ok(formatted);
         }
     }
 
+    let mut formatted = format_fetch_content_with_intent_inner(
+        content,
+        extension,
+        intent_trimmed,
+        allow_intent_extract,
+        source_url_owned,
+    )
+    .await?;
+    if let Some(note) = missing_section_note {
+        formatted.text = format!("{note}\n\n{}", formatted.text);
+    }
+    Ok(formatted)
+}
+
+async fn format_fetch_content_with_intent_inner(
+    content: String,
+    extension: String,
+    intent_trimmed: Option<String>,
+    allow_intent_extract: bool,
+    source_url_owned: Option<String>,
+) -> Result<FormattedOutput, String> {
     if allow_intent_extract {
         if let Some(intent_str) = intent_trimmed {
             if content.len() > INTENT_EXTRACT_MIN_CHARS
@@ -412,11 +451,10 @@ pub(crate) fn build_structural_map(content: &str) -> Option<String> {
         if in_fence {
             continue;
         }
-        if let Some((level, title)) = parse_markdown_heading(line) {
-            let prefix = "#".repeat(level);
-            entries.push(format!("L{}: {prefix} {title}", idx + 1));
-            if entries.len() >= 40 {
-                break;
+        if entries.len() < 40 {
+            if let Some((level, title)) = parse_markdown_heading(line) {
+                let prefix = "#".repeat(level);
+                entries.push(format!("L{}: {prefix} {title}", idx + 1));
             }
         }
     }
@@ -425,8 +463,7 @@ pub(crate) fn build_structural_map(content: &str) -> Option<String> {
     }
     let body = entries.join("\n");
     let clipped = if body.len() > 2048 {
-        let cut = byte_index_at_char(&body, 2000);
-        format!("{}\n...", &body[..cut])
+        mehh_ai::truncate_utf8_with_ellipsis(body, 2048)
     } else {
         body
     };

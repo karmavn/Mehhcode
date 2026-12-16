@@ -7752,7 +7752,7 @@ async fn post_compaction_rehydrates_top_5_recent_files_in_tail_context_only() {
     let req_retry = mehh_agent::types::PrepareRequestContext {
         model: session.model.clone(),
         context: mehh_agent::types::AgentContext {
-            messages: Arc::new(vec![tail_msg]),
+            messages: Arc::new(vec![tail_msg.clone()]),
             tools: None,
         },
         thinking_level: None,
@@ -7761,6 +7761,110 @@ async fn post_compaction_rehydrates_top_5_recent_files_in_tail_context_only() {
     assert!(
         upd_retry.is_none(),
         "retry with already-hydrated tail must not duplicate blocks"
+    );
+
+    // Persisting tail_msg via finish_prompt_async must strip <recent_files> from JSONL.
+    session.finish_prompt_async(&[tail_msg]).await.unwrap();
+    let persisted = session.session.active_path_entries();
+    for entry in persisted {
+        if let crate::session::SessionEntryKind::Message { message } = &entry.kind {
+            if let Message::User(u) = message {
+                if let UserContent::Text(t) = &u.content {
+                    assert!(
+                        !t.contains("<recent_files>"),
+                        "<recent_files> must never be persisted to session JSONL: {t}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn recent_files_handles_multibyte_utf8_at_4k_boundary_and_redacts_secrets() {
+    let dir = crate::TempTestDir::new("recent_files_utf8_redact");
+    // Place a secret on the first non-empty line, and place a 3-byte UTF-8 char ('—') crossing byte 4096.
+    let mut content = String::from("const KEY: &str = \"sk-ant-api03-secretvalue1234567890\";\n");
+    while content.len() < 4094 {
+        content.push('a');
+    }
+    content.push('—'); // 3 bytes: crosses 4096 boundary
+    content.push_str("tail\n");
+    std::fs::write(dir.path().join("utf8_secret.rs"), &content).unwrap();
+
+    let mut session = AgentSession::new_with_trust(
+        dir.path().to_path_buf(),
+        faux_model(),
+        Arc::new(FauxProvider::new()),
+        SessionManager::in_memory(dir.path()),
+        Settings::default(),
+        true,
+    );
+    let (_u, _h, cfg) = session.prepare_prompt("init");
+    let after_hook = cfg.after_tool_call.unwrap();
+    let args = serde_json::Map::from_iter([(
+        "path".to_string(),
+        serde_json::json!("utf8_secret.rs"),
+    )]);
+    let after_ctx = mehh_agent::types::AfterToolCallContext {
+        assistant_message: mehh_ai::faux_assistant_message(""),
+        tool_call: mehh_ai::ToolCall {
+            id: "tc-utf8".to_string(),
+            name: "read".to_string(),
+            arguments: args.clone(),
+            arguments_error: None,
+            thought_signature: None,
+        },
+        args,
+        result: mehh_agent::AgentToolResult::text("ok"),
+        is_error: false,
+        duration_ms: Some(1),
+        context: mehh_agent::types::AgentContext {
+            messages: Arc::new(Vec::new()),
+            tools: None,
+        },
+    };
+    let _ = after_hook(after_ctx, CancellationToken::new()).await;
+
+    session
+        .session
+        .append_entries([crate::session::SessionEntryKind::Message {
+            message: Message::User(UserMessage {
+                content: UserContent::Text("hi".to_string()),
+                timestamp: 100,
+            }),
+        }])
+        .unwrap();
+    let kept_id = session.session.leaf_id().unwrap().to_string();
+    session
+        .apply_prepared_compaction_async("sum".to_string(), kept_id, 500)
+        .await
+        .unwrap();
+
+    let (tail_user, _h2, cfg_after) = session.prepare_prompt("go");
+    let prep_hook = cfg_after.prepare_request.unwrap();
+    let req = mehh_agent::types::PrepareRequestContext {
+        model: session.model.clone(),
+        context: mehh_agent::types::AgentContext {
+            messages: Arc::new(vec![tail_user]),
+            tools: None,
+        },
+        thinking_level: None,
+    };
+    let upd = prep_hook(req, CancellationToken::new())
+        .await
+        .expect("utf8_secret.rs must still hydrate across 4096 boundary");
+    let text = match upd.tail_replacement.unwrap() {
+        Message::User(u) => match u.content {
+            UserContent::Text(t) => t,
+            _ => panic!("expected text"),
+        },
+        _ => panic!("expected user"),
+    };
+    assert!(text.contains("utf8_secret.rs"), "file must hydrate: {text}");
+    assert!(
+        !text.contains("secretvalue1234567890"),
+        "secret in first_sig must be redacted: {text}"
     );
 }
 

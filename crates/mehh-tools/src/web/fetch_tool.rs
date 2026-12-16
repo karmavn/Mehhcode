@@ -21,9 +21,7 @@ use super::html_markdown::{
     strip_markdown_to_text,
 };
 use super::mcp_rpc::read_bounded_body;
-use super::output::{
-    format_fetch_content_with_intent_and_url_async, format_fetch_content_with_options_async,
-};
+use super::output::format_fetch_content_with_options_async;
 use super::router::ProgressFn;
 use super::types::{ProviderError, WebProviderChoice};
 use super::{LazyWebRuntime, WebRuntime, WebRuntimeHandle};
@@ -114,6 +112,7 @@ struct CachedFetchEntry {
     content_type: String,
     content: String,
     checked_urls: Vec<Url>,
+    used_remote_extract: bool,
     inserted_at: Instant,
     bytes: usize,
 }
@@ -324,10 +323,15 @@ impl AgentTool for WebFetchTool {
         check_local_hop_policy(runtime, &sandbox_ctx, &url, false).await?;
         let deadline = Instant::now() + Duration::from_secs(timeout_secs);
         let cache_key = (url.as_str().to_string(), format);
-        let cached_opt = mehh_ai::lock_recover(&self.cache).get(&cache_key);
+        let cached_opt = mehh_ai::lock_recover(&self.cache)
+            .get(&cache_key)
+            .filter(|entry| !entry.used_remote_extract || can_use_remote_fallback(runtime, &url, format));
 
         let (source, content_type, content) = if let Some(entry) = cached_opt {
             for (idx, hop_url) in entry.checked_urls.iter().enumerate() {
+                if idx == 0 && hop_url == &url {
+                    continue;
+                }
                 check_local_hop_policy(runtime, &sandbox_ctx, hop_url, idx > 0).await?;
             }
             (entry.source, entry.content_type, entry.content)
@@ -431,6 +435,7 @@ impl AgentTool for WebFetchTool {
                 }
             };
             let bytes = source.len() + content_type.len() + content.len();
+            let used_remote_extract = source != "local";
             mehh_ai::lock_recover(&self.cache).insert(
                 cache_key,
                 CachedFetchEntry {
@@ -438,6 +443,7 @@ impl AgentTool for WebFetchTool {
                     content_type: content_type.clone(),
                     content: content.clone(),
                     checked_urls,
+                    used_remote_extract,
                     inserted_at: Instant::now(),
                     bytes,
                 },
@@ -474,7 +480,6 @@ impl AgentTool for WebFetchTool {
             Some(url.as_str()),
         )
         .await?;
-        let _ = format_fetch_content_with_intent_and_url_async;
         let sent_bytes = formatted.text.len();
         Ok(AgentToolResult {
             content: vec![mehh_ai::ToolResultContentBlock::Text(mehh_ai::TextContent {
@@ -1782,7 +1787,24 @@ mod tests {
         assert!(t2.contains("Target section body line 1"), "expected section slice: {t2}");
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1, "must serve from cache");
 
-        // 3. Switching sandbox to NetworkMode::Off blocks the cached hit!
+        // 3. Missing section prepends a clear notice alongside map/preview.
+        let mut p_missing = Map::new();
+        p_missing.insert("url".into(), json!(url));
+        p_missing.insert("section".into(), json!("NonexistentHeading"));
+        let r_missing = tool
+            .execute("wf_missing", p_missing, CancellationToken::new(), None)
+            .await
+            .unwrap();
+        let t_missing = match &r_missing.content[0] {
+            mehh_ai::ToolResultContentBlock::Text(t) => &t.text,
+            _ => panic!("expected text"),
+        };
+        assert!(
+            t_missing.contains("not found"),
+            "missing section must inform caller: {t_missing}"
+        );
+
+        // 4. Switching sandbox to NetworkMode::Off blocks the cached hit!
         explicit_net_off.store(true, std::sync::atomic::Ordering::Release);
         sb.write().unwrap().network = mehh_sandbox::NetworkMode::Off;
         let mut p3 = Map::new();

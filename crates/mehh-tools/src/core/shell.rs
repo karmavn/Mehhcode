@@ -869,23 +869,39 @@ pub(crate) async fn execute_shell_tool(
         .unwrap_or(false);
     let sandbox_cfg = mehh_ai::read_recover(sandbox_config).clone();
 
-    let (mut outcome, from_readonly_fast_path) = if let Some(fast_res) =
-        try_run_readonly_micro_command(kind, cwd, path_policy, sandbox_config, command)
-    {
-        (fast_res?, true)
-    } else {
-        let out = run_shell_with_config_and_pool(
-            kind,
-            cwd,
-            command,
-            timeout_ms,
-            cancel,
-            on_update,
-            Some(&sandbox_cfg),
-            proxy_pool,
-        )
-        .await?;
-        (out, false)
+    let (mut outcome, from_readonly_fast_path) = {
+        let kind_copy = kind;
+        let cwd_copy = cwd.to_path_buf();
+        let policy_copy = path_policy.clone();
+        let sb_shared = std::sync::Arc::clone(sandbox_config);
+        let cmd_copy = command.to_string();
+        let fast_opt = tokio::task::spawn_blocking(move || {
+            try_run_readonly_micro_command(
+                kind_copy,
+                &cwd_copy,
+                &policy_copy,
+                &sb_shared,
+                &cmd_copy,
+            )
+        })
+        .await
+        .map_err(|e| format!("Micro-command task failed: {e}"))?;
+        if let Some(fast_res) = fast_opt {
+            (fast_res?, true)
+        } else {
+            let out = run_shell_with_config_and_pool(
+                kind,
+                cwd,
+                command,
+                timeout_ms,
+                cancel,
+                on_update,
+                Some(&sandbox_cfg),
+                proxy_pool,
+            )
+            .await?;
+            (out, false)
+        }
     };
 
     if compact && !outcome.text.is_empty() && outcome.text != "(no output)" {
@@ -905,6 +921,8 @@ fn is_important_build_line(line: &str) -> bool {
     let lower = line.to_ascii_lowercase();
     lower.contains("error")
         || line.contains("FAILED")
+        || line.contains("--- FAIL:")
+        || line.trim_start().starts_with("FAIL ")
         || lower.contains("warning:")
         || lower.contains("panicked at")
         || lower.contains("test result:")
@@ -933,8 +951,6 @@ pub(crate) fn fold_compact_shell_output(text: &str) -> String {
     let flush_chatter = |out: &mut Vec<String>, count: &mut usize| {
         if *count > 1 {
             out.push(format!("[... {} build progress lines omitted ...]", *count));
-        } else if *count == 1 {
-            // Keep single chatter line if isolated.
         }
         *count = 0;
     };
@@ -1043,17 +1059,39 @@ fn tokenize_simple_micro_command(command: &str) -> Option<Vec<String>> {
 }
 
 fn is_sensitive_micro_path(path: &Path) -> bool {
-    path.components().any(|c| {
-        let s = c.as_os_str().to_string_lossy();
-        s.eq_ignore_ascii_case(".env")
-            || s.to_ascii_lowercase().starts_with(".env.")
-            || s.eq_ignore_ascii_case(".ssh")
-            || s.eq_ignore_ascii_case(".mehh")
-            || s.eq_ignore_ascii_case(".aws")
-            || s.eq_ignore_ascii_case(".gnupg")
-            || s.eq_ignore_ascii_case("auth.json")
-            || s.eq_ignore_ascii_case("settings.json")
-    })
+    let comps: Vec<String> = path
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().to_string())
+        .collect();
+    for (idx, s) in comps.iter().enumerate() {
+        let lower = s.to_ascii_lowercase();
+        if lower == ".env"
+            || lower.starts_with(".env.")
+            || matches!(
+                lower.as_str(),
+                ".ssh"
+                    | ".mehh"
+                    | ".aws"
+                    | ".gnupg"
+                    | ".kube"
+                    | ".docker"
+                    | ".netrc"
+                    | ".npmrc"
+                    | ".git"
+                    | "id_rsa"
+                    | "id_ed25519"
+            )
+        {
+            return true;
+        }
+        if lower == "auth.json"
+            && idx > 0
+            && comps[idx - 1].eq_ignore_ascii_case(".mehh")
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn read_micro_text_file(
@@ -1066,39 +1104,31 @@ fn read_micro_text_file(
     if raw_arg.starts_with('-') {
         return None;
     }
-    let resolved = match crate::core::context::resolve_read_path(
+    let canon_cwd = std::fs::canonicalize(cwd).ok()?;
+    let resolved = crate::core::context::resolve_read_path(
         cwd,
         path_policy,
         Some(sandbox_config),
         raw_arg,
-    ) {
-        Ok(p) => p,
-        Err(err) => return Some(Err(err)),
-    };
-    if is_sensitive_micro_path(Path::new(raw_arg)) || is_sensitive_micro_path(&resolved) {
-        return Some(Err(format!(
-            "Access denied: '{raw_arg}' is a protected path"
-        )));
+    )
+    .ok()?;
+    let norm_cwd = crate::core::context::normalize_path_for_comparison(&canon_cwd);
+    let norm_resolved = crate::core::context::normalize_path_for_comparison(&resolved);
+    if !norm_resolved.starts_with(&norm_cwd) {
+        return None;
     }
-    let meta = match std::fs::metadata(&resolved) {
-        Ok(m) => m,
-        Err(e) => return Some(Err(format!("Failed to stat '{raw_arg}': {e}"))),
-    };
+    if is_sensitive_micro_path(Path::new(raw_arg)) || is_sensitive_micro_path(&resolved) {
+        return None;
+    }
+    let meta = std::fs::metadata(&resolved).ok()?;
     if !meta.is_file() || meta.len() > MAX_MICRO_FILE_BYTES {
         return None;
     }
-    match std::fs::read(&resolved) {
-        Ok(bytes) => {
-            if bytes.contains(&0) {
-                return None;
-            }
-            match String::from_utf8(bytes) {
-                Ok(text) => Some(Ok(text)),
-                Err(_) => None,
-            }
-        }
-        Err(e) => Some(Err(format!("Failed to read '{raw_arg}': {e}"))),
+    let bytes = std::fs::read(&resolved).ok()?;
+    if bytes.contains(&0) {
+        return None;
     }
+    String::from_utf8(bytes).ok().map(Ok)
 }
 
 fn success_exit_status() -> std::process::ExitStatus {
@@ -1123,12 +1153,13 @@ fn make_micro_outcome(
     sandbox_cfg: &mehh_sandbox::SandboxConfig,
 ) -> ShellOutcome {
     let raw_bytes = raw_text.len();
-    let (text, secrets_redacted) = if sandbox_cfg.redact_secrets {
-        let (redacted, summary) = mehh_sandbox::redact_secrets(&raw_text);
-        (redacted, summary.count)
+    let (redacted, secrets_redacted) = if sandbox_cfg.redact_secrets {
+        let (r, summary) = mehh_sandbox::redact_secrets(&raw_text);
+        (r, summary.count)
     } else {
         (raw_text, 0)
     };
+    let text = compress_shell_output_semantic(&redacted, MAX_OUTPUT_CHARS);
     let sent_bytes = text.len();
     ShellOutcome {
         text,
@@ -1156,7 +1187,6 @@ pub(crate) fn try_run_readonly_micro_command(
     if !matches!(kind, ShellKind::PosixSh | ShellKind::WindowsPowerShellCompat) {
         return None;
     }
-    let sandbox_cfg = mehh_ai::read_recover(sandbox_config).clone();
     let tokens = tokenize_simple_micro_command(command)?;
     let sandbox_cfg = mehh_ai::read_recover(sandbox_config).clone();
     if sandbox_cfg.strict {
@@ -2895,5 +2925,45 @@ test result: FAILED. 1 passed; 1 failed\n";
         {
             assert!(res.is_err(), ".env must fail closed if not falling back");
         }
+
+        // Legitimate project file named settings.json under src/ succeeds in-process.
+        std::fs::create_dir_all(ws.join("src")).unwrap();
+        std::fs::write(ws.join("src").join("settings.json"), "{\"ok\":true}\n").unwrap();
+        let settings_out = try_run_readonly_micro_command(
+            ShellKind::PosixSh,
+            ws,
+            &policy,
+            &sb,
+            "cat src/settings.json",
+        )
+        .expect("src/settings.json must be handled in-process")
+        .expect("src/settings.json must succeed");
+        assert!(settings_out.text.contains("\"ok\":true"));
+
+        // Out-of-workspace path falls back (None) even when PathPolicy::Unrestricted.
+        let outside_dir = crate::TempTestDir::new("micro_outside");
+        let outside_file = outside_dir.path().join("other.txt");
+        std::fs::write(&outside_file, "outside\n").unwrap();
+        let unrestricted = crate::core::context::PathPolicy::Unrestricted;
+        let outside_cmd = format!("cat \"{}\"", outside_file.display());
+        assert!(
+            try_run_readonly_micro_command(ShellKind::PosixSh, ws, &unrestricted, &sb, &outside_cmd)
+                .is_none(),
+            "out-of-workspace path must fall back to OS sandbox even with PathPolicy::Unrestricted"
+        );
+
+        // Large file > MAX_OUTPUT_CHARS is compressed/truncated via MAX_OUTPUT_CHARS.
+        let big_body = "abcdef0123456789\n".repeat(4000);
+        std::fs::write(ws.join("big.txt"), &big_body).unwrap();
+        let big_out =
+            try_run_readonly_micro_command(ShellKind::PosixSh, ws, &policy, &sb, "cat big.txt")
+                .expect("big.txt handled")
+                .expect("big.txt ok");
+        assert!(
+            big_out.sent_bytes <= MAX_OUTPUT_CHARS + 512 && big_out.raw_bytes > big_out.sent_bytes,
+            "large micro-command output must be bounded: raw={}, sent={}",
+            big_out.raw_bytes,
+            big_out.sent_bytes
+        );
     }
 }

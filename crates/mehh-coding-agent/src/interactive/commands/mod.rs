@@ -2056,10 +2056,13 @@ fn read_handoff_file_bounded(cwd: &std::path::Path, rel: &str, max_bytes: usize,
     if tail_only && len > max_bytes {
         let start = (len - max_bytes) as u64;
         file.seek(SeekFrom::Start(start)).ok()?;
-        file.read_to_end(&mut buf).ok()?;
+        file.take(max_bytes as u64).read_to_end(&mut buf).ok()?;
+        if buf.contains(&0) {
+            return None;
+        }
         let lossy = String::from_utf8_lossy(&buf);
-        let trimmed = lossy.split_once('\n').map(|(_, rest)| rest).unwrap_or(&lossy);
-        return Some(trimmed.trim().to_string());
+        let trimmed = lossy.split_once('\n').map(|(_, rest)| rest).unwrap_or(&lossy).trim();
+        return (!trimmed.is_empty()).then(|| trimmed.to_string());
     }
     file.take(max_bytes as u64).read_to_end(&mut buf).ok()?;
     if buf.contains(&0) {

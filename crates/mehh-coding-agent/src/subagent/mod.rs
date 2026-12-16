@@ -862,13 +862,26 @@ impl AgentTool for SubagentTool {
         let model_tier = params.get("model_tier").and_then(|v| v.as_str());
         let parent_handoff = sanitize_parent_handoff(&self.cwd, &params)?;
 
-        let effort_tier = params
-            .get("effort_tier")
-            .and_then(|v| v.as_str())
-            .map(|s| s.trim().to_ascii_lowercase());
+        let effort_tier = match params.get("effort_tier") {
+            None | Some(Value::Null) => None,
+            Some(v) => {
+                let raw = v.as_str().map(str::trim).ok_or_else(|| {
+                    "Invalid 'effort_tier' parameter: expected 'quick', 'standard', or 'deep'"
+                        .to_string()
+                })?;
+                let norm = raw.to_ascii_lowercase();
+                if !matches!(norm.as_str(), "quick" | "standard" | "deep") {
+                    return Err(format!(
+                        "Invalid effort_tier '{raw}'; expected 'quick', 'standard', or 'deep'"
+                    ));
+                }
+                Some(norm)
+            }
+        };
         let default_turns = match effort_tier.as_deref() {
             Some("quick") => 8,
-            Some("deep") => SUBAGENT_MAX_TURNS,
+            Some("standard") => 14.min(SUBAGENT_MAX_TURNS),
+            Some("deep") | None => SUBAGENT_MAX_TURNS,
             _ => SUBAGENT_MAX_TURNS,
         };
         let max_turns = params
@@ -1414,5 +1427,53 @@ mod mode_artifact_tests {
         assert!(eval_tools.contains(&"bash"));
         assert!(!eval_tools.contains(&"edit"));
         assert!(!eval_tools.contains(&"write"));
+
+        // Verify scope_paths, objective, and handoff sanitization.
+        std::fs::write(dir.path().join("lib.rs"), "pub fn x() {}\n").unwrap();
+        let handoff_params = serde_json::Map::from_iter([
+            ("objective".to_string(), json!("Verify planner scope")),
+            ("scope_paths".to_string(), json!(["lib.rs", "../outside.rs"])),
+        ]);
+        let handoff = sanitize_parent_handoff(dir.path(), &handoff_params)
+            .unwrap()
+            .expect("handoff block");
+        assert!(handoff.contains("Objective:\nVerify planner scope"));
+        assert!(handoff.contains("- lib.rs"));
+        assert!(!handoff.contains("outside.rs"));
+
+        // Verify artifact creation and pruning via prune_old_manifests_preserving.
+        let store = crate::subagent_lifecycle::agent_store_dir(dir.path());
+        let old_id = "sub-old-planner";
+        let new_id = "sub-new-planner";
+        let old_m = crate::subagent_lifecycle::new_manifest(
+            old_id.to_string(),
+            "planner".to_string(),
+            "m".to_string(),
+            1000,
+        );
+        crate::subagent_lifecycle::write_manifest(&store, &old_m).unwrap();
+        let old_art =
+            crate::subagent_lifecycle::write_subagent_artifact(dir.path(), old_id, "# Plan")
+                .unwrap();
+        assert!(old_art.is_file());
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let new_m = crate::subagent_lifecycle::new_manifest(
+            new_id.to_string(),
+            "planner".to_string(),
+            "m".to_string(),
+            2000,
+        );
+        crate::subagent_lifecycle::write_manifest(&store, &new_m).unwrap();
+        let new_art =
+            crate::subagent_lifecycle::write_subagent_artifact(dir.path(), new_id, "# Plan 2")
+                .unwrap();
+        let removed = crate::subagent_lifecycle::prune_old_manifests_preserving(
+            &store,
+            1,
+            Some(&store.join(format!("{new_id}.json"))),
+        );
+        assert_eq!(removed, 1);
+        assert!(!old_art.exists(), "pruned manifest must remove old artifact dir");
+        assert!(new_art.is_file(), "retained manifest must keep artifact");
     }
 }

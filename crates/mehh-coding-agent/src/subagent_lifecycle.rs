@@ -229,7 +229,7 @@ fn ensure_safe_store_dir(dir: &Path) -> Result<(), String> {
     }
 }
 
-fn prune_old_manifests_preserving(
+pub(crate) fn prune_old_manifests_preserving(
     dir: &Path,
     max_keep: usize,
     protected_path: Option<&Path>,
@@ -333,8 +333,8 @@ pub fn write_subagent_artifact(cwd: &Path, agent_id: &str, content: &str) -> Res
             ));
         }
     }
-    std::fs::write(&artifact_path, content)
-        .map_err(|err| format!("failed to write {}: {err}", artifact_path.display()))?;
+    crate::settings::write_file_atomic(&artifact_path, content.as_bytes(), true)
+        .map_err(|err| format!("failed to write {}: {err:#}", artifact_path.display()))?;
     Ok(artifact_path)
 }
 

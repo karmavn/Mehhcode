@@ -26,6 +26,24 @@ impl LoadSkillTool {
     }
 }
 
+fn is_protected_skill_relative_path(rel_norm: &str) -> bool {
+    let p = Path::new(rel_norm);
+    if p.components().any(|c| {
+        if let Component::Normal(part) = c {
+            let s = part.to_string_lossy();
+            s.eq_ignore_ascii_case("auth.json")
+                || s.eq_ignore_ascii_case("settings.json")
+                || s.eq_ignore_ascii_case(".env")
+                || s.to_ascii_lowercase().starts_with(".env.")
+        } else {
+            false
+        }
+    }) {
+        return true;
+    }
+    crate::tool_inspection::is_protected_resolved_path(rel_norm)
+}
+
 fn validate_relative_resource(raw: Option<&str>) -> Result<(&str, bool), String> {
     let trimmed = raw.map(str::trim).unwrap_or("");
     if trimmed.is_empty() || trimmed == "SKILL.md" {
@@ -44,17 +62,7 @@ fn validate_relative_resource(raw: Option<&str>) -> Result<(&str, bool), String>
     }
     for comp in p.components() {
         match comp {
-            Component::Normal(part) => {
-                let s = part.to_string_lossy();
-                if s.eq_ignore_ascii_case("auth.json")
-                    || s.eq_ignore_ascii_case("settings.json")
-                    || s.eq_ignore_ascii_case(".env")
-                    || s.to_ascii_lowercase().starts_with(".env.")
-                {
-                    return Err(format!("Access denied: '{trimmed}' is a protected path"));
-                }
-            }
-            Component::CurDir => {}
+            Component::Normal(_) | Component::CurDir => {}
             Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
                 return Err(format!(
                     "Invalid resource path '{trimmed}': path traversal outside skill directory is not allowed"
@@ -62,7 +70,7 @@ fn validate_relative_resource(raw: Option<&str>) -> Result<(&str, bool), String>
             }
         }
     }
-    if crate::tool_inspection::is_protected_resolved_path(&normalized) {
+    if is_protected_skill_relative_path(&normalized) {
         return Err(format!(
             "Access denied: '{trimmed}' is a protected path"
         ));
@@ -147,6 +155,14 @@ fn read_confined_skill_file(skill: &Skill, raw_resource: Option<&str>) -> Result
                         skill.name
                     )
                 });
+            }
+            if let Ok(resolved_rel) = norm_target.strip_prefix(&norm_base) {
+                let resolved_rel_norm = resolved_rel.to_string_lossy().replace('\\', "/");
+                if is_protected_skill_relative_path(&resolved_rel_norm) {
+                    return Err(format!(
+                        "Access denied: '{rel_norm}' resolves to a protected path"
+                    ));
+                }
             }
             if !canon_target.is_file() {
                 return Err(format!("Resource '{rel_norm}' is not a regular file"));

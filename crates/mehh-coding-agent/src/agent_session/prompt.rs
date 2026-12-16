@@ -545,54 +545,8 @@ impl AgentSession {
                     origin,
                 };
 
-                let mut transcript_intents: Vec<String> = Vec::new();
-                for msg in before_ctx.context.messages.iter().rev() {
-                    if transcript_intents.len() >= 12 {
-                        break;
-                    }
-                    match msg {
-                        Message::User(u) => {
-                            let text = match &u.content {
-                                UserContent::Text(t) => t.clone(),
-                                UserContent::Blocks(blocks) => blocks
-                                    .iter()
-                                    .filter_map(|b| match b {
-                                        mehh_ai::UserContentBlock::Text(tc) => {
-                                            Some(tc.text.as_str())
-                                        }
-                                        mehh_ai::UserContentBlock::Image(_) => None,
-                                    })
-                                    .collect::<Vec<_>>()
-                                    .join(" "),
-                            };
-                            let clipped = mehh_ai::truncate_utf8_with_ellipsis(
-                                text.trim().to_string(),
-                                200,
-                            );
-                            if !clipped.is_empty() {
-                                transcript_intents.push(format!("user: {clipped}"));
-                            }
-                        }
-                        Message::Assistant(a) => {
-                            let calls: Vec<String> = a
-                                .content
-                                .iter()
-                                .filter_map(|b| match b {
-                                    mehh_ai::AssistantContentBlock::ToolCall(tc) => {
-                                        Some(tc.name.clone())
-                                    }
-                                    _ => None,
-                                })
-                                .collect();
-                            if !calls.is_empty() {
-                                transcript_intents
-                                    .push(format!("assistant_tools: {}", calls.join(", ")));
-                            }
-                        }
-                        Message::System(_) | Message::ToolResult(_) => {}
-                    }
-                }
-                transcript_intents.reverse();
+                let transcript_intents =
+                    super::extract_transcript_intents(&before_ctx.context.messages);
 
                 let approval_h = mehh_ai::read_recover(&approval_slot).clone();
                 let res = inspection_mgr
@@ -898,8 +852,8 @@ impl AgentSession {
                                 });
                                 if !already_has_rf {
                                     append_text_to_tool_result(tr, rf_block);
+                                    tail_replacement = Some(Message::ToolResult(tr.clone()));
                                 }
-                                tail_replacement = Some(Message::ToolResult(tr.clone()));
                             }
                         }
                     }
@@ -974,6 +928,29 @@ impl AgentSession {
                                     if strip_generated_moim_from_user_message(&mut updated_user) {
                                         tail_replacement = Some(Message::User(updated_user));
                                     }
+                                }
+                            }
+                            if let Some(ref rf_block) = recent_manifest {
+                                let base_u = match tail_replacement.take() {
+                                    Some(Message::User(u)) => u,
+                                    other => {
+                                        tail_replacement = other;
+                                        tail_user.clone()
+                                    }
+                                };
+                                let has_rf = match &base_u.content {
+                                    UserContent::Text(t) => t.contains("<recent_files>"),
+                                    UserContent::Blocks(blocks) => blocks.iter().any(|b| match b {
+                                        mehh_ai::UserContentBlock::Text(tc) => {
+                                            tc.text.contains("<recent_files>")
+                                        }
+                                        _ => false,
+                                    }),
+                                };
+                                if !has_rf {
+                                    let mut updated_user = base_u;
+                                    append_moim_in_user_message(&mut updated_user, rf_block);
+                                    tail_replacement = Some(Message::User(updated_user));
                                 }
                             }
                         }
@@ -1261,11 +1238,14 @@ impl AgentSession {
     #[cfg(test)]
     pub fn finish_prompt(&mut self, new_messages: &[Message]) -> Result<()> {
         *mehh_ai::lock_recover(&self.active_cancel) = None;
-        if !new_messages.is_empty() {
-            self.session
-                .append_entries(new_messages.iter().cloned().map(|message| {
-                    crate::session::SessionEntryKind::Message { message }
-                }))?;
+        let sanitized_messages =
+            super::recent_files::strip_recent_files_from_messages(new_messages);
+        if !sanitized_messages.is_empty() {
+            self.session.append_entries(
+                sanitized_messages
+                    .into_iter()
+                    .map(|message| crate::session::SessionEntryKind::Message { message }),
+            )?;
         }
         let context_edits = self.take_and_build_pending_context_edit_entries();
         if !context_edits.is_empty() {
@@ -1296,10 +1276,11 @@ impl AgentSession {
                 rf_guard.mark_hydrated(&cid);
             }
         }
+        let sanitized_messages =
+            super::recent_files::strip_recent_files_from_messages(new_messages);
         let prepared = self.session.prepare_append_entries(
-            new_messages
-                .iter()
-                .cloned()
+            sanitized_messages
+                .into_iter()
                 .map(|message| crate::session::SessionEntryKind::Message { message }),
         )?;
         if !prepared.entries_is_empty() {
