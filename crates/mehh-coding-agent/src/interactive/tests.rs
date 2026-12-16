@@ -13327,3 +13327,70 @@ fn message_end_on_non_reasoning_response_does_not_bump_item_rev() {
         "MessageEnd on non-reasoning response must preserve cached streaming_md"
     );
 }
+
+#[tokio::test]
+async fn handoff_command_spawns_child_session_with_parent_link_and_clean_seed() {
+    let dir = crate::TempTestDir::new("handoff_cmd");
+    let mehh_dir = dir.path().join(".mehh");
+    std::fs::create_dir_all(&mehh_dir).unwrap();
+    std::fs::write(dir.path().join("MOIM.md"), "# MOIM\n- [ ] Task A\n").unwrap();
+    std::fs::write(
+        mehh_dir.join("features.json"),
+        r#"{"features":[{"id":"f1","passes":false}]}"#,
+    )
+    .unwrap();
+    std::fs::write(mehh_dir.join("progress.log"), "2026-12-16 initialized\n").unwrap();
+
+    // 1. Trusted, lazy (!header_persisted) parent falls back to session_id as parent_session.
+    let mut session = make_test_session_in(dir.path().to_path_buf());
+    session.trusted = true;
+    let orig_id = session.session.session_id().to_string();
+    let mut state = make_test_state();
+
+    let outcome = super::commands::handle_slash_command(
+        "/handoff Focus on f1 next",
+        &mut session,
+        &mut state,
+        None,
+    )
+    .await;
+    assert!(matches!(outcome, SlashCommandOutcome::Handled));
+    assert_ne!(session.session.session_id(), orig_id);
+    assert_eq!(
+        session.session.header().parent_session.as_deref(),
+        Some(orig_id.as_str())
+    );
+    let entries = session.session.active_path_entries();
+    assert_eq!(entries.len(), 1);
+    let seed_text = match &entries[0].kind {
+        crate::session::SessionEntryKind::CustomMessage {
+            custom_type,
+            content: mehh_ai::UserContent::Text(t),
+            ..
+        } => {
+            assert_eq!(custom_type, "handoff_seed");
+            t.clone()
+        }
+        other => panic!("expected CustomMessage handoff_seed, got {other:?}"),
+    };
+    assert!(seed_text.contains("Task A"), "seed missing MOIM.md: {seed_text}");
+    assert!(seed_text.contains("features.json") || seed_text.contains("\"f1\""), "seed missing features.json: {seed_text}");
+    assert!(seed_text.contains("initialized"), "seed missing progress.log: {seed_text}");
+    assert!(seed_text.contains("Focus on f1 next"), "seed missing user note: {seed_text}");
+
+    // 2. Untrusted session must NOT read workspace MOIM.md / features.json / progress.log.
+    let mut untrusted = make_test_session_in(dir.path().to_path_buf());
+    untrusted.trusted = false;
+    let mut state2 = make_test_state();
+    let _ = super::commands::handle_slash_command("/handoff", &mut untrusted, &mut state2, None).await;
+    let entries2 = untrusted.session.active_path_entries();
+    let seed2 = match &entries2[0].kind {
+        crate::session::SessionEntryKind::CustomMessage {
+            content: mehh_ai::UserContent::Text(t),
+            ..
+        } => t.clone(),
+        other => panic!("expected CustomMessage, got {other:?}"),
+    };
+    assert!(!seed2.contains("Task A"), "untrusted session must not read MOIM.md");
+    assert!(!seed2.contains("initialized"), "untrusted session must not read progress.log");
+}

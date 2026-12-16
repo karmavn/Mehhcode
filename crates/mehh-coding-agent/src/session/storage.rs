@@ -1318,6 +1318,36 @@ impl SessionManager {
         Ok(())
     }
 
+    /// Starts a fresh child session linked to the current session via `SessionHeader.parent_session`.
+    pub fn new_child_session(&mut self) -> Result<()> {
+        let parent_session = if self.header_persisted {
+            self.file_path
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned())
+                .or_else(|| Some(self.session_id().to_string()))
+        } else {
+            Some(self.session_id().to_string())
+        };
+        let id = Uuid::now_v7().to_string();
+        let timestamp = now_iso8601();
+        let mut new_header = self.header.clone();
+        new_header.id = id.clone();
+        new_header.timestamp = timestamp.clone();
+        new_header.parent_session = parent_session;
+
+        self.file_path = self.derive_child_session_path(&id, &timestamp);
+        self.header_persisted = false;
+
+        self.header = new_header;
+        self.entries.clear();
+        self.by_id.clear();
+        self.leaf_id = None;
+        self.needs_leading_newline = false;
+        self.skipped_entries = 0;
+
+        Ok(())
+    }
+
     fn derive_child_session_path(&self, session_id: &str, timestamp: &str) -> Option<PathBuf> {
         let existing_path = self.file_path.as_ref()?;
         let parent = existing_path

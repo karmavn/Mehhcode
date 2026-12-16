@@ -55,6 +55,7 @@ const BUILTIN_SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/scoped-models", "Configure models for quick cycling"),
     ("/help", "Show commands and shortcuts"),
     ("/new", "Start a fresh session"),
+    ("/handoff", "Start a clean child session seeded with MOIM, features, progress, and git status"),
     ("/sessions", "Switch session or start a new session"),
     ("/resume", "Resume a saved session"),
     ("/compact", "Summarize older history"),
@@ -890,6 +891,58 @@ Keybindings:
                 }
                 Err(e) => state.push_item(TranscriptItem::System(format!(
                     "Failed to start a new session: {e}"
+                ))),
+            }
+            SlashCommandOutcome::Handled
+        }
+        "/handoff" => {
+            let note = full_arg
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let seed = collect_handoff_seed_async(&session.cwd, session.trusted, note).await;
+            match session.session_mut().new_child_session() {
+                Ok(()) => {
+                    finish_interactive_session_switch(session, state).await;
+                    let parent_ref = session
+                        .session()
+                        .header()
+                        .parent_session
+                        .clone()
+                        .unwrap_or_default();
+                    let append_res = match session.session_mut().prepare_append_entries(
+                        std::iter::once(crate::session::SessionEntryKind::CustomMessage {
+                            custom_type: "handoff_seed".to_string(),
+                            content: mehh_ai::UserContent::Text(seed),
+                            display: Some(true),
+                            details: None,
+                        }),
+                    ) {
+                        Ok(prep) => {
+                            session
+                                .session_mut()
+                                .execute_prepared_append_async(prep)
+                                .await
+                                .map(|_| ())
+                        }
+                        Err(e) => Err(e),
+                    };
+                    state.status = None;
+                    super::state::sync_state_from_session(state, session);
+                    if let Err(e) = append_res {
+                        state.push_item(TranscriptItem::System(format!(
+                            "Started handoff child session {}, but failed to persist seed: {e}",
+                            session.session().session_id()
+                        )));
+                    } else {
+                        state.push_item(TranscriptItem::System(format!(
+                            "Handed off to clean child session {} (parent: {parent_ref})",
+                            session.session().session_id()
+                        )));
+                    }
+                }
+                Err(e) => state.push_item(TranscriptItem::System(format!(
+                    "Failed to start handoff child session: {e}"
                 ))),
             }
             SlashCommandOutcome::Handled
@@ -1981,6 +2034,115 @@ Keybindings:
         }
         _ => SlashCommandOutcome::NotACommand,
     }
+}
+
+fn read_handoff_file_bounded(cwd: &std::path::Path, rel: &str, max_bytes: usize, tail_only: bool) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let canon_cwd = std::fs::canonicalize(cwd).ok()?;
+    let target = canon_cwd.join(rel);
+    let meta = std::fs::symlink_metadata(&target).ok()?;
+    if crate::skills::is_link_metadata(&meta) || !meta.is_file() {
+        return None;
+    }
+    let canon_target = std::fs::canonicalize(&target).ok()?;
+    let norm_cwd = mehh_tools::core::context::normalize_path_for_comparison(&canon_cwd);
+    let norm_target = mehh_tools::core::context::normalize_path_for_comparison(&canon_target);
+    if !norm_target.starts_with(&norm_cwd) {
+        return None;
+    }
+    let mut file = std::fs::File::open(&canon_target).ok()?;
+    let len = file.metadata().ok()?.len() as usize;
+    let mut buf = Vec::with_capacity(len.min(max_bytes));
+    if tail_only && len > max_bytes {
+        let start = (len - max_bytes) as u64;
+        file.seek(SeekFrom::Start(start)).ok()?;
+        file.read_to_end(&mut buf).ok()?;
+        let lossy = String::from_utf8_lossy(&buf);
+        let trimmed = lossy.split_once('\n').map(|(_, rest)| rest).unwrap_or(&lossy);
+        return Some(trimmed.trim().to_string());
+    }
+    file.take(max_bytes as u64).read_to_end(&mut buf).ok()?;
+    if buf.contains(&0) {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&buf);
+    let clean = mehh_ai::strip_utf8_bom(&text).trim();
+    (!clean.is_empty()).then(|| clean.to_string())
+}
+
+async fn collect_handoff_seed_async(
+    cwd: &std::path::Path,
+    trusted: bool,
+    note: Option<String>,
+) -> String {
+    let mut sections = Vec::new();
+    sections.push("# Session Handoff".to_string());
+    if let Some(n) = note {
+        sections.push(format!("## Handoff Note\n{n}"));
+    }
+
+    if !trusted {
+        sections.push(
+            "Workspace files and git status were omitted because this workspace is untrusted."
+                .to_string(),
+        );
+        return sections.join("\n\n");
+    }
+
+    let cwd_owned = cwd.to_path_buf();
+    let files_fut = tokio::task::spawn_blocking(move || {
+        let moim = read_handoff_file_bounded(&cwd_owned, "MOIM.md", 8 * 1024, false);
+        let features =
+            read_handoff_file_bounded(&cwd_owned, ".mehh/features.json", 8 * 1024, false);
+        let progress =
+            read_handoff_file_bounded(&cwd_owned, ".mehh/progress.log", 4 * 1024, true);
+        (moim, features, progress)
+    });
+
+    let git_cwd = cwd.to_path_buf();
+    let git_fut = async move {
+        let mut cmd = tokio::process::Command::new("git");
+        cmd.args(["status", "--porcelain"])
+            .current_dir(&git_cwd)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true);
+        let out = tokio::time::timeout(std::time::Duration::from_secs(5), cmd.output())
+            .await
+            .ok()?
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let s = String::from_utf8_lossy(&out.stdout);
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        Some(mehh_ai::truncate_utf8_with_ellipsis(
+            trimmed.to_string(),
+            4 * 1024,
+        ))
+    };
+
+    let (files_res, git_status) = tokio::join!(files_fut, git_fut);
+    if let Ok((moim, features, progress)) = files_res {
+        if let Some(m) = moim {
+            sections.push(format!("## MOIM.md\n{m}"));
+        }
+        if let Some(f) = features {
+            sections.push(format!("## .mehh/features.json\n```json\n{f}\n```"));
+        }
+        if let Some(p) = progress {
+            sections.push(format!("## .mehh/progress.log (tail)\n{p}"));
+        }
+    }
+    if let Some(g) = git_status {
+        sections.push(format!("## git status --porcelain\n```\n{g}\n```"));
+    }
+
+    sections.join("\n\n")
 }
 
 pub(in crate::interactive) async fn finish_interactive_session_switch(

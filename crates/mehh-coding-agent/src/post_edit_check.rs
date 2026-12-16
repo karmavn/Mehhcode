@@ -104,6 +104,11 @@ pub(crate) fn level1_precheck_allowed(
             mgr.is_command_denied_by_rules("python -I", cwd)
                 && mgr.is_command_denied_by_rules("python3 -I", cwd)
         }),
+        "ts" | "tsx" | "mts" | "cts" => !inspector.is_some_and(|mgr| {
+            mgr.is_command_denied_by_rules("tsc --noEmit", cwd)
+                || mgr.is_command_denied_by_rules("node", cwd)
+        }),
+        "go" => !inspector.is_some_and(|mgr| mgr.is_command_denied_by_rules("go vet", cwd)),
         _ => false,
     }
 }
@@ -849,18 +854,19 @@ enum ToolchainCheckOutcome {
     NotFound,
 }
 
-async fn run_sandboxed_toolchain_check(
+async fn run_sandboxed_toolchain_check_with_env(
     program: &str,
     args: &[String],
     run_cwd: &Path,
     sandbox_cfg: &SandboxConfig,
     cancel: CancellationToken,
     proxy_pool: Option<&std::sync::Arc<mehh_sandbox::ProxyPool>>,
+    extra_env: Vec<(String, String)>,
 ) -> ToolchainCheckOutcome {
     if cancel.is_cancelled() {
         return ToolchainCheckOutcome::Passed;
     }
-    match mehh_tools::core::shell::run_program_sandboxed(
+    match mehh_tools::core::shell::run_program_sandboxed_with_env(
         program,
         args,
         run_cwd,
@@ -868,6 +874,7 @@ async fn run_sandboxed_toolchain_check(
         cancel,
         Some(sandbox_cfg),
         proxy_pool,
+        extra_env,
     )
     .await
     {
@@ -904,6 +911,86 @@ async fn run_sandboxed_toolchain_check(
     }
 }
 
+async fn run_sandboxed_toolchain_check(
+    program: &str,
+    args: &[String],
+    run_cwd: &Path,
+    sandbox_cfg: &SandboxConfig,
+    cancel: CancellationToken,
+    proxy_pool: Option<&std::sync::Arc<mehh_sandbox::ProxyPool>>,
+) -> ToolchainCheckOutcome {
+    run_sandboxed_toolchain_check_with_env(
+        program,
+        args,
+        run_cwd,
+        sandbox_cfg,
+        cancel,
+        proxy_pool,
+        Vec::new(),
+    )
+    .await
+}
+
+async fn find_nearest_file_within_cwd(
+    canon_file_in_cwd: &Path,
+    cwd: &Path,
+    target_name: &str,
+) -> Option<PathBuf> {
+    let canon_cwd = tokio::fs::canonicalize(cwd).await.ok()?;
+    let norm_cwd = mehh_tools::core::context::normalize_path_for_comparison(&canon_cwd);
+    let mut dir = canon_file_in_cwd.parent();
+    while let Some(d) = dir {
+        let norm_d = mehh_tools::core::context::normalize_path_for_comparison(d);
+        if !norm_d.starts_with(&norm_cwd) {
+            break;
+        }
+        let candidate = d.join(target_name);
+        if tokio::fs::metadata(&candidate)
+            .await
+            .is_ok_and(|m| m.is_file())
+        {
+            let clean_dir =
+                crate::settings::strip_windows_verbatim_prefix(&d.to_string_lossy()).into_owned();
+            return Some(PathBuf::from(clean_dir));
+        }
+        if norm_d == norm_cwd {
+            break;
+        }
+        dir = d.parent();
+    }
+    None
+}
+
+async fn find_nearest_tsc_script(canon_file_in_cwd: &Path, cwd: &Path) -> Option<PathBuf> {
+    let canon_cwd = tokio::fs::canonicalize(cwd).await.ok()?;
+    let norm_cwd = mehh_tools::core::context::normalize_path_for_comparison(&canon_cwd);
+    let mut dir = canon_file_in_cwd.parent();
+    while let Some(d) = dir {
+        let norm_d = mehh_tools::core::context::normalize_path_for_comparison(d);
+        if !norm_d.starts_with(&norm_cwd) {
+            break;
+        }
+        let candidate = d
+            .join("node_modules")
+            .join("typescript")
+            .join("bin")
+            .join("tsc");
+        if tokio::fs::metadata(&candidate)
+            .await
+            .is_ok_and(|m| m.is_file())
+        {
+            let clean = crate::settings::strip_windows_verbatim_prefix(&candidate.to_string_lossy())
+                .into_owned();
+            return Some(PathBuf::from(clean));
+        }
+        if norm_d == norm_cwd {
+            break;
+        }
+        dir = d.parent();
+    }
+    None
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn check_level1_batch(
     paths: &[PathBuf],
@@ -924,6 +1011,8 @@ async fn check_level1_batch(
     let mut diagnostics = Vec::new();
     let mut checked_cargo_pkgs: Vec<(PathBuf, Option<String>)> = Vec::new();
     let mut checked_py: Vec<PathBuf> = Vec::new();
+    let mut checked_ts: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut checked_go: Vec<(PathBuf, String)> = Vec::new();
 
     for path in paths {
         if cancel.is_cancelled() {
@@ -960,6 +1049,36 @@ async fn check_level1_batch(
             }
         } else if ext == "py" && !checked_py.contains(&canon_path) {
             checked_py.push(canon_path);
+        } else if matches!(ext.as_str(), "ts" | "tsx" | "mts" | "cts") {
+            if let (Some(tsconfig_dir), Some(tsc_script)) = (
+                find_nearest_file_within_cwd(&canon_path, cwd, "tsconfig.json").await,
+                find_nearest_tsc_script(&canon_path, cwd).await,
+            ) {
+                let pair = (tsconfig_dir, tsc_script);
+                if !checked_ts.contains(&pair) {
+                    checked_ts.push(pair);
+                }
+            }
+        } else if ext == "go" {
+            if let Some(go_mod_dir) = find_nearest_file_within_cwd(&canon_path, cwd, "go.mod").await
+            {
+                let pkg_arg = canon_path
+                    .parent()
+                    .and_then(|p| p.strip_prefix(&go_mod_dir).ok())
+                    .map(|rel| {
+                        let s = rel.to_string_lossy().replace('\\', "/");
+                        if s.is_empty() {
+                            ".".to_string()
+                        } else {
+                            format!("./{s}")
+                        }
+                    })
+                    .unwrap_or_else(|| ".".to_string());
+                let pair = (go_mod_dir, pkg_arg);
+                if !checked_go.contains(&pair) {
+                    checked_go.push(pair);
+                }
+            }
         }
     }
 
@@ -1036,6 +1155,66 @@ async fn check_level1_batch(
         if let ToolchainCheckOutcome::Failed(msg) = outcome {
             if !msg.is_empty() && msg != "(no output)" {
                 diagnostics.push(format!("python ast check failed:\n{msg}"));
+            }
+        }
+    }
+
+    for (tsconfig_dir, tsc_script) in checked_ts {
+        if cancel.is_cancelled() {
+            break;
+        }
+        let args = vec![
+            tsc_script.to_string_lossy().into_owned(),
+            "--noEmit".to_string(),
+            "--pretty".to_string(),
+            "false".to_string(),
+        ];
+        if let ToolchainCheckOutcome::Failed(msg) = run_sandboxed_toolchain_check(
+            "node",
+            &args,
+            &tsconfig_dir,
+            sandbox_cfg,
+            cancel.clone(),
+            proxy_pool,
+        )
+        .await
+        {
+            if !msg.is_empty() && msg != "(no output)" {
+                diagnostics.push(format!("tsc --noEmit failed:\n{msg}"));
+            }
+        }
+    }
+
+    for (go_mod_dir, pkg_arg) in checked_go {
+        if cancel.is_cancelled() {
+            break;
+        }
+        let temp_gocache =
+            std::env::temp_dir().join(format!("mehh-gocache-{}", uuid::Uuid::now_v7()));
+        let _ = tokio::fs::create_dir_all(&temp_gocache).await;
+        let args = vec!["vet".to_string(), pkg_arg];
+        let extra_env = vec![
+            ("GOPROXY".to_string(), "off".to_string()),
+            ("GOTOOLCHAIN".to_string(), "local".to_string()),
+            (
+                "GOCACHE".to_string(),
+                temp_gocache.to_string_lossy().into_owned(),
+            ),
+        ];
+        let outcome = run_sandboxed_toolchain_check_with_env(
+            "go",
+            &args,
+            &go_mod_dir,
+            sandbox_cfg,
+            cancel.clone(),
+            proxy_pool,
+            extra_env,
+        )
+        .await;
+        let _ = tokio::fs::remove_dir_all(&temp_gocache).await;
+        if let ToolchainCheckOutcome::Failed(msg) = outcome {
+            if !msg.is_empty() && msg != "(no output)" {
+                diagnostics.push(format!("go vet failed:\n{msg}"));
             }
         }
     }
@@ -1812,5 +1991,75 @@ fn foo<'a>(x: &'a str) -> &'static str {
         let valid_java = "class A {\n  String s = \"\"\"\n    { [ ( \\\n    \"\"\";\n}\n";
         assert_eq!(check_balanced_delimiters(valid_java, DelimiterLang::Java), None);
         assert!(check_balanced_delimiters("class A { void f( { } }", DelimiterLang::Java).is_some());
+    }
+
+    #[test]
+    fn post_edit_check_level1_precheck_and_command_selection_includes_tsc_and_go_vet() {
+        let dir = crate::TempTestDir::new("post_edit_ts_go");
+        let rt = AutoVerifyRuntime {
+            trusted: true,
+            no_approve: false,
+            auto_verify: Some(true),
+            harness_profile: crate::settings::HarnessProfile::Auto,
+        };
+        let ts_path = dir.path().join("src").join("app.ts");
+        let tsx_path = dir.path().join("src").join("App.tsx");
+        let go_path = dir.path().join("pkg").join("foo.go");
+
+        assert!(level1_precheck_allowed(
+            rt,
+            PermissionMode::SmartApprove,
+            SandboxPolicy::WorkspaceWrite,
+            &ts_path,
+            true,
+            false,
+            None,
+            dir.path(),
+        ));
+        assert!(level1_precheck_allowed(
+            rt,
+            PermissionMode::Auto,
+            SandboxPolicy::WorkspaceWrite,
+            &tsx_path,
+            true,
+            false,
+            None,
+            dir.path(),
+        ));
+        assert!(level1_precheck_allowed(
+            rt,
+            PermissionMode::SmartApprove,
+            SandboxPolicy::WorkspaceWrite,
+            &go_path,
+            true,
+            false,
+            None,
+            dir.path(),
+        ));
+
+        let mut store = crate::permissions::PermissionStore::default();
+        store
+            .add_rule(crate::permissions::PermissionRule {
+                tool_name: "bash".to_string(),
+                arg_prefix: Some("go vet".to_string()),
+                path_glob: None,
+                action: crate::permissions::PermissionAction::NeverAllow,
+            })
+            .unwrap();
+        let mgr = ToolInspectionManager::new_with_store(
+            PermissionMode::SmartApprove,
+            dir.path().to_path_buf(),
+            store,
+        );
+        assert!(!level1_precheck_allowed(
+            rt,
+            PermissionMode::SmartApprove,
+            SandboxPolicy::WorkspaceWrite,
+            &go_path,
+            true,
+            false,
+            Some(&mgr),
+            dir.path(),
+        ));
     }
 }

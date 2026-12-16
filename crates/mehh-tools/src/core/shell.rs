@@ -1167,10 +1167,35 @@ pub async fn run_program_sandboxed(
     sandbox_config: Option<&mehh_sandbox::SandboxConfig>,
     proxy_pool: Option<&std::sync::Arc<mehh_sandbox::ProxyPool>>,
 ) -> Result<ShellOutcome, String> {
+    run_program_sandboxed_with_env(
+        program,
+        args,
+        cwd,
+        timeout_ms,
+        cancel,
+        sandbox_config,
+        proxy_pool,
+        Vec::new(),
+    )
+    .await
+}
+
+/// Runs a fixed-argument program inside the sandbox with explicit extra environment variables.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_program_sandboxed_with_env(
+    program: &str,
+    args: &[String],
+    cwd: &Path,
+    timeout_ms: u64,
+    cancel: CancellationToken,
+    sandbox_config: Option<&mehh_sandbox::SandboxConfig>,
+    proxy_pool: Option<&std::sync::Arc<mehh_sandbox::ProxyPool>>,
+    extra_env: Vec<(String, String)>,
+) -> Result<ShellOutcome, String> {
     let spec = CommandSpec {
         program: program.to_string(),
         args: args.to_vec(),
-        extra_env: Vec::new(),
+        extra_env,
     };
     run_command_spec_with_config(
         spec,
