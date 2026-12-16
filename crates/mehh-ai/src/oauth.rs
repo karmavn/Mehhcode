@@ -913,25 +913,32 @@ pub fn normalize_lock_path(path: &std::path::Path) -> std::path::PathBuf {
     }
     #[cfg(any(windows, target_os = "macos"))]
     {
-        let s = resolved.to_string_lossy();
-        #[cfg(windows)]
-        let stripped = {
-            let bytes = s.as_bytes();
-            if bytes.len() >= 8 && bytes[..8].eq_ignore_ascii_case(br"\\?\UNC\") {
-                format!(r"\\{}", &s[8..])
-            } else if let Some(rest) = s.strip_prefix(r"\\?\") {
-                rest.to_string()
-            } else {
-                s.into_owned()
-            }
-        };
-        #[cfg(not(windows))]
-        let stripped = s.into_owned();
-        std::path::PathBuf::from(stripped.to_ascii_lowercase())
+        let stripped = strip_win_verbatim_path(&resolved);
+        std::path::PathBuf::from(stripped.to_string_lossy().to_ascii_lowercase())
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     {
         resolved
+    }
+}
+
+/// Strips Windows verbatim `\\?\` / `\\?\UNC\` prefixes without changing case.
+pub fn strip_win_verbatim_path(path: &std::path::Path) -> std::path::PathBuf {
+    #[cfg(windows)]
+    {
+        let raw = path.to_string_lossy();
+        let bytes = raw.as_bytes();
+        if bytes.len() >= 8 && bytes[..8].eq_ignore_ascii_case(br"\\?\UNC\") {
+            std::path::PathBuf::from(format!(r"\\{}", &raw[8..]))
+        } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+            std::path::PathBuf::from(rest)
+        } else {
+            path.to_path_buf()
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        path.to_path_buf()
     }
 }
 

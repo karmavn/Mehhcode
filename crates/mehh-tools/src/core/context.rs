@@ -10,69 +10,8 @@ pub enum PathPolicy {
     WorkspaceOnly(Vec<PathBuf>),
 }
 
-fn resolve_lossy_components(anchored: &Path, depth: u8) -> Result<(PathBuf, bool), String> {
-    const MAX_SYMLINK_HOPS: u8 = 40;
-    let mut acc = PathBuf::new();
-    let mut escaped_above_root = false;
-    let comps: Vec<Component<'_>> = anchored.components().collect();
-
-    for (idx, component) in comps.iter().enumerate() {
-        match component {
-            Component::Prefix(prefix) => {
-                acc.push(prefix.as_os_str());
-            }
-            Component::RootDir => {
-                acc.push(Component::RootDir);
-                if let Ok(canon) = acc.canonicalize() {
-                    acc = canon;
-                }
-            }
-            Component::CurDir => {}
-            Component::Normal(seg) => {
-                acc.push(seg);
-                match std::fs::symlink_metadata(&acc) {
-                    Ok(meta) if meta.file_type().is_symlink() => {
-                        if depth >= MAX_SYMLINK_HOPS {
-                            return Err(format!(
-                                "Too many levels of symbolic links resolving {}",
-                                anchored.display()
-                            ));
-                        }
-                        let raw_target = std::fs::read_link(&acc).map_err(|e| {
-                            format!("Failed to read symbolic link {}: {e}", acc.display())
-                        })?;
-                        let mut next_path = if raw_target.is_absolute() {
-                            raw_target
-                        } else {
-                            acc.parent().unwrap_or_else(|| Path::new("")).join(raw_target)
-                        };
-                        for rem in &comps[idx + 1..] {
-                            next_path.push(rem.as_os_str());
-                        }
-                        let (resolved, sub_escaped) =
-                            resolve_lossy_components(&next_path, depth + 1)?;
-                        return Ok((resolved, escaped_above_root || sub_escaped));
-                    }
-                    Ok(_) => {
-                        if let Ok(canon) = acc.canonicalize() {
-                            acc = canon;
-                        }
-                    }
-                    Err(_) => {}
-                }
-            }
-            Component::ParentDir => {
-                if matches!(acc.components().next_back(), Some(Component::Normal(_))) {
-                    acc.pop();
-                } else {
-                    escaped_above_root = true;
-                    acc.push(Component::ParentDir);
-                }
-            }
-        }
-    }
-
-    Ok((acc, escaped_above_root))
+fn resolve_lossy_components(anchored: &Path, _depth: u8) -> Result<(PathBuf, bool), String> {
+    mehh_ai::resolve_path_components(anchored, false, false)
 }
 
 fn canonicalize_lossy_checked(path: &Path) -> Result<(PathBuf, bool), String> {

@@ -281,23 +281,7 @@ pub(crate) async fn format_fetch_content_async(
     .map_err(|e| format!("Failed joining web fetch spill task: {e}"))?
 }
 
-fn byte_index_at_char(s: &str, char_count: usize) -> usize {
-    s.char_indices()
-        .nth(char_count)
-        .map(|(idx, _)| idx)
-        .unwrap_or(s.len())
-}
-
-fn byte_index_at_char_from_end(s: &str, tail_chars: usize) -> usize {
-    if tail_chars == 0 {
-        return s.len();
-    }
-    s.char_indices()
-        .rev()
-        .nth(tail_chars - 1)
-        .map(|(idx, _)| idx)
-        .unwrap_or(0)
-}
+use mehh_ai::{byte_index_at_char, byte_index_at_char_from_end};
 
 /// Returns the canonical per-user directory used by `web_fetch` spill files.
 pub fn spill_dir() -> PathBuf {

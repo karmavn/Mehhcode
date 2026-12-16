@@ -225,63 +225,14 @@ fn read_mcp_config_file(path: &Path) -> anyhow::Result<Option<McpConfigFile>> {
     Ok(Some(parsed))
 }
 
-fn non_empty_env_os_from<F>(name: &str, mut get_var: F) -> Option<std::ffi::OsString>
-where
-    F: FnMut(&str) -> Option<std::ffi::OsString>,
-{
-    get_var(name).filter(|v| !v.to_string_lossy().trim().is_empty())
-}
-
-pub(crate) fn resolve_home_dir_with<F>(mut get_var: F, windows_precedence: bool) -> Option<PathBuf>
-where
-    F: FnMut(&str) -> Option<std::ffi::OsString>,
-{
-    let home = if windows_precedence {
-        non_empty_env_os_from("USERPROFILE", &mut get_var)
-            .or_else(|| non_empty_env_os_from("HOME", &mut get_var))
-            .or_else(|| {
-                let drive = non_empty_env_os_from("HOMEDRIVE", &mut get_var)?;
-                let path = non_empty_env_os_from("HOMEPATH", &mut get_var)?;
-                let mut combined = drive;
-                combined.push(path);
-                Some(combined)
-            })
-    } else {
-        non_empty_env_os_from("HOME", &mut get_var)
-            .or_else(|| non_empty_env_os_from("USERPROFILE", &mut get_var))
-    };
-    home.map(PathBuf::from)
-}
-
-/// Resolves the user home directory consistently with environment precedence.
-pub(crate) fn user_home_dir() -> Option<PathBuf> {
-    resolve_home_dir_with(|k| std::env::var_os(k), cfg!(windows))
-}
+#[cfg(test)]
+pub(crate) use mehh_ai::resolve_home_dir_with;
+pub(crate) use mehh_ai::{strip_win_verbatim_path, user_home_dir};
 
 /// Returns the path to the global user MCP configuration: `~/.mehh/agent/mcp.json`.
 pub fn global_mcp_config_path() -> Option<PathBuf> {
     let home = user_home_dir()?;
     Some(home.join(".mehh").join("agent").join("mcp.json"))
-}
-
-/// Strips Windows verbatim `\\?\` / `\\?\UNC\` prefixes for display and comparison.
-fn strip_win_verbatim_path(path: &Path) -> PathBuf {
-    #[cfg(windows)]
-    {
-        let raw = path.to_string_lossy();
-        let bytes = raw.as_bytes();
-        if bytes.len() >= 8 && bytes[..8].eq_ignore_ascii_case(br"\\?\UNC\") {
-            PathBuf::from(format!(r"\\{}", &raw[8..]))
-        } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
-            PathBuf::from(rest)
-        } else {
-            path.to_path_buf()
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        path.to_path_buf()
-    }
 }
 
 fn path_components_within(path: &Path, root: &Path) -> bool {
@@ -309,75 +260,8 @@ fn path_components_within(path: &Path, root: &Path) -> bool {
     true
 }
 
-fn resolve_components_fail_closed(anchored: &Path, depth: u8) -> anyhow::Result<(PathBuf, bool)> {
-    use std::path::Component;
-
-    const MAX_SYMLINK_HOPS: u8 = 40;
-    let mut acc = PathBuf::new();
-    let mut escaped_above_root = false;
-    let comps: Vec<Component<'_>> = anchored.components().collect();
-
-    for (idx, component) in comps.iter().enumerate() {
-        match component {
-            Component::Prefix(prefix) => {
-                acc.push(prefix.as_os_str());
-            }
-            Component::RootDir => {
-                acc.push(Component::RootDir);
-                if let Ok(canon) = std::fs::canonicalize(&acc) {
-                    acc = strip_win_verbatim_path(&canon);
-                }
-            }
-            Component::CurDir => {}
-            Component::Normal(seg) => {
-                acc.push(seg);
-                match std::fs::symlink_metadata(&acc) {
-                    Ok(meta) if meta.file_type().is_symlink() => {
-                        if depth >= MAX_SYMLINK_HOPS {
-                            anyhow::bail!(
-                                "Too many levels of symbolic links resolving MCP cwd '{}'",
-                                anchored.display()
-                            );
-                        }
-                        let raw_target = std::fs::read_link(&acc).with_context(|| {
-                            format!("Failed to read symbolic link '{}'", acc.display())
-                        })?;
-                        let mut next_path = if raw_target.is_absolute() {
-                            raw_target
-                        } else {
-                            acc.parent().unwrap_or_else(|| Path::new("")).join(raw_target)
-                        };
-                        for rem in &comps[idx + 1..] {
-                            next_path.push(rem.as_os_str());
-                        }
-                        let (resolved, sub_escaped) =
-                            resolve_components_fail_closed(&next_path, depth + 1)?;
-                        return Ok((resolved, escaped_above_root || sub_escaped));
-                    }
-                    Ok(_) => {
-                        if let Ok(canon) = std::fs::canonicalize(&acc) {
-                            acc = strip_win_verbatim_path(&canon);
-                        }
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(e) => {
-                        return Err(e)
-                            .with_context(|| format!("Failed to inspect MCP cwd '{}'", acc.display()));
-                    }
-                }
-            }
-            Component::ParentDir => {
-                if matches!(acc.components().next_back(), Some(Component::Normal(_))) {
-                    acc.pop();
-                } else {
-                    escaped_above_root = true;
-                    acc.push(Component::ParentDir);
-                }
-            }
-        }
-    }
-
-    Ok((acc, escaped_above_root))
+fn resolve_components_fail_closed(anchored: &Path, _depth: u8) -> anyhow::Result<(PathBuf, bool)> {
+    mehh_ai::resolve_path_components(anchored, true, true).map_err(|e| anyhow::anyhow!(e))
 }
 
 fn resolve_path_fail_closed(path: &Path) -> anyhow::Result<PathBuf> {

@@ -3,7 +3,6 @@
   "legacy_verbatim_strip_files": [
     "crates/mehh-ai/src/oauth.rs",
     "crates/mehh-coding-agent/src/settings.rs",
-    "crates/mehh-mcp/src/config.rs",
     "crates/mehh-sandbox/src/prepare.rs"
   ],
   "sibling_families": {

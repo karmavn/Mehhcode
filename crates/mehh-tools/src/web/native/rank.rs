@@ -5,7 +5,6 @@ use std::collections::{HashMap, HashSet};
 
 use reqwest::Url;
 
-use crate::core::output::floor_char_boundary;
 use crate::web::types::SearchHit;
 
 const RRF_K: f64 = 60.0;
@@ -671,19 +670,7 @@ fn split_markdown_blocks(trimmed_md: &str) -> Vec<&str> {
     blocks
 }
 
-fn truncate_with_ellipsis(s: &str, max_chars: usize) -> String {
-    if s.chars().count() <= max_chars {
-        return s.to_string();
-    }
-    if max_chars <= 3 {
-        let cut = byte_cut_chars(s, max_chars);
-        return s[..cut].to_string();
-    }
-    let cut = byte_cut_chars(s, max_chars - 3);
-    let mut truncated = s[..cut].trim_end().to_string();
-    truncated.push_str("...");
-    truncated
-}
+use mehh_ai::truncate_with_ellipsis;
 
 pub(crate) fn extract_relevant_passages_scored(
     query_terms: &[String],
@@ -810,16 +797,6 @@ pub(crate) fn extract_relevant_passages_scored(
         text: out,
         matched_query: true,
     })
-}
-
-fn byte_cut_chars(s: &str, max_chars: usize) -> usize {
-    if max_chars == 0 {
-        return 0;
-    }
-    match s.char_indices().nth(max_chars) {
-        Some((idx, _)) => floor_char_boundary(s, idx),
-        None => s.len(),
-    }
 }
 
 #[cfg(test)]

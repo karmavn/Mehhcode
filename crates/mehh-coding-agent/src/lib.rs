@@ -72,42 +72,10 @@ pub use tool_inspection::*;
 pub use tool_search::*;
 pub use trust::*;
 
-fn non_empty_env_path(key: &str) -> Option<std::path::PathBuf> {
-    let raw = std::env::var_os(key)?;
-    if raw.to_string_lossy().trim().is_empty() {
-        return None;
-    }
-    Some(std::path::PathBuf::from(raw))
-}
-
 /// Returns the current user's home directory with OS-appropriate precedence
 /// (`USERPROFILE` -> `HOME` -> `HOMEDRIVE`+`HOMEPATH` on Windows; `HOME` -> `USERPROFILE` on Unix),
 /// ignoring unset or whitespace-only values.
-pub(crate) fn user_home_dir() -> Option<std::path::PathBuf> {
-    #[cfg(windows)]
-    {
-        if let Some(path) = non_empty_env_path("USERPROFILE").or_else(|| non_empty_env_path("HOME"))
-        {
-            return Some(path);
-        }
-        if let (Some(drive), Some(homepath)) =
-            (std::env::var_os("HOMEDRIVE"), std::env::var_os("HOMEPATH"))
-        {
-            if !drive.to_string_lossy().trim().is_empty()
-                && !homepath.to_string_lossy().trim().is_empty()
-            {
-                let mut combined = drive;
-                combined.push(homepath);
-                return Some(std::path::PathBuf::from(combined));
-            }
-        }
-        None
-    }
-    #[cfg(not(windows))]
-    {
-        non_empty_env_path("HOME").or_else(|| non_empty_env_path("USERPROFILE"))
-    }
-}
+pub(crate) use mehh_ai::user_home_dir;
 
 /// Serializes tests that mutate process-global environment variables.
 #[cfg(test)]

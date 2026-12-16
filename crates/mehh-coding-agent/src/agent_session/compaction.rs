@@ -20,33 +20,7 @@ pub(crate) fn provider_allows_missing_api_key(model: &Model) -> bool {
         .unwrap_or(false)
 }
 
-fn clip_utf8_prefix(s: &str, max_bytes: usize) -> &str {
-    if s.len() <= max_bytes {
-        return s;
-    }
-    let mut end = 0usize;
-    for (idx, ch) in s.char_indices() {
-        let next = idx + ch.len_utf8();
-        if next > max_bytes {
-            break;
-        }
-        end = next;
-    }
-    &s[..end]
-}
-
-fn clip_utf8_suffix(s: &str, max_bytes: usize) -> &str {
-    if s.len() <= max_bytes {
-        return s;
-    }
-    let min_start = s.len().saturating_sub(max_bytes);
-    let start = s
-        .char_indices()
-        .map(|(idx, _)| idx)
-        .find(|&idx| idx >= min_start)
-        .unwrap_or(s.len());
-    &s[start..]
-}
+use mehh_ai::{clip_utf8_prefix, clip_utf8_suffix};
 
 #[derive(Clone, Copy)]
 enum TruncationNoticeMode {

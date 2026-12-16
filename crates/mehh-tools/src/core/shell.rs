@@ -62,72 +62,34 @@ pub(crate) fn parse_timeout_ms(params: &Map<String, Value>) -> u64 {
         .unwrap_or(DEFAULT_TIMEOUT_MS)
 }
 
+fn needs_terminal_clean(raw: &str) -> bool {
+    if raw
+        .bytes()
+        .any(|b| (b < 0x20 && b != b'\n' && b != b'\t') || b == 0x7f)
+    {
+        return true;
+    }
+    if raw.is_ascii() {
+        return false;
+    }
+    raw.chars().any(mehh_ai::is_c1_or_bidi_control)
+}
+
 pub(crate) fn clean_terminal_output(raw: &str) -> std::borrow::Cow<'_, str> {
-    if !raw.bytes().any(|b| b == 0x1b || b == b'\r') {
+    if !needs_terminal_clean(raw) {
         return std::borrow::Cow::Borrowed(raw);
     }
 
-    let mut stripped = String::with_capacity(raw.len());
-    let mut chars = raw.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\x1b' {
-            match chars.peek().copied() {
-                // CSI sequence: ESC [ <params/intermediates> <final byte 0x40..=0x7E>
-                Some('[') => {
-                    chars.next();
-                    while let Some(&nc) = chars.peek() {
-                        if ('\u{0020}'..='\u{007e}').contains(&nc) {
-                            chars.next();
-                            if ('@'..='~').contains(&nc) {
-                                break;
-                            }
-                        } else {
-                            break;
-                        }
-                    }
-                }
-                // String-terminated sequences: OSC (]), DCS (P), APC (_), PM (^), SOS (X) -> BEL or ST (ESC \)
-                Some(']' | 'P' | '_' | '^' | 'X') => {
-                    chars.next();
-                    while let Some(nc) = chars.next() {
-                        if nc == '\x07' {
-                            break;
-                        }
-                        if nc == '\n' {
-                            stripped.push('\n');
-                            break;
-                        }
-                        if nc == '\x1b' && chars.peek() == Some(&'\\') {
-                            chars.next();
-                            break;
-                        }
-                    }
-                }
-                // 3-char charset designator sequences: ESC ( X, ESC ) X, ESC * X, ESC + X
-                Some('(' | ')' | '*' | '+') => {
-                    chars.next();
-                    if let Some(&nc) = chars.peek() {
-                        if ('\u{0020}'..='\u{007e}').contains(&nc) {
-                            chars.next();
-                        }
-                    }
-                }
-                // 2-char Fe escape sequence: ESC @..=_
-                Some(nc) if ('@'..='_').contains(&nc) => {
-                    chars.next();
-                }
-                _ => {}
-            }
-            continue;
-        }
-        if c == '\r' && chars.peek() == Some(&'\n') {
-            chars.next();
-            stripped.push('\n');
-            continue;
-        }
-        stripped.push(c);
+    let mut stripped = mehh_ai::strip_ansi_control_and_bidi(raw, true, true);
+    if !stripped.contains('\r') {
+        return std::borrow::Cow::Owned(stripped);
     }
 
+    // Normalize CRLF -> LF before running progress-bar `\r` collapse so
+    // ordinary CRLF lines do not trigger single-line overwrite stripping.
+    if stripped.contains("\r\n") {
+        stripped = stripped.replace("\r\n", "\n");
+    }
     if !stripped.contains('\r') {
         return std::borrow::Cow::Owned(stripped);
     }
@@ -190,17 +152,7 @@ fn is_build_noise_line(cleaned_line: &str) -> bool {
 }
 
 fn truncate_line_chars(line: &str, max_chars: usize, suffix: &str) -> String {
-    if line.chars().count() <= max_chars {
-        return line.to_string();
-    }
-    let keep = max_chars.saturating_sub(suffix.chars().count());
-    let byte_target = line
-        .char_indices()
-        .nth(keep)
-        .map(|(i, _)| i)
-        .unwrap_or(line.len());
-    let safe_end = floor_char_boundary(line, byte_target);
-    format!("{}{}", &line[..safe_end], suffix)
+    mehh_ai::truncate_chars_with_suffix(line, max_chars, suffix, false)
 }
 
 fn push_build_noise_run(out: &mut Vec<String>, run: &[&str]) {
@@ -1446,85 +1398,33 @@ async fn run_command_spec_with_config(
     }));
     drop(tx);
 
-    let half_buf = MAX_STREAMING_PREVIEW_BYTES / 2;
-    let mut captured = HeadTailCapture::new(half_buf, half_buf);
-    let mut last_update = Instant::now()
-        .checked_sub(UPDATE_THROTTLE)
-        .unwrap_or_else(Instant::now);
+    let SubprocessStreamResult {
+        mut captured,
+        exit_status,
+        action,
+    } = {
+        let wait_fut = async {
+            child
+                .wait()
+                .await
+                .map_err(|e| format!("Failed to wait for command: {e}"))
+        };
+        drive_subprocess_streaming(
+            &mut rx,
+            deadline,
+            &cancel,
+            on_update.as_ref(),
+            redact_updates,
+            wait_fut,
+        )
+        .await?
+    };
 
-    let mut exit_status = None;
-    let mut aborted_reason = None;
-    let mut rx_closed = false;
-    let mut grace: Option<Pin<Box<Sleep>>> = None;
-    let mut post_exit_deadline: Option<tokio::time::Instant> = None;
-    let mut grace_expired = false;
-
-    loop {
-        tokio::select! {
-            _ = cancel.cancelled(), if aborted_reason.is_none() => {
-                #[cfg(any(unix, windows))]
-                terminate_guarded_tree(&mut child, &mut pg_guard).await;
-                #[cfg(not(any(unix, windows)))]
-                kill_process_tree(&mut child, spawn_pid).await;
-                aborted_reason = Some("Command aborted".to_string());
-                break;
-            }
-            _ = &mut deadline, if aborted_reason.is_none() && exit_status.is_none() => {
-                #[cfg(any(unix, windows))]
-                terminate_guarded_tree(&mut child, &mut pg_guard).await;
-                #[cfg(not(any(unix, windows)))]
-                kill_process_tree(&mut child, spawn_pid).await;
-                aborted_reason = Some(format!("Command timed out after {timeout_ms}ms"));
-                break;
-            }
-            maybe_chunk = rx.recv(), if !rx_closed => {
-                match maybe_chunk {
-                    Some(chunk) => {
-                        captured.extend(&chunk);
-                        if let Some(max_dl) = post_exit_deadline {
-                            let next_grace = (tokio::time::Instant::now() + PIPE_GRACE).min(max_dl);
-                            grace = Some(Box::pin(tokio::time::sleep_until(next_grace)));
-                        }
-                        if let Some(cb) = on_update.as_ref() {
-                            if last_update.elapsed() >= UPDATE_THROTTLE {
-                                cb(mehh_agent::AgentToolResult::text(preview_text_for_update(
-                                    &captured.format(),
-                                    redact_updates,
-                                )));
-                                last_update = Instant::now();
-                            }
-                        }
-                    }
-                    None => rx_closed = true,
-                }
-            }
-            status = child.wait(), if exit_status.is_none() => {
-                match status {
-                    Ok(s) => {
-                        exit_status = Some(s);
-                        let now = tokio::time::Instant::now();
-                        let max_dl = now + MAX_POST_EXIT_GRACE;
-                        post_exit_deadline = Some(max_dl);
-                        grace = Some(Box::pin(tokio::time::sleep_until((now + PIPE_GRACE).min(max_dl))));
-                    }
-                    Err(e) => return Err(format!("Failed to wait for command: {e}")),
-                }
-            }
-            _ = wait_grace(&mut grace), if exit_status.is_some() && !rx_closed => {
-                // The shell exited but a background child still holds the
-                // pipe. Stop waiting and reap the whole process group.
-                #[cfg(any(unix, windows))]
-                terminate_guarded_tree(&mut child, &mut pg_guard).await;
-                #[cfg(not(any(unix, windows)))]
-                kill_process_tree(&mut child, spawn_pid).await;
-                grace_expired = true;
-                break;
-            }
-        }
-
-        if rx_closed && exit_status.is_some() {
-            break;
-        }
+    if action.interrupted() {
+        #[cfg(any(unix, windows))]
+        terminate_guarded_tree(&mut child, &mut pg_guard).await;
+        #[cfg(not(any(unix, windows)))]
+        kill_process_tree(&mut child, spawn_pid).await;
     }
 
     // Drain chunks already buffered before break (timeout, cancel, or pipe grace)
@@ -1533,25 +1433,7 @@ async fn run_command_spec_with_config(
         captured.extend(&chunk);
     }
 
-    let raw_bytes = captured.raw_bytes();
-    let mut text = captured.format();
-    if let Some(reason) = initial_status.as_ref().and_then(|s| s.degraded_reason()) {
-        text = format!("[sandbox degraded: {reason}]\n{text}");
-    }
-    let (text, secrets_redacted) = if redact_updates {
-        let (redacted, summary) = mehh_sandbox::redact_secrets(&text);
-        (redacted, summary.count)
-    } else {
-        (text, 0)
-    };
-    let sent_bytes = if raw_bytes == 0 { 0 } else { text.len() };
-
-    if aborted_reason.is_some() || grace_expired {
-        if let Some(cb) = on_update.as_ref() {
-            if !captured.is_empty() {
-                cb(mehh_agent::AgentToolResult::text(text.clone()));
-            }
-        }
+    if action.interrupted() {
         if let Some(handle) = out_handle.0.take() {
             handle.abort();
         }
@@ -1576,13 +1458,188 @@ async fn run_command_spec_with_config(
     #[cfg(any(unix, windows))]
     pg_guard.disarm();
 
-    let blocked_network = active_proxy
+    Ok(build_subprocess_shell_outcome(
+        &captured,
+        exit_status,
+        action,
+        timeout_ms,
+        SubprocessOutcomeMeta {
+            diagnostic_prefix: None,
+            sandbox_config,
+            initial_status,
+            active_proxy,
+            redact_updates,
+            on_update: on_update.as_ref(),
+        },
+    ))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SelectAction {
+    Completed,
+    Cancelled,
+    TimedOut,
+    GraceExpired,
+}
+
+impl SelectAction {
+    fn interrupted(self) -> bool {
+        self != Self::Completed
+    }
+
+    fn aborted_reason(self, timeout_ms: u64) -> Option<String> {
+        match self {
+            Self::Cancelled => Some("Command aborted".to_string()),
+            Self::TimedOut => Some(format!("Command timed out after {timeout_ms}ms")),
+            Self::Completed | Self::GraceExpired => None,
+        }
+    }
+}
+
+struct SubprocessStreamResult {
+    captured: HeadTailCapture,
+    exit_status: Option<std::process::ExitStatus>,
+    action: SelectAction,
+}
+
+struct SubprocessOutcomeMeta<'a> {
+    diagnostic_prefix: Option<String>,
+    sandbox_config: Option<&'a mehh_sandbox::SandboxConfig>,
+    initial_status: Option<mehh_sandbox::SandboxStatus>,
+    active_proxy: Option<mehh_sandbox::PooledProxyLease>,
+    redact_updates: bool,
+    on_update: Option<&'a AgentToolUpdateCallback>,
+}
+
+async fn drive_subprocess_streaming<W>(
+    rx: &mut tokio::sync::mpsc::Receiver<Vec<u8>>,
+    mut deadline: Pin<&mut Sleep>,
+    cancel: &CancellationToken,
+    on_update: Option<&AgentToolUpdateCallback>,
+    redact_updates: bool,
+    wait_fut: W,
+) -> Result<SubprocessStreamResult, String>
+where
+    W: std::future::Future<Output = Result<std::process::ExitStatus, String>>,
+{
+    let half_buf = MAX_STREAMING_PREVIEW_BYTES / 2;
+    let mut captured = HeadTailCapture::new(half_buf, half_buf);
+    let mut last_update = Instant::now()
+        .checked_sub(UPDATE_THROTTLE)
+        .unwrap_or_else(Instant::now);
+
+    let mut exit_status = None;
+    let mut rx_closed = false;
+    let mut grace: Option<Pin<Box<Sleep>>> = None;
+    let mut post_exit_deadline: Option<tokio::time::Instant> = None;
+    let mut action = SelectAction::Completed;
+
+    tokio::pin!(wait_fut);
+
+    loop {
+        tokio::select! {
+            _ = cancel.cancelled() => {
+                action = SelectAction::Cancelled;
+                break;
+            }
+            _ = &mut deadline, if exit_status.is_none() => {
+                action = SelectAction::TimedOut;
+                break;
+            }
+            maybe_chunk = rx.recv(), if !rx_closed => {
+                match maybe_chunk {
+                    Some(chunk) => {
+                        captured.extend(&chunk);
+                        if let Some(max_dl) = post_exit_deadline {
+                            let next_grace = (tokio::time::Instant::now() + PIPE_GRACE).min(max_dl);
+                            grace = Some(Box::pin(tokio::time::sleep_until(next_grace)));
+                        }
+                        if let Some(cb) = on_update {
+                            if last_update.elapsed() >= UPDATE_THROTTLE {
+                                cb(mehh_agent::AgentToolResult::text(preview_text_for_update(
+                                    &captured.format(),
+                                    redact_updates,
+                                )));
+                                last_update = Instant::now();
+                            }
+                        }
+                    }
+                    None => rx_closed = true,
+                }
+            }
+            status = &mut wait_fut, if exit_status.is_none() => {
+                match status {
+                    Ok(s) => {
+                        exit_status = Some(s);
+                        let now = tokio::time::Instant::now();
+                        let max_dl = now + MAX_POST_EXIT_GRACE;
+                        post_exit_deadline = Some(max_dl);
+                        grace = Some(Box::pin(tokio::time::sleep_until((now + PIPE_GRACE).min(max_dl))));
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            _ = wait_grace(&mut grace), if exit_status.is_some() && !rx_closed => {
+                action = SelectAction::GraceExpired;
+                break;
+            }
+        }
+
+        if rx_closed && exit_status.is_some() {
+            break;
+        }
+    }
+
+    Ok(SubprocessStreamResult {
+        captured,
+        exit_status,
+        action,
+    })
+}
+
+fn build_subprocess_shell_outcome(
+    captured: &HeadTailCapture,
+    exit_status: Option<std::process::ExitStatus>,
+    action: SelectAction,
+    timeout_ms: u64,
+    meta: SubprocessOutcomeMeta<'_>,
+) -> ShellOutcome {
+    let raw_bytes = captured.raw_bytes();
+    let mut text = captured.format();
+    if let Some(diag) = meta.diagnostic_prefix {
+        text = format!("{diag}\n{text}");
+    }
+    if let Some(reason) = meta
+        .initial_status
+        .as_ref()
+        .and_then(|s| s.degraded_reason())
+    {
+        text = format!("[sandbox degraded: {reason}]\n{text}");
+    }
+    let (text, secrets_redacted) = if meta.redact_updates {
+        let (redacted, summary) = mehh_sandbox::redact_secrets(&text);
+        (redacted, summary.count)
+    } else {
+        (text, 0)
+    };
+    let sent_bytes = if raw_bytes == 0 { 0 } else { text.len() };
+
+    if action.interrupted() {
+        if let Some(cb) = meta.on_update {
+            if !captured.is_empty() {
+                cb(mehh_agent::AgentToolResult::text(text.clone()));
+            }
+        }
+    }
+
+    let blocked_network = meta
+        .active_proxy
         .as_ref()
         .map(mehh_sandbox::PooledProxyLease::blocked_attempts)
         .unwrap_or_default();
-    drop(active_proxy);
+    drop(meta.active_proxy);
 
-    let sandbox = match (sandbox_config, initial_status) {
+    let sandbox = match (meta.sandbox_config, meta.initial_status) {
         (Some(cfg), Some(status)) => Some(ShellSandboxOutcome {
             policy: cfg.policy,
             network: if cfg.policy == mehh_sandbox::SandboxPolicy::DangerFullAccess {
@@ -1597,14 +1654,33 @@ async fn run_command_spec_with_config(
         _ => None,
     };
 
-    Ok(ShellOutcome {
+    ShellOutcome {
         text,
         raw_bytes,
         sent_bytes,
         exit_status,
-        aborted_reason,
+        aborted_reason: action.aborted_reason(timeout_ms),
         sandbox,
-    })
+    }
+}
+
+#[cfg(windows)]
+async fn join_win_reader_threads(
+    out_thread: Option<std::thread::JoinHandle<()>>,
+    err_thread: Option<std::thread::JoinHandle<()>>,
+) {
+    let _ = tokio::time::timeout(
+        Duration::from_millis(500),
+        tokio::task::spawn_blocking(move || {
+            if let Some(h) = out_thread {
+                let _ = h.join();
+            }
+            if let Some(h) = err_thread {
+                let _ = h.join();
+            }
+        }),
+    )
+    .await;
 }
 
 #[cfg(windows)]
@@ -1714,103 +1790,43 @@ async fn run_shell_windows_sandboxed(
         move || child_wait.wait_blocking()
     });
 
-    let half_buf = MAX_STREAMING_PREVIEW_BYTES / 2;
-    let mut captured = HeadTailCapture::new(half_buf, half_buf);
-    let mut last_update = Instant::now()
-        .checked_sub(UPDATE_THROTTLE)
-        .unwrap_or_else(Instant::now);
+    let stream_res = {
+        let wait_fut = async {
+            match (&mut wait_handle).await {
+                Ok(Ok(code)) => Ok(std::process::ExitStatus::from_raw(code)),
+                Ok(Err(e)) => Err(format!("Failed to wait for command: {e}")),
+                Err(e) => Err(format!("Command wait task failed: {e}")),
+            }
+        };
+        drive_subprocess_streaming(
+            &mut rx,
+            deadline,
+            &cancel,
+            on_update.as_ref(),
+            redact_updates,
+            wait_fut,
+        )
+        .await
+    };
 
-    let mut exit_status: Option<std::process::ExitStatus> = None;
-    let mut aborted_reason: Option<String> = None;
-    let mut rx_closed = false;
-    let mut grace: Option<Pin<Box<Sleep>>> = None;
-    let mut post_exit_deadline: Option<tokio::time::Instant> = None;
-    let mut grace_expired = false;
-
-    loop {
-        tokio::select! {
-            _ = cancel.cancelled(), if aborted_reason.is_none() => {
-                child_arc.terminate();
-                aborted_reason = Some("Command aborted".to_string());
-                break;
-            }
-            _ = &mut deadline, if aborted_reason.is_none() && exit_status.is_none() => {
-                child_arc.terminate();
-                aborted_reason = Some(format!("Command timed out after {timeout_ms}ms"));
-                break;
-            }
-            maybe_chunk = rx.recv(), if !rx_closed => {
-                match maybe_chunk {
-                    Some(chunk) => {
-                        captured.extend(&chunk);
-                        if let Some(max_dl) = post_exit_deadline {
-                            let next_grace = (tokio::time::Instant::now() + PIPE_GRACE).min(max_dl);
-                            grace = Some(Box::pin(tokio::time::sleep_until(next_grace)));
-                        }
-                        if let Some(cb) = on_update.as_ref() {
-                            if last_update.elapsed() >= UPDATE_THROTTLE {
-                                cb(mehh_agent::AgentToolResult::text(preview_text_for_update(
-                                    &captured.format(),
-                                    redact_updates,
-                                )));
-                                last_update = Instant::now();
-                            }
-                        }
-                    }
-                    None => rx_closed = true,
-                }
-            }
-            wait_res = &mut wait_handle, if exit_status.is_none() => {
-                match wait_res {
-                    Ok(Ok(code)) => {
-                        exit_status = Some(std::process::ExitStatus::from_raw(code));
-                        let now = tokio::time::Instant::now();
-                        let max_dl = now + MAX_POST_EXIT_GRACE;
-                        post_exit_deadline = Some(max_dl);
-                        grace = Some(Box::pin(tokio::time::sleep_until((now + PIPE_GRACE).min(max_dl))));
-                    }
-                    Ok(Err(e)) => {
-                        child_arc.terminate();
-                        drop(rx);
-                        let _ = tokio::time::timeout(
-                            Duration::from_millis(500),
-                            tokio::task::spawn_blocking(move || {
-                                if let Some(h) = out_thread { let _ = h.join(); }
-                                if let Some(h) = err_thread { let _ = h.join(); }
-                            }),
-                        )
-                        .await;
-                        child_guard.disarm();
-                        return Err(format!("Failed to wait for command: {e}"));
-                    }
-                    Err(e) => {
-                        child_arc.terminate();
-                        drop(rx);
-                        let _ = tokio::time::timeout(
-                            Duration::from_millis(500),
-                            tokio::task::spawn_blocking(move || {
-                                if let Some(h) = out_thread { let _ = h.join(); }
-                                if let Some(h) = err_thread { let _ = h.join(); }
-                            }),
-                        )
-                        .await;
-                        child_guard.disarm();
-                        return Err(format!("Command wait task failed: {e}"));
-                    }
-                }
-            }
-            _ = wait_grace(&mut grace), if exit_status.is_some() && !rx_closed => {
-                child_arc.terminate();
-                grace_expired = true;
-                break;
-            }
+    let SubprocessStreamResult {
+        mut captured,
+        exit_status,
+        action,
+    } = match stream_res {
+        Ok(res) => res,
+        Err(err) => {
+            child_arc.terminate();
+            drop(rx);
+            join_win_reader_threads(out_thread, err_thread).await;
+            child_guard.disarm();
+            return Err(err);
         }
+    };
 
-        if rx_closed && exit_status.is_some() {
-            break;
-        }
+    if action.interrupted() {
+        child_arc.terminate();
     }
-
     while let Ok(chunk) = rx.try_recv() {
         captured.extend(&chunk);
     }
@@ -1822,68 +1838,31 @@ async fn run_shell_windows_sandboxed(
     if exit_status.is_none() {
         let _ = tokio::time::timeout(Duration::from_millis(500), wait_handle).await;
     }
-    let _ = tokio::time::timeout(
-        Duration::from_millis(500),
-        tokio::task::spawn_blocking(move || {
-            if let Some(h) = out_thread {
-                let _ = h.join();
-            }
-            if let Some(h) = err_thread {
-                let _ = h.join();
-            }
-        }),
-    )
-    .await;
+    join_win_reader_threads(out_thread, err_thread).await;
 
-    let raw_bytes = captured.raw_bytes();
-    let mut text = captured.format();
-    if exit_status.is_some_and(|s| s.code() == Some(mehh_sandbox::STATUS_DLL_INIT_FAILED))
+    let diagnostic_prefix = if exit_status
+        .is_some_and(|s| s.code() == Some(mehh_sandbox::STATUS_DLL_INIT_FAILED))
         && captured.is_empty()
     {
-        text = format!("[win32 diag: {}]\n{text}", child_arc.diagnostic_context());
-    }
-    if let Some(reason) = status_snapshot.degraded_reason() {
-        text = format!("[sandbox degraded: {reason}]\n{text}");
-    }
-    let (text, secrets_redacted) = if redact_updates {
-        let (redacted, summary) = mehh_sandbox::redact_secrets(&text);
-        (redacted, summary.count)
+        Some(format!("[win32 diag: {}]", child_arc.diagnostic_context()))
     } else {
-        (text, 0)
+        None
     };
-    let sent_bytes = if raw_bytes == 0 { 0 } else { text.len() };
-    if aborted_reason.is_some() || grace_expired {
-        if let Some(cb) = on_update.as_ref() {
-            if !captured.is_empty() {
-                cb(mehh_agent::AgentToolResult::text(text.clone()));
-            }
-        }
-    }
 
-    let blocked_network = active_proxy
-        .as_ref()
-        .map(mehh_sandbox::PooledProxyLease::blocked_attempts)
-        .unwrap_or_default();
-    drop(active_proxy);
-
-    Ok(ShellOutcome {
-        text,
-        raw_bytes,
-        sent_bytes,
+    Ok(build_subprocess_shell_outcome(
+        &captured,
         exit_status,
-        aborted_reason,
-        sandbox: Some(ShellSandboxOutcome {
-            policy: cfg.policy,
-            network: if cfg.policy == mehh_sandbox::SandboxPolicy::DangerFullAccess {
-                mehh_sandbox::NetworkMode::Full
-            } else {
-                cfg.network
-            },
-            status: Some(status_snapshot),
-            blocked_network,
-            secrets_redacted,
-        }),
-    })
+        action,
+        timeout_ms,
+        SubprocessOutcomeMeta {
+            diagnostic_prefix,
+            sandbox_config: Some(cfg),
+            initial_status: Some(status_snapshot),
+            active_proxy,
+            redact_updates,
+            on_update: on_update.as_ref(),
+        },
+    ))
 }
 
 #[cfg(test)]
@@ -2056,6 +2035,18 @@ mod tests {
     fn unterminated_osc_stops_at_newline() {
         let raw = "\x1b]0;unterminated-title\nkept_line\n";
         assert_eq!(clean_terminal_output(raw).as_ref(), "\nkept_line\n");
+
+        let long_osc = format!("\x1b]0;{}TAIL", "x".repeat(1200));
+        assert!(clean_terminal_output(&long_osc).ends_with("TAIL"));
+
+        let no_esc_ctrl = "clean\x00\x08\x7f\u{0085}\u{202E}\u{2066}_end";
+        assert_eq!(clean_terminal_output(no_esc_ctrl).as_ref(), "clean_end");
+
+        let crlf_and_progress = "first\r\nsecond\r\n10%\r50%\r100%\r\n";
+        assert_eq!(
+            clean_terminal_output(crlf_and_progress).as_ref(),
+            "first\nsecond\n100%\n"
+        );
 
         let preview = preview_text_for_update(
             "OPENAI_API_KEY=sk-proj-AbCdEf1234567890GhIjKlMnOpQrStUvWxYz",

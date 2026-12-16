@@ -191,107 +191,10 @@ pub async fn save_mcp_output_file_async(data: Vec<u8>, ext: String) -> anyhow::R
     .context("MCP output save task panicked")?
 }
 
-fn is_bidi_control(c: char) -> bool {
-    matches!(
-        c,
-        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
-    )
-}
-
-const MAX_ESCAPE_SEQ_CHARS: usize = 1024;
-
-fn skip_csi_seq(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
-    let mut steps = 0usize;
-    while let Some(&nc) = chars.peek() {
-        if ('\u{0020}'..='\u{007e}').contains(&nc) {
-            chars.next();
-            steps += 1;
-            if ('@'..='~').contains(&nc) || steps >= MAX_ESCAPE_SEQ_CHARS {
-                break;
-            }
-        } else {
-            break;
-        }
-    }
-}
-
-fn skip_string_terminated_seq(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
-    let mut steps = 0usize;
-    while let Some(&nc) = chars.peek() {
-        if nc == '\n' || nc == '\r' {
-            break;
-        }
-        chars.next();
-        steps += 1;
-        if nc == '\x07' || nc == '\u{009C}' {
-            break;
-        }
-        if nc == '\x1b' && chars.peek() == Some(&'\\') {
-            chars.next();
-            break;
-        }
-        if steps >= MAX_ESCAPE_SEQ_CHARS {
-            break;
-        }
-    }
-}
+use mehh_ai::truncate_utf8_with_ellipsis;
 
 fn strip_ansi_control_and_bidi(raw: &str, preserve_newlines_tabs: bool) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let mut chars = raw.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\x1b' {
-            match chars.peek().copied() {
-                // CSI sequence: ESC [ <params/intermediates> <final byte 0x40..=0x7E>
-                Some('[') => {
-                    chars.next();
-                    skip_csi_seq(&mut chars);
-                }
-                // OSC / DCS / SOS / PM / APC: terminated by BEL, ST (ESC \), or C1 ST (0x9C)
-                Some(']' | 'P' | 'X' | '^' | '_') => {
-                    chars.next();
-                    skip_string_terminated_seq(&mut chars);
-                }
-                // Other 2-byte ESC sequence
-                Some(nc) if (' '..='~').contains(&nc) => {
-                    chars.next();
-                }
-                _ => {}
-            }
-            continue;
-        }
-        // C1 CSI (0x9B)
-        if c == '\u{009B}' {
-            skip_csi_seq(&mut chars);
-            continue;
-        }
-        // C1 DCS (0x90), SOS (0x98), OSC (0x9D), PM (0x9E), APC (0x9F)
-        if matches!(c, '\u{0090}' | '\u{0098}' | '\u{009D}' | '\u{009E}' | '\u{009F}') {
-            skip_string_terminated_seq(&mut chars);
-            continue;
-        }
-        if is_bidi_control(c) {
-            continue;
-        }
-        let code = c as u32;
-        if (preserve_newlines_tabs && (c == '\n' || c == '\t'))
-            || (code >= 0x20 && code != 0x7f && !(0x80..=0x9f).contains(&code))
-        {
-            out.push(c);
-        }
-    }
-    out
-}
-
-fn truncate_utf8_with_ellipsis(text: String, max_bytes: usize) -> String {
-    if text.len() <= max_bytes {
-        return text;
-    }
-    let mut end = max_bytes.saturating_sub(3);
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}...", &text[..end])
+    mehh_ai::strip_ansi_control_and_bidi(raw, preserve_newlines_tabs, false)
 }
 
 /// Sanitizes untrusted ANSI/CSI/OSC sequences, bidi overrides, and control characters,
@@ -514,30 +417,7 @@ pub fn create_mcp_agent_tools_with_shared_names_and_timeout(
         .collect()
 }
 
-/// Truncates large text in the middle, preserving the head and tail with a marker and token counts.
-pub fn truncate_middle(text: &str, max_bytes: usize) -> Option<String> {
-    if text.len() <= max_bytes {
-        return None;
-    }
-    let total_bytes = text.len();
-    let mut head_end = max_bytes / 2;
-    while head_end > 0 && !text.is_char_boundary(head_end) {
-        head_end -= 1;
-    }
-    let mut tail_start = total_bytes.saturating_sub(max_bytes - max_bytes / 2);
-    while tail_start < total_bytes && !text.is_char_boundary(tail_start) {
-        tail_start += 1;
-    }
-    let head = &text[..head_end];
-    let tail = &text[tail_start..];
-    let removed_chars = text[head_end..tail_start].chars().count();
-    let lines = text.split('\n').count() - if text.ends_with('\n') { 1 } else { 0 };
-    let tokens = total_bytes.div_ceil(4);
-
-    Some(format!(
-        "Warning: truncated output (original token count: {tokens})\nTotal output lines: {lines}\n\n{head}…{removed_chars} chars truncated…{tail}"
-    ))
-}
+pub use mehh_ai::truncate_middle;
 
 /// Caps oversized strings and total serialized size inside a `details` payload before it reaches the model.
 fn truncate_details_inner(value: &mut serde_json::Value) {

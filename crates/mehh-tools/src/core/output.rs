@@ -1,26 +1,6 @@
 use std::collections::VecDeque;
 
-/// Largest index <= `idx` that lies on a UTF-8 character boundary.
-pub fn floor_char_boundary(s: &str, mut idx: usize) -> usize {
-    idx = idx.min(s.len());
-    while idx > 0 && !s.is_char_boundary(idx) {
-        idx -= 1;
-    }
-    idx
-}
-
-/// Keep at most `max_bytes` bytes from the start of `s`, without splitting a
-/// character, and append a notice when anything was dropped.
-pub fn truncate_head(s: &str, max_bytes: usize, notice: &str) -> String {
-    if s.len() <= max_bytes {
-        return s.to_string();
-    }
-    let cut = floor_char_boundary(s, max_bytes);
-    let mut out = String::with_capacity(cut + notice.len());
-    out.push_str(&s[..cut]);
-    out.push_str(notice);
-    out
-}
+pub use mehh_ai::{floor_char_boundary, truncate_head};
 
 /// A bounded byte buffer whose head always starts on a UTF-8 character
 /// boundary. Used for streaming subprocess output: `Vec::drain(..n)` on raw

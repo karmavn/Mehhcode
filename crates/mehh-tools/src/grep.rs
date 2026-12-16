@@ -41,9 +41,11 @@ fn truncate_line(s: &str, max_len: usize) -> String {
     if s.len() <= max_len {
         return s.to_string();
     }
-    match s.char_indices().nth(max_len) {
-        Some((idx, _)) => format!("{}... [truncated]", &s[..idx]),
-        None => s.to_string(),
+    let idx = mehh_ai::byte_index_at_char(s, max_len);
+    if idx < s.len() {
+        format!("{}... [truncated]", &s[..idx])
+    } else {
+        s.to_string()
     }
 }
 

@@ -599,18 +599,26 @@ impl PreparedSandbox {
 }
 
 pub(crate) fn home_dir() -> Option<PathBuf> {
+    let non_empty_env = |name: &str| {
+        std::env::var_os(name).filter(|v| !v.to_string_lossy().trim().is_empty())
+    };
     #[cfg(windows)]
     {
-        std::env::var_os("USERPROFILE")
-            .filter(|s| !s.is_empty())
-            .or_else(|| std::env::var_os("HOME").filter(|s| !s.is_empty()))
+        non_empty_env("USERPROFILE")
+            .or_else(|| non_empty_env("HOME"))
+            .or_else(|| {
+                let drive = non_empty_env("HOMEDRIVE")?;
+                let path = non_empty_env("HOMEPATH")?;
+                let mut combined = drive;
+                combined.push(path);
+                Some(combined)
+            })
             .map(PathBuf::from)
     }
     #[cfg(not(windows))]
     {
-        std::env::var_os("HOME")
-            .filter(|s| !s.is_empty())
-            .or_else(|| std::env::var_os("USERPROFILE").filter(|s| !s.is_empty()))
+        non_empty_env("HOME")
+            .or_else(|| non_empty_env("USERPROFILE"))
             .map(PathBuf::from)
     }
 }
