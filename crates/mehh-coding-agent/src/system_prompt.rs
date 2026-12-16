@@ -17,26 +17,6 @@ pub(crate) fn current_utc_date() -> String {
     format!("{year:04}-{m:02}-{d:02}")
 }
 
-fn format_lexical_project_key(abs: &Path) -> String {
-    let raw = abs.to_string_lossy();
-    let stripped = crate::settings::strip_windows_verbatim_prefix(&raw);
-    let mut normalized = stripped.replace('\\', "/");
-
-    while normalized.len() > 1 && normalized.ends_with('/') {
-        // Keep drive roots like "C:/" intact.
-        if normalized.len() == 3 && normalized.as_bytes()[1] == b':' {
-            break;
-        }
-        normalized.pop();
-    }
-
-    if cfg!(windows) {
-        normalized.to_ascii_lowercase()
-    } else {
-        normalized
-    }
-}
-
 /// Discovers project context files (`AGENTS.md`, `CLAUDE.md`) walking up from `cwd`,
 /// stopping at the git repository root (`.git`) if present.
 /// Returns them ordered from root to cwd.
@@ -71,14 +51,16 @@ pub fn discover_context_files(cwd: &Path) -> Vec<(PathBuf, String)> {
             }
             None => match std::fs::canonicalize(&current) {
                 Ok(canon) => {
-                    if format_lexical_project_key(&current) == format_lexical_project_key(&canon) {
+                    if crate::trust::format_project_key(&current)
+                        == crate::trust::format_project_key(&canon)
+                    {
                         known_canonical = canon.parent().map(Path::to_path_buf);
                     }
                     Some(canon)
                 }
                 Err(_) => {
                     if let Some(ref hk) = home_key {
-                        if format_lexical_project_key(&current) == *hk {
+                        if crate::trust::format_project_key(&current) == *hk {
                             break;
                         }
                     }
@@ -88,7 +70,7 @@ pub fn discover_context_files(cwd: &Path) -> Vec<(PathBuf, String)> {
         };
         if let Some(canon_dir) = canon_dir_opt {
             if let Some(ref hk) = home_key {
-                if format_lexical_project_key(&canon_dir) == *hk {
+                if crate::trust::format_project_key(&canon_dir) == *hk {
                     break;
                 }
             }

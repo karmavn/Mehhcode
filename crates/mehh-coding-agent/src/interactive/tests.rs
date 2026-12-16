@@ -1878,7 +1878,6 @@ async fn test_tree_slash_accepts_summarize_flag_from_rest() {
         outcome,
         SlashCommandOutcome::StartTreeNavigate {
             entry_id: first.clone(),
-            summarize: true,
         }
     );
 

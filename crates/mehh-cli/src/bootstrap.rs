@@ -23,7 +23,6 @@ pub(crate) struct BootstrappedSession {
 
 pub(crate) fn resolve_trust_and_settings(
     args: &CliArgs,
-    _cli_mode: CliMode,
     cwd: &Path,
     is_interactive: bool,
 ) -> anyhow::Result<(
@@ -404,7 +403,7 @@ pub(crate) async fn bootstrap_session(
     is_interactive: bool,
 ) -> anyhow::Result<BootstrappedSession> {
     let (trusted, settings, cli_sandbox_overrides, cli_session_overrides) =
-        resolve_trust_and_settings(args, cli_mode, &cwd, is_interactive)?;
+        resolve_trust_and_settings(args, &cwd, is_interactive)?;
     let (model, provider) = resolve_startup_model_and_provider(args, &settings, model_registry)?;
     let session_mgr = resolve_session_manager(args, &cwd)?;
 
@@ -635,7 +634,7 @@ pub(crate) mod tests {
         ])
         .unwrap();
         assert!(
-            resolve_trust_and_settings(&untrusted_relax, CliMode::Text, &env.cwd, false).is_err(),
+            resolve_trust_and_settings(&untrusted_relax, &env.cwd, false).is_err(),
             "explicit sandbox relaxation on untrusted workspace must fail closed"
         );
 
@@ -653,7 +652,7 @@ pub(crate) mod tests {
         ])
         .unwrap();
         let (trusted, settings, cli_overrides, _) =
-            resolve_trust_and_settings(&trusted_allow, CliMode::Text, &env.cwd, false).unwrap();
+            resolve_trust_and_settings(&trusted_allow, &env.cwd, false).unwrap();
         assert!(trusted);
         assert_eq!(
             settings.sandbox.as_ref().and_then(|s| s.network),
@@ -1128,7 +1127,7 @@ pub(crate) mod tests {
         ])
         .unwrap();
         assert!(
-            resolve_trust_and_settings(&untrusted_auto, CliMode::Text, &env.cwd, false).is_err(),
+            resolve_trust_and_settings(&untrusted_auto, &env.cwd, false).is_err(),
             "I10.3: untrusted workspace must reject --permission-mode auto"
         );
     }
@@ -1146,7 +1145,7 @@ pub(crate) mod tests {
             ])
             .unwrap();
             assert!(
-                resolve_trust_and_settings(&args, CliMode::Text, &env.cwd, false).is_err(),
+                resolve_trust_and_settings(&args, &env.cwd, false).is_err(),
                 "resolve_trust_and_settings must reject --approve with --permission-mode {mode}"
             );
         }
@@ -1164,7 +1163,7 @@ pub(crate) mod tests {
         // 1. --no-approve clamps global DangerFullAccess/Full/domains/roots and sets session_overrides.no_approve.
         let no_app = CliArgs::try_parse_from(["mehh", "--no-approve"]).unwrap();
         let (_, sb_settings, cli_ov, sess_ov) =
-            resolve_trust_and_settings(&no_app, CliMode::Text, &env.cwd, false).unwrap();
+            resolve_trust_and_settings(&no_app, &env.cwd, false).unwrap();
         assert!(sess_ov.no_approve);
         let sb = sb_settings.sandbox.expect("sandbox settings present");
         assert_eq!(sb.policy, Some(mehh_coding_agent::SandboxPolicy::ReadOnly));
@@ -1185,7 +1184,7 @@ pub(crate) mod tests {
         ])
         .unwrap();
         let (_, dom_settings, dom_cli_ov, _) =
-            resolve_trust_and_settings(&dom_args, CliMode::Text, &env.cwd, false).unwrap();
+            resolve_trust_and_settings(&dom_args, &env.cwd, false).unwrap();
         assert_eq!(
             dom_settings.sandbox.as_ref().and_then(|s| s.network),
             Some(mehh_coding_agent::NetworkMode::Allowlist)
@@ -1198,7 +1197,7 @@ pub(crate) mod tests {
         // 3. Explicit CLI network restrictions and --sandbox-strict fail closed on trusted DangerFullAccess.
         let strict_args = CliArgs::try_parse_from(["mehh", "--trust", "--sandbox-strict"]).unwrap();
         assert!(
-            resolve_trust_and_settings(&strict_args, CliMode::Text, &env.cwd, false).is_err(),
+            resolve_trust_and_settings(&strict_args, &env.cwd, false).is_err(),
             "--sandbox-strict must fail closed when policy resolves to DangerFullAccess"
         );
         for conflict in [
@@ -1207,7 +1206,7 @@ pub(crate) mod tests {
         ] {
             let args = CliArgs::try_parse_from(conflict).unwrap();
             assert!(
-                resolve_trust_and_settings(&args, CliMode::Text, &env.cwd, false).is_err(),
+                resolve_trust_and_settings(&args, &env.cwd, false).is_err(),
                 "restricted CLI network flags must fail closed when policy resolves to DangerFullAccess"
             );
         }
@@ -1215,7 +1214,7 @@ pub(crate) mod tests {
         // 4. --no-approve --sandbox-strict and untrusted --sandbox-strict succeed even when global has danger-full-access.
         let no_app_strict = CliArgs::try_parse_from(["mehh", "--no-approve", "--sandbox-strict"]).unwrap();
         let (_, no_app_strict_sb, _, _) =
-            resolve_trust_and_settings(&no_app_strict, CliMode::Text, &env.cwd, false).unwrap();
+            resolve_trust_and_settings(&no_app_strict, &env.cwd, false).unwrap();
         assert_eq!(
             no_app_strict_sb.sandbox.as_ref().and_then(|s| s.policy),
             Some(mehh_coding_agent::SandboxPolicy::ReadOnly)
@@ -1230,7 +1229,7 @@ pub(crate) mod tests {
         std::fs::write(untrusted_dir.join(".mehh").join("settings.json"), "{}").unwrap();
         let untrusted_strict = CliArgs::try_parse_from(["mehh", "--sandbox-strict"]).unwrap();
         let (untrusted_flag, untrusted_sb, _, _) =
-            resolve_trust_and_settings(&untrusted_strict, CliMode::Text, &untrusted_dir, false)
+            resolve_trust_and_settings(&untrusted_strict, &untrusted_dir, false)
                 .unwrap();
         assert!(!untrusted_flag);
         assert_eq!(
@@ -1383,7 +1382,7 @@ pub(crate) mod tests {
         std::fs::write(env.cwd.join(".mehh").join("settings.json"), "{}").unwrap();
         let args = CliArgs::try_parse_from(["mehh"]).unwrap();
         let (trusted, settings, _, session_overrides) =
-            resolve_trust_and_settings(&args, CliMode::Text, &env.cwd, false).unwrap();
+            resolve_trust_and_settings(&args, &env.cwd, false).unwrap();
         assert!(!trusted);
         assert_eq!(settings.permission_mode, Some(PermissionMode::Chat));
         assert_eq!(

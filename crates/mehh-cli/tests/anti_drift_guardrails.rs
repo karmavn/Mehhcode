@@ -2657,7 +2657,7 @@ fn interactive_slash_commands_and_settings_keys_stay_in_lockstep() {
         "BUILTIN_SLASH_COMMANDS drifted from handle_slash_command match arms"
     );
 
-    // 2. canonical_setting_key <-> 6 settings UI & autocomplete functions
+    // 2. SettingId <-> SETTING_SPECS <-> 5 exhaustive matchers + autocomplete table delegation
     let settings_ui_src = fs::read_to_string(
         root.join("crates/mehh-coding-agent/src/interactive/commands/settings_ui.rs"),
     )
@@ -2669,110 +2669,178 @@ fn interactive_slash_commands_and_settings_keys_stay_in_lockstep() {
     .expect("autocomplete.rs readable");
     let ac_views = extract_production_views(&ac_src);
 
-    let canon_start = settings_ui_views
-        .code_only
-        .find("pub(super) fn canonical_setting_key(")
-        .expect("canonical_setting_key must exist");
-    let canon_open = settings_ui_views.code_only[canon_start..]
-        .find('{')
-        .map(|o| canon_start + o)
-        .expect("canonical_setting_key open brace");
-    let canon_close = extract_brace_span(&settings_ui_views.code_only, canon_open)
-        .expect("canonical_setting_key span")
-        .1;
-    let canon_cf = &settings_ui_views.comment_free[canon_open..=canon_close];
-    let canon_code = &settings_ui_views.code_only[canon_open..=canon_close];
-    let mut canonical_keys = BTreeSet::new();
-    let mut search_from = 0usize;
-    while let Some(rel) = canon_code[search_from..].find("Some(") {
-        let paren_pos = search_from + rel + 4;
-        let end_paren = skip_balanced_delims(canon_code.as_bytes(), paren_pos, b'(', b')');
-        for lit in extract_string_literals(&canon_cf[paren_pos..end_paren]) {
-            canonical_keys.insert(lit);
-        }
-        search_from = end_paren;
-    }
+    let setting_ids: BTreeSet<String> =
+        extract_pub_enum_variants(&settings_ui_views.code_only, "SettingId")
+            .into_iter()
+            .collect();
     assert!(
-        canonical_keys.len() >= 10,
-        "Expected >= 10 canonical setting keys, found {}: {canonical_keys:?}",
-        canonical_keys.len()
+        setting_ids.len() >= 10,
+        "Expected >= 10 SettingId variants, found {}: {setting_ids:?}",
+        setting_ids.len()
     );
 
-    let extract_cf_fn_literals = |views: &StrippedProd, sig: &str| -> BTreeSet<String> {
-        let (fn_start, fn_end) = extract_fn_span(&views.code_only, sig)
-            .unwrap_or_else(|| panic!("missing or unclosed `{sig}`"));
-        extract_string_literals(&views.comment_free[fn_start..fn_end])
-            .into_iter()
-            .collect()
-    };
+    let specs_decl = settings_ui_views
+        .code_only
+        .find("pub(super) const SETTING_SPECS")
+        .expect("SETTING_SPECS const must exist");
+    let specs_eq = settings_ui_views.code_only[specs_decl..]
+        .find('=')
+        .map(|o| specs_decl + o)
+        .expect("SETTING_SPECS initializer =");
+    let specs_arr_open = settings_ui_views.code_only[specs_eq..]
+        .find('[')
+        .map(|o| specs_eq + o)
+        .expect("SETTING_SPECS array [");
+    let specs_arr_close = skip_balanced_delims(
+        settings_ui_views.code_only.as_bytes(),
+        specs_arr_open,
+        b'[',
+        b']',
+    );
+    let mut spec_ids = BTreeSet::new();
+    let mut spec_keys = BTreeSet::new();
+    let mut spec_cursor = specs_arr_open;
+    while let Some(rel) = settings_ui_views.code_only[spec_cursor..specs_arr_close].find("SettingSpec") {
+        let after_name = spec_cursor + rel + "SettingSpec".len();
+        let entry_open = skip_ascii_ws(settings_ui_views.code_only.as_bytes(), after_name);
+        if settings_ui_views.code_only.as_bytes().get(entry_open).copied() != Some(b'{') {
+            spec_cursor = after_name;
+            continue;
+        }
+        let (_, entry_close) = extract_brace_span(&settings_ui_views.code_only, entry_open)
+            .expect("SettingSpec entry span");
+        let entry_code = &settings_ui_views.code_only[entry_open..=entry_close];
+        let entry_cf = &settings_ui_views.comment_free[entry_open..=entry_close];
 
-    for (label, lits) in [
-        (
-            "settings_ui::copy_toggle",
-            extract_cf_fn_literals(&settings_ui_views, "pub fn copy_toggle("),
-        ),
-        (
-            "settings_ui::build_settings_list_with_themes",
-            extract_cf_fn_literals(&settings_ui_views, "fn build_settings_list_with_themes("),
-        ),
-        (
-            "settings_ui::apply_setting_cycle_dir",
-            extract_cf_fn_literals(&settings_ui_views, "fn apply_setting_cycle_dir("),
-        ),
-        (
-            "settings_ui::apply_setting_value",
-            extract_cf_fn_literals(&settings_ui_views, "async fn apply_setting_value("),
-        ),
-        (
-            "autocomplete::settings_key_autocomplete_items",
-            extract_cf_fn_literals(&ac_views, "fn settings_key_autocomplete_items("),
-        ),
-        (
-            "autocomplete::settings_value_autocomplete_items_cached",
-            extract_cf_fn_literals(&ac_views, "fn settings_value_autocomplete_items_cached("),
-        ),
-    ] {
-        let missing: Vec<&str> = canonical_keys
-            .iter()
-            .map(String::as_str)
-            .filter(|k| {
-                !lits.contains(*k)
-                    && !(label == "autocomplete::settings_key_autocomplete_items"
-                        && lits.contains(&format!("{k} ")))
-            })
-            .collect();
+        let id_pos = entry_code
+            .find("SettingId::")
+            .expect("SettingSpec entry missing SettingId:: variant");
+        let v_start = id_pos + "SettingId::".len();
+        let v_bytes = entry_code.as_bytes();
+        let mut v_end = v_start;
+        while v_end < v_bytes.len() && is_ident_byte(v_bytes[v_end]) {
+            v_end += 1;
+        }
+        let variant = entry_code[v_start..v_end].to_string();
         assert!(
-            missing.is_empty(),
-            "{label} missing canonical setting key(s): {missing:?}"
+            spec_ids.insert(variant.clone()),
+            "duplicate SettingId::{variant} in SETTING_SPECS"
+        );
+
+        let key_pos = entry_code
+            .find("key:")
+            .expect("SettingSpec entry missing key field");
+        let key_lit = extract_string_literals(&entry_cf[key_pos..])
+            .into_iter()
+            .next()
+            .expect("SettingSpec key literal");
+        assert!(
+            spec_keys.insert(key_lit.clone()),
+            "duplicate key '{key_lit}' in SETTING_SPECS"
+        );
+
+        spec_cursor = entry_close + 1;
+    }
+    assert_eq!(
+        spec_ids, setting_ids,
+        "SETTING_SPECS entries drifted from SettingId enum variants"
+    );
+    assert_eq!(
+        spec_keys.len(),
+        spec_ids.len(),
+        "SETTING_SPECS keys count mismatch"
+    );
+    assert!(
+        spec_keys.len() >= 10,
+        "Expected >= 10 unique keys in SETTING_SPECS, got {}",
+        spec_keys.len()
+    );
+
+    let canon_body = extract_fn_body(&settings_ui_views.code_only, "pub(super) fn canonical_setting_key(")
+        .expect("canonical_setting_key body");
+    assert!(
+        canon_body.contains("find_setting_spec") || canon_body.contains("SETTING_SPECS"),
+        "canonical_setting_key must delegate to find_setting_spec / SETTING_SPECS"
+    );
+
+    let sk_body = extract_fn_body(&ac_views.code_only, "fn settings_key_autocomplete_items(")
+        .expect("settings_key_autocomplete_items body");
+    assert!(
+        sk_body.contains("SETTING_SPECS"),
+        "settings_key_autocomplete_items must iterate SETTING_SPECS"
+    );
+
+    let (ct_start, ct_end) = extract_fn_span(&settings_ui_views.code_only, "pub fn copy_toggle(")
+        .expect("copy_toggle span");
+    let ct_cf_lits: BTreeSet<String> =
+        extract_string_literals(&settings_ui_views.comment_free[ct_start..ct_end])
+            .into_iter()
+            .collect();
+    for required_non_ui in ["default_provider", "default_model"] {
+        assert!(
+            ct_cf_lits.contains(required_non_ui),
+            "settings_ui::copy_toggle must retain '{required_non_ui}'"
         );
     }
 
-    let (sk_start, sk_end) = extract_fn_span(&ac_views.code_only, "fn settings_key_autocomplete_items(")
-        .expect("settings_key_autocomplete_items span");
-    let sk_code = &ac_views.code_only[sk_start..sk_end];
-    let sk_cf = &ac_views.comment_free[sk_start..sk_end];
-    let sk_arr_open = sk_code.find('[').expect("settings_key_autocomplete_items [");
-    let sk_arr_close = skip_balanced_delims(sk_code.as_bytes(), sk_arr_open, b'[', b']');
-    let mut ac_setting_keys = BTreeSet::new();
-    let sk_bytes = &sk_code.as_bytes()[sk_arr_open..sk_arr_close];
-    let mut sk_pos = 0usize;
-    while sk_pos < sk_bytes.len() {
-        if sk_bytes[sk_pos] == b'(' {
-            let end = skip_balanced_delims(sk_bytes, sk_pos, b'(', b')');
-            if let Some(first_lit) =
-                extract_string_literals(&sk_cf[sk_arr_open + sk_pos..sk_arr_open + end]).first()
-            {
-                ac_setting_keys.insert(first_lit.trim().to_string());
+    for (label, views, sig) in [
+        ("settings_ui::copy_toggle", &settings_ui_views, "pub fn copy_toggle("),
+        (
+            "settings_ui::build_settings_list_with_themes",
+            &settings_ui_views,
+            "fn build_settings_list_with_themes(",
+        ),
+        (
+            "settings_ui::apply_setting_cycle_dir",
+            &settings_ui_views,
+            "fn apply_setting_cycle_dir(",
+        ),
+        (
+            "settings_ui::apply_setting_value",
+            &settings_ui_views,
+            "async fn apply_setting_value(",
+        ),
+        (
+            "autocomplete::settings_value_autocomplete_items_cached",
+            &ac_views,
+            "fn settings_value_autocomplete_items_cached(",
+        ),
+    ] {
+        let (fn_start, fn_end) = extract_fn_span(&views.code_only, sig)
+            .unwrap_or_else(|| panic!("missing or unclosed `{sig}`"));
+        let fn_code = &views.code_only[fn_start..fn_end];
+        let match_pos = fn_code
+            .find("match spec.id")
+            .unwrap_or_else(|| panic!("{label} must dispatch exhaustively via `match spec.id`"));
+        let open_brace = fn_code[match_pos..]
+            .find('{')
+            .map(|o| match_pos + o)
+            .unwrap_or_else(|| panic!("{label} `match spec.id` missing brace"));
+        let (_, close_brace) = extract_brace_span(fn_code, open_brace)
+            .unwrap_or_else(|| panic!("{label} `match spec.id` unclosed"));
+        let match_block = &fn_code[open_brace..=close_brace];
+        for v in &setting_ids {
+            let needle = format!("SettingId::{v}");
+            let mut pos = 0usize;
+            let mut found = false;
+            while let Some(rel) = match_block[pos..].find(&needle) {
+                let end_idx = pos + rel + needle.len();
+                let next_is_ident = match_block
+                    .as_bytes()
+                    .get(end_idx)
+                    .is_some_and(|b| is_ident_byte(*b));
+                if !next_is_ident {
+                    found = true;
+                    break;
+                }
+                pos = end_idx;
             }
-            sk_pos = end;
-        } else {
-            sk_pos += 1;
+            assert!(
+                found,
+                "{label} `match spec.id` missing arm for SettingId::{v}"
+            );
         }
     }
-    assert_eq!(
-        ac_setting_keys, canonical_keys,
-        "settings_key_autocomplete_items drifted from canonical_setting_key"
-    );
 }
 
 #[test]

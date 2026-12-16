@@ -50,7 +50,7 @@ const BUILTIN_SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/mode", "Pick permission mode (chat / approve / smart_approve / auto)"),
     ("/sandbox", "Inspect or configure sandbox policy, network allowlist, and audit log"),
     ("/model", "Switch active model"),
-    ("/thinking", "Set thinking effort (off / low / medium / high)"),
+    ("/thinking", "Set thinking effort (off / minimal / low / medium / high / xhigh / max)"),
     ("/theme", "Pick color theme with live preview"),
     ("/scoped-models", "Configure models for quick cycling"),
     ("/help", "Show commands and shortcuts"),
@@ -491,68 +491,61 @@ pub(super) async fn open_session_switcher(session: &AgentSession, state: &mut In
     let mut matched_current = false;
 
     let (_, sessions) = list_session_candidates_async(session).await;
-    match Ok::<Vec<_>, anyhow::Error>(sessions) {
-        Ok(sessions) => {
-            for summary in &sessions {
-                let sum_norm = mehh_tools::core::context::normalize_path_for_comparison(
-                    &mehh_tools::core::context::canonicalize_lossy(&summary.path),
-                );
-                let is_current = cur_path_norm
-                    .as_ref()
-                    .is_some_and(|p| p == &sum_norm)
-                    || summary.id == cur_id;
-                if is_current {
-                    matched_current = true;
-                    selected_idx = items.len();
-                }
-                let base_label = summary
-                    .name
-                    .as_deref()
-                    .or(summary.first_prompt.as_deref())
-                    .map(|s| {
-                        let clean = mehh_tui::sanitize_terminal_text(s, false);
-                        mehh_tui::truncate_to_width(&clean, 50, "…", false)
-                    })
-                    .unwrap_or_else(|| summary.id.chars().take(12).collect());
-                let label = if is_current {
-                    format!("{base_label} (current)")
-                } else {
-                    base_label
-                };
-                let desc = format!(
-                    "{} · {} msgs · {}",
-                    summary.id.chars().take(8).collect::<String>(),
-                    summary.entry_count,
-                    summary.timestamp.chars().take(19).collect::<String>()
-                );
-                let mut item = SelectItem::new(
-                    summary.path.to_string_lossy().to_string(),
-                    label,
-                )
-                .with_description(desc);
-                if is_current {
-                    item = item.with_label_color(state.theme.accent.clone());
-                }
-                items.push(item);
-            }
-            if !matched_current {
-                let short_id: String = cur_id.chars().take(8).collect();
-                let name = session
-                    .session()
-                    .session_name()
-                    .unwrap_or_else(|| format!("session {short_id}"));
-                items.insert(
-                    1,
-                    SelectItem::new("__action:current_session", format!("{name} (current)"))
-                        .with_description("Current active session (not yet saved to disk)")
-                        .with_label_color(state.theme.accent.clone()),
-                );
-                selected_idx = 1;
-            }
+    for summary in &sessions {
+        let sum_norm = mehh_tools::core::context::normalize_path_for_comparison(
+            &mehh_tools::core::context::canonicalize_lossy(&summary.path),
+        );
+        let is_current = cur_path_norm
+            .as_ref()
+            .is_some_and(|p| p == &sum_norm)
+            || summary.id == cur_id;
+        if is_current {
+            matched_current = true;
+            selected_idx = items.len();
         }
-        Err(e) => {
-            state.push_item(TranscriptItem::System(format!("Failed to list sessions: {e}")));
+        let base_label = summary
+            .name
+            .as_deref()
+            .or(summary.first_prompt.as_deref())
+            .map(|s| {
+                let clean = mehh_tui::sanitize_terminal_text(s, false);
+                mehh_tui::truncate_to_width(&clean, 50, "…", false)
+            })
+            .unwrap_or_else(|| summary.id.chars().take(12).collect());
+        let label = if is_current {
+            format!("{base_label} (current)")
+        } else {
+            base_label
+        };
+        let desc = format!(
+            "{} · {} msgs · {}",
+            summary.id.chars().take(8).collect::<String>(),
+            summary.entry_count,
+            summary.timestamp.chars().take(19).collect::<String>()
+        );
+        let mut item = SelectItem::new(
+            summary.path.to_string_lossy().to_string(),
+            label,
+        )
+        .with_description(desc);
+        if is_current {
+            item = item.with_label_color(state.theme.accent.clone());
         }
+        items.push(item);
+    }
+    if !matched_current {
+        let short_id: String = cur_id.chars().take(8).collect();
+        let name = session
+            .session()
+            .session_name()
+            .unwrap_or_else(|| format!("session {short_id}"));
+        items.insert(
+            1,
+            SelectItem::new("__action:current_session", format!("{name} (current)"))
+                .with_description("Current active session (not yet saved to disk)")
+                .with_label_color(state.theme.accent.clone()),
+        );
+        selected_idx = 1;
     }
 
     state.open_modal(Selector {
@@ -1307,7 +1300,6 @@ Keybindings:
                         if summarize {
                             return SlashCommandOutcome::StartTreeNavigate {
                                 entry_id: id.to_string(),
-                                summarize: true,
                             };
                         }
                         match session.navigate_tree(id, false, None).await {

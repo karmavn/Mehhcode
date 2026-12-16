@@ -1,63 +1,14 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::OnceLock;
 
 use anyhow::{bail, Context, Result};
 use mehh_ai::catalog::{builtin_models, canonical_catalog_provider, default_base_url};
 use mehh_ai::types::{Model, ModelCompat, ModelCost, ThinkingLevelMap};
 use serde::{Deserialize, Serialize};
 
-static CONFIG_LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
-const MAX_CONFIG_LOCKS: usize = 128;
-
-fn config_lock_mutex(path: &Path) -> Arc<Mutex<()>> {
-    let locks = CONFIG_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
-    let key = mehh_ai::normalize_lock_path(path);
-    let mut guard = locks
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if guard.len() >= MAX_CONFIG_LOCKS && !guard.contains_key(&key) {
-        guard.retain(|_, lock| Arc::strong_count(lock) > 1);
-    }
-    guard
-        .entry(key)
-        .or_insert_with(|| Arc::new(Mutex::new(())))
-        .clone()
-}
-
-fn with_config_file_lock<T>(path: &Path, f: impl FnOnce() -> Result<T>) -> Result<T> {
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("Failed to create directory for {}", path.display()))?;
-    }
-    let mut lock_os_str = path.as_os_str().to_os_string();
-    lock_os_str.push(".lock");
-    let lock_path = PathBuf::from(lock_os_str);
-
-    let mutex = config_lock_mutex(&lock_path);
-    let _in_proc_guard = mutex
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-
-    let mut opts = std::fs::OpenOptions::new();
-    opts.create(true).read(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let lock_file = opts
-        .open(&lock_path)
-        .with_context(|| format!("Failed to open lock file: {}", lock_path.display()))?;
-    lock_file
-        .lock()
-        .with_context(|| format!("Failed to acquire lock on: {}", lock_path.display()))?;
-
-    let result = f();
-    let _ = lock_file.unlock();
-    result
-}
+use crate::file_lock::with_file_lock as with_config_file_lock;
 
 fn same_http_endpoint(a: &str, b: &str) -> bool {
     let norm = |s: &str| {

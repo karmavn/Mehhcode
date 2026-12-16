@@ -404,35 +404,12 @@ impl CredentialStore for FileCredentialStore {
     }
 }
 
-/// Acquires an advisory file lock on `<path>.lock`, creating parent directories if needed.
-fn acquire_auth_file_lock(path: &Path) -> anyhow::Result<std::fs::File> {
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("Failed to create directories for: {}", path.display()))?;
-    }
-
-    let lock_path = lock_path_for(path);
-    let mut opts = std::fs::OpenOptions::new();
-    opts.create(true).read(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let lock_file = opts
-        .open(&lock_path)
-        .with_context(|| format!("Failed to open lock file: {}", lock_path.display()))?;
-    lock_file
-        .lock()
-        .with_context(|| format!("Failed to acquire lock on: {}", lock_path.display()))?;
-    Ok(lock_file)
-}
-
 /// Saves a credential to auth file, normalizing provider keys case-insensitively.
 /// Ensures parent directories exist and writes UTF-8 without BOM under advisory file lock.
 ///
-/// NOTE: Sync-only helper that acquires only the OS file lock (not `FileCredentialStore`'s
-/// in-process mutex). Async/Tokio callers must use [`save_credential_async`] instead.
+/// NOTE: Synchronous helper using [`crate::file_lock::acquire_file_lock`] (OS + sync in-process
+/// slot lock, independent of `FileCredentialStore`'s async cache/mutex). Async callers should
+/// use [`save_credential_async`] or `FileCredentialStore`.
 pub fn save_credential(
     provider: &str,
     cred: &StoredCredential,
@@ -447,7 +424,7 @@ pub fn save_credential(
         }
     };
 
-    let lock_file = acquire_auth_file_lock(path)?;
+    let _lock_guard = crate::file_lock::acquire_file_lock(path)?;
 
     let mut entries = load_auth_entries(Some(path))?;
 
@@ -462,15 +439,15 @@ pub fn save_credential(
         .context("Failed to serialize auth credentials to JSON")?;
     crate::settings::write_file_atomic(path, json_str.as_bytes(), true)?;
 
-    let _ = lock_file.unlock();
     Ok(())
 }
 
 /// Removes a credential for provider (case-insensitive) from auth file under advisory file lock.
 /// Returns true if an entry was found and removed, false otherwise.
 ///
-/// NOTE: Sync-only helper that acquires only the OS file lock (not `FileCredentialStore`'s
-/// in-process mutex). Async/Tokio callers must use [`remove_credential_async`] instead.
+/// NOTE: Synchronous helper using [`crate::file_lock::acquire_file_lock`] (OS + sync in-process
+/// slot lock, independent of `FileCredentialStore`'s async cache/mutex). Async callers should
+/// use [`remove_credential_async`] or `FileCredentialStore`.
 pub fn remove_credential(provider: &str, auth_file: Option<&Path>) -> anyhow::Result<bool> {
     let path_buf;
     let path = match auth_file {
@@ -494,7 +471,7 @@ pub fn remove_credential(provider: &str, auth_file: Option<&Path>) -> anyhow::Re
         }
     }
 
-    let lock_file = acquire_auth_file_lock(path)?;
+    let _lock_guard = crate::file_lock::acquire_file_lock(path)?;
 
     let mut entries = load_auth_entries(Some(path))?;
     let existing_key = entries
@@ -512,7 +489,6 @@ pub fn remove_credential(provider: &str, auth_file: Option<&Path>) -> anyhow::Re
         false
     };
 
-    let _ = lock_file.unlock();
     Ok(removed)
 }
 

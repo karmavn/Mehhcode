@@ -10,6 +10,7 @@ pub mod compaction;
 pub mod context_prune;
 pub mod file_args;
 pub mod file_complete;
+pub(crate) mod file_lock;
 pub mod interactive;
 pub mod lead_worker;
 pub mod mcp_manager;

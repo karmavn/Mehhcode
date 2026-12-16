@@ -1,42 +1,225 @@
 use super::*;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum SettingId {
+    PermissionMode,
+    DefaultThinkingLevel,
+    AutoCompact,
+    Theme,
+    HideThinkingBlock,
+    SteeringMode,
+    FollowUpMode,
+    CacheRetention,
+    SandboxPolicy,
+    SandboxNetwork,
+    SandboxStrict,
+    HarnessProfile,
+    StickyLeadWorker,
+    AuxiliaryModel,
+    AutoVerify,
+}
+
+pub(super) struct SettingSpec {
+    pub(super) id: SettingId,
+    pub(super) key: &'static str,
+    pub(super) aliases: &'static [&'static str],
+    pub(super) label: &'static str,
+    pub(super) category: &'static str,
+    pub(super) description: &'static str,
+    pub(super) autocomplete_description: &'static str,
+}
+
+pub(super) const SETTING_SPECS: &[SettingSpec] = &[
+    SettingSpec {
+        id: SettingId::PermissionMode,
+        key: "permission_mode",
+        aliases: &["permission", "mode"],
+        label: "Permission mode",
+        category: "SAFETY & AGENT",
+        description: "Controls when the agent asks before running tools or shell commands",
+        autocomplete_description: "Approval policy (chat / approve / smart_approve / auto)",
+    },
+    SettingSpec {
+        id: SettingId::DefaultThinkingLevel,
+        key: "default_thinking_level",
+        aliases: &["thinking", "thinking_level", "thinking_effort"],
+        label: "Thinking effort",
+        category: "SAFETY & AGENT",
+        description: "Default reasoning depth for supported models",
+        autocomplete_description: "Thinking effort (off / minimal / low / medium / high / xhigh / max)",
+    },
+    SettingSpec {
+        id: SettingId::AutoCompact,
+        key: "auto_compact",
+        aliases: &["compact"],
+        label: "Auto-compact",
+        category: "SAFETY & AGENT",
+        description: "Automatically summarize older history before hitting the context limit",
+        autocomplete_description: "Auto-compact context (on / off)",
+    },
+    SettingSpec {
+        id: SettingId::Theme,
+        key: "theme",
+        aliases: &["color_theme"],
+        label: "Color theme",
+        category: "APPEARANCE",
+        description: "Terminal color palette (built-in or ~/.mehh/agent/themes)",
+        autocomplete_description: "Color theme (dark / light / custom)",
+    },
+    SettingSpec {
+        id: SettingId::HideThinkingBlock,
+        key: "hide_thinking_block",
+        aliases: &["hide_thinking", "thinking_blocks"],
+        label: "Thinking blocks",
+        category: "APPEARANCE",
+        description: "Show or hide model reasoning blocks in transcript (Ctrl+T toggles expand)",
+        autocomplete_description: "Thinking blocks (show / hide)",
+    },
+    SettingSpec {
+        id: SettingId::SteeringMode,
+        key: "steering_mode",
+        aliases: &["steering", "mid_turn"],
+        label: "Mid-turn messages",
+        category: "MESSAGE QUEUES",
+        description: "How messages sent while the agent is busy are delivered (steering)",
+        autocomplete_description: "Mid-turn messages (one-at-a-time / all)",
+    },
+    SettingSpec {
+        id: SettingId::FollowUpMode,
+        key: "follow_up_mode",
+        aliases: &["follow_up", "followup"],
+        label: "Follow-up queue",
+        category: "MESSAGE QUEUES",
+        description: "How follow-ups queued with Alt+Enter or /follow-up run after a turn",
+        autocomplete_description: "Follow-up queue (one-at-a-time / all)",
+    },
+    SettingSpec {
+        id: SettingId::CacheRetention,
+        key: "cache_retention",
+        aliases: &["cache", "prompt_cache"],
+        label: "Prompt cache",
+        category: "PERFORMANCE",
+        description: "Prompt cache retention tier for supported models",
+        autocomplete_description: "Prompt cache retention (short / long / none)",
+    },
+    SettingSpec {
+        id: SettingId::SandboxPolicy,
+        key: "sandbox_policy",
+        aliases: &["sandbox"],
+        label: "Sandbox policy",
+        category: "SANDBOX",
+        description: "OS sandbox filesystem confinement for shell tools and MCP servers",
+        autocomplete_description: "Sandbox filesystem policy (read-only / workspace-write / full-access)",
+    },
+    SettingSpec {
+        id: SettingId::SandboxNetwork,
+        key: "sandbox_network",
+        aliases: &["sandbox_net"],
+        label: "Sandbox network",
+        category: "SANDBOX",
+        description: "Outbound network containment mode inside sandboxed commands",
+        autocomplete_description: "Sandbox network mode (off / allowlist / full)",
+    },
+    SettingSpec {
+        id: SettingId::SandboxStrict,
+        key: "sandbox_strict",
+        aliases: &["strict"],
+        label: "Sandbox strict",
+        category: "SANDBOX",
+        description: "Fail closed instead of degrading when native OS sandbox is partial",
+        autocomplete_description: "Fail closed when native sandbox is degraded (on / off)",
+    },
+    SettingSpec {
+        id: SettingId::HarnessProfile,
+        key: "harness_profile",
+        aliases: &["profile"],
+        label: "Harness profile",
+        category: "PERFORMANCE",
+        description: "Prompt verbosity and harness discipline profile",
+        autocomplete_description: "Harness discipline profile (auto / minimal / guided)",
+    },
+    SettingSpec {
+        id: SettingId::StickyLeadWorker,
+        key: "sticky_lead_worker",
+        aliases: &["sticky_worker"],
+        label: "Sticky lead/worker",
+        category: "PERFORMANCE",
+        description: "Lock routing to Lead after a Worker escalation",
+        autocomplete_description: "Lock Lead after Worker escalation (on / off)",
+    },
+    SettingSpec {
+        id: SettingId::AuxiliaryModel,
+        key: "auxiliary_model",
+        aliases: &["aux_model"],
+        label: "Auxiliary model",
+        category: "PERFORMANCE",
+        description: "Dedicated cheap model for compaction summaries (/settings auxiliary_model <id>)",
+        autocomplete_description: "Model ID for compaction summaries (or none)",
+    },
+    SettingSpec {
+        id: SettingId::AutoVerify,
+        key: "auto_verify",
+        aliases: &["autoverify"],
+        label: "Post-edit auto-verify",
+        category: "PERFORMANCE",
+        description: "Run fast syntax + sandboxed toolchain checks after file mutations (auto = guided only)",
+        autocomplete_description: "Post-edit syntax & toolchain verification (auto / on / off)",
+    },
+];
+
+pub(super) fn find_setting_spec(raw: &str) -> Option<&'static SettingSpec> {
+    let normalized = raw.trim().to_ascii_lowercase().replace('-', "_");
+    SETTING_SPECS
+        .iter()
+        .find(|spec| spec.key == normalized || spec.aliases.contains(&normalized.as_str()))
+}
+
 /// Copies a single interactive toggle from one settings set into another.
 ///
 /// The remaining keys (model, provider, limits) belong to the user's machine or
 /// project and are never overwritten by an interactive toggle.
 pub fn copy_toggle(target: &mut Settings, source: &Settings, key: &str) {
-    match key {
-        "default_provider" => target.default_provider = source.default_provider.clone(),
-        "default_model" => target.default_model = source.default_model.clone(),
-        "permission_mode" => target.permission_mode = source.permission_mode,
-        "theme" => target.theme = source.theme.clone(),
-        "steering_mode" => target.steering_mode = source.steering_mode,
-        "follow_up_mode" => target.follow_up_mode = source.follow_up_mode,
-        "default_thinking_level" => target.default_thinking_level = source.default_thinking_level,
-        "hide_thinking_block" => target.hide_thinking_block = source.hide_thinking_block,
-        "auto_compact" => target.auto_compact = source.auto_compact,
-        "cache_retention" => target.cache_retention = source.cache_retention,
-        "harness_profile" => target.harness_profile = source.harness_profile,
-        "sticky_lead_worker" => target.sticky_lead_worker = source.sticky_lead_worker,
-        "auxiliary_model" => target.auxiliary_model = source.auxiliary_model.clone(),
-        "auto_verify" => target.auto_verify = source.auto_verify,
-        "sandbox_policy" => {
+    if key == "default_provider" {
+        target.default_provider = source.default_provider.clone();
+        return;
+    }
+    if key == "default_model" {
+        target.default_model = source.default_model.clone();
+        return;
+    }
+    let Some(spec) = SETTING_SPECS.iter().find(|s| s.key == key) else {
+        debug_assert!(false, "unhandled copy_toggle key: {key}");
+        return;
+    };
+    match spec.id {
+        SettingId::PermissionMode => target.permission_mode = source.permission_mode,
+        SettingId::Theme => target.theme = source.theme.clone(),
+        SettingId::SteeringMode => target.steering_mode = source.steering_mode,
+        SettingId::FollowUpMode => target.follow_up_mode = source.follow_up_mode,
+        SettingId::DefaultThinkingLevel => {
+            target.default_thinking_level = source.default_thinking_level;
+        }
+        SettingId::HideThinkingBlock => target.hide_thinking_block = source.hide_thinking_block,
+        SettingId::AutoCompact => target.auto_compact = source.auto_compact,
+        SettingId::CacheRetention => target.cache_retention = source.cache_retention,
+        SettingId::HarnessProfile => target.harness_profile = source.harness_profile,
+        SettingId::StickyLeadWorker => target.sticky_lead_worker = source.sticky_lead_worker,
+        SettingId::AuxiliaryModel => target.auxiliary_model = source.auxiliary_model.clone(),
+        SettingId::AutoVerify => target.auto_verify = source.auto_verify,
+        SettingId::SandboxPolicy => {
             if let Some(p) = source.sandbox.as_ref().and_then(|s| s.policy) {
                 target.sandbox.get_or_insert_with(Default::default).policy = Some(p);
             }
         }
-        "sandbox_network" => {
+        SettingId::SandboxNetwork => {
             if let Some(n) = source.sandbox.as_ref().and_then(|s| s.network) {
                 target.sandbox.get_or_insert_with(Default::default).network = Some(n);
             }
         }
-        "sandbox_strict" => {
+        SettingId::SandboxStrict => {
             if let Some(st) = source.sandbox.as_ref().and_then(|s| s.strict) {
                 target.sandbox.get_or_insert_with(Default::default).strict = Some(st);
             }
-        }
-        _ => {
-            debug_assert!(false, "unhandled copy_toggle key: {key}");
         }
     }
 }
@@ -70,7 +253,7 @@ pub(in crate::interactive) fn persist_settings_keys(
         Some(p) => p.to_path_buf(),
         None => SettingsManager::global_path()?,
     };
-    crate::settings::with_settings_file_lock(&file_path, || {
+    crate::file_lock::with_file_lock(&file_path, || {
         let mut target = SettingsManager::load_file(&file_path)?;
         for &key in keys {
             copy_toggle(&mut target, settings, key);
@@ -539,299 +722,278 @@ pub(in crate::interactive) fn build_settings_list_with_themes(
         "show"
     };
 
-    let items = vec![
-        SettingItem::new(
-            "permission_mode",
-            "Permission mode",
-            permission_mode_label(current_mode),
-        )
-        .with_category("SAFETY & AGENT")
-        .with_values(mode_values)
-        .with_description("Controls when the agent asks before running tools or shell commands")
-        .with_value_descriptions(mode_descs),
-        SettingItem::new(
-            "default_thinking_level",
-            "Thinking effort",
-            current_thinking,
-        )
-        .with_category("SAFETY & AGENT")
-        .with_values(thinking_values)
-        .with_description("Default reasoning depth for supported models")
-        .with_value_descriptions(thinking_descs),
-        SettingItem::new("auto_compact", "Auto-compact", current_auto_compact)
-            .with_category("SAFETY & AGENT")
-            .with_values(vec!["on".to_string(), "off".to_string()])
-            .with_description("Automatically summarize older history before hitting the context limit")
-            .with_value_descriptions(vec![
-                (
-                    "on".to_string(),
-                    "Compacts older turns automatically before context overflows".to_string(),
-                ),
-                (
-                    "off".to_string(),
-                    "Manual compaction only via /compact".to_string(),
-                ),
-            ]),
-        SettingItem::new("theme", "Color theme", current_theme)
-            .with_category("APPEARANCE")
-            .with_values(themes)
-            .with_description("Terminal color palette (built-in or ~/.mehh/agent/themes)")
-            .with_value_descriptions(theme_descs),
-        SettingItem::new(
-            "hide_thinking_block",
-            "Thinking blocks",
-            current_thinking_blocks,
-        )
-        .with_category("APPEARANCE")
-        .with_values(vec!["show".to_string(), "hide".to_string()])
-        .with_description(
-            "Show or hide model reasoning blocks in transcript (Ctrl+T toggles expand)",
-        )
-        .with_value_descriptions(vec![
-            (
-                "show".to_string(),
-                "Render reasoning preview blocks above assistant replies".to_string(),
-            ),
-            (
-                "hide".to_string(),
-                "Hide reasoning blocks completely from the transcript".to_string(),
-            ),
-        ]),
-        SettingItem::new(
-            "steering_mode",
-            "Mid-turn messages",
-            queue_mode_label(settings.steering_mode.unwrap_or_default()),
-        )
-        .with_category("MESSAGE QUEUES")
-        .with_values(vec!["one-at-a-time".to_string(), "all".to_string()])
-        .with_description("How messages sent while the agent is busy are delivered (steering)")
-        .with_value_descriptions(vec![
-            (
-                "one-at-a-time".to_string(),
-                "Deliver one queued message per step so the agent adjusts incrementally"
-                    .to_string(),
-            ),
-            (
-                "all".to_string(),
-                "Deliver all queued messages together in one batch".to_string(),
-            ),
-        ]),
-        SettingItem::new(
-            "follow_up_mode",
-            "Follow-up queue",
-            queue_mode_label(settings.follow_up_mode.unwrap_or_default()),
-        )
-        .with_category("MESSAGE QUEUES")
-        .with_values(vec!["one-at-a-time".to_string(), "all".to_string()])
-        .with_description("How follow-ups queued with Alt+Enter or /follow-up run after a turn")
-        .with_value_descriptions(vec![
-            (
-                "one-at-a-time".to_string(),
-                "Run one queued follow-up per turn in order".to_string(),
-            ),
-            (
-                "all".to_string(),
-                "Combine all queued follow-ups into the next turn".to_string(),
-            ),
-        ]),
-        SettingItem::new(
-            "cache_retention",
-            "Prompt cache",
-            cache_retention_label(mehh_ai::resolve_cache_retention(settings.cache_retention)),
-        )
-        .with_category("PERFORMANCE")
-        .with_values(vec![
-            "short".to_string(),
-            "long".to_string(),
-            "none".to_string(),
-        ])
-        .with_description("Prompt cache retention tier for supported models")
-        .with_value_descriptions(vec![
-            (
-                "short".to_string(),
-                "Standard ephemeral prompt cache (~5m)".to_string(),
-            ),
-            (
-                "long".to_string(),
-                "Extended prompt cache retention (~1h / 24h on supported models)".to_string(),
-            ),
-            (
-                "none".to_string(),
-                "Disable explicit prompt cache retention hints".to_string(),
-            ),
-        ]),
-        SettingItem::new(
-            "sandbox_policy",
-            "Sandbox policy",
-            sandbox_policy_label(
-                settings
-                    .sandbox
-                    .as_ref()
-                    .and_then(|s| s.policy)
-                    .unwrap_or(mehh_sandbox::SandboxPolicy::WorkspaceWrite),
-            ),
-        )
-        .with_category("SANDBOX")
-        .with_values(vec![
-            "read-only".to_string(),
-            "workspace-write".to_string(),
-            "full-access".to_string(),
-        ])
-        .with_description("OS sandbox filesystem confinement for shell tools and MCP servers")
-        .with_value_descriptions(vec![
-            (
-                "read-only".to_string(),
-                "Allow workspace reads; block filesystem writes".to_string(),
-            ),
-            (
-                "workspace-write".to_string(),
-                "Allow writes inside workspace while protecting git/secrets".to_string(),
-            ),
-            (
-                "full-access".to_string(),
-                "Disable OS sandbox containment (degraded)".to_string(),
-            ),
-        ]),
-        SettingItem::new(
-            "sandbox_network",
-            "Sandbox network",
-            sandbox_network_label(
-                settings
-                    .sandbox
-                    .as_ref()
-                    .and_then(|s| s.network)
-                    .unwrap_or_default(),
-            ),
-        )
-        .with_category("SANDBOX")
-        .with_values(vec![
-            "off".to_string(),
-            "allowlist".to_string(),
-            "full".to_string(),
-        ])
-        .with_description("Outbound network containment mode inside sandboxed commands")
-        .with_value_descriptions(vec![
-            (
-                "off".to_string(),
-                "Block all outbound network traffic".to_string(),
-            ),
-            (
-                "allowlist".to_string(),
-                "Allow outbound traffic only to sandbox.allowedDomains".to_string(),
-            ),
-            (
-                "full".to_string(),
-                "Allow unrestricted outbound network access".to_string(),
-            ),
-        ]),
-        SettingItem::new(
-            "sandbox_strict",
-            "Sandbox strict",
-            if settings
-                .sandbox
-                .as_ref()
-                .and_then(|s| s.strict)
-                .unwrap_or(false)
-            {
-                "on"
-            } else {
-                "off"
-            },
-        )
-        .with_category("SANDBOX")
-        .with_values(vec!["off".to_string(), "on".to_string()])
-        .with_description("Fail closed instead of degrading when native OS sandbox is partial")
-        .with_value_descriptions(vec![
-            (
-                "off".to_string(),
-                "Permit partial OS sandbox containment with structured warning".to_string(),
-            ),
-            (
-                "on".to_string(),
-                "Block execution if full native isolation is unavailable".to_string(),
-            ),
-        ]),
-        SettingItem::new(
-            "harness_profile",
-            "Harness profile",
-            settings.harness_profile.unwrap_or_default().as_str(),
-        )
-        .with_category("PERFORMANCE")
-        .with_values(vec![
-            "auto".to_string(),
-            "minimal".to_string(),
-            "guided".to_string(),
-        ])
-        .with_description("Prompt verbosity and harness discipline profile")
-        .with_value_descriptions(vec![
-            (
-                "auto".to_string(),
-                "Balanced default rules and standard context budget".to_string(),
-            ),
-            (
-                "minimal".to_string(),
-                "Compact system rules for experienced workflows".to_string(),
-            ),
-            (
-                "guided".to_string(),
-                "Explicit edit planning, verification, and earlier pruning guardrails".to_string(),
-            ),
-        ]),
-        SettingItem::new(
-            "sticky_lead_worker",
-            "Sticky lead/worker",
-            if settings.sticky_lead_worker.unwrap_or(true) {
-                "on"
-            } else {
-                "off"
-            },
-        )
-        .with_category("PERFORMANCE")
-        .with_values(vec!["on".to_string(), "off".to_string()])
-        .with_description("Lock routing to Lead after a Worker escalation")
-        .with_value_descriptions(vec![
-            (
-                "on".to_string(),
-                "Keep Lead active once Worker escalates (prevents oscillation)".to_string(),
-            ),
-            (
-                "off".to_string(),
-                "Return to Worker after a bounded Lead rescue window".to_string(),
-            ),
-        ]),
-        {
-            let current_aux = settings.auxiliary_model.as_deref().unwrap_or("none");
-            let mut aux_values = vec!["none".to_string()];
-            for candidate in [
-                settings.auxiliary_model.as_deref(),
-                settings.worker_model.as_deref(),
-            ]
-            .into_iter()
-            .flatten()
-            {
-                let trimmed = candidate.trim();
-                if !trimmed.is_empty() && !aux_values.iter().any(|v| v == trimmed) {
-                    aux_values.push(trimmed.to_string());
+    let items: Vec<SettingItem> = SETTING_SPECS
+        .iter()
+        .map(|spec| {
+            let item = match spec.id {
+                SettingId::PermissionMode => SettingItem::new(
+                    spec.key,
+                    spec.label,
+                    permission_mode_label(current_mode),
+                )
+                .with_values(mode_values.clone())
+                .with_value_descriptions(mode_descs.clone()),
+                SettingId::DefaultThinkingLevel => {
+                    SettingItem::new(spec.key, spec.label, current_thinking)
+                        .with_values(thinking_values.clone())
+                        .with_value_descriptions(thinking_descs.clone())
                 }
-            }
-            SettingItem::new("auxiliary_model", "Auxiliary model", current_aux)
-                .with_category("PERFORMANCE")
-                .with_values(aux_values)
-                .with_description("Dedicated cheap model for compaction summaries (/settings auxiliary_model <id>)")
-        },
-        SettingItem::new(
-            "auto_verify",
-            "Post-edit auto-verify",
-            match settings.auto_verify {
-                None => "auto",
-                Some(true) => "on",
-                Some(false) => "off",
-            },
-        )
-        .with_category("PERFORMANCE")
-        .with_values(vec!["auto".into(), "on".into(), "off".into()])
-        .with_description("Run fast syntax + sandboxed toolchain checks after file mutations (auto = guided only)"),
-    ];
+                SettingId::AutoCompact => {
+                    SettingItem::new(spec.key, spec.label, current_auto_compact)
+                        .with_values(vec!["on".to_string(), "off".to_string()])
+                        .with_value_descriptions(vec![
+                            (
+                                "on".to_string(),
+                                "Compacts older turns automatically before context overflows"
+                                    .to_string(),
+                            ),
+                            (
+                                "off".to_string(),
+                                "Manual compaction only via /compact".to_string(),
+                            ),
+                        ])
+                }
+                SettingId::Theme => SettingItem::new(spec.key, spec.label, current_theme.clone())
+                    .with_values(themes.clone())
+                    .with_value_descriptions(theme_descs.clone()),
+                SettingId::HideThinkingBlock => {
+                    SettingItem::new(spec.key, spec.label, current_thinking_blocks)
+                        .with_values(vec!["show".to_string(), "hide".to_string()])
+                        .with_value_descriptions(vec![
+                            (
+                                "show".to_string(),
+                                "Render reasoning preview blocks above assistant replies"
+                                    .to_string(),
+                            ),
+                            (
+                                "hide".to_string(),
+                                "Hide reasoning blocks completely from the transcript".to_string(),
+                            ),
+                        ])
+                }
+                SettingId::SteeringMode => SettingItem::new(
+                    spec.key,
+                    spec.label,
+                    queue_mode_label(settings.steering_mode.unwrap_or_default()),
+                )
+                .with_values(vec!["one-at-a-time".to_string(), "all".to_string()])
+                .with_value_descriptions(vec![
+                    (
+                        "one-at-a-time".to_string(),
+                        "Deliver one queued message per step so the agent adjusts incrementally"
+                            .to_string(),
+                    ),
+                    (
+                        "all".to_string(),
+                        "Deliver all queued messages together in one batch".to_string(),
+                    ),
+                ]),
+                SettingId::FollowUpMode => SettingItem::new(
+                    spec.key,
+                    spec.label,
+                    queue_mode_label(settings.follow_up_mode.unwrap_or_default()),
+                )
+                .with_values(vec!["one-at-a-time".to_string(), "all".to_string()])
+                .with_value_descriptions(vec![
+                    (
+                        "one-at-a-time".to_string(),
+                        "Run one queued follow-up per turn in order".to_string(),
+                    ),
+                    (
+                        "all".to_string(),
+                        "Combine all queued follow-ups into the next turn".to_string(),
+                    ),
+                ]),
+                SettingId::CacheRetention => SettingItem::new(
+                    spec.key,
+                    spec.label,
+                    cache_retention_label(mehh_ai::resolve_cache_retention(
+                        settings.cache_retention,
+                    )),
+                )
+                .with_values(vec![
+                    "short".to_string(),
+                    "long".to_string(),
+                    "none".to_string(),
+                ])
+                .with_value_descriptions(vec![
+                    (
+                        "short".to_string(),
+                        "Standard ephemeral prompt cache (~5m)".to_string(),
+                    ),
+                    (
+                        "long".to_string(),
+                        "Extended prompt cache retention (~1h / 24h on supported models)"
+                            .to_string(),
+                    ),
+                    (
+                        "none".to_string(),
+                        "Disable explicit prompt cache retention hints".to_string(),
+                    ),
+                ]),
+                SettingId::SandboxPolicy => SettingItem::new(
+                    spec.key,
+                    spec.label,
+                    sandbox_policy_label(
+                        settings
+                            .sandbox
+                            .as_ref()
+                            .and_then(|s| s.policy)
+                            .unwrap_or(mehh_sandbox::SandboxPolicy::WorkspaceWrite),
+                    ),
+                )
+                .with_values(vec![
+                    "read-only".to_string(),
+                    "workspace-write".to_string(),
+                    "full-access".to_string(),
+                ])
+                .with_value_descriptions(vec![
+                    (
+                        "read-only".to_string(),
+                        "Allow workspace reads; block filesystem writes".to_string(),
+                    ),
+                    (
+                        "workspace-write".to_string(),
+                        "Allow writes inside workspace while protecting git/secrets".to_string(),
+                    ),
+                    (
+                        "full-access".to_string(),
+                        "Disable OS sandbox containment (degraded)".to_string(),
+                    ),
+                ]),
+                SettingId::SandboxNetwork => SettingItem::new(
+                    spec.key,
+                    spec.label,
+                    sandbox_network_label(
+                        settings
+                            .sandbox
+                            .as_ref()
+                            .and_then(|s| s.network)
+                            .unwrap_or_default(),
+                    ),
+                )
+                .with_values(vec![
+                    "off".to_string(),
+                    "allowlist".to_string(),
+                    "full".to_string(),
+                ])
+                .with_value_descriptions(vec![
+                    (
+                        "off".to_string(),
+                        "Block all outbound network traffic".to_string(),
+                    ),
+                    (
+                        "allowlist".to_string(),
+                        "Allow outbound traffic only to sandbox.allowedDomains".to_string(),
+                    ),
+                    (
+                        "full".to_string(),
+                        "Allow unrestricted outbound network access".to_string(),
+                    ),
+                ]),
+                SettingId::SandboxStrict => SettingItem::new(
+                    spec.key,
+                    spec.label,
+                    if settings
+                        .sandbox
+                        .as_ref()
+                        .and_then(|s| s.strict)
+                        .unwrap_or(false)
+                    {
+                        "on"
+                    } else {
+                        "off"
+                    },
+                )
+                .with_values(vec!["off".to_string(), "on".to_string()])
+                .with_value_descriptions(vec![
+                    (
+                        "off".to_string(),
+                        "Permit partial OS sandbox containment with structured warning".to_string(),
+                    ),
+                    (
+                        "on".to_string(),
+                        "Block execution if full native isolation is unavailable".to_string(),
+                    ),
+                ]),
+                SettingId::HarnessProfile => SettingItem::new(
+                    spec.key,
+                    spec.label,
+                    settings.harness_profile.unwrap_or_default().as_str(),
+                )
+                .with_values(vec![
+                    "auto".to_string(),
+                    "minimal".to_string(),
+                    "guided".to_string(),
+                ])
+                .with_value_descriptions(vec![
+                    (
+                        "auto".to_string(),
+                        "Balanced default rules and standard context budget".to_string(),
+                    ),
+                    (
+                        "minimal".to_string(),
+                        "Compact system rules for experienced workflows".to_string(),
+                    ),
+                    (
+                        "guided".to_string(),
+                        "Explicit edit planning, verification, and earlier pruning guardrails"
+                            .to_string(),
+                    ),
+                ]),
+                SettingId::StickyLeadWorker => SettingItem::new(
+                    spec.key,
+                    spec.label,
+                    if settings.sticky_lead_worker.unwrap_or(true) {
+                        "on"
+                    } else {
+                        "off"
+                    },
+                )
+                .with_values(vec!["on".to_string(), "off".to_string()])
+                .with_value_descriptions(vec![
+                    (
+                        "on".to_string(),
+                        "Keep Lead active once Worker escalates (prevents oscillation)"
+                            .to_string(),
+                    ),
+                    (
+                        "off".to_string(),
+                        "Return to Worker after a bounded Lead rescue window".to_string(),
+                    ),
+                ]),
+                SettingId::AuxiliaryModel => {
+                    let current_aux = settings.auxiliary_model.as_deref().unwrap_or("none");
+                    let mut aux_values = vec!["none".to_string()];
+                    for candidate in [
+                        settings.auxiliary_model.as_deref(),
+                        settings.worker_model.as_deref(),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    {
+                        let trimmed = candidate.trim();
+                        if !trimmed.is_empty() && !aux_values.iter().any(|v| v == trimmed) {
+                            aux_values.push(trimmed.to_string());
+                        }
+                    }
+                    SettingItem::new(spec.key, spec.label, current_aux).with_values(aux_values)
+                }
+                SettingId::AutoVerify => SettingItem::new(
+                    spec.key,
+                    spec.label,
+                    match settings.auto_verify {
+                        None => "auto",
+                        Some(true) => "on",
+                        Some(false) => "off",
+                    },
+                )
+                .with_values(vec!["auto".into(), "on".into(), "off".into()]),
+            };
+            item.with_category(spec.category)
+                .with_description(spec.description)
+        })
+        .collect();
     SettingsList::new(items, 7)
 }
 
@@ -964,8 +1126,11 @@ pub(in crate::interactive) fn apply_setting_cycle_dir(
     session: &mut AgentSession,
     state: &mut InteractiveState,
 ) -> anyhow::Result<String> {
-    match key {
-        "permission_mode" => {
+    let Some(spec) = SETTING_SPECS.iter().find(|s| s.key == key) else {
+        anyhow::bail!("Unknown setting: '{key}'");
+    };
+    match spec.id {
+        SettingId::PermissionMode => {
             use crate::tool_inspection::PermissionMode;
             let current = session.inspection_manager.mode_sync();
             let allowed_modes: &[PermissionMode] =
@@ -995,7 +1160,7 @@ pub(in crate::interactive) fn apply_setting_cycle_dir(
                 Ok(format!("Permission mode → {label}"))
             }
         }
-        "theme" => {
+        SettingId::Theme => {
             let current = session
                 .settings
                 .theme
@@ -1035,7 +1200,7 @@ pub(in crate::interactive) fn apply_setting_cycle_dir(
                 last_err.unwrap_or_else(|| "No valid themes available".to_string())
             ))
         }
-        "steering_mode" => {
+        SettingId::SteeringMode => {
             let current = session.settings.steering_mode.unwrap_or_default();
             let next = match current {
                 QueueMode::OneAtATime => QueueMode::All,
@@ -1044,7 +1209,7 @@ pub(in crate::interactive) fn apply_setting_cycle_dir(
             session.settings.steering_mode = Some(next);
             Ok(format!("Mid-turn messages → {}", queue_mode_label(next)))
         }
-        "follow_up_mode" => {
+        SettingId::FollowUpMode => {
             let current = session.settings.follow_up_mode.unwrap_or_default();
             let next = match current {
                 QueueMode::OneAtATime => QueueMode::All,
@@ -1053,7 +1218,7 @@ pub(in crate::interactive) fn apply_setting_cycle_dir(
             session.settings.follow_up_mode = Some(next);
             Ok(format!("Follow-up queue → {}", queue_mode_label(next)))
         }
-        "default_thinking_level" => {
+        SettingId::DefaultThinkingLevel => {
             let current = session.settings.default_thinking_level.unwrap_or(ThinkingLevel::Off);
             let levels = thinking_levels_for_current();
             let curr_idx = levels.iter().position(|&l| l == current).unwrap_or(0);
@@ -1062,7 +1227,7 @@ pub(in crate::interactive) fn apply_setting_cycle_dir(
             set_session_thinking_level(session, next);
             Ok(format_thinking_setting_summary(next, session))
         }
-        "hide_thinking_block" => {
+        SettingId::HideThinkingBlock => {
             let next = !session.settings.hide_thinking_block.unwrap_or(false);
             session.settings.hide_thinking_block = Some(next);
             Ok(if next {
@@ -1071,7 +1236,7 @@ pub(in crate::interactive) fn apply_setting_cycle_dir(
                 "Thinking blocks → show".to_string()
             })
         }
-        "auto_compact" => {
+        SettingId::AutoCompact => {
             let next = !session.settings.auto_compact.unwrap_or(true);
             session.settings.auto_compact = Some(next);
             Ok(if next {
@@ -1080,7 +1245,7 @@ pub(in crate::interactive) fn apply_setting_cycle_dir(
                 "Auto-compact → off".to_string()
             })
         }
-        "cache_retention" => {
+        SettingId::CacheRetention => {
             let order = [
                 mehh_ai::CacheRetention::Short,
                 mehh_ai::CacheRetention::Long,
@@ -1092,7 +1257,7 @@ pub(in crate::interactive) fn apply_setting_cycle_dir(
             session.set_cache_retention(Some(next));
             Ok(format!("Prompt cache → {}", cache_retention_label(next)))
         }
-        "harness_profile" => {
+        SettingId::HarnessProfile => {
             let order = [
                 crate::settings::HarnessProfile::Auto,
                 crate::settings::HarnessProfile::Minimal,
@@ -1105,7 +1270,7 @@ pub(in crate::interactive) fn apply_setting_cycle_dir(
             session.rebuild_system_prompt();
             Ok(format!("Harness profile → {}", next.as_str()))
         }
-        "sticky_lead_worker" => {
+        SettingId::StickyLeadWorker => {
             let next = !session.settings.sticky_lead_worker.unwrap_or(true);
             session.settings.sticky_lead_worker = Some(next);
             mehh_ai::lock_recover(&session.lead_worker).sticky = next;
@@ -1115,7 +1280,7 @@ pub(in crate::interactive) fn apply_setting_cycle_dir(
                 "Sticky lead/worker → off".to_string()
             })
         }
-        "auxiliary_model" => {
+        SettingId::AuxiliaryModel => {
             if session.settings.auxiliary_model.is_some() {
                 session.set_auxiliary_model_setting(None);
                 Ok("Auxiliary model → none".to_string())
@@ -1126,7 +1291,7 @@ pub(in crate::interactive) fn apply_setting_cycle_dir(
                 Ok("Auxiliary model → none (use /settings auxiliary_model <model> to set)".to_string())
             }
         }
-        "auto_verify" => {
+        SettingId::AutoVerify => {
             let order = [None, Some(true), Some(false)];
             let curr_idx = order
                 .iter()
@@ -1141,7 +1306,7 @@ pub(in crate::interactive) fn apply_setting_cycle_dir(
             };
             Ok(format!("Post-edit auto-verify → {label}"))
         }
-        "sandbox_policy" => {
+        SettingId::SandboxPolicy => {
             if !session.trusted || session.no_approve() {
                 anyhow::bail!(
                     "Sandbox policy is locked to read-only in untrusted / --no-approve sessions"
@@ -1158,7 +1323,7 @@ pub(in crate::interactive) fn apply_setting_cycle_dir(
             session.set_sandbox_policy_setting(next)?;
             Ok(format!("Sandbox policy → {}", sandbox_policy_label(next)))
         }
-        "sandbox_network" => {
+        SettingId::SandboxNetwork => {
             if !session.trusted || session.no_approve() {
                 anyhow::bail!(
                     "Sandbox network is locked to off in untrusted / --no-approve sessions"
@@ -1175,7 +1340,7 @@ pub(in crate::interactive) fn apply_setting_cycle_dir(
             session.set_sandbox_network_setting(next)?;
             Ok(format!("Sandbox network → {}", sandbox_network_label(next)))
         }
-        "sandbox_strict" => {
+        SettingId::SandboxStrict => {
             let next = !session.sandbox_config_snapshot().strict;
             session.set_sandbox_strict_setting(next)?;
             Ok(if next {
@@ -1184,7 +1349,6 @@ pub(in crate::interactive) fn apply_setting_cycle_dir(
                 "Sandbox strict → off".to_string()
             })
         }
-        other => anyhow::bail!("Unknown setting: '{other}'"),
     }
 }
 
@@ -1199,26 +1363,7 @@ pub(in crate::interactive) fn apply_setting_cycle(
 }
 
 pub(super) fn canonical_setting_key(raw: &str) -> Option<&'static str> {
-    match raw.trim().to_ascii_lowercase().replace('-', "_").as_str() {
-        "permission_mode" | "permission" | "mode" => Some("permission_mode"),
-        "default_thinking_level" | "thinking" | "thinking_level" | "thinking_effort" => {
-            Some("default_thinking_level")
-        }
-        "auto_compact" | "compact" => Some("auto_compact"),
-        "theme" | "color_theme" => Some("theme"),
-        "hide_thinking_block" | "hide_thinking" | "thinking_blocks" => Some("hide_thinking_block"),
-        "steering_mode" | "steering" | "mid_turn" => Some("steering_mode"),
-        "follow_up_mode" | "follow_up" | "followup" => Some("follow_up_mode"),
-        "cache_retention" | "cache" | "prompt_cache" => Some("cache_retention"),
-        "harness_profile" | "profile" => Some("harness_profile"),
-        "sticky_lead_worker" | "sticky_worker" => Some("sticky_lead_worker"),
-        "auxiliary_model" | "aux_model" => Some("auxiliary_model"),
-        "auto_verify" | "auto-verify" | "autoverify" => Some("auto_verify"),
-        "sandbox_policy" | "sandbox" => Some("sandbox_policy"),
-        "sandbox_network" | "sandbox_net" => Some("sandbox_network"),
-        "sandbox_strict" | "strict" => Some("sandbox_strict"),
-        _ => None,
-    }
+    find_setting_spec(raw).map(|spec| spec.key)
 }
 
 pub(super) fn sandbox_policy_label(policy: mehh_sandbox::SandboxPolicy) -> &'static str {
@@ -1280,14 +1425,13 @@ pub(in crate::interactive) async fn apply_setting_value(
     session: &mut AgentSession,
     state: &mut InteractiveState,
 ) -> anyhow::Result<(String, String)> {
-    let Some(key) = canonical_setting_key(raw_key) else {
-        anyhow::bail!(
-            "Unknown setting '{raw_key}'. Available: permission_mode, thinking, auto_compact, theme, thinking_blocks, steering_mode, follow_up_mode, cache_retention, harness_profile, sticky_lead_worker, auxiliary_model, auto_verify, sandbox_policy, sandbox_network, sandbox_strict"
-        );
+    let Some(spec) = find_setting_spec(raw_key) else {
+        let avail: Vec<&str> = SETTING_SPECS.iter().map(|s| s.key).collect();
+        anyhow::bail!("Unknown setting '{raw_key}'. Available: {}", avail.join(", "));
     };
     let val = raw_value.trim();
-    let summary = match key {
-        "permission_mode" => {
+    let summary = match spec.id {
+        SettingId::PermissionMode => {
             let mode = val
                 .parse::<crate::tool_inspection::PermissionMode>()
                 .map_err(|e| anyhow::anyhow!(e))?;
@@ -1301,7 +1445,7 @@ pub(in crate::interactive) async fn apply_setting_value(
             session.set_permission_mode(mode).await;
             format!("Permission mode → {}", permission_mode_label(mode))
         }
-        "default_thinking_level" => {
+        SettingId::DefaultThinkingLevel => {
             let Some(lvl) = parse_thinking_level_str(val) else {
                 anyhow::bail!(
                     "Invalid thinking effort '{val}'. Choose: off, minimal, low, medium, high, xhigh, max"
@@ -1311,7 +1455,7 @@ pub(in crate::interactive) async fn apply_setting_value(
             set_session_thinking_level(session, lvl);
             format_thinking_setting_summary(lvl, session)
         }
-        "auto_compact" => {
+        SettingId::AutoCompact => {
             let enabled = parse_bool_toggle(val, &["on", "true", "yes", "1"], &["off", "false", "no", "0"], "on, off")?;
             session.settings.auto_compact = Some(enabled);
             if enabled {
@@ -1320,13 +1464,13 @@ pub(in crate::interactive) async fn apply_setting_value(
                 "Auto-compact → off".to_string()
             }
         }
-        "theme" => {
+        SettingId::Theme => {
             let theme = Theme::try_load_for_terminal(val).map_err(|e| anyhow::anyhow!("{e}"))?;
             state.set_theme(theme);
             session.set_theme_setting(val.to_string());
             format!("Color theme → {val}")
         }
-        "hide_thinking_block" => {
+        SettingId::HideThinkingBlock => {
             let normalized_raw = raw_key.trim().to_ascii_lowercase().replace('-', "_");
             let hidden = if normalized_raw == "thinking_blocks" {
                 let show = parse_bool_toggle(
@@ -1351,22 +1495,22 @@ pub(in crate::interactive) async fn apply_setting_value(
                 "Thinking blocks → show".to_string()
             }
         }
-        "steering_mode" => {
+        SettingId::SteeringMode => {
             let mode = parse_queue_mode(val)?;
             session.settings.steering_mode = Some(mode);
             format!("Mid-turn messages → {}", queue_mode_label(mode))
         }
-        "follow_up_mode" => {
+        SettingId::FollowUpMode => {
             let mode = parse_queue_mode(val)?;
             session.settings.follow_up_mode = Some(mode);
             format!("Follow-up queue → {}", queue_mode_label(mode))
         }
-        "cache_retention" => {
+        SettingId::CacheRetention => {
             let retention = parse_cache_retention(val)?;
             session.set_cache_retention(Some(retention));
             format!("Prompt cache → {}", cache_retention_label(retention))
         }
-        "harness_profile" => {
+        SettingId::HarnessProfile => {
             let profile = val
                 .parse::<crate::settings::HarnessProfile>()
                 .map_err(|e| anyhow::anyhow!(e))?;
@@ -1374,7 +1518,7 @@ pub(in crate::interactive) async fn apply_setting_value(
             session.rebuild_system_prompt();
             format!("Harness profile → {}", profile.as_str())
         }
-        "sticky_lead_worker" => {
+        SettingId::StickyLeadWorker => {
             let enabled = parse_bool_toggle(
                 val,
                 &["on", "true", "yes", "1"],
@@ -1389,7 +1533,7 @@ pub(in crate::interactive) async fn apply_setting_value(
                 "Sticky lead/worker → off".to_string()
             }
         }
-        "auxiliary_model" => {
+        SettingId::AuxiliaryModel => {
             let lower = val.to_ascii_lowercase();
             if matches!(lower.as_str(), "none" | "off" | "clear" | "default" | "") {
                 session.set_auxiliary_model_setting(None);
@@ -1405,7 +1549,7 @@ pub(in crate::interactive) async fn apply_setting_value(
                 format!("Auxiliary model → {val}")
             }
         }
-        "auto_verify" => {
+        SettingId::AutoVerify => {
             let lower = val.to_ascii_lowercase();
             let parsed = match lower.as_str() {
                 "auto" | "default" => None,
@@ -1421,7 +1565,7 @@ pub(in crate::interactive) async fn apply_setting_value(
             };
             format!("Post-edit auto-verify → {label}")
         }
-        "sandbox_policy" => {
+        SettingId::SandboxPolicy => {
             if !session.trusted || session.no_approve() {
                 anyhow::bail!(
                     "Sandbox policy is locked to read-only in untrusted or --no-approve sessions."
@@ -1433,7 +1577,7 @@ pub(in crate::interactive) async fn apply_setting_value(
             session.set_sandbox_policy_setting(policy)?;
             format!("Sandbox policy → {}", sandbox_policy_label(policy))
         }
-        "sandbox_network" => {
+        SettingId::SandboxNetwork => {
             if !session.trusted || session.no_approve() {
                 anyhow::bail!(
                     "Sandbox network is locked to off in untrusted or --no-approve sessions."
@@ -1445,7 +1589,7 @@ pub(in crate::interactive) async fn apply_setting_value(
             session.set_sandbox_network_setting(net)?;
             format!("Sandbox network → {}", sandbox_network_label(net))
         }
-        "sandbox_strict" => {
+        SettingId::SandboxStrict => {
             let strict = parse_bool_toggle(
                 val,
                 &["on", "true", "yes", "1"],
@@ -1459,9 +1603,8 @@ pub(in crate::interactive) async fn apply_setting_value(
                 "Sandbox strict → off".to_string()
             }
         }
-        _ => unreachable!(),
     };
-    Ok((key.to_string(), summary))
+    Ok((spec.key.to_string(), summary))
 }
 
 /// Cycles the active model's supported thinking levels directly (e.g., clicking `thinking:` pill).
@@ -1499,5 +1642,62 @@ pub(in crate::interactive) fn cycle_session_thinking(session: &mut AgentSession,
     };
     if !state.is_busy {
         state.status = Some(msg);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn setting_spec_table_covers_all_15_keys_aliases_and_7_thinking_levels() {
+        assert_eq!(SETTING_SPECS.len(), 15);
+        assert_eq!(canonical_setting_key("auto-verify"), Some("auto_verify"));
+        assert_eq!(canonical_setting_key("AUTO_VERIFY"), Some("auto_verify"));
+        assert_eq!(
+            find_setting_spec("auto-verify").map(|s| s.id),
+            Some(SettingId::AutoVerify)
+        );
+
+        let mut source = Settings::default();
+        source.default_provider = Some("anthropic".to_string());
+        source.default_model = Some("claude-sonnet".to_string());
+        source.auto_verify = Some(true);
+        let mut target = Settings::default();
+        copy_toggle(&mut target, &source, "default_provider");
+        copy_toggle(&mut target, &source, "default_model");
+        copy_toggle(&mut target, &source, "auto_verify");
+        assert_eq!(target.default_provider.as_deref(), Some("anthropic"));
+        assert_eq!(target.default_model.as_deref(), Some("claude-sonnet"));
+        assert_eq!(target.auto_verify, Some(true));
+
+        let ac_keys = super::autocomplete::settings_key_autocomplete_items();
+        let thinking_ac = ac_keys
+            .iter()
+            .find(|i| i.label == "default_thinking_level")
+            .and_then(|i| i.description.as_deref())
+            .expect("default_thinking_level description");
+        let slash_thinking = BUILTIN_SLASH_COMMANDS
+            .iter()
+            .find(|(cmd, _)| *cmd == "/thinking")
+            .map(|(_, desc)| *desc)
+            .expect("/thinking command description");
+        for lvl in ["off", "minimal", "low", "medium", "high", "xhigh", "max"] {
+            assert!(
+                thinking_ac.contains(lvl),
+                "settings_key_autocomplete missing thinking level {lvl}: {thinking_ac}"
+            );
+            assert!(
+                slash_thinking.contains(lvl),
+                "/thinking description missing level {lvl}: {slash_thinking}"
+            );
+        }
+
+        let fallback_items = super::autocomplete::thinking_autocomplete_items(None);
+        let fallback_labels: Vec<&str> = fallback_items.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(
+            fallback_labels,
+            vec!["off", "minimal", "low", "medium", "high", "xhigh", "max"]
+        );
     }
 }

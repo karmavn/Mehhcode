@@ -4,74 +4,11 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
 use uuid::Uuid;
 
+use crate::file_lock::with_file_lock as with_session_file_lock;
+
 type PreparedChildSession = (SessionManager, Option<(PathBuf, Vec<u8>)>);
-
-static SESSION_LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
-const MAX_SESSION_LOCKS: usize = 128;
-
-fn session_lock_mutex(path: &Path) -> Arc<Mutex<()>> {
-    let locks = SESSION_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
-    let key = mehh_ai::normalize_lock_path(path);
-    let mut guard = locks
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if guard.len() >= MAX_SESSION_LOCKS && !guard.contains_key(&key) {
-        guard.retain(|_, lock| Arc::strong_count(lock) > 1);
-    }
-    guard
-        .entry(key)
-        .or_insert_with(|| Arc::new(Mutex::new(())))
-        .clone()
-}
-
-fn with_session_file_lock<T>(path: &Path, f: impl FnOnce() -> Result<T>) -> Result<T> {
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            std::fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(parent)
-                .with_context(|| {
-                    format!("Failed to create session directory for '{}'", path.display())
-                })?;
-        }
-        #[cfg(not(unix))]
-        std::fs::create_dir_all(parent).with_context(|| {
-            format!("Failed to create session directory for '{}'", path.display())
-        })?;
-    }
-    let mut lock_os = path.as_os_str().to_os_string();
-    lock_os.push(".lock");
-    let lock_path = PathBuf::from(lock_os);
-
-    let mutex = session_lock_mutex(&lock_path);
-    let _in_proc_guard = mutex
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-
-    let mut opts = OpenOptions::new();
-    opts.create(true).read(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let lock_file = opts
-        .open(&lock_path)
-        .with_context(|| format!("Failed to open session lock file '{}'", lock_path.display()))?;
-    lock_file
-        .lock()
-        .with_context(|| format!("Failed to acquire lock on '{}'", lock_path.display()))?;
-
-    let result = f();
-    let _ = lock_file.unlock();
-    result
-}
 
 /// Prepared batch of session entries ready for blocking disk persistence and commit.
 pub(crate) struct PreparedSessionAppend {

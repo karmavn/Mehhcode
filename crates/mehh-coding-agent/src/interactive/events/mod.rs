@@ -1909,10 +1909,7 @@ async fn run_interactive_mode_inner(
                                                 &mut renderer,
                                             );
                                         }
-                                        SlashCommandOutcome::StartTreeNavigate {
-                                            entry_id,
-                                            summarize: _,
-                                        } => {
+                                        SlashCommandOutcome::StartTreeNavigate { entry_id } => {
                                             match session.prepare_tree_navigation_summary(&entry_id) {
                                                 Err(e) => state.push_item(TranscriptItem::System(format!(
                                                     "Failed to switch branch: {e}"

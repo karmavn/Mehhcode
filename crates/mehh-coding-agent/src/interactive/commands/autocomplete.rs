@@ -1,7 +1,7 @@
 use super::*;
 use super::settings_ui::{
-    canonical_setting_key, theme_description, thinking_levels_for_current,
-    thinking_levels_for_model,
+    SettingId, SETTING_SPECS, canonical_setting_key, find_setting_spec, theme_description,
+    thinking_levels_for_current, thinking_levels_for_model,
 };
 
 pub(super) fn mode_autocomplete_items(session: Option<&AgentSession>) -> Vec<SelectItem> {
@@ -48,12 +48,7 @@ pub(super) fn thinking_autocomplete_items(session: Option<&AgentSession>) -> Vec
     });
     let levels = match (session, current) {
         (Some(s), Some(cur)) => thinking_levels_for_model(&s.model, cur),
-        _ => vec![
-            ThinkingLevel::Off,
-            ThinkingLevel::Low,
-            ThinkingLevel::Medium,
-            ThinkingLevel::High,
-        ],
+        _ => thinking_levels_for_current(),
     };
     levels
         .iter()
@@ -144,26 +139,13 @@ fn provider_autocomplete_items_from_custom(
 }
 
 pub(super) fn settings_key_autocomplete_items() -> Vec<SelectItem> {
-    [
-        ("permission_mode", "Approval policy (chat / approve / smart_approve / auto)"),
-        ("default_thinking_level", "Thinking effort (off / low / medium / high)"),
-        ("auto_compact", "Auto-compact context (on / off)"),
-        ("theme", "Color theme (dark / light / custom)"),
-        ("hide_thinking_block", "Thinking blocks (show / hide)"),
-        ("steering_mode", "Mid-turn messages (one-at-a-time / all)"),
-        ("follow_up_mode", "Follow-up queue (one-at-a-time / all)"),
-        ("cache_retention", "Prompt cache retention (short / long / none)"),
-        ("harness_profile", "Harness discipline profile (auto / minimal / guided)"),
-        ("sticky_lead_worker", "Lock Lead after Worker escalation (on / off)"),
-        ("auxiliary_model", "Model ID for compaction summaries (or none)"),
-        ("auto_verify", "Post-edit syntax & toolchain verification (auto / on / off)"),
-        ("sandbox_policy", "Sandbox filesystem policy (read-only / workspace-write / full-access)"),
-        ("sandbox_network", "Sandbox network mode (off / allowlist / full)"),
-        ("sandbox_strict", "Fail closed when native sandbox is degraded (on / off)"),
-    ]
-    .iter()
-    .map(|&(key, desc)| SelectItem::new(format!("{key} "), key).with_description(desc))
-    .collect()
+    SETTING_SPECS
+        .iter()
+        .map(|spec| {
+            SelectItem::new(format!("{} ", spec.key), spec.key)
+                .with_description(spec.autocomplete_description)
+        })
+        .collect()
 }
 
 fn settings_value_autocomplete_items_cached(
@@ -175,16 +157,19 @@ fn settings_value_autocomplete_items_cached(
     discovered_models_file: Option<&Path>,
     cached_models: Option<&mut Option<(std::time::Instant, Vec<SelectItem>)>>,
 ) -> Vec<SelectItem> {
-    match canonical_setting_key(key) {
-        Some("permission_mode") => mode_autocomplete_items(session),
-        Some("default_thinking_level") => default_thinking_level_autocomplete_items(session),
-        Some("theme") => {
+    let Some(spec) = find_setting_spec(key) else {
+        return Vec::new();
+    };
+    match spec.id {
+        SettingId::PermissionMode => mode_autocomplete_items(session),
+        SettingId::DefaultThinkingLevel => default_thinking_level_autocomplete_items(session),
+        SettingId::Theme => {
             let cached = cached_themes.map(|slot| {
                 slot.get_or_insert_with(discover_available_themes).as_slice()
             });
             theme_autocomplete_items_from_list(cached, current_theme)
         }
-        Some("auto_compact") => {
+        SettingId::AutoCompact => {
             let cur = session.map(|s| s.settings.auto_compact.unwrap_or(true));
             [
                 ("on", true, "Automatically summarize older history"),
@@ -201,7 +186,7 @@ fn settings_value_autocomplete_items_cached(
             })
             .collect()
         }
-        Some("hide_thinking_block") => {
+        SettingId::HideThinkingBlock => {
             let cur = session.map(|s| s.settings.hide_thinking_block.unwrap_or(false));
             [
                 ("show", false, "Render reasoning blocks in transcript"),
@@ -218,7 +203,7 @@ fn settings_value_autocomplete_items_cached(
             })
             .collect()
         }
-        Some("steering_mode") => {
+        SettingId::SteeringMode => {
             let cur = session.map(|s| s.settings.steering_mode.unwrap_or_default());
             [
                 ("one-at-a-time", QueueMode::OneAtATime, "Deliver one steering message per step"),
@@ -235,7 +220,7 @@ fn settings_value_autocomplete_items_cached(
             })
             .collect()
         }
-        Some("follow_up_mode") => {
+        SettingId::FollowUpMode => {
             let cur = session.map(|s| s.settings.follow_up_mode.unwrap_or_default());
             [
                 ("one-at-a-time", QueueMode::OneAtATime, "Run one follow-up per turn in order"),
@@ -252,7 +237,7 @@ fn settings_value_autocomplete_items_cached(
             })
             .collect()
         }
-        Some("cache_retention") => {
+        SettingId::CacheRetention => {
             let cur = session.map(|s| mehh_ai::resolve_cache_retention(s.settings.cache_retention));
             [
                 (
@@ -282,7 +267,7 @@ fn settings_value_autocomplete_items_cached(
             })
             .collect()
         }
-        Some("harness_profile") => {
+        SettingId::HarnessProfile => {
             let cur = session.map(|s| s.settings.harness_profile.unwrap_or_default());
             [
                 (
@@ -312,7 +297,7 @@ fn settings_value_autocomplete_items_cached(
             })
             .collect()
         }
-        Some("sticky_lead_worker") => {
+        SettingId::StickyLeadWorker => {
             let cur = session.map(|s| s.settings.sticky_lead_worker.unwrap_or(true));
             [
                 ("on", true, "Lock Lead after Worker escalation"),
@@ -329,7 +314,7 @@ fn settings_value_autocomplete_items_cached(
             })
             .collect()
         }
-        Some("auxiliary_model") => {
+        SettingId::AuxiliaryModel => {
             let cur_is_none = session.is_some_and(|s| s.settings.auxiliary_model.is_none());
             let mut items = vec![SelectItem::new("none", "none").with_description(
                 if cur_is_none {
@@ -345,7 +330,7 @@ fn settings_value_autocomplete_items_cached(
             ));
             items
         }
-        Some("auto_verify") => {
+        SettingId::AutoVerify => {
             let cur = session.and_then(|s| s.settings.auto_verify);
             [
                 ("auto", None, "Enabled only under guided profile"),
@@ -363,7 +348,7 @@ fn settings_value_autocomplete_items_cached(
             })
             .collect()
         }
-        Some("sandbox_policy") => {
+        SettingId::SandboxPolicy => {
             let cur = session.map(|s| s.sandbox_config_snapshot().policy);
             [
                 (
@@ -393,7 +378,7 @@ fn settings_value_autocomplete_items_cached(
             })
             .collect()
         }
-        Some("sandbox_network") => {
+        SettingId::SandboxNetwork => {
             let cur = session.map(|s| s.sandbox_config_snapshot().network);
             [
                 (
@@ -423,7 +408,7 @@ fn settings_value_autocomplete_items_cached(
             })
             .collect()
         }
-        Some("sandbox_strict") => {
+        SettingId::SandboxStrict => {
             let cur = session.map(|s| s.sandbox_config_snapshot().strict);
             [
                 (
@@ -448,7 +433,6 @@ fn settings_value_autocomplete_items_cached(
             })
             .collect()
         }
-        _ => Vec::new(),
     }
 }
 

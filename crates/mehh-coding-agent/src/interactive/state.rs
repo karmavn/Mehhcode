@@ -1084,7 +1084,7 @@ pub enum SlashCommandOutcome {
     StartOAuthLogin(String),
     StartMcpReconnect(Option<String>),
     StartMcpResources,
-    StartTreeNavigate { entry_id: String, summarize: bool },
+    StartTreeNavigate { entry_id: String },
     RetryLastPrompt,
     Quit,
 }

@@ -1,64 +1,11 @@
 //! User and project settings management.
 
 use anyhow::Context;
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
 
 static ATOMIC_TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static SETTINGS_LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
-const MAX_SETTINGS_LOCKS: usize = 128;
 
-fn settings_lock_mutex(path: &Path) -> Arc<Mutex<()>> {
-    let locks = SETTINGS_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
-    let key = mehh_ai::normalize_lock_path(path);
-    let mut guard = locks
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if guard.len() >= MAX_SETTINGS_LOCKS && !guard.contains_key(&key) {
-        guard.retain(|_, lock| Arc::strong_count(lock) > 1);
-    }
-    guard
-        .entry(key)
-        .or_insert_with(|| Arc::new(Mutex::new(())))
-        .clone()
-}
-
-pub(crate) fn with_settings_file_lock<T>(
-    path: &Path,
-    f: impl FnOnce() -> anyhow::Result<T>,
-) -> anyhow::Result<T> {
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        mehh_ai::oauth::create_private_dir_all(parent)
-            .with_context(|| format!("Failed to create directory for {}", path.display()))?;
-    }
-    let mut lock_os_str = path.as_os_str().to_os_string();
-    lock_os_str.push(".lock");
-    let lock_path = PathBuf::from(lock_os_str);
-
-    let mutex = settings_lock_mutex(&lock_path);
-    let _in_proc_guard = mutex
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-
-    let mut opts = std::fs::OpenOptions::new();
-    opts.create(true).read(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let lock_file = opts
-        .open(&lock_path)
-        .with_context(|| format!("Failed to open lock file: {}", lock_path.display()))?;
-    lock_file
-        .lock()
-        .with_context(|| format!("Failed to acquire lock on: {}", lock_path.display()))?;
-
-    let result = f();
-    let _ = lock_file.unlock();
-    result
-}
+pub(crate) use crate::file_lock::with_file_lock as with_settings_file_lock;
 
 /// Strips Windows verbatim path prefixes (`\\?\` and `\\?\UNC\`, plus forward-slash
 /// `//?/` / `//?/UNC/` equivalents) while preserving the underlying drive or UNC path.
