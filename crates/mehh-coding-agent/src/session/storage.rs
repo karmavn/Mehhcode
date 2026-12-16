@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use uuid::Uuid;
 
+type PreparedChildSession = (SessionManager, Option<(PathBuf, Vec<u8>)>);
+
 static SESSION_LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
 const MAX_SESSION_LOCKS: usize = 128;
 
@@ -138,27 +140,44 @@ pub fn list_sessions(cwd: &Path) -> Result<Vec<SessionSummary>> {
     list_sessions_in_dir(&dir)
 }
 
-/// Lists all sessions stored directly in `dir`, sorted newest timestamp first.
-pub fn list_sessions_in_dir(dir: &Path) -> Result<Vec<SessionSummary>> {
+pub(crate) struct SafeSessionDirEntry {
+    pub(crate) path: PathBuf,
+    pub(crate) canon_path: PathBuf,
+    pub(crate) modified: std::time::SystemTime,
+    pub(crate) len: u64,
+}
+
+pub(crate) enum SafeSessionDirError {
+    SymlinkedDir,
+    Cancelled,
+    ReadDir(std::io::Error),
+}
+
+pub(crate) fn scan_safe_session_jsonl_files(
+    dir: &Path,
+    cancel: Option<&tokio_util::sync::CancellationToken>,
+) -> std::result::Result<Vec<SafeSessionDirEntry>, SafeSessionDirError> {
+    if cancel.is_some_and(tokio_util::sync::CancellationToken::is_cancelled) {
+        return Err(SafeSessionDirError::Cancelled);
+    }
     if !dir.exists() {
         return Ok(Vec::new());
     }
     if crate::skills::is_link_entry(dir) {
-        return Ok(Vec::new());
+        return Err(SafeSessionDirError::SymlinkedDir);
     }
     let canon_dir = match std::fs::canonicalize(dir) {
-        Ok(d) => d,
-        Err(_) => return Ok(Vec::new()),
+        Ok(d) if d.is_dir() => d,
+        _ => return Ok(Vec::new()),
     };
-
-    let mut summaries = Vec::new();
-    let read_dir = std::fs::read_dir(&canon_dir)
-        .with_context(|| format!("Failed to read session directory: {}", dir.display()))?;
-
+    let read_dir = std::fs::read_dir(&canon_dir).map_err(SafeSessionDirError::ReadDir)?;
+    let mut entries = Vec::new();
     for entry_res in read_dir {
-        let entry = match entry_res {
-            Ok(e) => e,
-            Err(_) => continue,
+        if cancel.is_some_and(tokio_util::sync::CancellationToken::is_cancelled) {
+            return Err(SafeSessionDirError::Cancelled);
+        }
+        let Ok(entry) = entry_res else {
+            continue;
         };
         let path = dir.join(entry.file_name());
         if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
@@ -167,13 +186,46 @@ pub fn list_sessions_in_dir(dir: &Path) -> Result<Vec<SessionSummary>> {
         if crate::skills::is_link_entry(&path) {
             continue;
         }
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
         let Ok(canon_path) = std::fs::canonicalize(&path) else {
             continue;
         };
         if canon_path.parent() != Some(canon_dir.as_path()) || !canon_path.is_file() {
             continue;
         }
+        let modified = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+        let len = meta.len();
+        entries.push(SafeSessionDirEntry {
+            path,
+            canon_path,
+            modified,
+            len,
+        });
+    }
+    Ok(entries)
+}
 
+/// Lists all sessions stored directly in `dir`, sorted newest timestamp first.
+pub fn list_sessions_in_dir(dir: &Path) -> Result<Vec<SessionSummary>> {
+    let safe_entries = match scan_safe_session_jsonl_files(dir, None) {
+        Ok(entries) => entries,
+        Err(SafeSessionDirError::SymlinkedDir | SafeSessionDirError::Cancelled) => {
+            return Ok(Vec::new());
+        }
+        Err(SafeSessionDirError::ReadDir(err)) => {
+            return Err(err).with_context(|| {
+                format!("Failed to read session directory: {}", dir.display())
+            });
+        }
+    };
+
+    let mut summaries = Vec::new();
+    for SafeSessionDirEntry { path, canon_path, .. } in safe_entries {
         let file = match File::open(&canon_path) {
             Ok(f) => f,
             Err(_) => continue,
@@ -568,39 +620,21 @@ pub fn latest_session_path(cwd: &Path) -> Result<Option<PathBuf>> {
 /// Returns the path of the most recent session file (by header timestamp) inside `dir`
 /// by reading only the header line of each `.jsonl` file.
 pub fn latest_session_path_in_dir(dir: &Path) -> Result<Option<PathBuf>> {
-    if !dir.exists() {
-        return Ok(None);
-    }
-    if crate::skills::is_link_entry(dir) {
-        return Ok(None);
-    }
-    let canon_dir = match std::fs::canonicalize(dir) {
-        Ok(d) => d,
-        Err(_) => return Ok(None),
+    let safe_entries = match scan_safe_session_jsonl_files(dir, None) {
+        Ok(entries) => entries,
+        Err(SafeSessionDirError::SymlinkedDir | SafeSessionDirError::Cancelled) => {
+            return Ok(None);
+        }
+        Err(SafeSessionDirError::ReadDir(err)) => {
+            return Err(err).with_context(|| {
+                format!("Failed to read session directory: {}", dir.display())
+            });
+        }
     };
-
-    let read_dir = std::fs::read_dir(&canon_dir)
-        .with_context(|| format!("Failed to read session directory: {}", dir.display()))?;
 
     let mut latest: Option<(String, PathBuf)> = None;
     let mut line = String::new();
-    for entry_res in read_dir {
-        let Ok(entry) = entry_res else {
-            continue;
-        };
-        let path = dir.join(entry.file_name());
-        if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
-            continue;
-        }
-        if crate::skills::is_link_entry(&path) {
-            continue;
-        }
-        let Ok(canon_path) = std::fs::canonicalize(&path) else {
-            continue;
-        };
-        if canon_path.parent() != Some(canon_dir.as_path()) || !canon_path.is_file() {
-            continue;
-        }
+    for SafeSessionDirEntry { path, canon_path, .. } in safe_entries {
         let Ok(file) = File::open(&canon_path) else {
             continue;
         };
@@ -906,6 +940,32 @@ impl SessionManager {
             needs_leading_newline: false,
             skipped_entries: 0,
         })
+    }
+
+    /// Async counterpart to [`Self::open_session_checked`] that offloads file validation and loading
+    /// to a blocking task.
+    pub(crate) async fn open_session_checked_async(
+        raw_path: &Path,
+        cwd: &Path,
+        active_session_dir: Option<&Path>,
+        path_policy: &mehh_tools::core::context::PathPolicy,
+        trusted: bool,
+    ) -> Result<Self> {
+        let raw_path = raw_path.to_path_buf();
+        let cwd = cwd.to_path_buf();
+        let active_session_dir = active_session_dir.map(Path::to_path_buf);
+        let path_policy = path_policy.clone();
+        tokio::task::spawn_blocking(move || {
+            Self::open_session_checked(
+                &raw_path,
+                &cwd,
+                active_session_dir.as_deref(),
+                &path_policy,
+                trusted,
+            )
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("Open session task failed: {e}"))?
     }
 
     fn init_lazy_with_id(file_path: PathBuf, cwd_buf: &Path, id: String) -> Self {
@@ -1276,6 +1336,17 @@ impl SessionManager {
         crate::settings::write_file_atomic(output_path, &content, true)
     }
 
+    /// Async counterpart to [`Self::export_jsonl`] that offloads file writes to a blocking task.
+    pub(crate) async fn export_jsonl_async(&self, output_path: &Path) -> Result<()> {
+        let content = self.export_bytes()?;
+        let output_path = output_path.to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            crate::settings::write_file_atomic(&output_path, &content, true)
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("Session export task failed: {e}"))?
+    }
+
     /// Creates a default file-backed session manager for the given working directory.
     /// Disk creation is deferred until the first entry, session name, or branch is persisted.
     pub fn create_default_file(cwd: impl Into<PathBuf>) -> Result<Self> {
@@ -1287,7 +1358,8 @@ impl SessionManager {
         Ok(Self::init_lazy_with_id(path, &cwd_buf, id))
     }
 
-    /// Resets the session to a fresh session, creating a new file in the same directory if file-backed.
+    /// Resets the session to a fresh session, assigning a new file path in the same directory
+    /// if file-backed. Disk creation is deferred until the first entry, name, or branch is persisted.
     pub fn new_session(&mut self) -> Result<()> {
         let id = Uuid::now_v7().to_string();
         let timestamp = now_iso8601();
@@ -1296,32 +1368,9 @@ impl SessionManager {
         new_header.timestamp = timestamp.clone();
         new_header.parent_session = None;
 
-        if let Some(existing_path) = &self.file_path {
-            let parent = existing_path
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or_else(|| Path::new("."));
-            let ts = timestamp.replace(':', "-");
-            let new_filename = format!("{ts}_{id}.jsonl");
-            let new_path = parent.join(new_filename);
+        self.file_path = self.derive_child_session_path(&id, &timestamp);
+        self.header_persisted = false;
 
-            let mut header_buf = Vec::with_capacity(256);
-            serde_json::to_writer(&mut header_buf, &new_header)?;
-            header_buf.push(b'\n');
-            crate::settings::write_file_atomic(&new_path, &header_buf, true)
-                .with_context(|| {
-                    format!("Failed to create new session file: {}", new_path.display())
-                })?;
-
-            self.file_path = Some(new_path);
-            self.header_persisted = true;
-        } else {
-            self.header_persisted = false;
-        }
-
-        // Only discard the old session once its replacement is on disk. A
-        // failed write would otherwise leave a new empty id pointing at the
-        // old file, mixing two sessions in one JSONL file.
         self.header = new_header;
         self.entries.clear();
         self.by_id.clear();
@@ -1342,9 +1391,10 @@ impl SessionManager {
         Some(parent.join(format!("{ts}_{session_id}.jsonl")))
     }
 
-    /// Forks session at `target_entry_id` (or current leaf if None), copying the branch path
-    /// into a new session in the same directory (or in memory) with `parent_session` set.
-    pub fn fork_at(&self, target_entry_id: Option<&str>) -> Result<SessionManager> {
+    fn prepare_fork_at(
+        &self,
+        target_entry_id: Option<&str>,
+    ) -> Result<PreparedChildSession> {
         if let Some(target_id) = target_entry_id {
             if !self.by_id.contains_key(target_id) {
                 anyhow::bail!("Target entry ID not found in session: {target_id}");
@@ -1373,7 +1423,11 @@ impl SessionManager {
             parent_session,
         };
 
-        let mut content = Vec::with_capacity(path_indices.len().saturating_mul(256).saturating_add(256));
+        let mut content = Vec::with_capacity(if should_persist_fork {
+            path_indices.len().saturating_mul(256).saturating_add(256)
+        } else {
+            0
+        });
         if should_persist_fork {
             serde_json::to_writer(&mut content, &new_header)?;
             content.push(b'\n');
@@ -1391,16 +1445,15 @@ impl SessionManager {
             by_id.insert(entry.id.clone(), entries.len());
             entries.push(entry);
         }
-        if should_persist_fork {
-            if let Some(ref dest_path) = new_session_path {
-                crate::settings::write_file_atomic(dest_path, &content, true).with_context(|| {
-                    format!("Failed to create forked session file: {}", dest_path.display())
-                })?;
-            }
-        }
+
+        let pending_write = if should_persist_fork {
+            new_session_path.clone().map(|dest| (dest, content))
+        } else {
+            None
+        };
 
         let leaf_id = target.map(str::to_string);
-        Ok(SessionManager {
+        let manager = SessionManager {
             header: new_header,
             entries,
             by_id,
@@ -1409,11 +1462,47 @@ impl SessionManager {
             header_persisted: should_persist_fork,
             needs_leading_newline: false,
             skipped_entries: 0,
-        })
+        };
+        Ok((manager, pending_write))
     }
 
-    /// Duplicates the active path up to current leaf into a brand new session with `parent_session: None`.
-    pub fn clone_at_leaf(&self) -> Result<SessionManager> {
+    /// Forks session at `target_entry_id` (or current leaf if None), copying the branch path
+    /// into a new session in the same directory (or in memory) with `parent_session` set.
+    pub fn fork_at(&self, target_entry_id: Option<&str>) -> Result<SessionManager> {
+        let (manager, pending_write) = self.prepare_fork_at(target_entry_id)?;
+        if let Some((dest_path, content)) = pending_write {
+            crate::settings::write_file_atomic(&dest_path, &content, true).with_context(|| {
+                format!(
+                    "Failed to create forked session file: {}",
+                    dest_path.display()
+                )
+            })?;
+        }
+        Ok(manager)
+    }
+
+    /// Async counterpart to [`Self::fork_at`] that offloads file creation to a blocking task.
+    pub(crate) async fn fork_at_async(
+        &self,
+        target_entry_id: Option<&str>,
+    ) -> Result<SessionManager> {
+        let (manager, pending_write) = self.prepare_fork_at(target_entry_id)?;
+        if let Some((dest_path, content)) = pending_write {
+            tokio::task::spawn_blocking(move || {
+                crate::settings::write_file_atomic(&dest_path, &content, true).with_context(|| {
+                    format!(
+                        "Failed to create forked session file: {}",
+                        dest_path.display()
+                    )
+                })
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("Session fork task failed: {e}"))??;
+        }
+        Ok(manager)
+    }
+
+    fn prepare_clone_at_leaf(&self) -> Result<PreparedChildSession> {
         let path_indices = self.collect_path_indices(self.leaf_id.as_deref());
 
         let new_id = Uuid::now_v7().to_string();
@@ -1452,17 +1541,16 @@ impl SessionManager {
             by_id.insert(entry.id.clone(), entries.len());
             entries.push(entry);
         }
-        if should_persist {
-            if let Some(ref dest_path) = new_session_path {
-                crate::settings::write_file_atomic(dest_path, &content, true).with_context(
-                    || format!("Failed to create cloned session file: {}", dest_path.display()),
-                )?;
-            }
-        }
+
+        let pending_write = if should_persist {
+            new_session_path.clone().map(|dest| (dest, content))
+        } else {
+            None
+        };
 
         let leaf_id = self.leaf_id.clone();
         let persisted = should_persist;
-        Ok(SessionManager {
+        let manager = SessionManager {
             header: new_header,
             entries,
             by_id,
@@ -1471,6 +1559,39 @@ impl SessionManager {
             header_persisted: persisted,
             needs_leading_newline: false,
             skipped_entries: 0,
-        })
+        };
+        Ok((manager, pending_write))
+    }
+
+    /// Duplicates the active path up to current leaf into a brand new session with `parent_session: None`.
+    pub fn clone_at_leaf(&self) -> Result<SessionManager> {
+        let (manager, pending_write) = self.prepare_clone_at_leaf()?;
+        if let Some((dest_path, content)) = pending_write {
+            crate::settings::write_file_atomic(&dest_path, &content, true).with_context(|| {
+                format!(
+                    "Failed to create cloned session file: {}",
+                    dest_path.display()
+                )
+            })?;
+        }
+        Ok(manager)
+    }
+
+    /// Async counterpart to [`Self::clone_at_leaf`] that offloads file creation to a blocking task.
+    pub(crate) async fn clone_at_leaf_async(&self) -> Result<SessionManager> {
+        let (manager, pending_write) = self.prepare_clone_at_leaf()?;
+        if let Some((dest_path, content)) = pending_write {
+            tokio::task::spawn_blocking(move || {
+                crate::settings::write_file_atomic(&dest_path, &content, true).with_context(|| {
+                    format!(
+                        "Failed to create cloned session file: {}",
+                        dest_path.display()
+                    )
+                })
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("Session clone task failed: {e}"))??;
+        }
+        Ok(manager)
     }
 }

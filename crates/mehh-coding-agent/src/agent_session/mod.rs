@@ -190,6 +190,32 @@ pub(crate) struct AuxiliaryTarget {
     pub api_key: Option<String>,
 }
 
+struct ReloadInputs {
+    cwd: PathBuf,
+    trusted: bool,
+    models_file: Option<PathBuf>,
+    auth_file: Option<PathBuf>,
+    lead_provider: String,
+    lead_api_key: Option<String>,
+    has_explicit_api_key: bool,
+    override_worker_model: Option<String>,
+    override_lead_turns: Option<usize>,
+    override_theme: Option<String>,
+    skip_skills: bool,
+    skip_prompt_templates: bool,
+    discover_context: bool,
+}
+
+struct PreparedReload {
+    settings: Settings,
+    skills: Vec<Skill>,
+    prompt_templates: Vec<PromptTemplate>,
+    cached_context_files: Option<Vec<(PathBuf, String)>>,
+    perm_store: crate::permissions::PermissionStore,
+    worker_target: Option<(Model, Arc<dyn LlmProvider>, Option<String>)>,
+    auxiliary_target: Option<AuxiliaryTarget>,
+}
+
 /// Cumulative byte/token savings from semantic shell compression, intent web_fetch,
 /// hybrid `context_prune`, and epoch observation masking for the active session.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -1854,23 +1880,41 @@ impl AgentSession {
 
     /// Reloads settings, permissions, tools, skills, and prompt templates from disk,
     /// then rebuilds inspection state and the system prompt.
-    pub fn reload(&mut self) -> Result<()> {
+    fn reload_inputs(&self) -> ReloadInputs {
+        ReloadInputs {
+            cwd: self.cwd.clone(),
+            trusted: self.trusted,
+            models_file: self.models_file.clone(),
+            auth_file: self.auth_file.clone(),
+            lead_provider: self.model.provider.clone(),
+            lead_api_key: self.api_key.clone(),
+            has_explicit_api_key: self.has_explicit_api_key,
+            override_worker_model: self.cli_session_overrides.worker_model.clone(),
+            override_lead_turns: self.cli_session_overrides.lead_turns,
+            override_theme: self.cli_session_overrides.theme.clone(),
+            skip_skills: self.cli_session_overrides.skip_skills,
+            skip_prompt_templates: self.cli_session_overrides.skip_prompt_templates,
+            discover_context: self.trusted && !self.no_context_files,
+        }
+    }
+
+    fn load_reload_inputs(inputs: &ReloadInputs) -> Result<PreparedReload> {
         let mut settings =
-            crate::settings::SettingsManager::try_load_with_trust(&self.cwd, self.trusted)?;
-        if let Some(ref wm) = self.cli_session_overrides.worker_model {
+            crate::settings::SettingsManager::try_load_with_trust(&inputs.cwd, inputs.trusted)?;
+        if let Some(ref wm) = inputs.override_worker_model {
             settings.worker_model = Some(wm.clone());
         }
-        if let Some(lt) = self.cli_session_overrides.lead_turns {
+        if let Some(lt) = inputs.override_lead_turns {
             settings.lead_turns = Some(lt);
         }
-        if let Some(ref th) = self.cli_session_overrides.theme {
+        if let Some(ref th) = inputs.override_theme {
             settings.theme = Some(th.clone());
         }
         let worker_registry =
             if settings.worker_model.is_some() || settings.auxiliary_model.is_some() {
                 Some(
                     crate::models_config::ModelRegistry::load_with_discovered_or_default(
-                        self.models_file.as_deref(),
+                        inputs.models_file.as_deref(),
                         None,
                     )?
                     .0,
@@ -1879,10 +1923,77 @@ impl AgentSession {
                 None
             };
 
+        let skills = if inputs.skip_skills {
+            Vec::new()
+        } else {
+            crate::skills::load_skills_with_trust(&inputs.cwd, inputs.trusted)
+        };
+        let prompt_templates = if inputs.skip_prompt_templates {
+            Vec::new()
+        } else {
+            crate::prompt_templates::load_prompt_templates_with_trust(&inputs.cwd, inputs.trusted)
+        };
+        let cached_context_files = if inputs.discover_context {
+            Some(crate::system_prompt::discover_context_files(&inputs.cwd))
+        } else {
+            None
+        };
+        let perm_store =
+            crate::permissions::PermissionStore::load_fail_closed(&inputs.cwd, inputs.trusted);
+
+        let worker_target = if let (Some(wm), Some(reg)) =
+            (settings.worker_model.as_deref(), worker_registry.as_ref())
+        {
+            if let Some(m) = reg.resolve_or_infer_known_family(wm, None) {
+                let p = Self::default_provider_for_model(&m);
+                let key = Self::resolve_target_api_key_from_registry(
+                    &m,
+                    reg,
+                    &inputs.lead_provider,
+                    &inputs.lead_api_key,
+                    inputs.has_explicit_api_key,
+                    inputs.auth_file.as_deref(),
+                )?;
+                Some((m, p, key))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let auxiliary_target = if let (Some(aux_spec), Some(reg)) = (
+            settings.auxiliary_model.as_deref(),
+            worker_registry.as_ref(),
+        ) {
+            Self::resolve_auxiliary_from_registry(
+                aux_spec,
+                reg,
+                &inputs.lead_provider,
+                &inputs.lead_api_key,
+                inputs.has_explicit_api_key,
+                inputs.auth_file.as_deref(),
+            )?
+        } else {
+            None
+        };
+
+        Ok(PreparedReload {
+            settings,
+            skills,
+            prompt_templates,
+            cached_context_files,
+            perm_store,
+            worker_target,
+            auxiliary_target,
+        })
+    }
+
+    fn apply_prepared_reload(&mut self, prepared: PreparedReload, persist_epoch: u64) {
         let prev_default_thinking = self.settings.default_thinking_level;
         let (prev_base_sb, prev_base_explicit_net_off) =
             self.compute_base_sandbox_config(true, true);
-        self.settings = settings;
+        self.settings = prepared.settings;
         if self.settings.default_thinking_level != prev_default_thinking {
             match self.settings.default_thinking_level {
                 Some(ThinkingLevel::Off) => {
@@ -1919,17 +2030,9 @@ impl AgentSession {
                 self.session_sandbox_overrides.backend = None;
             }
         }
-        self.skills = if self.cli_session_overrides.skip_skills {
-            Vec::new()
-        } else {
-            crate::skills::load_skills_with_trust(&self.cwd, self.trusted)
-        };
-        self.prompt_templates = if self.cli_session_overrides.skip_prompt_templates {
-            Vec::new()
-        } else {
-            crate::prompt_templates::load_prompt_templates_with_trust(&self.cwd, self.trusted)
-        };
-        self.cached_context_files = None;
+        self.skills = prepared.skills;
+        self.prompt_templates = prepared.prompt_templates;
+        self.cached_context_files = prepared.cached_context_files;
 
         let default_mode = self.cli_session_overrides.default_permission_mode.unwrap_or(
             if self.model.provider == "faux" || self.model.api == "faux" {
@@ -1961,9 +2064,7 @@ impl AgentSession {
             permission_mode = crate::tool_inspection::PermissionMode::Chat;
             self.settings.permission_mode = Some(permission_mode);
         }
-        let persist_epoch = self.inspection_manager.persist_epoch();
-        let mut perm_store =
-            crate::permissions::PermissionStore::load_fail_closed(&self.cwd, self.trusted);
+        let mut perm_store = prepared.perm_store;
         perm_store.merge_workspace_denies(&prev_ws_denies);
         perm_store.restore_session_rules(prev_session_rules);
         self.inspection_manager
@@ -2066,28 +2167,10 @@ impl AgentSession {
             let mut lw = mehh_ai::lock_recover(&self.lead_worker);
             lw.lead_turns = self.settings.lead_turns.unwrap_or(1);
             lw.sticky = self.settings.sticky_lead_worker.unwrap_or(true);
-            if let (Some(wm), Some(reg)) = (
-                self.settings.worker_model.as_deref(),
-                worker_registry.as_ref(),
-            ) {
-                if let Some(m) = reg.resolve_or_infer_known_family(wm, None) {
-                    let p = Self::default_provider_for_model(&m);
-                    let key = Self::resolve_target_api_key_from_registry(
-                        &m,
-                        reg,
-                        &self.model.provider,
-                        &self.api_key,
-                        self.has_explicit_api_key,
-                        self.auth_file.as_deref(),
-                    )?;
-                    lw.worker_model = Some(m);
-                    lw.worker_provider = Some(p);
-                    lw.worker_api_key = key;
-                } else {
-                    lw.worker_model = None;
-                    lw.worker_provider = None;
-                    lw.worker_api_key = None;
-                }
+            if let Some((m, p, key)) = prepared.worker_target {
+                lw.worker_model = Some(m);
+                lw.worker_provider = Some(p);
+                lw.worker_api_key = key;
             } else {
                 lw.worker_model = None;
                 lw.worker_provider = None;
@@ -2095,23 +2178,25 @@ impl AgentSession {
             }
         }
 
-        self.auxiliary_target = if let (Some(aux_spec), Some(reg)) = (
-            self.settings.auxiliary_model.as_deref(),
-            worker_registry.as_ref(),
-        ) {
-            Self::resolve_auxiliary_from_registry(
-                aux_spec,
-                reg,
-                &self.model.provider,
-                &self.api_key,
-                self.has_explicit_api_key,
-                self.auth_file.as_deref(),
-            )?
-        } else {
-            None
-        };
-
+        self.auxiliary_target = prepared.auxiliary_target;
         self.refresh_web_tools();
+    }
+
+    pub fn reload(&mut self) -> Result<()> {
+        let persist_epoch = self.inspection_manager.persist_epoch();
+        let inputs = self.reload_inputs();
+        let prepared = Self::load_reload_inputs(&inputs)?;
+        self.apply_prepared_reload(prepared, persist_epoch);
+        Ok(())
+    }
+
+    pub async fn reload_async(&mut self) -> Result<()> {
+        let persist_epoch = self.inspection_manager.persist_epoch();
+        let inputs = self.reload_inputs();
+        let prepared = tokio::task::spawn_blocking(move || Self::load_reload_inputs(&inputs))
+            .await
+            .map_err(|e| anyhow::anyhow!("Session reload task failed: {e}"))??;
+        self.apply_prepared_reload(prepared, persist_epoch);
         Ok(())
     }
 

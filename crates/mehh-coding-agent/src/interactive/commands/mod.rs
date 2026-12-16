@@ -417,21 +417,16 @@ pub(super) fn sync_mcp_tools(
 }
 
 /// Lists session summaries from the active session directory merged with default sessions for `cwd`.
-pub(super) fn list_session_candidates(
-    session: &AgentSession,
-) -> (Option<PathBuf>, Vec<crate::session::SessionSummary>) {
-    let active_dir = session
-        .session()
-        .file_path()
-        .and_then(Path::parent)
-        .map(Path::to_path_buf);
+fn collect_session_candidates(
+    cwd: &Path,
+    active_dir: Option<&Path>,
+) -> Vec<crate::session::SessionSummary> {
     let mut candidates = active_dir
-        .as_deref()
         .and_then(|d| crate::session::list_sessions_in_dir(d).ok())
         .unwrap_or_default();
     if candidates.is_empty() {
-        candidates = crate::session::list_sessions(&session.cwd).unwrap_or_default();
-    } else if let Ok(cwd_list) = crate::session::list_sessions(&session.cwd) {
+        candidates = crate::session::list_sessions(cwd).unwrap_or_default();
+    } else if let Ok(cwd_list) = crate::session::list_sessions(cwd) {
         let norm = |p: &Path| {
             mehh_tools::core::context::normalize_path_for_comparison(
                 &mehh_tools::core::context::canonicalize_lossy(p),
@@ -446,11 +441,41 @@ pub(super) fn list_session_candidates(
         }
         candidates.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
     }
+    candidates
+}
+
+pub(super) fn list_session_candidates(
+    session: &AgentSession,
+) -> (Option<PathBuf>, Vec<crate::session::SessionSummary>) {
+    let active_dir = session
+        .session()
+        .file_path()
+        .and_then(Path::parent)
+        .map(Path::to_path_buf);
+    let candidates = collect_session_candidates(&session.cwd, active_dir.as_deref());
+    (active_dir, candidates)
+}
+
+pub(super) async fn list_session_candidates_async(
+    session: &AgentSession,
+) -> (Option<PathBuf>, Vec<crate::session::SessionSummary>) {
+    let cwd = session.cwd.clone();
+    let active_dir = session
+        .session()
+        .file_path()
+        .and_then(Path::parent)
+        .map(Path::to_path_buf);
+    let active_dir_bg = active_dir.clone();
+    let candidates = tokio::task::spawn_blocking(move || {
+        collect_session_candidates(&cwd, active_dir_bg.as_deref())
+    })
+    .await
+    .unwrap_or_default();
     (active_dir, candidates)
 }
 
 /// Opens the session switcher modal with `+ New session` at the top and current session highlighted.
-pub(super) fn open_session_switcher(session: &AgentSession, state: &mut InteractiveState) {
+pub(super) async fn open_session_switcher(session: &AgentSession, state: &mut InteractiveState) {
     state.invalidate_context_tokens();
     let mut items = vec![
         SelectItem::new("__action:new_session", "+ New session")
@@ -465,7 +490,7 @@ pub(super) fn open_session_switcher(session: &AgentSession, state: &mut Interact
     });
     let mut matched_current = false;
 
-    let (_, sessions) = list_session_candidates(session);
+    let (_, sessions) = list_session_candidates_async(session).await;
     match Ok::<Vec<_>, anyhow::Error>(sessions) {
         Ok(sessions) => {
             for summary in &sessions {
@@ -1350,7 +1375,7 @@ Keybindings:
                         "Unknown entry id: '{id}'. Use /tree to pick a branch."
                     )));
                 }
-                (target, None) => match session.session().fork_at(target) {
+                (target, None) => match session.session().fork_at_async(target).await {
                     Ok(new_session) => {
                         let new_id = new_session.session_id().to_string();
                         session.session = new_session;
@@ -1368,7 +1393,7 @@ Keybindings:
             SlashCommandOutcome::Handled
         }
         "/clone" => {
-            match session.session().clone_at_leaf() {
+            match session.session().clone_at_leaf_async().await {
                 Ok(new_session) => {
                     let new_id = new_session.session_id().to_string();
                     session.session = new_session;
@@ -1400,7 +1425,7 @@ Keybindings:
         "/sessions" | "/resume" => {
             if let Some(spec) = full_arg {
                 let trimmed = spec.trim();
-                let (active_dir, candidates) = list_session_candidates(session);
+                let (active_dir, candidates) = list_session_candidates_async(session).await;
                 let lower = trimmed.to_ascii_lowercase();
                 let exact = candidates
                     .iter()
@@ -1425,13 +1450,15 @@ Keybindings:
                         state.push_item(TranscriptItem::System(msg));
                     }
                     Ok(path) => {
-                        match SessionManager::open_session_checked(
+                        match SessionManager::open_session_checked_async(
                             &path,
                             &session.cwd,
                             active_dir.as_deref(),
                             &session.path_policy(),
                             session.trusted,
-                        ) {
+                        )
+                        .await
+                        {
                             Ok(new_session) => {
                                 let id = new_session.session_id().to_string();
                                 session.session = new_session;
@@ -1450,7 +1477,7 @@ Keybindings:
                     }
                 }
             } else {
-                open_session_switcher(session, state);
+                open_session_switcher(session, state).await;
             }
             SlashCommandOutcome::Handled
         }
@@ -1635,7 +1662,8 @@ Keybindings:
                     let trimmed = name.trim().to_string();
                     match session
                         .session_mut()
-                        .set_session_name(Some(&trimmed))
+                        .set_session_name_async(Some(&trimmed))
+                        .await
                     {
                         Ok(()) => {
                             state.invalidate_autocomplete_caches();
@@ -1723,11 +1751,17 @@ Keybindings:
         }
         "/reload" => {
             let sb_before = session.sandbox_mcp_state_snapshot();
-            match session.reload() {
+            match session.reload_async().await {
                 Ok(()) => {
                     state.theme_preview_cache.clear();
                     state.invalidate_autocomplete_caches();
-                    state.set_theme(Theme::load_for_terminal(session.settings.theme.as_deref()));
+                    let theme_name = session.settings.theme.clone();
+                    let theme = tokio::task::spawn_blocking(move || {
+                        Theme::load_for_terminal(theme_name.as_deref())
+                    })
+                    .await
+                    .unwrap_or_default();
+                    state.set_theme(theme);
                     refresh_connected_state(session, state);
                     let mut reload_msg =
                         "Reloaded settings, skills, and prompt templates.".to_string();
@@ -1880,7 +1914,7 @@ Keybindings:
                 ));
                 return SlashCommandOutcome::Handled;
             }
-            match session.session().export_jsonl(&out_path) {
+            match session.session().export_jsonl_async(&out_path).await {
                 Ok(()) => {
                     state.push_item(TranscriptItem::System(format!(
                         "Exported session to {}",
@@ -1904,13 +1938,15 @@ Keybindings:
                         .and_then(Path::parent)
                         .map(Path::to_path_buf);
                     let read_policy = session.path_policy();
-                    match SessionManager::open_session_checked(
+                    match SessionManager::open_session_checked_async(
                         Path::new(file_path_str.trim()),
                         &session.cwd,
                         active_dir.as_deref(),
                         &read_policy,
                         session.trusted,
-                    ) {
+                    )
+                    .await
+                    {
                         Ok(new_session) => {
                             let id = new_session.session_id().to_string();
                             let display_path = new_session

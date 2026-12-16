@@ -669,13 +669,14 @@ pub(in crate::interactive) async fn handle_non_approval_selector_key_with_mcp(
                             .file_path()
                             .and_then(std::path::Path::parent)
                             .map(std::path::Path::to_path_buf);
-                        match SessionManager::open_session_checked(
+                        match SessionManager::open_session_checked_async(
                             std::path::Path::new(&item.id),
                             &session.cwd,
                             active_dir.as_deref(),
                             &session.path_policy(),
                             session.trusted,
                         )
+                        .await
                         {
                             Ok(mgr) => {
                                 session.session = mgr;
@@ -992,7 +993,7 @@ pub(in crate::interactive) async fn handle_mouse_event_with_mcp(
                     ));
                 }
                 ClickAction::OpenSessionSwitcher => {
-                    open_session_switcher(session, state);
+                    open_session_switcher(session, state).await;
                 }
                 ClickAction::NewSession => {
                     if state.is_busy {

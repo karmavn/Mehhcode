@@ -2253,3 +2253,43 @@ fn audit_list_and_latest_session_skip_symlink_entries_and_clone_lazy_empty() {
         assert!(!p.exists(), "cloning empty lazy session must not create file");
     }
 }
+
+#[test]
+fn new_session_defers_file_creation_until_first_persisted_entry() {
+    let dir = crate::TempTestDir::new("sess_lazy_new");
+    let ws = dir.path().join("ws");
+    let sess_dir = dir.path().join("sessions");
+    create_dir_all(&ws).unwrap();
+    create_dir_all(&sess_dir).unwrap();
+
+    let mut sm = SessionManager::create_file_in_dir(&sess_dir, &ws).unwrap();
+    sm.append_message(Message::User(UserMessage {
+        content: UserContent::Text("first session msg".to_string()),
+        timestamp: 100,
+    }))
+    .unwrap();
+    assert_eq!(list_sessions_in_dir(&sess_dir).unwrap().len(), 1);
+
+    let first_id = sm.session_id().to_string();
+    sm.new_session().unwrap();
+    assert_ne!(sm.session_id(), first_id);
+    let lazy_path = sm.file_path().expect("file_path set").to_path_buf();
+    assert!(!sm.header_persisted);
+    assert!(
+        !lazy_path.exists(),
+        "new_session must not create empty file on disk before first persisted entry: {}",
+        lazy_path.display()
+    );
+    assert_eq!(list_sessions_in_dir(&sess_dir).unwrap().len(), 1);
+
+    sm.append_message(Message::User(UserMessage {
+        content: UserContent::Text("persisted second msg".to_string()),
+        timestamp: 200,
+    }))
+    .unwrap();
+    assert!(sm.header_persisted);
+    assert!(lazy_path.exists());
+    let reopened = SessionManager::open_file(&lazy_path, &ws).unwrap();
+    assert_eq!(reopened.entries().len(), 1);
+    assert_eq!(list_sessions_in_dir(&sess_dir).unwrap().len(), 2);
+}

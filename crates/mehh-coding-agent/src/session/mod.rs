@@ -11,6 +11,9 @@ pub use storage::{
     latest_session_path, latest_session_path_in_dir, list_sessions, list_sessions_in_dir,
     session_dir_for_cwd,
 };
+pub(crate) use storage::{
+    scan_safe_session_jsonl_files, SafeSessionDirError,
+};
 pub use types::{
     now_iso8601, parse_iso8601_or_now, ContextEditReplacement, ContextEditableContent,
     SessionEntry, SessionEntryKind, SessionHeader, SessionSummary,
@@ -142,6 +145,20 @@ impl SessionManager {
             .filter(|s| !s.is_empty())
             .map(String::from);
         self.append_entry(SessionEntryKind::SessionInfo { name: trimmed })?;
+        Ok(())
+    }
+
+    /// Async counterpart to [`Self::set_session_name`] that offloads disk persistence.
+    pub async fn set_session_name_async(&mut self, name: Option<&str>) -> Result<()> {
+        let trimmed = name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        let prepared =
+            self.prepare_append_entries(std::iter::once(SessionEntryKind::SessionInfo {
+                name: trimmed,
+            }))?;
+        self.execute_prepared_append_async(prepared).await?;
         Ok(())
     }
 

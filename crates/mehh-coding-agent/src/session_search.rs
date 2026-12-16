@@ -25,10 +25,75 @@ const MAX_SNIPPET_CHARS: usize = 400;
 const MAX_READ_ENTRY_CHARS: usize = 2000;
 const MAX_READ_TOTAL_CHARS: usize = 16000;
 
+const MAX_CACHED_SESSION_FILES: usize = 128;
+const MAX_CACHED_CORPUS_INDICES: usize = 8;
+
+type FileCacheKey = (PathBuf, SystemTime, u64);
+type CorpusSignature = Vec<FileCacheKey>;
+type CachedParsedEntry = (SessionOverview, Arc<Vec<ParsedSessionRecord>>, usize);
+
+#[derive(Default)]
+struct SessionSearchCache {
+    files: std::collections::HashMap<FileCacheKey, CachedParsedEntry>,
+    file_order: std::collections::VecDeque<FileCacheKey>,
+    corpora: std::collections::VecDeque<(CorpusSignature, Arc<Vec<ParsedSessionRecord>>, Arc<Bm25Index>)>,
+}
+
+impl SessionSearchCache {
+    fn get_file(&self, key: &FileCacheKey) -> Option<CachedParsedEntry> {
+        self.files.get(key).cloned()
+    }
+
+    fn get_header_hint(&self, key: &FileCacheKey) -> Option<(String, String)> {
+        self.files
+            .get(key)
+            .map(|(ov, _, _)| (ov.session_id.clone(), ov.timestamp.clone()))
+    }
+
+    fn insert_file(&mut self, key: FileCacheKey, val: CachedParsedEntry) {
+        if !self.files.contains_key(&key) {
+            while self.files.len() >= MAX_CACHED_SESSION_FILES {
+                let Some(old) = self.file_order.pop_front() else {
+                    self.files.clear();
+                    break;
+                };
+                self.files.remove(&old);
+            }
+            self.file_order.push_back(key.clone());
+        }
+        self.files.insert(key, val);
+    }
+
+    fn get_corpus(
+        &self,
+        sig: &CorpusSignature,
+    ) -> Option<(Arc<Vec<ParsedSessionRecord>>, Arc<Bm25Index>)> {
+        self.corpora
+            .iter()
+            .find(|(s, _, _)| s == sig)
+            .map(|(_, recs, idx)| (Arc::clone(recs), Arc::clone(idx)))
+    }
+
+    fn insert_corpus(
+        &mut self,
+        sig: CorpusSignature,
+        recs: Arc<Vec<ParsedSessionRecord>>,
+        idx: Arc<Bm25Index>,
+    ) {
+        if let Some(pos) = self.corpora.iter().position(|(s, _, _)| s == &sig) {
+            self.corpora.remove(pos);
+        } else if self.corpora.len() >= MAX_CACHED_CORPUS_INDICES {
+            self.corpora.pop_front();
+        }
+        self.corpora.push_back((sig, recs, idx));
+    }
+}
+
 /// Read-only tool for browsing, reading, and BM25-searching past workspace sessions and spill files.
 pub struct SessionSearchTool {
     cwd: PathBuf,
     session_dir_slot: Arc<RwLock<Option<PathBuf>>>,
+    cache: Arc<std::sync::Mutex<SessionSearchCache>>,
 }
 
 impl SessionSearchTool {
@@ -36,6 +101,7 @@ impl SessionSearchTool {
         Self {
             cwd,
             session_dir_slot: Arc::new(RwLock::new(None)),
+            cache: Arc::new(std::sync::Mutex::new(SessionSearchCache::default())),
         }
     }
 
@@ -46,6 +112,7 @@ impl SessionSearchTool {
         Self {
             cwd,
             session_dir_slot,
+            cache: Arc::new(std::sync::Mutex::new(SessionSearchCache::default())),
         }
     }
 }
@@ -57,6 +124,7 @@ struct SafeSessionFile {
     session_id: String,
     timestamp: String,
     modified: SystemTime,
+    len: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -220,6 +288,7 @@ fn inspect_header(path: &Path) -> Option<(String, String)> {
 fn list_safe_session_files(
     cwd: &Path,
     active_session_dir: Option<&Path>,
+    cache: Option<&std::sync::Mutex<SessionSearchCache>>,
     cancel: &CancellationToken,
 ) -> Result<Vec<SafeSessionFile>, String> {
     if cancel.is_cancelled() {
@@ -230,46 +299,26 @@ fn list_safe_session_files(
         None => crate::session::session_dir_for_cwd(cwd)
             .map_err(|e| format!("Failed to resolve session directory: {e}"))?,
     };
-    if !dir.exists() {
-        return Ok(Vec::new());
-    }
-    if crate::skills::is_link_entry(&dir) {
-        return Err("Refusing to read symlinked session directory".to_string());
-    }
-    let Ok(canon_dir) = std::fs::canonicalize(&dir) else {
-        return Ok(Vec::new());
+    let safe_entries = match crate::session::scan_safe_session_jsonl_files(&dir, Some(cancel)) {
+        Ok(entries) => entries,
+        Err(crate::session::SafeSessionDirError::SymlinkedDir) => {
+            return Err("Refusing to read symlinked session directory".to_string());
+        }
+        Err(crate::session::SafeSessionDirError::Cancelled) => {
+            return Err("Operation cancelled".to_string());
+        }
+        Err(crate::session::SafeSessionDirError::ReadDir(e)) => {
+            return Err(format!("Failed reading session directory '{}': {e}", dir.display()));
+        }
     };
-    if !canon_dir.is_dir() {
-        return Ok(Vec::new());
-    }
 
-    let entries = std::fs::read_dir(&dir)
-        .map_err(|e| format!("Failed reading session directory '{}': {e}", dir.display()))?;
-    let mut files = Vec::new();
-    for entry in entries.flatten() {
+    let mut files = Vec::with_capacity(safe_entries.len());
+    for entry in safe_entries {
         if cancel.is_cancelled() {
             return Err("Operation cancelled".to_string());
         }
-        let path = entry.path();
-        if crate::skills::is_link_entry(&path) {
-            continue;
-        }
-        if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
-            continue;
-        }
-        let Ok(meta) = std::fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if !meta.is_file() {
-            continue;
-        }
-        let Ok(canon_file) = std::fs::canonicalize(&path) else {
-            continue;
-        };
-        if canon_file.parent() != Some(canon_dir.as_path()) {
-            continue;
-        }
-        let stem = path
+        let stem = entry
+            .path
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or("")
@@ -277,15 +326,18 @@ fn list_safe_session_files(
         if stem.is_empty() {
             continue;
         }
-        let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-        let (session_id, timestamp) = inspect_header(&canon_file)
+        let cache_key = (entry.canon_path.clone(), entry.modified, entry.len);
+        let cached_header = cache.and_then(|c| mehh_ai::lock_recover(c).get_header_hint(&cache_key));
+        let (session_id, timestamp) = cached_header
+            .or_else(|| inspect_header(&entry.canon_path))
             .unwrap_or_else(|| (stem.clone(), String::new()));
         files.push(SafeSessionFile {
-            path: canon_file,
+            path: entry.canon_path,
             stem,
             session_id,
             timestamp,
-            modified,
+            modified: entry.modified,
+            len: entry.len,
         });
     }
 
@@ -295,7 +347,6 @@ fn list_safe_session_files(
             .then_with(|| b.timestamp.cmp(&a.timestamp))
             .then_with(|| a.stem.cmp(&b.stem))
     });
-    files.truncate(MAX_SESSION_FILES);
     Ok(files)
 }
 
@@ -417,23 +468,39 @@ fn parse_session_file(
     (overview, records)
 }
 
+fn load_session_cached(
+    sf: &SafeSessionFile,
+    cache: &std::sync::Mutex<SessionSearchCache>,
+) -> CachedParsedEntry {
+    let key = (sf.path.clone(), sf.modified, sf.len);
+    let cached = mehh_ai::lock_recover(cache).get_file(&key);
+    if let Some(hit) = cached {
+        return hit;
+    }
+    let mut parsed_bytes = 0usize;
+    let (overview, records) = parse_session_file(sf, &mut parsed_bytes);
+    let entry: CachedParsedEntry = (overview, Arc::new(records), parsed_bytes);
+    mehh_ai::lock_recover(cache).insert_file(key, entry.clone());
+    entry
+}
+
 fn execute_browse(
     cwd: &Path,
     active_session_dir: Option<&Path>,
+    cache: &std::sync::Mutex<SessionSearchCache>,
     limit: usize,
     offset: usize,
     cancel: &CancellationToken,
 ) -> Result<AgentToolResult, String> {
-    let files = list_safe_session_files(cwd, active_session_dir, cancel)?;
+    let files = list_safe_session_files(cwd, active_session_dir, Some(cache), cancel)?;
     let total = files.len();
     let page: Vec<&SafeSessionFile> = files.iter().skip(offset).take(limit).collect();
-    let mut budget = 0usize;
     let mut rows = Vec::with_capacity(page.len());
     for sf in page {
         if cancel.is_cancelled() {
             return Err("Operation cancelled".to_string());
         }
-        let (overview, _) = parse_session_file(sf, &mut budget);
+        let (overview, _, _) = load_session_cached(sf, cache);
         rows.push(overview);
     }
 
@@ -481,19 +548,19 @@ fn execute_browse(
 fn execute_read(
     cwd: &Path,
     active_session_dir: Option<&Path>,
+    cache: &std::sync::Mutex<SessionSearchCache>,
     session_id: &str,
     limit: usize,
     offset: usize,
     cancel: &CancellationToken,
 ) -> Result<AgentToolResult, String> {
-    let files = list_safe_session_files(cwd, active_session_dir, cancel)?;
+    let files = list_safe_session_files(cwd, active_session_dir, Some(cache), cancel)?;
     let sf = resolve_safe_session(&files, session_id)
         .ok_or_else(|| format!("Session '{session_id}' not found in workspace session store"))?;
     if cancel.is_cancelled() {
         return Err("Operation cancelled".to_string());
     }
-    let mut budget = 0usize;
-    let (overview, records) = parse_session_file(sf, &mut budget);
+    let (overview, records, _) = load_session_cached(sf, cache);
     let total = records.len();
 
     let mut out = format!(
@@ -503,7 +570,7 @@ fn execute_read(
     let mut rendered_chars = out.len();
     let mut returned = Vec::new();
 
-    for rec in records.into_iter().skip(offset).take(limit) {
+    for rec in records.iter().skip(offset).take(limit) {
         let snippet = truncate_chars(&rec.text, MAX_READ_ENTRY_CHARS);
         let chunk = format!("\n[{}] ({}) {}\n{}\n", rec.entry_id, rec.role, rec.timestamp, snippet);
         if rendered_chars + chunk.len() > MAX_READ_TOTAL_CHARS && !returned.is_empty() {
@@ -533,41 +600,80 @@ fn execute_read(
 fn execute_search(
     cwd: &Path,
     active_session_dir: Option<&Path>,
+    cache: &std::sync::Mutex<SessionSearchCache>,
     query: &str,
     session_filter: Option<&str>,
     limit: usize,
     cancel: &CancellationToken,
 ) -> Result<AgentToolResult, String> {
-    let files = list_safe_session_files(cwd, active_session_dir, cancel)?;
-    let target_files: Vec<&SafeSessionFile> = if let Some(filter_id) = session_filter {
+    let files = list_safe_session_files(cwd, active_session_dir, Some(cache), cancel)?;
+    let (records_arc, index_arc) = if let Some(filter_id) = session_filter {
         let sf = resolve_safe_session(&files, filter_id)
             .ok_or_else(|| format!("Session '{filter_id}' not found in workspace session store"))?;
-        vec![sf]
-    } else {
-        files.iter().collect()
-    };
-
-    let mut budget = 0usize;
-    let mut records = Vec::new();
-    for sf in target_files {
         if cancel.is_cancelled() {
             return Err("Operation cancelled".to_string());
         }
-        if budget >= MAX_TOTAL_BYTES {
-            break;
+        let single_sig: CorpusSignature = vec![(sf.path.clone(), sf.modified, sf.len)];
+        let single_cached = mehh_ai::lock_recover(cache).get_corpus(&single_sig);
+        if let Some((cached_recs, cached_idx)) = single_cached {
+            (cached_recs, cached_idx)
+        } else {
+            let (_ov, recs, _) = load_session_cached(sf, cache);
+            if recs.is_empty() {
+                return Ok(AgentToolResult::text("No searchable session entries found."));
+            }
+            let texts: Vec<&str> = recs.iter().map(|r| r.text.as_str()).collect();
+            let idx = Arc::new(Bm25Index::from_texts(&texts));
+            mehh_ai::lock_recover(cache).insert_corpus(
+                single_sig,
+                Arc::clone(&recs),
+                Arc::clone(&idx),
+            );
+            (recs, idx)
         }
-        let (_, recs) = parse_session_file(sf, &mut budget);
-        records.extend(recs);
-    }
+    } else {
+        let corpus_files: &[SafeSessionFile] = &files[..files.len().min(MAX_SESSION_FILES)];
+        let corpus_sig: CorpusSignature = corpus_files
+            .iter()
+            .map(|sf| (sf.path.clone(), sf.modified, sf.len))
+            .collect();
+        let corpus_cached = mehh_ai::lock_recover(cache).get_corpus(&corpus_sig);
+        if let Some((cached_recs, cached_idx)) = corpus_cached {
+            (cached_recs, cached_idx)
+        } else {
+            let mut budget = 0usize;
+            let mut records = Vec::new();
+            for sf in corpus_files {
+                if cancel.is_cancelled() {
+                    return Err("Operation cancelled".to_string());
+                }
+                if budget >= MAX_TOTAL_BYTES {
+                    break;
+                }
+                let (_ov, recs, parsed_bytes) = load_session_cached(sf, cache);
+                budget = budget.saturating_add(parsed_bytes);
+                records.extend(recs.iter().cloned());
+            }
+            if records.is_empty() {
+                return Ok(AgentToolResult::text("No searchable session entries found."));
+            }
+            let texts: Vec<&str> = records.iter().map(|r| r.text.as_str()).collect();
+            let idx = Arc::new(Bm25Index::from_texts(&texts));
+            let recs_arc = Arc::new(records);
+            mehh_ai::lock_recover(cache).insert_corpus(
+                corpus_sig,
+                Arc::clone(&recs_arc),
+                Arc::clone(&idx),
+            );
+            (recs_arc, idx)
+        }
+    };
 
-    if records.is_empty() {
+    if records_arc.is_empty() {
         return Ok(AgentToolResult::text("No searchable session entries found."));
     }
 
-    let texts: Vec<&str> = records.iter().map(|r| r.text.as_str()).collect();
-    let index = Bm25Index::from_texts(&texts);
-    let hits = index.search(query, limit);
-
+    let hits = index_arc.search(query, limit);
     if hits.is_empty() {
         return Ok(AgentToolResult::text(format!(
             "No session matches found for query '{query}'."
@@ -577,7 +683,7 @@ fn execute_search(
     let mut out = format!("Top {} session match(es) for '{query}':\n", hits.len());
     let mut details_hits = Vec::with_capacity(hits.len());
     for (idx, score) in hits {
-        let rec = &records[idx];
+        let rec = &records_arc[idx];
         let snippet = truncate_chars(&rec.text, MAX_SNIPPET_CHARS).replace(['\r', '\n'], " ");
         out.push_str(&format!(
             "\n- session={} entry={} role={} score={score:.2}\n  {snippet}\n",
@@ -859,9 +965,10 @@ impl AgentTool for SessionSearchTool {
 
         let cwd = self.cwd.clone();
         let active_dir = mehh_ai::read_recover(&self.session_dir_slot).clone();
+        let cache = std::sync::Arc::clone(&self.cache);
         match mode.as_str() {
             "browse" => tokio::task::spawn_blocking(move || {
-                execute_browse(&cwd, active_dir.as_deref(), limit, offset, &cancel)
+                execute_browse(&cwd, active_dir.as_deref(), &cache, limit, offset, &cancel)
             })
             .await
             .map_err(|e| format!("session_search browse task failed: {e}"))?,
@@ -874,7 +981,15 @@ impl AgentTool for SessionSearchTool {
                     .ok_or_else(|| "Mode 'read' requires 'session_id'".to_string())?
                     .to_string();
                 tokio::task::spawn_blocking(move || {
-                    execute_read(&cwd, active_dir.as_deref(), &sid, limit, offset, &cancel)
+                    execute_read(
+                        &cwd,
+                        active_dir.as_deref(),
+                        &cache,
+                        &sid,
+                        limit,
+                        offset,
+                        &cancel,
+                    )
                 })
                 .await
                 .map_err(|e| format!("session_search read task failed: {e}"))?
@@ -897,6 +1012,7 @@ impl AgentTool for SessionSearchTool {
                     execute_search(
                         &cwd,
                         active_dir.as_deref(),
+                        &cache,
                         &query,
                         session_filter.as_deref(),
                         limit,
@@ -1100,7 +1216,7 @@ mod tests {
         std::fs::write(&outside_file, "secret outside spill dir").unwrap();
 
         let spill_dir = mehh_tools::web::output::spill_dir();
-        std::fs::create_dir_all(&spill_dir).unwrap();
+        mehh_ai::oauth::create_private_dir_all(&spill_dir).unwrap();
         let unique_name = format!("test_spill_{}.txt", std::process::id());
         let spill_path = spill_dir.join(&unique_name);
         let _cleanup = TempFileCleanup(spill_path.clone());
@@ -1227,6 +1343,7 @@ mod tests {
             session_id: "many".into(),
             stem: "many_oversized".into(),
             timestamp: "2026-01-01T00:00:00Z".into(),
+            len: 0,
             modified: std::time::SystemTime::UNIX_EPOCH,
         };
         let mut budget = 0usize;
@@ -1241,6 +1358,7 @@ mod tests {
             session_id: "single".into(),
             stem: "single_giant".into(),
             timestamp: "2026-01-01T00:00:00Z".into(),
+            len: 0,
             modified: std::time::SystemTime::UNIX_EPOCH,
         };
         let mut budget2 = 0usize;
@@ -1265,11 +1383,137 @@ mod tests {
             session_id: "fallback".into(),
             stem: "bom".into(),
             timestamp: String::new(),
+            len: 0,
             modified: std::time::SystemTime::UNIX_EPOCH,
         };
         let mut budget = 0usize;
         let (ov, _) = parse_session_file(&sf, &mut budget);
         assert_eq!(ov.session_id, "bom-id-1");
         assert_eq!(ov.timestamp, "2026-06-01T12:00:00Z");
+    }
+
+    #[tokio::test]
+    async fn browse_and_read_resolve_sessions_older_than_top_64_and_cache_bm25_by_mtime() {
+        let dir = crate::TempTestDir::new("ss_older_than_64");
+        let custom_dir = dir.path().join("custom_sessions");
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&custom_dir).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let write_sess = |idx: usize, marker: &str, mtime_offset_secs: u64| {
+            let sid = format!("s_{idx:02}");
+            let h = idx / 60;
+            let m = idx % 60;
+            let header = SessionHeader {
+                kind: "session".to_string(),
+                version: 3,
+                id: sid.clone(),
+                timestamp: format!("2026-01-01T{h:02}:{m:02}:00Z"),
+                cwd: ws.to_string_lossy().to_string(),
+                parent_session: None,
+            };
+            let entry = SessionEntry {
+                id: format!("e_{idx:02}"),
+                parent_id: None,
+                timestamp: format!("2026-01-01T{h:02}:{m:02}:01Z"),
+                kind: SessionEntryKind::Message {
+                    message: Message::User(UserMessage {
+                        content: UserContent::Text(marker.to_string()),
+                        timestamp: (idx as i64) + 1000,
+                    }),
+                },
+            };
+            let p = custom_dir.join(format!("{sid}.jsonl"));
+            std::fs::write(
+                &p,
+                format!(
+                    "{}\n{}\n",
+                    serde_json::to_string(&header).unwrap(),
+                    serde_json::to_string(&entry).unwrap(),
+                ),
+            )
+            .unwrap();
+            let f = std::fs::OpenOptions::new().write(true).open(&p).unwrap();
+            let t = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000 + mtime_offset_secs);
+            f.set_modified(t).unwrap();
+        };
+
+        for idx in 0..68usize {
+            write_sess(idx, &format!("unique_token_sess_{idx:02}"), (idx as u64) * 60);
+        }
+
+        let slot = Arc::new(RwLock::new(Some(custom_dir.clone())));
+        let tool = SessionSearchTool::with_session_dir_slot(ws.clone(), slot);
+
+        // 1. browse(limit=10, offset=0) reports untruncated total == 68
+        let mut browse_0 = Map::new();
+        browse_0.insert("mode".into(), json!("browse"));
+        browse_0.insert("limit".into(), json!(10));
+        browse_0.insert("offset".into(), json!(0));
+        let res_0 = tool
+            .execute("b0", browse_0, CancellationToken::new(), None)
+            .await
+            .unwrap();
+        assert_eq!(res_0.details.as_ref().unwrap()["total"], json!(68));
+
+        // 2. browse(limit=10, offset=64) reaches sessions older than top 64 (s_00..s_03)
+        let mut browse_tail = Map::new();
+        browse_tail.insert("mode".into(), json!("browse"));
+        browse_tail.insert("limit".into(), json!(10));
+        browse_tail.insert("offset".into(), json!(64));
+        let res_tail = tool
+            .execute("b64", browse_tail, CancellationToken::new(), None)
+            .await
+            .unwrap();
+        assert!(
+            result_text(&res_tail).contains("s_00"),
+            "browse past top 64 must include s_00: {}",
+            result_text(&res_tail)
+        );
+
+        // 3. read resolves s_00 even though it is rank 67
+        let mut read_old = Map::new();
+        read_old.insert("mode".into(), json!("read"));
+        read_old.insert("session_id".into(), json!("s_00"));
+        let res_read = tool
+            .execute("r0", read_old, CancellationToken::new(), None)
+            .await
+            .unwrap();
+        assert!(result_text(&res_read).contains("unique_token_sess_00"));
+
+        // 4. session-filtered search resolves s_00
+        let mut search_old = Map::new();
+        search_old.insert("mode".into(), json!("search"));
+        search_old.insert("session_id".into(), json!("s_00"));
+        search_old.insert("query".into(), json!("unique_token_sess_00"));
+        let res_s_old = tool
+            .execute("so", search_old, CancellationToken::new(), None)
+            .await
+            .unwrap();
+        assert!(result_text(&res_s_old).contains("unique_token_sess_00"));
+
+        // 5. Full-corpus search hits cache and invalidates when mtime/len changes
+        let mut search_all = Map::new();
+        search_all.insert("mode".into(), json!("search"));
+        search_all.insert("query".into(), json!("unique_token_sess_67"));
+        let res_s1 = tool
+            .execute("sa1", search_all, CancellationToken::new(), None)
+            .await
+            .unwrap();
+        assert!(result_text(&res_s1).contains("s_67"));
+
+        write_sess(67, "updated_marker_omega_999 extra_padding_len", 67 * 60 + 120);
+        let mut search_updated = Map::new();
+        search_updated.insert("mode".into(), json!("search"));
+        search_updated.insert("query".into(), json!("updated_marker_omega_999"));
+        let res_s2 = tool
+            .execute("sa2", search_updated, CancellationToken::new(), None)
+            .await
+            .unwrap();
+        assert!(
+            result_text(&res_s2).contains("updated_marker_omega_999"),
+            "cache must invalidate when file mtime/len changes: {}",
+            result_text(&res_s2)
+        );
     }
 }

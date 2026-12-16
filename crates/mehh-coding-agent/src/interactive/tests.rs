@@ -12877,7 +12877,7 @@ async fn audit_sessions_switcher_autocomplete_discovered_and_settings_validation
     let mut state = make_test_state();
 
     // 1. /sessions switcher and list_session_candidates include --session-dir.
-    super::commands::open_session_switcher(&session, &mut state);
+    super::commands::open_session_switcher(&session, &mut state).await;
     if let Some(sel) = state.selector.as_ref() {
         let joined: String = sel
             .list
