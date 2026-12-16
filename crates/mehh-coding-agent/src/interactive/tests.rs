@@ -72,7 +72,7 @@ async fn overflow_retry_resends_expanded_file_blocks() {
     // actually sent contained the expanded file content.
     state.last_prompt_text = Some("review @large.diff".to_string());
     state.last_prompt_content = Some((Arc::from(expanded.as_str()), Arc::from(blocks)));
-    state.overflow_retried = true;
+    state.overflow_retry_streak = 1;
 
     let outcome = handle_agent_signal_async(
         AgentSignal::OverflowCompacted(Box::new(super::events::OverflowCompactedPayload {
@@ -2704,7 +2704,7 @@ async fn test_interactive_surfaces_errors_and_retries_context_overflow() {
     let (agent_tx, mut agent_rx) = tokio::sync::mpsc::unbounded_channel::<AgentSignal>();
     let _keepalive = agent_tx.clone();
     state.last_prompt_text = Some("continue".to_string());
-    state.overflow_retried = false;
+    state.overflow_retry_streak = 0;
     start_turn(&session, &mut state, "continue", Vec::new(), &agent_tx);
 
     while let Some(sig) = agent_rx.recv().await {
@@ -6558,15 +6558,20 @@ async fn i29_drain_agent_signals_async_updates_turn_timestamps_and_thinking_elap
         )]))
         .unwrap();
 
-    let running = super::events::drain_agent_signals_async(
+    let mut turn_running = true;
+    let mut background_busy = false;
+    let drained = super::events::drain_agent_signals_async(
         &mut agent_rx,
         &mut session,
         &mut state,
         &agent_tx,
         None,
+        &mut turn_running,
+        &mut background_busy,
     )
     .await;
-    assert_eq!(running, Some(false));
+    assert!(drained);
+    assert!(!turn_running);
     assert!(state.turn_completed_at.lock().unwrap().is_some());
     assert!(
         state.thinking_elapsed.lock().unwrap().contains_key(&0),
@@ -8344,15 +8349,19 @@ async fn step4_signals_busy_guards_and_error_preview_cap() {
     sig_tx
         .send(AgentSignal::SystemMessage("idle notice".to_string()))
         .unwrap();
-    let (next_running, drained_any) = super::events::drain_agent_signals_report_async(
+    let mut turn_running = false;
+    let mut background_busy = false;
+    let drained_any = super::events::drain_agent_signals_report_async(
         &mut sig_rx,
         &mut session,
         &mut busy_state,
         &sig_tx,
         None,
+        &mut turn_running,
+        &mut background_busy,
     )
     .await;
-    assert_eq!(next_running, None);
+    assert!(!turn_running);
     assert!(
         drained_any,
         "C8.3: drain_agent_signals_report_async must flag drained_any=true for idle signals"
@@ -8619,6 +8628,8 @@ async fn wave4b_2_async_signals_and_key_clearing() {
         &mut state,
         &agent_tx,
         None,
+        &mut false,
+        &mut false,
     )
     .await;
     assert!(state.file_completion_warmed);
@@ -10656,6 +10667,8 @@ async fn post_review_fixes_regressions() {
         &mut state,
         &agent_tx,
         None,
+        &mut false,
+        &mut false,
     )
     .await;
     assert!(state.fg_op_handle.is_none());
@@ -10681,6 +10694,8 @@ async fn post_review_fixes_regressions() {
         &mut state,
         &agent_tx,
         None,
+        &mut true,
+        &mut false,
     )
     .await;
     assert!(state.is_busy, "stale PrepFailed panic must not clobber active turn");
@@ -13125,3 +13140,191 @@ async fn cross_provider_auxiliary_revocation_clears_key_via_turn_prep_and_manual
     assert_eq!(session.api_key.as_deref(), Some("sk-ant-refreshed-2"));
 }
 
+#[tokio::test]
+async fn overflow_retry_streak_allows_bounded_multi_turn_compactions_in_signals() {
+    let dir = crate::TempTestDir::new("overflow_streak_signals");
+    let mut session = make_test_session_in(dir.path().to_path_buf());
+    for i in 0..8 {
+        session
+            .session_mut()
+            .append_message(Message::User(mehh_ai::UserMessage {
+                content: UserContent::Text(format!("prior {i} {}", "x".repeat(200))),
+                timestamp: mehh_ai::now_ms(),
+            }))
+            .unwrap();
+        session
+            .session_mut()
+            .append_message(Message::Assistant(mehh_ai::faux_assistant_message(format!(
+                "ans {i} {}",
+                "y".repeat(200)
+            ))))
+            .unwrap();
+    }
+    session.model.context_window = 200;
+
+    let mut state = make_test_state();
+    state.last_prompt_text = Some("go".to_string());
+    state.last_prompt_content = Some((Arc::from("go"), Arc::from([])));
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+
+    let mut overflow_ast = mehh_ai::faux_assistant_message("");
+    overflow_ast.stop_reason = StopReason::Error;
+    overflow_ast.error_message = Some("prompt is too long: context_length_exceeded".to_string());
+
+    // Retry #1: Case B turn-0+steering overflow triggers compaction retry
+    let o1 = handle_agent_signal_async(
+        AgentSignal::Finished(vec![
+            Message::User(mehh_ai::UserMessage {
+                content: UserContent::Text("go".to_string()),
+                timestamp: mehh_ai::now_ms(),
+            }),
+            Message::Assistant(mehh_ai::faux_assistant_message("step 1")),
+            Message::Assistant(overflow_ast.clone()),
+        ]),
+        &mut session,
+        &mut state,
+        &tx,
+    )
+    .await;
+    assert_eq!(o1, SignalOutcome::RetryStarted, "1st overflow must retry");
+    // Cancel spawned compaction handle; apply compaction directly so next overflow has entries.
+    state.abort_turn_tasks();
+
+    // Seed another oversized kept tool result for retry #2 (1-message Case B continuation overflow!)
+    let mut ast_call = mehh_ai::faux_assistant_message("call");
+    ast_call.content.push(AssistantContentBlock::ToolCall(mehh_ai::ToolCall {
+        id: "c_big_2".to_string(),
+        name: "read".to_string(),
+        arguments: serde_json::Map::new(),
+        arguments_error: None,
+        thought_signature: None,
+    }));
+    session.session_mut().append_message(Message::Assistant(ast_call)).unwrap();
+    session
+        .session_mut()
+        .append_message(Message::ToolResult(mehh_ai::ToolResultMessage {
+            tool_call_id: "c_big_2".to_string(),
+            tool_name: "read".to_string(),
+            content: vec![mehh_ai::ToolResultContentBlock::Text(mehh_ai::TextContent {
+                text: "z".repeat(4_000),
+                text_signature: None,
+            })],
+            details: None,
+            is_error: false,
+            duration_ms: None,
+            usage: None,
+            timestamp: mehh_ai::now_ms(),
+        }))
+        .unwrap();
+
+    // Retry #2: 1-message immediate Case B continuation overflow must ALSO recover via truncation/compaction
+    let o2 = handle_agent_signal_async(
+        AgentSignal::Finished(vec![Message::Assistant(overflow_ast.clone())]),
+        &mut session,
+        &mut state,
+        &tx,
+    )
+    .await;
+    assert_eq!(
+        o2,
+        SignalOutcome::RetryStarted,
+        "2nd overflow (1-message immediate continuation) must also retry within MAX_OVERFLOW_RETRIES"
+    );
+    state.abort_turn_tasks();
+
+    // Seed oversized entry for retry #3
+    let mut ast_call3 = mehh_ai::faux_assistant_message("call3");
+    ast_call3.content.push(AssistantContentBlock::ToolCall(mehh_ai::ToolCall {
+        id: "c_big_3".to_string(),
+        name: "read".to_string(),
+        arguments: serde_json::Map::new(),
+        arguments_error: None,
+        thought_signature: None,
+    }));
+    session.session_mut().append_message(Message::Assistant(ast_call3)).unwrap();
+    session
+        .session_mut()
+        .append_message(Message::ToolResult(mehh_ai::ToolResultMessage {
+            tool_call_id: "c_big_3".to_string(),
+            tool_name: "read".to_string(),
+            content: vec![mehh_ai::ToolResultContentBlock::Text(mehh_ai::TextContent {
+                text: "q".repeat(4_000),
+                text_signature: None,
+            })],
+            details: None,
+            is_error: false,
+            duration_ms: None,
+            usage: None,
+            timestamp: mehh_ai::now_ms(),
+        }))
+        .unwrap();
+
+    let o3 = handle_agent_signal_async(
+        AgentSignal::Finished(vec![Message::Assistant(overflow_ast.clone())]),
+        &mut session,
+        &mut state,
+        &tx,
+    )
+    .await;
+    assert_eq!(o3, SignalOutcome::RetryStarted, "3rd consecutive overflow must retry");
+    state.abort_turn_tasks();
+
+    // Retry #4 exceeds MAX_OVERFLOW_RETRIES=3 -> must stop retrying and end turn.
+    let o4 = handle_agent_signal_async(
+        AgentSignal::Finished(vec![Message::Assistant(overflow_ast)]),
+        &mut session,
+        &mut state,
+        &tx,
+    )
+    .await;
+    assert_eq!(o4, SignalOutcome::TurnEnded, "4th consecutive overflow must stop");
+}
+
+#[test]
+fn message_end_on_non_reasoning_response_does_not_bump_item_rev() {
+    let body = format!(
+        "# Heading\n\n{}\n\nComplete streamed reply\n",
+        "Streaming markdown prefix paragraph sentence. ".repeat(10)
+    );
+    assert!(body.len() > 256);
+    let mut state = make_test_state();
+    state.push_item(TranscriptItem::User("explain".to_string()));
+    state.push_item(TranscriptItem::Assistant {
+        thinking: String::new(),
+        text: body.clone(),
+    });
+    let dir = crate::TempTestDir::new("msg_end_no_bump");
+    let session = make_test_session_in(dir.path().to_path_buf());
+    let editor = Editor::new();
+    let _ = render_interactive_frame(&state, &editor, &session, 80, 24);
+
+    let rev_before = state.items.revisions()[1];
+    assert!(
+        state.transcript_cache.lock().unwrap()[1]
+            .as_ref()
+            .and_then(|e| e.streaming_md.as_ref())
+            .is_some(),
+        "precondition: streaming_md cache should be populated after render"
+    );
+
+    let mut msg = mehh_ai::faux_assistant_message(&body);
+    msg.usage.output = 12;
+    apply_agent_event(
+        &mut state,
+        &AgentEvent::MessageEnd {
+            message: Message::Assistant(msg),
+        },
+    );
+
+    assert_eq!(
+        state.items.revisions()[1], rev_before,
+        "MessageEnd on non-reasoning response with existing text must NOT bump item_rev"
+    );
+    assert!(
+        state.transcript_cache.lock().unwrap()[1]
+            .as_ref()
+            .and_then(|e| e.streaming_md.as_ref())
+            .is_some(),
+        "MessageEnd on non-reasoning response must preserve cached streaming_md"
+    );
+}

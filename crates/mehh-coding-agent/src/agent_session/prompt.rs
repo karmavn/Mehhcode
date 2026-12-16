@@ -472,7 +472,7 @@ impl AgentSession {
         }
 
         let inspection_mgr = self.inspection_manager.clone();
-        let approval_h = self.approval_handler.clone();
+        let approval_slot = self.approval_handler_slot.clone();
         let session_cwd = self.cwd.clone();
         let before_audit = self.audit_log.clone();
         let before_sb = self.sandbox_config.clone();
@@ -480,7 +480,7 @@ impl AgentSession {
 
         config.before_tool_call = Some(Arc::new(move |before_ctx, cancel| {
             let inspection_mgr = inspection_mgr.clone();
-            let approval_h = approval_h.clone();
+            let approval_slot = approval_slot.clone();
             let session_cwd = session_cwd.clone();
             let before_audit = before_audit.clone();
             let before_sb = before_sb.clone();
@@ -545,6 +545,7 @@ impl AgentSession {
                     origin,
                 };
 
+                let approval_h = mehh_ai::read_recover(&approval_slot).clone();
                 let res = inspection_mgr
                     .inspect_and_authorize_cancellable(&inspect_ctx, approval_h.as_deref(), &cancel)
                     .await;
@@ -929,6 +930,7 @@ impl AgentSession {
         let requested_thinking = self.thinking_level;
         let thinking_explicitly_off = self.thinking_explicitly_off;
         let has_explicit_api_key = self.has_explicit_api_key;
+        let lead_provider = self.model.provider.clone();
         let turn_auth_file = self.auth_file.clone();
         let turn_models_file = self.models_file.clone();
         let turn_key_cache: crate::subagent::ApiKeyCache =
@@ -937,6 +939,7 @@ impl AgentSession {
             Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
         config.prepare_next_turn = Some(Arc::new(move |turn_ctx, _cancel| {
             let lead_worker = lead_worker_turn.clone();
+            let lead_provider = lead_provider.clone();
             let turn_auth_file = turn_auth_file.clone();
             let turn_models_file = turn_models_file.clone();
             let turn_key_cache = turn_key_cache.clone();
@@ -978,7 +981,9 @@ impl AgentSession {
                     )
                 };
 
-                let refreshed_key: Option<Option<String>> = if !has_explicit_api_key
+                let skip_explicit =
+                    has_explicit_api_key && next_model.provider.eq_ignore_ascii_case(&lead_provider);
+                let refreshed_key: Option<Option<String>> = if !skip_explicit
                     && !next_model.provider.eq_ignore_ascii_case("faux")
                     && !next_model.api.eq_ignore_ascii_case("faux")
                 {
@@ -999,6 +1004,15 @@ impl AgentSession {
                                 mgr.set_lead_api_key(Some(k.clone()));
                             }
                             Some(Some(k))
+                        }
+                        Ok(None) if current_key.is_some() => {
+                            let mut mgr = mehh_ai::lock_recover(&lead_worker);
+                            if using_worker {
+                                mgr.set_worker_api_key(None);
+                            } else {
+                                mgr.set_lead_api_key(None);
+                            }
+                            Some(None)
                         }
                         _ => None,
                     }
@@ -1344,18 +1358,38 @@ impl AgentSession {
             self.pending_warnings.push(warning);
         }
 
+        const MAX_OVERFLOW_RETRIES: u8 = 3;
+        let mut overflow_streak: u8 = 0;
+        let mut combined_prefix: Vec<Message> = Vec::new();
         let (user_msg, history, config) =
             self.prepare_prompt_content_with_expand(content.clone(), expand_input);
-        let turn_cancel = config.cancel.clone();
+        let mut turn_cancel = config.cancel.clone();
         cancel_guard.set_token(turn_cancel.clone());
-        let new_messages = run_agent_loop(vec![user_msg], history, config, on_event.clone()).await;
+        let mut new_messages =
+            run_agent_loop(vec![user_msg], history, config, on_event.clone()).await;
 
-        if self.is_overflow_turn(&new_messages) {
+        while self.is_overflow_turn(&new_messages) {
             if pre_cancel.is_cancelled() || turn_cancel.is_cancelled() {
                 self.clear_pending_context_prunes();
                 anyhow::bail!("Operation aborted");
             }
-            if can_retry_overflow_from_scratch(&new_messages) {
+            let has_progress_before_overflow = new_messages.len() >= 2
+                && new_messages[..new_messages.len() - 1].iter().any(|m| {
+                    matches!(
+                        m,
+                        Message::Assistant(a)
+                            if !a.stop_reason.is_terminal_failure() && !a.content.is_empty()
+                    )
+                });
+            if has_progress_before_overflow {
+                overflow_streak = 0;
+            }
+            if overflow_streak >= MAX_OVERFLOW_RETRIES {
+                break;
+            }
+            overflow_streak += 1;
+
+            if combined_prefix.is_empty() && can_retry_overflow_from_scratch(&new_messages) {
                 self.clear_pending_context_prunes();
                 // Case A: Clean turn-0 overflow (only initial User + overflow Assistant) -> safe to compact & retry prompt.
                 match self.try_overflow_compaction().await {
@@ -1365,17 +1399,20 @@ impl AgentSession {
                             anyhow::bail!("Operation aborted");
                         }
                         let (retry_user, retry_history, retry_config) =
-                            self.prepare_prompt_content_with_expand(content, expand_input);
+                            self.prepare_prompt_content_with_expand(content.clone(), expand_input);
                         let retry_cancel = retry_config.cancel.clone();
-                        cancel_guard.set_token(retry_cancel);
-                        let retry_messages =
-                            run_agent_loop(vec![retry_user], retry_history, retry_config, on_event)
-                                .await;
-                        cancel_guard.disarm_and_clear();
-                        self.finish_prompt_async(&retry_messages).await?;
-                        return Ok(retry_messages);
+                        cancel_guard.set_token(retry_cancel.clone());
+                        turn_cancel = retry_cancel;
+                        new_messages = run_agent_loop(
+                            vec![retry_user],
+                            retry_history,
+                            retry_config,
+                            on_event.clone(),
+                        )
+                        .await;
+                        continue;
                     }
-                    Ok(false) => {}
+                    Ok(false) => break,
                     Err(e) => {
                         // The overflow turn must not be persisted: it is only a
                         // trigger for compaction, and retry deliberately avoids
@@ -1386,14 +1423,18 @@ impl AgentSession {
                         return Err(e).context("Overflow auto-compaction failed");
                     }
                 }
-            } else if new_messages.len() >= 2
+            } else if !new_messages.is_empty()
                 && matches!(new_messages.last(), Some(Message::Assistant(_)))
             {
-                // Case B: Mid-turn overflow after completed turns, tools, or drained queue messages.
-                // Persist completed prefix (everything before the trailing overflow AssistantMessage),
-                // compact the session, and resume with empty prompts so prior turns/tools are never re-executed.
+                // Case B: Mid-turn overflow after completed turns, tools, drained queue messages,
+                // or immediate 1-message continuation overflow.
+                // Persist non-empty completed prefix (everything before the trailing overflow AssistantMessage),
+                // compact/truncate the session, and resume with empty prompts so prior turns/tools are never re-executed.
                 let prefix = &new_messages[..new_messages.len() - 1];
-                self.finish_prompt_async(prefix).await?;
+                if !prefix.is_empty() {
+                    self.finish_prompt_async(prefix).await?;
+                    combined_prefix.extend_from_slice(prefix);
+                }
                 match self.try_overflow_compaction().await {
                     Ok(true) => {
                         if pre_cancel.is_cancelled() || turn_cancel.is_cancelled() {
@@ -1403,21 +1444,19 @@ impl AgentSession {
                         let (_, retry_history, retry_config) =
                             self.prepare_prompt_content_with_expand(UserContent::Text(String::new()), false);
                         let retry_cancel = retry_config.cancel.clone();
-                        cancel_guard.set_token(retry_cancel);
-                        let continuation =
-                            run_agent_loop(Vec::new(), retry_history, retry_config, on_event)
+                        cancel_guard.set_token(retry_cancel.clone());
+                        turn_cancel = retry_cancel;
+                        new_messages =
+                            run_agent_loop(Vec::new(), retry_history, retry_config, on_event.clone())
                                 .await;
-                        cancel_guard.disarm_and_clear();
-                        self.finish_prompt_async(&continuation).await?;
-                        let mut combined = prefix.to_vec();
-                        combined.extend(continuation);
-                        return Ok(combined);
+                        continue;
                     }
                     Ok(false) => {
                         cancel_guard.disarm_and_clear();
-                        self.finish_prompt_async(&new_messages[new_messages.len() - 1..])
-                            .await?;
-                        return Ok(new_messages);
+                        let trailing = &new_messages[new_messages.len() - 1..];
+                        self.finish_prompt_async(trailing).await?;
+                        combined_prefix.extend_from_slice(trailing);
+                        return Ok(combined_prefix);
                     }
                     Err(e) => {
                         if e.to_string().to_lowercase().contains("aborted") {
@@ -1426,12 +1465,15 @@ impl AgentSession {
                         return Err(e).context("Overflow auto-compaction failed");
                     }
                 }
+            } else {
+                break;
             }
         }
 
         cancel_guard.disarm_and_clear();
         self.finish_prompt_async(&new_messages).await?;
-        Ok(new_messages)
+        combined_prefix.extend(new_messages);
+        Ok(combined_prefix)
     }
 
     /// Sends a user prompt through the agent loop, expanding skills or prompt templates,

@@ -248,9 +248,8 @@ pub struct AgentSession {
     dynamic_tools: Arc<RwLock<Vec<Arc<dyn AgentTool>>>>,
     deferred_catalog: Option<Arc<DeferredToolCatalog>>,
     pub inspection_manager: Arc<crate::tool_inspection::ToolInspectionManager>,
-    pub approval_handler: Option<Arc<dyn crate::tool_inspection::ApprovalHandler>>,
-    /// Shared with the subagent interceptor so `set_approval_handler` takes
-    /// effect without recreating that tool.
+    /// Shared with `before_tool_call` and the subagent interceptor so `set_approval_handler`
+    /// takes effect dynamically across active hooks.
     approval_handler_slot: crate::tool_inspection::ApprovalHandlerSlot,
     /// Credential cache shared across `SubagentTool` runs and invalidated on key/model changes.
     subagent_api_key_cache: crate::subagent::ApiKeyCache,
@@ -700,7 +699,6 @@ impl AgentSession {
             dynamic_tools: Arc::new(RwLock::new(Vec::new())),
             deferred_catalog: None,
             inspection_manager,
-            approval_handler: None,
             approval_handler_slot,
             subagent_api_key_cache,
             initial_web_tools_eligible: !options.skip_default_tools,
@@ -1750,8 +1748,7 @@ impl AgentSession {
         &mut self,
         handler: Option<Arc<dyn crate::tool_inspection::ApprovalHandler>>,
     ) {
-        self.approval_handler = handler;
-        *mehh_ai::write_recover(&self.approval_handler_slot) = self.approval_handler.clone();
+        *mehh_ai::write_recover(&self.approval_handler_slot) = handler;
     }
 
     /// Overrides active tools for the session.
@@ -2131,23 +2128,9 @@ impl AgentSession {
         .unwrap_or_default();
 
         let has_core_tools = |tools: &[Arc<dyn AgentTool>]| -> bool {
-            tools.iter().any(|t| {
-                matches!(
-                    t.name(),
-                    "read"
-                        | "write"
-                        | "edit"
-                        | "apply_patch"
-                        | "undo_edit"
-                        | "bash"
-                        | "grep"
-                        | "find"
-                        | "ls"
-                        | "analyze"
-                        | "web_search"
-                        | "web_fetch"
-                )
-            })
+            tools
+                .iter()
+                .any(|t| mehh_tools::ALL_TOOL_NAMES.contains(&t.name()))
         };
 
         let sync_web = |tools: &mut Vec<Arc<dyn AgentTool>>,

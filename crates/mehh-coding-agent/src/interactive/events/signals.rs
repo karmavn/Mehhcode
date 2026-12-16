@@ -312,26 +312,45 @@ pub fn apply_agent_event(state: &mut InteractiveState, event: &AgentEvent) {
                     state.total_output_tokens.saturating_add(a.usage.output);
                 state.total_cost += a.usage.cost.total;
                 if let Some(idx) = trailing_active_assistant_idx(&state.items) {
-                    let mut changed = false;
-                    if let Some(TranscriptItem::Assistant { text, thinking }) = state.item_mut(idx) {
-                        if text.is_empty() {
-                            *text = a.text_content();
-                            changed = true;
-                        }
-                        if thinking.is_empty() {
-                            *thinking = a
-                                .content
+                    let (fill_text, fill_thinking) = match state.items.get(idx) {
+                        Some(TranscriptItem::Assistant { text, thinking }) => (
+                            text.is_empty()
+                                && a.content.iter().any(|b| {
+                                    matches!(b, AssistantContentBlock::Text(t) if !t.text.is_empty())
+                                }),
+                            thinking.is_empty()
+                                && a.content.iter().any(|b| {
+                                    matches!(b, AssistantContentBlock::Thinking(t) if !t.thinking.is_empty())
+                                }),
+                        ),
+                        _ => (false, false),
+                    };
+                    if fill_text || fill_thinking {
+                        let text_val = fill_text.then(|| a.text_content());
+                        let thinking_val = fill_thinking.then(|| {
+                            a.content
                                 .iter()
                                 .filter_map(|b| match b {
                                     AssistantContentBlock::Thinking(t) => Some(t.thinking.as_str()),
                                     _ => None,
                                 })
                                 .collect::<Vec<_>>()
-                                .join("\n");
-                            changed = true;
+                                .join("\n")
+                        });
+                        if let Some(TranscriptItem::Assistant { text, thinking }) =
+                            state.item_mut(idx)
+                        {
+                            if let Some(t) = text_val {
+                                *text = t;
+                            }
+                            if let Some(th) = thinking_val {
+                                *thinking = th;
+                            }
                         }
                     }
-                    let _ = changed;
+                }
+                if !a.stop_reason.is_terminal_failure() {
+                    state.overflow_retry_streak = 0;
                 }
                 if matches!(
                     state.items.last(),
@@ -762,6 +781,27 @@ pub(crate) enum AgentSignal {
 ///
 /// Returns true when the signal ends the turn, so the caller can stop routing
 /// user input into the finished turn.
+fn clear_failed_turn_state(
+    session: &mut AgentSession,
+    state: &mut InteractiveState,
+    system_message: String,
+) {
+    session.clear_pending_context_prunes();
+    if let Some(pending) = state.pending_approval.take() {
+        let _ = pending.reply_tx.send(false);
+    }
+    state.approval_first_rendered_at = None;
+    if state.selector.as_ref().map(|s| s.kind) == Some(SelectorKind::ToolApproval) {
+        state.selector = None;
+        state.bump_modal_generation();
+    }
+    state.is_busy = false;
+    state.status = None;
+    state.overflow_retry_streak = 0;
+    *mehh_ai::lock_recover(&session.active_cancel_slot()) = None;
+    state.push_item(TranscriptItem::System(system_message));
+}
+
 fn apply_finished_ui_cleanup(
     session: &mut AgentSession,
     state: &mut InteractiveState,
@@ -795,6 +835,7 @@ async fn finish_turn_signal_async(
     state: &mut InteractiveState,
     messages: &[Message],
 ) -> SignalOutcome {
+    state.overflow_retry_streak = 0;
     apply_finished_ui_cleanup(session, state, messages);
     if let Err(e) = session.finish_prompt_async(messages).await {
         state.push_item(TranscriptItem::System(format!(
@@ -886,21 +927,7 @@ pub(in crate::interactive) fn apply_agent_signal(
             true
         }
         AgentSignal::Failed(message) => {
-            session.clear_pending_context_prunes();
-            if let Some(pending) = state.pending_approval.take() {
-                let _ = pending.reply_tx.send(false);
-            }
-            state.approval_first_rendered_at = None;
-            if state.selector.as_ref().map(|s| s.kind) == Some(SelectorKind::ToolApproval) {
-                state.selector = None;
-                state.bump_modal_generation();
-            }
-            state.is_busy = false;
-            state.status = None;
-            *mehh_ai::lock_recover(&session.active_cancel_slot()) = None;
-            state.push_item(TranscriptItem::System(format!(
-                "Agent turn failed: {message}"
-            )));
+            clear_failed_turn_state(session, state, format!("Agent turn failed: {message}"));
             true
         }
         AgentSignal::PrepFailed {
@@ -911,38 +938,14 @@ pub(in crate::interactive) fn apply_agent_signal(
             if op_generation != state.active_fg_op_gen {
                 return false;
             }
-            session.clear_pending_context_prunes();
-            if let Some(pending) = state.pending_approval.take() {
-                let _ = pending.reply_tx.send(false);
-            }
-            state.approval_first_rendered_at = None;
-            if state.selector.as_ref().map(|s| s.kind) == Some(SelectorKind::ToolApproval) {
-                state.selector = None;
-                state.bump_modal_generation();
-            }
-            state.is_busy = false;
-            state.status = None;
-            *mehh_ai::lock_recover(&session.active_cancel_slot()) = None;
-            state.push_item(TranscriptItem::System(message));
+            clear_failed_turn_state(session, state, message);
             true
         }
         AgentSignal::PrepAborted { op_generation, .. } => {
             if op_generation != state.active_fg_op_gen {
                 return false;
             }
-            if let Some(pending) = state.pending_approval.take() {
-                let _ = pending.reply_tx.send(false);
-            }
-            state.approval_first_rendered_at = None;
-            if state.selector.as_ref().map(|s| s.kind) == Some(SelectorKind::ToolApproval) {
-                state.selector = None;
-                state.bump_modal_generation();
-            }
-            state.is_busy = false;
-            state.status = None;
-            *mehh_ai::lock_recover(&session.active_cancel_slot()) = None;
-            state.push_item(TranscriptItem::System("Turn aborted.".to_string()));
-            session.clear_pending_context_prunes();
+            clear_failed_turn_state(session, state, "Turn aborted.".to_string());
             true
         }
         AgentSignal::SystemMessage(msg) => {
@@ -1068,109 +1071,133 @@ pub(in crate::interactive) async fn handle_agent_signal_async(
         }
         AgentSignal::Finished(messages) => {
             *mehh_ai::lock_recover(&session.active_cancel_slot()) = None;
-            if !state.overflow_retried && session.is_overflow_turn(&messages) {
-                state.overflow_retried = true;
-                if crate::can_retry_overflow_from_scratch(&messages) {
-                    session.clear_pending_context_prunes();
-                    if let Some(prep) = session.prepare_overflow_compaction() {
-                        state.is_busy = true;
-                        state.status = Some("Context overflow — compacting history...".to_string());
-                        let handle = start_overflow_compaction(
-                            session,
-                            prep,
-                            messages,
-                            false,
-                            state.auth_file.as_deref(),
-                            agent_tx,
-                        );
-                        state.push_turn_handle(handle);
-                        return SignalOutcome::RetryStarted;
-                    } else {
-                        match session.truncate_oversized_kept_tool_results_async().await {
-                            Ok(true) => {
-                                state.invalidate_context_tokens();
-                                let retry_content = state.last_prompt_content.clone().or_else(|| {
-                                    state
-                                        .last_prompt_text
-                                        .as_deref()
-                                        .map(|text| (Arc::from(text), Arc::from([])))
-                                });
-                                if let Some((retry_text, retry_blocks)) = retry_content {
-                                    if let Some(start_idx) = state.turn_start_idx {
-                                        state.truncate_items(start_idx);
+            if session.is_overflow_turn(&messages) {
+                let has_progress_before_overflow = messages.len() >= 2
+                    && messages[..messages.len() - 1].iter().any(|m| {
+                        matches!(
+                            m,
+                            Message::Assistant(a)
+                                if !a.stop_reason.is_terminal_failure() && !a.content.is_empty()
+                        )
+                    });
+                if has_progress_before_overflow {
+                    state.overflow_retry_streak = 0;
+                }
+                if state.overflow_retry_streak < super::super::state::MAX_OVERFLOW_RETRIES {
+                    state.overflow_retry_streak += 1;
+                    if crate::can_retry_overflow_from_scratch(&messages) {
+                        session.clear_pending_context_prunes();
+                        if let Some(prep) = session.prepare_overflow_compaction() {
+                            state.is_busy = true;
+                            state.status =
+                                Some("Context overflow — compacting history...".to_string());
+                            let handle = start_overflow_compaction(
+                                session,
+                                prep,
+                                messages,
+                                false,
+                                state.auth_file.as_deref(),
+                                agent_tx,
+                            );
+                            state.push_turn_handle(handle);
+                            return SignalOutcome::RetryStarted;
+                        } else {
+                            match session.truncate_oversized_kept_tool_results_async().await {
+                                Ok(true) => {
+                                    state.invalidate_context_tokens();
+                                    let retry_content = state.last_prompt_content.clone().or_else(|| {
+                                        state
+                                            .last_prompt_text
+                                            .as_deref()
+                                            .map(|text| (Arc::from(text), Arc::from([])))
+                                    });
+                                    if let Some((retry_text, retry_blocks)) = retry_content {
+                                        if let Some(start_idx) = state.turn_start_idx {
+                                            state.truncate_items(start_idx);
+                                        }
+                                        state.last_turn_error = None;
+                                        state.push_item(TranscriptItem::System(
+                                            "Context overflow detected; truncated oversized tool output and retrying turn..."
+                                                .to_string(),
+                                        ));
+                                        start_turn(session, state, &retry_text, retry_blocks.to_vec(), agent_tx);
+                                        return SignalOutcome::RetryStarted;
                                     }
-                                    state.last_turn_error = None;
-                                    state.push_item(TranscriptItem::System(
-                                        "Context overflow detected; truncated oversized tool output and retrying turn..."
-                                            .to_string(),
-                                    ));
-                                    start_turn(session, state, &retry_text, retry_blocks.to_vec(), agent_tx);
-                                    return SignalOutcome::RetryStarted;
+                                }
+                                Ok(false) => {}
+                                Err(e) => {
+                                    state.push_item(TranscriptItem::System(format!(
+                                        "Failed to truncate oversized kept tool results: {e}"
+                                    )));
                                 }
                             }
-                            Ok(false) => {}
+                        }
+                    } else if !messages.is_empty()
+                        && matches!(messages.last(), Some(Message::Assistant(_)))
+                    {
+                        // Case B: Mid-turn overflow after tools, multiple turns, drained queued messages,
+                        // or immediate 1-message continuation overflow.
+                        // Persist non-empty completed prefix BEFORE preparing compaction so prior turns
+                        // and current-turn tool results/steering are visible to compaction.
+                        let prefix = &messages[..messages.len() - 1];
+                        let persist_res = if prefix.is_empty() {
+                            Ok(())
+                        } else {
+                            session.finish_prompt_async(prefix).await
+                        };
+                        match persist_res {
+                            Ok(()) => {
+                                if !prefix.is_empty() {
+                                    state.invalidate_context_tokens();
+                                }
+                                if let Some(prep) = session.prepare_overflow_compaction() {
+                                    state.is_busy = true;
+                                    state.status = Some(
+                                        "Context overflow — compacting history...".to_string(),
+                                    );
+                                    let handle = start_overflow_compaction(
+                                        session,
+                                        prep,
+                                        messages,
+                                        true,
+                                        state.auth_file.as_deref(),
+                                        agent_tx,
+                                    );
+                                    state.push_turn_handle(handle);
+                                    return SignalOutcome::RetryStarted;
+                                } else {
+                                    match session.truncate_oversized_kept_tool_results_async().await {
+                                        Ok(true) => {
+                                            state.invalidate_context_tokens();
+                                            state.last_turn_error = None;
+                                            state.push_item(TranscriptItem::System(
+                                                "Context overflow detected; truncated oversized tool output and continuing turn..."
+                                                    .to_string(),
+                                            ));
+                                            start_continuation_turn(session, state, agent_tx);
+                                            return SignalOutcome::RetryStarted;
+                                        }
+                                        Ok(false) => {}
+                                        Err(e) => {
+                                            state.push_item(TranscriptItem::System(format!(
+                                                "Failed to truncate oversized kept tool results: {e}"
+                                            )));
+                                        }
+                                    }
+                                }
+                                let trailing = messages[messages.len() - 1..].to_vec();
+                                return finish_turn_signal_async(session, state, &trailing).await;
+                            }
                             Err(e) => {
                                 state.push_item(TranscriptItem::System(format!(
-                                    "Failed to truncate oversized kept tool results: {e}"
+                                    "Failed to persist completed tool prefix: {e}"
                                 )));
                             }
                         }
                     }
-                } else if messages.len() >= 2
-                    && matches!(messages.last(), Some(Message::Assistant(_)))
-                {
-                    // Case B: Mid-turn overflow after tools, multiple turns, or drained queued user messages.
-                    // Persist completed prefix BEFORE preparing compaction so prior turns
-                    // and current-turn tool results/steering are visible to compaction.
-                    let prefix = &messages[..messages.len() - 1];
-                    match session.finish_prompt_async(prefix).await {
-                        Ok(()) => {
-                            state.invalidate_context_tokens();
-                            if let Some(prep) = session.prepare_overflow_compaction() {
-                                state.is_busy = true;
-                                state.status = Some(
-                                    "Context overflow — compacting history...".to_string(),
-                                );
-                                let handle = start_overflow_compaction(
-                                    session,
-                                    prep,
-                                    messages,
-                                    true,
-                                    state.auth_file.as_deref(),
-                                    agent_tx,
-                                );
-                                state.push_turn_handle(handle);
-                                return SignalOutcome::RetryStarted;
-                            } else {
-                                match session.truncate_oversized_kept_tool_results_async().await {
-                                    Ok(true) => {
-                                        state.invalidate_context_tokens();
-                                        state.last_turn_error = None;
-                                        state.push_item(TranscriptItem::System(
-                                            "Context overflow detected; truncated oversized tool output and continuing turn..."
-                                                .to_string(),
-                                        ));
-                                        start_continuation_turn(session, state, agent_tx);
-                                        return SignalOutcome::RetryStarted;
-                                    }
-                                    Ok(false) => {}
-                                    Err(e) => {
-                                        state.push_item(TranscriptItem::System(format!(
-                                            "Failed to truncate oversized kept tool results: {e}"
-                                        )));
-                                    }
-                                }
-                            }
-                            let trailing = messages[messages.len() - 1..].to_vec();
-                            return finish_turn_signal_async(session, state, &trailing).await;
-                        }
-                        Err(e) => {
-                            state.push_item(TranscriptItem::System(format!(
-                                "Failed to persist completed tool prefix: {e}"
-                            )));
-                        }
-                    }
                 }
+            } else {
+                state.overflow_retry_streak = 0;
             }
             finish_turn_signal_async(session, state, &messages).await
         }
@@ -1654,7 +1681,6 @@ pub(in crate::interactive) fn apply_signal_outcome(
 }
 
 /// Applies every queued signal in interactive mode, handling automatic overflow retries.
-/// Returns `Some(is_still_running)` when turn state changed.
 #[cfg(test)]
 pub(in crate::interactive) async fn drain_agent_signals_async(
     agent_rx: &mut tokio::sync::mpsc::UnboundedReceiver<AgentSignal>,
@@ -1662,16 +1688,19 @@ pub(in crate::interactive) async fn drain_agent_signals_async(
     state: &mut InteractiveState,
     agent_tx: &tokio::sync::mpsc::UnboundedSender<AgentSignal>,
     mcp_manager: Option<&mut McpManager>,
-) -> Option<bool> {
+    turn_running: &mut bool,
+    background_busy: &mut bool,
+) -> bool {
     drain_agent_signals_report_async(
         agent_rx,
         session,
         state,
         agent_tx,
         mcp_manager,
+        turn_running,
+        background_busy,
     )
     .await
-    .0
 }
 
 pub(in crate::interactive) fn preprocess_prep_signal(
@@ -1750,16 +1779,16 @@ pub(in crate::interactive) fn preprocess_prep_signal(
     }
 }
 
-/// Applies every queued signal in interactive mode and also reports whether any signal was drained.
+/// Applies every queued signal in interactive mode and returns whether any signal was drained.
 pub(in crate::interactive) async fn drain_agent_signals_report_async(
     agent_rx: &mut tokio::sync::mpsc::UnboundedReceiver<AgentSignal>,
     session: &mut AgentSession,
     state: &mut InteractiveState,
     agent_tx: &tokio::sync::mpsc::UnboundedSender<AgentSignal>,
     mut mcp_manager: Option<&mut McpManager>,
-) -> (Option<bool>, bool) {
-    let mut next_running = None;
-    let mut running = false;
+    turn_running: &mut bool,
+    background_busy: &mut bool,
+) -> bool {
     let mut processed_any = false;
     const MAX_SIGNALS_PER_TICK: usize = 256;
     let mut processed = 0usize;
@@ -1783,79 +1812,27 @@ pub(in crate::interactive) async fn drain_agent_signals_report_async(
             state.pending_startup_mcp = Some((generation, *result));
             continue;
         }
-        if let AgentSignal::McpReconnected {
-            generation,
-            outcomes,
-        } = signal
+        let signal = match super::handle_mcp_reconnect_signal(
+            signal,
+            mcp_manager.as_deref_mut(),
+            session,
+            state,
+            agent_tx,
+            turn_running,
+        )
+        .await
         {
-            super::tasks::finish_mcp_reconnect_signal(
-                generation,
-                outcomes,
-                mcp_manager.as_deref_mut(),
-                session,
-                state,
-            )
-            .await;
-            if super::maybe_launch_pending_startup_prompt(session, state, agent_tx, &mut running)
-                .await
-            {
-                next_running = Some(running);
-            }
-            continue;
-        }
-        if let AgentSignal::McpReconnectPanicked { generation } = signal {
-            super::tasks::finish_mcp_reconnect_panicked_signal(generation, state);
-            if super::maybe_launch_pending_startup_prompt(session, state, agent_tx, &mut running)
-                .await
-            {
-                next_running = Some(running);
-            }
-            continue;
-        }
-        if let AgentSignal::McpSandboxReconnected {
-            generation,
-            outcomes,
-        } = signal
-        {
-            super::tasks::finish_mcp_sandbox_reconnect_signal(
-                generation,
-                outcomes,
-                mcp_manager.as_deref_mut(),
-                session,
-                state,
-            )
-            .await;
-            if super::maybe_launch_pending_startup_prompt(session, state, agent_tx, &mut running)
-                .await
-            {
-                next_running = Some(running);
-            }
-            continue;
-        }
-        if let AgentSignal::McpSandboxReconnectPanicked {
-            generation,
-            servers,
-        } = signal
-        {
-            super::tasks::finish_mcp_sandbox_reconnect_panicked_signal(
-                generation,
-                servers,
-                mcp_manager.as_deref_mut(),
-                session,
-                state,
-            )
-            .await;
-            if super::maybe_launch_pending_startup_prompt(session, state, agent_tx, &mut running)
-                .await
-            {
-                next_running = Some(running);
-            }
-            continue;
-        }
+            Ok(()) => continue,
+            Err(sig) => sig,
+        };
         let outcome = handle_agent_signal_async(signal, session, state, agent_tx).await;
-        if apply_signal_outcome(outcome, state, &mut running) {
-            next_running = Some(running);
+        if matches!(
+            outcome,
+            SignalOutcome::TurnEnded | SignalOutcome::BackgroundEnded
+        ) {
+            *background_busy = false;
         }
+        apply_signal_outcome(outcome, state, turn_running);
     }
-    (next_running, processed_any)
+    processed_any
 }

@@ -1,5 +1,7 @@
 use super::*;
 
+pub(in crate::interactive) const MAX_OVERFLOW_RETRIES: u8 = 3;
+
 /// One child row inside a nested subagent group, keyed by `child_id`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SubagentChildRow {
@@ -502,7 +504,7 @@ pub struct InteractiveState {
     /// `@file` expansion). Kept as one value so the two cannot drift apart.
     /// Overflow auto-retries must resend this, not the raw submitted text.
     pub last_prompt_content: Option<(Arc<str>, Arc<[UserContentBlock]>)>,
-    pub overflow_retried: bool,
+    pub overflow_retry_streak: u8,
     pub turn_start_idx: Option<usize>,
     pub last_turn_error: Option<String>,
     /// File that settings changes are written to. `None` uses the global settings file.
@@ -671,7 +673,7 @@ impl InteractiveState {
             thinking_elapsed: Mutex::new(std::collections::HashMap::new()),
             last_prompt_text: None,
             last_prompt_content: None,
-            overflow_retried: false,
+            overflow_retry_streak: 0,
             turn_start_idx: None,
             last_turn_error: None,
             settings_file: None,
@@ -958,7 +960,7 @@ impl InteractiveState {
         mehh_ai::lock_recover(&self.thinking_elapsed).clear();
         self.last_prompt_text = None;
         self.last_prompt_content = None;
-        self.overflow_retried = false;
+        self.overflow_retry_streak = 0;
         self.turn_start_idx = None;
         self.last_turn_error = None;
         self.pending_startup_prompt = None;

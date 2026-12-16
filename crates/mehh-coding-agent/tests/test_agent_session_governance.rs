@@ -75,9 +75,9 @@ async fn test_headless_deny_handler_fails_closed() {
             ..Default::default()
         },
     );
-    session.approval_handler = Some(Arc::new(
+    session.set_approval_handler(Some(Arc::new(
         mehh_coding_agent::tool_inspection::HeadlessDenyHandler,
-    ));
+    )));
 
     let (_msg, _hist, config) = session.prepare_prompt("test prompt");
     let before_hook = config.before_tool_call.unwrap();

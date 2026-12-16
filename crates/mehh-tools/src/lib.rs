@@ -96,7 +96,7 @@ pub fn create_all_tools(cwd: PathBuf) -> Vec<Arc<dyn AgentTool>> {
     select_coding_tools(cwd, Some(&all), &[]).expect("built-in tool list is valid")
 }
 
-const ALL_TOOL_NAMES: &[&str] = &[
+pub const ALL_TOOL_NAMES: &[&str] = &[
     "read",
     "write",
     "edit",

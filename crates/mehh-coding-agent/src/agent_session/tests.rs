@@ -7159,3 +7159,282 @@ async fn run_proactive_compaction_refreshes_api_key_when_called_directly() {
     );
 }
 
+#[tokio::test]
+async fn overflow_retry_streak_allows_bounded_multi_turn_compactions() {
+    let dir = crate::TempTestDir::new("prompt_overflow_streak");
+    let mut sm = SessionManager::in_memory(dir.path());
+    for i in 0..4 {
+        sm.append_message(Message::User(UserMessage {
+            content: UserContent::Text(format!("prior {i}: {}", "word ".repeat(300))),
+            timestamp: now_ms(),
+        }))
+        .unwrap();
+        sm.append_message(Message::Assistant(mehh_ai::faux_assistant_message(
+            format!("reply {i}: {}", "word ".repeat(300)),
+        )))
+        .unwrap();
+    }
+
+    let mk_overflow = || mehh_ai::AssistantMessage {
+        content: Vec::new(),
+        api: "faux".to_string(),
+        provider: "faux".to_string(),
+        model: "faux-model".to_string(),
+        response_id: None,
+        usage: mehh_ai::Usage::default(),
+        stop_reason: StopReason::Error,
+        error_message: Some("prompt is too long: exceeded context length".to_string()),
+        timestamp: now_ms(),
+    };
+    let mut ast_read = mehh_ai::faux_assistant_message("call tool");
+    ast_read
+        .content
+        .push(mehh_ai::AssistantContentBlock::ToolCall(mehh_ai::ToolCall {
+            id: "c_big_read".to_string(),
+            name: "echo_big".to_string(),
+            arguments: serde_json::Map::new(),
+            arguments_error: None,
+            thought_signature: None,
+        }));
+
+    // 1. Two consecutive Case B overflows (2nd is an immediate 1-message continuation overflow),
+    //    recovered by compaction #1 + compaction #2 -> succeeds on final response!
+    let faux = Arc::new(FauxProvider::with_responses(vec![
+        ast_read,
+        mehh_ai::faux_assistant_message(format!("after tool step {}", "s".repeat(16_000))),
+        mk_overflow(), // overflow #1 -> compacts
+        mehh_ai::faux_assistant_message("## Goal\nCompaction 1"),
+        mk_overflow(), // overflow #2 immediately on 1-msg continuation -> compacts kept tail
+        mehh_ai::faux_assistant_message("## Goal\nCompaction 2"),
+        mehh_ai::faux_assistant_message("Final answer after 2 recoveries"),
+    ]));
+
+    struct BigOutputTool;
+    #[async_trait::async_trait]
+    impl mehh_agent::AgentTool for BigOutputTool {
+        fn name(&self) -> &str {
+            "echo_big"
+        }
+        fn label(&self) -> &str {
+            "Echo Big"
+        }
+        fn description(&self) -> &str {
+            "Returns large output"
+        }
+        fn parameters(&self) -> serde_json::Value {
+            serde_json::json!({"type": "object", "properties": {}})
+        }
+        async fn execute(
+            &self,
+            _id: &str,
+            _args: serde_json::Map<String, serde_json::Value>,
+            _cancel: CancellationToken,
+            _on_update: Option<mehh_agent::AgentToolUpdateCallback>,
+        ) -> std::result::Result<mehh_agent::AgentToolResult, String> {
+            Ok(mehh_agent::AgentToolResult::text("B".repeat(20_000)))
+        }
+    }
+
+    let mut model = faux_model();
+    model.context_window = 30_000;
+    let mut session = AgentSession::new(
+        dir.path().to_path_buf(),
+        model,
+        faux,
+        sm,
+        Settings {
+            auto_compact: None,
+            ..Settings::default()
+        },
+    );
+    session.set_tools(vec![Arc::new(BigOutputTool)]);
+    session.follow_up(&format!("follow-up {}", "f".repeat(12_000)));
+
+    let msgs = session.prompt("run big", None).await.unwrap();
+    let texts: Vec<String> = msgs
+        .iter()
+        .filter_map(|m| match m {
+            Message::Assistant(a) => Some(a.text_content()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        texts.iter().any(|t| t == "Final answer after 2 recoveries"),
+        "prompt_content must recover from 2 consecutive Case B overflows including 1-message continuation: {texts:?}"
+    );
+}
+
+#[tokio::test]
+async fn prepare_next_turn_refreshes_cross_provider_worker_under_explicit_lead_key_and_clears_on_ok_none() {
+    struct ScopedEnvClear {
+        key: &'static str,
+        prev: Option<std::ffi::OsString>,
+    }
+    impl ScopedEnvClear {
+        fn clear(key: &'static str, _lock: &tokio::sync::MutexGuard<'_, ()>) -> Self {
+            let prev = std::env::var_os(key);
+            // SAFETY: caller holds ENV_MUTEX.
+            unsafe {
+                std::env::remove_var(key);
+            }
+            Self { key, prev }
+        }
+    }
+    impl Drop for ScopedEnvClear {
+        fn drop(&mut self) {
+            // SAFETY: within ENV_MUTEX guard scope.
+            unsafe {
+                if let Some(v) = self.prev.take() {
+                    std::env::set_var(self.key, v);
+                }
+            }
+        }
+    }
+
+    let _env_lock = crate::ENV_MUTEX.lock().await;
+    let _oai_clear = ScopedEnvClear::clear("OPENAI_API_KEY", &_env_lock);
+    let dir = crate::TempTestDir::new("prep_next_turn_worker_explicit");
+    let _home = crate::HomeGuard::enter(dir.path(), &_env_lock);
+    let auth_path = dir.path().join("auth.json");
+    let models_path = dir.path().join("models.json");
+    std::fs::write(&models_path, r#"{"providers":{}}"#).unwrap();
+    std::fs::write(
+        &auth_path,
+        serde_json::json!({
+            "openai": { "type": "api_key", "key": "sk-oai-fresh" }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let reg = crate::models_config::ModelRegistry::builtin_only();
+    let claude = reg.resolve("anthropic", Some("claude-sonnet-5-5")).unwrap();
+    let gpt4o = reg.resolve("openai", Some("gpt-4.1")).unwrap();
+
+    let mut session = AgentSession::new_with_trust(
+        dir.path().to_path_buf(),
+        claude.clone(),
+        Arc::new(FauxProvider::new()),
+        SessionManager::in_memory(dir.path()),
+        Settings::default(),
+        true,
+    );
+    session.set_config_paths(Some(auth_path.clone()), Some(models_path));
+    session.set_explicit_api_key(Some("sk-ant-explicit".to_string()));
+    {
+        let mut mgr = session.lead_worker.lock().unwrap();
+        mgr.worker_model = Some(gpt4o.clone());
+        mgr.worker_provider = Some(Arc::new(FauxProvider::new()));
+        mgr.set_worker_api_key(Some("sk-oai-stale".to_string()));
+        mgr.lead_turns = 1;
+    }
+
+    let (_u, _h, cfg) = session.prepare_prompt("hi");
+    let hook = cfg.prepare_next_turn.expect("prepare_next_turn hook");
+    let mut ast_msg = mehh_ai::AssistantMessage::empty_for_model(&claude);
+    ast_msg
+        .content
+        .push(mehh_ai::AssistantContentBlock::Text(mehh_ai::TextContent {
+            text: "ok".into(),
+            text_signature: None,
+        }));
+
+    // 1. Cross-provider worker MUST refresh even when Lead has explicit CLI --api-key.
+    let update = hook(
+        mehh_agent::AgentTurnContext {
+            turn_index: 1,
+            messages: Arc::new(Vec::new()),
+            assistant_message: ast_msg,
+            tool_results: Vec::new(),
+        },
+        CancellationToken::new(),
+    )
+    .await
+    .expect("switching to cross-provider worker should emit turn update");
+    assert_eq!(
+        update.api_key,
+        Some(Some("sk-oai-fresh".to_string())),
+        "cross-provider worker must refresh fresh key despite Lead explicit key override"
+    );
+
+    // 2. When worker key disappears (Ok(None)) while current_key was Some, it clears to None.
+    std::fs::write(&auth_path, "{}").unwrap();
+    let mut worker_ast = mehh_ai::AssistantMessage::empty_for_model(&gpt4o);
+    worker_ast
+        .content
+        .push(mehh_ai::AssistantContentBlock::Text(mehh_ai::TextContent {
+            text: "worker ok".into(),
+            text_signature: None,
+        }));
+    session.lead_worker.lock().unwrap().lead_turns = 0;
+    let (_u2, _h2, cfg2) = session.prepare_prompt("hi2");
+    let hook2 = cfg2.prepare_next_turn.expect("prepare_next_turn hook");
+    // Reset stale worker key + cache to simulate stale worker before Ok(None) lookup.
+    session.set_worker_api_key_for_provider("openai", Some("sk-oai-stale-2".to_string()));
+    session.clear_subagent_api_key_cache();
+    let update_clear = hook2(
+        mehh_agent::AgentTurnContext {
+            turn_index: 1,
+            messages: Arc::new(Vec::new()),
+            assistant_message: worker_ast.clone(),
+            tool_results: Vec::new(),
+        },
+        CancellationToken::new(),
+    )
+    .await
+    .expect("Ok(None) when current_key was Some must emit AgentLoopTurnUpdate clearing api_key");
+    assert_eq!(update_clear.api_key, Some(None));
+    assert_eq!(session.lead_worker.lock().unwrap().worker_api_key, None);
+
+    // 3. Once current_key is already None and Ok(None) is returned again (unchanged), no redundant update.
+    let no_update = hook2(
+        mehh_agent::AgentTurnContext {
+            turn_index: 2,
+            messages: Arc::new(Vec::new()),
+            assistant_message: worker_ast,
+            tool_results: Vec::new(),
+        },
+        CancellationToken::new(),
+    )
+    .await;
+    assert!(
+        no_update.is_none(),
+        "already-keyless model returning Ok(None) must not emit redundant AgentLoopTurnUpdate: {no_update:?}"
+    );
+}
+
+#[test]
+fn refresh_web_tools_recognizes_powershell_as_core_tool() {
+    let dir = crate::TempTestDir::new("refresh_web_powershell");
+    let ps_only = mehh_tools::select_coding_tools(
+        dir.path().to_path_buf(),
+        Some(&["powershell".to_string()]),
+        &[],
+    )
+    .unwrap();
+    let mut settings = Settings::default();
+    settings.web = Some(crate::settings::WebSettings {
+        enabled: Some(true),
+        ..Default::default()
+    });
+    let mut session = AgentSession::new_with_options(
+        dir.path().to_path_buf(),
+        faux_model(),
+        Arc::new(FauxProvider::new()),
+        SessionManager::in_memory(dir.path()),
+        settings,
+        true,
+        crate::SessionInitOptions {
+            skip_default_tools: true,
+            ..Default::default()
+        },
+    );
+    session.set_tools_inner(ps_only, None);
+    session.refresh_web_tools();
+    assert!(
+        session.tools().iter().any(|t| t.name() == "web_search"),
+        "session with powershell core tool must attach web_search on refresh_web_tools"
+    );
+}
+
+

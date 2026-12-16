@@ -179,19 +179,6 @@ pub(in crate::interactive) async fn handle_busy_submit_or_notice(
     BusySubmitOutcome::NotBusy
 }
 
-fn apply_running_transition(
-    running_opt: Option<bool>,
-    turn_running: &mut bool,
-    background_busy: &mut bool,
-) {
-    if let Some(running) = running_opt {
-        *turn_running = running;
-        if !running {
-            *background_busy = false;
-        }
-    }
-}
-
 pub(super) struct ScopedPanicHook {
     registered_terminal: bool,
     #[cfg(test)]
@@ -451,9 +438,16 @@ async fn dispatch_foreground_prompt(
         render_and_mark_approval(state, editor, last_editor_theme_gen, session, terminal, renderer);
         return false;
     }
-    if state.mcp_connecting {
+    if state.mcp_connecting
+        || state.pending_mcp_reconnect.is_some()
+        || state.mcp_reconnect_handle.is_some()
+    {
         state.pending_startup_prompt = Some((trimmed, submitted, expand_input));
-        state.begin_busy_operation("Connecting MCP servers...");
+        state.begin_busy_operation(if state.mcp_connecting {
+            "Connecting MCP servers..."
+        } else {
+            "Reconnecting MCP servers..."
+        });
         render_and_mark_approval(state, editor, last_editor_theme_gen, session, terminal, renderer);
         return false;
     }
@@ -489,7 +483,7 @@ pub(in crate::interactive) async fn launch_foreground_turn_with_expand(
     state.push_item(TranscriptItem::User(trimmed.clone()));
     state.last_prompt_text = Some(trimmed.clone());
     state.last_prompt_content = None;
-    state.overflow_retried = false;
+    state.overflow_retry_streak = 0;
     state.begin_busy_operation("Preparing turn...");
     if let Some(old) = state.fg_op_handle.take() {
         old.abort();
@@ -703,6 +697,56 @@ impl McpManagerSlot<'_> {
     }
 }
 
+pub(super) async fn handle_mcp_reconnect_signal(
+    sig: AgentSignal,
+    mcp_manager: Option<&mut McpManager>,
+    session: &mut AgentSession,
+    state: &mut InteractiveState,
+    agent_tx: &tokio::sync::mpsc::UnboundedSender<AgentSignal>,
+    turn_running: &mut bool,
+) -> std::result::Result<(), AgentSignal> {
+    match sig {
+        AgentSignal::McpReconnected {
+            generation,
+            outcomes,
+        } => {
+            finish_mcp_reconnect_signal(generation, outcomes, mcp_manager, session, state).await;
+            maybe_launch_pending_startup_prompt(session, state, agent_tx, turn_running).await;
+            Ok(())
+        }
+        AgentSignal::McpReconnectPanicked { generation } => {
+            finish_mcp_reconnect_panicked_signal(generation, state);
+            maybe_launch_pending_startup_prompt(session, state, agent_tx, turn_running).await;
+            Ok(())
+        }
+        AgentSignal::McpSandboxReconnected {
+            generation,
+            outcomes,
+        } => {
+            finish_mcp_sandbox_reconnect_signal(generation, outcomes, mcp_manager, session, state)
+                .await;
+            maybe_launch_pending_startup_prompt(session, state, agent_tx, turn_running).await;
+            Ok(())
+        }
+        AgentSignal::McpSandboxReconnectPanicked {
+            generation,
+            servers,
+        } => {
+            finish_mcp_sandbox_reconnect_panicked_signal(
+                generation,
+                servers,
+                mcp_manager,
+                session,
+                state,
+            )
+            .await;
+            maybe_launch_pending_startup_prompt(session, state, agent_tx, turn_running).await;
+            Ok(())
+        }
+        other => Err(other),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn drain_signals_before_input(
     agent_rx: &mut tokio::sync::mpsc::UnboundedReceiver<AgentSignal>,
@@ -714,12 +758,14 @@ async fn drain_signals_before_input(
     turn_running: &mut bool,
     background_busy: &mut bool,
 ) -> (bool, bool) {
-    let (running_opt, drained_any) = drain_agent_signals_report_async(
+    let drained_any = drain_agent_signals_report_async(
         agent_rx,
         session,
         state,
         agent_tx,
         mcp_manager.as_deref_mut(),
+        turn_running,
+        background_busy,
     )
     .await;
     for handle in state.pending_bg_handles.drain(..) {
@@ -736,7 +782,6 @@ async fn drain_signals_before_input(
         background_tasks,
     )
     .await;
-    apply_running_transition(running_opt, turn_running, background_busy);
     let launched =
         maybe_launch_pending_startup_prompt(session, state, agent_tx, turn_running).await;
     (drained_any, reconnected || launched)
@@ -2078,7 +2123,7 @@ async fn run_interactive_mode_inner(
                 let mut should_render = false;
                 let mut first_opt = Some(first_sig);
                 for idx in 0..64 {
-                    let mut sig = if idx == 0 {
+                    let sig = if idx == 0 {
                         match first_opt.take() {
                             Some(s) => s,
                             None => break,
@@ -2089,80 +2134,23 @@ async fn run_interactive_mode_inner(
                             Err(_) => break,
                         }
                     };
-                    if let AgentSignal::McpReconnected {
-                        generation,
-                        outcomes,
-                    } = sig
+                    let mut sig = match handle_mcp_reconnect_signal(
+                        sig,
+                        mcp_manager.as_deref_mut(),
+                        session,
+                        &mut state,
+                        &agent_tx,
+                        &mut turn_running,
+                    )
+                    .await
                     {
-                        finish_mcp_reconnect_signal(
-                            generation,
-                            outcomes,
-                            mcp_manager.as_deref_mut(),
-                            session,
-                            &mut state,
-                        )
-                        .await;
-                        maybe_launch_pending_startup_prompt(
-                            session,
-                            &mut state,
-                            &agent_tx,
-                            &mut turn_running,
-                        )
-                        .await;
-                        should_render = true;
-                    } else if let AgentSignal::McpReconnectPanicked { generation } = sig {
-                        finish_mcp_reconnect_panicked_signal(generation, &mut state);
-                        maybe_launch_pending_startup_prompt(
-                            session,
-                            &mut state,
-                            &agent_tx,
-                            &mut turn_running,
-                        )
-                        .await;
-                        should_render = true;
-                    } else if let AgentSignal::McpSandboxReconnected {
-                        generation,
-                        outcomes,
-                    } = sig
-                    {
-                        finish_mcp_sandbox_reconnect_signal(
-                            generation,
-                            outcomes,
-                            mcp_manager.as_deref_mut(),
-                            session,
-                            &mut state,
-                        )
-                        .await;
-                        maybe_launch_pending_startup_prompt(
-                            session,
-                            &mut state,
-                            &agent_tx,
-                            &mut turn_running,
-                        )
-                        .await;
-                        should_render = true;
-                    } else if let AgentSignal::McpSandboxReconnectPanicked {
-                        generation,
-                        servers,
-                    } = sig
-                    {
-                        finish_mcp_sandbox_reconnect_panicked_signal(
-                            generation,
-                            servers,
-                            mcp_manager.as_deref_mut(),
-                            session,
-                            &mut state,
-                        )
-                        .await;
-                        maybe_launch_pending_startup_prompt(
-                            session,
-                            &mut state,
-                            &agent_tx,
-                            &mut turn_running,
-                        )
-                        .await;
-                        should_render = true;
-                    } else if let AgentSignal::McpStartupConnected { generation, result } = sig {
+                        Ok(()) => {
+                            should_render = true;
+                            continue;
+                        }
+                        Err(sig) => sig,
+                    };
+                    if let AgentSignal::McpStartupConnected { generation, result } = sig {
                         startup_mcp_handle = None;
                         mcp_manager.apply_startup_result(
                             (generation, *result),
@@ -2322,5 +2310,146 @@ async fn drain_pending_mcp_reconnect(
         return state.items.len() != items_before;
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn dispatch_foreground_prompt_defers_while_mcp_reconnect_handle_is_active() {
+        let dir = crate::TempTestDir::new("dispatch_defer_mcp_reconnect");
+        let mut session = crate::AgentSession::new_with_trust(
+            dir.path().to_path_buf(),
+            mehh_ai::faux_model(),
+            Arc::new(mehh_ai::FauxProvider::new()),
+            crate::SessionManager::in_memory(dir.path()),
+            crate::Settings::default(),
+            true,
+        );
+        let mut state = InteractiveState::new(Vec::new(), &session.settings);
+        state.mcp_connecting = false;
+        state.pending_mcp_reconnect = None;
+        let active_reconnect = tokio::spawn(async {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        })
+        .abort_handle();
+        state.mcp_reconnect_handle = Some(active_reconnect);
+
+        let mut editor = Editor::new();
+        let mut last_gen = 0u64;
+        let (agent_tx, _agent_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut turn_running = false;
+        let mut term = mehh_tui::MockTerminal::new(80, 24);
+        let mut renderer = TuiRenderer::new();
+
+        let launched = dispatch_foreground_prompt(
+            "hello".to_string(),
+            "hello".to_string(),
+            true,
+            &mut session,
+            &mut state,
+            &mut editor,
+            &mut last_gen,
+            None,
+            &agent_tx,
+            &mut turn_running,
+            &mut term,
+            &mut renderer,
+        )
+        .await;
+
+        assert!(
+            !launched && !turn_running,
+            "prompt submitted while mcp_reconnect_handle is active must defer instead of launching immediately"
+        );
+        assert_eq!(
+            state.pending_startup_prompt,
+            Some(("hello".to_string(), "hello".to_string(), true))
+        );
+        state.cancel_active_mcp_reconnect();
+    }
+
+    #[tokio::test]
+    async fn drain_signals_before_input_does_not_clobber_turn_running_on_turn_ended_plus_mcp_startup() {
+        let dir = crate::TempTestDir::new("drain_turn_ended_mcp_startup");
+        let mut session = crate::AgentSession::new_with_trust(
+            dir.path().to_path_buf(),
+            mehh_ai::faux_model(),
+            Arc::new(mehh_ai::FauxProvider::new()),
+            crate::SessionManager::in_memory(dir.path()),
+            crate::Settings::default(),
+            true,
+        );
+        let mut state = InteractiveState::new(Vec::new(), &session.settings);
+        state.startup_mcp_generation = 1;
+        state.mcp_connecting = true;
+        state.pending_startup_prompt = Some(("next".to_string(), "next".to_string(), true));
+
+        let (agent_tx, mut agent_rx) = tokio::sync::mpsc::unbounded_channel();
+        agent_tx
+            .send(AgentSignal::Finished(vec![mehh_ai::Message::Assistant(
+                mehh_ai::faux_assistant_message("done"),
+            )]))
+            .unwrap();
+        agent_tx
+            .send(AgentSignal::McpStartupConnected {
+                generation: 1,
+                result: Box::new(Err("no servers".to_string())),
+            })
+            .unwrap();
+
+        let mut mcp_opt: Option<crate::mcp_manager::McpManager> = None;
+        let mut mcp_slot = McpManagerSlot::Owned(&mut mcp_opt);
+        let mut bg_tasks = TaskAbortGuard::new();
+        let mut turn_running = true;
+        let mut background_busy = false;
+
+        let _ = drain_signals_before_input(
+            &mut agent_rx,
+            &mut session,
+            &mut state,
+            &agent_tx,
+            &mut mcp_slot,
+            &mut bg_tasks,
+            &mut turn_running,
+            &mut background_busy,
+        )
+        .await;
+
+        assert!(
+            turn_running,
+            "TurnEnded followed by McpStartupConnected launching pending_startup_prompt must keep turn_running = true"
+        );
+        state.abort_turn_tasks();
+
+        // Also ensure McpReconnected arriving while a foreground turn is already active
+        // does not falsely see running=false and launch pending_startup_prompt mid-turn.
+        state.mcp_reconnect_generation = 3;
+        state.mcp_reconnect_handle = Some(tokio::spawn(async {}).abort_handle());
+        state.pending_startup_prompt = Some(("queued".to_string(), "queued".to_string(), true));
+        agent_tx
+            .send(AgentSignal::McpReconnected {
+                generation: 3,
+                outcomes: Vec::new(),
+            })
+            .unwrap();
+        turn_running = true;
+        let _ = drain_signals_before_input(
+            &mut agent_rx,
+            &mut session,
+            &mut state,
+            &agent_tx,
+            &mut mcp_slot,
+            &mut bg_tasks,
+            &mut turn_running,
+            &mut background_busy,
+        )
+        .await;
+        assert!(
+            state.pending_startup_prompt.is_some(),
+            "McpReconnected while turn_running is already true must leave pending_startup_prompt deferred"
+        );
+    }
 }
 
