@@ -832,6 +832,10 @@ pub(crate) fn shell_tool_parameters(command_desc: &str) -> serde_json::Value {
             "timeoutMs": {
                 "type": "integer",
                 "description": "Explicit timeout in milliseconds (alias of timeout)"
+            },
+            "compact": {
+                "type": "boolean",
+                "description": "Fold repetitive build/test chatter (Compiling/Downloading/Checking and consecutive duplicate lines) while preserving all errors, warnings, and summary lines (default: false)"
             }
         },
         "required": ["command"]
@@ -859,23 +863,486 @@ pub(crate) async fn execute_shell_tool(
         .and_then(|v| v.as_str())
         .ok_or_else(|| "Missing required parameter 'command'".to_string())?;
     let timeout_ms = parse_timeout_ms(params);
+    let compact = params
+        .get("compact")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     let sandbox_cfg = mehh_ai::read_recover(sandbox_config).clone();
 
-    let outcome = run_shell_with_config_and_pool(
-        kind,
-        cwd,
-        command,
-        timeout_ms,
-        cancel,
-        on_update,
-        Some(&sandbox_cfg),
-        proxy_pool,
-    )
-    .await?;
+    let (mut outcome, from_readonly_fast_path) = if let Some(fast_res) =
+        try_run_readonly_micro_command(kind, cwd, path_policy, sandbox_config, command)
+    {
+        (fast_res?, true)
+    } else {
+        let out = run_shell_with_config_and_pool(
+            kind,
+            cwd,
+            command,
+            timeout_ms,
+            cancel,
+            on_update,
+            Some(&sandbox_cfg),
+            proxy_pool,
+        )
+        .await?;
+        (out, false)
+    };
 
-    crate::core::index::invalidate_workspace_index_for_path(cwd);
+    if compact && !outcome.text.is_empty() && outcome.text != "(no output)" {
+        let folded = fold_compact_shell_output(&outcome.text);
+        outcome.sent_bytes = folded.len();
+        outcome.text = folded;
+    }
+
+    if !from_readonly_fast_path {
+        crate::core::index::invalidate_workspace_index_for_path(cwd);
+    }
 
     finalize_shell_tool_result(outcome, sandbox_cfg.policy)
+}
+
+fn is_important_build_line(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    lower.contains("error")
+        || line.contains("FAILED")
+        || lower.contains("warning:")
+        || lower.contains("panicked at")
+        || lower.contains("test result:")
+}
+
+fn is_build_chatter_line(trimmed: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "Compiling ",
+        "Downloading ",
+        "Downloaded ",
+        "Updating ",
+        "Checking ",
+        "Fresh ",
+        "Locking ",
+        "Adding ",
+    ];
+    PREFIXES.iter().any(|p| trimmed.starts_with(p))
+}
+
+pub(crate) fn fold_compact_shell_output(text: &str) -> String {
+    let mut out: Vec<String> = Vec::new();
+    let mut chatter_run = 0usize;
+    let mut prev_line: Option<String> = None;
+    let mut dup_run = 0usize;
+
+    let flush_chatter = |out: &mut Vec<String>, count: &mut usize| {
+        if *count > 1 {
+            out.push(format!("[... {} build progress lines omitted ...]", *count));
+        } else if *count == 1 {
+            // Keep single chatter line if isolated.
+        }
+        *count = 0;
+    };
+    let flush_dups = |out: &mut Vec<String>, dup_count: &mut usize| {
+        if *dup_count >= 2 {
+            out.push(format!("[... repeated {} more times ...]", *dup_count));
+        } else if *dup_count == 1 {
+            if let Some(last) = out.last().cloned() {
+                out.push(last);
+            }
+        }
+        *dup_count = 0;
+    };
+
+    let mut single_chatter_buf: Option<String> = None;
+    for raw_line in text.lines() {
+        let trimmed = raw_line.trim_start();
+        if !is_important_build_line(raw_line) && is_build_chatter_line(trimmed) {
+            flush_dups(&mut out, &mut dup_run);
+            prev_line = None;
+            if chatter_run == 0 {
+                single_chatter_buf = Some(raw_line.to_string());
+            } else {
+                single_chatter_buf = None;
+            }
+            chatter_run += 1;
+            continue;
+        }
+        if chatter_run == 1 {
+            if let Some(single) = single_chatter_buf.take() {
+                out.push(single);
+            }
+            chatter_run = 0;
+        } else if chatter_run > 1 {
+            single_chatter_buf = None;
+            flush_chatter(&mut out, &mut chatter_run);
+        }
+
+        if prev_line.as_deref() == Some(raw_line) && !is_important_build_line(raw_line) {
+            dup_run += 1;
+            continue;
+        }
+        flush_dups(&mut out, &mut dup_run);
+        out.push(raw_line.to_string());
+        prev_line = Some(raw_line.to_string());
+    }
+    if chatter_run == 1 {
+        if let Some(single) = single_chatter_buf.take() {
+            out.push(single);
+        }
+    } else if chatter_run > 1 {
+        flush_chatter(&mut out, &mut chatter_run);
+    }
+    flush_dups(&mut out, &mut dup_run);
+    out.join("\n")
+}
+
+fn tokenize_simple_micro_command(command: &str) -> Option<Vec<String>> {
+    const METACHARS: &[char] = &[
+        '|', '&', ';', '<', '>', '`', '$', '(', ')', '\n', '\r', '*', '?', '[', ']', '~', '=',
+        '\\',
+    ];
+    if command.chars().any(|c| METACHARS.contains(&c)) {
+        return None;
+    }
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut in_token = false;
+    let mut quote: Option<char> = None;
+    for ch in command.chars() {
+        match quote {
+            Some(q) if ch == q => {
+                quote = None;
+                in_token = true;
+            }
+            Some(_) => {
+                cur.push(ch);
+            }
+            None if ch == '\'' || ch == '"' => {
+                quote = Some(ch);
+                in_token = true;
+            }
+            None if ch.is_whitespace() => {
+                if in_token {
+                    tokens.push(std::mem::take(&mut cur));
+                    in_token = false;
+                }
+            }
+            None => {
+                cur.push(ch);
+                in_token = true;
+            }
+        }
+    }
+    if quote.is_some() {
+        return None;
+    }
+    if in_token {
+        tokens.push(cur);
+    }
+    if tokens.is_empty() {
+        None
+    } else {
+        Some(tokens)
+    }
+}
+
+fn is_sensitive_micro_path(path: &Path) -> bool {
+    path.components().any(|c| {
+        let s = c.as_os_str().to_string_lossy();
+        s.eq_ignore_ascii_case(".env")
+            || s.to_ascii_lowercase().starts_with(".env.")
+            || s.eq_ignore_ascii_case(".ssh")
+            || s.eq_ignore_ascii_case(".mehh")
+            || s.eq_ignore_ascii_case(".aws")
+            || s.eq_ignore_ascii_case(".gnupg")
+            || s.eq_ignore_ascii_case("auth.json")
+            || s.eq_ignore_ascii_case("settings.json")
+    })
+}
+
+fn read_micro_text_file(
+    cwd: &Path,
+    path_policy: &crate::core::context::PathPolicy,
+    sandbox_config: &crate::SharedSandboxConfig,
+    raw_arg: &str,
+) -> Option<Result<String, String>> {
+    const MAX_MICRO_FILE_BYTES: u64 = 4 * 1024 * 1024;
+    if raw_arg.starts_with('-') {
+        return None;
+    }
+    let resolved = match crate::core::context::resolve_read_path(
+        cwd,
+        path_policy,
+        Some(sandbox_config),
+        raw_arg,
+    ) {
+        Ok(p) => p,
+        Err(err) => return Some(Err(err)),
+    };
+    if is_sensitive_micro_path(Path::new(raw_arg)) || is_sensitive_micro_path(&resolved) {
+        return Some(Err(format!(
+            "Access denied: '{raw_arg}' is a protected path"
+        )));
+    }
+    let meta = match std::fs::metadata(&resolved) {
+        Ok(m) => m,
+        Err(e) => return Some(Err(format!("Failed to stat '{raw_arg}': {e}"))),
+    };
+    if !meta.is_file() || meta.len() > MAX_MICRO_FILE_BYTES {
+        return None;
+    }
+    match std::fs::read(&resolved) {
+        Ok(bytes) => {
+            if bytes.contains(&0) {
+                return None;
+            }
+            match String::from_utf8(bytes) {
+                Ok(text) => Some(Ok(text)),
+                Err(_) => None,
+            }
+        }
+        Err(e) => Some(Err(format!("Failed to read '{raw_arg}': {e}"))),
+    }
+}
+
+fn success_exit_status() -> std::process::ExitStatus {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        std::process::ExitStatus::from_raw(0)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::ExitStatusExt;
+        std::process::ExitStatus::from_raw(0)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        unreachable!("unsupported platform")
+    }
+}
+
+fn make_micro_outcome(
+    raw_text: String,
+    sandbox_cfg: &mehh_sandbox::SandboxConfig,
+) -> ShellOutcome {
+    let raw_bytes = raw_text.len();
+    let (text, secrets_redacted) = if sandbox_cfg.redact_secrets {
+        let (redacted, summary) = mehh_sandbox::redact_secrets(&raw_text);
+        (redacted, summary.count)
+    } else {
+        (raw_text, 0)
+    };
+    let sent_bytes = text.len();
+    ShellOutcome {
+        text,
+        raw_bytes,
+        sent_bytes,
+        exit_status: Some(success_exit_status()),
+        aborted_reason: None,
+        sandbox: Some(ShellSandboxOutcome {
+            policy: sandbox_cfg.policy,
+            network: sandbox_cfg.network,
+            status: None,
+            blocked_network: Vec::new(),
+            secrets_redacted,
+        }),
+    }
+}
+
+pub(crate) fn try_run_readonly_micro_command(
+    kind: ShellKind,
+    cwd: &Path,
+    path_policy: &crate::core::context::PathPolicy,
+    sandbox_config: &crate::SharedSandboxConfig,
+    command: &str,
+) -> Option<Result<ShellOutcome, String>> {
+    if !matches!(kind, ShellKind::PosixSh | ShellKind::WindowsPowerShellCompat) {
+        return None;
+    }
+    let sandbox_cfg = mehh_ai::read_recover(sandbox_config).clone();
+    let tokens = tokenize_simple_micro_command(command)?;
+    let sandbox_cfg = mehh_ai::read_recover(sandbox_config).clone();
+    if sandbox_cfg.strict {
+        return None;
+    }
+    let cmd = tokens[0].as_str();
+    let args = &tokens[1..];
+
+    let output = match cmd {
+        "pwd" => {
+            if !args.is_empty() {
+                return None;
+            }
+            cwd.to_string_lossy().replace('\\', "/")
+        }
+        "true" => {
+            if !args.is_empty() {
+                return None;
+            }
+            "(no output)".to_string()
+        }
+        "false" => {
+            if !args.is_empty() {
+                return None;
+            }
+            return Some(Err("Command exited with status 1".to_string()));
+        }
+        "basename" => {
+            if args.len() != 1 || args[0].starts_with('-') {
+                return None;
+            }
+            Path::new(&args[0])
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| args[0].clone())
+        }
+        "dirname" => {
+            if args.len() != 1 || args[0].starts_with('-') {
+                return None;
+            }
+            Path::new(&args[0])
+                .parent()
+                .map(|p| {
+                    let s = p.to_string_lossy().replace('\\', "/");
+                    if s.is_empty() {
+                        ".".to_string()
+                    } else {
+                        s
+                    }
+                })
+                .unwrap_or_else(|| ".".to_string())
+        }
+        "echo" => {
+            let (no_nl, rest) = if args.first().is_some_and(|a| a == "-n") {
+                (true, &args[1..])
+            } else {
+                (false, args)
+            };
+            if rest.iter().any(|a| a.starts_with('-')) {
+                return None;
+            }
+            let joined = rest.join(" ");
+            if no_nl {
+                joined
+            } else {
+                format!("{joined}\n")
+            }
+        }
+        "wc" => {
+            let mut lines_flag = false;
+            let mut words_flag = false;
+            let mut bytes_flag = false;
+            let mut files = Vec::new();
+            for a in args {
+                match a.as_str() {
+                    "-l" => lines_flag = true,
+                    "-w" => words_flag = true,
+                    "-c" => bytes_flag = true,
+                    s if s.starts_with('-') => return None,
+                    _ => files.push(a.as_str()),
+                }
+            }
+            if files.is_empty() {
+                return None;
+            }
+            if !lines_flag && !words_flag && !bytes_flag {
+                lines_flag = true;
+                words_flag = true;
+                bytes_flag = true;
+            }
+            let mut out_lines = Vec::with_capacity(files.len());
+            for f in files {
+                let text = match read_micro_text_file(cwd, path_policy, sandbox_config, f)? {
+                    Ok(t) => t,
+                    Err(e) => return Some(Err(e)),
+                };
+                let lc = text.bytes().filter(|&b| b == b'\n').count();
+                let wc_cnt = text.split_whitespace().count();
+                let bc = text.len();
+                let mut parts = Vec::new();
+                if lines_flag {
+                    parts.push(lc.to_string());
+                }
+                if words_flag {
+                    parts.push(wc_cnt.to_string());
+                }
+                if bytes_flag {
+                    parts.push(bc.to_string());
+                }
+                out_lines.push(format!("{} {f}", parts.join(" ")));
+            }
+            out_lines.join("\n")
+        }
+        "head" | "tail" => {
+            let is_head = cmd == "head";
+            let mut count: usize = 10;
+            let mut files = Vec::new();
+            let mut i = 0;
+            while i < args.len() {
+                let a = args[i].as_str();
+                if a == "-n" {
+                    let n_str = args.get(i + 1)?;
+                    count = n_str.parse::<usize>().ok()?;
+                    i += 2;
+                } else if let Some(rest) = a.strip_prefix("-n") {
+                    count = rest.parse::<usize>().ok()?;
+                    i += 1;
+                } else if let Some(rest) = a.strip_prefix('-') {
+                    count = rest.parse::<usize>().ok()?;
+                    i += 1;
+                } else {
+                    files.push(a);
+                    i += 1;
+                }
+            }
+            if files.len() != 1 {
+                return None;
+            }
+            let text = match read_micro_text_file(cwd, path_policy, sandbox_config, files[0])? {
+                Ok(t) => t,
+                Err(e) => return Some(Err(e)),
+            };
+            let all_lines: Vec<&str> = text.lines().collect();
+            let slice = if is_head {
+                &all_lines[..count.min(all_lines.len())]
+            } else {
+                let start = all_lines.len().saturating_sub(count);
+                &all_lines[start..]
+            };
+            slice.join("\n")
+        }
+        "cat" => {
+            let mut number_lines = false;
+            let mut files = Vec::new();
+            for a in args {
+                match a.as_str() {
+                    "-n" => number_lines = true,
+                    s if s.starts_with('-') => return None,
+                    _ => files.push(a.as_str()),
+                }
+            }
+            if files.is_empty() {
+                return None;
+            }
+            let mut out = String::new();
+            let mut line_num = 1usize;
+            for f in files {
+                let text = match read_micro_text_file(cwd, path_policy, sandbox_config, f)? {
+                    Ok(t) => t,
+                    Err(e) => return Some(Err(e)),
+                };
+                if number_lines {
+                    for l in text.lines() {
+                        out.push_str(&format!("{line_num:>6}\t{l}\n"));
+                        line_num += 1;
+                    }
+                } else {
+                    out.push_str(&text);
+                }
+            }
+            out
+        }
+        _ => return None,
+    };
+
+    Some(Ok(make_micro_outcome(output, &sandbox_cfg)))
 }
 
 pub struct ShellOutcome {
@@ -2334,5 +2801,99 @@ mod tests {
                 .is_none(),
             "must fail closed when cwd does not exist"
         );
+    }
+
+    #[test]
+    fn shell_compact_mode_folds_cargo_compile_and_duplicate_chatter_while_preserving_errors_and_savings() {
+        let raw = "\
+   Compiling serde v1.0.0\n\
+   Compiling tokio v1.40.0\n\
+   Checking mehh-ai v0.1.0\n\
+   Checking mehh-tools v0.1.0\n\
+error[E0308]: mismatched types\n\
+  --> src/lib.rs:10:5\n\
+dup line\n\
+dup line\n\
+dup line\n\
+dup line\n\
+warning: unused variable\n\
+test result: FAILED. 1 passed; 1 failed\n";
+        let folded = fold_compact_shell_output(raw);
+        assert!(folded.len() < raw.len(), "folded output must be smaller");
+        assert!(folded.contains("error[E0308]: mismatched types"));
+        assert!(folded.contains("warning: unused variable"));
+        assert!(folded.contains("test result: FAILED"));
+        assert!(folded.contains("omitted") || folded.contains("repeated"));
+
+        let params = shell_tool_parameters("cmd");
+        assert!(params["properties"].get("compact").is_some(), "compact parameter must exist");
+    }
+
+    #[test]
+    fn readonly_micro_command_fast_path_handles_safe_commands_and_falls_back_on_metachars_or_protected_paths() {
+        let dir = crate::TempTestDir::new("micro_fast_path");
+        let ws = dir.path();
+        std::fs::write(ws.join("hello.txt"), "line1\nline2\nline3\nline4\n").unwrap();
+        std::fs::write(ws.join(".env"), "API_KEY=secret123\n").unwrap();
+        let sb = std::sync::Arc::new(std::sync::RwLock::new(
+            mehh_sandbox::SandboxConfig::default(),
+        ));
+        let policy = crate::core::context::PathPolicy::WorkspaceOnly(vec![ws.to_path_buf()]);
+
+        // Safe Bash commands succeed in-process.
+        let pwd_out = try_run_readonly_micro_command(ShellKind::PosixSh, ws, &policy, &sb, "pwd")
+            .expect("pwd handled")
+            .expect("pwd ok");
+        assert!(!pwd_out.text.trim().is_empty());
+        assert!(pwd_out.sandbox.is_some());
+
+        let wc_out =
+            try_run_readonly_micro_command(ShellKind::PosixSh, ws, &policy, &sb, "wc -l hello.txt")
+                .expect("wc -l handled")
+                .expect("wc -l ok");
+        assert!(wc_out.text.contains("4"), "expected 4 lines: {}", wc_out.text);
+
+        let head_out = try_run_readonly_micro_command(
+            ShellKind::PosixSh,
+            ws,
+            &policy,
+            &sb,
+            "head -n 2 hello.txt",
+        )
+        .expect("head handled")
+        .expect("head ok");
+        assert!(head_out.text.contains("line1") && head_out.text.contains("line2"));
+        assert!(!head_out.text.contains("line3"));
+
+        // Never intercept PowerShell.
+        assert!(try_run_readonly_micro_command(
+            ShellKind::WindowsPowerShell,
+            ws,
+            &policy,
+            &sb,
+            "pwd"
+        )
+        .is_none());
+
+        // Metacharacters / globs / vars fall back (None).
+        for cmd in [
+            "cat hello.txt | wc -l",
+            "cat hello.txt > out.txt",
+            "echo $HOME",
+            "cat *.txt",
+            "pwd && ls",
+        ] {
+            assert!(
+                try_run_readonly_micro_command(ShellKind::PosixSh, ws, &policy, &sb, cmd).is_none(),
+                "must fall back on `{cmd}`"
+            );
+        }
+
+        // Protected paths (.env) must not be read in-process (either Err or None fallback).
+        if let Some(res) =
+            try_run_readonly_micro_command(ShellKind::PosixSh, ws, &policy, &sb, "cat .env")
+        {
+            assert!(res.is_err(), ".env must fail closed if not falling back");
+        }
     }
 }

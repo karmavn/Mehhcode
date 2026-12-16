@@ -193,6 +193,7 @@ const INTENT_EXTRACT_MAX_CHARS: usize = 3_600;
 /// Async fetch formatter with optional intent-focused passage extraction (`> 8,000` chars
 /// for non-HTML outputs): always writes the full spill file to `spill_dir()` and returns
 /// ~3–4 KB relevant passages when `intent` hits, falling back cleanly to `format_fetch_content`.
+#[allow(dead_code)]
 pub(crate) async fn format_fetch_content_with_intent_async(
     content: String,
     extension: String,
@@ -216,12 +217,103 @@ pub(crate) async fn format_fetch_content_with_intent_and_url_async(
     allow_intent_extract: bool,
     source_url: Option<&str>,
 ) -> Result<FormattedOutput, String> {
+    format_fetch_content_with_options_async(
+        content,
+        extension,
+        intent,
+        None,
+        None,
+        allow_intent_extract,
+        source_url,
+    )
+    .await
+}
+
+pub(crate) async fn format_fetch_content_with_options_async(
+    content: String,
+    extension: String,
+    intent: Option<String>,
+    section: Option<String>,
+    lines: Option<String>,
+    allow_intent_extract: bool,
+    source_url: Option<&str>,
+) -> Result<FormattedOutput, String> {
     let intent_trimmed = intent
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
+    let section_trimmed = section
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let lines_trimmed = lines
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     let source_url_owned = source_url.map(str::to_string);
+
+    if let Some(ref line_spec) = lines_trimmed {
+        let (start, end, sliced) = extract_line_range(&content, line_spec)?;
+        let spilled_path = if content.len() > FETCH_INLINE_MAX_CHARS {
+            Some(write_spill_file_with_url(
+                &content,
+                &extension,
+                source_url_owned.as_deref(),
+            )?)
+        } else {
+            None
+        };
+        let spill_note = spilled_path
+            .as_ref()
+            .map(|p| format!(" | full saved to {}", p.to_string_lossy().replace('\\', "/")))
+            .unwrap_or_default();
+        return Ok(FormattedOutput {
+            text: format!("[Lines {start}-{end}{spill_note}]\n\n{sliced}"),
+            truncated: sliced.len() < content.len(),
+            spilled_path,
+        });
+    }
+
+    if let Some(ref sec_query) = section_trimmed {
+        if let Some((start, end, sliced)) = extract_section_slice(&content, sec_query) {
+            let spilled_path = if content.len() > FETCH_INLINE_MAX_CHARS {
+                Some(write_spill_file_with_url(
+                    &content,
+                    &extension,
+                    source_url_owned.as_deref(),
+                )?)
+            } else {
+                None
+            };
+            let spill_note = spilled_path
+                .as_ref()
+                .map(|p| format!(" | full saved to {}", p.to_string_lossy().replace('\\', "/")))
+                .unwrap_or_default();
+            return Ok(FormattedOutput {
+                text: format!(
+                    "[Section \"{sec_query}\" (L{start}-L{end}){spill_note}]\n\n{sliced}"
+                ),
+                truncated: sliced.len() < content.len(),
+                spilled_path,
+            });
+        }
+    }
+
+    if allow_intent_extract
+        && intent_trimmed.is_none()
+        && content.len() > INTENT_EXTRACT_MIN_CHARS
+        && content.chars().count() > INTENT_EXTRACT_MIN_CHARS
+    {
+        if let Some(map_text) = build_structural_map(&content) {
+            let mut formatted =
+                format_fetch_content_with_url_async(content, extension, source_url_owned).await?;
+            formatted.text = format!("{map_text}\n\n{}", formatted.text);
+            return Ok(formatted);
+        }
+    }
 
     if allow_intent_extract {
         if let Some(intent_str) = intent_trimmed {
@@ -292,7 +384,143 @@ pub(crate) async fn format_fetch_content_with_intent_and_url_async(
     format_fetch_content_with_url_async(content, extension, source_url_owned).await
 }
 
+fn parse_markdown_heading(line: &str) -> Option<(usize, &str)> {
+    let trimmed = line.trim_start();
+    let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
+    if !(1..=6).contains(&hashes) {
+        return None;
+    }
+    let rest = &trimmed[hashes..];
+    if !rest.starts_with(' ') && !rest.starts_with('\t') {
+        return None;
+    }
+    let title = rest.trim();
+    (!title.is_empty()).then_some((hashes, title))
+}
+
+pub(crate) fn build_structural_map(content: &str) -> Option<String> {
+    let mut in_fence = false;
+    let mut entries = Vec::new();
+    let mut total_lines = 0usize;
+    for (idx, line) in content.lines().enumerate() {
+        total_lines = idx + 1;
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        if let Some((level, title)) = parse_markdown_heading(line) {
+            let prefix = "#".repeat(level);
+            entries.push(format!("L{}: {prefix} {title}", idx + 1));
+            if entries.len() >= 40 {
+                break;
+            }
+        }
+    }
+    if entries.is_empty() {
+        return None;
+    }
+    let body = entries.join("\n");
+    let clipped = if body.len() > 2048 {
+        let cut = byte_index_at_char(&body, 2000);
+        format!("{}\n...", &body[..cut])
+    } else {
+        body
+    };
+    Some(format!(
+        "--- map (L1-L{total_lines}; drill down with `section` or `lines: \"A-B\"`) ---\n{clipped}"
+    ))
+}
+
+pub(crate) fn extract_section_slice(
+    content: &str,
+    section_query: &str,
+) -> Option<(usize, usize, String)> {
+    let query_lower = section_query.trim().to_ascii_lowercase();
+    if query_lower.is_empty() {
+        return None;
+    }
+    let lines: Vec<&str> = content.lines().collect();
+    let mut in_fence = false;
+    let mut match_start: Option<(usize, usize)> = None;
+    let mut match_end = lines.len();
+
+    for (idx, line) in lines.iter().enumerate() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        if let Some((level, title)) = parse_markdown_heading(line) {
+            if let Some((_, start_level)) = match_start {
+                if level <= start_level {
+                    match_end = idx;
+                    break;
+                }
+            } else if title.to_ascii_lowercase().contains(&query_lower) {
+                match_start = Some((idx, level));
+            }
+        }
+    }
+
+    let (start_idx, _) = match_start?;
+    let mut joined = lines[start_idx..match_end].join("\n");
+    if joined.chars().count() > FETCH_INLINE_MAX_CHARS {
+        let cut = byte_index_at_char(&joined, FETCH_INLINE_MAX_CHARS);
+        joined.truncate(cut);
+        joined.push_str("\n... [section truncated]");
+    }
+    Some((start_idx + 1, match_end, joined))
+}
+
+pub(crate) fn extract_line_range(
+    content: &str,
+    spec: &str,
+) -> Result<(usize, usize, String), String> {
+    let trimmed = spec.trim();
+    let (start, end) = if let Some((a, b)) = trimmed.split_once('-') {
+        let s = a
+            .trim()
+            .parse::<usize>()
+            .map_err(|_| format!("Invalid lines range '{spec}': expected 'start-end'"))?;
+        let e = b
+            .trim()
+            .parse::<usize>()
+            .map_err(|_| format!("Invalid lines range '{spec}': expected 'start-end'"))?;
+        (s, e)
+    } else {
+        let s = trimmed
+            .parse::<usize>()
+            .map_err(|_| format!("Invalid lines range '{spec}': expected 'start-end' or 'line'"))?;
+        (s, s)
+    };
+    if start == 0 || end < start {
+        return Err(format!(
+            "Invalid lines range '{spec}': expected 1-based inclusive range with start <= end"
+        ));
+    }
+    let all_lines: Vec<&str> = content.lines().collect();
+    if all_lines.is_empty() || start > all_lines.len() {
+        return Ok((start, end.min(all_lines.len()), String::new()));
+    }
+    let clamped_end = end.min(all_lines.len());
+    let mut joined = all_lines[start - 1..clamped_end].join("\n");
+    if joined.chars().count() > FETCH_INLINE_MAX_CHARS {
+        let cut = byte_index_at_char(&joined, FETCH_INLINE_MAX_CHARS);
+        joined.truncate(cut);
+        joined.push_str("\n... [line range truncated]");
+    }
+    Ok((start, clamped_end, joined))
+}
+
 /// Async version of [`format_fetch_content`] that offloads disk spill I/O to a blocking worker thread.
+#[allow(dead_code)]
 pub(crate) async fn format_fetch_content_async(
     content: String,
     extension: String,

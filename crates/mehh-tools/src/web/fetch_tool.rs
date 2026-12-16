@@ -21,7 +21,9 @@ use super::html_markdown::{
     strip_markdown_to_text,
 };
 use super::mcp_rpc::read_bounded_body;
-use super::output::format_fetch_content_with_intent_and_url_async;
+use super::output::{
+    format_fetch_content_with_intent_and_url_async, format_fetch_content_with_options_async,
+};
 use super::router::ProgressFn;
 use super::types::{ProviderError, WebProviderChoice};
 use super::{LazyWebRuntime, WebRuntime, WebRuntimeHandle};
@@ -31,7 +33,7 @@ pub const MAX_REDIRECTS: usize = 10;
 const DEFAULT_BROWSER_UA: &str =
     "Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko); compatible; MehhCode/0.1";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum FetchFormat {
     Markdown,
     Text,
@@ -101,12 +103,75 @@ enum Stage2Error {
     Failed(String),
 }
 
+const WEB_FETCH_CACHE_MAX_ENTRIES: usize = 32;
+const WEB_FETCH_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
+const WEB_FETCH_CACHE_MAX_ENTRY_BYTES: usize = 8 * 1024 * 1024;
+const WEB_FETCH_CACHE_TTL: Duration = Duration::from_secs(3600);
+
+#[derive(Clone)]
+struct CachedFetchEntry {
+    source: String,
+    content_type: String,
+    content: String,
+    checked_urls: Vec<Url>,
+    inserted_at: Instant,
+    bytes: usize,
+}
+
+#[derive(Default)]
+struct WebFetchCache {
+    entries: std::collections::HashMap<(String, FetchFormat), CachedFetchEntry>,
+    order: std::collections::VecDeque<(String, FetchFormat)>,
+    total_bytes: usize,
+}
+
+impl WebFetchCache {
+    fn get(&mut self, key: &(String, FetchFormat)) -> Option<CachedFetchEntry> {
+        let now = Instant::now();
+        if let Some(entry) = self.entries.get(key) {
+            if now.duration_since(entry.inserted_at) <= WEB_FETCH_CACHE_TTL {
+                return Some(entry.clone());
+            }
+        }
+        self.remove(key);
+        None
+    }
+
+    fn remove(&mut self, key: &(String, FetchFormat)) {
+        if let Some(old) = self.entries.remove(key) {
+            self.total_bytes = self.total_bytes.saturating_sub(old.bytes);
+        }
+        self.order.retain(|k| k != key);
+    }
+
+    fn insert(&mut self, key: (String, FetchFormat), entry: CachedFetchEntry) {
+        if entry.bytes > WEB_FETCH_CACHE_MAX_ENTRY_BYTES {
+            return;
+        }
+        self.remove(&key);
+        while self.entries.len() >= WEB_FETCH_CACHE_MAX_ENTRIES
+            || self.total_bytes + entry.bytes > WEB_FETCH_CACHE_MAX_BYTES
+        {
+            let Some(evict_key) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(old) = self.entries.remove(&evict_key) {
+                self.total_bytes = self.total_bytes.saturating_sub(old.bytes);
+            }
+        }
+        self.total_bytes = self.total_bytes.saturating_add(entry.bytes);
+        self.order.push_back(key.clone());
+        self.entries.insert(key, entry);
+    }
+}
+
 /// Built-in web fetch tool using local-first HTTP fetch and keyless extract fallback.
 #[derive(Clone)]
 pub struct WebFetchTool {
     runtime: WebRuntimeHandle,
     sandbox_config: Option<crate::SharedSandboxConfig>,
     sandbox_explicit_network_off: Option<Arc<std::sync::atomic::AtomicBool>>,
+    cache: Arc<std::sync::Mutex<WebFetchCache>>,
 }
 
 impl WebFetchTool {
@@ -115,6 +180,7 @@ impl WebFetchTool {
             runtime: WebRuntimeHandle::Eager(runtime),
             sandbox_config: None,
             sandbox_explicit_network_off: None,
+            cache: Arc::new(std::sync::Mutex::new(WebFetchCache::default())),
         }
     }
 
@@ -127,6 +193,7 @@ impl WebFetchTool {
             runtime: WebRuntimeHandle::Lazy(runtime),
             sandbox_config: None,
             sandbox_explicit_network_off: None,
+            cache: Arc::new(std::sync::Mutex::new(WebFetchCache::default())),
         }
     }
 
@@ -178,6 +245,14 @@ impl AgentTool for WebFetchTool {
                 "intent": {
                     "type": "string",
                     "description": "Optional question or focus keywords; for long markdown/text pages (> 8000 chars), extracts relevant passages inline while still saving the full page to disk."
+                },
+                "section": {
+                    "type": "string",
+                    "description": "Optional heading substring to drill into a specific section (reuses 1h in-memory cache when available)."
+                },
+                "lines": {
+                    "type": "string",
+                    "description": "Optional 1-based inclusive line range ('start-end' or 'line') to slice from the page (reuses 1h in-memory cache when available)."
                 }
             },
             "required": ["url"]
@@ -246,94 +321,128 @@ impl AgentTool for WebFetchTool {
                 .is_some_and(|f| f.load(std::sync::atomic::Ordering::Acquire)),
         };
         let url = normalize_and_validate_http_url(raw_url)?;
+        check_local_hop_policy(runtime, &sandbox_ctx, &url, false).await?;
         let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+        let cache_key = (url.as_str().to_string(), format);
+        let cached_opt = mehh_ai::lock_recover(&self.cache).get(&cache_key);
 
-        let (source, content_type, content) = match run_stage1_local(
-            runtime,
-            &sandbox_ctx,
-            &url,
-            format,
-            deadline,
-            &cancel,
-        )
-        .await
-        {
-            Stage1Outcome::Ready { content_type, body } => ("local".to_string(), content_type, body),
-            Stage1Outcome::TerminalError(msg) => return Err(msg),
-            Stage1Outcome::EmptySpaShell {
-                content_type,
-                rendered,
-                remote_extract_allowed,
-            } => {
-                if remote_extract_allowed && can_use_remote_fallback(runtime, &url, format) {
-                    match run_stage2_extract(
-                        runtime,
-                        &sandbox_ctx,
-                        &url,
-                        format,
-                        deadline,
-                        &cancel,
-                        on_update.as_ref(),
-                    )
-                    .await
-                    {
-                        Ok((provider_id, extracted)) => (
-                            provider_id,
-                            if format == FetchFormat::Text {
-                                "text/plain".to_string()
-                            } else {
-                                "text/markdown".to_string()
-                            },
-                            extracted,
-                        ),
-                        Err(Stage2Error::Cancelled) => return Err("Web fetch aborted".to_string()),
-                        Err(Stage2Error::PolicyBlocked(err)) => return Err(err),
-                        Err(Stage2Error::Failed(_)) => ("local".to_string(), content_type, rendered),
-                    }
-                } else {
-                    ("local".to_string(), content_type, rendered)
-                }
+        let (source, content_type, content) = if let Some(entry) = cached_opt {
+            for (idx, hop_url) in entry.checked_urls.iter().enumerate() {
+                check_local_hop_policy(runtime, &sandbox_ctx, hop_url, idx > 0).await?;
             }
-            Stage1Outcome::BlockedHttp {
-                status,
-                detail,
-                remote_extract_allowed,
-            } => {
-                if remote_extract_allowed && can_use_remote_fallback(runtime, &url, format) {
-                    match run_stage2_extract(
-                        runtime,
-                        &sandbox_ctx,
-                        &url,
-                        format,
-                        deadline,
-                        &cancel,
-                        on_update.as_ref(),
-                    )
-                    .await
-                    {
-                        Ok((provider_id, extracted)) => (
-                            provider_id,
-                            if format == FetchFormat::Text {
-                                "text/plain".to_string()
-                            } else {
-                                "text/markdown".to_string()
-                            },
-                            extracted,
-                        ),
-                        Err(Stage2Error::Cancelled) => return Err("Web fetch aborted".to_string()),
-                        Err(Stage2Error::PolicyBlocked(err)) => return Err(err),
-                        Err(Stage2Error::Failed(fallback_err)) => {
-                            return Err(format!(
-                                "Unable to fetch {url}: {detail}; remote fallback failed ({fallback_err})"
-                            ));
+            (entry.source, entry.content_type, entry.content)
+        } else {
+            let (stage1_outcome, mut checked_urls) = run_stage1_local_with_urls(
+                runtime,
+                &sandbox_ctx,
+                &url,
+                format,
+                deadline,
+                &cancel,
+            )
+            .await;
+            if checked_urls.is_empty() {
+                checked_urls.push(url.clone());
+            }
+            let (source, content_type, content) = match stage1_outcome {
+                Stage1Outcome::Ready { content_type, body } => {
+                    ("local".to_string(), content_type, body)
+                }
+                Stage1Outcome::TerminalError(msg) => return Err(msg),
+                Stage1Outcome::EmptySpaShell {
+                    content_type,
+                    rendered,
+                    remote_extract_allowed,
+                } => {
+                    if remote_extract_allowed && can_use_remote_fallback(runtime, &url, format) {
+                        match run_stage2_extract(
+                            runtime,
+                            &sandbox_ctx,
+                            &url,
+                            format,
+                            deadline,
+                            &cancel,
+                            on_update.as_ref(),
+                        )
+                        .await
+                        {
+                            Ok((provider_id, extracted)) => (
+                                provider_id,
+                                if format == FetchFormat::Text {
+                                    "text/plain".to_string()
+                                } else {
+                                    "text/markdown".to_string()
+                                },
+                                extracted,
+                            ),
+                            Err(Stage2Error::Cancelled) => {
+                                return Err("Web fetch aborted".to_string())
+                            }
+                            Err(Stage2Error::PolicyBlocked(err)) => return Err(err),
+                            Err(Stage2Error::Failed(_)) => {
+                                ("local".to_string(), content_type, rendered)
+                            }
                         }
+                    } else {
+                        ("local".to_string(), content_type, rendered)
                     }
-                } else {
-                    return Err(format!(
-                        "Unable to fetch {url}: local request returned HTTP {status} ({detail})"
-                    ));
                 }
-            }
+                Stage1Outcome::BlockedHttp {
+                    status,
+                    detail,
+                    remote_extract_allowed,
+                } => {
+                    if remote_extract_allowed && can_use_remote_fallback(runtime, &url, format) {
+                        match run_stage2_extract(
+                            runtime,
+                            &sandbox_ctx,
+                            &url,
+                            format,
+                            deadline,
+                            &cancel,
+                            on_update.as_ref(),
+                        )
+                        .await
+                        {
+                            Ok((provider_id, extracted)) => (
+                                provider_id,
+                                if format == FetchFormat::Text {
+                                    "text/plain".to_string()
+                                } else {
+                                    "text/markdown".to_string()
+                                },
+                                extracted,
+                            ),
+                            Err(Stage2Error::Cancelled) => {
+                                return Err("Web fetch aborted".to_string())
+                            }
+                            Err(Stage2Error::PolicyBlocked(err)) => return Err(err),
+                            Err(Stage2Error::Failed(fallback_err)) => {
+                                return Err(format!(
+                                    "Unable to fetch {url}: {detail}; remote fallback failed ({fallback_err})"
+                                ));
+                            }
+                        }
+                    } else {
+                        return Err(format!(
+                            "Unable to fetch {url}: local request returned HTTP {status} ({detail})"
+                        ));
+                    }
+                }
+            };
+            let bytes = source.len() + content_type.len() + content.len();
+            mehh_ai::lock_recover(&self.cache).insert(
+                cache_key,
+                CachedFetchEntry {
+                    source: source.clone(),
+                    content_type: content_type.clone(),
+                    content: content.clone(),
+                    checked_urls,
+                    inserted_at: Instant::now(),
+                    bytes,
+                },
+            );
+            (source, content_type, content)
         };
 
         let intent = params
@@ -342,17 +451,30 @@ impl AgentTool for WebFetchTool {
             .or_else(|| params.get("query").filter(|v| !v.is_null()))
             .and_then(|v| v.as_str())
             .map(str::to_string);
+        let section = params
+            .get("section")
+            .filter(|v| !v.is_null())
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        let lines = params
+            .get("lines")
+            .filter(|v| !v.is_null())
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
 
         let ext = format.spill_extension(&content_type).to_string();
         let raw_bytes = content.len();
-        let formatted = format_fetch_content_with_intent_and_url_async(
+        let formatted = format_fetch_content_with_options_async(
             content,
             ext,
             intent,
+            section,
+            lines,
             format != FetchFormat::Html,
             Some(url.as_str()),
         )
         .await?;
+        let _ = format_fetch_content_with_intent_and_url_async;
         let sent_bytes = formatted.text.len();
         Ok(AgentToolResult {
             content: vec![mehh_ai::ToolResultContentBlock::Text(mehh_ai::TextContent {
@@ -435,7 +557,7 @@ async fn execute_with_manual_redirects(
     cancel: &CancellationToken,
     initial_is_redirect: bool,
     skip_initial_policy_check: bool,
-) -> Result<(Url, reqwest::Response, bool), RedirectError> {
+) -> Result<(Url, reqwest::Response, bool, Vec<Url>), RedirectError> {
     if !skip_initial_policy_check {
         if let Err(err) =
             check_local_hop_policy(runtime, sandbox_ctx, start_url, initial_is_redirect).await
@@ -512,24 +634,54 @@ async fn execute_with_manual_redirects(
         }
     })?;
 
+    let mut checked_urls = vec![start_url.clone()];
     for hop_url in &res.redirect_urls {
         if let Ok(parsed) = Url::parse(hop_url) {
             remote_extract_allowed &= is_hop_remote_extract_eligible(runtime, &parsed);
+            if !checked_urls.contains(&parsed) {
+                checked_urls.push(parsed);
+            }
         }
     }
+    if !checked_urls.contains(&res.final_url) {
+        checked_urls.push(res.final_url.clone());
+    }
 
-    Ok((res.final_url, res.response, remote_extract_allowed))
+    Ok((res.final_url, res.response, remote_extract_allowed, checked_urls))
 }
 
-async fn run_stage1_local(
+async fn run_stage1_local_with_urls(
     runtime: &WebRuntime,
     sandbox_ctx: &SandboxCheckCtx<'_>,
     url: &Url,
     format: FetchFormat,
     deadline: Instant,
     cancel: &CancellationToken,
+) -> (Stage1Outcome, Vec<Url>) {
+    let mut checked_urls = vec![url.clone()];
+    let outcome = run_stage1_local_inner(
+        runtime,
+        sandbox_ctx,
+        url,
+        format,
+        deadline,
+        cancel,
+        &mut checked_urls,
+    )
+    .await;
+    (outcome, checked_urls)
+}
+
+async fn run_stage1_local_inner(
+    runtime: &WebRuntime,
+    sandbox_ctx: &SandboxCheckCtx<'_>,
+    url: &Url,
+    format: FetchFormat,
+    deadline: Instant,
+    cancel: &CancellationToken,
+    checked_urls: &mut Vec<Url>,
 ) -> Stage1Outcome {
-    let (mut final_url, mut response, mut remote_extract_allowed) =
+    let (mut final_url, mut response, mut remote_extract_allowed, initial_urls) =
         match execute_with_manual_redirects(
             runtime,
             sandbox_ctx,
@@ -539,7 +691,7 @@ async fn run_stage1_local(
             deadline,
             cancel,
             false,
-            false,
+            true,
         )
         .await
         {
@@ -547,6 +699,11 @@ async fn run_stage1_local(
             Err(RedirectError::Terminal(outcome)) => return outcome,
             Err(RedirectError::Transient(msg)) => return Stage1Outcome::TerminalError(msg),
         };
+    for u in initial_urls {
+        if !checked_urls.contains(&u) {
+            checked_urls.push(u);
+        }
+    }
 
     let mut status = response.status().as_u16();
     let is_cf_challenge = status == 403
@@ -571,10 +728,15 @@ async fn run_stage1_local(
         )
         .await
         {
-            Ok((retry_url, retry_resp, retry_remote_allowed)) => {
+            Ok((retry_url, retry_resp, retry_remote_allowed, retry_urls)) => {
                 final_url = retry_url;
                 response = retry_resp;
                 remote_extract_allowed &= retry_remote_allowed;
+                for u in retry_urls {
+                    if !checked_urls.contains(&u) {
+                        checked_urls.push(u);
+                    }
+                }
                 status = response.status().as_u16();
             }
             Err(RedirectError::Terminal(outcome)) => return outcome,
@@ -1534,5 +1696,101 @@ mod tests {
             count, 1,
             "select_coding_tools_with_options web_fetch must check initial URL sandbox policy once, got {count}"
         );
+    }
+
+    #[tokio::test]
+    async fn web_fetch_caches_page_with_structural_map_and_revalidates_sandbox_policy_on_cache_hit() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+
+        let mut big_md = String::from("# Intro\n");
+        big_md.push_str(&"Paragraph intro text. ".repeat(250));
+        big_md.push_str("\n\n## Details\nTarget section body line 1.\nTarget section body line 2.\n");
+        big_md.push_str(&"Trailing filler text. ".repeat(250));
+        let html_body = format!("<html><body><pre>{big_md}</pre></body></html>");
+
+        let srv = tokio::spawn(async move {
+            for _ in 0..2 {
+                if let Ok((mut sock, _)) = listener.accept().await {
+                    let mut buf = [0u8; 1024];
+                    let _ = sock.read(&mut buf).await;
+                    hits_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/markdown; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        big_md.len(),
+                        big_md
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                }
+            }
+            let _ = html_body;
+        });
+
+        let dir = crate::TempTestDir::new("wf_cache_test");
+        let sb = Arc::new(std::sync::RwLock::new(mehh_sandbox::SandboxConfig {
+            policy: mehh_sandbox::SandboxPolicy::WorkspaceWrite,
+            network: mehh_sandbox::NetworkMode::Full,
+            ..Default::default()
+        }));
+        let explicit_net_off = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let opts = crate::ToolRuntimeOptions {
+            web: WebConfig {
+                enabled: true,
+                allow_private_urls: true,
+                ..Default::default()
+            },
+            sandbox_config: Arc::clone(&sb),
+            sandbox_explicit_network_off: Arc::clone(&explicit_net_off),
+            ..crate::ToolRuntimeOptions::default()
+        };
+        let tool = crate::select_coding_tools_with_options(
+            dir.path().to_path_buf(),
+            Some(&["web_fetch".to_string()]),
+            &[],
+            opts,
+        )
+        .unwrap()
+        .into_iter()
+        .find(|t| t.name() == "web_fetch")
+        .expect("web_fetch");
+        let url = format!("http://{addr}/docs");
+
+        // 1. First fetch without intent/section/lines returns structural map.
+        let mut p1 = Map::new();
+        p1.insert("url".into(), json!(url));
+        let r1 = tool.execute("wf1", p1, CancellationToken::new(), None).await.unwrap();
+        let t1 = match &r1.content[0] {
+            mehh_ai::ToolResultContentBlock::Text(t) => &t.text,
+            _ => panic!("expected text"),
+        };
+        assert!(t1.contains("--- map (L"), "expected structural map: {t1}");
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // 2. Second fetch with section="Details" serves from 1h cache (still 1 HTTP hit!).
+        let mut p2 = Map::new();
+        p2.insert("url".into(), json!(url));
+        p2.insert("section".into(), json!("Details"));
+        let r2 = tool.execute("wf2", p2, CancellationToken::new(), None).await.unwrap();
+        let t2 = match &r2.content[0] {
+            mehh_ai::ToolResultContentBlock::Text(t) => &t.text,
+            _ => panic!("expected text"),
+        };
+        assert!(t2.contains("Target section body line 1"), "expected section slice: {t2}");
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1, "must serve from cache");
+
+        // 3. Switching sandbox to NetworkMode::Off blocks the cached hit!
+        explicit_net_off.store(true, std::sync::atomic::Ordering::Release);
+        sb.write().unwrap().network = mehh_sandbox::NetworkMode::Off;
+        let mut p3 = Map::new();
+        p3.insert("url".into(), json!(url));
+        p3.insert("lines".into(), json!("1-5"));
+        let r3 = tool.execute("wf3", p3, CancellationToken::new(), None).await;
+        assert!(r3.is_err(), "NetworkMode::Off must block cached hit");
+
+        srv.abort();
     }
 }
