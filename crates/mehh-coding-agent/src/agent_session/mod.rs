@@ -9,6 +9,282 @@ mod tests;
 #[cfg(test)]
 pub(crate) use prompt::last_working_checklist_in_messages;
 pub(crate) use compaction::provider_allows_missing_api_key;
+pub(super) use recent_files::RecentFilesTracker;
+
+mod recent_files {
+    use std::collections::VecDeque;
+    use std::io::Read;
+    use std::path::{Path, PathBuf};
+
+    use mehh_tools::core::context::{normalize_path_for_comparison, PathPolicy};
+
+    const MAX_RECENT_FILES: usize = 5;
+    const MAX_RECENT_FILES_MANIFEST_BYTES: usize = 4096;
+    const MAX_INSPECT_READ_BYTES: usize = 4096;
+
+    #[derive(Debug, Clone)]
+    pub(crate) struct RecentFileEntry {
+        pub(crate) path: PathBuf,
+        pub(crate) rel_display: String,
+        pub(crate) last_action: String,
+        pub(crate) range_hint: Option<String>,
+    }
+
+    #[derive(Debug, Default)]
+    pub(crate) struct RecentFilesTracker {
+        entries: VecDeque<RecentFileEntry>,
+        pending_compaction_id: Option<String>,
+        last_hydrated_compaction_id: Option<String>,
+    }
+
+    impl RecentFilesTracker {
+        pub(crate) fn clear(&mut self) {
+            self.entries.clear();
+            self.pending_compaction_id = None;
+            self.last_hydrated_compaction_id = None;
+        }
+
+        pub(crate) fn mark_compaction_pending(&mut self, compaction_id: String) {
+            if self.last_hydrated_compaction_id.as_deref() != Some(compaction_id.as_str()) {
+                self.pending_compaction_id = Some(compaction_id);
+            }
+        }
+
+        pub(crate) fn pending_compaction_id(&self) -> Option<&str> {
+            self.pending_compaction_id.as_deref().filter(|cid| {
+                self.last_hydrated_compaction_id.as_deref() != Some(*cid)
+            })
+        }
+
+        pub(crate) fn mark_hydrated(&mut self, compaction_id: &str) {
+            if self.pending_compaction_id.as_deref() == Some(compaction_id) {
+                self.pending_compaction_id = None;
+            }
+            self.last_hydrated_compaction_id = Some(compaction_id.to_string());
+        }
+
+        pub(crate) fn record_tool_call(
+            &mut self,
+            cwd: &Path,
+            path_policy: &PathPolicy,
+            tool_name: &str,
+            args: &serde_json::Map<String, serde_json::Value>,
+            details: Option<&serde_json::Value>,
+        ) {
+            match tool_name {
+                "read" => {
+                    if let Some(raw) = args.get("path").and_then(|v| v.as_str()) {
+                        let offset = args.get("offset").and_then(|v| v.as_u64());
+                        let limit = args.get("limit").and_then(|v| v.as_u64());
+                        let range_hint = match (offset, limit) {
+                            (Some(o), Some(l)) => Some(format!("L{o}-{}", o.saturating_add(l).saturating_sub(1))),
+                            (Some(o), None) => Some(format!("L{o}+")),
+                            (None, Some(l)) => Some(format!("L1-{l}")),
+                            (None, None) => None,
+                        };
+                        self.push_path(cwd, path_policy, raw, "read", range_hint);
+                    }
+                }
+                "edit" | "write" => {
+                    if let Some(raw) = args.get("path").and_then(|v| v.as_str()) {
+                        self.push_path(cwd, path_policy, raw, tool_name, None);
+                    }
+                }
+                "apply_patch" => {
+                    if let Some(files) = details
+                        .and_then(|d| d.get("files"))
+                        .and_then(|v| v.as_array())
+                    {
+                        for item in files {
+                            let op = item.get("op").and_then(|v| v.as_str()).unwrap_or("");
+                            if op == "delete" {
+                                continue;
+                            }
+                            if let Some(raw) = item.get("path").and_then(|v| v.as_str()) {
+                                self.push_path(cwd, path_policy, raw, "apply_patch", None);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        fn push_path(
+            &mut self,
+            cwd: &Path,
+            path_policy: &PathPolicy,
+            raw_path: &str,
+            action: &str,
+            range_hint: Option<String>,
+        ) {
+            let trimmed = raw_path.trim();
+            if trimmed.is_empty() {
+                return;
+            }
+            let p = Path::new(trimmed);
+            let joined = if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                cwd.join(p)
+            };
+            let Ok(canon_cwd) = std::fs::canonicalize(cwd) else {
+                return;
+            };
+            let Ok(canon_target) = std::fs::canonicalize(&joined) else {
+                return;
+            };
+            let norm_cwd = normalize_path_for_comparison(&canon_cwd);
+            let norm_target = normalize_path_for_comparison(&canon_target);
+            if !norm_target.starts_with(&norm_cwd) || !canon_target.is_file() {
+                return;
+            }
+            if path_policy.validate(&canon_target).is_err() {
+                return;
+            }
+            let clean_str = crate::settings::strip_windows_verbatim_prefix(
+                &canon_target.to_string_lossy(),
+            )
+            .into_owned();
+            if crate::tool_inspection::is_protected_resolved_path(&clean_str) {
+                return;
+            }
+            let clean_cwd_str = crate::settings::strip_windows_verbatim_prefix(
+                &canon_cwd.to_string_lossy(),
+            )
+            .into_owned();
+            let rel = PathBuf::from(&clean_str)
+                .strip_prefix(PathBuf::from(&clean_cwd_str))
+                .map(|r| r.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_else(|_| clean_str.replace('\\', "/"));
+            if rel.is_empty() {
+                return;
+            }
+
+            self.entries.retain(|e| {
+                normalize_path_for_comparison(&e.path) != norm_target
+            });
+            self.entries.push_front(RecentFileEntry {
+                path: canon_target,
+                rel_display: rel,
+                last_action: action.to_string(),
+                range_hint,
+            });
+            while self.entries.len() > MAX_RECENT_FILES {
+                self.entries.pop_back();
+            }
+        }
+
+        pub(crate) fn snapshot_for_hydration(
+            &self,
+        ) -> Option<(String, Vec<RecentFileEntry>)> {
+            let cid = self.pending_compaction_id()?.to_string();
+            if self.entries.is_empty() {
+                return None;
+            }
+            Some((cid, self.entries.iter().cloned().collect()))
+        }
+    }
+
+    pub(crate) fn build_manifest_blocking(
+        cwd: &Path,
+        trusted: bool,
+        path_policy: &PathPolicy,
+        sandbox_cfg: &mehh_sandbox::SandboxConfig,
+        entries: &[RecentFileEntry],
+    ) -> Option<String> {
+        if !trusted || entries.is_empty() {
+            return None;
+        }
+        let canon_cwd = std::fs::canonicalize(cwd).ok()?;
+        let norm_cwd = normalize_path_for_comparison(&canon_cwd);
+
+        let mut lines = Vec::new();
+        for entry in entries {
+            let Ok(meta) = std::fs::symlink_metadata(&entry.path) else {
+                continue;
+            };
+            if crate::skills::is_link_metadata(&meta) || !meta.is_file() {
+                continue;
+            }
+            let Ok(canon_target) = std::fs::canonicalize(&entry.path) else {
+                continue;
+            };
+            let norm_target = normalize_path_for_comparison(&canon_target);
+            if !norm_target.starts_with(&norm_cwd) {
+                continue;
+            }
+            if path_policy.validate(&canon_target).is_err() {
+                continue;
+            }
+            let clean_str = crate::settings::strip_windows_verbatim_prefix(
+                &canon_target.to_string_lossy(),
+            )
+            .into_owned();
+            if crate::tool_inspection::is_protected_resolved_path(&clean_str) {
+                continue;
+            }
+            let _ = sandbox_cfg;
+
+            let Ok(mut file) = std::fs::File::open(&canon_target) else {
+                continue;
+            };
+            let mut buf = Vec::with_capacity(MAX_INSPECT_READ_BYTES);
+            if file
+                .by_ref()
+                .take(MAX_INSPECT_READ_BYTES as u64)
+                .read_to_end(&mut buf)
+                .is_err()
+            {
+                continue;
+            }
+            if buf.contains(&0) {
+                continue;
+            }
+            let Ok(text) = std::str::from_utf8(&buf) else {
+                continue;
+            };
+            let preview_lines = text.lines().count();
+            let first_sig = text
+                .lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty() && !l.starts_with("//") && !l.starts_with('#'))
+                .map(|l| mehh_ai::truncate_utf8_with_ellipsis(l.to_string(), 72))
+                .unwrap_or_default();
+
+            let mut item = format!("- {} ({}", entry.rel_display, entry.last_action);
+            if let Some(ref rh) = entry.range_hint {
+                item.push_str(", ");
+                item.push_str(rh);
+            }
+            item.push_str(&format!(", ~{preview_lines}+ lines, {} bytes)", meta.len()));
+            if !first_sig.is_empty() {
+                item.push_str(": ");
+                item.push_str(&first_sig);
+            }
+            lines.push(item);
+        }
+
+        if lines.is_empty() {
+            return None;
+        }
+
+        let header = "<recent_files>\nPost-compaction active working set (most recent first):\n";
+        let footer = "\n</recent_files>";
+        let mut out = String::from(header);
+        for line in lines {
+            if out.len() + line.len() + 1 + footer.len() > MAX_RECENT_FILES_MANIFEST_BYTES {
+                break;
+            }
+            if out.len() > header.len() {
+                out.push('\n');
+            }
+            out.push_str(&line);
+        }
+        out.push_str(footer);
+        Some(out)
+    }
+}
 
 use anyhow::Result;
 use std::collections::VecDeque;
@@ -302,6 +578,7 @@ pub struct AgentSession {
     pub context_prune_state: Arc<Mutex<crate::context_prune::ContextPruneState>>,
     pub(super) context_savings: Arc<Mutex<ContextSavingsStats>>,
     pub(super) moim_file_cache: Arc<Mutex<crate::todo::MoimFileCache>>,
+    pub(super) recent_files: Arc<Mutex<RecentFilesTracker>>,
     pub skills_dirty: Arc<AtomicBool>,
     pub lead_worker: Arc<Mutex<crate::lead_worker::LeadWorkerManager>>,
     auxiliary_target: Option<AuxiliaryTarget>,
@@ -681,6 +958,7 @@ impl AgentSession {
             Arc::new(Mutex::new(crate::context_prune::ContextPruneState::default()));
         let context_savings = Arc::new(Mutex::new(ContextSavingsStats::default()));
         let moim_file_cache = Arc::new(Mutex::new(crate::todo::MoimFileCache::new()));
+        let recent_files = Arc::new(Mutex::new(RecentFilesTracker::default()));
         let skills_dirty = Arc::new(AtomicBool::new(false));
         let initial_session_dir = session
             .file_path()
@@ -750,6 +1028,7 @@ impl AgentSession {
             context_prune_state,
             context_savings,
             moim_file_cache,
+            recent_files,
             skills_dirty,
             lead_worker,
             auxiliary_target,
@@ -1410,6 +1689,7 @@ impl AgentSession {
         mehh_ai::lock_recover(&self.lead_worker).reset_for_new_prompt();
         mehh_ai::lock_recover(&self.context_prune_state).clear_all();
         mehh_ai::lock_recover(&self.context_savings).reset();
+        mehh_ai::lock_recover(&self.recent_files).clear();
         self.skills_dirty.store(false, Ordering::Release);
         self.inspection_manager.clear_session_rules();
         mehh_ai::write_recover(&self.dynamic_tools).clear();

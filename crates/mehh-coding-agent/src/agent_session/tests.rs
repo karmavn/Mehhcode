@@ -7622,3 +7622,242 @@ fn mcp_deferral_scopes_per_server_and_clamps_untrusted_or_weakening_overrides() 
         "small alwaysLoadTools within cap stays eager"
     );
 }
+
+#[tokio::test]
+async fn post_compaction_rehydrates_top_5_recent_files_in_tail_context_only() {
+    let dir = crate::TempTestDir::new("recent_files_rehydrate");
+    for i in 1..=6 {
+        std::fs::write(
+            dir.path().join(format!("file_{i}.rs")),
+            format!("pub fn f{i}() -> usize {{ {i} }}\n"),
+        )
+        .unwrap();
+    }
+    let mut session = AgentSession::new_with_trust(
+        dir.path().to_path_buf(),
+        faux_model(),
+        Arc::new(FauxProvider::new()),
+        SessionManager::in_memory(dir.path()),
+        Settings::default(),
+        true,
+    );
+    let orig_sys = session.system_prompt.clone();
+
+    let (_user0, _hist0, cfg) = session.prepare_prompt("init");
+    let after_hook = cfg.after_tool_call.expect("after_tool_call hook");
+
+    // Touch 6 files; LRU cap 5 should drop file_1.rs and keep file_2..file_6.
+    for i in 1..=6 {
+        let path_str = format!("file_{i}.rs");
+        let args = serde_json::Map::from_iter([
+            ("path".to_string(), serde_json::Value::String(path_str)),
+            ("offset".to_string(), serde_json::json!(1)),
+            ("limit".to_string(), serde_json::json!(10)),
+        ]);
+        let after_ctx = mehh_agent::types::AfterToolCallContext {
+            assistant_message: mehh_ai::faux_assistant_message(""),
+            tool_call: mehh_ai::ToolCall {
+                id: format!("tc-{i}"),
+                name: "read".to_string(),
+                arguments: args.clone(),
+                arguments_error: None,
+                thought_signature: None,
+            },
+            args,
+            result: mehh_agent::AgentToolResult::text("ok"),
+            is_error: false,
+            duration_ms: Some(1),
+            context: mehh_agent::types::AgentContext {
+                messages: Arc::new(Vec::new()),
+                tools: None,
+            },
+        };
+        let _ = after_hook(after_ctx, CancellationToken::new()).await;
+    }
+
+    // Before compaction, prepare_request does NOT inject <recent_files>.
+    let prep_hook_before = cfg.prepare_request.expect("prepare_request hook");
+    let user_msg = Message::User(UserMessage {
+        content: UserContent::Text("continue".to_string()),
+        timestamp: 100,
+    });
+    let req_before = mehh_agent::types::PrepareRequestContext {
+        model: session.model.clone(),
+        context: mehh_agent::types::AgentContext {
+            messages: Arc::new(vec![user_msg.clone()]),
+            tools: None,
+        },
+        thinking_level: None,
+    };
+    assert!(
+        prep_hook_before(req_before, CancellationToken::new())
+            .await
+            .is_none(),
+        "before compaction, <recent_files> must not be injected"
+    );
+
+    // Trigger compaction.
+    session
+        .session
+        .append_entries([crate::session::SessionEntryKind::Message {
+            message: user_msg.clone(),
+        }])
+        .unwrap();
+    let first_kept = session.session.leaf_id().unwrap().to_string();
+    session
+        .apply_prepared_compaction_async("summary".to_string(), first_kept, 1000)
+        .await
+        .unwrap();
+
+    // Add a working checklist item too so we verify TrackedUserTail composition.
+    session
+        .todo_state
+        .write()
+        .await
+        .add("verify recent files".to_string());
+
+    let (tail_user, _hist_after, cfg_after) = session.prepare_prompt("next step");
+    let prep_hook_after = cfg_after.prepare_request.expect("prepare_request hook");
+    assert_eq!(
+        session.system_prompt, orig_sys,
+        "system_prompt must remain invariant for KV cache"
+    );
+
+    let req_after = mehh_agent::types::PrepareRequestContext {
+        model: session.model.clone(),
+        context: mehh_agent::types::AgentContext {
+            messages: Arc::new(vec![tail_user.clone()]),
+            tools: None,
+        },
+        thinking_level: None,
+    };
+    let upd1 = prep_hook_after(req_after, CancellationToken::new()).await;
+    let tail_msg = upd1
+        .and_then(|u| u.tail_replacement)
+        .unwrap_or(tail_user);
+    let tail_text = match &tail_msg {
+        Message::User(u) => match &u.content {
+            UserContent::Text(t) => t.clone(),
+            _ => panic!("expected text content"),
+        },
+        _ => panic!("expected user message"),
+    };
+    assert!(tail_text.contains("<recent_files>"), "missing <recent_files>: {tail_text}");
+    assert!(tail_text.contains("file_6.rs"));
+    assert!(tail_text.contains("file_2.rs"));
+    assert!(!tail_text.contains("file_1.rs"), "LRU cap 5 should evict file_1.rs");
+    assert!(tail_text.contains("<working_checklist>"), "must compose with working_checklist");
+
+    // Simulate retry on the same turn (tail_msg already has injected blocks): must not duplicate.
+    let req_retry = mehh_agent::types::PrepareRequestContext {
+        model: session.model.clone(),
+        context: mehh_agent::types::AgentContext {
+            messages: Arc::new(vec![tail_msg]),
+            tools: None,
+        },
+        thinking_level: None,
+    };
+    let upd_retry = prep_hook_after(req_retry, CancellationToken::new()).await;
+    assert!(
+        upd_retry.is_none(),
+        "retry with already-hydrated tail must not duplicate blocks"
+    );
+}
+
+#[tokio::test]
+async fn recent_files_rehydration_respects_path_policy_and_skips_deleted_or_binary_files() {
+    let dir = crate::TempTestDir::new("recent_files_policy");
+    let outside = crate::TempTestDir::new("recent_files_outside");
+    std::fs::write(dir.path().join("kept.rs"), "fn kept() {}\n").unwrap();
+    std::fs::write(dir.path().join("deleted.rs"), "fn gone() {}\n").unwrap();
+    std::fs::write(dir.path().join("bin.dat"), b"\x00\x01\x02binary").unwrap();
+    std::fs::write(dir.path().join(".env"), "SECRET=123\n").unwrap();
+    std::fs::write(outside.path().join("outside.rs"), "fn out() {}\n").unwrap();
+
+    let mut session = AgentSession::new_with_trust(
+        dir.path().to_path_buf(),
+        faux_model(),
+        Arc::new(FauxProvider::new()),
+        SessionManager::in_memory(dir.path()),
+        Settings::default(),
+        true,
+    );
+    let (_u, _h, cfg) = session.prepare_prompt("init");
+    let after_hook = cfg.after_tool_call.unwrap();
+
+    for name in [
+        dir.path().join("kept.rs").to_string_lossy().into_owned(),
+        dir.path().join("deleted.rs").to_string_lossy().into_owned(),
+        dir.path().join("bin.dat").to_string_lossy().into_owned(),
+        dir.path().join(".env").to_string_lossy().into_owned(),
+        outside.path().join("outside.rs").to_string_lossy().into_owned(),
+    ] {
+        let args = serde_json::Map::from_iter([(
+            "path".to_string(),
+            serde_json::Value::String(name.clone()),
+        )]);
+        let after_ctx = mehh_agent::types::AfterToolCallContext {
+            assistant_message: mehh_ai::faux_assistant_message(""),
+            tool_call: mehh_ai::ToolCall {
+                id: format!("tc-{name}"),
+                name: "read".to_string(),
+                arguments: args.clone(),
+                arguments_error: None,
+                thought_signature: None,
+            },
+            args,
+            result: mehh_agent::AgentToolResult::text("ok"),
+            is_error: false,
+            duration_ms: Some(1),
+            context: mehh_agent::types::AgentContext {
+                messages: Arc::new(Vec::new()),
+                tools: None,
+            },
+        };
+        let _ = after_hook(after_ctx, CancellationToken::new()).await;
+    }
+
+    // Delete deleted.rs before compaction hydration runs.
+    std::fs::remove_file(dir.path().join("deleted.rs")).unwrap();
+
+    session
+        .session
+        .append_entries([crate::session::SessionEntryKind::Message {
+            message: Message::User(UserMessage {
+                content: UserContent::Text("hi".to_string()),
+                timestamp: 100,
+            }),
+        }])
+        .unwrap();
+    let kept_id = session.session.leaf_id().unwrap().to_string();
+    session
+        .apply_prepared_compaction_async("sum".to_string(), kept_id, 500)
+        .await
+        .unwrap();
+
+    let (tail_user, _h2, cfg_after) = session.prepare_prompt("go");
+    let prep_hook = cfg_after.prepare_request.unwrap();
+    let req = mehh_agent::types::PrepareRequestContext {
+        model: session.model.clone(),
+        context: mehh_agent::types::AgentContext {
+            messages: Arc::new(vec![tail_user]),
+            tools: None,
+        },
+        thinking_level: None,
+    };
+    let upd = prep_hook(req, CancellationToken::new())
+        .await
+        .expect("kept.rs should still hydrate");
+    let text = match upd.tail_replacement.unwrap() {
+        Message::User(u) => match u.content {
+            UserContent::Text(t) => t,
+            _ => panic!("expected text"),
+        },
+        _ => panic!("expected user"),
+    };
+    assert!(text.contains("kept.rs"), "kept.rs must be present: {text}");
+    assert!(!text.contains("deleted.rs"));
+    assert!(!text.contains("bin.dat"));
+    assert!(!text.contains(".env"));
+    assert!(!text.contains("outside.rs"));
+}

@@ -586,6 +586,8 @@ impl AgentSession {
         let after_cwd = self.cwd.clone();
         let after_inspection = self.inspection_manager.clone();
         let after_proxy_pool = self.proxy_pool.clone();
+        let after_recent_files = Arc::clone(&self.recent_files);
+        let after_path_policy = self.path_policy();
         let after_turn_modified = Arc::new(std::sync::Mutex::new(
             crate::post_edit_check::TurnModifiedFiles::default(),
         ));
@@ -611,6 +613,8 @@ impl AgentSession {
             let after_cwd = after_cwd.clone();
             let after_inspection = after_inspection.clone();
             let after_proxy_pool = after_proxy_pool.clone();
+            let after_recent_files = after_recent_files.clone();
+            let after_path_policy = after_path_policy.clone();
             let after_turn_modified = after_turn_modified.clone();
             Box::pin(async move {
                 let mut unwrapped_ctx_opt = None;
@@ -626,6 +630,20 @@ impl AgentSession {
                     }
                 }
                 let mut owned_ctx = unwrapped_ctx_opt.unwrap_or(after_ctx);
+                if !owned_ctx.is_error
+                    && matches!(
+                        owned_ctx.tool_call.name.as_str(),
+                        "read" | "edit" | "write" | "apply_patch"
+                    )
+                {
+                    mehh_ai::lock_recover(&after_recent_files).record_tool_call(
+                        &after_cwd,
+                        &after_path_policy,
+                        &owned_ctx.tool_call.name,
+                        &owned_ctx.args,
+                        owned_ctx.result.details.as_ref(),
+                    );
+                }
                 let mut attached_verify_content = None;
                 if matches!(
                     owned_ctx.tool_call.name.as_str(),
@@ -680,6 +698,9 @@ impl AgentSession {
         let last_metered_tool_call_id: Arc<std::sync::Mutex<Option<String>>> =
             Arc::new(std::sync::Mutex::new(None));
         let prepare_prune_state = self.context_prune_state.clone();
+        let prepare_recent_files = Arc::clone(&self.recent_files);
+        let prepare_path_policy = self.path_policy();
+        let prepare_sandbox_cfg = Arc::clone(&self.sandbox_config);
 
         config.prepare_request = Some(Arc::new(move |req_ctx, _cancel| {
             let todo_state = todo_state.clone();
@@ -690,11 +711,15 @@ impl AgentSession {
             let tracked_user_tail = tracked_user_tail.clone();
             let last_metered_tool_call_id = last_metered_tool_call_id.clone();
             let prepare_prune_state = prepare_prune_state.clone();
+            let prepare_recent_files = prepare_recent_files.clone();
+            let prepare_path_policy = prepare_path_policy.clone();
+            let prepare_sandbox_cfg = prepare_sandbox_cfg.clone();
 
             Box::pin(async move {
+                let moim_cwd = session_cwd.clone();
                 let moim_raw = if session_trusted {
                     tokio::task::spawn_blocking(move || {
-                        mehh_ai::lock_recover(&moim_file_cache).read_cached(&session_cwd)
+                        mehh_ai::lock_recover(&moim_file_cache).read_cached(&moim_cwd)
                     })
                     .await
                     .ok()
@@ -708,6 +733,42 @@ impl AgentSession {
                 };
 
                 let mut ctx = req_ctx.context;
+                let has_new_assistant = ctx
+                    .messages
+                    .iter()
+                    .filter(|m| matches!(m, Message::Assistant(_)))
+                    .count()
+                    > initial_assistant_count;
+                let recent_snapshot = {
+                    let mut rf_guard = mehh_ai::lock_recover(&prepare_recent_files);
+                    if has_new_assistant {
+                        if let Some(cid) = rf_guard.pending_compaction_id().map(str::to_string) {
+                            rf_guard.mark_hydrated(&cid);
+                        }
+                        None
+                    } else {
+                        rf_guard.snapshot_for_hydration()
+                    }
+                };
+                let recent_manifest = if let Some((_cid, entries)) = recent_snapshot {
+                    let rf_cwd = session_cwd.clone();
+                    let rf_policy = prepare_path_policy.clone();
+                    let rf_sb = mehh_ai::read_recover(&prepare_sandbox_cfg).clone();
+                    tokio::task::spawn_blocking(move || {
+                        super::recent_files::build_manifest_blocking(
+                            &rf_cwd,
+                            session_trusted,
+                            &rf_policy,
+                            &rf_sb,
+                            &entries,
+                        )
+                    })
+                    .await
+                    .ok()
+                    .flatten()
+                } else {
+                    None
+                };
                 let mut changed = false;
                 {
                     let mut prune_guard = mehh_ai::lock_recover(&prepare_prune_state);
@@ -763,6 +824,30 @@ impl AgentSession {
                                 *hash_guard = None;
                             }
                         }
+                        if let Some(ref rf_block) = recent_manifest {
+                            let mut tail_tr = match tail_replacement.take() {
+                                Some(Message::ToolResult(tr)) => Some(tr),
+                                other => {
+                                    tail_replacement = other;
+                                    match ctx.messages.last() {
+                                        Some(Message::ToolResult(tr)) => Some(tr.clone()),
+                                        _ => None,
+                                    }
+                                }
+                            };
+                            if let Some(ref mut tr) = tail_tr {
+                                let already_has_rf = tr.content.iter().any(|b| match b {
+                                    mehh_ai::ToolResultContentBlock::Text(t) => {
+                                        t.text.contains("<recent_files>")
+                                    }
+                                    _ => false,
+                                });
+                                if !already_has_rf {
+                                    append_text_to_tool_result(tr, rf_block);
+                                }
+                                tail_replacement = Some(Message::ToolResult(tr.clone()));
+                            }
+                        }
                     }
                     Some(Message::User(tail_user)) => {
                         *mehh_ai::lock_recover(&last_moim_file_hash) =
@@ -773,6 +858,15 @@ impl AgentSession {
                                 .map(str::to_string);
                         let desired =
                             desired_checklist_block(block_opt.as_deref(), prev_block.as_deref());
+                        let effective_desired: Option<String> = match (
+                            desired.filter(|d| prev_block.as_deref() != Some(*d)),
+                            recent_manifest.as_deref(),
+                        ) {
+                            (Some(d), Some(rf)) => Some(format!("{d}\n\n{rf}")),
+                            (Some(d), None) => Some(d.to_string()),
+                            (None, Some(rf)) => Some(rf.to_string()),
+                            (None, None) => None,
+                        };
 
                         let mut tracked_guard = mehh_ai::lock_recover(&tracked_user_tail);
                         let matches_tracked = tracked_guard
@@ -783,8 +877,7 @@ impl AgentSession {
                             let cur_injected = tracked_guard
                                 .as_ref()
                                 .and_then(|t| t.injected_block.as_deref());
-                            let target_injected =
-                                desired.filter(|d| prev_block.as_deref() != Some(*d));
+                            let target_injected = effective_desired.as_deref();
                             if cur_injected != target_injected {
                                 if let Some(tracked) = tracked_guard.as_mut() {
                                     let next_content = tracked.build_content(target_injected);
@@ -1124,6 +1217,12 @@ impl AgentSession {
         if !context_edits.is_empty() {
             self.session.append_entries(context_edits)?;
         }
+        if new_messages.iter().any(|m| matches!(m, Message::Assistant(_))) {
+            let mut rf_guard = mehh_ai::lock_recover(&self.recent_files);
+            if let Some(cid) = rf_guard.pending_compaction_id().map(str::to_string) {
+                rf_guard.mark_hydrated(&cid);
+            }
+        }
         if self
             .skills_dirty
             .swap(false, std::sync::atomic::Ordering::AcqRel)
@@ -1137,6 +1236,12 @@ impl AgentSession {
     /// inside `tokio::task::spawn_blocking`.
     pub async fn finish_prompt_async(&mut self, new_messages: &[Message]) -> Result<()> {
         *mehh_ai::lock_recover(&self.active_cancel) = None;
+        if new_messages.iter().any(|m| matches!(m, Message::Assistant(_))) {
+            let mut rf_guard = mehh_ai::lock_recover(&self.recent_files);
+            if let Some(cid) = rf_guard.pending_compaction_id().map(str::to_string) {
+                rf_guard.mark_hydrated(&cid);
+            }
+        }
         let prepared = self.session.prepare_append_entries(
             new_messages
                 .iter()

@@ -313,7 +313,10 @@ impl AgentSession {
                 tokens_before,
             },
         ))?;
-        let _ = self.session.execute_prepared_append_async(prepared).await?;
+        let appended_ids = self.session.execute_prepared_append_async(prepared).await?;
+        if let Some(compaction_id) = appended_ids.into_iter().last() {
+            mehh_ai::lock_recover(&self.recent_files).mark_compaction_pending(compaction_id);
+        }
         let warn = self
             .persist_working_checklist_after_compaction_async()
             .await
