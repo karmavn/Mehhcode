@@ -1277,6 +1277,7 @@ impl AgentSession {
                 .unwrap_or_default();
                 self.skills = loaded;
             }
+            self.sync_skills_handle();
             self.rebuild_system_prompt();
         }
         Ok(())

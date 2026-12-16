@@ -229,6 +229,7 @@ impl AgentSession {
                         | "context_prune"
                         | "session_search"
                         | "memory_skill"
+                        | "load_skill"
                 )
             })
             .collect();

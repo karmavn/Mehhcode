@@ -550,6 +550,7 @@ pub struct AgentSession {
     pub thinking_level: Option<ThinkingLevel>,
     pub thinking_explicitly_off: bool,
     pub skills: Vec<Skill>,
+    pub(super) skills_handle: Arc<RwLock<Vec<Skill>>>,
     pub prompt_templates: Vec<PromptTemplate>,
     pub no_context_files: bool,
     cached_context_files: Option<Vec<(PathBuf, String)>>,
@@ -989,6 +990,7 @@ impl AgentSession {
         ));
         let proxy_pool = Arc::new(mehh_sandbox::ProxyPool::new());
 
+        let skills_handle = Arc::new(RwLock::new(skills.clone()));
         let mut agent = Self {
             cwd,
             model,
@@ -1004,6 +1006,7 @@ impl AgentSession {
             thinking_level,
             thinking_explicitly_off,
             skills,
+            skills_handle,
             prompt_templates,
             no_context_files: options.no_context_files,
             cached_context_files: None,
@@ -1077,6 +1080,9 @@ impl AgentSession {
             )));
             base_tools.push(agent.build_session_search_tool());
             base_tools.push(agent.build_memory_skill_tool());
+            if !options.skip_skills {
+                base_tools.push(agent.build_load_skill_tool());
+            }
             agent.tools = base_tools;
         }
         agent.rebuild_system_prompt_if_ready();
@@ -1743,6 +1749,16 @@ impl AgentSession {
         ))
     }
 
+    pub fn build_load_skill_tool(&self) -> Arc<dyn AgentTool> {
+        Arc::new(crate::load_skill::LoadSkillTool::new(Arc::clone(
+            &self.skills_handle,
+        )))
+    }
+
+    pub fn sync_skills_handle(&self) {
+        *mehh_ai::write_recover(&self.skills_handle) = self.skills.clone();
+    }
+
     #[cfg(test)]
     pub(super) fn reload_skills_after_write(&mut self) {
         self.skills = if self.cli_session_overrides.skip_skills {
@@ -1750,6 +1766,7 @@ impl AgentSession {
         } else {
             crate::skills::load_skills_with_trust(&self.cwd, self.trusted)
         };
+        self.sync_skills_handle();
         self.rebuild_system_prompt();
     }
 
@@ -2329,6 +2346,7 @@ impl AgentSession {
             }
         }
         self.skills = prepared.skills;
+        self.sync_skills_handle();
         self.prompt_templates = prepared.prompt_templates;
         self.cached_context_files = prepared.cached_context_files;
 
@@ -2540,6 +2558,7 @@ impl AgentSession {
                                 | "context_prune"
                                 | "session_search"
                                 | "memory_skill"
+                                | "load_skill"
                         )
                     })
                     .unwrap_or(tools.len());

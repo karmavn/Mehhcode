@@ -332,6 +332,9 @@ fn configure_cli_tools_and_flags(
         if should_include_meta("memory_skill") {
             cli_tools.push(agent_session.build_memory_skill_tool());
         }
+        if !args.no_skills && should_include_meta("load_skill") {
+            cli_tools.push(agent_session.build_load_skill_tool());
+        }
         let cli_filter = mehh_coding_agent::CliToolFilter {
             no_builtin: args.no_tools || args.no_builtin_tools,
             include: args.tools.as_deref().map(|v| {
@@ -384,6 +387,7 @@ fn configure_cli_tools_and_flags(
 
     if args.no_skills && !agent_session.skills.is_empty() {
         agent_session.skills.clear();
+        agent_session.sync_skills_handle();
         agent_session.rebuild_system_prompt_if_ready();
     }
     if args.no_prompt_templates {

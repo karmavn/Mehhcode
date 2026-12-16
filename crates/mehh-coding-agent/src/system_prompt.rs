@@ -261,6 +261,12 @@ fn build_system_prompt_with_context_slice(
     let skills_sec = format_skills_for_prompt(skills);
     if !skills_sec.is_empty() {
         sections.push(skills_sec);
+        if tool_names.contains(&"load_skill") {
+            sections.push(
+                "<skill_usage>\nCall `load_skill` with a skill name (and optional relative `resource`, e.g. `references/...`) to read Tier 2 skill instructions on demand. When a skill includes a `scripts/` directory, execute bundled scripts directly via the sandboxed shell without loading script source into context.\n</skill_usage>"
+                    .to_string(),
+            );
+        }
     }
 
     sections.push(format!("<current_date>\n{date}\n</current_date>"));

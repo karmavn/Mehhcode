@@ -7861,3 +7861,94 @@ async fn recent_files_rehydration_respects_path_policy_and_skips_deleted_or_bina
     assert!(!text.contains(".env"));
     assert!(!text.contains("outside.rs"));
 }
+
+#[tokio::test]
+async fn load_skill_is_read_only_respects_skip_skills_and_updates_on_reload_and_memory_skill() {
+    let dir = crate::TempTestDir::new("load_skill_session");
+    let skill_dir = dir.path().join(".mehh").join("skills").join("alpha");
+    std::fs::create_dir_all(&skill_dir).unwrap();
+    std::fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\nname: alpha\ndescription: alpha skill\n---\nAlpha v1",
+    )
+    .unwrap();
+
+    // 1. skip_skills = true omits load_skill.
+    let no_skills = AgentSession::new_with_options(
+        dir.path().to_path_buf(),
+        faux_model(),
+        Arc::new(FauxProvider::new()),
+        SessionManager::in_memory(dir.path()),
+        Settings::default(),
+        true,
+        crate::SessionInitOptions {
+            skip_skills: true,
+            ..Default::default()
+        },
+    );
+    assert!(
+        no_skills.tools().iter().all(|t| t.name() != "load_skill"),
+        "skip_skills must omit load_skill"
+    );
+
+    // 2. Default trusted session registers load_skill as read-only and injects <skill_usage>.
+    let mut session = AgentSession::new_with_trust(
+        dir.path().to_path_buf(),
+        faux_model(),
+        Arc::new(FauxProvider::new()),
+        SessionManager::in_memory(dir.path()),
+        Settings::default(),
+        true,
+    );
+    let ls_tool = session
+        .tools()
+        .iter()
+        .find(|t| t.name() == "load_skill")
+        .cloned()
+        .expect("load_skill must be registered");
+    assert_eq!(ls_tool.is_read_only(), Some(true));
+    assert!(session.system_prompt.contains("<skill_usage>"));
+
+    // 3. reload_async picks up newly added skills in skills_handle.
+    let beta_dir = dir.path().join(".mehh").join("skills").join("beta");
+    std::fs::create_dir_all(&beta_dir).unwrap();
+    std::fs::write(
+        beta_dir.join("SKILL.md"),
+        "---\nname: beta\ndescription: beta skill\n---\nBeta body",
+    )
+    .unwrap();
+    session.reload_async().await.unwrap();
+    let res = ls_tool
+        .execute(
+            "tc-beta",
+            serde_json::Map::from_iter([("name".to_string(), serde_json::json!("beta"))]),
+            CancellationToken::new(),
+            None,
+        )
+        .await
+        .expect("reload_async must sync skills_handle");
+    assert!(format!("{:?}", res.content).contains("Beta body"));
+
+    // 4. skills_dirty + finish_prompt_async syncs skills_handle.
+    let gamma_dir = dir.path().join(".mehh").join("skills").join("gamma");
+    std::fs::create_dir_all(&gamma_dir).unwrap();
+    std::fs::write(
+        gamma_dir.join("SKILL.md"),
+        "---\nname: gamma\ndescription: gamma skill\n---\nGamma body",
+    )
+    .unwrap();
+    session
+        .skills_dirty
+        .store(true, std::sync::atomic::Ordering::Release);
+    session.finish_prompt_async(&[]).await.unwrap();
+    let res_gamma = ls_tool
+        .execute(
+            "tc-gamma",
+            serde_json::Map::from_iter([("name".to_string(), serde_json::json!("gamma"))]),
+            CancellationToken::new(),
+            None,
+        )
+        .await
+        .expect("finish_prompt_async skills_dirty must sync skills_handle");
+    assert!(format!("{:?}", res_gamma.content).contains("Gamma body"));
+}
