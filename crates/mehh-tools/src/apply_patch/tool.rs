@@ -993,7 +993,8 @@ impl AgentTool for ApplyPatchTool {
                     "type": "string",
                     "description": "Patch payload wrapped in '*** Begin Patch' and '*** End Patch'"
                 }
-            }
+            },
+            "required": ["patch"]
         })
     }
 
@@ -1417,20 +1418,28 @@ mod tests {
         let dir = crate::TempTestDir::new("apply_patch_guards");
         let tool = ApplyPatchTool::new(dir.path().to_path_buf());
 
-        // 1. Validate both `patch` and `input` pass validate_tool_arguments.
+        // 1. Validate `patch` passes and missing `patch` (`{}` or legacy `input` key) fails JSON schema validation.
         let def = mehh_agent::tool_to_definition(&tool);
-        for key in ["patch", "input"] {
-            let tc = mehh_ai::ToolCall {
+        let ok_tc = mehh_ai::ToolCall {
+            id: "1".into(),
+            name: "apply_patch".into(),
+            arguments: json!({ "patch": "*** Begin Patch\n*** End Patch" })
+                .as_object()
+                .unwrap()
+                .clone(),
+            arguments_error: None,
+            thought_signature: None,
+        };
+        assert!(mehh_ai::validation::validate_tool_arguments(&def, &ok_tc).is_ok());
+        for invalid_args in [json!({}), json!({ "input": "*** Begin Patch\n*** End Patch" })] {
+            let bad_tc = mehh_ai::ToolCall {
                 id: "1".into(),
                 name: "apply_patch".into(),
-                arguments: json!({ key: "*** Begin Patch\n*** End Patch" })
-                    .as_object()
-                    .unwrap()
-                    .clone(),
+                arguments: invalid_args.as_object().unwrap().clone(),
                 arguments_error: None,
                 thought_signature: None,
             };
-            assert!(mehh_ai::validation::validate_tool_arguments(&def, &tc).is_ok());
+            assert!(mehh_ai::validation::validate_tool_arguments(&def, &bad_tc).is_err());
         }
 
         // 2. Reject Move to existing destination, Add File existing, and WorkspaceOnly escape.
@@ -2186,5 +2195,16 @@ mod tests {
             std::fs::read_to_string(&doc).unwrap(),
             "1#ab|updated anchored line\n"
         );
+    }
+
+    #[test]
+    fn apply_patch_parameters_requires_patch() {
+        let dir = crate::TempTestDir::new("apply_patch_req");
+        let tool = ApplyPatchTool::new(dir.path().to_path_buf());
+        let schema = tool.parameters();
+        let required = schema["required"]
+            .as_array()
+            .expect("apply_patch parameters must include required array");
+        assert!(required.iter().any(|v| v.as_str() == Some("patch")));
     }
 }

@@ -147,160 +147,31 @@ fn rust_raw_string_prefix_len(bytes: &[u8], k: usize) -> Option<(usize, usize)> 
 
 /// Find the closing brace of a declaration without counting braces inside
 /// strings, character literals or comments.
-fn track_brace_end(
-    lines: &[&str],
-    masked_lines: &[String],
-    start_idx: usize,
-    syntax: BraceSyntax,
-) -> usize {
+fn track_brace_end(masked_lines: &[String], start_idx: usize, syntax: BraceSyntax) -> usize {
     let mut depth: i32 = 0;
     let mut saw_open = false;
-    let mut quote: Option<u8> = None;
-    let mut escaped = false;
-    let mut block_comment_depth: usize = 0;
-    let mut raw_hashes: Option<usize> = None;
-    let mut template_brace_depths: Vec<i32> = Vec::new();
 
-    for (i, line) in lines.iter().enumerate().skip(start_idx) {
+    for (i, line) in masked_lines.iter().enumerate().skip(start_idx) {
         if syntax == BraceSyntax::JsTs
             && !saw_open
             && i > start_idx
-            && quote.is_none()
-            && raw_hashes.is_none()
-            && block_comment_depth == 0
-            && TS_SYMBOL_RE.is_match(&masked_lines[i])
+            && TS_SYMBOL_RE.is_match(line)
         {
             return i;
         }
 
-        let bytes = line.as_bytes();
-        let mut k = 0usize;
         let mut last_code_byte: Option<u8> = None;
-
-        while k < bytes.len() {
-            let b = bytes[k];
-            let next = bytes.get(k + 1).copied();
-
-            if block_comment_depth > 0 {
-                if syntax == BraceSyntax::Rust && b == b'/' && next == Some(b'*') {
-                    block_comment_depth += 1;
-                    k += 2;
-                } else if b == b'*' && next == Some(b'/') {
-                    block_comment_depth -= 1;
-                    k += 2;
-                } else {
-                    k += 1;
-                }
-                continue;
-            }
-            if let Some(hashes) = raw_hashes {
-                if b == b'"' && (1..=hashes).all(|h| bytes.get(k + h) == Some(&b'#')) {
-                    raw_hashes = None;
-                    last_code_byte = Some(b'"');
-                    k += 1 + hashes;
-                } else {
-                    k += 1;
-                }
-                continue;
-            }
-            if let Some(q) = quote {
-                if q == b'`' {
-                    if syntax == BraceSyntax::Go {
-                        if b == b'`' {
-                            quote = None;
-                            last_code_byte = Some(b'`');
-                        }
-                        k += 1;
-                        continue;
-                    }
-                    if escaped {
-                        escaped = false;
-                        k += 1;
-                    } else if b == b'\\' {
-                        escaped = true;
-                        k += 1;
-                    } else if b == b'$' && next == Some(b'{') {
-                        template_brace_depths.push(depth);
-                        quote = None;
-                        depth += 1;
-                        saw_open = true;
-                        last_code_byte = Some(b'{');
-                        k += 2;
-                    } else if b == b'`' {
-                        quote = None;
-                        last_code_byte = Some(b'`');
-                        k += 1;
-                    } else {
-                        k += 1;
-                    }
-                    continue;
-                }
-                if escaped {
-                    escaped = false;
-                } else if b == b'\\' {
-                    escaped = true;
-                } else if b == q {
-                    quote = None;
-                    last_code_byte = Some(q);
-                }
-                k += 1;
-                continue;
-            }
-
+        for &b in line.as_bytes() {
             match b {
-                b'/' if next == Some(b'/') => {
-                    break;
-                }
-                b'/' if next == Some(b'*') => {
-                    block_comment_depth = 1;
-                    k += 2;
-                }
-                b'r' | b'b' | b'c' if syntax == BraceSyntax::Rust => {
-                    if let Some((prefix_len, hashes)) = rust_raw_string_prefix_len(bytes, k) {
-                        raw_hashes = Some(hashes);
-                        last_code_byte = Some(b'"');
-                        k += prefix_len;
-                    } else {
-                        last_code_byte = Some(b);
-                        k += 1;
-                    }
-                }
-                b'`' if matches!(syntax, BraceSyntax::JsTs | BraceSyntax::Go) => {
-                    quote = Some(b'`');
-                    k += 1;
-                }
-                b'"' => {
-                    quote = Some(b'"');
-                    k += 1;
-                }
-                b'\'' => match syntax {
-                    BraceSyntax::Rust | BraceSyntax::Go => {
-                        last_code_byte = Some(b);
-                        if let Some(len) = char_literal_byte_len(line, k) {
-                            k += len;
-                        } else {
-                            k += 1;
-                        }
-                    }
-                    BraceSyntax::JsTs => {
-                        quote = Some(b'\'');
-                        k += 1;
-                    }
-                },
                 b'{' => {
                     depth += 1;
                     saw_open = true;
                     last_code_byte = Some(b);
-                    k += 1;
                 }
                 b'}' => {
                     depth -= 1;
                     last_code_byte = Some(b);
-                    k += 1;
-                    if template_brace_depths.last() == Some(&depth) {
-                        template_brace_depths.pop();
-                        quote = Some(b'`');
-                    } else if saw_open && depth <= 0 {
+                    if saw_open && depth <= 0 {
                         return i + 1;
                     }
                 }
@@ -308,23 +179,17 @@ fn track_brace_end(
                     if !b.is_ascii_whitespace() {
                         last_code_byte = Some(b);
                     }
-                    k += 1;
                 }
             }
         }
 
-        if !saw_open
-            && quote.is_none()
-            && raw_hashes.is_none()
-            && block_comment_depth == 0
-            && last_code_byte == Some(b';')
-        {
+        if !saw_open && last_code_byte == Some(b';') {
             return i + 1;
         }
     }
 
     if saw_open {
-        lines.len()
+        masked_lines.len()
     } else {
         start_idx + 1
     }
@@ -445,7 +310,7 @@ fn mask_non_code_lines(lines: &[&str], syntax: BraceSyntax) -> Vec<String> {
                         }
                         k += prefix_len;
                     } else {
-                        out.push(ch);
+                        out.push(if template_brace_depths.is_empty() { ch } else { ' ' });
                         k += step;
                     }
                 }
@@ -467,7 +332,7 @@ fn mask_non_code_lines(lines: &[&str], syntax: BraceSyntax) -> Vec<String> {
                             }
                             k += len;
                         } else {
-                            out.push('\'');
+                            out.push(if template_brace_depths.is_empty() { '\'' } else { ' ' });
                             k += 1;
                         }
                     }
@@ -478,8 +343,9 @@ fn mask_non_code_lines(lines: &[&str], syntax: BraceSyntax) -> Vec<String> {
                     }
                 },
                 b'{' => {
+                    let in_interp = !template_brace_depths.is_empty();
                     brace_depth += 1;
-                    out.push('{');
+                    out.push(if in_interp { ' ' } else { '{' });
                     k += 1;
                 }
                 b'}' => {
@@ -489,12 +355,12 @@ fn mask_non_code_lines(lines: &[&str], syntax: BraceSyntax) -> Vec<String> {
                         quote = Some(b'`');
                         out.push(' ');
                     } else {
-                        out.push('}');
+                        out.push(if template_brace_depths.is_empty() { '}' } else { ' ' });
                     }
                     k += 1;
                 }
                 _ => {
-                    out.push(ch);
+                    out.push(if template_brace_depths.is_empty() { ch } else { ' ' });
                     k += step;
                 }
             }
@@ -658,7 +524,7 @@ fn extract_rust_symbols(lines: &[&str]) -> Vec<SymbolSpan> {
                 name,
                 kind,
                 start_line: idx + 1,
-                end_line: track_brace_end(lines, &masked, idx, BraceSyntax::Rust),
+                end_line: track_brace_end(&masked, idx, BraceSyntax::Rust),
                 signature: orig_line.trim().to_string(),
             });
         }
@@ -695,7 +561,7 @@ fn extract_ts_symbols(lines: &[&str]) -> Vec<SymbolSpan> {
                 name,
                 kind,
                 start_line: idx + 1,
-                end_line: track_brace_end(lines, &masked, idx, BraceSyntax::JsTs),
+                end_line: track_brace_end(&masked, idx, BraceSyntax::JsTs),
                 signature: orig_line.trim().to_string(),
             });
         }
@@ -735,7 +601,7 @@ fn extract_go_symbols(lines: &[&str]) -> Vec<SymbolSpan> {
                 name,
                 kind: "func".to_string(),
                 start_line: idx + 1,
-                end_line: track_brace_end(lines, &masked, idx, BraceSyntax::Go),
+                end_line: track_brace_end(&masked, idx, BraceSyntax::Go),
                 signature: orig_line.trim().to_string(),
             });
         } else if let Some(caps) = GO_TYPE_RE.captures(code_line) {
@@ -745,7 +611,7 @@ fn extract_go_symbols(lines: &[&str]) -> Vec<SymbolSpan> {
                 name,
                 kind,
                 start_line: idx + 1,
-                end_line: track_brace_end(lines, &masked, idx, BraceSyntax::Go),
+                end_line: track_brace_end(&masked, idx, BraceSyntax::Go),
                 signature: orig_line.trim().to_string(),
             });
         }
@@ -1170,7 +1036,7 @@ impl AgentTool for AnalyzeTool {
     }
 
     fn description(&self) -> &str {
-        "High-level structural code analyzer with zero external dependencies. Supports 'symbols' (class/function/trait signatures and line spans), 'structure' (directory tree, file counts, and extension distribution), and 'focus' (extract implementation of a specific symbol)."
+        "High-level structural code analyzer with zero external dependencies. Supports 'symbols' (class/function/trait signatures and line spans), 'structure' (directory tree, file counts, and extension distribution), 'focus' (extract implementation of a specific symbol), and 'repo_map' (compact multi-file workspace symbol map)."
     }
 
     fn parameters(&self) -> serde_json::Value {
@@ -1577,5 +1443,50 @@ mod tests {
         assert!(txt.len() <= 6_000, "repo_map exceeded 6KB: {}", txt.len());
         assert!(txt.contains("src/mod_a.rs: struct Engine, fn start_engine"), "{txt}");
         assert!(!txt.contains("secret_leak"), "protected files must be excluded: {txt}");
+    }
+
+    #[test]
+    fn js_template_literal_with_interpolation_does_not_swallow_next_declaration() {
+        let src = concat!(
+            "export const s = `hi ${x}`;\n",
+            "export function after() {\n",
+            "    return 1;\n",
+            "}\n",
+        );
+        let syms = extract_symbols_for_file(Path::new("mod.ts"), src);
+        let names: Vec<(&str, usize, usize)> = syms
+            .iter()
+            .map(|s| (s.name.as_str(), s.start_line, s.end_line))
+            .collect();
+        assert_eq!(names, vec![("s", 1, 1), ("after", 2, 4)]);
+    }
+
+    #[test]
+    fn js_template_literal_with_multiline_iife_does_not_split_or_extract_inner_fn() {
+        let src = concat!(
+            "export const tmpl = `prefix ${(() => {\n",
+            "function inner() {}\n",
+            "return foo() // }\n",
+            "})()}\n",
+            "suffix`;\n",
+            "export function next() {}\n",
+        );
+        let syms = extract_symbols_for_file(Path::new("tmpl.ts"), src);
+        let names: Vec<(&str, usize, usize)> = syms
+            .iter()
+            .map(|s| (s.name.as_str(), s.start_line, s.end_line))
+            .collect();
+        assert_eq!(names, vec![("tmpl", 1, 5), ("next", 6, 6)]);
+    }
+
+    #[test]
+    fn analyze_tool_description_mentions_repo_map() {
+        let dir = crate::TempTestDir::new("analyze_desc_repo_map");
+        let tool = AnalyzeTool::new(dir.path().to_path_buf());
+        assert!(
+            tool.description().contains("repo_map"),
+            "description should document repo_map mode: {}",
+            tool.description()
+        );
     }
 }

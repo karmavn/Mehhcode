@@ -1,38 +1,8 @@
 use super::parser::{ChunkLineOp, UpdateChunk};
 use crate::core::text::{
     apply_replacements_to_original, closest_line_hint, normalize_crlf_cow, split_bom,
-    MatchedReplacement,
+    split_lines_with_offsets, LineSpan, MatchedReplacement,
 };
-
-struct LineSpan<'a> {
-    start: usize,
-    end_excl_nl: usize,
-    end_incl_nl: usize,
-    has_nl: bool,
-    text: &'a str,
-}
-
-fn build_line_spans(body_norm: &str) -> Vec<LineSpan<'_>> {
-    let mut spans = Vec::new();
-    let mut offset = 0usize;
-    for part in body_norm.split_inclusive('\n') {
-        let end_incl_nl = offset + part.len();
-        let (has_nl, text) = match part.strip_suffix('\n') {
-            Some(stripped) => (true, stripped),
-            None => (false, part),
-        };
-        let end_excl_nl = offset + text.len();
-        spans.push(LineSpan {
-            start: offset,
-            end_excl_nl,
-            end_incl_nl,
-            has_nl,
-            text,
-        });
-        offset = end_incl_nl;
-    }
-    spans
-}
 
 #[inline]
 fn map_unicode_punct(c: char) -> char {
@@ -241,7 +211,7 @@ pub(crate) fn apply_update_chunks(
     }
     let (bom, body_raw) = split_bom(original);
     let body_norm = normalize_crlf_cow(body_raw);
-    let lines = build_line_spans(body_norm.as_ref());
+    let lines = split_lines_with_offsets(body_norm.as_ref());
 
     let mut replacements: Vec<MatchedReplacement> = Vec::new();
     let mut cursor = 0usize;

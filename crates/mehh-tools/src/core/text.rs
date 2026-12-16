@@ -10,6 +10,36 @@ pub(crate) struct MatchedReplacement {
     pub new_text: String,
 }
 
+pub(crate) struct LineSpan<'a> {
+    pub start: usize,
+    pub end_excl_nl: usize,
+    pub end_incl_nl: usize,
+    pub has_nl: bool,
+    pub text: &'a str,
+}
+
+pub(crate) fn split_lines_with_offsets(body_norm: &str) -> Vec<LineSpan<'_>> {
+    let mut spans = Vec::new();
+    let mut offset = 0usize;
+    for part in body_norm.split_inclusive('\n') {
+        let end_incl_nl = offset + part.len();
+        let (has_nl, text) = match part.strip_suffix('\n') {
+            Some(stripped) => (true, stripped),
+            None => (false, part),
+        };
+        let end_excl_nl = offset + text.len();
+        spans.push(LineSpan {
+            start: offset,
+            end_excl_nl,
+            end_incl_nl,
+            has_nl,
+            text,
+        });
+        offset = end_incl_nl;
+    }
+    spans
+}
+
 const CLOSEST_HINT_MIN_SCORE: f64 = 0.4;
 const FNV1A_OFFSET_BASIS: u32 = 0x811c_9dc5;
 const FNV1A_PRIME: u32 = 0x0100_0193;

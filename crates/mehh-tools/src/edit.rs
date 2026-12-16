@@ -13,7 +13,7 @@ use crate::core::output::truncate_head;
 use crate::core::text::{
     apply_replacements_to_original, closest_line_hint, format_anchored_line, line_hash_tag,
     looks_like_echoed_anchors, normalize_crlf_cow, parse_line_anchor, split_bom,
-    MatchedReplacement,
+    split_lines_with_offsets, LineSpan, MatchedReplacement,
 };
 pub use crate::core::text::normalize_for_fuzzy_match;
 use crate::undo_edit::{EditUndoStore, UNDO_UNAVAILABLE_WARNING};
@@ -218,37 +218,12 @@ fn parse_edits(params: &serde_json::Map<String, serde_json::Value>) -> Result<Ve
 
 use crate::file_mutation_queue::with_file_mutation_queue_key;
 
-struct LineSpan<'a> {
-    start: usize,
-    end_excl_nl: usize,
-    end_incl_nl: usize,
-    has_nl: bool,
-    text: &'a str,
-}
-
-fn split_lines_with_offsets(s: &str) -> Vec<LineSpan<'_>> {
-    let mut lines = Vec::new();
-    let mut offset = 0usize;
-    for part in s.split_inclusive('\n') {
-        let end_incl_nl = offset + part.len();
-        let (has_nl, text) = match part.strip_suffix('\n') {
-            Some(stripped) => (true, stripped),
-            None => (false, part),
-        };
-        let end_excl_nl = offset + text.len();
-        lines.push(LineSpan {
-            start: offset,
-            end_excl_nl,
-            end_incl_nl,
-            has_nl,
-            text,
-        });
-        offset = end_incl_nl;
-    }
-    lines
-}
-
 fn find_fuzzy_matches(content: &str, old_norm: &str) -> Vec<(usize, usize)> {
+    let content_lines = split_lines_with_offsets(content);
+    find_fuzzy_matches_in_lines(&content_lines, old_norm)
+}
+
+fn find_fuzzy_matches_in_lines(content_lines: &[LineSpan<'_>], old_norm: &str) -> Vec<(usize, usize)> {
     let had_trailing_nl = old_norm.ends_with('\n');
     let pat_body = if had_trailing_nl {
         &old_norm[..old_norm.len() - 1]
@@ -259,7 +234,6 @@ fn find_fuzzy_matches(content: &str, old_norm: &str) -> Vec<(usize, usize)> {
         .split('\n')
         .map(|l| l.trim_end_matches([' ', '\t']))
         .collect();
-    let content_lines = split_lines_with_offsets(content);
 
     let mut matches = Vec::new();
     if pat_lines.is_empty() {
@@ -272,7 +246,7 @@ fn find_fuzzy_matches(content: &str, old_norm: &str) -> Vec<(usize, usize)> {
             return matches;
         }
         let pat_trimmed_ws = pat.len() < pat_body.len();
-        for span in &content_lines {
+        for span in content_lines {
             let trimmed = span.text.trim_end_matches([' ', '\t']);
             for (rel_idx, _) in trimmed.match_indices(pat) {
                 if pat_trimmed_ws && rel_idx + pat.len() != trimmed.len() {
@@ -336,8 +310,10 @@ fn anchored_context_window(lines: &[LineSpan<'_>], center_line_1based: usize) ->
         .join("\n")
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resolve_anchored_range(
     normalized_content: &str,
+    lines: &[LineSpan<'_>],
     start_anchor_str: &str,
     end_anchor_opt: Option<&str>,
     old_norm_opt: Option<&str>,
@@ -359,7 +335,6 @@ fn resolve_anchored_range(
         None => (start_line, start_tag),
     };
 
-    let lines = split_lines_with_offsets(normalized_content);
     if lines.is_empty() {
         return Err(format!(
             "Cannot apply anchored edit edits[{edit_idx}] to empty file {path_str}."
@@ -371,7 +346,7 @@ fn resolve_anchored_range(
         ));
     }
     if end_line > lines.len() {
-        let win = anchored_context_window(&lines, lines.len());
+        let win = anchored_context_window(lines, lines.len());
         return Err(format!(
             "Anchored range {start_line}..={end_line} in edits[{edit_idx}] exceeds {path_str} line count ({} lines). Current tail:\n{win}",
             lines.len()
@@ -380,7 +355,7 @@ fn resolve_anchored_range(
 
     let actual_start_tag = line_hash_tag(lines[start_line - 1].text);
     if actual_start_tag != start_tag {
-        let win = anchored_context_window(&lines, start_line);
+        let win = anchored_context_window(lines, start_line);
         return Err(format!(
             "Stale startAnchor `{start_anchor_str}` in edits[{edit_idx}] for {path_str} (expected {}, file changed). Current context:\n{win}",
             format_anchored_line(start_line, actual_start_tag, lines[start_line - 1].text)
@@ -388,7 +363,7 @@ fn resolve_anchored_range(
     }
     let actual_end_tag = line_hash_tag(lines[end_line - 1].text);
     if actual_end_tag != end_tag {
-        let win = anchored_context_window(&lines, end_line);
+        let win = anchored_context_window(lines, end_line);
         return Err(format!(
             "Stale endAnchor `{}` in edits[{edit_idx}] for {path_str} (expected {}, file changed). Current context:\n{win}",
             end_anchor_opt.unwrap_or(start_anchor_str),
@@ -422,7 +397,7 @@ fn resolve_anchored_range(
         if fuzzy.len() == 1 {
             return Ok((range_start + fuzzy[0].0, range_start + fuzzy[0].1, new_norm));
         }
-        let win = anchored_context_window(&lines, start_line);
+        let win = anchored_context_window(lines, start_line);
         return Err(format!(
             "oldText in edits[{edit_idx}] did not match inside anchored range {start_line}..={end_line} of {path_str}. Current context:\n{win}"
         ));
@@ -514,7 +489,7 @@ fn reindent_new_text(new_norm: &str, delta: isize, indent_char: char) -> String 
 /// Tier 3 fallback: matches multi-line (>= 2 non-empty lines) blocks differing only
 /// by a uniform leading indentation shift without mixed tabs/spaces, when unique.
 fn find_uniform_indent_unique_match(
-    content: &str,
+    content_lines: &[LineSpan<'_>],
     old_norm: &str,
     new_norm: &str,
     edit_idx: usize,
@@ -555,7 +530,6 @@ fn find_uniform_indent_unique_match(
         pat_parsed.push((ch_opt, len, rest.trim_end_matches([' ', '\t'])));
     }
 
-    let content_lines = split_lines_with_offsets(content);
     if pat_lines.len() > content_lines.len() {
         return Ok(None);
     }
@@ -800,6 +774,7 @@ impl AgentTool for EditTool {
             let content_is_lf = matches!(normalized_content, Cow::Borrowed(_));
 
             let mut matched_edits: Vec<MatchedEdit> = Vec::with_capacity(edits.len());
+            let mut content_lines_cache: Option<Vec<LineSpan<'_>>> = None;
 
             for (i, edit) in edits.iter().enumerate() {
                 let old_norm_opt = edit.old_text.as_deref().map(normalize_crlf_cow);
@@ -819,8 +794,11 @@ impl AgentTool for EditTool {
                 }
 
                 let (start, end) = if let Some(ref start_anchor) = edit.start_anchor {
+                    let lines = content_lines_cache
+                        .get_or_insert_with(|| split_lines_with_offsets(&normalized_content));
                     let (s, e, resolved_new) = resolve_anchored_range(
                         &normalized_content,
+                        lines,
                         start_anchor,
                         edit.end_anchor.as_deref(),
                         old_norm_opt.as_deref(),
@@ -849,7 +827,9 @@ impl AgentTool for EditTool {
                             exact_count, i, path_str
                         ));
                     } else {
-                        let fuzzy_matches = find_fuzzy_matches(&normalized_content, old_norm);
+                        let lines = content_lines_cache
+                            .get_or_insert_with(|| split_lines_with_offsets(&normalized_content));
+                        let fuzzy_matches = find_fuzzy_matches_in_lines(lines, old_norm);
                         if fuzzy_matches.len() == 1 {
                             fuzzy_matches[0]
                         } else if fuzzy_matches.len() > 1 {
@@ -858,7 +838,7 @@ impl AgentTool for EditTool {
                                 fuzzy_matches.len(), i, path_str
                             ));
                         } else if let Some((s, e, reindented_new)) = find_uniform_indent_unique_match(
-                            &normalized_content,
+                            lines,
                             old_norm,
                             &new_norm,
                             i,
