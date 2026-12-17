@@ -1978,7 +1978,10 @@ impl PermissionInspector {
         }
 
         // 1. Explicit rule matching from persisted permissions (also fails closed on Deny targets).
-        if let Some(rule_verdict) = self.store.evaluate_with_targets(ctx, extracted) {
+        if let Some(rule_verdict) =
+            self.store
+                .evaluate_with_targets_for_mode(ctx, extracted, self.mode == PermissionMode::Auto)
+        {
             if matches!(rule_verdict, InspectionVerdict::Allow)
                 && self.mode != PermissionMode::Auto
                 && mehh_execpolicy::is_shell_tool(&ctx.tool_name)

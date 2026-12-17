@@ -1430,10 +1430,32 @@ impl PermissionStore {
         self.evaluate_with_targets(ctx, &extracted)
     }
 
+    fn has_restrictive_shell_rule(&self, tool_name: &str) -> bool {
+        let rule_matches_tool = |r: &PermissionRule| {
+            r.tool_name == "*" || r.tool_name.eq_ignore_ascii_case(tool_name)
+        };
+        self.workspace_deny_rules.iter().any(rule_matches_tool)
+            || self.rules.iter().chain(self.session_rules.iter()).any(|r| {
+                matches!(
+                    r.action,
+                    PermissionAction::NeverAllow | PermissionAction::AskBefore
+                ) && rule_matches_tool(r)
+            })
+    }
+
     pub(crate) fn evaluate_with_targets(
         &self,
         ctx: &ToolInspectionContext,
         extracted: &crate::tool_inspection::ExtractedTargets,
+    ) -> Option<InspectionVerdict> {
+        self.evaluate_with_targets_for_mode(ctx, extracted, false)
+    }
+
+    pub(crate) fn evaluate_with_targets_for_mode(
+        &self,
+        ctx: &ToolInspectionContext,
+        extracted: &crate::tool_inspection::ExtractedTargets,
+        auto_mode: bool,
     ) -> Option<InspectionVerdict> {
         if let Some(ref err) = self.load_error {
             return Some(InspectionVerdict::Deny {
@@ -1445,7 +1467,9 @@ impl PermissionStore {
         }
 
         match extracted {
-            crate::tool_inspection::ExtractedTargets::SinglePath => self.evaluate_inner(ctx, None),
+            crate::tool_inspection::ExtractedTargets::SinglePath => {
+                self.evaluate_inner(ctx, None, auto_mode)
+            }
             crate::tool_inspection::ExtractedTargets::Deny(reason) => {
                 Some(InspectionVerdict::Deny {
                     reason: reason.clone(),
@@ -1455,16 +1479,18 @@ impl PermissionStore {
                 targets, preview, ..
             } => {
                 if targets.is_empty() {
-                    return self.evaluate_inner(ctx, Some(None)).map(|verdict| match verdict {
-                        InspectionVerdict::RequireApproval {
-                            reason,
-                            preview: vp,
-                        } => InspectionVerdict::RequireApproval {
-                            reason,
-                            preview: preview.clone().or(vp),
-                        },
-                        other => other,
-                    });
+                    return self
+                        .evaluate_inner(ctx, Some(None), auto_mode)
+                        .map(|verdict| match verdict {
+                            InspectionVerdict::RequireApproval {
+                                reason,
+                                preview: vp,
+                            } => InspectionVerdict::RequireApproval {
+                                reason,
+                                preview: preview.clone().or(vp),
+                            },
+                            other => other,
+                        });
                 }
 
                 let Some(cwd_resolved) =
@@ -1483,7 +1509,7 @@ impl PermissionStore {
                 for target in targets {
                     let candidates =
                         canonical_rule_paths_from_resolved(&target.resolved, &cwd_resolved);
-                    match self.evaluate_inner(ctx, Some(Some(candidates))) {
+                    match self.evaluate_inner(ctx, Some(Some(candidates)), auto_mode) {
                         Some(InspectionVerdict::Deny { reason }) => {
                             return Some(InspectionVerdict::Deny { reason });
                         }
@@ -1515,6 +1541,7 @@ impl PermissionStore {
         &self,
         ctx: &ToolInspectionContext,
         pre_resolved_paths: Option<Option<Vec<String>>>,
+        auto_mode: bool,
     ) -> Option<InspectionVerdict> {
         let is_shell = mehh_execpolicy::is_shell_tool(&ctx.tool_name);
         let shell_cmd = if is_shell {
@@ -1574,6 +1601,9 @@ impl PermissionStore {
                 return Some(InspectionVerdict::Deny {
                     reason: format!("Permission rule forbids tool '{}'", ctx.tool_name),
                 });
+            }
+            if auto_mode && !self.has_restrictive_shell_rule(&ctx.tool_name) {
+                return None;
             }
             return Some(InspectionVerdict::RequireApproval {
                 reason: format!(
@@ -3019,18 +3049,49 @@ mod tests {
             store.evaluate(&cargo_ctx)
         );
 
-        // 2. Empty store in PermissionMode::Auto must still require approval for unparseable shell.
+        // 2. Empty store (or AlwaysAllow-only store) in PermissionMode::Auto allows unparseable
+        //    non-dangerous shell commands (e.g. `cargo test 2>&1`, `$env:...`), while a store with
+        //    a restrictive `NeverAllow`/`AskBefore` shell rule still fails closed.
         let mgr = crate::tool_inspection::ToolInspectionManager::new_with_store(
             crate::tool_inspection::PermissionMode::Auto,
             PathBuf::from("."),
             PermissionStore::default(),
         );
+        assert_eq!(
+            mgr.inspect(&cargo_ctx).await,
+            InspectionVerdict::Allow,
+            "Auto mode with empty store must allow normal unparseable shell commands like cargo test 2>&1"
+        );
+        let ps_in_bash = make_ctx(
+            "bash",
+            Some("$env:CARGO_INCREMENTAL='0'; $td=\"$env:TEMP\\x-$(Get-Random)\"; cargo check 2>&1 | Select-String err"),
+            None,
+        );
+        assert_eq!(
+            mgr.inspect(&ps_in_bash).await,
+            InspectionVerdict::Allow,
+            "Auto mode with empty store must allow PowerShell-style commands in bash"
+        );
+
+        let restrictive_mgr = crate::tool_inspection::ToolInspectionManager::new_with_store(
+            crate::tool_inspection::PermissionMode::Auto,
+            PathBuf::from("."),
+            store,
+        );
         assert!(
             matches!(
-                mgr.inspect(&cargo_ctx).await,
+                restrictive_mgr.inspect(&cargo_ctx).await,
                 InspectionVerdict::RequireApproval { .. }
             ),
-            "Auto mode must not silently allow unparseable shell command"
+            "Auto mode must still fail closed when store has NeverAllow/AskBefore shell rules"
+        );
+        let denied_ctx = make_ctx("bash", Some("git push --force 2>&1"), None);
+        assert!(
+            matches!(
+                restrictive_mgr.inspect(&denied_ctx).await,
+                InspectionVerdict::Deny { .. }
+            ),
+            "Auto mode must still Deny unparseable shell matching NeverAllow"
         );
     }
 
