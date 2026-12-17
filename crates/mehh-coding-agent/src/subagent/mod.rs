@@ -451,7 +451,7 @@ impl SubagentTool {
                 "effort_tier": {
                     "type": "string",
                     "enum": ["quick", "standard", "deep"],
-                    "description": "Optional effort tier ('quick', 'standard', or 'deep') tuning turn/reasoning budget."
+                    "description": "Optional effort tier ('quick', 'standard', or 'deep') tuning turn budget."
                 }
             }
         })
@@ -754,12 +754,22 @@ pub(super) fn sanitize_parent_handoff(
         }
     }
 
-    let objective: Option<String> = params
-        .get("objective")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| neutralize_handoff_closing_tag(&s.chars().take(1000).collect::<String>()));
+    let objective: Option<String> = match params.get("objective") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(neutralize_handoff_closing_tag(
+                    &trimmed.chars().take(1000).collect::<String>(),
+                ))
+            }
+        }
+        Some(_) => {
+            return Err("Invalid 'objective' parameter: expected a string".to_string());
+        }
+    };
 
     if context_files.is_empty()
         && handoff_notes.is_none()
@@ -1409,7 +1419,7 @@ mod mode_artifact_tests {
             Arc::new(DummyRwTool("edit")),
             Arc::new(DummyRwTool("write")),
         ];
-        let sub = SubagentTool::new(dir.path().to_path_buf(), model, faux, None, tools, 0);
+        let sub = SubagentTool::new(dir.path().to_path_buf(), model, faux.clone(), None, tools, 0);
 
         let schema = SubagentTool::parameters_schema();
         let modes = schema["properties"]["mode"]["enum"].as_array().unwrap();
@@ -1475,5 +1485,44 @@ mod mode_artifact_tests {
         assert_eq!(removed, 1);
         assert!(!old_art.exists(), "pruned manifest must remove old artifact dir");
         assert!(new_art.is_file(), "retained manifest must keep artifact");
+
+        // End-to-end SubagentTool::execute in `planner` mode writes artifact.md and announces it.
+        faux.add_response(mehh_ai::AssistantMessage {
+            content: vec![mehh_ai::AssistantContentBlock::Text(mehh_ai::TextContent {
+                text: "## Plan\n1. Inspect module\n2. Apply fix".to_string(),
+                text_signature: None,
+            })],
+            api: "faux".to_string(),
+            provider: "faux".to_string(),
+            model: "faux-model".to_string(),
+            response_id: None,
+            usage: mehh_ai::Usage::default(),
+            stop_reason: mehh_ai::StopReason::Stop,
+            error_message: None,
+            timestamp: 1,
+        });
+        let mut exec_params = Map::new();
+        exec_params.insert("prompt".into(), json!("Create a plan"));
+        exec_params.insert("mode".into(), json!("planner"));
+        exec_params.insert("objective".into(), json!("Verify end-to-end artifact"));
+        let exec_res = sub
+            .execute("call-planner-e2e", exec_params, CancellationToken::new(), None)
+            .await
+            .expect("planner execute should succeed");
+        let exec_text = match &exec_res.content[0] {
+            mehh_ai::ToolResultContentBlock::Text(t) => t.text.clone(),
+            _ => panic!("expected text output"),
+        };
+        assert!(
+            exec_text.contains("[Artifact saved to ") && exec_text.contains("artifact.md]"),
+            "planner output must announce saved artifact: {exec_text}"
+        );
+        let child_id = exec_res.details.as_ref().expect("details")["subagent"]["child_id"]
+            .as_str()
+            .expect("child_id in details");
+        let e2e_artifact = store.join(child_id).join("artifact.md");
+        assert!(e2e_artifact.is_file(), "e2e planner artifact must exist on disk");
+        let art_body = std::fs::read_to_string(&e2e_artifact).unwrap();
+        assert!(art_body.contains("1. Inspect module"), "got: {art_body}");
     }
 }

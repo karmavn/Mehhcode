@@ -2463,8 +2463,12 @@ impl ToolInspectionManager {
                 } else {
                     ctx.cwd.join(p)
                 };
-                let canon_cwd = std::fs::canonicalize(&ctx.cwd).unwrap_or_else(|_| ctx.cwd.clone());
-                let resolved = std::fs::canonicalize(&joined).unwrap_or(joined);
+                let Ok(canon_cwd) = std::fs::canonicalize(&ctx.cwd) else {
+                    return true;
+                };
+                let Ok(resolved) = std::fs::canonicalize(&joined) else {
+                    return true;
+                };
                 let norm_cwd =
                     mehh_tools::core::context::normalize_path_for_comparison(&canon_cwd);
                 let norm_resolved =
@@ -3032,10 +3036,12 @@ impl ToolInspectionManager {
         };
         let (mut combined_verdict, deny_kind, _, _) =
             self.evaluate_sec_and_perm_only(ctx, &extracted);
+        let mut classifier_required_approval = false;
         if combined_verdict == InspectionVerdict::Allow && self.should_run_auto_classifier(ctx) {
             let classifier_opt = mehh_ai::read_recover(&self.auto_mode_classifier).clone();
             match classifier_opt {
                 None => {
+                    classifier_required_approval = true;
                     combined_verdict = InspectionVerdict::RequireApproval {
                         reason: "Auto Mode classifier is enabled but no auxiliary model is configured"
                             .to_string(),
@@ -3046,6 +3052,7 @@ impl ToolInspectionManager {
                     match classifier.classify(ctx, transcript_intents, cancel).await {
                         AutoClassifierDecision::Allow => {}
                         AutoClassifierDecision::RequireApproval { reason } => {
+                            classifier_required_approval = true;
                             combined_verdict = InspectionVerdict::RequireApproval {
                                 reason,
                                 preview: Some(ctx.tool_name.clone()),
@@ -3157,7 +3164,9 @@ impl ToolInspectionManager {
                     };
                 }
                 let (effective_reason, effective_preview) = match (&sec_verdict, &perm_verdict) {
-                    (InspectionVerdict::Allow, InspectionVerdict::Allow) => {
+                    (InspectionVerdict::Allow, InspectionVerdict::Allow)
+                        if !classifier_required_approval =>
+                    {
                         if let InspectionVerdict::Deny { reason } = self
                             .repetition
                             .inspect_sync_with_discriminator(ctx, fresh_tx_id)
@@ -3176,6 +3185,9 @@ impl ToolInspectionManager {
                             approved_paths: fresh_approved_paths,
                             ..Default::default()
                         };
+                    }
+                    (InspectionVerdict::Allow, InspectionVerdict::Allow) => {
+                        (reason.clone(), preview.clone())
                     }
                     (InspectionVerdict::RequireApproval { reason, preview }, _) => {
                         (reason.clone(), preview.clone())
@@ -7119,12 +7131,14 @@ mod tests {
             cwd: dir.path().to_path_buf(),
             origin: None,
         };
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(dir.path().join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
         let res_read = default_mgr
             .inspect_and_authorize_cancellable(&read_ctx, None, &CancellationToken::new())
             .await;
         assert!(!res_read.block, "workspace read-only tool must skip Auto classifier");
 
-        // 4. Out-of-workspace read must NOT skip Auto classifier.
+        // 4. Out-of-workspace read AND non-existent relative traversal must NOT skip Auto classifier.
         let outside_dir = crate::TempTestDir::new("auto_classifier_outside");
         let outside_read = ToolInspectionContext {
             tool_call_id: "tc-read-out".to_string(),
@@ -7141,5 +7155,73 @@ mod tests {
             default_mgr.should_run_auto_classifier(&outside_read),
             "out-of-workspace read must be classified by Auto classifier"
         );
+        let traversal_read = ToolInspectionContext {
+            tool_call_id: "tc-read-trav".to_string(),
+            tool_name: "read".to_string(),
+            args: serde_json::Map::from_iter([(
+                "path".to_string(),
+                serde_json::json!("../../nonexistent_secret.txt"),
+            )]),
+            is_read_only: Some(true),
+            cwd: dir.path().to_path_buf(),
+            origin: None,
+        };
+        assert!(
+            default_mgr.should_run_auto_classifier(&traversal_read),
+            "non-existent relative traversal must fail closed to Auto classifier"
+        );
+
+        // 5. Interactive ApprovalHandler MUST be invoked (not bypassed!) when classifier returns RequireApproval.
+        struct MockHandler {
+            calls: std::sync::atomic::AtomicUsize,
+            grant: bool,
+        }
+        #[async_trait]
+        impl ApprovalHandler for MockHandler {
+            async fn request_approval(
+                &self,
+                _ctx: &ToolInspectionContext,
+                _reason: &str,
+                _preview: Option<&str>,
+            ) -> bool {
+                self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                self.grant
+            }
+        }
+        let deny_handler = MockHandler {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            grant: false,
+        };
+        let res_interactive_deny = default_mgr
+            .inspect_and_authorize_cancellable(
+                &bash_ctx,
+                Some(&deny_handler),
+                &CancellationToken::new(),
+            )
+            .await;
+        assert_eq!(
+            deny_handler.calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "interactive handler must be called when classifier requires approval"
+        );
+        assert!(res_interactive_deny.block, "denied interactive approval must block");
+
+        let grant_handler = MockHandler {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            grant: true,
+        };
+        let res_interactive_grant = default_mgr
+            .inspect_and_authorize_cancellable(
+                &bash_ctx,
+                Some(&grant_handler),
+                &CancellationToken::new(),
+            )
+            .await;
+        assert_eq!(
+            grant_handler.calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "interactive handler must be called before granting"
+        );
+        assert!(!res_interactive_grant.block, "granted interactive approval must allow");
     }
 }

@@ -644,13 +644,26 @@ impl AgentSession {
                         "read" | "edit" | "write" | "apply_patch"
                     )
                 {
-                    mehh_ai::lock_recover(&after_recent_files).record_tool_call(
-                        &after_cwd,
-                        &after_path_policy,
-                        &owned_ctx.tool_call.name,
-                        &owned_ctx.args,
-                        owned_ctx.result.details.as_ref(),
-                    );
+                    let rf_cwd = after_cwd.clone();
+                    let rf_policy = after_path_policy.clone();
+                    let rf_tool_name = owned_ctx.tool_call.name.clone();
+                    let rf_args = owned_ctx.args.clone();
+                    let rf_details = owned_ctx.result.details.clone();
+                    if let Ok(entries) = tokio::task::spawn_blocking(move || {
+                        super::recent_files::collect_recent_file_entries_blocking(
+                            &rf_cwd,
+                            &rf_policy,
+                            &rf_tool_name,
+                            &rf_args,
+                            rf_details.as_ref(),
+                        )
+                    })
+                    .await
+                    {
+                        if !entries.is_empty() {
+                            mehh_ai::lock_recover(&after_recent_files).push_entries(entries);
+                        }
+                    }
                 }
                 let mut attached_verify_content = None;
                 if matches!(
@@ -745,8 +758,17 @@ impl AgentSession {
                     .messages
                     .iter()
                     .filter(|m| matches!(m, Message::Assistant(_)))
-                    .count()
-                    > initial_assistant_count;
+                    .skip(initial_assistant_count)
+                    .any(|m| {
+                        matches!(
+                            m,
+                            Message::Assistant(a)
+                                if !matches!(
+                                    a.stop_reason,
+                                    mehh_ai::StopReason::Error | mehh_ai::StopReason::Aborted
+                                )
+                        )
+                    });
                 let recent_snapshot = {
                     let mut rf_guard = mehh_ai::lock_recover(&prepare_recent_files);
                     if has_new_assistant {
@@ -846,7 +868,7 @@ impl AgentSession {
                             if let Some(ref mut tr) = tail_tr {
                                 let already_has_rf = tr.content.iter().any(|b| match b {
                                     mehh_ai::ToolResultContentBlock::Text(t) => {
-                                        t.text.contains("<recent_files>")
+                                        t.text.contains(super::recent_files::RECENT_FILES_HEADER)
                                     }
                                     _ => false,
                                 });
@@ -900,57 +922,70 @@ impl AgentSession {
                             drop(tracked_guard);
                             let (tail_span_count, tail_single_block) =
                                 trailing_moim_summary_in_user_message(tail_user);
-                            let already_exact = match desired {
-                                Some(d) => tail_span_count == 1 && tail_single_block == Some(d),
-                                None => tail_span_count == 0,
+                            let has_rf_in_tail = match &tail_user.content {
+                                UserContent::Text(t) => {
+                                    t.contains(super::recent_files::RECENT_FILES_HEADER)
+                                }
+                                UserContent::Blocks(blocks) => blocks.iter().any(|b| match b {
+                                    mehh_ai::UserContentBlock::Text(tc) => tc
+                                        .text
+                                        .contains(super::recent_files::RECENT_FILES_HEADER),
+                                    _ => false,
+                                }),
                             };
-                            if !already_exact {
-                                if let Some(d) = desired {
-                                    if tail_span_count > 0 || prev_block.as_deref() != Some(d) {
+                            if tail_span_count == 0 {
+                                let rf_suffix = recent_manifest
+                                    .as_deref()
+                                    .filter(|_| !has_rf_in_tail);
+                                let effective_desired: Option<String> = match (desired, rf_suffix) {
+                                    (Some(d), Some(rf)) => Some(format!("{d}\n\n{rf}")),
+                                    (Some(d), None) => Some(d.to_string()),
+                                    (None, Some(rf)) => Some(rf.to_string()),
+                                    (None, None) => None,
+                                };
+                                if let Some(ref eff) = effective_desired {
+                                    if desired.is_none() || prev_block.as_deref() != Some(eff.as_str()) {
+                                        let next_tracked = TrackedUserTail {
+                                            timestamp: tail_user.timestamp,
+                                            base_content: tail_user.content.clone(),
+                                            injected_block: Some(eff.clone()),
+                                        };
                                         let mut updated_user = tail_user.clone();
-                                        if tail_span_count == 0 {
-                                            let base_content = updated_user.content.clone();
-                                            let timestamp = updated_user.timestamp;
-                                            append_moim_in_user_message(&mut updated_user, d);
-                                            *mehh_ai::lock_recover(&tracked_user_tail) =
-                                                Some(TrackedUserTail {
-                                                    timestamp,
-                                                    base_content,
-                                                    injected_block: Some(d.to_string()),
-                                                });
-                                        } else {
-                                            replace_moim_in_user_message(&mut updated_user, d);
-                                        }
-                                        tail_replacement = Some(Message::User(updated_user));
-                                    }
-                                } else if tail_span_count > 0 {
-                                    let mut updated_user = tail_user.clone();
-                                    if strip_generated_moim_from_user_message(&mut updated_user) {
+                                        updated_user.content = next_tracked.build_content(Some(eff));
+                                        *mehh_ai::lock_recover(&tracked_user_tail) =
+                                            Some(next_tracked);
                                         tail_replacement = Some(Message::User(updated_user));
                                     }
                                 }
-                            }
-                            if let Some(ref rf_block) = recent_manifest {
-                                let base_u = match tail_replacement.take() {
-                                    Some(Message::User(u)) => u,
-                                    other => {
-                                        tail_replacement = other;
-                                        tail_user.clone()
-                                    }
+                            } else {
+                                let already_exact = match desired {
+                                    Some(d) => tail_span_count == 1 && tail_single_block == Some(d),
+                                    None => tail_span_count == 0,
                                 };
-                                let has_rf = match &base_u.content {
-                                    UserContent::Text(t) => t.contains("<recent_files>"),
-                                    UserContent::Blocks(blocks) => blocks.iter().any(|b| match b {
-                                        mehh_ai::UserContentBlock::Text(tc) => {
-                                            tc.text.contains("<recent_files>")
+                                if !already_exact {
+                                    if let Some(d) = desired {
+                                        if tail_span_count > 0 || prev_block.as_deref() != Some(d) {
+                                            let mut updated_user = tail_user.clone();
+                                            replace_moim_in_user_message(&mut updated_user, d);
+                                            tail_replacement = Some(Message::User(updated_user));
                                         }
-                                        _ => false,
-                                    }),
-                                };
-                                if !has_rf {
-                                    let mut updated_user = base_u;
-                                    append_moim_in_user_message(&mut updated_user, rf_block);
-                                    tail_replacement = Some(Message::User(updated_user));
+                                    } else {
+                                        let mut updated_user = tail_user.clone();
+                                        if strip_generated_moim_from_user_message(&mut updated_user)
+                                        {
+                                            tail_replacement = Some(Message::User(updated_user));
+                                        }
+                                    }
+                                }
+                                if let Some(ref rf_block) = recent_manifest {
+                                    if !has_rf_in_tail {
+                                        let mut updated_user = match tail_replacement.take() {
+                                            Some(Message::User(u)) => u,
+                                            _ => tail_user.clone(),
+                                        };
+                                        append_moim_in_user_message(&mut updated_user, rf_block);
+                                        tail_replacement = Some(Message::User(updated_user));
+                                    }
                                 }
                             }
                         }
@@ -1234,6 +1269,19 @@ impl AgentSession {
         out
     }
 
+    fn has_completed_assistant_message(messages: &[Message]) -> bool {
+        messages.iter().any(|m| {
+            matches!(
+                m,
+                Message::Assistant(a)
+                    if !matches!(
+                        a.stop_reason,
+                        mehh_ai::StopReason::Error | mehh_ai::StopReason::Aborted
+                    )
+            )
+        })
+    }
+
     /// Appends new messages from an agent turn to the session manager (test-only sync helper).
     #[cfg(test)]
     pub fn finish_prompt(&mut self, new_messages: &[Message]) -> Result<()> {
@@ -1251,7 +1299,7 @@ impl AgentSession {
         if !context_edits.is_empty() {
             self.session.append_entries(context_edits)?;
         }
-        if new_messages.iter().any(|m| matches!(m, Message::Assistant(_))) {
+        if Self::has_completed_assistant_message(new_messages) {
             let mut rf_guard = mehh_ai::lock_recover(&self.recent_files);
             if let Some(cid) = rf_guard.pending_compaction_id().map(str::to_string) {
                 rf_guard.mark_hydrated(&cid);
@@ -1270,7 +1318,7 @@ impl AgentSession {
     /// inside `tokio::task::spawn_blocking`.
     pub async fn finish_prompt_async(&mut self, new_messages: &[Message]) -> Result<()> {
         *mehh_ai::lock_recover(&self.active_cancel) = None;
-        if new_messages.iter().any(|m| matches!(m, Message::Assistant(_))) {
+        if Self::has_completed_assistant_message(new_messages) {
             let mut rf_guard = mehh_ai::lock_recover(&self.recent_files);
             if let Some(cid) = rf_guard.pending_compaction_id().map(str::to_string) {
                 rf_guard.mark_hydrated(&cid);

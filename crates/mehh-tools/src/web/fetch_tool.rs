@@ -370,15 +370,25 @@ impl AgentTool for WebFetchTool {
                         )
                         .await
                         {
-                            Ok((provider_id, extracted)) => (
-                                provider_id,
-                                if format == FetchFormat::Text {
-                                    "text/plain".to_string()
-                                } else {
-                                    "text/markdown".to_string()
-                                },
-                                extracted,
-                            ),
+                            Ok((provider_id, extracted, stage2_final_url)) => {
+                                if let Some(u) = stage2_final_url {
+                                    if !checked_urls
+                                        .iter()
+                                        .any(|existing| existing.as_str() == u.as_str())
+                                    {
+                                        checked_urls.push(u);
+                                    }
+                                }
+                                (
+                                    provider_id,
+                                    if format == FetchFormat::Text {
+                                        "text/plain".to_string()
+                                    } else {
+                                        "text/markdown".to_string()
+                                    },
+                                    extracted,
+                                )
+                            }
                             Err(Stage2Error::Cancelled) => {
                                 return Err("Web fetch aborted".to_string())
                             }
@@ -408,15 +418,25 @@ impl AgentTool for WebFetchTool {
                         )
                         .await
                         {
-                            Ok((provider_id, extracted)) => (
-                                provider_id,
-                                if format == FetchFormat::Text {
-                                    "text/plain".to_string()
-                                } else {
-                                    "text/markdown".to_string()
-                                },
-                                extracted,
-                            ),
+                            Ok((provider_id, extracted, stage2_final_url)) => {
+                                if let Some(u) = stage2_final_url {
+                                    if !checked_urls
+                                        .iter()
+                                        .any(|existing| existing.as_str() == u.as_str())
+                                    {
+                                        checked_urls.push(u);
+                                    }
+                                }
+                                (
+                                    provider_id,
+                                    if format == FetchFormat::Text {
+                                        "text/plain".to_string()
+                                    } else {
+                                        "text/markdown".to_string()
+                                    },
+                                    extracted,
+                                )
+                            }
                             Err(Stage2Error::Cancelled) => {
                                 return Err("Web fetch aborted".to_string())
                             }
@@ -881,7 +901,7 @@ async fn run_stage2_extract(
     deadline: Instant,
     cancel: &CancellationToken,
     on_update: Option<&AgentToolUpdateCallback>,
-) -> Result<(String, String), Stage2Error> {
+) -> Result<(String, String, Option<Url>), Stage2Error> {
     if cancel.is_cancelled() {
         return Err(Stage2Error::Cancelled);
     }
@@ -913,7 +933,7 @@ async fn run_stage2_extract(
             other => Stage2Error::Failed(other.to_string()),
         })?;
 
-    if let Some(ref final_u) = extracted.page.final_url {
+    let stage2_final_url = if let Some(ref final_u) = extracted.page.final_url {
         let parsed_final = normalize_and_validate_http_url(final_u)
             .map_err(|e| Stage2Error::PolicyBlocked(format!("Invalid post-redirect URL from extractor: {e}")))?;
         check_url_host_policy(DnsPolicy::PublicOnly, &parsed_final)
@@ -934,7 +954,10 @@ async fn run_stage2_extract(
                     .map_err(Stage2Error::PolicyBlocked)?;
             }
         }
-    }
+        Some(parsed_final)
+    } else {
+        None
+    };
 
     let body = match format {
         FetchFormat::Text => {
@@ -945,7 +968,7 @@ async fn run_stage2_extract(
         }
         FetchFormat::Markdown | FetchFormat::Html => extracted.page.content,
     };
-    Ok((extracted.provider.as_str().to_string(), body))
+    Ok((extracted.provider.as_str().to_string(), body, stage2_final_url))
 }
 
 fn is_disallowed_image_mime(mime: &str) -> bool {
@@ -1803,6 +1826,29 @@ mod tests {
             t_missing.contains("not found"),
             "missing section must inform caller: {t_missing}"
         );
+
+        // 3b. Valid `lines` slice serves from cache; out-of-bounds `lines` returns an error.
+        let mut p_lines = Map::new();
+        p_lines.insert("url".into(), json!(url));
+        p_lines.insert("lines".into(), json!("1-2"));
+        let r_lines = tool
+            .execute("wf_lines", p_lines, CancellationToken::new(), None)
+            .await
+            .unwrap();
+        let t_lines = match &r_lines.content[0] {
+            mehh_ai::ToolResultContentBlock::Text(t) => &t.text,
+            _ => panic!("expected text"),
+        };
+        assert!(t_lines.contains("[Lines 1-2]"), "got: {t_lines}");
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        let mut p_oob = Map::new();
+        p_oob.insert("url".into(), json!(url));
+        p_oob.insert("lines".into(), json!("999-1000"));
+        let r_oob = tool
+            .execute("wf_oob", p_oob, CancellationToken::new(), None)
+            .await;
+        assert!(r_oob.is_err(), "out-of-bounds lines range must error");
 
         // 4. Switching sandbox to NetworkMode::Off blocks the cached hit!
         explicit_net_off.store(true, std::sync::atomic::Ordering::Release);

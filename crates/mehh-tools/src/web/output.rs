@@ -544,7 +544,10 @@ pub(crate) fn extract_line_range(
     }
     let all_lines: Vec<&str> = content.lines().collect();
     if all_lines.is_empty() || start > all_lines.len() {
-        return Ok((start, end.min(all_lines.len()), String::new()));
+        return Err(format!(
+            "Line range {start}-{end} is out of bounds (page has {} lines)",
+            all_lines.len()
+        ));
     }
     let clamped_end = end.min(all_lines.len());
     let mut joined = all_lines[start - 1..clamped_end].join("\n");
@@ -1037,5 +1040,13 @@ mod tests {
         let name_hit = spilled_hit.file_name().unwrap().to_string_lossy().to_string();
         let _ = std::fs::remove_file(&spilled_hit);
         assert!(name_hit.contains("docs-rs"), "got: {name_hit}");
+    }
+
+    #[test]
+    fn extract_line_range_rejects_out_of_bounds_start() {
+        let err = extract_line_range("one\ntwo\nthree", "100-120").unwrap_err();
+        assert!(err.contains("out of bounds"), "got: {err}");
+        let empty_err = extract_line_range("", "1-5").unwrap_err();
+        assert!(empty_err.contains("out of bounds"), "got: {empty_err}");
     }
 }

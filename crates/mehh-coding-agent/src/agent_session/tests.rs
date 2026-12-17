@@ -8056,3 +8056,115 @@ async fn load_skill_is_read_only_respects_skip_skills_and_updates_on_reload_and_
         .expect("finish_prompt_async skills_dirty must sync skills_handle");
     assert!(format!("{:?}", res_gamma.content).contains("Gamma body"));
 }
+
+#[tokio::test]
+async fn recent_files_preserves_literal_tags_and_does_not_hydrate_on_error_assistant() {
+    let dir = crate::TempTestDir::new("recent_files_literal_and_err");
+    std::fs::write(dir.path().join("a.rs"), "pub fn a() {}\n").unwrap();
+    let mut session = AgentSession::new_with_trust(
+        dir.path().to_path_buf(),
+        faux_model(),
+        Arc::new(FauxProvider::new()),
+        SessionManager::in_memory(dir.path()),
+        Settings::default(),
+        true,
+    );
+
+    // 1. Literal <recent_files> in User and ToolResult must survive strip_recent_files_from_messages,
+    //    while an appended generated RECENT_FILES_HEADER block is stripped cleanly.
+    let generated_block = format!(
+        "{}- a.rs (read)\n</recent_files>",
+        crate::agent_session::recent_files::RECENT_FILES_HEADER
+    );
+    let literal_user = Message::User(UserMessage {
+        content: UserContent::Text(format!(
+            "Check <recent_files>literal</recent_files>\n\n{generated_block}"
+        )),
+        timestamp: 1,
+    });
+    let literal_tr = Message::ToolResult(mehh_ai::ToolResultMessage {
+        tool_call_id: "tc-1".to_string(),
+        tool_name: "read".to_string(),
+        content: vec![mehh_ai::ToolResultContentBlock::Text(mehh_ai::TextContent {
+            text: format!(
+                "file body has <recent_files>example</recent_files>\n\n{generated_block}"
+            ),
+            text_signature: None,
+        })],
+        details: None,
+        is_error: false,
+        duration_ms: None,
+        usage: None,
+        timestamp: 2,
+    });
+    let stripped = crate::agent_session::recent_files::strip_recent_files_from_messages(&[
+        literal_user,
+        literal_tr,
+    ]);
+    match &stripped[0] {
+        Message::User(u) => match &u.content {
+            UserContent::Text(t) => {
+                assert!(t.contains("<recent_files>literal</recent_files>"), "got: {t}");
+                assert!(!t.contains("Post-compaction active working set"), "got: {t}");
+            }
+            _ => panic!("expected text"),
+        },
+        _ => panic!("expected user"),
+    }
+    match &stripped[1] {
+        Message::ToolResult(tr) => match &tr.content[0] {
+            mehh_ai::ToolResultContentBlock::Text(t) => {
+                assert!(t.text.contains("<recent_files>example</recent_files>"), "got: {}", t.text);
+                assert!(!t.text.contains("Post-compaction active working set"), "got: {}", t.text);
+            }
+            _ => panic!("expected text"),
+        },
+        _ => panic!("expected tool result"),
+    }
+
+    // 2. An Error AssistantMessage must NOT mark pending compaction as hydrated.
+    session
+        .session
+        .append_entries([crate::session::SessionEntryKind::Message {
+            message: Message::User(UserMessage {
+                content: UserContent::Text("hi".to_string()),
+                timestamp: 10,
+            }),
+        }])
+        .unwrap();
+    let kept_id = session.session.leaf_id().unwrap().to_string();
+    session
+        .apply_prepared_compaction_async("sum".to_string(), kept_id, 50)
+        .await
+        .unwrap();
+    {
+        let path_policy = session.path_policy();
+        let mut rf = mehh_ai::lock_recover(&session.recent_files);
+        rf.record_tool_call(
+            dir.path(),
+            &path_policy,
+            "read",
+            &serde_json::Map::from_iter([("path".to_string(), serde_json::json!("a.rs"))]),
+            None,
+        );
+        assert!(rf.pending_compaction_id().is_some());
+    }
+    let err_ast = Message::Assistant(mehh_ai::AssistantMessage {
+        content: Vec::new(),
+        api: session.model.api.clone(),
+        provider: session.model.provider.clone(),
+        model: session.model.id.clone(),
+        response_id: None,
+        usage: mehh_ai::Usage::default(),
+        stop_reason: mehh_ai::StopReason::Error,
+        error_message: Some("503".to_string()),
+        timestamp: 11,
+    });
+    session.finish_prompt_async(&[err_ast]).await.unwrap();
+    assert!(
+        mehh_ai::lock_recover(&session.recent_files)
+            .pending_compaction_id()
+            .is_some(),
+        "Error assistant message must not consume pending <recent_files> hydration"
+    );
+}

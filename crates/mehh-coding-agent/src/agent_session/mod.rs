@@ -63,31 +63,41 @@ mod recent_files {
             self.last_hydrated_compaction_id = Some(compaction_id.to_string());
         }
 
-        pub(crate) fn record_tool_call(
-            &mut self,
+        pub(crate) fn collect_recent_file_entries_blocking(
             cwd: &Path,
             path_policy: &PathPolicy,
             tool_name: &str,
             args: &serde_json::Map<String, serde_json::Value>,
             details: Option<&serde_json::Value>,
-        ) {
+        ) -> Vec<RecentFileEntry> {
+            let mut out = Vec::new();
             match tool_name {
                 "read" => {
                     if let Some(raw) = args.get("path").and_then(|v| v.as_str()) {
                         let offset = args.get("offset").and_then(|v| v.as_u64());
                         let limit = args.get("limit").and_then(|v| v.as_u64());
                         let range_hint = match (offset, limit) {
-                            (Some(o), Some(l)) => Some(format!("L{o}-{}", o.saturating_add(l).saturating_sub(1))),
+                            (Some(o), Some(l)) => {
+                                Some(format!("L{o}-{}", o.saturating_add(l).saturating_sub(1)))
+                            }
                             (Some(o), None) => Some(format!("L{o}+")),
                             (None, Some(l)) => Some(format!("L1-{l}")),
                             (None, None) => None,
                         };
-                        self.push_path(cwd, path_policy, raw, "read", range_hint);
+                        if let Some(entry) =
+                            resolve_recent_entry(cwd, path_policy, raw, "read", range_hint)
+                        {
+                            out.push(entry);
+                        }
                     }
                 }
                 "edit" | "write" => {
                     if let Some(raw) = args.get("path").and_then(|v| v.as_str()) {
-                        self.push_path(cwd, path_policy, raw, tool_name, None);
+                        if let Some(entry) =
+                            resolve_recent_entry(cwd, path_policy, raw, tool_name, None)
+                        {
+                            out.push(entry);
+                        }
                     }
                 }
                 "apply_patch" => {
@@ -101,80 +111,126 @@ mod recent_files {
                                 continue;
                             }
                             if let Some(raw) = item.get("path").and_then(|v| v.as_str()) {
-                                self.push_path(cwd, path_policy, raw, "apply_patch", None);
+                                if let Some(entry) = resolve_recent_entry(
+                                    cwd,
+                                    path_policy,
+                                    raw,
+                                    "apply_patch",
+                                    None,
+                                ) {
+                                    out.push(entry);
+                                }
                             }
                         }
                     }
                 }
                 _ => {}
             }
+            out
         }
 
-        fn push_path(
+        pub(crate) fn push_entries(&mut self, entries: Vec<RecentFileEntry>) {
+            for entry in entries {
+                let norm_target = normalize_path_for_comparison(&entry.path);
+                self.entries
+                    .retain(|e| normalize_path_for_comparison(&e.path) != norm_target);
+                self.entries.push_front(entry);
+                while self.entries.len() > MAX_RECENT_FILES {
+                    self.entries.pop_back();
+                }
+            }
+        }
+
+        #[cfg_attr(not(test), allow(dead_code))]
+        pub(crate) fn record_tool_call(
             &mut self,
             cwd: &Path,
             path_policy: &PathPolicy,
-            raw_path: &str,
-            action: &str,
-            range_hint: Option<String>,
+            tool_name: &str,
+            args: &serde_json::Map<String, serde_json::Value>,
+            details: Option<&serde_json::Value>,
         ) {
-            let trimmed = raw_path.trim();
-            if trimmed.is_empty() {
-                return;
-            }
-            let p = Path::new(trimmed);
-            let joined = if p.is_absolute() {
-                p.to_path_buf()
-            } else {
-                cwd.join(p)
-            };
-            let Ok(canon_cwd) = std::fs::canonicalize(cwd) else {
-                return;
-            };
-            let Ok(canon_target) = std::fs::canonicalize(&joined) else {
-                return;
-            };
-            let norm_cwd = normalize_path_for_comparison(&canon_cwd);
-            let norm_target = normalize_path_for_comparison(&canon_target);
-            if !norm_target.starts_with(&norm_cwd) || !canon_target.is_file() {
-                return;
-            }
-            if path_policy.validate(&canon_target).is_err() {
-                return;
-            }
-            let clean_str = crate::settings::strip_windows_verbatim_prefix(
-                &canon_target.to_string_lossy(),
-            )
-            .into_owned();
-            if crate::tool_inspection::is_protected_resolved_path(&clean_str) {
-                return;
-            }
-            let clean_cwd_str = crate::settings::strip_windows_verbatim_prefix(
-                &canon_cwd.to_string_lossy(),
-            )
-            .into_owned();
-            let rel = PathBuf::from(&clean_str)
-                .strip_prefix(PathBuf::from(&clean_cwd_str))
-                .map(|r| r.to_string_lossy().replace('\\', "/"))
-                .unwrap_or_else(|_| clean_str.replace('\\', "/"));
-            if rel.is_empty() {
-                return;
-            }
-
-            self.entries.retain(|e| {
-                normalize_path_for_comparison(&e.path) != norm_target
-            });
-            self.entries.push_front(RecentFileEntry {
-                path: canon_target,
-                rel_display: rel,
-                last_action: action.to_string(),
-                range_hint,
-            });
-            while self.entries.len() > MAX_RECENT_FILES {
-                self.entries.pop_back();
-            }
+            let entries = Self::collect_recent_file_entries_blocking(
+                cwd,
+                path_policy,
+                tool_name,
+                args,
+                details,
+            );
+            self.push_entries(entries);
         }
+    }
 
+    pub(crate) fn collect_recent_file_entries_blocking(
+        cwd: &Path,
+        path_policy: &PathPolicy,
+        tool_name: &str,
+        args: &serde_json::Map<String, serde_json::Value>,
+        details: Option<&serde_json::Value>,
+    ) -> Vec<RecentFileEntry> {
+        RecentFilesTracker::collect_recent_file_entries_blocking(
+            cwd,
+            path_policy,
+            tool_name,
+            args,
+            details,
+        )
+    }
+
+    fn resolve_recent_entry(
+        cwd: &Path,
+        path_policy: &PathPolicy,
+        raw_path: &str,
+        action: &str,
+        range_hint: Option<String>,
+    ) -> Option<RecentFileEntry> {
+        let trimmed = raw_path.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let p = Path::new(trimmed);
+        let joined = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            cwd.join(p)
+        };
+        let canon_cwd = std::fs::canonicalize(cwd).ok()?;
+        let canon_target = std::fs::canonicalize(&joined).ok()?;
+        let norm_cwd = normalize_path_for_comparison(&canon_cwd);
+        let norm_target = normalize_path_for_comparison(&canon_target);
+        if !norm_target.starts_with(&norm_cwd) || !canon_target.is_file() {
+            return None;
+        }
+        if path_policy.validate(&canon_target).is_err() {
+            return None;
+        }
+        let clean_str = crate::settings::strip_windows_verbatim_prefix(
+            &canon_target.to_string_lossy(),
+        )
+        .into_owned();
+        if crate::tool_inspection::is_protected_resolved_path(&clean_str) {
+            return None;
+        }
+        let clean_cwd_str = crate::settings::strip_windows_verbatim_prefix(
+            &canon_cwd.to_string_lossy(),
+        )
+        .into_owned();
+        let rel = PathBuf::from(&clean_str)
+            .strip_prefix(PathBuf::from(&clean_cwd_str))
+            .map(|r| r.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_else(|_| clean_str.replace('\\', "/"));
+        if rel.is_empty() {
+            return None;
+        }
+        Some(RecentFileEntry {
+            path: canon_target,
+            rel_display: rel,
+            last_action: action.to_string(),
+            range_hint,
+        })
+    }
+
+    impl RecentFilesTracker {
         pub(crate) fn snapshot_for_hydration(
             &self,
         ) -> Option<(String, Vec<RecentFileEntry>)> {
@@ -185,6 +241,10 @@ mod recent_files {
             Some((cid, self.entries.iter().cloned().collect()))
         }
     }
+
+    pub(crate) const RECENT_FILES_HEADER: &str =
+        "<recent_files>\nPost-compaction active working set (most recent first):\n";
+    const RECENT_FILES_FOOTER: &str = "\n</recent_files>";
 
     pub(crate) fn build_manifest_blocking(
         cwd: &Path,
@@ -278,8 +338,8 @@ mod recent_files {
             return None;
         }
 
-        let header = "<recent_files>\nPost-compaction active working set (most recent first):\n";
-        let footer = "\n</recent_files>";
+        let header = RECENT_FILES_HEADER;
+        let footer = RECENT_FILES_FOOTER;
         let mut out = String::from(header);
         for line in lines {
             if out.len() + line.len() + 1 + footer.len() > MAX_RECENT_FILES_MANIFEST_BYTES {
@@ -290,24 +350,33 @@ mod recent_files {
             }
             out.push_str(&line);
         }
+        if out.len() == header.len() {
+            return None;
+        }
         out.push_str(footer);
         Some(out)
     }
 
     pub(crate) fn strip_recent_files_from_text(text: &str) -> Option<String> {
-        let start = text.find("<recent_files>")?;
-        let after_start = &text[start..];
-        let end_rel = after_start.find("</recent_files>")?;
-        let end = start + end_rel + "</recent_files>".len();
-        let before = text[..start].trim_end_matches(['\r', '\n']);
-        let after = text[end..].trim_start_matches(['\r', '\n']);
-        let combined = match (before.is_empty(), after.is_empty()) {
-            (true, true) => String::new(),
-            (false, true) => before.to_string(),
-            (true, false) => after.to_string(),
-            (false, false) => format!("{before}\n\n{after}"),
-        };
-        Some(combined)
+        let mut cur = text.to_string();
+        let mut changed = false;
+        while let Some(start) = cur.find(RECENT_FILES_HEADER) {
+            let search_from = start + RECENT_FILES_HEADER.len();
+            let Some(end_rel) = cur[search_from..].find("</recent_files>") else {
+                break;
+            };
+            let end = search_from + end_rel + "</recent_files>".len();
+            let before = cur[..start].trim_end_matches(['\r', '\n']);
+            let after = cur[end..].trim_start_matches(['\r', '\n']);
+            cur = match (before.is_empty(), after.is_empty()) {
+                (true, true) => String::new(),
+                (false, true) => before.to_string(),
+                (true, false) => after.to_string(),
+                (false, false) => format!("{before}\n\n{after}"),
+            };
+            changed = true;
+        }
+        changed.then_some(cur)
     }
 
     pub(crate) fn strip_recent_files_from_messages(messages: &[mehh_ai::Message]) -> Vec<mehh_ai::Message> {
@@ -3211,9 +3280,10 @@ impl LlmAutoModeClassifier {
             reasoning,
             ..Default::default()
         };
+        let stage_cancel = cancel.child_token();
         let mut rx = aux
             .provider
-            .stream(&aux.model, &ctx, &opts, cancel.clone());
+            .stream(&aux.model, &ctx, &opts, stage_cancel.clone());
         let fut = async {
             while let Some(ev) = rx.next().await {
                 match ev {
@@ -3245,7 +3315,10 @@ impl LlmAutoModeClassifier {
             res = tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), fut) => {
                 match res {
                     Ok(inner) => inner,
-                    Err(_) => Err(format!("classifier timed out after {timeout_secs}s")),
+                    Err(_) => {
+                        stage_cancel.cancel();
+                        Err(format!("classifier timed out after {timeout_secs}s"))
+                    }
                 }
             }
         }
@@ -3322,19 +3395,21 @@ impl crate::tool_inspection::AutoModeClassifier for LlmAutoModeClassifier {
         let last_line = s2.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
         if last_line.eq_ignore_ascii_case("ALLOW") {
             crate::tool_inspection::AutoClassifierDecision::Allow
-        } else if let Some(reason) = last_line
-            .strip_prefix("DENY:")
-            .or_else(|| last_line.strip_prefix("deny:"))
-        {
-            crate::tool_inspection::AutoClassifierDecision::Deny {
-                reason: format!("Auto Mode classifier denied: {}", reason.trim()),
-            }
-        } else if let Some(reason) = last_line
-            .strip_prefix("APPROVE:")
-            .or_else(|| last_line.strip_prefix("approve:"))
-        {
-            crate::tool_inspection::AutoClassifierDecision::RequireApproval {
-                reason: reason.trim().to_string(),
+        } else if let Some((prefix, reason)) = last_line.split_once(':') {
+            let p = prefix.trim();
+            if p.eq_ignore_ascii_case("DENY") {
+                crate::tool_inspection::AutoClassifierDecision::Deny {
+                    reason: format!("Auto Mode classifier denied: {}", reason.trim()),
+                }
+            } else if p.eq_ignore_ascii_case("APPROVE") {
+                crate::tool_inspection::AutoClassifierDecision::RequireApproval {
+                    reason: reason.trim().to_string(),
+                }
+            } else {
+                crate::tool_inspection::AutoClassifierDecision::RequireApproval {
+                    reason: "Auto Mode Stage 2 classifier returned ambiguous verdict (fail-closed)"
+                        .to_string(),
+                }
             }
         } else {
             crate::tool_inspection::AutoClassifierDecision::RequireApproval {

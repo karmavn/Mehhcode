@@ -122,18 +122,23 @@ pub(super) struct ChildOutcome {
     pub(super) usage: Usage,
     files_touched: Vec<String>,
     files_read: Vec<String>,
+    artifact_path: Option<std::path::PathBuf>,
 }
 
 impl ChildOutcome {
     pub(super) fn metadata_json(&self) -> Value {
-        json!({
+        let mut val = json!({
             "summary": self.summary,
             "status": self.status,
             "files_touched": self.files_touched,
             "files_read": self.files_read,
             "turns_used": self.turns_used,
             "usage": self.usage,
-        })
+        });
+        if let Some(ref artifact) = self.artifact_path {
+            val["artifact"] = json!(artifact);
+        }
+        val
     }
 
     fn status_line(&self) -> String {
@@ -159,7 +164,14 @@ impl ChildOutcome {
     }
 
     pub(super) fn result_text(&self) -> String {
-        format!("{}\n\n{}", self.summary, self.status_line())
+        let mut out = format!("{}\n\n{}", self.summary, self.status_line());
+        if let Some(ref artifact_path) = self.artifact_path {
+            out.push_str(&format!(
+                "\n\n[Artifact saved to {}]",
+                artifact_path.to_string_lossy().replace('\\', "/")
+            ));
+        }
+        out
     }
 }
 
@@ -475,6 +487,18 @@ impl SubagentTool {
             })
     }
 
+    pub(super) fn maybe_write_mode_artifact(
+        cwd: &Path,
+        mode: &str,
+        agent_id: &str,
+        text: &str,
+    ) -> Option<std::path::PathBuf> {
+        if !matches!(mode, "planner" | "evaluator") || text.trim().is_empty() {
+            return None;
+        }
+        crate::subagent_lifecycle::write_subagent_artifact(cwd, agent_id, text).ok()
+    }
+
     pub(super) fn finalize_subagent_run(
         cwd: &Path,
         manifest: &mut SubagentManifest,
@@ -484,23 +508,16 @@ impl SubagentTool {
         on_update: Option<&AgentToolUpdateCallback>,
         prefix: &str,
     ) -> Result<String, String> {
-        let mut artifact_note: Option<String> = None;
-        if matches!(manifest.mode.as_str(), "planner" | "evaluator") {
-            if let Ok(ref text) = outcome {
-                if !text.trim().is_empty() {
-                    if let Ok(artifact_path) = crate::subagent_lifecycle::write_subagent_artifact(
-                        cwd,
-                        &manifest.agent_id,
-                        text,
-                    ) {
-                        artifact_note = Some(format!(
-                            "\n\n[Artifact saved to {}]",
-                            artifact_path.to_string_lossy().replace('\\', "/")
-                        ));
-                    }
-                }
-            }
-        }
+        let artifact_note = outcome
+            .as_ref()
+            .ok()
+            .and_then(|text| Self::maybe_write_mode_artifact(cwd, &manifest.mode, &manifest.agent_id, text))
+            .map(|artifact_path| {
+                format!(
+                    "\n\n[Artifact saved to {}]",
+                    artifact_path.to_string_lossy().replace('\\', "/")
+                )
+            });
         Self::finalize_subagent_manifest(
             cwd, manifest, events, &outcome, cancel, on_update, prefix,
         )?;
@@ -1347,6 +1364,7 @@ impl SubagentTool {
             usage: usage.clone(),
             files_touched: input.files_touched,
             files_read: input.files_read,
+            artifact_path: None,
         })
     }
 
@@ -1455,6 +1473,7 @@ impl SubagentTool {
                             usage: usage.clone(),
                             files_touched,
                             files_read,
+                            artifact_path: None,
                         })
                     } else {
                         // Force-finalize: the budget ended on a tool-call-only message.
@@ -1480,6 +1499,22 @@ impl SubagentTool {
             }
         }
         .await;
+
+        let mut outcome = outcome;
+        if let Ok(ref mut child_outcome) = outcome {
+            if matches!(manifest.mode.as_str(), "planner" | "evaluator") {
+                let cwd_copy = self.cwd.clone();
+                let mode_copy = manifest.mode.clone();
+                let id_copy = manifest.agent_id.clone();
+                let summary_copy = child_outcome.summary.clone();
+                child_outcome.artifact_path = tokio::task::spawn_blocking(move || {
+                    Self::maybe_write_mode_artifact(&cwd_copy, &mode_copy, &id_copy, &summary_copy)
+                })
+                .await
+                .ok()
+                .flatten();
+            }
+        }
 
         let text_outcome = outcome
             .as_ref()
@@ -1537,6 +1572,7 @@ mod tests {
             usage,
             files_touched: Vec::new(),
             files_read: Vec::new(),
+            artifact_path: None,
         };
         assert!(
             outcome.status_line().contains("tokens_in=150"),

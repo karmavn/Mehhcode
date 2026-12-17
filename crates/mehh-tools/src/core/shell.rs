@@ -870,22 +870,27 @@ pub(crate) async fn execute_shell_tool(
     let sandbox_cfg = mehh_ai::read_recover(sandbox_config).clone();
 
     let (mut outcome, from_readonly_fast_path) = {
-        let kind_copy = kind;
-        let cwd_copy = cwd.to_path_buf();
-        let policy_copy = path_policy.clone();
-        let sb_shared = std::sync::Arc::clone(sandbox_config);
-        let cmd_copy = command.to_string();
-        let fast_opt = tokio::task::spawn_blocking(move || {
-            try_run_readonly_micro_command(
-                kind_copy,
-                &cwd_copy,
-                &policy_copy,
-                &sb_shared,
-                &cmd_copy,
-            )
-        })
-        .await
-        .map_err(|e| format!("Micro-command task failed: {e}"))?;
+        let fast_opt = if !cancel.is_cancelled() && may_be_readonly_micro_command(kind, command)
+        {
+            let kind_copy = kind;
+            let cwd_copy = cwd.to_path_buf();
+            let policy_copy = path_policy.clone();
+            let sb_shared = std::sync::Arc::clone(sandbox_config);
+            let cmd_copy = command.to_string();
+            tokio::task::spawn_blocking(move || {
+                try_run_readonly_micro_command(
+                    kind_copy,
+                    &cwd_copy,
+                    &policy_copy,
+                    &sb_shared,
+                    &cmd_copy,
+                )
+            })
+            .await
+            .map_err(|e| format!("Micro-command task failed: {e}"))?
+        } else {
+            None
+        };
         if let Some(fast_res) = fast_opt {
             (fast_res?, true)
         } else {
@@ -1008,10 +1013,32 @@ pub(crate) fn fold_compact_shell_output(text: &str) -> String {
     out.join("\n")
 }
 
+const MAX_MICRO_FILE_BYTES: u64 = 4 * 1024 * 1024;
+
+fn may_be_readonly_micro_command(kind: ShellKind, command: &str) -> bool {
+    if !matches!(kind, ShellKind::PosixSh | ShellKind::WindowsPowerShellCompat) {
+        return false;
+    }
+    let Some(tokens) = tokenize_simple_micro_command(command) else {
+        return false;
+    };
+    matches!(
+        tokens[0].as_str(),
+        "pwd" | "true" | "false" | "basename" | "dirname" | "echo" | "wc" | "head" | "tail" | "cat"
+    )
+}
+
+fn parse_nonneg_digits(s: &str) -> Option<usize> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse::<usize>().ok()
+}
+
 fn tokenize_simple_micro_command(command: &str) -> Option<Vec<String>> {
     const METACHARS: &[char] = &[
-        '|', '&', ';', '<', '>', '`', '$', '(', ')', '\n', '\r', '*', '?', '[', ']', '~', '=',
-        '\\',
+        '|', '&', ';', '<', '>', '`', '$', '(', ')', '{', '}', '#', '\0', '\n', '\r', '*', '?',
+        '[', ']', '~', '=', '\\',
     ];
     if command.chars().any(|c| METACHARS.contains(&c)) {
         return None;
@@ -1059,12 +1086,8 @@ fn tokenize_simple_micro_command(command: &str) -> Option<Vec<String>> {
 }
 
 fn is_sensitive_micro_path(path: &Path) -> bool {
-    let comps: Vec<String> = path
-        .components()
-        .map(|c| c.as_os_str().to_string_lossy().to_string())
-        .collect();
-    for (idx, s) in comps.iter().enumerate() {
-        let lower = s.to_ascii_lowercase();
+    for c in path.components() {
+        let lower = c.as_os_str().to_string_lossy().to_ascii_lowercase();
         if lower == ".env"
             || lower.starts_with(".env.")
             || matches!(
@@ -1084,12 +1107,6 @@ fn is_sensitive_micro_path(path: &Path) -> bool {
         {
             return true;
         }
-        if lower == "auth.json"
-            && idx > 0
-            && comps[idx - 1].eq_ignore_ascii_case(".mehh")
-        {
-            return true;
-        }
     }
     false
 }
@@ -1100,7 +1117,6 @@ fn read_micro_text_file(
     sandbox_config: &crate::SharedSandboxConfig,
     raw_arg: &str,
 ) -> Option<Result<String, String>> {
-    const MAX_MICRO_FILE_BYTES: u64 = 4 * 1024 * 1024;
     if raw_arg.starts_with('-') {
         return None;
     }
@@ -1112,19 +1128,20 @@ fn read_micro_text_file(
         raw_arg,
     )
     .ok()?;
+    let canon_resolved = std::fs::canonicalize(&resolved).ok()?;
     let norm_cwd = crate::core::context::normalize_path_for_comparison(&canon_cwd);
-    let norm_resolved = crate::core::context::normalize_path_for_comparison(&resolved);
+    let norm_resolved = crate::core::context::normalize_path_for_comparison(&canon_resolved);
     if !norm_resolved.starts_with(&norm_cwd) {
         return None;
     }
-    if is_sensitive_micro_path(Path::new(raw_arg)) || is_sensitive_micro_path(&resolved) {
+    if is_sensitive_micro_path(Path::new(raw_arg)) || is_sensitive_micro_path(&canon_resolved) {
         return None;
     }
-    let meta = std::fs::metadata(&resolved).ok()?;
+    let meta = std::fs::metadata(&canon_resolved).ok()?;
     if !meta.is_file() || meta.len() > MAX_MICRO_FILE_BYTES {
         return None;
     }
-    let bytes = std::fs::read(&resolved).ok()?;
+    let bytes = std::fs::read(&canon_resolved).ok()?;
     if bytes.contains(&0) {
         return None;
     }
@@ -1185,6 +1202,9 @@ pub(crate) fn try_run_readonly_micro_command(
     command: &str,
 ) -> Option<Result<ShellOutcome, String>> {
     if !matches!(kind, ShellKind::PosixSh | ShellKind::WindowsPowerShellCompat) {
+        return None;
+    }
+    if !cwd.is_dir() {
         return None;
     }
     let tokens = tokenize_simple_micro_command(command)?;
@@ -1309,13 +1329,13 @@ pub(crate) fn try_run_readonly_micro_command(
                 let a = args[i].as_str();
                 if a == "-n" {
                     let n_str = args.get(i + 1)?;
-                    count = n_str.parse::<usize>().ok()?;
+                    count = parse_nonneg_digits(n_str)?;
                     i += 2;
                 } else if let Some(rest) = a.strip_prefix("-n") {
-                    count = rest.parse::<usize>().ok()?;
+                    count = parse_nonneg_digits(rest)?;
                     i += 1;
                 } else if let Some(rest) = a.strip_prefix('-') {
-                    count = rest.parse::<usize>().ok()?;
+                    count = parse_nonneg_digits(rest)?;
                     i += 1;
                 } else {
                     files.push(a);
@@ -1352,12 +1372,17 @@ pub(crate) fn try_run_readonly_micro_command(
                 return None;
             }
             let mut out = String::new();
+            let mut total_bytes = 0usize;
             let mut line_num = 1usize;
             for f in files {
                 let text = match read_micro_text_file(cwd, path_policy, sandbox_config, f)? {
                     Ok(t) => t,
                     Err(e) => return Some(Err(e)),
                 };
+                total_bytes = total_bytes.saturating_add(text.len());
+                if total_bytes as u64 > MAX_MICRO_FILE_BYTES {
+                    return None;
+                }
                 if number_lines {
                     for l in text.lines() {
                         out.push_str(&format!("{line_num:>6}\t{l}\n"));
@@ -2905,18 +2930,131 @@ test result: FAILED. 1 passed; 1 failed\n";
         )
         .is_none());
 
-        // Metacharacters / globs / vars fall back (None).
+        // Metacharacters / globs / vars / braces / comments fall back (None).
         for cmd in [
             "cat hello.txt | wc -l",
             "cat hello.txt > out.txt",
             "echo $HOME",
             "cat *.txt",
             "pwd && ls",
+            "echo {a,b}",
+            "echo hello # comment",
+            "tail -n +2 hello.txt",
+            "tail -n+2 hello.txt",
         ] {
             assert!(
                 try_run_readonly_micro_command(ShellKind::PosixSh, ws, &policy, &sb, cmd).is_none(),
                 "must fall back on `{cmd}`"
             );
+        }
+
+        // Missing cwd must fall back (None) even for non-file builtins.
+        let missing_cwd = ws.join("does_not_exist");
+        assert!(
+            try_run_readonly_micro_command(ShellKind::PosixSh, &missing_cwd, &policy, &sb, "pwd")
+                .is_none()
+        );
+        assert!(
+            try_run_readonly_micro_command(
+                ShellKind::PosixSh,
+                &missing_cwd,
+                &policy,
+                &sb,
+                "echo hi"
+            )
+            .is_none()
+        );
+
+        // `cat ../outside.txt` under PathPolicy::Unrestricted must fall back (None).
+        let outside_parent = crate::TempTestDir::new("micro_rel_parent");
+        let sub_ws = outside_parent.path().join("ws");
+        std::fs::create_dir_all(&sub_ws).unwrap();
+        std::fs::write(outside_parent.path().join("outside.txt"), "secret\n").unwrap();
+        let unrestricted = crate::core::context::PathPolicy::Unrestricted;
+        assert!(
+            try_run_readonly_micro_command(
+                ShellKind::PosixSh,
+                &sub_ws,
+                &unrestricted,
+                &sb,
+                "cat ../outside.txt",
+            )
+            .is_none(),
+            "cat ../outside.txt must not read outside cwd in-process"
+        );
+
+        // Symlink escapes (to outside cwd and to .env) must fall back (None).
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(
+                outside_parent.path().join("outside.txt"),
+                sub_ws.join("link_out.txt"),
+            )
+            .unwrap();
+            assert!(
+                try_run_readonly_micro_command(
+                    ShellKind::PosixSh,
+                    &sub_ws,
+                    &policy,
+                    &sb,
+                    "cat link_out.txt",
+                )
+                .is_none(),
+                "symlink to outside cwd must fall back"
+            );
+            std::fs::write(sub_ws.join(".env"), "SECRET=1\n").unwrap();
+            std::os::unix::fs::symlink(sub_ws.join(".env"), sub_ws.join("benign.txt")).unwrap();
+            assert!(
+                try_run_readonly_micro_command(
+                    ShellKind::PosixSh,
+                    &sub_ws,
+                    &policy,
+                    &sb,
+                    "cat benign.txt",
+                )
+                .is_none(),
+                "symlink to .env must fall back"
+            );
+        }
+        #[cfg(windows)]
+        {
+            if std::os::windows::fs::symlink_file(
+                outside_parent.path().join("outside.txt"),
+                sub_ws.join("link_out.txt"),
+            )
+            .is_ok()
+            {
+                assert!(
+                    try_run_readonly_micro_command(
+                        ShellKind::PosixSh,
+                        &sub_ws,
+                        &policy,
+                        &sb,
+                        "cat link_out.txt",
+                    )
+                    .is_none(),
+                    "symlink to outside cwd must fall back"
+                );
+            }
+            std::fs::write(sub_ws.join(".env"), "SECRET=1\n").unwrap();
+            if std::os::windows::fs::symlink_file(
+                sub_ws.join(".env"),
+                sub_ws.join("benign.txt"),
+            )
+            .is_ok()
+            {
+                assert!(
+                    try_run_readonly_micro_command(
+                        ShellKind::PosixSh,
+                        &sub_ws,
+                        &policy,
+                        &sb,
+                        "cat benign.txt",
+                    )
+                    .is_none(),
+                    "symlink to .env must fall back"
+                );
+            }
         }
 
         // Protected paths (.env) must not be read in-process (either Err or None fallback).
