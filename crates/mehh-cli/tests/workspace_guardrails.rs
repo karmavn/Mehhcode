@@ -280,6 +280,8 @@ fn allowed_crate_layers() -> BTreeMap<&'static str, BTreeSet<&'static str>> {
     map.insert("mehh-execpolicy", BTreeSet::new());
     map.insert("mehh-sandbox", BTreeSet::new());
     map.insert("mehh-tui", BTreeSet::new());
+    // Vendored Mehhsearch fork: depends on no internal mehh-* crate.
+    map.insert("mehh-search", BTreeSet::new());
     // Layer 1: core agent loop
     map.insert("mehh-agent", BTreeSet::from(["mehh-ai"]));
     // Layer 2: capabilities (no cross-dependencies, no mehh-tui or mehh-coding-agent)
@@ -289,7 +291,7 @@ fn allowed_crate_layers() -> BTreeMap<&'static str, BTreeSet<&'static str>> {
     );
     map.insert(
         "mehh-tools",
-        BTreeSet::from(["mehh-agent", "mehh-ai", "mehh-sandbox"]),
+        BTreeSet::from(["mehh-agent", "mehh-ai", "mehh-sandbox", "mehh-search"]),
     );
     // Layer 3: session/TUI orchestration
     map.insert(
@@ -1356,6 +1358,14 @@ fn collect_crate_production_rs_files(root: &Path) -> Vec<(String, PathBuf)> {
     for entry in fs::read_dir(&crates_dir).expect("crates/ directory must exist") {
         let entry = entry.expect("crate dir entry must be readable");
         let crate_path = entry.path();
+        // Exemption: the vendored Mehhsearch fork (`crates/mehh-search`) is
+        // scanned by its own gate suites, not the production file-scan
+        // guards (stdout, emoji, BOM-strip, HTTP constructors, unsafe,
+        // lint-silencing) — upstream code violates those by design density.
+        // Layer registration and license checks still apply to it.
+        if entry.file_name() == "mehh-search" {
+            continue;
+        }
         let src_dir = crate_path.join("src");
         if src_dir.is_dir() {
             collect_files_with_extensions(&src_dir, &["rs"], &mut rs_files);
@@ -1458,6 +1468,13 @@ fn all_workspace_crates_enable_guardrail_lints() {
         let entry = entry.expect("crate dir entry must be readable");
         let path = entry.path();
         if !path.is_dir() {
+            continue;
+        }
+        // Exemption: `mehh-search` carries its upstream member-local
+        // `[lints.clippy]` table instead of inheriting workspace lints
+        // (inheriting breaks on upstream `unwrap` density). Its own
+        // check/clippy/test suites are part of the workspace gate.
+        if entry.file_name() == "mehh-search" {
             continue;
         }
         let cargo_path = path.join("Cargo.toml");

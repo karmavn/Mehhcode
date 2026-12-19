@@ -44,6 +44,9 @@ jobs:
       - name: Cache Cargo registry and target
         uses: Swatinem/rust-cache@v2
 
+      - name: Install Poppler (macOS)
+        run: brew install poppler
+
       - name: Cargo clippy
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
 

@@ -1,0 +1,10 @@
+# Mehhsearch embedded "full" profile.
+#
+# Upstream's full profile additionally enabled HTML engines its default
+# leaves off for terms reasons. Those engines were pruned from this fork
+# along with their implementations, so the embedded full profile keeps
+# only its identity overlay on the standard enabled set.
+# trimmed for Mehhcode embedded use
+
+[general]
+instance_name = "Mehhsearch (full)"

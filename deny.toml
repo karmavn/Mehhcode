@@ -1,11 +1,18 @@
 [advisories]
-ignore = []
+ignore = [
+    # chrono is unmaintained upstream and every version is affected, with
+    # no safe upgrade available (RUSTSEC-2026-0543). It is pulled only by
+    # the vendored mehh-search fork for date/time parsing and formatting of
+    # engine timestamps. Revisit when migrating the fork to `jiff`.
+    { id = "RUSTSEC-2026-0543", reason = "unmaintained; no patched version exists" },
+]
 
 [licenses]
 confidence-threshold = 0.8
 unused-allowed-license = "allow"
 allow = [
     "0BSD",
+    "AGPL-3.0-or-later",
     "Apache-2.0",
     "Apache-2.0 WITH LLVM-exception",
     "BSD-3-Clause",
@@ -13,6 +20,7 @@ allow = [
     "CDLA-Permissive-2.0",
     "ISC",
     "MIT",
+    "MPL-2.0",
     "Unicode-3.0",
     "Unlicense",
     "Zlib",

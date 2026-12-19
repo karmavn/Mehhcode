@@ -1,0 +1,535 @@
+# Mehhsearch embedded profile: pruned copy retaining only engines enabled upstream
+# (see crates/mehh-search/src/engines/mod.rs). Generated for the Mehhcode embedded use.
+# mehhsearch settings — the format mirrors SearXNG's `settings.yml`.
+# Everything here can be overridden by a user file passed with `--config` or
+# `SEARXNG_SETTINGS_PATH`. See README.md and docs/PORTING.md.
+
+# 上部タブに出すカテゴリ。スカラー文字列（"general"）でも配列でもよい。
+# テーブル見出し（[general] など）より前のトップレベルに置くこと。
+categories_as_tabs = ["general", "images", "videos", "news", "map", "music", "it", "science", "files", "social media"]
+
+[general]
+debug = false
+instance_name = "Mehhsearch"
+contact_url = ""
+enable_metrics = true
+
+[server]
+bind_address = "127.0.0.1"
+port = 29483
+# リクエストが無いままこの秒数が過ぎたら終了する（0 で無効）。
+# rdsh などが起動するサイドカーが残り続けるのを防ぐ用途。
+# 環境変数 MEHHSEARCH_IDLE_TIMEOUT でも指定できる。
+idle_timeout = 0
+# SIGTERM / Ctrl-C のあと、実行中リクエストを待つ最大秒数（既定 10）。
+# 期限を超えたら残りを打ち切り、子プロセスは kill_on_drop で終了する。
+shutdown_grace = 10
+# Empty or the legacy sample key generates a random key at startup. Set your
+# own shared secret for stable signatures across restarts or multiple workers.
+secret_key = ""
+# The limiter is a simplified per-client rate limit (upstream uses botdetection).
+limiter = false
+limiter_window = 60
+limiter_max = 30
+# image_proxy signs image URLs and refetches them from this instance.
+image_proxy = false
+method = "POST"
+
+[search]
+safe_search = 0
+# Wikipedia's documented opensearch API (DuckDuckGo's endpoint answers bots
+# with a CAPTCHA and every keystroke would be a scraped request).
+autocomplete = "wikipedia"
+autocomplete_min = 4
+default_lang = "auto"
+# --- 自前の索引（無ければ使わない）---
+# mehhsearch-index で作る BM25 索引（docs/LOCAL-INDEX.md）。空文字列で無効。
+# ディレクトリが無ければ黙って使わない。ヒットは上流の結果に足される。
+local_index_path = "index-docs"
+# Wikipedia の公式ダンプから作る索引（mehhsearch-wikidump、docs/WIKIPEDIA-INDEX.md）。
+# 外部への問い合わせは増えない。ディレクトリが無ければ黙って使わない。
+wikipedia_index_path = "index-wikipedia"
+# インデックスのヒットを上流の結果に加える。品質は収録内容や検索語に左右される。
+local_index_merge = true
+# 検索モード。省略時は local_index_merge が true なら hybrid、false なら external_only。
+#   hybrid        … 自前の索引と外部エンジンを並行して引き、統合する
+#   local_first   … 索引を先に引き、件数・スコアが足りないときだけ外部へ問い合わせる
+#   local_only    … 索引だけを使い、検索では外部へ一切問い合わせない。
+#                   リクエストの mode= でも解除できない
+#   external_only … 外部エンジンだけを使う（engines=local_index の明示指定は有効）
+# mode = "hybrid"
+# local_first が外部を呼ばずに済ませる条件: 重複を除いた件数（1〜40）と、
+# 最上位ヒットの BM25 スコア（0〜1000）。両方を満たす必要がある。
+local_first_min_results = 5
+local_first_min_score = 1.0
+# 統合時の重み（0〜100）。エンジンの weight と同じ意味。
+local_index_weight = 1.0
+wikipedia_index_weight = 1.0
+
+# 結果を返さないエンジンを自動で休ませる（連続して空の応答が続いたとき）
+empty_result_limit = 8
+# 休ませる長さ（秒）
+empty_result_cooldown = 300
+ban_time_on_fail = 5
+max_ban_time_on_fail = 120
+max_page = 0
+timeout_limit = 3.0
+formats = ["html", "csv", "json", "rss"]
+# --- 推奨設定（社内 20 問ベンチの結果。他社サービスとの優劣を示すものではない） ---
+# parallel: 全エンジンを同時に開始。20 問ベンチで最良だった。
+# timeout_limit=3.0: より短くすると品質が落ちた（1.5 秒で MRR 0.74）。3 秒が最良。
+# include_raw_content=1（リクエスト側）で本文を付けられる。生本文はキャッシュされ
+# 繰り返しクエリは高速。
+strategy = "parallel"
+staged_tier = 8
+staged_min_results = 10
+# parallel 検索で、最初のエンジンが応答したあと次の応答を待つ猶予（秒）。
+# 応答しないエンジンが検索全体を timeout_limit まで引き延ばすのを防ぐ。
+# 0 で従来どおり全エンジンの完了を待つ。
+early_stop_grace = 0.75
+# include_raw_content=1 のとき上位何件まで本文を取得するか（多いほど豊か・遅い）。
+raw_content_limit = 5
+# 本文の文字数上限。8,000文字を超える指定も可能。
+raw_content_chars = 8000
+# 1ページあたりの読み込み上限（デコード後バイト数、1〜32MiB）。既定は4MiB。
+# 超えたページは raw_content_status="too_large" で報告される。
+raw_content_max_bytes = 4194304
+# Optional JavaScript renderer; see tools/page-renderer/README.md.
+page_renderer_command = []
+# レンダリングに失敗したときの動作。"static" は元のHTMLから抽出した本文を
+# 返し（既定）、raw_content_status="render_failed" に理由を添える。
+# "none" は空の本文のまま（0.31 以前の挙動）。
+page_renderer_fallback = "static"
+# URL/タイトルにクエリ語が含まれる結果をどれだけ押し上げるか（0=上流の位置融合のみ）。
+# 公式ドキュメントのように URL・タイトルにクエリ語が現れるページを上げる。
+# 20 問ベンチで 4.0 が最良だった（MRR 0.838）。
+relevance_weight = 4.0
+# 複数の検索元が同じ URL を返したときの加点の強さ（0 で無効）。
+# 一致した検索元の数 n に対し (n-1)/n を掛けて足す。n=1 は 0、
+# n=2 で 0.5、n=3 で 0.67 が上限。位置融合の項を置き換えず、加算だけする。
+consensus_weight = 0.5
+# タイトルとスニペットがクエリ語をどれだけ含むかの加点の強さ（0 で無効）。
+# relevance_weight は URL スラッグや本文の深さも見るのに対し、こちらは
+# タイトル（7 割）とスニペット（3 割）だけを見る。
+# 既定 0.1 の根拠は docs/RANKING-QUALITY.md のオフライン回帰を参照。
+# 記録済みスナップショットでは 0.1 まで hit@1/hit@5/MRR を落とさない
+# （0.2 で 1 問が 5 位から 6 位に落ちる）。実検索での効果は未測定。
+text_match_weight = 0.1
+# AMP・モバイル版・印刷版の URL と、同一ホスト・同一タイトルで本文が
+# ほぼ同じ結果を 1 件に統合する。誤統合を避けるため、判定は保守的。
+dedup_fuzzy = true
+# 一般検索で 1 つのサイトが上位に置ける件数。超えた分は捨てずに、ほかの
+# サイトの後ろへ順位を保ったまま回す（0 で無効、上限 200）。
+# サイト名やドメインを指すクエリ、検索元・カテゴリ・include_domains の
+# 指定がある検索には適用しない。根拠は docs/RANKING-QUALITY.md を参照。
+max_results_per_domain = 3
+
+# クエリがサイト名を指すとき、そのサイト内検索（site: 付き）を二段目として
+# 実行し、公式リファレンスページを取りこぼさないようにする。
+# 100 問ベンチでは全体として逆効果（hit@1 68→62）だったため既定は false。
+# 特定サイトのリファレンスを狙う用途では true にすると見つかりやすい。
+site_scoped_retry = false
+
+# 意味（埋め込み）リランキング。
+# OpenAI 互換の embeddings エンドポイントを指す。tools/embed_server.py
+# （ローカル・高速・キー不要）か、クラウドの embeddings API を指定。
+# 空文字列で無効（位置融合 + 関連度のみ）。
+embedding_url = ""
+embedding_model = "BAAI/bge-small-en-v1.5"
+# コサイン類似度をスコアに足す強さ。高いほど意味検索の優先度が増す。
+embedding_weight = 2.5
+# クエリが指すサイト（arxiv / mdn / python / docker など）の正規ドメインを
+# 押し上げ、ミラー（docker-docs.uclv.cu 等）を下げる強さ。意味検索でも
+# 弁別できない「公式 vs コピー」を分ける。0 で無効。
+# 20 問ベンチで 8.0 が最良だった（MRR 0.870）。
+authority_weight = 8.0
+# 何件の上位結果を埋め込みで並べ替えるか
+embedding_topk = 25
+
+# 休止時間の初期値（秒）。CAPTCHA やアクセス拒否などの hard block は、
+# 同じエンジンで繰り返すと 1 時間 → 6 時間 → 24 時間 → 7 日 と延びる
+# （上限 7 日、成功するとリセット）。ここに書いた値は最初の休止だけを上書きする。
+# 429 は短い 300 秒から始まり、繰り返すと同じくバックオフする。
+[search.suspended_times]
+SearxEngineAccessDenied = 3600
+SearxEngineCaptcha = 3600
+SearxEngineTooManyRequests = 300
+# 連続 2 回タイムアウトしたエンジンを休ませる秒数。既定 0（無効）。
+# 遅いエンジンは early_stop_grace で打ち切るため、休止は必須ではない。
+# 有効にすると結果が減ることがある（実測で空結果が出た）。
+SearxEngineTimeout = 0
+cf_SearxEngineCaptcha = 3600
+cf_SearxEngineAccessDenied = 3600
+recaptcha_SearxEngineCaptcha = 3600
+
+# --- サーキットブレーカー（統計レイヤ）---
+# 401/403/429/CAPTCHA は上の suspended_times で即休止する。こちらは
+# タイムアウト・解析失敗・HTTP エラーのように「時々失敗する」エンジンを、
+# 直近の結果から外す。開いた回路は open_seconds 後に半開になり、1 回だけ
+# 試す。その試行が成功すれば閉じ、失敗すれば待ち時間を倍にして開き直す
+# （上限 max_open_seconds）。403 などの hard block はこの窓には数えない。
+[search.circuit]
+enabled = true
+# 直近何回の結果を窓として見るか
+window = 20
+# 窓の失敗率がこの値以上で開く（0 < failure_ratio <= 1）
+failure_ratio = 0.6
+# これだけ結果が貯まるまでは失敗率を判断しない（window 以下）
+minimum_samples = 10
+# 最初に閉じる秒数。半開の試行に失敗するたびに倍になる
+open_seconds = 30
+max_open_seconds = 600
+
+[ui]
+default_theme = "simple"
+default_locale = "en"
+center_alignment = false
+results_on_new_tab = false
+search_on_category_select = true
+hotkeys = "default"
+
+[outgoing]
+identified_ua = true
+# Public services with published per-host limits. Other hosts remain parallel.
+host_spacing_overrides = { "api.mwmbl.org" = 1100, "api.openverse.org" = 3100, "crates.io" = 1100, "developer.mozilla.org" = 1100, "eutils.ncbi.nlm.nih.gov" = 434, "export.arxiv.org" = 3100, "nominatim.openstreetmap.org" = 1100, "packagist.org" = 1100, "repology.org" = 1100, "wiby.me" = 1100 }
+# Additional trusted CA bundle for TLS-intercepting proxies (PEM).
+# ca_bundle = "/path/to/proxy-ca.pem"
+request_timeout = 4.0
+max_request_timeout = 20.0
+useragent_suffix = ""
+pool_connections = 100
+pool_maxsize = 20
+enable_http2 = true
+verify = true
+retries = 1
+max_redirects = 20
+keepalive_expiry = 5.0
+using_tor_proxy = false
+
+# 上流へ出るときのプロキシ。指定した scheme のリクエストがこのプロキシを通る。
+# 認可された社内・運用ネットワークに接続する場合の設定。検索元の制限・規約を回避するために使わない。
+# 検索には社内アドレスのプロキシも使えます。接続先を検証する信頼済みのプロキシを指定してください。
+# エンジンごとの proxy 設定を優先します。共通設定がなければ環境変数と NO_PROXY を参照します。
+# [outgoing.proxies]
+# all = "http://proxy.example:3128"
+# プロトコル別に指定する場合は all の代わりに http と https を使います。
+
+# Response cache.
+# backend = "memory" keeps entries inside the process; backend = "valkey"
+# stores them in Valkey / Redis so several instances share one cache.
+# 未知の backend、redis:// / valkey:// 以外の url、0 の ttl は起動時（--check-config でも）
+# エラーになります。
+[cache]
+backend = "memory"
+url = "redis://127.0.0.1:6379/0"
+ttl = 300
+# include_raw_content のページ本文もキャッシュするため、8 MB だとページが
+# 早々に押し出される。32 MB に広げて繰り返しの検索・本文取得を速く保つ。
+max_bytes = 33554432
+
+# Deep research: GET /research?q=... がサブクエリを計画し、複数回検索して
+# ページ本文を集め、LLM があれば引用付き markdown レポートを生成する。
+# enabled = true かつ api_key があれば LLM を使う。無ければ証拠バンドルのみ。
+[research]
+enabled = false
+base_url = "https://api.openai.com/v1"
+api_key = ""
+model = "gpt-4o-mini"
+max_queries = 5
+max_sources = 10
+timeout = 60
+# /research 全体の期限（秒）。サブクエリと本文取得は逐次実行されるため、
+# LLM の timeout だけでは上限にならない。
+deadline = 120
+# 同時に処理する /research の数。超過分は 429 で断る。
+max_concurrency = 2
+
+# MCP の read_page と HTTP の include_raw_content が使う本文取得。
+# provider = "direct" は宛先をローカルで検証する従来の取得を使う。
+# provider = "deepseek" は URL を DeepSeek Fetch API へ送り、Markdown を受け取る。
+# 成功した取得ごとに課金されるため、既定は direct のままにしている。
+[fetch]
+provider = "direct"
+timeout = 20.0
+
+[fetch.deepseek]
+base_url = "https://api.deepseek.com"
+api_key = ""
+
+[plugins]
+enabled = []
+disabled = []
+
+# ---------------------------------------------------------------------------
+# Engines
+# ---------------------------------------------------------------------------
+# `engine` selects the implementation (searx/engines/<engine>.py upstream),
+# `shortcut` is the `!bang`. Engine specific options stay where SearXNG puts
+# them so that an existing configuration keeps working.
+
+[[engines]]
+name = "mwmbl"
+engine = "mwmbl"
+shortcut = "mwm"
+categories = ["general"]
+
+[[engines]]
+name = "wikipedia"
+engine = "wikipedia"
+shortcut = "wp"
+categories = ["general"]
+
+# Companion to "wikipedia": searches the named entities of a long question.
+[[engines]]
+name = "wikipedia entities"
+engine = "wikipedia_entities"
+shortcut = "wpe"
+categories = ["general"]
+
+# Companion to "wikipedia": any of the topic words of a long question, best match first.
+[[engines]]
+name = "wikipedia any words"
+engine = "wikipedia_any"
+shortcut = "wpa"
+categories = ["general"]
+
+[[engines]]
+name = "wikidata"
+engine = "wikidata"
+shortcut = "wd"
+categories = ["general"]
+
+[[engines]]
+name = "hackernews"
+engine = "hackernews"
+shortcut = "hn"
+categories = ["it", "news"]
+
+[[engines]]
+name = "github"
+engine = "github"
+shortcut = "gh"
+categories = ["it", "repositories"]
+
+[[engines]]
+name = "stack overflow"
+engine = "stackexchange"
+shortcut = "so"
+categories = ["it", "q&a"]
+api_site = "stackoverflow"
+
+[[engines]]
+name = "crates.io"
+engine = "crates"
+shortcut = "crates"
+categories = ["it", "packages", "cargo"]
+
+[[engines]]
+name = "npm"
+engine = "npm"
+shortcut = "npm"
+categories = ["it", "packages"]
+
+[[engines]]
+name = "arxiv"
+engine = "arxiv"
+shortcut = "arx"
+categories = ["science", "scientific publications"]
+
+[[engines]]
+name = "crossref"
+engine = "crossref"
+shortcut = "cr"
+categories = ["science", "scientific publications"]
+
+[[engines]]
+name = "semantic scholar"
+engine = "semantic_scholar"
+shortcut = "se"
+categories = ["science", "scientific publications"]
+
+[[engines]]
+name = "openstreetmap"
+engine = "openstreetmap"
+shortcut = "osm"
+categories = ["map"]
+
+[[engines]]
+name = "photon"
+engine = "photon"
+shortcut = "ph"
+categories = ["map"]
+
+[[engines]]
+name = "dailymotion"
+engine = "dailymotion"
+shortcut = "dm"
+categories = ["videos"]
+
+[[engines]]
+name = "openverse"
+engine = "openverse"
+shortcut = "ov"
+categories = ["images"]
+
+[[engines]]
+name = "wikicommons"
+engine = "wikicommons"
+shortcut = "wcm"
+categories = ["images"]
+
+
+[[engines]]
+name = "mdn"
+engine = "json_engine"
+# Reviewed: MDN's own search endpoint, a public keyless JSON API; content is
+# CC-BY-SA. `locale` follows the query language so ja/ko pages are covered.
+shortcut = "mdn"
+# MDN's index is web-dev only, so it answers in general searches too without
+# polluting non-technical queries (it returns nothing for them).
+categories = ["general", "it"]
+paging = true
+language_support = true
+# `page` must always carry a number; en maps to MDN's canonical en-US.
+send_page_num_on_first_page = true
+language_map = { en = "en-US" }
+search_url = "https://developer.mozilla.org/api/v1/search?q={query}&page={pageno}&locale={language}"
+results_query = "documents"
+url_query = "mdn_url"
+title_query = "title"
+content_query = "summary"
+url_prefix = "https://developer.mozilla.org"
+[[engines]]
+name = "packagist"
+engine = "json_engine"
+shortcut = "pack"
+categories = ["it", "packages"]
+paging = true
+timeout = 5.0
+# `page` must always carry a number: an empty `page=` returns HTTP 400.
+send_page_num_on_first_page = true
+search_url = "https://packagist.org/search.json?q={query}&page={pageno}"
+results_query = "results"
+url_query = "url"
+title_query = "name"
+content_query = "description"
+[[engines]]
+name = "wiby"
+engine = "json_engine"
+shortcut = "wib"
+categories = ["general", "blogs"]
+paging = true
+search_url = "https://wiby.me/json/?q={query}&p={pageno}"
+url_query = "URL"
+title_query = "Title"
+content_query = "Snippet"
+[[engines]]
+name = "wikibooks"
+engine = "mediawiki"
+shortcut = "wb"
+# Not in "general": no general-search answer came from it (SealQA 2026-11-04), as in upstream where it is off.
+categories = ["wikimedia"]
+weight = 0.5
+base_url = "https://{language}.wikibooks.org/"
+search_type = "text"
+[[engines]]
+name = "wikinews"
+engine = "mediawiki"
+shortcut = "wn"
+categories = ["news", "wikimedia"]
+base_url = "https://{language}.wikinews.org/"
+search_type = "text"
+srsort = "create_timestamp_desc"
+[[engines]]
+name = "wikiquote"
+engine = "mediawiki"
+shortcut = "wq"
+# Not in "general": no general-search answer came from it (SealQA 2026-11-04), as in upstream where it is off.
+categories = ["wikimedia"]
+weight = 0.5
+base_url = "https://{language}.wikiquote.org/"
+search_type = "text"
+[[engines]]
+name = "wikisource"
+engine = "mediawiki"
+shortcut = "ws"
+# Not in "general": no general-search answer came from it (SealQA 2026-11-04), as in upstream where it is off.
+categories = ["wikimedia"]
+weight = 0.5
+base_url = "https://{language}.wikisource.org/"
+search_type = "text"
+[[engines]]
+name = "wikispecies"
+engine = "mediawiki"
+shortcut = "wsp"
+# Not in "general": no general-search answer came from it (SealQA 2026-11-04), as in upstream where it is off.
+categories = ["science", "wikimedia"]
+base_url = "https://species.wikimedia.org/"
+search_type = "text"
+[[engines]]
+name = "wiktionary"
+engine = "mediawiki"
+shortcut = "wt"
+categories = ["dictionaries", "wikimedia"]
+base_url = "https://{language}.wiktionary.org/"
+search_type = "text"
+[[engines]]
+name = "wikiversity"
+engine = "mediawiki"
+shortcut = "wv"
+# Not in "general": no general-search answer came from it (SealQA 2026-11-04), as in upstream where it is off.
+categories = ["wikimedia"]
+weight = 0.5
+base_url = "https://{language}.wikiversity.org/"
+search_type = "text"
+[[engines]]
+name = "wikivoyage"
+engine = "mediawiki"
+shortcut = "wy"
+# Not in "general": no general-search answer came from it (SealQA 2026-11-04), as in upstream where it is off.
+categories = ["wikimedia"]
+weight = 0.5
+base_url = "https://{language}.wikivoyage.org/"
+search_type = "text"
+[[engines]]
+name = "mixcloud"
+engine = "mixcloud"
+shortcut = "mc"
+categories = ["music"]
+
+[[engines]]
+name = "artic"
+engine = "artic"
+shortcut = "arc"
+categories = ["images"]
+paging = true
+
+[[engines]]
+name = "europepmc"
+engine = "europepmc"
+shortcut = "epmc"
+categories = ["science", "scientific publications"]
+paging = true
+
+[[engines]]
+name = "iconify"
+engine = "iconify"
+shortcut = "ico"
+categories = ["images", "icons"]
+paging = true
+
+[[engines]]
+name = "repology"
+engine = "repology"
+shortcut = "rep"
+categories = ["packages", "it"]
+
+[[engines]]
+name = "open_meteo"
+engine = "open_meteo"
+shortcut = "om"
+categories = ["weather"]
+
+[mcp]
+http = false
+allowed_hosts = []

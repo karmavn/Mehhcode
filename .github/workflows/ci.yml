@@ -48,6 +48,20 @@ jobs:
       - name: Cache Cargo registry and target
         uses: Swatinem/rust-cache@v2
 
+      - name: Install Poppler (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y poppler-utils
+
+      - name: Install Poppler (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          choco install poppler -y --no-progress
+          $pdftotext = Get-ChildItem "C:\ProgramData\chocolatey\lib\poppler" -Recurse -Filter pdftotext.exe | Select-Object -First 1
+          if (-not $pdftotext) { throw "pdftotext.exe not found after poppler install" }
+          Add-Content $env:GITHUB_PATH $pdftotext.DirectoryName
+
       - name: Cargo clippy
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
