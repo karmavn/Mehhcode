@@ -3160,6 +3160,17 @@ mod tests {
             wrap_text_with_ansi(mixed, 8),
             "CJK chunks must match wrap_text_with_ansi: {chunks:?}"
         );
+
+        // Long first token after a prefix at width 12: the prefix-only row is
+        // dropped and the word breaks at full width.
+        let alphabet = "abcdefghijklmnopqrstuvwxyz";
+        let chunks = visual_wrap_chunks(alphabet, 2, 12);
+        assert_eq!(chunks, vec![(0, 12, 0), (12, 24, 0), (24, 26, 0)]);
+        assert_eq!(
+            slice_chunks(alphabet, &chunks),
+            wrap_text_with_ansi(&format!("  {alphabet}"), 12),
+            "long-first-token chunks must match wrap_text_with_ansi: {chunks:?}"
+        );
     }
 
     #[test]
@@ -3189,6 +3200,35 @@ mod tests {
         let _ = ed.handle_editor_key_action("up", &kb);
         assert_eq!(ed.history_idx, Some(0));
         assert_eq!(ed.text(), "from-history");
+    }
+
+    #[test]
+    fn down_key_walks_wrapped_url_rows_and_clamps_at_last_row() {
+        let kb = Keybindings::default_bindings();
+        let url = "https://example.com/very/long/path";
+        let mut ed = Editor::new().with_prefix("> ");
+        ed.lines = vec![url.to_string()];
+        ed.cursor_row = 0;
+        ed.cursor_col = 0;
+        let _ = ed.render_with_options(12, &Theme::dark(), 5);
+        assert_eq!(
+            visual_wrap_chunks(url, 2, 12),
+            vec![(0, 12, 0), (12, 24, 0), (24, 34, 0)]
+        );
+
+        let _ = ed.handle_editor_key_action("down", &kb);
+        assert_eq!((ed.cursor_row, ed.cursor_col), (0, 12));
+        let _ = ed.handle_editor_key_action("down", &kb);
+        assert_eq!((ed.cursor_row, ed.cursor_col), (0, 24));
+        // Already on the last visual row with no next line: Down stays put.
+        let _ = ed.handle_editor_key_action("down", &kb);
+        assert_eq!((ed.cursor_row, ed.cursor_col), (0, 24));
+
+        // Up is the exact inverse of the walk down.
+        let _ = ed.handle_editor_key_action("up", &kb);
+        assert_eq!((ed.cursor_row, ed.cursor_col), (0, 12));
+        let _ = ed.handle_editor_key_action("up", &kb);
+        assert_eq!((ed.cursor_row, ed.cursor_col), (0, 0));
     }
 
     #[test]

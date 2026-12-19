@@ -72,6 +72,7 @@ fn mcp_output_base_dir() -> PathBuf {
     }
 }
 
+#[cfg(test)]
 fn save_mcp_output_file_in_dir(
     base_dir: &Path,
     data: &[u8],

@@ -1373,6 +1373,50 @@ async fn reload_preserves_session_rules_and_strict_active_mode() {
 }
 
 #[tokio::test]
+async fn b2_classifier_json_budget() {
+    use crate::tool_inspection::{AutoClassifierDecision, AutoModeClassifier, ToolInspectionContext};
+
+    let dir = crate::TempTestDir::new("classifier_json_budget");
+    for size in [1199, 1200, 1201] {
+        let provider = Arc::new(FauxProvider::with_responses(vec![
+            mehh_ai::faux_assistant_message("ALLOW"),
+        ]));
+        let classifier = LlmAutoModeClassifier::new(Arc::new(RwLock::new(Some(AuxiliaryTarget {
+            model: faux_model(),
+            provider: provider.clone(),
+            api_key: None,
+        }))));
+        let mut args = serde_json::Map::new();
+        let base = "tiếng Việt \"quoted\"";
+        args.insert("command".into(), serde_json::json!(base));
+        let padding = size - serde_json::to_vec(&args).unwrap().len();
+        args.insert("command".into(), serde_json::json!(format!("{base}{}", "x".repeat(padding))));
+        assert_eq!(serde_json::to_vec(&args).unwrap().len(), size);
+        let ctx = ToolInspectionContext {
+            tool_call_id: "budget".into(),
+            tool_name: "bash".into(),
+            args,
+            is_read_only: Some(false),
+            cwd: dir.path().to_path_buf(),
+            origin: None,
+        };
+        let decision = classifier.classify(&ctx, &[], &CancellationToken::new()).await;
+        if size <= 1200 {
+            assert!(matches!(decision, AutoClassifierDecision::Allow), "size {size}");
+        } else {
+            assert!(matches!(decision, AutoClassifierDecision::RequireApproval { .. }), "size {size}");
+        }
+        let requests = provider.recorded_requests();
+        assert_eq!(requests.len(), usize::from(size <= 1200));
+        if let Some(request) = requests.first() {
+            let Message::User(user) = &request.context.messages[0] else { panic!("expected user prompt") };
+            let UserContent::Text(text) = &user.content else { panic!("expected text") };
+            assert!(text.ends_with(&serde_json::to_string(&ctx.args).unwrap()));
+        }
+    }
+}
+
+#[tokio::test]
 async fn prepare_request_appends_fallback_moim_user_at_tail_to_preserve_prefix_cache() {
     let dir = crate::TempTestDir::new("moim_after_sys");
     let session = AgentSession::new_with_trust(
@@ -1836,6 +1880,160 @@ async fn prompt_content_overflow_after_non_tool_turn_preserves_prefix_via_case_b
             .any(|t| t == "Continued after follow-up overflow"),
         "Case B continuation must complete: {texts:?}"
     );
+}
+
+#[tokio::test]
+async fn b3_cancel_case_b() {
+    for cancel_preparation in [false, true] {
+        let dir = crate::TempTestDir::new("cancel_case_b");
+        let mut sm = SessionManager::in_memory(dir.path());
+        for i in 0..3 {
+            sm.append_message(Message::User(UserMessage {
+                content: UserContent::Text(format!("prior {i}: {}", "word ".repeat(600))),
+                timestamp: now_ms(),
+            })).unwrap();
+            sm.append_message(Message::Assistant(mehh_ai::faux_assistant_message("word ".repeat(600)))).unwrap();
+        }
+        let mut overflow = mehh_ai::faux_assistant_message("");
+        overflow.stop_reason = StopReason::Error;
+        overflow.error_message = Some("prompt is too long: exceeded context length".into());
+        let provider = Arc::new(FauxProvider::with_responses(vec![
+            mehh_ai::faux_assistant_message("completed"), overflow,
+            mehh_ai::faux_assistant_message("## Goal\nsummary"),
+            mehh_ai::faux_assistant_message("unexpected retry"),
+        ]));
+        let mut model = faux_model();
+        model.context_window = 200_000;
+        let mut session = AgentSession::new(dir.path().to_path_buf(), model, provider.clone(), sm, Settings::default());
+        session.follow_up("follow-up task");
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let (resume_tx, resume_rx) = tokio::sync::oneshot::channel();
+        let (pre_tx, pre_rx) = tokio::sync::oneshot::channel();
+        session.persist_gate = Some((ready_tx, resume_rx));
+        session.pre_cancel_tx = Some(pre_tx);
+        let slot = session.active_cancel.clone();
+        let control = async {
+            let pre = pre_rx.await.unwrap();
+            ready_rx.await.unwrap();
+            let token = mehh_ai::lock_recover(&slot).clone();
+            if cancel_preparation {
+                pre.cancel();
+            } else if let Some(token) = &token {
+                token.cancel();
+            }
+            let _ = resume_tx.send(());
+            token
+        };
+        let (result, token_at_checkpoint) = tokio::time::timeout(
+            std::time::Duration::from_secs(2), async {
+                tokio::join!(session.prompt("initial task", None), control)
+            },
+        ).await.unwrap();
+        assert!(token_at_checkpoint.is_some(), "cancellation slot disappeared during persist");
+        assert!(result.unwrap_err().to_string().to_lowercase().contains("aborted"));
+        assert_eq!(provider.recorded_requests().len(), 2, "must not compact or retry");
+        assert!(!session.is_active());
+    }
+}
+
+#[tokio::test]
+async fn b3_cancel_case_b_compaction_and_retry() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct GatedProvider {
+        inner: FauxProvider,
+        calls: AtomicUsize,
+        stop_at: usize,
+        reached: tokio::sync::mpsc::UnboundedSender<CancellationToken>,
+    }
+    impl LlmProvider for GatedProvider {
+        fn stream(&self, model: &Model, context: &mehh_ai::Context, options: &mehh_ai::StreamOptions, cancel: CancellationToken) -> mehh_ai::AssistantEventStream {
+            if self.calls.fetch_add(1, Ordering::SeqCst) == self.stop_at {
+                let (sender, stream) = mehh_ai::create_event_stream();
+                let _ = self.reached.send(cancel.clone());
+                let mut message = mehh_ai::AssistantMessage::empty_for_model(model);
+                tokio::spawn(async move {
+                    cancel.cancelled().await;
+                    message.stop_reason = StopReason::Aborted;
+                    message.error_message = Some("Operation aborted".into());
+                    let _ = sender.send(mehh_ai::AssistantMessageEvent::Error { reason: StopReason::Aborted, error: message }).await;
+                });
+                stream
+            } else {
+                self.inner.stream(model, context, options, cancel)
+            }
+        }
+    }
+    #[derive(Debug)]
+    struct CountingTool {
+        runs: Arc<AtomicUsize>,
+    }
+    #[async_trait::async_trait]
+    impl AgentTool for CountingTool {
+        fn name(&self) -> &str { "side_effect" }
+        fn description(&self) -> &str { "counts invocations" }
+        fn parameters(&self) -> serde_json::Value { serde_json::json!({ "type": "object" }) }
+        async fn execute(
+            &self,
+            _call_id: &str,
+            _params: serde_json::Map<String, serde_json::Value>,
+            _cancel: CancellationToken,
+            _on_update: Option<mehh_agent::AgentToolUpdateCallback>,
+        ) -> Result<mehh_agent::AgentToolResult, String> {
+            self.runs.fetch_add(1, Ordering::SeqCst);
+            Ok(mehh_agent::AgentToolResult::text("executed once"))
+        }
+    }
+    for (case_b, cancel_compaction) in [(true, true), (true, false), (false, false)] {
+        let dir = crate::TempTestDir::new("cancel_overflow_stage");
+        let mut sm = SessionManager::in_memory(dir.path());
+        for i in 0..3 {
+            sm.append_message(Message::User(UserMessage { content: UserContent::Text(format!("old {i}: {}", "word ".repeat(600))), timestamp: now_ms() })).unwrap();
+            sm.append_message(Message::Assistant(mehh_ai::faux_assistant_message("word ".repeat(600)))).unwrap();
+        }
+        let inner = FauxProvider::new();
+        if case_b {
+            let mut call_msg = mehh_ai::faux_assistant_message("running tool");
+            call_msg.stop_reason = StopReason::ToolUse;
+            call_msg.content.push(mehh_ai::AssistantContentBlock::ToolCall(mehh_ai::ToolCall {
+                id: "tc_b3".into(),
+                name: "side_effect".into(),
+                arguments: Default::default(),
+                arguments_error: None,
+                thought_signature: None,
+            }));
+            inner.add_response(call_msg);
+            inner.add_response(mehh_ai::faux_assistant_message("completed"));
+        }
+        let mut overflow = mehh_ai::faux_assistant_message("");
+        overflow.stop_reason = StopReason::Error;
+        overflow.error_message = Some("prompt is too long: exceeded context length".into());
+        inner.add_response(overflow);
+        inner.add_response(mehh_ai::faux_assistant_message("## Goal\nsummary"));
+        let stop_at = if case_b { 3 } else { 1 } + usize::from(!cancel_compaction);
+        let (reached, mut reached_rx) = tokio::sync::mpsc::unbounded_channel();
+        let provider = Arc::new(GatedProvider { inner, calls: AtomicUsize::new(0), stop_at, reached });
+        let mut model = faux_model();
+        model.context_window = 200_000;
+        let tool_runs = Arc::new(AtomicUsize::new(0));
+        let mut session = AgentSession::new(dir.path().to_path_buf(), model, provider.clone(), sm, Settings::default());
+        session.set_tools(vec![Arc::new(CountingTool { runs: tool_runs.clone() })]);
+        if case_b { session.follow_up("follow-up task"); }
+        let slot = session.active_cancel_slot();
+        let control = async {
+            let retry_token = reached_rx.recv().await.unwrap();
+            let active = mehh_ai::lock_recover(&slot).clone();
+            if let Some(token) = &active { token.cancel(); } else { retry_token.cancel(); }
+            (active.is_some(), retry_token.is_cancelled())
+        };
+        let (result, (slot_present, cancelled)) = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            tokio::join!(session.prompt("initial task", None), control)
+        }).await.unwrap();
+        assert!(slot_present && cancelled);
+        if cancel_compaction { assert!(result.unwrap_err().to_string().to_lowercase().contains("abort")); }
+        assert_eq!(provider.calls.load(Ordering::SeqCst), stop_at + 1);
+        assert_eq!(tool_runs.load(Ordering::SeqCst), usize::from(case_b), "completed tool must not replay on Case B retry");
+        assert!(!session.is_active());
+    }
 }
 
 #[tokio::test]
@@ -4566,6 +4764,66 @@ async fn wave4a_overflow_compaction_truncates_oversized_kept_tool_result_via_con
 }
 
 #[tokio::test]
+async fn b4_multi_block_overflow() {
+    use mehh_ai::{ImageContent, TextContent, ToolResultContentBlock as Block};
+    let dir = crate::TempTestDir::new("multi_block_overflow");
+    let checklist = format!("<working_checklist>\n- [ ] {}\n</working_checklist>", "task ".repeat(390));
+    let images = ["first", "second"].map(|data| ImageContent {
+        data: data.into(), mime_type: "image/png".into(),
+    });
+    let text = |text: String| Block::Text(TextContent { text, text_signature: None });
+    for (case, window, block_count, block_bytes) in [("low", 65_536, 20, 1500), ("high", 4096, 20, 1500), ("single", 65_536, 1, 30_000), ("small", 65_536, 1, 3500), ("padded", 65_536, 1, 30_000), ("small_padded", 65_536, 1, 3500)] {
+        let path = dir.path().join(format!("{case}.jsonl"));
+        let mut sm = SessionManager::open_file(&path, dir.path()).unwrap();
+        // One assistant cut candidate, so overflow cannot summarize older turns.
+        let mut assistant = mehh_ai::faux_assistant_message("reading");
+        assistant.content.push(mehh_ai::AssistantContentBlock::ToolCall(mehh_ai::ToolCall {
+            id: "multi".into(), name: "read".into(), arguments: Default::default(), arguments_error: None, thought_signature: None,
+        }));
+        sm.append_message(Message::Assistant(assistant)).unwrap();
+        let mut blocks = Vec::new();
+        for i in 0..block_count {
+            let mut body = "é".repeat(block_bytes / 2);
+            if i == block_count - 1 {
+                body.push_str(&checklist);
+                if case.ends_with("padded") {
+                    body.push_str(&" ".repeat(100_000));
+                }
+            }
+            blocks.push(text(body));
+            if block_count == 20 && i == 0 { blocks.push(Block::Image(images[0].clone())); }
+            if block_count == 20 && i == 18 { blocks.push(Block::Image(images[1].clone())); }
+        }
+        sm.append_message(Message::ToolResult(mehh_ai::ToolResultMessage {
+            tool_call_id: "multi".into(), tool_name: "read".into(), content: blocks.clone(), details: None, is_error: false, duration_ms: None, usage: None, timestamp: now_ms(),
+        })).unwrap();
+        let mut model = faux_model();
+        model.context_window = window;
+        let mut session = AgentSession::new_with_trust(dir.path().to_path_buf(), model, Arc::new(FauxProvider::new()), sm, Settings::default(), false);
+        if case == "low" { assert!(session.prepare_overflow_compaction().is_none()); }
+        assert_eq!(session.try_overflow_compaction().await.unwrap(), case != "small", "{case}");
+        let projection = session.session().build_context_messages();
+        let Message::ToolResult(result) = projection.last().unwrap() else { panic!("expected ToolResult") };
+        let ordinary: String = result.content.iter().filter_map(|b| match b { Block::Text(t) => Some(t.text.as_str()), _ => None }).collect();
+        assert!(ordinary.ends_with(&checklist));
+        assert!(ordinary.len() - checklist.len() <= 4000);
+        assert_eq!(ordinary.matches("during overflow recovery").count(), usize::from(!case.starts_with("small")));
+        let actual_images: Vec<_> = result.content.iter().filter_map(|b| match b { Block::Image(i) => Some(i.clone()), _ => None }).collect();
+        if block_count == 20 {
+            assert_eq!(actual_images, images);
+            let first_image = result.content.iter().position(|b| matches!(b, Block::Image(_))).unwrap();
+            let last_image = result.content.iter().rposition(|b| matches!(b, Block::Image(_))).unwrap();
+            let notice = result.content.iter().position(|b| matches!(b, Block::Text(t) if t.text.contains("during overflow recovery"))).unwrap();
+            assert!(0 < first_image && first_image < notice && notice < last_image && last_image < result.content.len() - 1);
+        }
+        assert!(!session.try_overflow_compaction().await.unwrap(), "second retry: {case}");
+        let edits = session.session().active_path_entries().iter().filter(|e| matches!(e.kind, crate::session::SessionEntryKind::ContextEdit { .. })).count();
+        assert_eq!(edits, usize::from(case != "small"));
+        assert_eq!(SessionManager::open_file(&path, dir.path()).unwrap().build_context_messages(), projection);
+    }
+}
+
+#[tokio::test]
 async fn wave4a_prompt_content_honors_cancel_before_overflow_compaction() {
     use mehh_ai::{AssistantMessageEvent, Context, LlmProvider, StreamOptions};
     use tokio_util::sync::CancellationToken;
@@ -6656,15 +6914,22 @@ async fn w2_2b_adaptive_prune_threshold_75_auto_vs_68_guided() {
                 usage: None,
             }))
             .unwrap();
-        for idx in 0..4 {
-            let _ = sm
-                .append_message(Message::User(UserMessage {
-                    content: UserContent::Text(format!("p{idx}: {}", "w".repeat(66_000))),
-                    timestamp: now_ms(),
-                }))
-                .unwrap();
-        }
         sm
+    };
+    // Include actual system/tool-schema overhead in the fixture budget. The
+    // schemas grow over time, so a fixed history size no longer means 70%.
+    let fill_to_70_percent = |session: &mut AgentSession| {
+        let overhead = session.effective_overhead_tokens();
+        let current = session.session().estimate_effective_context_tokens(overhead);
+        let chars_per_message = 70_000usize.checked_sub(current).unwrap();
+        for _ in 0..4 {
+            session.session_mut().append_message(Message::User(UserMessage {
+                content: UserContent::Text("w".repeat(chars_per_message)),
+                timestamp: now_ms(),
+            })).unwrap();
+        }
+        let actual = session.session().estimate_effective_context_tokens(overhead);
+        assert!((70_000..=70_010).contains(&actual), "fixture utilization: {actual}");
     };
 
     let mut session_auto = AgentSession::new_with_trust(
@@ -6678,6 +6943,7 @@ async fn w2_2b_adaptive_prune_threshold_75_auto_vs_68_guided() {
         },
         false,
     );
+    fill_to_70_percent(&mut session_auto);
     assert!(
         !session_auto.prune_oversized_old_tool_results_async().await.unwrap(),
         "70% utilization must NOT trigger pruning under Auto (75%)"
@@ -6694,6 +6960,7 @@ async fn w2_2b_adaptive_prune_threshold_75_auto_vs_68_guided() {
         },
         false,
     );
+    fill_to_70_percent(&mut session_guided);
     assert!(
         session_guided.prune_oversized_old_tool_results_async().await.unwrap(),
         "70% utilization MUST trigger pruning under Guided (68%)"
@@ -6911,6 +7178,55 @@ fn auxiliary_and_worker_model_resolve_known_family_prefixes() {
     .expect("known claude-* family should resolve for auxiliary_model");
     assert_eq!(aux.model.provider, "anthropic");
     assert_eq!(aux.model.id, "claude-sonnet-99");
+}
+
+#[tokio::test]
+async fn b5_reload_explicit_off() {
+    use mehh_sandbox::NetworkMode;
+    let _env_lock = crate::ENV_MUTEX.lock().await;
+    let dir = crate::TempTestDir::new("reload_explicit_off");
+    let home = dir.path().join("home");
+    let ws = home.join(".git");
+    std::fs::create_dir_all(home.join(".mehh/agent")).unwrap();
+    std::fs::create_dir_all(&ws).unwrap();
+    let _home = crate::HomeGuard::enter(&home, &_env_lock);
+    let settings_path = home.join(".mehh/agent/settings.json");
+    let make_session = || AgentSession::new_with_trust(
+        ws.clone(), faux_model(), Arc::new(FauxProvider::new()),
+        SessionManager::in_memory(&ws),
+        crate::settings::SettingsManager::try_load_with_trust(&ws, true).unwrap(), true,
+    );
+    std::fs::write(&settings_path, "{}").unwrap();
+    let mut session = make_session();
+    session.allow_session_domain("old.example.org").unwrap();
+    assert_eq!(session.sandbox_config_snapshot().network, NetworkMode::Allowlist);
+    session.reload().unwrap();
+    assert!(session.sandbox_config_snapshot().allowed_domains.iter().any(|d| d == "old.example.org"));
+    let mut cli_transition = make_session();
+    let cli_domains = || CliSandboxOverrides {
+        allowed_domains: vec!["cli.example.org".into()], ..Default::default()
+    };
+    cli_transition.set_cli_sandbox_overrides(cli_domains());
+    assert_eq!(cli_transition.sandbox_config_snapshot().network, NetworkMode::Allowlist);
+    std::fs::write(&settings_path, r#"{"sandbox":{"network":"off"}}"#).unwrap();
+    for _ in 0..2 {
+        session.reload().unwrap();
+        assert_eq!(session.sandbox_config_snapshot().network, NetworkMode::Off);
+        assert!(!session.network_auto_promoted_by_session);
+    }
+    session.allow_session_domain("new.example.org").unwrap();
+    let config = session.sandbox_config_snapshot();
+    assert_eq!(config.network, NetworkMode::Allowlist);
+    assert!(config.allowed_domains.iter().any(|d| d == "new.example.org"));
+    assert!(!config.allowed_domains.iter().any(|d| d == "old.example.org"));
+    cli_transition.reload().unwrap();
+    assert!(cli_transition.cli_network_suppressed);
+    assert_eq!(cli_transition.sandbox_config_snapshot().network, NetworkMode::Off);
+    let mut cli_unchanged = make_session();
+    cli_unchanged.set_cli_sandbox_overrides(cli_domains());
+    cli_unchanged.reload().unwrap();
+    assert!(!cli_unchanged.cli_network_suppressed);
+    assert_eq!(cli_unchanged.sandbox_config_snapshot().network, NetworkMode::Allowlist);
 }
 
 #[tokio::test]

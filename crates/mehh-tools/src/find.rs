@@ -232,12 +232,8 @@ impl AgentTool for FindTool {
             let canon_cwd = context::canonicalize_lossy(&cwd);
             let canon_search = context::canonicalize_lossy(&search_path);
             let mut used_shared_index = false;
-            if let Ok(sub_rel) = canon_search.strip_prefix(&canon_cwd) {
-                let sub_prefix = sub_rel
-                    .to_string_lossy()
-                    .replace('\\', "/")
-                    .trim_matches('/')
-                    .to_string();
+            if let Some(sub_prefix) = context::relative_components_if_within(&canon_search, &canon_cwd) {
+                let sub_prefix = if sub_prefix == "." { String::new() } else { sub_prefix };
                 let snap = crate::core::index::get_or_build_workspace_index(
                     &cwd,
                     explicit_protected,
@@ -245,22 +241,19 @@ impl AgentTool for FindTool {
                 )?;
                 if !(snap.truncated && !sub_prefix.is_empty()) {
                     used_shared_index = true;
-                    let prefix_with_slash = if sub_prefix.is_empty() {
-                        None
-                    } else {
-                        Some(format!("{sub_prefix}/"))
-                    };
-                    let pfx_len = prefix_with_slash.as_deref().map_or(0, str::len);
                     for entry in snap.entries.iter() {
                         if cancel_clone.is_cancelled() {
                             return Err("Tool execution cancelled".to_string());
                         }
-                        if let Some(pfx) = prefix_with_slash.as_deref() {
-                            if !entry.rel_path.starts_with(pfx) {
-                                continue;
+                        let rel_str = if sub_prefix.is_empty() {
+                            entry.rel_path.as_str()
+                        } else {
+                            match context::strip_rel_dir_prefix(&entry.rel_path, &sub_prefix) {
+                                Some(s) => s,
+                                None => continue,
                             }
-                        }
-                        let rel_str = &entry.rel_path[pfx_len..];
+                        };
+                        let pfx_len = entry.rel_path.len() - rel_str.len();
                         let file_name = &entry.rel_path[entry.file_name_start..];
                         let rel_lower_opt = pat_is_ascii.then(|| &entry.rel_lower[pfx_len..]);
                         if matches_candidate(rel_str, file_name, rel_lower_opt) {

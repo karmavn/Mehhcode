@@ -119,7 +119,7 @@ pub fn normalize_path_for_comparison(path: &Path) -> PathBuf {
     }
 }
 
-fn relative_components_if_within(path: &Path, cwd: &Path) -> Option<String> {
+pub(crate) fn relative_components_if_within(path: &Path, cwd: &Path) -> Option<String> {
     let path_raw = path.to_str()?;
     let _cwd_raw = cwd.to_str()?;
     let stripped_path_str = strip_verbatim_prefix_cow(path_raw);
@@ -159,6 +159,32 @@ fn relative_components_if_within(path: &Path, cwd: &Path) -> Option<String> {
         .map(|c| c.as_os_str().to_string_lossy().into_owned())
         .collect();
     Some(parts.join("/"))
+}
+
+/// Strips a `/`-separated directory prefix from a `/`-separated relative index
+/// path, matching case-insensitively on Windows/macOS so tail casing preserved
+/// by `relative_components_if_within` never drops indexed entries.
+pub(crate) fn strip_rel_dir_prefix<'a>(rel_path: &'a str, prefix: &str) -> Option<&'a str> {
+    let prefix = prefix.trim_end_matches('/');
+    if prefix.is_empty() {
+        return Some(rel_path);
+    }
+    let mut rest = rel_path;
+    for seg in prefix.split('/') {
+        let (head, tail) = rest.split_once('/')?;
+        let matched = if cfg!(any(windows, target_os = "macos")) {
+            head == seg
+                || (head.is_ascii() && seg.is_ascii() && head.eq_ignore_ascii_case(seg))
+                || head.to_lowercase() == seg.to_lowercase()
+        } else {
+            head == seg
+        };
+        if !matched {
+            return None;
+        }
+        rest = tail;
+    }
+    Some(rest)
 }
 
 /// Formats `path` relative to `cwd` (forward slashes, case-preserving on the
@@ -523,6 +549,18 @@ mod tests {
             policy.validate(&dir.path().join("file.txt")).is_err(),
             "empty root must never match arbitrary paths"
         );
+    }
+
+    #[test]
+    fn b9_index_prefix() {
+        #[cfg(windows)]
+        let (root, mixed, sibling) = (r"C:\repo", r"\\?\C:\Repo\Src", r"C:\repo2");
+        #[cfg(not(windows))]
+        let (root, mixed, sibling) = ("/repo", "/Repo/Src", "/repo2");
+        let prefix = |p| relative_components_if_within(Path::new(p), Path::new(root));
+        assert_eq!(prefix(root).as_deref(), Some("."));
+        assert_eq!(prefix(mixed).as_deref(), if cfg!(any(windows, target_os = "macos")) { Some("Src") } else { None });
+        assert!(prefix(sibling).is_none());
     }
 
     #[test]

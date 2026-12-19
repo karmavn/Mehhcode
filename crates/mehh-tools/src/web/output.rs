@@ -2,6 +2,9 @@
 
 use std::fmt::Write as _;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+pub(crate) type FetchSpillSlot = Arc<Mutex<Option<PathBuf>>>;
 
 use uuid::Uuid;
 
@@ -225,10 +228,12 @@ pub(crate) async fn format_fetch_content_with_intent_and_url_async(
         None,
         allow_intent_extract,
         source_url,
+        None,
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn format_fetch_content_with_options_async(
     content: String,
     extension: String,
@@ -237,6 +242,29 @@ pub(crate) async fn format_fetch_content_with_options_async(
     lines: Option<String>,
     allow_intent_extract: bool,
     source_url: Option<&str>,
+    spill: Option<FetchSpillSlot>,
+) -> Result<FormattedOutput, String> {
+    let source_url_owned = source_url.map(str::to_string);
+    tokio::task::spawn_blocking(move || {
+        format_fetch_content_with_options(
+            content, extension, intent, section, lines, allow_intent_extract,
+            source_url_owned.as_deref(), spill.as_ref(),
+        )
+    })
+    .await
+    .map_err(|e| format!("Failed joining web fetch format task: {e}"))?
+}
+
+#[allow(clippy::too_many_arguments)]
+fn format_fetch_content_with_options(
+    content: String,
+    extension: String,
+    intent: Option<String>,
+    section: Option<String>,
+    lines: Option<String>,
+    allow_intent_extract: bool,
+    source_url: Option<&str>,
+    spill: Option<&FetchSpillSlot>,
 ) -> Result<FormattedOutput, String> {
     let intent_trimmed = intent
         .as_deref()
@@ -253,21 +281,11 @@ pub(crate) async fn format_fetch_content_with_options_async(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
-    let source_url_owned = source_url.map(str::to_string);
 
     if let Some(ref line_spec) = lines_trimmed {
         let (start, end, sliced) = extract_line_range(&content, line_spec)?;
         let spilled_path = if content.len() > FETCH_INLINE_MAX_CHARS {
-            let content_clone = content.clone();
-            let ext_clone = extension.clone();
-            let url_clone = source_url_owned.clone();
-            Some(
-                tokio::task::spawn_blocking(move || {
-                    write_spill_file_with_url(&content_clone, &ext_clone, url_clone.as_deref())
-                })
-                .await
-                .map_err(|e| format!("Failed joining web fetch spill task: {e}"))??,
-            )
+            Some(reuse_or_write_spill(&content, &extension, source_url, spill)?)
         } else {
             None
         };
@@ -286,16 +304,7 @@ pub(crate) async fn format_fetch_content_with_options_async(
     if let Some(ref sec_query) = section_trimmed {
         if let Some((start, end, sliced)) = extract_section_slice(&content, sec_query) {
             let spilled_path = if content.len() > FETCH_INLINE_MAX_CHARS {
-                let content_clone = content.clone();
-                let ext_clone = extension.clone();
-                let url_clone = source_url_owned.clone();
-                Some(
-                    tokio::task::spawn_blocking(move || {
-                        write_spill_file_with_url(&content_clone, &ext_clone, url_clone.as_deref())
-                    })
-                    .await
-                    .map_err(|e| format!("Failed joining web fetch spill task: {e}"))??,
-                )
+                Some(reuse_or_write_spill(&content, &extension, source_url, spill)?)
             } else {
                 None
             };
@@ -323,7 +332,7 @@ pub(crate) async fn format_fetch_content_with_options_async(
     {
         if let Some(map_text) = build_structural_map(&content) {
             let mut formatted =
-                format_fetch_content_with_url_async(content, extension, source_url_owned).await?;
+                format_fetch_content_with_url(content, &extension, source_url, spill)?;
             let prefix = match missing_section_note {
                 Some(note) => format!("{note}\n\n{map_text}"),
                 None => map_text,
@@ -338,89 +347,60 @@ pub(crate) async fn format_fetch_content_with_options_async(
         extension,
         intent_trimmed,
         allow_intent_extract,
-        source_url_owned,
-    )
-    .await?;
+        source_url,
+        spill,
+    )?;
     if let Some(note) = missing_section_note {
         formatted.text = format!("{note}\n\n{}", formatted.text);
     }
     Ok(formatted)
 }
 
-async fn format_fetch_content_with_intent_inner(
+fn format_fetch_content_with_intent_inner(
     content: String,
     extension: String,
     intent_trimmed: Option<String>,
     allow_intent_extract: bool,
-    source_url_owned: Option<String>,
+    source_url: Option<&str>,
+    spill: Option<&FetchSpillSlot>,
 ) -> Result<FormattedOutput, String> {
     if allow_intent_extract {
         if let Some(intent_str) = intent_trimmed {
             if content.len() > INTENT_EXTRACT_MIN_CHARS
                 && content.chars().count() > INTENT_EXTRACT_MIN_CHARS
             {
-                let url_for_task = source_url_owned.clone();
-                return tokio::task::spawn_blocking(move || {
-                    let terms = crate::web::native::rank::tokenize_query_terms(&intent_str);
-                    if !terms.is_empty() {
-                        if let Some(passages) =
-                            crate::web::native::rank::extract_relevant_passages_scored(
-                                &terms,
-                                &content,
-                                INTENT_EXTRACT_MAX_CHARS,
-                            )
-                            .filter(|p| p.matched_query)
-                        {
-                            let spilled_path = write_spill_file_with_url(
-                                &content,
-                                &extension,
-                                url_for_task.as_deref(),
-                            )?;
-                            let path_display = spilled_path.to_string_lossy().replace('\\', "/");
-                            let body = format!(
-                                "[Intent-filtered passages for \"{}\". Full content ({} bytes) saved to {}]\n\n{}",
-                                intent_str,
-                                content.len(),
-                                path_display,
-                                passages.text
-                            );
-                            return Ok(FormattedOutput {
-                                text: body,
-                                truncated: true,
-                                spilled_path: Some(spilled_path),
-                            });
-                        }
-                    }
-                    if content.len() <= FETCH_INLINE_MAX_CHARS {
+                let terms = crate::web::native::rank::tokenize_query_terms(&intent_str);
+                if !terms.is_empty() {
+                    if let Some(passages) =
+                        crate::web::native::rank::extract_relevant_passages_scored(
+                            &terms,
+                            &content,
+                            INTENT_EXTRACT_MAX_CHARS,
+                        )
+                        .filter(|p| p.matched_query)
+                    {
+                        let spilled_path =
+                            reuse_or_write_spill(&content, &extension, source_url, spill)?;
+                        let path_display = spilled_path.to_string_lossy().replace('\\', "/");
+                        let body = format!(
+                            "[Intent-filtered passages for \"{}\". Full content ({} bytes) saved to {}]\n\n{}",
+                            intent_str,
+                            content.len(),
+                            path_display,
+                            passages.text
+                        );
                         return Ok(FormattedOutput {
-                            text: content,
-                            truncated: false,
-                            spilled_path: None,
+                            text: body,
+                            truncated: true,
+                            spilled_path: Some(spilled_path),
                         });
                     }
-                    let total_chars = content.chars().count();
-                    if total_chars <= FETCH_INLINE_MAX_CHARS {
-                        return Ok(FormattedOutput {
-                            text: content,
-                            truncated: false,
-                            spilled_path: None,
-                        });
-                    }
-                    let spilled_path =
-                        write_spill_file_with_url(&content, &extension, url_for_task.as_deref())?;
-                    Ok(format_truncated_fetch_output(
-                        &content,
-                        total_chars,
-                        spilled_path,
-                    ))
-                })
-                .await
-                .map_err(|e| format!("Failed joining web fetch intent extraction task: {e}"))?;
+                }
             }
         }
     }
 
-    format_fetch_content_with_url_async(content, extension, source_url_owned).await
+    format_fetch_content_with_url(content, &extension, source_url, spill)
 }
 
 fn parse_markdown_heading(line: &str) -> Option<(usize, &str)> {
@@ -565,41 +545,25 @@ pub(crate) async fn format_fetch_content_async(
     content: String,
     extension: String,
 ) -> Result<FormattedOutput, String> {
-    format_fetch_content_with_url_async(content, extension, None).await
+    tokio::task::spawn_blocking(move || format_fetch_content_with_url(content, &extension, None, None))
+        .await.map_err(|e| format!("Failed joining web fetch spill task: {e}"))?
 }
 
-pub(crate) async fn format_fetch_content_with_url_async(
+fn format_fetch_content_with_url(
     content: String,
-    extension: String,
-    source_url: Option<String>,
+    extension: &str,
+    source_url: Option<&str>,
+    spill: Option<&FetchSpillSlot>,
 ) -> Result<FormattedOutput, String> {
     if content.len() <= FETCH_INLINE_MAX_CHARS {
-        return Ok(FormattedOutput {
-            text: content,
-            truncated: false,
-            spilled_path: None,
-        });
+        return Ok(FormattedOutput { text: content, truncated: false, spilled_path: None });
     }
-
-    tokio::task::spawn_blocking(move || {
-        let total_chars = content.chars().count();
-        if total_chars <= FETCH_INLINE_MAX_CHARS {
-            return Ok(FormattedOutput {
-                text: content,
-                truncated: false,
-                spilled_path: None,
-            });
-        }
-        let spilled_path =
-            write_spill_file_with_url(&content, &extension, source_url.as_deref())?;
-        Ok(format_truncated_fetch_output(
-            &content,
-            total_chars,
-            spilled_path,
-        ))
-    })
-    .await
-    .map_err(|e| format!("Failed joining web fetch spill task: {e}"))?
+    let total_chars = content.chars().count();
+    if total_chars <= FETCH_INLINE_MAX_CHARS {
+        return Ok(FormattedOutput { text: content, truncated: false, spilled_path: None });
+    }
+    let spilled_path = reuse_or_write_spill(&content, extension, source_url, spill)?;
+    Ok(format_truncated_fetch_output(&content, total_chars, spilled_path))
 }
 
 use mehh_ai::{byte_index_at_char, byte_index_at_char_from_end};
@@ -725,6 +689,79 @@ fn write_spill_file(content: &str, extension: &str) -> Result<PathBuf, String> {
     write_spill_file_with_url(content, extension, None)
 }
 
+fn reuse_or_write_spill(content: &str, extension: &str, source_url: Option<&str>, slot: Option<&FetchSpillSlot>) -> Result<PathBuf, String> {
+    let Some(slot) = slot else { return write_spill_file_with_url(content, extension, source_url) };
+    let mut cached = mehh_ai::lock_recover(slot);
+    if let Some(path) = cached.as_ref() {
+        let dir = spill_dir();
+        if path.parent() == Some(dir.as_path()) {
+            if let (Ok(dir_meta), Ok(file_meta)) = (std::fs::symlink_metadata(&dir), std::fs::symlink_metadata(path)) {
+                let safe = dir_meta.is_dir() && file_meta.is_file() && !dir_meta.file_type().is_symlink() && !file_meta.file_type().is_symlink();
+                #[cfg(unix)]
+                let safe = {
+                    use std::os::unix::fs::MetadataExt;
+                    safe && dir_meta.mode() & 0o077 == 0 && file_meta.mode() & 0o077 == 0 && dir_meta.uid() == file_meta.uid()
+                };
+                #[cfg(windows)]
+                let safe = {
+                    use std::os::windows::fs::MetadataExt;
+                    safe && dir_meta.file_attributes() & 0x400 == 0 && file_meta.file_attributes() & 0x400 == 0
+                };
+                if safe && file_meta.len() == content.len() as u64 {
+                    use std::io::Read;
+                    // The cached page is already in memory. Compare exact bytes,
+                    // bounded even if another writer grows the file after stat.
+                    let mut actual = Vec::with_capacity(content.len());
+                    let matches = std::fs::File::open(path)
+                        .and_then(|file| {
+                            let opened = file.metadata()?;
+                            #[cfg(unix)]
+                            {
+                                use std::os::unix::fs::MetadataExt;
+                                if !opened.is_file()
+                                    || opened.mode() & 0o077 != 0
+                                    || opened.uid() != dir_meta.uid()
+                                    || (opened.dev(), opened.ino())
+                                        != (file_meta.dev(), file_meta.ino())
+                                    || opened.len() != content.len() as u64
+                                {
+                                    return Ok(false);
+                                }
+                            }
+                            #[cfg(windows)]
+                            {
+                                use std::os::windows::fs::MetadataExt;
+                                if !opened.is_file()
+                                    || opened.file_attributes() & 0x400 != 0
+                                    || opened.len() != content.len() as u64
+                                {
+                                    return Ok(false);
+                                }
+                            }
+                            #[cfg(not(any(unix, windows)))]
+                            {
+                                if !opened.is_file() || opened.len() != content.len() as u64 {
+                                    return Ok(false);
+                                }
+                            }
+                            file.take(content.len() as u64 + 1)
+                                .read_to_end(&mut actual)?;
+                            Ok(actual == content.as_bytes())
+                        })
+                        .unwrap_or(false);
+                    if matches {
+                        return Ok(path.clone());
+                    }
+                }
+            }
+        }
+    }
+    *cached = None;
+    let path = write_spill_file_with_url(content, extension, source_url)?;
+    *cached = Some(path.clone());
+    Ok(path)
+}
+
 fn write_spill_file_with_url(
     content: &str,
     extension: &str,
@@ -805,6 +842,13 @@ fn write_spill_file_with_url(
             return Err("Refusing web fetch spill directory: not a regular directory".to_string());
         }
 
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            if dir_meta.file_attributes() & 0x400 != 0 {
+                return Err("Refusing web fetch spill directory: reparse point".into());
+            }
+        }
         prune_spill_dir(&dir, None);
 
         let path = dir.join(&filename);

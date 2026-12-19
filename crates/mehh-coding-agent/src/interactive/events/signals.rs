@@ -926,7 +926,7 @@ pub(in crate::interactive) async fn handle_agent_signal_async(
                             state.push_turn_handle(handle);
                             return SignalOutcome::RetryStarted;
                         } else {
-                            match session.truncate_oversized_kept_tool_results_async().await {
+                            match session.truncate_kept_after_overflow(false).await {
                                 Ok(true) => {
                                     state.invalidate_context_tokens();
                                     let retry_content = state.last_prompt_content.clone().or_else(|| {
@@ -990,7 +990,7 @@ pub(in crate::interactive) async fn handle_agent_signal_async(
                                     state.push_turn_handle(handle);
                                     return SignalOutcome::RetryStarted;
                                 } else {
-                                    match session.truncate_oversized_kept_tool_results_async().await {
+                                    match session.truncate_kept_after_overflow(false).await {
                                         Ok(true) => {
                                             state.invalidate_context_tokens();
                                             state.last_turn_error = None;
@@ -1057,7 +1057,7 @@ pub(in crate::interactive) async fn handle_agent_signal_async(
                             .await
                         {
                             Ok(warn) => {
-                                let _ = session.truncate_oversized_kept_tool_results_async().await;
+                                let _ = session.truncate_kept_after_overflow(true).await;
                                 state.invalidate_context_tokens();
                                 state.last_turn_error = None;
                                 if let Some(w) = warn {
@@ -1105,7 +1105,7 @@ pub(in crate::interactive) async fn handle_agent_signal_async(
                             .await
                         {
                             Ok(warn) => {
-                                let _ = session.truncate_oversized_kept_tool_results_async().await;
+                                let _ = session.truncate_kept_after_overflow(true).await;
                                 state.invalidate_context_tokens();
                                 if let Some(start_idx) = state.turn_start_idx {
                                     state.truncate_items(start_idx);

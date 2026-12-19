@@ -648,6 +648,7 @@ Commands:
 
   Session & Branching:
     /new                           Start a fresh session
+    /handoff [focus]               Start a clean child session with project context and progress
     /sessions (or /resume)         Switch session or start a new one
     /tree [entry_id] [--summarize] Browse and switch session branches
     /fork [entry_id]               Fork the session into a new one

@@ -500,6 +500,10 @@ pub struct InteractiveState {
     pub(crate) thinking_expanded: bool,
     pub(crate) thinking_elapsed: Mutex<std::collections::HashMap<usize, u64>>,
     pub last_prompt_text: Option<String>,
+    /// Whether `last_prompt_text` may be skill/template-expanded when `/retry`
+    /// replays it. `false` after a `//`-escaped literal submission, whose
+    /// replay must stay literal just like the original send.
+    pub last_prompt_expand_input: bool,
     /// Full expanded prompt of the current turn (expanded text + blocks from
     /// `@file` expansion). Kept as one value so the two cannot drift apart.
     /// Overflow auto-retries must resend this, not the raw submitted text.
@@ -672,6 +676,7 @@ impl InteractiveState {
             thinking_expanded: false,
             thinking_elapsed: Mutex::new(std::collections::HashMap::new()),
             last_prompt_text: None,
+            last_prompt_expand_input: true,
             last_prompt_content: None,
             overflow_retry_streak: 0,
             turn_start_idx: None,
@@ -959,6 +964,7 @@ impl InteractiveState {
         *mehh_ai::lock_recover(&self.turn_completed_at) = None;
         mehh_ai::lock_recover(&self.thinking_elapsed).clear();
         self.last_prompt_text = None;
+        self.last_prompt_expand_input = true;
         self.last_prompt_content = None;
         self.overflow_retry_streak = 0;
         self.turn_start_idx = None;

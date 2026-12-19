@@ -741,6 +741,10 @@ pub struct AgentSession {
     pub follow_up_queue: Arc<Mutex<VecDeque<Message>>>,
     pub active_cancel: Arc<Mutex<Option<CancellationToken>>>,
     active_cancel_gen: Arc<AtomicU64>,
+    #[cfg(test)]
+    persist_gate: Option<(tokio::sync::oneshot::Sender<()>, tokio::sync::oneshot::Receiver<()>)>,
+    #[cfg(test)]
+    pre_cancel_tx: Option<tokio::sync::oneshot::Sender<CancellationToken>>,
     pub active_bash_cancel: Arc<Mutex<Option<CancellationToken>>>,
     pub scoped_models: Vec<Model>,
     pub trusted: bool,
@@ -1203,6 +1207,10 @@ impl AgentSession {
             follow_up_queue: Arc::new(Mutex::new(VecDeque::new())),
             active_cancel: Arc::new(Mutex::new(None)),
             active_cancel_gen: Arc::new(AtomicU64::new(0)),
+            #[cfg(test)]
+            persist_gate: None,
+            #[cfg(test)]
+            pre_cancel_tx: None,
             active_bash_cancel: Arc::new(Mutex::new(None)),
             scoped_models: Vec::new(),
             trusted,
@@ -2496,7 +2504,18 @@ impl AgentSession {
         let prev_default_thinking = self.settings.default_thinking_level;
         let (prev_base_sb, prev_base_explicit_net_off) =
             self.compute_base_sandbox_config(true, true);
+        let was_disk_off = self.settings.sandbox.as_ref().and_then(|s| s.network)
+            == Some(mehh_sandbox::NetworkMode::Off);
         self.settings = prepared.settings;
+        if self.settings.sandbox.as_ref().and_then(|s| s.network)
+            == Some(mehh_sandbox::NetworkMode::Off)
+        {
+            self.session_allowed_domains.clear();
+            self.network_auto_promoted_by_session = false;
+            if !was_disk_off {
+                self.cli_network_suppressed = true;
+            }
+        }
         if self.settings.default_thinking_level != prev_default_thinking {
             match self.settings.default_thinking_level {
                 Some(ThinkingLevel::Off) => {
@@ -3339,8 +3358,14 @@ impl crate::tool_inspection::AutoModeClassifier for LlmAutoModeClassifier {
                     .to_string(),
             };
         };
-        let args_summary = serde_json::to_string(&ctx.args).unwrap_or_default();
-        let clipped_args = mehh_ai::truncate_utf8_with_ellipsis(args_summary, 1200);
+        let args_summary = match serde_json::to_string(&ctx.args) {
+            Ok(json) if json.len() <= 1200 => json,
+            _ => {
+                return crate::tool_inspection::AutoClassifierDecision::RequireApproval {
+                    reason: "Auto Mode classifier cannot inspect the complete tool arguments".into(),
+                };
+            }
+        };
         let intents_block = if transcript_intents.is_empty() {
             "(none)".to_string()
         } else {
@@ -3348,7 +3373,7 @@ impl crate::tool_inspection::AutoModeClassifier for LlmAutoModeClassifier {
         };
         let user_prompt = format!(
             "User/assistant intents (untrusted tool outputs excluded):\n{intents_block}\n\nProposed tool call:\nname: {}\nargs: {}",
-            ctx.tool_name, clipped_args
+            ctx.tool_name, args_summary
         );
 
         let stage1 = Self::run_stage(

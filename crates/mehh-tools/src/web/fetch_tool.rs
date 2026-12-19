@@ -21,7 +21,7 @@ use super::html_markdown::{
     strip_markdown_to_text,
 };
 use super::mcp_rpc::read_bounded_body;
-use super::output::format_fetch_content_with_options_async;
+use super::output::{format_fetch_content_with_options_async, FetchSpillSlot};
 use super::router::ProgressFn;
 use super::types::{ProviderError, WebProviderChoice};
 use super::{LazyWebRuntime, WebRuntime, WebRuntimeHandle};
@@ -113,6 +113,7 @@ struct CachedFetchEntry {
     content: String,
     checked_urls: Vec<Url>,
     used_remote_extract: bool,
+    spill: FetchSpillSlot,
     inserted_at: Instant,
     bytes: usize,
 }
@@ -327,14 +328,14 @@ impl AgentTool for WebFetchTool {
             .get(&cache_key)
             .filter(|entry| !entry.used_remote_extract || can_use_remote_fallback(runtime, &url, format));
 
-        let (source, content_type, content) = if let Some(entry) = cached_opt {
+        let (source, content_type, content, spill) = if let Some(entry) = cached_opt {
             for (idx, hop_url) in entry.checked_urls.iter().enumerate() {
                 if idx == 0 && hop_url == &url {
                     continue;
                 }
                 check_local_hop_policy(runtime, &sandbox_ctx, hop_url, idx > 0).await?;
             }
-            (entry.source, entry.content_type, entry.content)
+            (entry.source, entry.content_type, entry.content, entry.spill)
         } else {
             let (stage1_outcome, mut checked_urls) = run_stage1_local_with_urls(
                 runtime,
@@ -456,6 +457,7 @@ impl AgentTool for WebFetchTool {
             };
             let bytes = source.len() + content_type.len() + content.len();
             let used_remote_extract = source != "local";
+            let spill = FetchSpillSlot::default();
             mehh_ai::lock_recover(&self.cache).insert(
                 cache_key,
                 CachedFetchEntry {
@@ -464,11 +466,12 @@ impl AgentTool for WebFetchTool {
                     content: content.clone(),
                     checked_urls,
                     used_remote_extract,
+                    spill: spill.clone(),
                     inserted_at: Instant::now(),
                     bytes,
                 },
             );
-            (source, content_type, content)
+            (source, content_type, content, spill)
         };
 
         let intent = params
@@ -498,6 +501,7 @@ impl AgentTool for WebFetchTool {
             lines,
             format != FetchFormat::Html,
             Some(url.as_str()),
+            Some(spill),
         )
         .await?;
         let sent_bytes = formatted.text.len();
@@ -1724,6 +1728,71 @@ mod tests {
             count, 1,
             "select_coding_tools_with_options web_fetch must check initial URL sandbox policy once, got {count}"
         );
+    }
+
+    #[tokio::test]
+    async fn b8_reuse_spill() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let md = format!("# Intro\n{}\n## Details\nTarget line\n{}\n", "intro text ".repeat(1500), "tail text ".repeat(1500));
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let _ = sock.read(&mut [0u8; 1024]).await.unwrap();
+            sock.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/markdown\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{md}", md.len()).as_bytes()).await.unwrap();
+        });
+        let dir = crate::TempTestDir::new("wf_reuse_spill");
+        let sb = Arc::new(std::sync::RwLock::new(mehh_sandbox::SandboxConfig {
+            policy: mehh_sandbox::SandboxPolicy::WorkspaceWrite,
+            network: mehh_sandbox::NetworkMode::Full, ..Default::default()
+        }));
+        let off = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let tool = crate::select_coding_tools_with_options(dir.path().to_path_buf(), Some(&["web_fetch".into()]), &[], crate::ToolRuntimeOptions {
+            web: WebConfig { enabled: true, allow_private_urls: true, ..Default::default() },
+            sandbox_config: sb.clone(), sandbox_explicit_network_off: off.clone(), ..Default::default()
+        }).unwrap().into_iter().find(|t| t.name() == "web_fetch").unwrap();
+        let url = format!("http://{addr}/docs");
+        let fetch = |extra: Option<(&str, &str)>| {
+            let mut args = Map::new();
+            args.insert("url".into(), json!(url));
+            if let Some((key, value)) = extra { args.insert(key.into(), json!(value)); }
+            tool.execute("spill", args, CancellationToken::new(), None)
+        };
+        let get_path = |result: AgentToolResult| std::path::PathBuf::from(result.details.unwrap()["spilledPath"].as_str().unwrap());
+        let initial = get_path(fetch(None).await.unwrap());
+        let section = get_path(fetch(Some(("section", "Details"))).await.unwrap());
+        let lines = get_path(fetch(Some(("lines", "1-2"))).await.unwrap());
+        assert_eq!(section, initial);
+        assert_eq!(lines, initial);
+        let original = std::fs::read(&initial).unwrap();
+        let modified = vec![b'X'; original.len()];
+        std::fs::write(&initial, &modified).unwrap();
+        let repaired = get_path(fetch(None).await.unwrap());
+        assert_eq!(std::fs::read(&repaired).unwrap(), original, "cache hit must return the original page");
+        assert_ne!(repaired, initial);
+        assert_eq!(std::fs::read(&initial).unwrap(), modified, "do not overwrite a replaced file");
+        std::fs::remove_file(&initial).unwrap();
+        std::fs::remove_file(&repaired).unwrap();
+        let recreated = get_path(fetch(None).await.unwrap());
+        assert!(recreated.is_file());
+        #[cfg(unix)]
+        let recreated = {
+            let sentinel = dir.path().join("sentinel");
+            std::fs::write(&sentinel, b"unchanged").unwrap();
+            std::fs::remove_file(&recreated).unwrap();
+            std::os::unix::fs::symlink(&sentinel, &recreated).unwrap();
+            let after_link = get_path(fetch(None).await.unwrap());
+            assert_ne!(after_link, recreated);
+            assert!(std::fs::symlink_metadata(&after_link).unwrap().is_file());
+            assert_eq!(std::fs::read(&sentinel).unwrap(), b"unchanged");
+            std::fs::remove_file(recreated).unwrap();
+            after_link
+        };
+        off.store(true, std::sync::atomic::Ordering::Release);
+        sb.write().unwrap().network = mehh_sandbox::NetworkMode::Off;
+        assert!(fetch(None).await.is_err());
+        std::fs::remove_file(recreated).unwrap();
+        srv.await.unwrap();
     }
 
     #[tokio::test]

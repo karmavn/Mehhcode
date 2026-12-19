@@ -17,9 +17,11 @@ pub enum Verdict {
 /// Outcome of comparing one rule prefix with one command line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PrefixEval {
-    /// At least one sub-command matched the rule.
+    /// At least one sub-command matched the normalized executable and arguments
+    /// (conservative matching for Deny).
     pub matched: bool,
-    /// Every sub-command matched the rule.
+    /// Every sub-command matched the literal executable token and arguments
+    /// (stricter coverage required for Allow).
     pub all_covered: bool,
     /// False when the input contains syntax this module refuses to reason
     /// about. The caller must fail closed to a prompt.
@@ -45,6 +47,11 @@ impl PrefixEval {
         for (cmd_exec, cmd) in commands {
             if prefix_matches_tokens(rule, rule_exec.as_ref(), cmd_exec, cmd, dialect) {
                 matched = true;
+                // A basename match is sufficient to block a command, but must
+                // not authorize an executable with a different path or suffix.
+                if !token_eq_for_dialect(rule[0].as_ref(), &cmd[0], dialect) {
+                    all_covered = false;
+                }
             } else {
                 all_covered = false;
             }
@@ -1805,6 +1812,24 @@ pub fn safe_rule_prefix_with_dialect(command: &str, dialect: ShellDialect) -> Op
     if argv.len() < 2 || is_dangerous_argv(argv) {
         return None;
     }
+    // Auto-generated rules are allowlist-only: `git` may persist just its
+    // read-only status/rev-parse scope, and `ls` the two-token prefix that
+    // passed the full dangerous-argv check above. Everything else (fd/rg
+    // search-and-exec tools, broadening git subcommands, ...) is refused
+    // rather than narrowed to a two-token prefix. Saved/manual rules are
+    // unaffected — this gates generation only.
+    let key = executable_key_cow(&argv[0]);
+    let allowed = match key.as_ref() {
+        "git" => {
+            token_eq_for_dialect(&argv[1], "status", dialect)
+                || token_eq_for_dialect(&argv[1], "rev-parse", dialect)
+        }
+        "ls" => true,
+        _ => return None,
+    };
+    if !allowed {
+        return None;
+    }
     let kept = &argv[..argv.len().min(2)];
     if kept
         .iter()
@@ -1956,7 +1981,8 @@ mod tests {
             ("CMD.EXE -k", "cmd.exe -k whoami")
         };
         let eval = check_prefix(rule, cmd);
-        assert!(eval.all_covered, "case/extension must be normalized");
+        assert!(eval.matched, "case/extension must be normalized for deny");
+        assert_eq!(eval.all_covered, cfg!(windows));
         assert_eq!(verdict_for(eval, false), Verdict::Deny);
     }
 
@@ -1984,8 +2010,26 @@ mod tests {
     #[test]
     fn absolute_path_does_not_bypass_a_basename_deny_rule() {
         let eval = check_prefix("git push", "/usr/bin/git push --force origin main");
-        assert!(eval.all_covered);
+        assert!(eval.matched);
+        assert!(!eval.all_covered);
         assert_eq!(verdict_for(eval, false), Verdict::Deny);
+    }
+
+    #[test]
+    fn generated_allow_prefix_cannot_authorize_another_executable() {
+        for (dialect, approved, different) in [
+            (ShellDialect::Posix, "/usr/bin/git status", "/tmp/git status"),
+            (ShellDialect::Posix, "git status", "./git status"),
+            (ShellDialect::Posix, "git status", "GIT status"),
+            (ShellDialect::Cmd, r"C:\tools\git.exe status", r"C:\other\git.exe status"),
+            (ShellDialect::Cmd, "git.exe status", "git.cmd status"),
+        ] {
+            let prefix = safe_rule_prefix_with_dialect(approved, dialect).unwrap();
+            assert_eq!(verdict_for(check_prefix_for_dialect(&prefix, approved, dialect), true), Verdict::Allow);
+            let eval = check_prefix_for_dialect(&prefix, different, dialect);
+            assert_eq!(verdict_for(eval, true), Verdict::Prompt, "{approved} -> {different}");
+            assert_eq!(verdict_for(eval, false), Verdict::Deny, "deny must remain broad");
+        }
     }
 
     #[test]
@@ -2023,6 +2067,20 @@ mod tests {
     fn safe_prefix_is_kept() {
         assert_eq!(safe_rule_prefix("git status --short"), Some("git status".into()));
         assert_eq!(safe_rule_prefix("ls -la"), Some("ls -la".into()));
+    }
+
+    #[test]
+    fn a1_rule_scope() {
+        let scope = |cmd: &str| safe_rule_prefix_with_dialect(cmd, ShellDialect::Posix);
+        for cmd in ["fd . src","rg -n foo","git grep foo","git difftool","git mergetool",
+            "git rm a","git stash list","git branch -a","git branch --show-current",
+            "git tag -l","git commit -m x"] { assert_eq!(scope(cmd), None, "{cmd}"); }
+        for (cmd, p) in [("git status --short","git status"),("git rev-parse HEAD","git rev-parse"),
+            ("ls -l","ls -l"),("ls -a","ls -a"),("ls src","ls src"),("ls -X","ls -X"),
+            ("ls -x","ls -x"),("ls -O","ls -O"),
+            ("/usr/bin/git status","/usr/bin/git status"),("ls -la","ls -la")] {
+            assert_eq!(scope(cmd).as_deref(), Some(p));
+        }
     }
 
     #[cfg(windows)]

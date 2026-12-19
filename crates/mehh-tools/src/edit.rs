@@ -683,8 +683,8 @@ impl AgentTool for EditTool {
             }),
             json!({
                 "path": "src/lib.rs",
-                "startAnchor": "12#ab34",
-                "endAnchor": "14#cd56",
+                "startAnchor": "12#ab",
+                "endAnchor": "14#cd",
                 "newText": "return Ok(value);"
             }),
         ]
@@ -1013,6 +1013,17 @@ impl AgentTool for EditTool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn b6_edit_anchors() {
+        let dir = crate::TempTestDir::new("edit_anchor_examples");
+        let tool = EditTool::new(dir.path().to_path_buf());
+        let examples = tool.input_examples();
+        let ex = &examples[1];
+        for (key, line) in [("startAnchor", 12), ("endAnchor", 14)] {
+            assert_eq!(crate::core::text::parse_line_anchor(ex[key].as_str().unwrap()).unwrap().0, line);
+        }
+    }
 
     #[tokio::test]
     async fn test_edit_tier2_fuzzy_trailing_whitespace_and_crlf() {

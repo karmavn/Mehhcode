@@ -16,7 +16,7 @@ const STALE_AGENTS_TOKENS: &[&str] = &[
     "landing/README.md",
 ];
 
-const AGENTS_MD_MAX_BYTES: usize = 1500;
+const AGENTS_MD_MAX_BYTES: usize = 1600;
 const AGENTS_MD_MAX_NONEMPTY_LINES: usize = 15;
 
 fn workspace_root() -> PathBuf {

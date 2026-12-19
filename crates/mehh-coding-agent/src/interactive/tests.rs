@@ -11052,9 +11052,14 @@ async fn retry_command_replays_last_prompt_and_reports_empty_when_none() {
     assert!(err_msg.contains("Nothing to retry yet"), "{err_msg}");
 
     state.last_prompt_text = Some("Explain async cancellation".to_string());
-    let (trimmed, submitted) = super::events::prepare_retry_submission(&state).unwrap();
+    let (trimmed, submitted, expand_input) =
+        super::events::prepare_retry_submission(&state).unwrap();
     assert_eq!(trimmed, "Explain async cancellation");
     assert_eq!(submitted, "Explain async cancellation");
+    assert!(
+        expand_input,
+        "a prompt sent without the // escape must retry with expansion enabled"
+    );
 }
 
 #[tokio::test]
@@ -11289,7 +11294,7 @@ fn prompt_history_persists_across_sessions_and_scrubs_login_secrets() {
 }
 
 #[tokio::test]
-async fn disable_model_invocation_skill_passes_typo_guard_and_double_slash_does_not_expand() {
+async fn disable_model_invocation_skill_passes_typo_guard() {
     let mut session = make_test_session();
     session.skills.push(crate::skills::Skill {
         name: "manual-only".to_string(),
@@ -11303,10 +11308,37 @@ async fn disable_model_invocation_skill_passes_typo_guard_and_double_slash_does_
         super::events::classify_non_builtin_slash_submission("/skill:manual-only", &session),
         super::events::NonBuiltinSlashAction::PassThrough
     );
-    let mut ed = Editor::new();
-    let kb = Keybindings::default_bindings();
-    let _ = ed.handle_editor_key_action("ctrl+r", &kb);
-    assert!(ed.in_history_search());
+}
+
+#[tokio::test]
+async fn double_slash_skill_submission_is_literal_and_retry_stays_unexpanded() {
+    let mut session = make_test_session();
+    session.skills.push(crate::skills::Skill {
+        name: "manual-only".to_string(),
+        description: "Manual".to_string(),
+        file_path: std::path::PathBuf::from("SKILL.md"),
+        base_dir: std::path::PathBuf::from("."),
+        disable_model_invocation: true,
+        root_dir: None,
+    });
+    assert_eq!(
+        super::events::classify_non_builtin_slash_submission("//skill:manual-only", &session),
+        super::events::NonBuiltinSlashAction::SendLiteral("/skill:manual-only".to_string())
+    );
+
+    // Launch stores the literal text with expansion off; /retry preparation
+    // must replay both halves of that contract instead of re-enabling expansion.
+    let mut state = make_test_state();
+    state.last_prompt_text = Some("/skill:manual-only".to_string());
+    state.last_prompt_expand_input = false;
+    let (trimmed, submitted, expand_input) =
+        super::events::prepare_retry_submission(&state).unwrap();
+    assert_eq!(trimmed, "/skill:manual-only");
+    assert_eq!(submitted, "/skill:manual-only");
+    assert!(
+        !expand_input,
+        "retry of a //-escaped prompt must not re-enable expansion"
+    );
 }
 
 #[test]

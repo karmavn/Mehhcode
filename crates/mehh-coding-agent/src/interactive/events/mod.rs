@@ -412,17 +412,23 @@ pub(in crate::interactive) fn classify_non_builtin_slash_submission(
 
 pub(in crate::interactive) fn prepare_retry_submission(
     state: &InteractiveState,
-) -> Result<(String, String), &'static str> {
+) -> Result<(String, String, bool), &'static str> {
     if let Some(ref text) = state.last_prompt_text {
         let trimmed = text.trim();
         if !trimmed.is_empty() {
-            return Ok((trimmed.to_string(), trimmed.to_string()));
+            return Ok((
+                trimmed.to_string(),
+                trimmed.to_string(),
+                state.last_prompt_expand_input,
+            ));
         }
     }
     if let Some((ref text, _)) = state.last_prompt_content {
         let trimmed = text.trim();
         if !trimmed.is_empty() {
-            return Ok((trimmed.to_string(), trimmed.to_string()));
+            // Content was already expanded during the original turn prep, so
+            // it must never be re-expanded on replay.
+            return Ok((trimmed.to_string(), trimmed.to_string(), false));
         }
     }
     Err("Nothing to retry yet.")
@@ -499,6 +505,7 @@ pub(in crate::interactive) async fn launch_foreground_turn_with_expand(
     reset_scroll_to_bottom(state);
     state.push_item(TranscriptItem::User(trimmed.clone()));
     state.last_prompt_text = Some(trimmed.clone());
+    state.last_prompt_expand_input = expand_input;
     state.last_prompt_content = None;
     state.overflow_retry_streak = 0;
     state.begin_busy_operation("Preparing turn...");
@@ -1977,11 +1984,11 @@ async fn run_interactive_mode_inner(
                                         }
                                         SlashCommandOutcome::RetryLastPrompt => {
                                             match prepare_retry_submission(&state) {
-                                                Ok((retry_trimmed, retry_submitted)) => {
+                                                Ok((retry_trimmed, retry_submitted, retry_expand)) => {
                                                     if !dispatch_foreground_prompt(
                                                         retry_trimmed,
                                                         retry_submitted,
-                                                        true,
+                                                        retry_expand,
                                                         session,
                                                         &mut state,
                                                         &mut editor,
@@ -2380,6 +2387,63 @@ mod tests {
         assert_eq!(
             state.pending_startup_prompt,
             Some(("hello".to_string(), "hello".to_string(), true))
+        );
+        state.cancel_active_mcp_reconnect();
+    }
+
+    #[tokio::test]
+    async fn dispatch_foreground_prompt_deferral_preserves_expand_input_false() {
+        let dir = crate::TempTestDir::new("dispatch_defer_expand_false");
+        let mut session = crate::AgentSession::new_with_trust(
+            dir.path().to_path_buf(),
+            mehh_ai::faux_model(),
+            Arc::new(mehh_ai::FauxProvider::new()),
+            crate::SessionManager::in_memory(dir.path()),
+            crate::Settings::default(),
+            true,
+        );
+        let mut state = InteractiveState::new(Vec::new(), &session.settings);
+        let active_reconnect = tokio::spawn(async {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        })
+        .abort_handle();
+        state.mcp_reconnect_handle = Some(active_reconnect);
+
+        let mut editor = Editor::new();
+        let mut last_gen = 0u64;
+        let (agent_tx, _agent_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut turn_running = false;
+        let mut term = mehh_tui::MockTerminal::new(80, 24);
+        let mut renderer = TuiRenderer::new();
+
+        let launched = dispatch_foreground_prompt(
+            "/skill:manual-only".to_string(),
+            "/skill:manual-only".to_string(),
+            false,
+            &mut session,
+            &mut state,
+            &mut editor,
+            &mut last_gen,
+            None,
+            &agent_tx,
+            &mut turn_running,
+            &mut term,
+            &mut renderer,
+        )
+        .await;
+
+        assert!(
+            !launched && !turn_running,
+            "literal prompt submitted while MCP reconnect is pending must defer"
+        );
+        assert_eq!(
+            state.pending_startup_prompt,
+            Some((
+                "/skill:manual-only".to_string(),
+                "/skill:manual-only".to_string(),
+                false
+            )),
+            "deferral must preserve expand_input=false so replay stays literal"
         );
         state.cancel_active_mcp_reconnect();
     }

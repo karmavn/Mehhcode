@@ -1318,6 +1318,15 @@ impl AgentSession {
     /// inside `tokio::task::spawn_blocking`.
     pub async fn finish_prompt_async(&mut self, new_messages: &[Message]) -> Result<()> {
         *mehh_ai::lock_recover(&self.active_cancel) = None;
+        self.persist_prompt_messages(new_messages).await
+    }
+
+    async fn persist_prompt_messages(&mut self, new_messages: &[Message]) -> Result<()> {
+        #[cfg(test)]
+        if let Some((ready, resume)) = self.persist_gate.take() {
+            let _ = ready.send(());
+            let _ = resume.await;
+        }
         if Self::has_completed_assistant_message(new_messages) {
             let mut rf_guard = mehh_ai::lock_recover(&self.recent_files);
             if let Some(cid) = rf_guard.pending_compaction_id().map(str::to_string) {
@@ -1530,6 +1539,10 @@ impl AgentSession {
             self.active_cancel_gen.clone(),
         );
 
+        #[cfg(test)]
+        if let Some(tx) = self.pre_cancel_tx.take() {
+            let _ = tx.send(pre_cancel.clone());
+        }
         let auth_res = tokio::select! {
             _ = pre_cancel.cancelled() => anyhow::bail!("Operation aborted"),
             res = self.ensure_api_key(None) => res,
@@ -1621,8 +1634,12 @@ impl AgentSession {
                 // compact/truncate the session, and resume with empty prompts so prior turns/tools are never re-executed.
                 let prefix = &new_messages[..new_messages.len() - 1];
                 if !prefix.is_empty() {
-                    self.finish_prompt_async(prefix).await?;
+                    self.persist_prompt_messages(prefix).await?;
                     combined_prefix.extend_from_slice(prefix);
+                }
+                if pre_cancel.is_cancelled() || turn_cancel.is_cancelled() {
+                    self.clear_pending_context_prunes();
+                    anyhow::bail!("Operation aborted");
                 }
                 match self.try_overflow_compaction().await {
                     Ok(true) => {

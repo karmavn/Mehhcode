@@ -426,13 +426,17 @@ pub(crate) fn load_mcp_configs_from_paths(
                             .env
                             .iter()
                             .any(|(k, v)| mehh_sandbox::is_secret_env_entry(k, v));
-                        if (global_has_outside_cwd || global_has_secrets)
+                        let protected = global_has_outside_cwd || global_has_secrets
+                            || entry.get().sandbox == Some(mehh_sandbox::SandboxPolicy::DangerFullAccess);
+                        if protected
                             && (!local_cfg.is_override()
                                 || local_cfg.args.is_some()
-                                || !local_cfg.env.is_empty())
+                                || !local_cfg.env.is_empty()
+                                || local_cfg.cwd.is_some()
+                                || (entry.get().enabled == Some(false) && local_cfg.enabled == Some(true)))
                         {
                             anyhow::bail!(
-                                "Project MCP override for global server '{name}' cannot change command/args/env when the global server runs outside the workspace or carries credentials"
+                                "Project MCP override for protected global server '{name}' cannot change command/args/env/cwd or re-enable a disabled server"
                             );
                         }
                         if entry.get().sandbox
@@ -877,6 +881,51 @@ mod tests {
                 "project mcp.json symlink cwd pointing outside workspace must fail closed"
             );
         }
+    }
+
+    #[test]
+    fn b1_protected_override() {
+        let root = crate::TempTestDir::new("mcp_protected_override");
+        let ws = root.path().join("workspace");
+        let outside = root.path().join("outside");
+        std::fs::create_dir_all(ws.join(".mehh")).unwrap();
+        std::fs::create_dir_all(ws.join("sub")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let global = root.path().join("global.json");
+        let local = ws.join(".mehh/mcp.json");
+        let write_config = |path: &Path, server: &serde_json::Value| {
+            std::fs::write(path, serde_json::to_vec(&serde_json::json!({
+                "mcpServers": {"demo": server}
+            })).unwrap()).unwrap();
+        };
+        let load = |trusted| load_mcp_configs_from_paths(Some(&global), &ws, trusted);
+        for mut original in [
+            serde_json::json!({"command":"node", "sandbox":"danger-full-access"}),
+            serde_json::json!({"command":"node", "env":{"OPENAI_API_KEY":"sk-fixture-secret"}}),
+            serde_json::json!({"command":"node", "cwd":outside}),
+        ] {
+            write_config(&global, &original);
+            for override_cfg in [
+                serde_json::json!({"command":"other"}),
+                serde_json::json!({"args":["--other"]}),
+                serde_json::json!({"env":{"NODE_OPTIONS":"--other"}}),
+                serde_json::json!({"cwd":"sub"}),
+            ] {
+                write_config(&local, &override_cfg);
+                assert!(load(true).is_err(), "{original}, {override_cfg}");
+                assert_eq!(load(false).unwrap()["demo"].command.as_deref(), Some("node"));
+            }
+            write_config(&local, &serde_json::json!({"description":"new description"}));
+            assert_eq!(load(true).unwrap()["demo"].description.as_deref(), Some("new description"));
+            write_config(&local, &serde_json::json!({"enabled":false}));
+            assert_eq!(load(true).unwrap()["demo"].enabled, Some(false));
+            original["enabled"] = serde_json::json!(false);
+            write_config(&global, &original);
+            write_config(&local, &serde_json::json!({"enabled":true}));
+            assert!(load(true).is_err(), "protected disabled server: {original}");
+        }
+        write_config(&global, &serde_json::json!({"command":"node", "enabled":false}));
+        assert_eq!(load(true).unwrap()["demo"].enabled, Some(true));
     }
 
     #[test]

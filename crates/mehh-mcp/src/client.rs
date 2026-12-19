@@ -235,6 +235,9 @@ fn spawn_cancel_notification(
     }
 }
 
+#[cfg(test)]
+const RESPONSE_FALLBACK_TIMEOUT: Duration = Duration::from_millis(100);
+#[cfg(not(test))]
 const RESPONSE_FALLBACK_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_RESPONSE_FALLBACK_TASKS: usize = 32;
 
@@ -541,6 +544,9 @@ impl McpClient {
                                 inc.insert(key.clone(), cancel.clone());
                             }
                             let writer_for_handler = writer_tx.clone();
+                            let fallback_for_handler = response_fallback_permits.clone();
+                            let errors_for_handler = err_reader.clone();
+                            let closed_for_handler = closed_reader.clone();
                             let id_clone = req.id.clone();
                             let incoming_map = incoming_reader.clone();
                             let tasks_map = incoming_tasks_reader.clone();
@@ -555,16 +561,12 @@ impl McpClient {
                                     key: task_key,
                                 };
                                 let res = h(req.params, cancel).await;
-                                match res {
-                                    Ok(val) => {
-                                        let resp = JsonRpcResponse::success(id_clone, val);
-                                        let _ = writer_for_handler.send(JsonRpcMessage::Response(resp)).await;
-                                    }
-                                    Err(e) => {
-                                        let resp = JsonRpcResponse::error(id_clone, -32603, e.to_string(), None);
-                                        let _ = writer_for_handler.send(JsonRpcMessage::Response(resp)).await;
-                                    }
-                                }
+                                let resp = match res {
+                                    Ok(val) => JsonRpcResponse::success(id_clone, val),
+                                    Err(e) => JsonRpcResponse::error(id_clone, -32603, e.to_string(), None),
+                                };
+                                enqueue_response(&writer_for_handler, resp, &fallback_for_handler,
+                                    &errors_for_handler, &closed_for_handler);
                                 drop(guard);
                             });
                             tasks_guard.insert(key, handle);
@@ -2866,6 +2868,66 @@ mod client_tests {
             "stale transport error must be cleared by subsequent Ok message: {msg}"
         );
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn b7_stalled_writer() {
+        struct StalledTransport {
+            inner: crate::transport::InMemoryTransport,
+            release: tokio_util::sync::CancellationToken,
+        }
+        #[async_trait::async_trait]
+        impl McpTransport for StalledTransport {
+            async fn send(&self, msg: JsonRpcMessage) -> anyhow::Result<()> {
+                if matches!(msg, JsonRpcMessage::Response(_)) {
+                    self.release.cancelled().await;
+                }
+                self.inner.send(msg).await
+            }
+            async fn recv(&self) -> Option<anyhow::Result<JsonRpcMessage>> { self.inner.recv().await }
+            async fn close(&self) -> anyhow::Result<()> { self.inner.close().await }
+        }
+        let (inner, server) = crate::transport::InMemoryTransport::pair();
+        let server = Arc::new(server);
+        let release = tokio_util::sync::CancellationToken::new();
+        let transport = Arc::new(StalledTransport { inner, release: release.clone() });
+        let server_init = server.clone();
+        let init = tokio::spawn(async move {
+            let Some(Ok(JsonRpcMessage::Request(req))) = server_init.recv().await else { panic!("initialize") };
+            server_init.send(JsonRpcMessage::Response(JsonRpcResponse::success(req.id, serde_json::json!({
+                "protocolVersion":"2025-06-18", "capabilities":{}, "serverInfo":{"name":"test", "version":"1"}
+            })))).await.unwrap();
+            let _ = server_init.recv().await;
+        });
+        let client = McpClient::connect(transport).await.unwrap();
+        init.await.unwrap();
+        let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel();
+        client.set_request_handler("custom/test", Arc::new(move |params, _| {
+            let started = started_tx.clone();
+            Box::pin(async move {
+                let fail = params == Some(serde_json::json!({"fail":true}));
+                let _ = started.send(fail);
+                if fail { anyhow::bail!("fixture error"); }
+                Ok(serde_json::json!({}))
+            })
+        }));
+        let (error_tx, mut error_rx) = tokio::sync::mpsc::unbounded_channel();
+        client.on_error(Arc::new(move |err| { let _ = error_tx.send(err); }));
+        for id in 0..257 {
+            server.send(JsonRpcMessage::Request(JsonRpcRequest::new(serde_json::json!(id), "ping", None))).await.unwrap();
+        }
+        let outcome = tokio::time::timeout(Duration::from_secs(1), async {
+            for id in 257..=258 {
+                server.send(JsonRpcMessage::Request(JsonRpcRequest::new(serde_json::json!(id), "custom/test", Some(serde_json::json!({"fail": id == 258}))))).await.unwrap();
+                assert_eq!(started_rx.recv().await, Some(id == 258));
+                while !client.incoming_cancellation_tokens().is_empty() { tokio::task::yield_now().await; }
+            }
+            error_rx.recv().await.unwrap()
+        }).await;
+        release.cancel();
+        client.close().await.unwrap();
+        assert!(outcome.is_ok(), "handler must release permit before writer unblocks");
+        assert!(outcome.unwrap().contains("MCP writer channel capacity"));
     }
 
     #[tokio::test]

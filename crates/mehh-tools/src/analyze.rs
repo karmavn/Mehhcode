@@ -655,12 +655,8 @@ fn analyze_repo_map(
     let mut candidates: Vec<(String, PathBuf)> = Vec::new();
 
     let mut used_shared = false;
-    if let Ok(sub_rel) = canon_dir.strip_prefix(&canon_cwd) {
-        let sub_prefix = sub_rel
-            .to_string_lossy()
-            .replace('\\', "/")
-            .trim_matches('/')
-            .to_string();
+    if let Some(sub_prefix) = context::relative_components_if_within(&canon_dir, &canon_cwd) {
+        let sub_prefix = if sub_prefix == "." { String::new() } else { sub_prefix };
         let snap = crate::core::index::get_or_build_workspace_index(
             cwd,
             explicit_protected,
@@ -668,21 +664,17 @@ fn analyze_repo_map(
         )?;
         if !(snap.truncated && !sub_prefix.is_empty()) {
             used_shared = true;
-            let prefix_with_slash = if sub_prefix.is_empty() {
-                None
-            } else {
-                Some(format!("{sub_prefix}/"))
-            };
             for entry in snap.entries.iter() {
                 if cancel.is_cancelled() {
                     return Err("Tool execution cancelled".to_string());
                 }
-                let rel_str = match prefix_with_slash.as_deref() {
-                    Some(pfx) => match entry.rel_path.strip_prefix(pfx) {
+                let rel_str = if sub_prefix.is_empty() {
+                    entry.rel_path.as_str()
+                } else {
+                    match context::strip_rel_dir_prefix(&entry.rel_path, &sub_prefix) {
                         Some(s) => s,
                         None => continue,
-                    },
-                    None => entry.rel_path.as_str(),
+                    }
                 };
                 if is_supported_src(&entry.abs_path) {
                     candidates.push((rel_str.to_string(), entry.abs_path.clone()));

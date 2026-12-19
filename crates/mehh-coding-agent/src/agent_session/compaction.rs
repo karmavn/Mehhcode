@@ -22,17 +22,10 @@ pub(crate) fn provider_allows_missing_api_key(model: &Model) -> bool {
 
 use mehh_ai::{clip_utf8_prefix, clip_utf8_suffix};
 
-#[derive(Clone, Copy)]
-enum TruncationNoticeMode {
-    ProactivePrune,
-    OverflowRecovery,
-}
-
 fn truncate_text_with_byte_caps(
     text: &str,
     head_bytes: usize,
     tail_bytes: usize,
-    notice_mode: TruncationNoticeMode,
 ) -> Option<String> {
     let (body, moim_suffix) = match crate::todo::trailing_closed_moim_span(text) {
         Some((s, e))
@@ -49,19 +42,95 @@ fn truncate_text_with_byte_caps(
     }
     let chars = body.chars().count();
     let bytes = body.len();
-    let mut out = match notice_mode {
-        TruncationNoticeMode::ProactivePrune => format!(
-            "{head}\n\n[... pruned oversized old tool output ({chars} chars, {bytes} bytes) ...]\n\n{tail}"
-        ),
-        TruncationNoticeMode::OverflowRecovery => format!(
-            "{head}\n\n[... truncated oversized tool output ({chars} chars) during overflow recovery ...]\n\n{tail}"
-        ),
-    };
+    let mut out = format!(
+        "{head}\n\n[... pruned oversized old tool output ({chars} chars, {bytes} bytes) ...]\n\n{tail}"
+    );
     if let Some(moim) = moim_suffix {
         out.push_str("\n\n");
         out.push_str(moim);
     }
     (out.len() < text.len()).then_some(out)
+}
+
+fn truncate_overflow_blocks(blocks: &mut Vec<mehh_ai::ToolResultContentBlock>, cap: usize) -> bool {
+    use mehh_ai::ToolResultContentBlock::Text;
+    let last_text = blocks.iter().rposition(|b| matches!(b, Text(t) if !t.text.is_empty()));
+    let moim_span = last_text.and_then(|idx| {
+        let Text(t) = &blocks[idx] else { return None };
+        crate::todo::trailing_closed_moim_span(&t.text)
+            .filter(|&(s, e)| e - s <= 4096 && crate::todo::is_generated_checklist_block(&t.text[s..e]))
+    });
+    let body = |idx, block: &mehh_ai::TextContent| {
+        if Some(idx) == last_text { moim_span.map_or(block.text.len(), |(s, _)| s) } else { block.text.len() }
+    };
+    let trailing_pad = last_text.zip(moim_span).map_or(0, |(idx, (_, e))| {
+        let Text(t) = &blocks[idx] else { return 0 };
+        t.text.len() - e
+    });
+    let total: usize = blocks.iter().enumerate().filter_map(|(idx, b)| match b {
+        Text(t) => Some(body(idx, t)),
+        _ => None,
+    }).sum();
+    if total <= cap {
+        if trailing_pad == 0 {
+            return false;
+        }
+        if let (Some(idx), Some((_, e))) = (last_text, moim_span) {
+            if let Text(t) = &mut blocks[idx] {
+                t.text.truncate(e);
+                t.text_signature = None;
+            }
+        }
+        return true;
+    }
+    let chars: usize = blocks.iter().enumerate().filter_map(|(idx, b)| match b {
+        Text(t) => Some(t.text[..body(idx, t)].chars().count()),
+        _ => None,
+    }).sum();
+    let notice = format!("\n\n[... truncated oversized tool output ({chars} chars) during overflow recovery ...]\n\n");
+    let head_end = cap / 2;
+    let tail_start = total - cap / 4;
+    let mut offset = 0;
+    let mut inserted = false;
+    let mut index = 0;
+    blocks.retain_mut(|block| {
+        let idx = index;
+        index += 1;
+        let Text(t) = block else { return true };
+        let len = body(idx, t);
+        let original = &t.text[..len];
+        let head = clip_utf8_prefix(original, head_end.saturating_sub(offset));
+        let tail = clip_utf8_suffix(original, (offset + len).saturating_sub(tail_start).min(len));
+        offset += len;
+        if head.len() + tail.len() == len {
+            if Some(idx) == last_text && trailing_pad > 0 {
+                if let Some((_, e)) = moim_span {
+                    t.text.truncate(e);
+                    t.text_signature = None;
+                }
+            }
+            return true;
+        }
+        let mut updated = String::from(head);
+        if !inserted {
+            updated.push_str(&notice);
+            inserted = true;
+        }
+        updated.push_str(tail);
+        if Some(idx) == last_text {
+            if let Some((s, e)) = moim_span {
+                updated.push_str(&t.text[s..e]);
+            } else {
+                updated.push_str(&t.text[len..]);
+            }
+        } else {
+            updated.push_str(&t.text[len..]);
+        }
+        t.text = updated;
+        t.text_signature = None;
+        !t.text.is_empty()
+    });
+    true
 }
 
 fn total_tool_result_text_bytes(blocks: &[mehh_ai::ToolResultContentBlock]) -> usize {
@@ -104,7 +173,6 @@ fn truncate_tool_result_blocks_for_proactive_prune(
                 &t.text,
                 head_bytes,
                 tail_bytes,
-                TruncationNoticeMode::ProactivePrune,
             ) {
                 t.text = updated;
             }
@@ -119,7 +187,6 @@ fn truncate_tool_result_blocks_for_proactive_prune(
                     &t.text,
                     head_cap,
                     tail_cap,
-                    TruncationNoticeMode::ProactivePrune,
                 ) {
                     t.text = updated;
                 }
@@ -375,6 +442,7 @@ impl AgentSession {
 
     fn collect_oversized_kept_tool_result_edits(
         &self,
+        ignore_estimate: bool,
     ) -> Vec<(String, crate::session::ContextEditableContent, usize, usize)> {
         if !self.settings.auto_compact.unwrap_or(true) {
             return Vec::new();
@@ -388,7 +456,7 @@ impl AgentSession {
             .session
             .estimate_effective_context_tokens(overhead_tokens);
         let budget = context_window.saturating_sub(256).max(1);
-        if current_tokens < budget {
+        if !ignore_estimate && current_tokens < budget {
             return Vec::new();
         }
         let active_entries = self.session.active_path_entries();
@@ -400,8 +468,6 @@ impl AgentSession {
         // [1_024, 4_000] bytes) across kept pre-compaction and post-compaction entries aligned with
         // `build_context_messages()` (`first_kept_pos..`, skipping `0..first_kept_pos`).
         let max_tool_bytes = context_window.clamp(1_024, 4_000);
-        let head_bytes = (max_tool_bytes / 2).max(256);
-        let tail_bytes = (max_tool_bytes / 4).max(128);
         let mut pending_edits: Vec<(String, crate::session::ContextEditableContent, usize, usize)> =
             Vec::new();
         for entry in &active_entries[kept_start..] {
@@ -418,31 +484,16 @@ impl AgentSession {
                     |rep| rep.content.to_tool_result_content(),
                 );
                 let raw_bytes = total_tool_result_text_bytes(&blocks);
-                if raw_bytes <= max_tool_bytes {
-                    continue;
-                }
-                let mut truncated_any_block = false;
-                for b in &mut blocks {
-                    if let mehh_ai::ToolResultContentBlock::Text(t) = b {
-                        if let Some(updated) = truncate_text_with_byte_caps(
-                            &t.text,
-                            head_bytes,
-                            tail_bytes,
-                            TruncationNoticeMode::OverflowRecovery,
-                        ) {
-                            t.text = updated;
-                            truncated_any_block = true;
-                        }
-                    }
-                }
-                if truncated_any_block {
+                if truncate_overflow_blocks(&mut blocks, max_tool_bytes) {
                     let sent_bytes = total_tool_result_text_bytes(&blocks);
-                    pending_edits.push((
-                        entry.id.clone(),
-                        crate::session::ContextEditableContent::ToolResult(blocks),
-                        raw_bytes,
-                        sent_bytes,
-                    ));
+                    if sent_bytes < raw_bytes {
+                        pending_edits.push((
+                            entry.id.clone(),
+                            crate::session::ContextEditableContent::ToolResult(blocks),
+                            raw_bytes,
+                            sent_bytes,
+                        ));
+                    }
                 }
             }
         }
@@ -702,7 +753,15 @@ impl AgentSession {
     /// boundary via a single batched `ContextEdit` append when the active tail exceeds
     /// the context window budget, offloading blocking disk I/O to `tokio::task::spawn_blocking`.
     pub async fn truncate_oversized_kept_tool_results_async(&mut self) -> Result<bool> {
-        let collected = self.collect_oversized_kept_tool_result_edits();
+        self.truncate_kept_tool_results(false).await
+    }
+
+    pub(crate) async fn truncate_kept_after_overflow(&mut self, compacted: bool) -> Result<bool> {
+        self.truncate_kept_tool_results(!compacted).await
+    }
+
+    async fn truncate_kept_tool_results(&mut self, ignore_estimate: bool) -> Result<bool> {
+        let collected = self.collect_oversized_kept_tool_result_edits(ignore_estimate);
         if collected.is_empty() {
             return Ok(false);
         }
@@ -746,7 +805,7 @@ impl AgentSession {
         if cancel.is_cancelled() {
             anyhow::bail!("Operation aborted");
         }
-        let truncated = self.truncate_oversized_kept_tool_results_async().await?;
+        let truncated = self.truncate_kept_after_overflow(compacted).await?;
         guard.disarm_and_clear();
         Ok(compacted || truncated)
     }
