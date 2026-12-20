@@ -819,8 +819,8 @@ mod tests {
 
     #[test]
     fn parse_line_anchor_and_echoed_guard_and_closest_hint() {
-        assert_eq!(parse_line_anchor("12#k9"), Some((12, [b'k', b'9'])));
-        assert_eq!(parse_line_anchor(" 1#0z "), Some((1, [b'0', b'z'])));
+        assert_eq!(parse_line_anchor("12#k9"), Some((12, *b"k9")));
+        assert_eq!(parse_line_anchor(" 1#0z "), Some((1, *b"0z")));
         assert_eq!(parse_line_anchor("0#ab"), None);
         assert_eq!(parse_line_anchor("1#A0"), None);
         assert_eq!(parse_line_anchor("1#abc"), None);

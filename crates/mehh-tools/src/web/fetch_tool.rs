@@ -336,12 +336,19 @@ impl AgentTool for WebFetchTool {
             .await
             .map_err(|e| format!("Unable to fetch {url}: {e}"))?;
             let mut checked_urls = vec![url.clone()];
-            if let Ok(final_parsed) = Url::parse(&fetched.final_url) {
-                if !checked_urls
-                    .iter()
-                    .any(|existing| existing.as_str() == final_parsed.as_str())
-                {
-                    checked_urls.push(final_parsed);
+            for hop in fetched
+                .redirect_chain
+                .iter()
+                .map(String::as_str)
+                .chain(std::iter::once(fetched.final_url.as_str()))
+            {
+                if let Ok(hop_parsed) = Url::parse(hop) {
+                    if !checked_urls
+                        .iter()
+                        .any(|existing| existing.as_str() == hop_parsed.as_str())
+                    {
+                        checked_urls.push(hop_parsed);
+                    }
                 }
             }
             let content_type = fetched

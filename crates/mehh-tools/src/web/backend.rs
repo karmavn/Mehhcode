@@ -656,6 +656,7 @@ impl ResearchBackend for MehhsearchResearchBackend {
         tokio::pin!(sleep);
         let mut user_cancelled = false;
         let mut deadline_fired = false;
+        let mut events_open = true;
         let report = loop {
             tokio::select! {
                 biased;
@@ -667,9 +668,13 @@ impl ResearchBackend for MehhsearchResearchBackend {
                     deadline_fired = true;
                     handle.cancel();
                 }
-                event = events.recv() => {
-                    if let Some(ResearchEvent::Stage { stage: _, name, state }) = event {
-                        progress(&format!("Research {name}: {state:?}"));
+                event = events.recv(), if events_open => {
+                    match event {
+                        Some(ResearchEvent::Stage { stage: _, name, state }) => {
+                            progress(&format!("Research {name}: {state:?}"));
+                        }
+                        None => events_open = false,
+                        Some(_) => {}
                     }
                 }
                 report = &mut exec => break report,

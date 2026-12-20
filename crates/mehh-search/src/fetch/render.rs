@@ -240,7 +240,7 @@ async fn resource(
         .send()
         .await
         .map_err(|error| format!("rendering resource could not be fetched: {error}"))?;
-    if response.url() != &url {
+    if response.status().is_redirection() || response.url() != &url {
         return Err("redirected rendering resources are not supported".into());
     }
     let status = response.status().as_u16();
@@ -354,6 +354,54 @@ mod tests {
             requests.lock().unwrap().len(),
             3,
             "denied sub-resource must send zero requests"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn resource_rejects_redirect_without_contacting_target() {
+        use axum::http::StatusCode;
+        use axum::response::IntoResponse;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let target_hits = Arc::new(AtomicUsize::new(0));
+        let counter = target_hits.clone();
+        let app = Router::new()
+            .route(
+                "/start",
+                get(|| async { (StatusCode::FOUND, [(header::LOCATION, "/denied")]).into_response() }),
+            )
+            .route(
+                "/denied",
+                get(move || {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    async { "should not be contacted" }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .resolve("example.test", address)
+            .build()
+            .unwrap();
+        let err = resource(
+            &client,
+            &format!("http://example.test:{}/start", address.port()),
+            "GET",
+            1024,
+            &AcceptLanguage::default(),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("redirected rendering resources"), "{err}");
+        assert_eq!(
+            target_hits.load(Ordering::SeqCst),
+            0,
+            "redirect target must never be contacted"
         );
         server.abort();
     }

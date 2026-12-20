@@ -2971,6 +2971,17 @@ fn web_provider_id_registry_stays_exhaustive_across_web_engine() {
 
     let settings_src = fs::read_to_string(root.join("crates/mehh-coding-agent/src/settings.rs"))
         .expect("settings.rs readable");
+    let settings_views = extract_production_views(&settings_src);
+    let enum_start = settings_views
+        .code_only
+        .find("pub enum WebProviderSetting")
+        .expect("settings.rs must define pub enum WebProviderSetting");
+    let open_rel = settings_views.code_only[enum_start..]
+        .find('{')
+        .expect("WebProviderSetting enum opening brace");
+    let (open_idx, close_idx) = extract_brace_span(&settings_views.code_only, enum_start + open_rel)
+        .expect("WebProviderSetting enum closing brace");
+    let web_provider_enum_src = &settings_views.comment_free[open_idx..=close_idx];
     for alias in [
         "\"auto\"",
         "\"mehh\"",
@@ -2982,8 +2993,8 @@ fn web_provider_id_registry_stays_exhaustive_across_web_engine() {
         "\"keenable\"",
     ] {
         assert!(
-            settings_src.contains(alias),
-            "settings.rs missing legacy WebProviderSetting alias {alias}"
+            web_provider_enum_src.contains(alias),
+            "WebProviderSetting enum missing legacy alias {alias}"
         );
     }
 

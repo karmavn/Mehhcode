@@ -1082,7 +1082,7 @@ mod tests {
                 None,
             ));
             let waker = std::task::Waker::noop();
-            let mut cx = std::task::Context::from_waker(&waker);
+            let mut cx = std::task::Context::from_waker(waker);
             let _ = fut.as_mut().poll(&mut cx);
         }
         tokio::task::yield_now().await;

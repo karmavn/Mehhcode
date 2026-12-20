@@ -405,7 +405,7 @@ impl<'a> Run<'a> {
                 if let Some(slot) = &policy {
                     let denied = match Url::parse(&url) {
                         Ok(parsed) => slot.check(&parsed, false).await.is_err(),
-                        Err(_) => false,
+                        Err(_) => true,
                     };
                     if denied {
                         self.candidates[index].read_attempted = true;
@@ -899,7 +899,7 @@ async fn read_page(
             if let Some(slot) = &policy {
                 let allowed = match Url::parse(&target) {
                     Ok(parsed) => slot.check(&parsed, true).await.is_ok(),
-                    Err(_) => true,
+                    Err(_) => false,
                 };
                 if !allowed {
                     return Ok(page);
