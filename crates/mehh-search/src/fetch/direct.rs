@@ -434,6 +434,8 @@ enum PageBody {
 pub enum ServedBody {
     Markup {
         body: String,
+        /// Lower-cased media type without parameters, preserved for format-aware callers.
+        media_type: Option<String>,
         x_robots_tag: Option<String>,
         last_modified: Option<String>,
         etag: Option<String>,
@@ -714,6 +716,9 @@ pub struct PageReader {
     renderer_fallback: crate::settings::PageRendererFallback,
     /// Decoded body bytes read from one page at most (configurable).
     max_body_bytes: usize,
+    /// Optional destination-policy hook enforced on hop 0, redirect hops,
+    /// cache hits, and renderer sub-resources.
+    destination_policy: Option<crate::network::DestinationPolicySlot>,
 }
 
 impl PageReader {
@@ -744,6 +749,7 @@ impl PageReader {
             source: None,
             renderer_fallback: crate::settings::PageRendererFallback::default(),
             max_body_bytes: MAX_BODY_BYTES,
+            destination_policy: outgoing.destination_policy.clone(),
         })
     }
 
@@ -910,6 +916,7 @@ impl PageReader {
                         content.clone(),
                         language,
                         self.max_body_bytes,
+                        self.destination_policy.as_ref(),
                     )
                     .await
                     {
@@ -1190,6 +1197,7 @@ impl PageReader {
             (
                 PageBody::Text {
                     content,
+                    media_type,
                     url: final_url,
                     x_robots_tag,
                     last_modified,
@@ -1202,6 +1210,7 @@ impl PageReader {
             ) => Ok((
                 ServedBody::Markup {
                     body: content,
+                    media_type: Some(media_type),
                     x_robots_tag,
                     last_modified,
                     etag,
@@ -1298,6 +1307,7 @@ impl PageReader {
                 content.clone(),
                 language,
                 self.max_body_bytes,
+                self.destination_policy.as_ref(),
             )
             .await
             {
@@ -1422,6 +1432,9 @@ impl PageReader {
         if let Some((page, metadata)) = self.page_cache.lookup(&key, true)
             && matches_request(&page)
         {
+            if let Some(policy) = &self.destination_policy {
+                policy.check(&url, false).await?;
+            }
             if !self.robots_allow(&url).await {
                 return Err(
                     "the site's robots.txt asks automated tools not to read this page".into(),
@@ -1594,6 +1607,9 @@ impl PageReader {
                 return Err(
                     "the site's robots.txt asks automated tools not to read this page".into(),
                 );
+            }
+            if let Some(policy) = &self.destination_policy {
+                policy.check(&url, redirects > 0).await?;
             }
             if chain.last() != Some(&url) {
                 chain.push(url.clone());

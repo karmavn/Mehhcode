@@ -18,7 +18,7 @@ pub struct PdfDocument {
     pub page_count: usize,
 }
 
-pub(crate) async fn extract(bytes: Vec<u8>, max_chars: usize) -> Result<String, String> {
+pub async fn extract(bytes: Vec<u8>, max_chars: usize) -> Result<String, String> {
     let document =
         extract_document_with_command(bytes, usize::MAX, Command::new("pdftotext")).await?;
     // The legacy reader API is a flat text stream; paragraph structure remains

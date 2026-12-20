@@ -27,6 +27,19 @@ use futures::future::BoxFuture;
 
 use crate::settings::{FetchSettings, Outgoing};
 
+/// Convert an HTML document to markdown using [`crate::content::main_markdown`],
+/// resolving relative links against `base` and bounding output to `max` chars.
+pub fn markdown_from_html(html: &str, base: Option<&reqwest::Url>, max: usize) -> String {
+    let doc = scraper::Html::parse_document(html);
+    crate::content::main_markdown(&doc, base, max)
+}
+
+/// Extract readable plain text from an HTML document using [`crate::content::main_text_limited`].
+pub fn text_from_html(html: &str, max: usize) -> String {
+    let doc = scraper::Html::parse_document(html);
+    crate::content::main_text_limited(&doc, max)
+}
+
 /// A page returned by an external fetching backend.
 #[derive(Clone, Debug, Default)]
 pub struct FetchedPage {

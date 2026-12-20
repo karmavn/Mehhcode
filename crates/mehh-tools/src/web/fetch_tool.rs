@@ -32,7 +32,7 @@ const DEFAULT_BROWSER_UA: &str =
     "Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko); compatible; MehhCode/0.1";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum FetchFormat {
+pub enum FetchFormat {
     Markdown,
     Text,
     Html,
@@ -336,6 +336,51 @@ impl AgentTool for WebFetchTool {
                 check_local_hop_policy(runtime, &sandbox_ctx, hop_url, idx > 0).await?;
             }
             (entry.source, entry.content_type, entry.content, entry.spill)
+        } else if !runtime.config.allow_private_urls {
+            let reader = runtime
+                .page_reader
+                .as_ref()
+                .ok_or_else(|| "Mehhsearch page reader unavailable".to_string())?;
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let fetched = super::mehhsearch_fetch::fetch_public(
+                reader,
+                url.as_str(),
+                format,
+                &cancel,
+                remaining,
+            )
+            .await
+            .map_err(|e| format!("Unable to fetch {url}: {e}"))?;
+            let mut checked_urls = vec![url.clone()];
+            if let Ok(final_parsed) = Url::parse(&fetched.final_url) {
+                if !checked_urls
+                    .iter()
+                    .any(|existing| existing.as_str() == final_parsed.as_str())
+                {
+                    checked_urls.push(final_parsed);
+                }
+            }
+            let content_type = fetched
+                .mime
+                .unwrap_or_else(|| fallback_mime_for_format(format).to_string());
+            let source = "mehhsearch".to_string();
+            let content = fetched.body;
+            let bytes = source.len() + content_type.len() + content.len();
+            let spill = FetchSpillSlot::default();
+            mehh_ai::lock_recover(&self.cache).insert(
+                cache_key,
+                CachedFetchEntry {
+                    source: source.clone(),
+                    content_type: content_type.clone(),
+                    content: content.clone(),
+                    checked_urls,
+                    used_remote_extract: false,
+                    spill: spill.clone(),
+                    inserted_at: Instant::now(),
+                    bytes,
+                },
+            );
+            (source, content_type, content, spill)
         } else {
             let (stage1_outcome, mut checked_urls) = run_stage1_local_with_urls(
                 runtime,
@@ -456,7 +501,7 @@ impl AgentTool for WebFetchTool {
                 }
             };
             let bytes = source.len() + content_type.len() + content.len();
-            let used_remote_extract = source != "local";
+            let used_remote_extract = source != "local" && source != "mehhsearch";
             let spill = FetchSpillSlot::default();
             mehh_ai::lock_recover(&self.cache).insert(
                 cache_key,
@@ -483,6 +528,7 @@ impl AgentTool for WebFetchTool {
         let section = params
             .get("section")
             .filter(|v| !v.is_null())
+            .or_else(|| params.get("heading").filter(|v| !v.is_null()))
             .and_then(|v| v.as_str())
             .map(str::to_string);
         let lines = params
@@ -522,6 +568,13 @@ impl AgentTool for WebFetchTool {
             })),
             ..Default::default()
         })
+    }
+}
+
+fn fallback_mime_for_format(format: FetchFormat) -> &'static str {
+    match format {
+        FetchFormat::Markdown | FetchFormat::Text => "text/plain",
+        FetchFormat::Html => "text/html",
     }
 }
 
@@ -1927,6 +1980,142 @@ mod tests {
         p3.insert("lines".into(), json!("1-5"));
         let r3 = tool.execute("wf3", p3, CancellationToken::new(), None).await;
         assert!(r3.is_err(), "NetworkMode::Off must block cached hit");
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn public_fetch_routes_via_mehhsearch_checks_twice_aliases_and_spills() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let long_tail = "TAILMARKERBEYOND20K";
+        let big_html = format!(
+            "<html><body><main><h1>Overview</h1><p>{}</p><h2>Details</h2><p>{} {long_tail}</p></main></body></html>",
+            "alpha ".repeat(2_000),
+            "beta ".repeat(2_200),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = hits.clone();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let resp = if path == "/robots.txt" {
+                    let body = "User-agent: *\nAllow: /\n";
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                } else {
+                    seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{big_html}",
+                        big_html.len()
+                    )
+                };
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        struct SpyChecker {
+            calls: Arc<std::sync::atomic::AtomicUsize>,
+        }
+        #[async_trait]
+        impl crate::web::UrlPolicyChecker for SpyChecker {
+            async fn check_url(&self, _url: &str) -> Result<(), String> {
+                self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            }
+        }
+        let check_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let checker: Arc<dyn crate::web::UrlPolicyChecker> = Arc::new(SpyChecker {
+            calls: check_calls.clone(),
+        });
+        let cfg = WebConfig {
+            allow_private_urls: false,
+            url_policy_checker: Some(checker.clone()),
+            ..Default::default()
+        };
+        let mut outgoing = mehhsearch::settings::Outgoing::default();
+        outgoing.destination_policy = Some(mehhsearch::network::DestinationPolicySlot::new(
+            Arc::new(crate::web::backend::AdapterDestinationPolicy::new(
+                mehh_ai::http_safety::DnsPolicy::PublicOnly,
+                Some(checker),
+            )),
+        ));
+        let mut rt = WebRuntime::for_tests(cfg);
+        rt.page_reader = Some(
+            mehhsearch::fetch::PageReader::new(&outgoing, &[("example.test".into(), addr)])
+                .unwrap(),
+        );
+        let tool = WebFetchTool::from_runtime(Arc::new(rt));
+        let url = format!("http://example.test:{}/big", addr.port());
+
+        // 1. Fresh public fetch routes through mehhsearch, checks policy twice
+        //    (adapter initial + PageReader hop-0), and spills content > 20k chars.
+        let mut p = Map::new();
+        p.insert("url".into(), json!(url));
+        let res = tool
+            .execute("wf_pub_1", p, CancellationToken::new(), None)
+            .await
+            .unwrap();
+        let details = res.details.as_ref().unwrap();
+        assert_eq!(details["source"], "mehhsearch");
+        assert_eq!(details["contentType"], "text/markdown");
+        assert_eq!(details["truncated"], true);
+        assert_eq!(
+            check_calls.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "public path deliberately checks initial URL at adapter and hop-0 in PageReader"
+        );
+        let spill_path = details["spilledPath"].as_str().unwrap();
+        let spilled = std::fs::read_to_string(spill_path).unwrap();
+        assert!(spilled.contains(long_tail));
+        let _ = std::fs::remove_file(spill_path);
+
+        // 2. Cached mehhsearch entry is reusable without refetching; `heading` alias works
+        //    and canonical `section` takes precedence when both are supplied.
+        let mut p_alias = Map::new();
+        p_alias.insert("url".into(), json!(url));
+        p_alias.insert("heading".into(), json!("Details"));
+        let r_alias = tool
+            .execute("wf_pub_alias", p_alias, CancellationToken::new(), None)
+            .await
+            .unwrap();
+        let t_alias = match &r_alias.content[0] {
+            mehh_ai::ToolResultContentBlock::Text(t) => &t.text,
+            _ => panic!("expected text"),
+        };
+        assert!(t_alias.contains("[Section \"Details\""), "{t_alias}");
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        let mut p_prec = Map::new();
+        p_prec.insert("url".into(), json!(url));
+        p_prec.insert("section".into(), json!("Overview"));
+        p_prec.insert("heading".into(), json!("Details"));
+        let r_prec = tool
+            .execute("wf_pub_prec", p_prec, CancellationToken::new(), None)
+            .await
+            .unwrap();
+        let t_prec = match &r_prec.content[0] {
+            mehh_ai::ToolResultContentBlock::Text(t) => &t.text,
+            _ => panic!("expected text"),
+        };
+        assert!(t_prec.contains("[Section \"Overview\""), "{t_prec}");
+
+        assert_eq!(fallback_mime_for_format(FetchFormat::Markdown), "text/plain");
+        assert_eq!(fallback_mime_for_format(FetchFormat::Text), "text/plain");
+        assert_eq!(fallback_mime_for_format(FetchFormat::Html), "text/html");
 
         srv.abort();
     }

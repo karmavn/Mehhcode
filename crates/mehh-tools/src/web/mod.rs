@@ -4,6 +4,7 @@ pub mod backend;
 pub mod fetch_tool;
 pub mod html_markdown;
 pub mod mcp_rpc;
+pub mod mehhsearch_fetch;
 pub mod native;
 pub mod output;
 pub mod providers;

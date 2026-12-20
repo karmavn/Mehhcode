@@ -34,6 +34,7 @@ enum Message {
     },
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn render(
     client: &reqwest::Client,
     command: &[String],
@@ -42,6 +43,7 @@ pub(super) async fn render(
     html: String,
     language: &AcceptLanguage,
     max_bytes: usize,
+    policy: Option<&crate::network::DestinationPolicySlot>,
 ) -> Result<String, String> {
     let job = RenderJob {
         client: client.clone(),
@@ -51,6 +53,7 @@ pub(super) async fn render(
         html,
         language: language.clone(),
         max_bytes,
+        policy: policy.cloned(),
     };
     let (cancel, mut cancelled) = tokio::sync::oneshot::channel::<()>();
     // Keep cleanup alive after caller cancellation.
@@ -76,6 +79,7 @@ struct RenderJob {
     html: String,
     language: AcceptLanguage,
     max_bytes: usize,
+    policy: Option<crate::network::DestinationPolicySlot>,
 }
 
 async fn run(
@@ -90,6 +94,7 @@ async fn run(
         html,
         language,
         max_bytes,
+        policy,
     } = job;
     let directory = tempfile::tempdir().map_err(|error| error.to_string())?;
     let mut child = tokio::process::Command::new(&command[0])
@@ -130,7 +135,8 @@ async fn run(
                         return Err("page rendering exceeds 64 resource requests".into());
                     }
                     let (status, headers, body) =
-                        resource(&client, &url, &method, remaining, &language).await?;
+                        resource(&client, &url, &method, remaining, &language, policy.as_ref())
+                            .await?;
                     remaining -= body.len();
                     write_message(
                         &mut input,
@@ -215,10 +221,14 @@ async fn resource(
     method: &str,
     remaining: usize,
     language: &AcceptLanguage,
+    policy: Option<&crate::network::DestinationPolicySlot>,
 ) -> Result<(u16, BTreeMap<String, String>, Vec<u8>), String> {
     let url = reqwest::Url::parse(url).map_err(|_| "invalid rendered resource URL")?;
     if !is_fetchable(&url) {
         return Err("only public http(s) rendering resources can be read".into());
+    }
+    if let Some(policy) = policy {
+        policy.check(&url, false).await?;
     }
     let method = match method {
         "GET" => reqwest::Method::GET,
@@ -302,16 +312,16 @@ mod tests {
             ("HEAD", korean.clone()),
         ] {
             assert_eq!(
-                resource(&client, &url, method, 1024, &language)
+                resource(&client, &url, method, 1024, &language, None)
                     .await
                     .unwrap()
                     .0,
                 200
             );
         }
-        for (url, method) in [(format!("http://{address}/resource"), "GET"), (url, "POST")] {
+        for (url, method) in [(format!("http://{address}/resource"), "GET"), (url.clone(), "POST")] {
             assert!(
-                resource(&client, &url, method, 1024, &korean)
+                resource(&client, &url, method, 1024, &korean, None)
                     .await
                     .is_err()
             );
@@ -323,6 +333,27 @@ mod tests {
                 Some("ko-kr,ko;q=0.9".into()),
                 Some("ko-kr,ko;q=0.9".into())
             ]
+        );
+
+        struct DenyAll;
+        impl crate::network::DestinationPolicy for DenyAll {
+            fn check<'a>(
+                &'a self,
+                _url: &'a reqwest::Url,
+                _is_redirect: bool,
+            ) -> futures::future::BoxFuture<'a, Result<(), String>> {
+                Box::pin(async { Err("denied sub-resource".to_string()) })
+            }
+        }
+        let policy = crate::network::DestinationPolicySlot::new(Arc::new(DenyAll));
+        let err = resource(&client, &url, "GET", 1024, &korean, Some(&policy))
+            .await
+            .unwrap_err();
+        assert!(err.contains("denied sub-resource"), "{err}");
+        assert_eq!(
+            requests.lock().unwrap().len(),
+            3,
+            "denied sub-resource must send zero requests"
         );
         server.abort();
     }
