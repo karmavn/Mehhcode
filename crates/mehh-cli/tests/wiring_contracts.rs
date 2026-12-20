@@ -289,8 +289,8 @@ fn settings_untrusted_and_escalation_guards_fail_closed_across_security_knobs() 
             "permissionMode": "approve",
             "web": {
                 "enabled": false,
-                "allowPrivateUrls": false,
-                "fetchFallback": false
+                "provider": "disabled",
+                "allowPrivateUrls": false
             },
             "sandbox": {
                 "policy": "read_only",
@@ -313,8 +313,8 @@ fn settings_untrusted_and_escalation_guards_fail_closed_across_security_knobs() 
             "permissionMode": "auto",
             "web": {
                 "enabled": true,
-                "allowPrivateUrls": true,
-                "fetchFallback": true
+                "provider": "mehhsearch",
+                "allowPrivateUrls": true
             },
             "sandbox": {
                 "policy": "full_access",
@@ -359,7 +359,11 @@ fn settings_untrusted_and_escalation_guards_fail_closed_across_security_knobs() 
         Some(false),
         "project settings must not escalate web.allow_private_urls"
     );
-    assert_eq!(web.fetch_fallback, Some(false));
+    assert_eq!(
+        web.provider,
+        Some(mehh_coding_agent::settings::WebProviderSetting::Disabled),
+        "project settings must not escalate web.provider rank from disabled to mehhsearch"
+    );
     let sb = trusted_loaded
         .sandbox
         .as_ref()

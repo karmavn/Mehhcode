@@ -450,10 +450,10 @@ fn format_fetch_content_with_intent_inner(
             if content.len() > INTENT_EXTRACT_MIN_CHARS
                 && content.chars().count() > INTENT_EXTRACT_MIN_CHARS
             {
-                let terms = crate::web::native::rank::tokenize_query_terms(&intent_str);
+                let terms = crate::web::passages::tokenize_query_terms(&intent_str);
                 if !terms.is_empty() {
                     if let Some(passages) =
-                        crate::web::native::rank::extract_relevant_passages_scored(
+                        crate::web::passages::extract_relevant_passages_scored(
                             &terms,
                             &content,
                             INTENT_EXTRACT_MAX_CHARS,

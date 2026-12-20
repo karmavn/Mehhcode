@@ -1,16 +1,12 @@
-//! Built-in `web_fetch` AgentTool: local-first HTTP fetch + HTML-to-Markdown + automatic keyless fallback.
+//! Built-in `web_fetch` AgentTool: local-first HTTP fetch (private/test path)
+//! and Mehhsearch `PageReader` (public path).
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use mehh_agent::{AgentTool, AgentToolResult, AgentToolUpdateCallback, ToolExecutionMode};
-use mehh_ai::http_safety::{
-    check_url_host_policy, is_eligible_for_remote_extract, is_private_or_local_ip,
-    normalize_and_validate_http_url, DnsPolicy,
-};
-#[cfg(test)]
-use mehh_ai::http_safety::url_contains_potential_secret;
+use mehh_ai::http_safety::{check_url_host_policy, normalize_and_validate_http_url};
 use reqwest::Url;
 use serde_json::{json, Map, Value};
 use tokio::time::Instant;
@@ -20,10 +16,9 @@ use super::html_markdown::{
     html_to_markdown, html_to_text, looks_like_binary_bytes, looks_like_empty_spa_shell,
     strip_markdown_to_text,
 };
-use super::mcp_rpc::read_bounded_body;
 use super::output::{format_fetch_content_with_options_async, FetchSpillSlot};
-use super::router::ProgressFn;
-use super::types::{ProviderError, WebProviderChoice};
+use super::read_bounded_body;
+use super::types::ProviderError;
 use super::{LazyWebRuntime, WebRuntime, WebRuntimeHandle};
 
 pub const MAX_FETCH_BYTES: usize = 5 * 1024 * 1024;
@@ -85,20 +80,12 @@ enum Stage1Outcome {
     EmptySpaShell {
         content_type: String,
         rendered: String,
-        remote_extract_allowed: bool,
     },
     BlockedHttp {
         status: u16,
         detail: String,
-        remote_extract_allowed: bool,
     },
     TerminalError(String),
-}
-
-enum Stage2Error {
-    Cancelled,
-    PolicyBlocked(String),
-    Failed(String),
 }
 
 const WEB_FETCH_CACHE_MAX_ENTRIES: usize = 32;
@@ -112,7 +99,6 @@ struct CachedFetchEntry {
     content_type: String,
     content: String,
     checked_urls: Vec<Url>,
-    used_remote_extract: bool,
     spill: FetchSpillSlot,
     inserted_at: Instant,
     bytes: usize,
@@ -272,7 +258,7 @@ impl AgentTool for WebFetchTool {
         _tool_call_id: &str,
         params: Map<String, Value>,
         cancel: CancellationToken,
-        on_update: Option<AgentToolUpdateCallback>,
+        _on_update: Option<AgentToolUpdateCallback>,
     ) -> Result<AgentToolResult, String> {
         if cancel.is_cancelled() {
             return Err("Web fetch aborted".to_string());
@@ -324,9 +310,7 @@ impl AgentTool for WebFetchTool {
         check_local_hop_policy(runtime, &sandbox_ctx, &url, false).await?;
         let deadline = Instant::now() + Duration::from_secs(timeout_secs);
         let cache_key = (url.as_str().to_string(), format);
-        let cached_opt = mehh_ai::lock_recover(&self.cache)
-            .get(&cache_key)
-            .filter(|entry| !entry.used_remote_extract || can_use_remote_fallback(runtime, &url, format));
+        let cached_opt = mehh_ai::lock_recover(&self.cache).get(&cache_key);
 
         let (source, content_type, content, spill) = if let Some(entry) = cached_opt {
             for (idx, hop_url) in entry.checked_urls.iter().enumerate() {
@@ -374,7 +358,6 @@ impl AgentTool for WebFetchTool {
                     content_type: content_type.clone(),
                     content: content.clone(),
                     checked_urls,
-                    used_remote_extract: false,
                     spill: spill.clone(),
                     inserted_at: Instant::now(),
                     bytes,
@@ -402,106 +385,14 @@ impl AgentTool for WebFetchTool {
                 Stage1Outcome::EmptySpaShell {
                     content_type,
                     rendered,
-                    remote_extract_allowed,
-                } => {
-                    if remote_extract_allowed && can_use_remote_fallback(runtime, &url, format) {
-                        match run_stage2_extract(
-                            runtime,
-                            &sandbox_ctx,
-                            &url,
-                            format,
-                            deadline,
-                            &cancel,
-                            on_update.as_ref(),
-                        )
-                        .await
-                        {
-                            Ok((provider_id, extracted, stage2_final_url)) => {
-                                if let Some(u) = stage2_final_url {
-                                    if !checked_urls
-                                        .iter()
-                                        .any(|existing| existing.as_str() == u.as_str())
-                                    {
-                                        checked_urls.push(u);
-                                    }
-                                }
-                                (
-                                    provider_id,
-                                    if format == FetchFormat::Text {
-                                        "text/plain".to_string()
-                                    } else {
-                                        "text/markdown".to_string()
-                                    },
-                                    extracted,
-                                )
-                            }
-                            Err(Stage2Error::Cancelled) => {
-                                return Err("Web fetch aborted".to_string())
-                            }
-                            Err(Stage2Error::PolicyBlocked(err)) => return Err(err),
-                            Err(Stage2Error::Failed(_)) => {
-                                ("local".to_string(), content_type, rendered)
-                            }
-                        }
-                    } else {
-                        ("local".to_string(), content_type, rendered)
-                    }
-                }
-                Stage1Outcome::BlockedHttp {
-                    status,
-                    detail,
-                    remote_extract_allowed,
-                } => {
-                    if remote_extract_allowed && can_use_remote_fallback(runtime, &url, format) {
-                        match run_stage2_extract(
-                            runtime,
-                            &sandbox_ctx,
-                            &url,
-                            format,
-                            deadline,
-                            &cancel,
-                            on_update.as_ref(),
-                        )
-                        .await
-                        {
-                            Ok((provider_id, extracted, stage2_final_url)) => {
-                                if let Some(u) = stage2_final_url {
-                                    if !checked_urls
-                                        .iter()
-                                        .any(|existing| existing.as_str() == u.as_str())
-                                    {
-                                        checked_urls.push(u);
-                                    }
-                                }
-                                (
-                                    provider_id,
-                                    if format == FetchFormat::Text {
-                                        "text/plain".to_string()
-                                    } else {
-                                        "text/markdown".to_string()
-                                    },
-                                    extracted,
-                                )
-                            }
-                            Err(Stage2Error::Cancelled) => {
-                                return Err("Web fetch aborted".to_string())
-                            }
-                            Err(Stage2Error::PolicyBlocked(err)) => return Err(err),
-                            Err(Stage2Error::Failed(fallback_err)) => {
-                                return Err(format!(
-                                    "Unable to fetch {url}: {detail}; remote fallback failed ({fallback_err})"
-                                ));
-                            }
-                        }
-                    } else {
-                        return Err(format!(
-                            "Unable to fetch {url}: local request returned HTTP {status} ({detail})"
-                        ));
-                    }
+                } => ("local".to_string(), content_type, rendered),
+                Stage1Outcome::BlockedHttp { status, detail } => {
+                    return Err(format!(
+                        "Unable to fetch {url}: local request returned HTTP {status} ({detail})"
+                    ));
                 }
             };
             let bytes = source.len() + content_type.len() + content.len();
-            let used_remote_extract = source != "local" && source != "mehhsearch";
             let spill = FetchSpillSlot::default();
             mehh_ai::lock_recover(&self.cache).insert(
                 cache_key,
@@ -510,7 +401,6 @@ impl AgentTool for WebFetchTool {
                     content_type: content_type.clone(),
                     content: content.clone(),
                     checked_urls,
-                    used_remote_extract,
                     spill: spill.clone(),
                     inserted_at: Instant::now(),
                     bytes,
@@ -578,25 +468,6 @@ fn fallback_mime_for_format(format: FetchFormat) -> &'static str {
     }
 }
 
-fn is_hop_remote_extract_eligible(runtime: &WebRuntime, url: &Url) -> bool {
-    #[cfg(test)]
-    if runtime.config.allow_remote_extract_for_loopback_tests {
-        return !url_contains_potential_secret(url);
-    }
-    let _ = runtime;
-    is_eligible_for_remote_extract(url).is_ok()
-}
-
-fn can_use_remote_fallback(runtime: &WebRuntime, url: &Url, format: FetchFormat) -> bool {
-    if !runtime.config.fetch_fallback
-        || runtime.config.provider == WebProviderChoice::Disabled
-        || format == FetchFormat::Html
-    {
-        return false;
-    }
-    is_hop_remote_extract_eligible(runtime, url)
-}
-
 #[derive(Clone, Copy, Default)]
 struct SandboxCheckCtx<'a> {
     sandbox_config: Option<&'a crate::SharedSandboxConfig>,
@@ -639,7 +510,7 @@ async fn execute_with_manual_redirects(
     cancel: &CancellationToken,
     initial_is_redirect: bool,
     skip_initial_policy_check: bool,
-) -> Result<(Url, reqwest::Response, bool, Vec<Url>), RedirectError> {
+) -> Result<(Url, reqwest::Response, Vec<Url>), RedirectError> {
     if !skip_initial_policy_check {
         if let Err(err) =
             check_local_hop_policy(runtime, sandbox_ctx, start_url, initial_is_redirect).await
@@ -647,17 +518,6 @@ async fn execute_with_manual_redirects(
             return Err(RedirectError::Terminal(Stage1Outcome::TerminalError(err)));
         }
     }
-    let mut remote_extract_allowed = is_hop_remote_extract_eligible(runtime, start_url);
-    let allow_loopback_test = {
-        #[cfg(test)]
-        {
-            runtime.config.allow_remote_extract_for_loopback_tests
-        }
-        #[cfg(not(test))]
-        {
-            false
-        }
-    };
     let sandbox_check = sandbox_ctx
         .sandbox_config
         .map(|sb| (sb, sandbox_ctx.explicit_network_off));
@@ -678,13 +538,7 @@ async fn execute_with_manual_redirects(
                 .header(reqwest::header::ACCEPT, format.accept_header())
                 .header(reqwest::header::ACCEPT_LANGUAGE, "en-US,en;q=0.9")
         },
-        |resp| {
-            if let Some(addr) = resp.remote_addr() {
-                if !allow_loopback_test && is_private_or_local_ip(addr.ip()) {
-                    remote_extract_allowed = false;
-                }
-            }
-        },
+        |_resp| {},
     )
     .await
     .map_err(|err| match err {
@@ -719,7 +573,6 @@ async fn execute_with_manual_redirects(
     let mut checked_urls = vec![start_url.clone()];
     for hop_url in &res.redirect_urls {
         if let Ok(parsed) = Url::parse(hop_url) {
-            remote_extract_allowed &= is_hop_remote_extract_eligible(runtime, &parsed);
             if !checked_urls.contains(&parsed) {
                 checked_urls.push(parsed);
             }
@@ -729,7 +582,7 @@ async fn execute_with_manual_redirects(
         checked_urls.push(res.final_url.clone());
     }
 
-    Ok((res.final_url, res.response, remote_extract_allowed, checked_urls))
+    Ok((res.final_url, res.response, checked_urls))
 }
 
 async fn run_stage1_local_with_urls(
@@ -763,7 +616,7 @@ async fn run_stage1_local_inner(
     cancel: &CancellationToken,
     checked_urls: &mut Vec<Url>,
 ) -> Stage1Outcome {
-    let (mut final_url, mut response, mut remote_extract_allowed, initial_urls) =
+    let (mut final_url, mut response, initial_urls) =
         match execute_with_manual_redirects(
             runtime,
             sandbox_ctx,
@@ -810,10 +663,9 @@ async fn run_stage1_local_inner(
         )
         .await
         {
-            Ok((retry_url, retry_resp, retry_remote_allowed, retry_urls)) => {
+            Ok((retry_url, retry_resp, retry_urls)) => {
                 final_url = retry_url;
                 response = retry_resp;
-                remote_extract_allowed &= retry_remote_allowed;
                 for u in retry_urls {
                     if !checked_urls.contains(&u) {
                         checked_urls.push(u);
@@ -823,11 +675,7 @@ async fn run_stage1_local_inner(
             }
             Err(RedirectError::Terminal(outcome)) => return outcome,
             Err(RedirectError::Transient(detail)) => {
-                return Stage1Outcome::BlockedHttp {
-                    status,
-                    detail,
-                    remote_extract_allowed,
-                };
+                return Stage1Outcome::BlockedHttp { status, detail };
             }
         }
     }
@@ -842,7 +690,6 @@ async fn run_stage1_local_inner(
             return Stage1Outcome::BlockedHttp {
                 status,
                 detail: format!("HTTP {status} {reason}"),
-                remote_extract_allowed,
             };
         }
         return Stage1Outcome::TerminalError(format!(
@@ -940,7 +787,6 @@ async fn run_stage1_local_inner(
         return Stage1Outcome::EmptySpaShell {
             content_type: effective_content_type,
             rendered: converted,
-            remote_extract_allowed,
         };
     }
 
@@ -948,84 +794,6 @@ async fn run_stage1_local_inner(
         content_type: effective_content_type,
         body: converted,
     }
-}
-
-async fn run_stage2_extract(
-    runtime: &WebRuntime,
-    sandbox_ctx: &SandboxCheckCtx<'_>,
-    url: &Url,
-    format: FetchFormat,
-    deadline: Instant,
-    cancel: &CancellationToken,
-    on_update: Option<&AgentToolUpdateCallback>,
-) -> Result<(String, String, Option<Url>), Stage2Error> {
-    if cancel.is_cancelled() {
-        return Err(Stage2Error::Cancelled);
-    }
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    if remaining.is_zero() {
-        return Err(Stage2Error::Failed(
-            "Request timed out before remote fallback".to_string(),
-        ));
-    }
-    let progress_cb: Option<Box<ProgressFn>> = on_update.cloned().map(|cb| {
-        let f: Box<ProgressFn> = Box::new(move |msg: &str| {
-            cb(AgentToolResult::text(msg.to_string()));
-        });
-        f
-    });
-
-    let extracted = runtime
-        .router
-        .extract_fallback(
-            runtime.config.provider,
-            url.as_str(),
-            remaining,
-            cancel,
-            progress_cb.as_deref(),
-        )
-        .await
-        .map_err(|e| match e {
-            ProviderError::Cancelled => Stage2Error::Cancelled,
-            other => Stage2Error::Failed(other.to_string()),
-        })?;
-
-    let stage2_final_url = if let Some(ref final_u) = extracted.page.final_url {
-        let parsed_final = normalize_and_validate_http_url(final_u)
-            .map_err(|e| Stage2Error::PolicyBlocked(format!("Invalid post-redirect URL from extractor: {e}")))?;
-        check_url_host_policy(DnsPolicy::PublicOnly, &parsed_final)
-            .map_err(Stage2Error::PolicyBlocked)?;
-        if let Some(sb) = sandbox_ctx.sandbox_config {
-            super::check_sandbox_network_for_url(
-                sb,
-                sandbox_ctx.explicit_network_off,
-                Some(&parsed_final),
-            )
-            .map_err(Stage2Error::PolicyBlocked)?;
-        }
-        if parsed_final.as_str() != url.as_str() {
-            if let Some(ref checker) = runtime.config.url_policy_checker {
-                checker
-                    .check_redirect_url(parsed_final.as_str())
-                    .await
-                    .map_err(Stage2Error::PolicyBlocked)?;
-            }
-        }
-        Some(parsed_final)
-    } else {
-        None
-    };
-
-    let body = match format {
-        FetchFormat::Text => {
-            let md = extracted.page.content;
-            tokio::task::spawn_blocking(move || strip_markdown_to_text(&md))
-                .await
-                .map_err(|e| Stage2Error::Failed(format!("Markdown stripping task failed: {e}")))?
-        }
-        FetchFormat::Markdown | FetchFormat::Html => extracted.page.content,
-    };
-    Ok((extracted.provider.as_str().to_string(), body, stage2_final_url))
 }
 
 fn is_disallowed_image_mime(mime: &str) -> bool {
@@ -1059,7 +827,7 @@ fn looks_like_html_document(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::web::{ProviderId, UrlPolicyChecker, WebConfig};
+    use crate::web::{UrlPolicyChecker, WebConfig};
     use mehh_ai::ToolResultContentBlock;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
@@ -1123,7 +891,6 @@ mod tests {
 
         let cfg = WebConfig {
             allow_private_urls: true,
-            fetch_fallback: false,
             ..Default::default()
         };
         let tool = WebFetchTool::from_runtime(Arc::new(WebRuntime::for_tests(cfg)));
@@ -1190,7 +957,6 @@ mod tests {
 
         let cfg = WebConfig {
             allow_private_urls: true,
-            fetch_fallback: false,
             ..Default::default()
         };
         let tool = WebFetchTool::from_runtime(Arc::new(WebRuntime::for_tests(cfg)));
@@ -1232,8 +998,7 @@ mod tests {
             .unwrap_err();
         assert!(e1.contains("Too many redirects"));
 
-        // 2. PublicOnly blocks localhost/private upfront and blocks redirect to metadata IP
-        //    without invoking Stage 2 remote fallback.
+        // 2. PublicOnly blocks localhost/private upfront and blocks redirect to metadata IP.
         let (addr2, _) = spawn_one_shot_server(vec![
             http_resp(
                 "302 Found",
@@ -1247,15 +1012,10 @@ mod tests {
             ),
         ])
         .await;
-        let (spy_addr, spy_reqs) = spawn_one_shot_server(vec![]).await;
-        let mut meta_cfg = WebConfig {
+        let meta_cfg = WebConfig {
             allow_private_urls: true,
-            fetch_fallback: true,
-            provider: WebProviderChoice::Fixed(ProviderId::Keenable),
-            allow_remote_extract_for_loopback_tests: true,
             ..Default::default()
         };
-        meta_cfg.endpoints.keenable_base = format!("http://{spy_addr}");
         let tool_meta = WebFetchTool::from_runtime(Arc::new(WebRuntime::for_tests(meta_cfg)));
         let mut p2 = Map::new();
         p2.insert("url".into(), json!(format!("http://{addr2}/start")));
@@ -1272,7 +1032,6 @@ mod tests {
             .await
             .unwrap_err();
         assert!(e2b.contains("Blocked private or restricted IP"));
-        assert!(spy_reqs.lock().unwrap().is_empty());
 
         // PublicOnly also rejects protocol-relative redirect resolved to 127.0.0.1.
         let public_rt = WebRuntime::for_tests(WebConfig {
@@ -1294,22 +1053,18 @@ mod tests {
             .is_err()
         );
 
-        // 3. Policy checker blocks redirect hop without invoking Stage 2
+        // 3. Policy checker blocks redirect hop cleanly.
         let (addr3, _) = spawn_one_shot_server(vec![http_resp(
             "302 Found",
             "Location: /blocked-secret-admin\r\n",
             b"",
         )])
         .await;
-        let mut pol_cfg = WebConfig {
+        let pol_cfg = WebConfig {
             allow_private_urls: true,
-            fetch_fallback: true,
-            provider: WebProviderChoice::Fixed(ProviderId::Keenable),
-            allow_remote_extract_for_loopback_tests: true,
             ..Default::default()
         }
         .with_url_policy_checker(Arc::new(DenyUrlChecker("blocked-secret-admin".into())));
-        pol_cfg.endpoints.keenable_base = format!("http://{spy_addr}");
         let tool_pol = WebFetchTool::from_runtime(Arc::new(WebRuntime::for_tests(pol_cfg)));
         let mut p3 = Map::new();
         p3.insert("url".into(), json!(format!("http://{addr3}/start")));
@@ -1318,11 +1073,10 @@ mod tests {
             .await
             .unwrap_err();
         assert!(e3.contains("Denied by policy"));
-        assert!(spy_reqs.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
-    async fn test_stage2_fallback_on_403_and_spa_shell() {
+    async fn local_stage1_is_terminal_without_stage2_fallback() {
         let (local_addr, _) = spawn_one_shot_server(vec![
             http_resp("403 Forbidden", "Content-Type: text/html\r\n", b"WAF blocked"),
             http_resp(
@@ -1331,66 +1085,33 @@ mod tests {
                 b"<html><body><div id=\"root\"></div><script src=\"/app.js\"></script></body></html>",
             ),
             http_resp("404 Not Found", "Content-Type: text/plain\r\n", b"missing"),
-            http_resp("403 Forbidden", "Content-Type: text/html\r\n", b"WAF"),
-            http_resp("403 Forbidden", "Content-Type: text/html\r\n", b"WAF"),
-            http_resp("403 Forbidden", "Content-Type: text/html\r\n", b"WAF"),
         ])
         .await;
 
-        let (ext_addr, ext_reqs) = spawn_one_shot_server(vec![
-            http_resp(
-                "200 OK",
-                "Content-Type: application/json\r\n",
-                json!({ "url": "https://docs.rs/final", "title": "Docs", "content": "# Extracted" })
-                    .to_string()
-                    .as_bytes(),
-            ),
-            http_resp(
-                "200 OK",
-                "Content-Type: application/json\r\n",
-                json!({ "url": "https://docs.rs/spa", "title": "SPA", "content": "# SPA Content" })
-                    .to_string()
-                    .as_bytes(),
-            ),
-            http_resp(
-                "200 OK",
-                "Content-Type: application/json\r\n",
-                json!({ "url": "http://127.0.0.1:9/ssrf", "title": "Bad", "content": "leak" })
-                    .to_string()
-                    .as_bytes(),
-            ),
-        ])
-        .await;
-
-        let mut cfg = WebConfig {
+        let tool = WebFetchTool::from_runtime(Arc::new(WebRuntime::for_tests(WebConfig {
             allow_private_urls: true,
-            fetch_fallback: true,
-            provider: WebProviderChoice::Fixed(ProviderId::Keenable),
-            allow_remote_extract_for_loopback_tests: true,
             ..Default::default()
-        };
-        cfg.endpoints.keenable_base = format!("http://{ext_addr}");
-        let tool = WebFetchTool::from_runtime(Arc::new(WebRuntime::for_tests(cfg)));
+        })));
 
-        // 1. 403 triggers fallback
+        // 1. 403 is terminal (stage-2 retired).
         let mut p1 = Map::new();
         p1.insert("url".into(), json!(format!("http://{local_addr}/403")));
-        let r1 = tool
+        let e1 = tool
             .execute("s1", p1, CancellationToken::new(), None)
             .await
-            .unwrap();
-        assert_eq!(r1.details.as_ref().unwrap()["source"], "keenable");
+            .unwrap_err();
+        assert!(e1.contains("403"), "{e1}");
 
-        // 2. Empty SPA HTML triggers fallback
+        // 2. Empty SPA HTML is returned as-is with source == "local".
         let mut p2 = Map::new();
         p2.insert("url".into(), json!(format!("http://{local_addr}/spa")));
         let r2 = tool
             .execute("s2", p2, CancellationToken::new(), None)
             .await
             .unwrap();
-        assert_eq!(r2.details.as_ref().unwrap()["source"], "keenable");
+        assert_eq!(r2.details.as_ref().unwrap()["source"], "local");
 
-        // 3. 404 does NOT trigger fallback
+        // 3. 404 is terminal.
         let mut p3 = Map::new();
         p3.insert("url".into(), json!(format!("http://{local_addr}/404")));
         assert!(tool
@@ -1398,35 +1119,16 @@ mod tests {
             .await
             .is_err());
 
-        // 4. format == "html" does NOT trigger fallback
+        // 4. Pre-cancelled token aborts immediately.
+        let cancel = CancellationToken::new();
+        cancel.cancel();
         let mut p4 = Map::new();
-        p4.insert("url".into(), json!(format!("http://{local_addr}/html403")));
-        p4.insert("format".into(), json!("html"));
-        assert!(tool
-            .execute("s4", p4, CancellationToken::new(), None)
+        p4.insert("url".into(), json!(format!("http://{local_addr}/cancel")));
+        let e4 = tool
+            .execute("s4", p4, cancel, None)
             .await
-            .is_err());
-
-        // 5. Secret-bearing URL does NOT trigger fallback
-        let mut p5 = Map::new();
-        p5.insert(
-            "url".into(),
-            json!(format!("http://{local_addr}/secret?token=secret123")),
-        );
-        assert!(tool
-            .execute("s5", p5, CancellationToken::new(), None)
-            .await
-            .is_err());
-
-        // 6. Stage 2 final_url pointing to 127.0.0.1 is rejected by PublicOnly policy
-        let mut p6 = Map::new();
-        p6.insert("url".into(), json!(format!("http://{local_addr}/ssrf-final")));
-        assert!(tool
-            .execute("s6", p6, CancellationToken::new(), None)
-            .await
-            .is_err());
-
-        assert_eq!(ext_reqs.lock().unwrap().len(), 3);
+            .unwrap_err();
+        assert!(e4.to_ascii_lowercase().contains("abort"), "{e4}");
     }
 
     #[tokio::test]
@@ -1442,7 +1144,6 @@ mod tests {
 
         let tool = WebFetchTool::from_runtime(Arc::new(WebRuntime::for_tests(WebConfig {
             allow_private_urls: true,
-            fetch_fallback: false,
             ..Default::default()
         })));
 
@@ -1459,73 +1160,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_stage2_blocks_post_redirect_secret_and_propagates_cancel_on_spa() {
-        let (local_addr, _) = spawn_one_shot_server(vec![
-            http_resp("302 Found", "Location: /auth?token=SECRET_XYZ\r\n", b""),
-            http_resp("403 Forbidden", "Content-Type: text/html\r\n", b"WAF"),
-            http_resp(
-                "200 OK",
-                "Content-Type: text/html\r\n",
-                b"<html><body><div id=\"root\"></div><script></script></body></html>",
-            ),
-        ])
-        .await;
-
-        let ext_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let ext_addr = ext_listener.local_addr().unwrap();
-        let ext_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let ext_hits_bg = ext_hits.clone();
-        let (accepted_tx, accepted_rx) = tokio::sync::oneshot::channel::<()>();
-        let mut accepted_tx = Some(accepted_tx);
-        tokio::spawn(async move {
-            if let Ok((mut sock, _)) = ext_listener.accept().await {
-                ext_hits_bg.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                if let Some(tx) = accepted_tx.take() {
-                    let _ = tx.send(());
-                }
-                let mut buf = [0u8; 1024];
-                let _ = sock.read(&mut buf).await;
-                tokio::time::sleep(Duration::from_secs(5)).await;
-            }
-        });
-
-        let mut cfg = WebConfig {
-            allow_private_urls: true,
-            fetch_fallback: true,
-            provider: WebProviderChoice::Fixed(ProviderId::Keenable),
-            allow_remote_extract_for_loopback_tests: true,
-            ..Default::default()
-        };
-        cfg.endpoints.keenable_base = format!("http://{ext_addr}");
-        let tool = WebFetchTool::from_runtime(Arc::new(WebRuntime::for_tests(cfg)));
-
-        // Redirect onto ?token=SECRET_XYZ must NOT invoke Stage 2 remote fallback.
-        let mut p1 = Map::new();
-        p1.insert("url".into(), json!(format!("http://{local_addr}/clean")));
-        assert!(tool
-            .execute("sec_redir", p1, CancellationToken::new(), None)
-            .await
-            .is_err());
-        assert_eq!(ext_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
-
-        // Cancellation during Stage 2 on EmptySpaShell must return Err, not Ok.
-        let cancel = CancellationToken::new();
-        let c_bg = cancel.clone();
-        tokio::spawn(async move {
-            let _ = accepted_rx.await;
-            c_bg.cancel();
-        });
-        let mut p2 = Map::new();
-        p2.insert("url".into(), json!(format!("http://{local_addr}/spa")));
-        let err = tool
-            .execute("spa_cancel", p2, cancel, None)
-            .await
-            .expect_err("cancelled Stage 2 on SPA must fail instead of returning empty shell");
-        assert_eq!(ext_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
-        assert!(err.to_ascii_lowercase().contains("abort"), "got: {err}");
-    }
-
-    #[tokio::test]
     async fn test_redirect_missing_location_and_invalid_param_types() {
         let (addr, _) = spawn_one_shot_server(vec![http_resp(
             "302 Found",
@@ -1535,7 +1169,6 @@ mod tests {
         .await;
         let tool = WebFetchTool::from_runtime(Arc::new(WebRuntime::for_tests(WebConfig {
             allow_private_urls: true,
-            fetch_fallback: false,
             ..Default::default()
         })));
 
@@ -1561,46 +1194,6 @@ mod tests {
             .execute("bad_f", p3, CancellationToken::new(), None)
             .await
             .is_err());
-    }
-
-    #[tokio::test]
-    async fn test_stage2_policy_blocked_on_spa_returns_error() {
-        let (local_addr, _) = spawn_one_shot_server(vec![http_resp(
-            "200 OK",
-            "Content-Type: text/html\r\n",
-            b"<html><body><div id=\"root\"></div><script></script></body></html>",
-        )])
-        .await;
-        let (ext_addr, _) = spawn_one_shot_server(vec![http_resp(
-            "200 OK",
-            "Content-Type: application/json\r\n",
-            json!({ "url": "http://127.0.0.1:9/ssrf", "title": "Bad", "content": "leak" })
-                .to_string()
-                .as_bytes(),
-        )])
-        .await;
-
-        let mut cfg = WebConfig {
-            allow_private_urls: true,
-            fetch_fallback: true,
-            provider: WebProviderChoice::Fixed(ProviderId::Keenable),
-            allow_remote_extract_for_loopback_tests: true,
-            ..Default::default()
-        };
-        cfg.endpoints.keenable_base = format!("http://{ext_addr}");
-        let tool = WebFetchTool::from_runtime(Arc::new(WebRuntime::for_tests(cfg)));
-
-        let mut params = Map::new();
-        params.insert("url".into(), json!(format!("http://{local_addr}/spa")));
-        let err = tool
-            .execute("spa_policy", params, CancellationToken::new(), None)
-            .await
-            .expect_err("Stage 2 policy block on SPA shell must fail closed");
-        let lower = err.to_ascii_lowercase();
-        assert!(
-            lower.contains("policy") || lower.contains("private") || lower.contains("loopback") || lower.contains("restricted"),
-            "got: {err}"
-        );
     }
 
     #[tokio::test]
@@ -1649,39 +1242,24 @@ mod tests {
             Some("text/plain")
         );
 
-        // CF challenge retry transient error falls back to remote extract (Stage 2) instead of TerminalError.
+        // CF challenge retry transient error is terminal without stage-2 fallback.
         let (addr_cf, _) = spawn_one_shot_server(vec![http_resp(
             "403 Forbidden",
             "cf-mitigated: challenge\r\n",
             b"challenge",
         )])
         .await;
-        let (addr_ext, _) = spawn_one_shot_server(vec![http_resp(
-            "200 OK",
-            "Content-Type: application/json\r\n",
-            br#"{"url":"https://example.com","title":"Docs","content":"Extracted ok"}"#,
-        )])
-        .await;
-        let mut cfg = WebConfig {
+        let tool_cf = WebFetchTool::from_runtime(Arc::new(WebRuntime::for_tests(WebConfig {
             allow_private_urls: true,
-            fetch_fallback: true,
-            provider: WebProviderChoice::Fixed(ProviderId::Keenable),
-            allow_remote_extract_for_loopback_tests: true,
             ..Default::default()
-        };
-        cfg.endpoints.keenable_base = format!("http://{addr_ext}");
-        let tool_cf = WebFetchTool::from_runtime(Arc::new(WebRuntime::for_tests(cfg)));
+        })));
         let mut p_cf = Map::new();
         p_cf.insert("url".into(), json!(format!("http://{addr_cf}/cf")));
-        let res_cf = tool_cf
-            .execute("cf_fallback", p_cf, CancellationToken::new(), None)
+        let err_cf = tool_cf
+            .execute("cf_terminal", p_cf, CancellationToken::new(), None)
             .await
-            .expect("transient CF retry failure must fall back to remote extract");
-        let txt = match &res_cf.content[0] {
-            ToolResultContentBlock::Text(t) => t.text.as_str(),
-            _ => panic!(),
-        };
-        assert!(txt.contains("Extracted ok"), "got: {txt}");
+            .expect_err("transient CF retry failure must error once stage-2 is retired");
+        assert!(!err_cf.is_empty());
     }
 
     #[tokio::test]

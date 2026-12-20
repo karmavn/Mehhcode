@@ -3,13 +3,10 @@
 pub mod backend;
 pub mod fetch_tool;
 pub mod html_markdown;
-pub mod mcp_rpc;
 pub mod mehhsearch_fetch;
-pub mod native;
 pub mod output;
-pub mod providers;
+pub(crate) mod passages;
 pub mod research_tool;
-pub mod router;
 pub mod search_tool;
 pub mod types;
 
@@ -22,12 +19,9 @@ use mehh_ai::http_safety::{
 };
 
 pub use fetch_tool::WebFetchTool;
-pub use native::NativeEndpoints;
-pub use providers::WebEndpoints;
 pub use research_tool::WebResearchTool;
-pub use router::WebRouter;
 pub use search_tool::WebSearchTool;
-pub use types::{ProviderId, WebProviderChoice};
+pub use types::WebProviderChoice;
 
 /// Dependency-inverted async policy hook invoked on initial URL, every redirect hop,
 /// and any post-redirect URL returned by remote extract providers.
@@ -138,7 +132,6 @@ pub(crate) enum RedirectLoopError {
     },
     TooManyRedirects {
         max_redirects: usize,
-        status: u16,
     },
     MissingLocation {
         status: u16,
@@ -173,7 +166,7 @@ where
 
     for hop in 0..=max_redirects {
         let req = build_request(hop, &current);
-        let resp = match mcp_rpc::send_cancellable_request(req, deadline, cancel).await {
+        let resp = match send_cancellable_request(req, deadline, cancel).await {
             Ok(r) => r,
             Err(types::ProviderError::Cancelled) => return Err(RedirectLoopError::Cancelled),
             Err(err) => {
@@ -188,10 +181,7 @@ where
         let status = resp.status().as_u16();
         if matches!(status, 301 | 302 | 303 | 307 | 308) {
             if hop >= max_redirects {
-                return Err(RedirectLoopError::TooManyRedirects {
-                    max_redirects,
-                    status,
-                });
+                return Err(RedirectLoopError::TooManyRedirects { max_redirects });
             }
             let Some(loc) = resp
                 .headers()
@@ -238,38 +228,115 @@ where
         });
     }
 
-    Err(RedirectLoopError::TooManyRedirects {
-        max_redirects,
-        status: 302,
+    Err(RedirectLoopError::TooManyRedirects { max_redirects })
+}
+
+/// Executes an HTTP request builder under cancellation and total deadline.
+/// Relocated from the legacy `web::mcp_rpc` module.
+pub async fn send_cancellable_request(
+    req: reqwest::RequestBuilder,
+    deadline: tokio::time::Instant,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<reqwest::Response, types::ProviderError> {
+    if cancel.is_cancelled() {
+        return Err(types::ProviderError::Cancelled);
+    }
+    let resp = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(types::ProviderError::Cancelled),
+        _ = tokio::time::sleep_until(deadline) => {
+            return Err(types::ProviderError::VendorUnavailable {
+                status: None,
+                detail: "Request timed out".to_string(),
+            });
+        }
+        res = req.send() => res,
+    };
+
+    resp.map_err(|err| types::ProviderError::VendorUnavailable {
+        status: err.status().map(|s| s.as_u16()),
+        detail: format!("HTTP request failed: {err}"),
     })
 }
 
-/// Configuration for the built-in `web_search` and `web_fetch` tools.
+/// Reads a `reqwest::Response` body up to `max_bytes`, respecting `deadline` and `cancel`.
+/// Relocated from the legacy `web::mcp_rpc` module.
+pub async fn read_bounded_body(
+    mut response: reqwest::Response,
+    max_bytes: usize,
+    deadline: tokio::time::Instant,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<Vec<u8>, types::ProviderError> {
+    if let Some(len) = response.content_length() {
+        if len > max_bytes as u64 {
+            return Err(types::ProviderError::VendorUnavailable {
+                status: None,
+                detail: format!("Response exceeded {max_bytes} byte limit"),
+            });
+        }
+    }
+
+    let initial_cap = response
+        .content_length()
+        .map(|l| (l as usize).min(max_bytes).min(256 * 1024))
+        .unwrap_or_else(|| max_bytes.min(16 * 1024));
+    let mut buf = Vec::with_capacity(initial_cap);
+    let sleep = tokio::time::sleep_until(deadline);
+    tokio::pin!(sleep);
+    loop {
+        let next_chunk = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(types::ProviderError::Cancelled),
+            _ = &mut sleep => {
+                return Err(types::ProviderError::VendorUnavailable {
+                    status: None,
+                    detail: "Request timed out while reading response body".to_string(),
+                });
+            }
+            res = response.chunk() => res,
+        };
+
+        match next_chunk {
+            Ok(Some(chunk)) => {
+                if buf.len().saturating_add(chunk.len()) > max_bytes {
+                    return Err(types::ProviderError::VendorUnavailable {
+                        status: None,
+                        detail: format!("Response exceeded {max_bytes} byte limit"),
+                    });
+                }
+                buf.extend_from_slice(&chunk);
+            }
+            Ok(None) => break,
+            Err(err) => {
+                return Err(types::ProviderError::VendorUnavailable {
+                    status: None,
+                    detail: format!("Failed reading response body: {err}"),
+                });
+            }
+        }
+    }
+
+    Ok(buf)
+}
+
+/// Configuration for the built-in `web_search`, `web_fetch`, and `web_research` tools.
 #[derive(Clone)]
 pub struct WebConfig {
     pub enabled: bool,
     pub provider: WebProviderChoice,
     pub allow_private_urls: bool,
-    pub fetch_fallback: bool,
     pub timeout_seconds: u64,
-    pub endpoints: WebEndpoints,
     pub url_policy_checker: Option<Arc<dyn UrlPolicyChecker>>,
-    #[cfg(test)]
-    pub(crate) allow_remote_extract_for_loopback_tests: bool,
 }
 
 impl Default for WebConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            provider: WebProviderChoice::Auto,
+            provider: WebProviderChoice::Mehhsearch,
             allow_private_urls: false,
-            fetch_fallback: true,
             timeout_seconds: 30,
-            endpoints: WebEndpoints::production(),
             url_policy_checker: None,
-            #[cfg(test)]
-            allow_remote_extract_for_loopback_tests: false,
         }
     }
 }
@@ -280,7 +347,6 @@ impl std::fmt::Debug for WebConfig {
             .field("enabled", &self.enabled)
             .field("provider", &self.provider)
             .field("allow_private_urls", &self.allow_private_urls)
-            .field("fetch_fallback", &self.fetch_fallback)
             .field("timeout_seconds", &self.timeout_seconds)
             .field("has_url_policy_checker", &self.url_policy_checker.is_some())
             .finish()
@@ -306,11 +372,10 @@ impl WebConfig {
     }
 }
 
-/// Shared runtime backing `web_search` and `web_fetch` within an agent session (and child subagents).
+/// Shared runtime backing `web_search`, `web_fetch`, and `web_research` within an agent session (and child subagents).
 pub struct WebRuntime {
     pub config: WebConfig,
     pub local_fetch_client: reqwest::Client,
-    pub router: WebRouter,
     /// Mehhsearch-backed search (memo + single-flight in `backend`).
     pub search_backend: Arc<dyn backend::SearchBackend>,
     /// Mehhsearch-backed research (deterministic pipeline, LLM off).
@@ -383,18 +448,6 @@ impl WebRuntime {
     ) -> anyhow::Result<Self> {
         let local_policy = config.local_dns_policy();
         let local_client = build_safe_http_client(local_policy, Duration::from_secs(15), None)?;
-        let router_client = if local_policy == DnsPolicy::PublicOnly {
-            local_client.clone()
-        } else {
-            build_safe_http_client(DnsPolicy::PublicOnly, Duration::from_secs(15), None)?
-        };
-        let router = WebRouter::with_native_config(
-            config.endpoints.clone(),
-            router_client.clone(),
-            router_client,
-            DnsPolicy::PublicOnly,
-            config.url_policy_checker.clone(),
-        );
         let hardened = backend::hardened_settings(settings, config.url_policy_checker.clone());
         // Built independently of the searcher, mirroring the aggregator's
         // own construction, so public fetch survives a searcher failure.
@@ -413,7 +466,6 @@ impl WebRuntime {
         Ok(Self::assemble(
             config,
             local_client,
-            router,
             Some(page_reader),
             mehhsearch::aggregator::Searcher::new(hardened),
         ))
@@ -425,7 +477,6 @@ impl WebRuntime {
     fn assemble(
         config: WebConfig,
         local_fetch_client: reqwest::Client,
-        router: WebRouter,
         page_reader: Option<mehhsearch::fetch::PageReader>,
         searcher: Result<mehhsearch::aggregator::Searcher, String>,
     ) -> Self {
@@ -451,7 +502,6 @@ impl WebRuntime {
         Self {
             config,
             local_fetch_client,
-            router,
             search_backend,
             research_backend,
             page_reader,
@@ -493,19 +543,9 @@ impl WebRuntime {
             None,
         )
         .unwrap();
-        let router_client = build_safe_http_client(DnsPolicy::AllowPrivate, Duration::from_secs(5), None)
-            .unwrap();
-        let router = WebRouter::with_native_config(
-            config.endpoints.clone(),
-            router_client.clone(),
-            router_client,
-            DnsPolicy::AllowPrivate,
-            config.url_policy_checker.clone(),
-        );
         Self {
             config,
             local_fetch_client: local_client,
-            router,
             search_backend: search.unwrap_or_else(|| {
                 Arc::new(backend::ErrorSearchBackend::new(
                     "search backend not configured",
@@ -536,7 +576,7 @@ mod tests {
     use tokio_util::sync::CancellationToken;
 
     #[tokio::test]
-    async fn test_try_new_router_blocks_loopback_even_when_allow_private_urls_is_true() {
+    async fn test_try_new_search_blocks_loopback_even_when_allow_private_urls_is_true() {
         // Serialized against the settings-env test: `try_new` reads
         // MEHHSEARCH_SETTINGS_PATH.
         let _env_lock_guard = ENV_LOCK.lock().await;
@@ -553,31 +593,25 @@ mod tests {
             }
         });
 
-        let mut cfg = WebConfig {
-            provider: WebProviderChoice::Fixed(ProviderId::Mehh),
+        let mut settings = mehhsearch::settings::Settings::defaults();
+        let mut engine = mehhsearch::settings::EngineConfig::new("mwmbl", "mwmbl", "mwm", &["general"]);
+        engine.base_url = Some(format!("http://127.0.0.1:{}/api/v1", addr.port()));
+        settings.engines = vec![engine];
+
+        let cfg = WebConfig {
+            provider: WebProviderChoice::Mehhsearch,
             allow_private_urls: true,
             ..Default::default()
         };
-        let port = addr.port();
-        let loopback = format!("http://localhost:{port}/");
-        cfg.endpoints.native.ddg_html = loopback.clone();
-        cfg.endpoints.native.bing_html = loopback.clone();
-        cfg.endpoints.native.wikipedia_api = loopback;
-
-        let runtime = WebRuntime::try_new(cfg).unwrap();
+        let runtime = WebRuntime::try_new_with_settings(cfg, settings).unwrap();
         let cancel = CancellationToken::new();
+        let noop = |_: &str| {};
         let err = runtime
-            .router
-            .search(
-                WebProviderChoice::Fixed(ProviderId::Mehh),
-                "what is ssrf",
-                Duration::from_secs(3),
-                &cancel,
-                None,
-            )
+            .search_backend
+            .search("what is ssrf", 10, Duration::from_secs(3), &cancel, &noop)
             .await
             .unwrap_err();
-        assert!(err.should_failover());
+        assert!(!err.is_empty());
         assert!(!accepted.load(Ordering::SeqCst));
     }
 
@@ -645,17 +679,9 @@ mod tests {
         // to fail on demand (the registry skips bad engines silently).
         let local_client =
             build_safe_http_client(DnsPolicy::AllowPrivate, Duration::from_secs(5), None).unwrap();
-        let router = WebRouter::with_native_config(
-            WebEndpoints::production(),
-            local_client.clone(),
-            local_client.clone(),
-            DnsPolicy::AllowPrivate,
-            None,
-        );
         let runtime = WebRuntime::assemble(
             WebConfig::default(),
             local_client,
-            router,
             Some(
                 mehhsearch::fetch::PageReader::new(
                     &mehhsearch::settings::Outgoing::default(),

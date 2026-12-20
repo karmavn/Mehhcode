@@ -1,106 +1,22 @@
-//! Closed domain types for Mehhcode's web search and extract engine.
+//! Closed domain types for Mehhcode's web search, fetch, and research tools.
+
+use std::fmt;
+use std::time::Duration;
 
 /// Progress callback for long-running web operations: receives coarse
 /// human-readable status lines. Callers without an event sink pass a no-op.
 pub type ProgressFn = dyn Fn(&str) + Send + Sync;
 
-use std::fmt;
-use std::time::Duration;
-
-/// Built-in web search/extract providers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProviderId {
-    Mehh,
-    Exa,
-    Parallel,
-    Firecrawl,
-    Tavily,
-    TinyFish,
-    Keenable,
-}
-
-impl ProviderId {
-    /// All built-in providers capable of `web_search`, ordered deterministically from highest to
-    /// lowest priority/quality in `Auto` mode.
-    pub const ALL_SEARCH: [ProviderId; 7] = [
-        ProviderId::Mehh,
-        ProviderId::Exa,
-        ProviderId::Parallel,
-        ProviderId::Firecrawl,
-        ProviderId::Tavily,
-        ProviderId::Keenable,
-        ProviderId::TinyFish,
-    ];
-
-    /// All providers capable of `web_fetch` Stage 2 remote page extraction, ordered by priority.
-    pub const ALL_EXTRACT: [ProviderId; 4] = [
-        ProviderId::Exa,
-        ProviderId::Parallel,
-        ProviderId::Firecrawl,
-        ProviderId::Keenable,
-    ];
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Mehh => "mehh",
-            Self::Exa => "exa",
-            Self::Parallel => "parallel",
-            Self::Firecrawl => "firecrawl",
-            Self::Tavily => "tavily",
-            Self::TinyFish => "tinyfish",
-            Self::Keenable => "keenable",
-        }
-    }
-
-    pub fn display_name(self) -> &'static str {
-        match self {
-            Self::Mehh => "Mehh Search",
-            Self::Exa => "Exa",
-            Self::Parallel => "Parallel",
-            Self::Firecrawl => "Firecrawl",
-            Self::Tavily => "Tavily",
-            Self::TinyFish => "TinyFish",
-            Self::Keenable => "Keenable",
-        }
-    }
-
-    pub fn from_str_id(raw: &str) -> Option<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "mehh" => Some(Self::Mehh),
-            "exa" => Some(Self::Exa),
-            "parallel" => Some(Self::Parallel),
-            "firecrawl" => Some(Self::Firecrawl),
-            "tavily" => Some(Self::Tavily),
-            "tinyfish" => Some(Self::TinyFish),
-            "keenable" => Some(Self::Keenable),
-            _ => None,
-        }
-    }
-
-    pub fn supports_extract(self) -> bool {
-        matches!(
-            self,
-            Self::Exa | Self::Parallel | Self::Firecrawl | Self::Keenable
-        )
-    }
-}
-
-impl fmt::Display for ProviderId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-/// Configured provider routing mode from settings.
+/// Configured web backend mode from settings. Legacy provider spellings
+/// deserialize to [`WebProviderChoice::Mehhsearch`] via serde aliases.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum WebProviderChoice {
     #[default]
-    Auto,
-    Fixed(ProviderId),
+    Mehhsearch,
     Disabled,
 }
 
-/// One normalized search hit returned by any keyless provider.
+/// One normalized search hit returned by the web search backend.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SearchHit {
     pub url: String,
@@ -109,16 +25,8 @@ pub struct SearchHit {
     pub content: Option<String>,
 }
 
-/// Extracted web page returned by Stage 2 keyless extract providers.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ExtractedPage {
-    pub url: String,
-    pub final_url: Option<String>,
-    pub title: Option<String>,
-    pub content: String,
-}
-
-/// Failure classification distinguishing failover-eligible vendor issues from terminal/origin errors.
+/// Failure classification distinguishing transient transport issues from
+/// terminal/origin errors on the local fetch path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProviderError {
     RateLimited {
@@ -192,18 +100,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_provider_capabilities_and_error_failover() {
-        assert_eq!(ProviderId::ALL_SEARCH.len(), 7);
-        assert_eq!(ProviderId::ALL_SEARCH[0], ProviderId::Mehh);
-        assert_eq!(ProviderId::ALL_EXTRACT.len(), 4);
-        assert!(ProviderId::Exa.supports_extract());
-        assert!(!ProviderId::Mehh.supports_extract());
-        assert!(!ProviderId::Tavily.supports_extract());
-        assert!(!ProviderId::TinyFish.supports_extract());
-        assert_eq!(ProviderId::from_str_id(" TinyFish "), Some(ProviderId::TinyFish));
-        assert_eq!(ProviderId::from_str_id(" mehh "), Some(ProviderId::Mehh));
-        assert_eq!(ProviderId::from_str_id("searxng"), None);
-
+    fn test_provider_error_classification() {
         let rl = ProviderError::RateLimited {
             retry_after: None,
             detail: "429".into(),

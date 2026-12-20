@@ -28,7 +28,7 @@ pub use undo_edit::{
     UndoTransaction,
 };
 pub use web::{
-    LazyWebRuntime, ProviderId, UrlPolicyChecker, WebConfig, WebFetchTool, WebProviderChoice,
+    LazyWebRuntime, UrlPolicyChecker, WebConfig, WebFetchTool, WebProviderChoice,
     WebResearchTool, WebRuntime, WebSearchTool,
 };
 pub use write::WriteTool;

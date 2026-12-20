@@ -2961,81 +2961,47 @@ fn web_provider_id_registry_stays_exhaustive_across_web_engine() {
     let types_src = fs::read_to_string(root.join("crates/mehh-tools/src/web/types.rs"))
         .expect("web/types.rs readable");
     let types_code = extract_production_views(&types_src).code_only;
-    let variants = extract_pub_enum_variants(&types_code, "ProviderId");
-    assert!(
-        variants.len() >= 7,
-        "Expected >= 7 ProviderId variants, found: {variants:?}"
+    let mut variants = extract_pub_enum_variants(&types_code, "WebProviderChoice");
+    variants.sort();
+    assert_eq!(
+        variants,
+        vec!["Disabled".to_string(), "Mehhsearch".to_string()],
+        "WebProviderChoice must contain exactly {{Mehhsearch, Disabled}}"
     );
 
-    let all_search_start = types_code
-        .find("pub const ALL_SEARCH")
-        .expect("ALL_SEARCH must exist in web/types.rs");
-    let all_search_eq = types_code[all_search_start..]
-        .find('=')
-        .map(|o| all_search_start + o + 1)
-        .expect("ALL_SEARCH =");
-    let all_search_semi = types_code[all_search_eq..]
-        .find(';')
-        .map(|o| all_search_eq + o)
-        .expect("ALL_SEARCH semicolon");
-    let all_search_slice = &types_code[all_search_eq..all_search_semi];
-
-    let providers_src = fs::read_to_string(root.join("crates/mehh-tools/src/web/providers.rs"))
-        .expect("web/providers.rs readable");
-    let providers_code = extract_production_views(&providers_src).code_only;
-
-    let router_src = fs::read_to_string(root.join("crates/mehh-tools/src/web/router.rs"))
-        .expect("web/router.rs readable");
-    let router_code = extract_production_views(&router_src).code_only;
-    let http_exec_impl = extract_impl_trait_bodies(&router_code, &router_code, "ProviderExecutor")
-        .into_iter()
-        .find(|(ty, _, _)| ty == "HttpProviderExecutor")
-        .map(|(_, body, _)| body)
-        .expect("impl ProviderExecutor for HttpProviderExecutor must exist in web/router.rs");
-
-    let sections = [
-        ("web/types.rs::ALL_SEARCH", all_search_slice),
-        (
-            "web/types.rs::as_str",
-            extract_fn_body(&types_code, "pub fn as_str(").expect("as_str body"),
-        ),
-        (
-            "web/types.rs::display_name",
-            extract_fn_body(&types_code, "pub fn display_name(").expect("display_name body"),
-        ),
-        (
-            "web/types.rs::from_str_id",
-            extract_fn_body(&types_code, "pub fn from_str_id(").expect("from_str_id body"),
-        ),
-        (
-            "web/providers.rs::execute_search",
-            extract_fn_body(&providers_code, "pub async fn execute_search(")
-                .expect("execute_search body"),
-        ),
-        (
-            "web/providers.rs::execute_extract",
-            extract_fn_body(&providers_code, "pub async fn execute_extract(")
-                .expect("execute_extract body"),
-        ),
-        (
-            "web/router.rs::search_with_policy_meta",
-            extract_fn_body(&http_exec_impl, "async fn search_with_policy_meta(")
-                .expect("search_with_policy_meta body in HttpProviderExecutor"),
-        ),
-    ];
-
-    let mut missing = Vec::new();
-    for (sec_name, sec_body) in sections {
-        for v in &variants {
-            if !contains_ident_token(sec_body, v) {
-                missing.push(format!("{sec_name} missing ProviderId::{v}"));
-            }
-        }
+    let settings_src = fs::read_to_string(root.join("crates/mehh-coding-agent/src/settings.rs"))
+        .expect("settings.rs readable");
+    for alias in [
+        "\"auto\"",
+        "\"mehh\"",
+        "\"exa\"",
+        "\"parallel\"",
+        "\"firecrawl\"",
+        "\"tavily\"",
+        "\"tinyfish\"",
+        "\"keenable\"",
+    ] {
+        assert!(
+            settings_src.contains(alias),
+            "settings.rs missing legacy WebProviderSetting alias {alias}"
+        );
     }
+
+    for required in [
+        "crates/mehh-tools/src/web/backend.rs",
+        "crates/mehh-tools/src/web/mehhsearch_fetch.rs",
+        "crates/mehh-tools/src/web/research_tool.rs",
+    ] {
+        assert!(
+            root.join(required).is_file(),
+            "required Mehhsearch adapter file missing: {required}"
+        );
+    }
+    let search_src = fs::read_to_string(root.join("crates/mehh-tools/src/web/search_tool.rs"))
+        .expect("web/search_tool.rs readable");
     assert!(
-        missing.is_empty(),
-        "ProviderId registry drift across web engine:\n{}",
-        missing.join("\n")
+        search_src.contains("search_backend"),
+        "web/search_tool.rs must delegate to search_backend"
     );
 }
 

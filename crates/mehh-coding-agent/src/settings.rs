@@ -246,39 +246,36 @@ use serde::{Deserialize, Serialize};
 
 use mehh_ai::ThinkingLevel;
 
-/// Validated web search/fetch provider selection in `settings.json`.
+/// Validated web search/fetch/research backend selection in `settings.json`.
+/// All legacy provider spellings deserialize to [`WebProviderSetting::Mehhsearch`]
+/// and serialize canonically as `"mehhsearch"`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum WebProviderSetting {
-    Auto,
+    #[serde(
+        alias = "auto",
+        alias = "mehh",
+        alias = "exa",
+        alias = "parallel",
+        alias = "firecrawl",
+        alias = "tavily",
+        alias = "tinyfish",
+        alias = "keenable"
+    )]
+    Mehhsearch,
     Disabled,
-    Mehh,
-    Exa,
-    Parallel,
-    Firecrawl,
-    Tavily,
-    TinyFish,
-    Keenable,
 }
 
 impl From<WebProviderSetting> for mehh_tools::web::WebProviderChoice {
     fn from(value: WebProviderSetting) -> Self {
-        use mehh_tools::web::{ProviderId, WebProviderChoice};
         match value {
-            WebProviderSetting::Auto => WebProviderChoice::Auto,
-            WebProviderSetting::Disabled => WebProviderChoice::Disabled,
-            WebProviderSetting::Mehh => WebProviderChoice::Fixed(ProviderId::Mehh),
-            WebProviderSetting::Exa => WebProviderChoice::Fixed(ProviderId::Exa),
-            WebProviderSetting::Parallel => WebProviderChoice::Fixed(ProviderId::Parallel),
-            WebProviderSetting::Firecrawl => WebProviderChoice::Fixed(ProviderId::Firecrawl),
-            WebProviderSetting::Tavily => WebProviderChoice::Fixed(ProviderId::Tavily),
-            WebProviderSetting::TinyFish => WebProviderChoice::Fixed(ProviderId::TinyFish),
-            WebProviderSetting::Keenable => WebProviderChoice::Fixed(ProviderId::Keenable),
+            WebProviderSetting::Mehhsearch => mehh_tools::web::WebProviderChoice::Mehhsearch,
+            WebProviderSetting::Disabled => mehh_tools::web::WebProviderChoice::Disabled,
         }
     }
 }
 
-/// Web search & web fetch configuration under `"web"` in `settings.json`.
+/// Web search, fetch, and research configuration under `"web"` in `settings.json`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WebSettings {
@@ -288,8 +285,6 @@ pub struct WebSettings {
     pub provider: Option<WebProviderSetting>,
     #[serde(default, alias = "allow_private_urls", skip_serializing_if = "Option::is_none")]
     pub allow_private_urls: Option<bool>,
-    #[serde(default, alias = "fetch_fallback", skip_serializing_if = "Option::is_none")]
-    pub fetch_fallback: Option<bool>,
     #[serde(default, alias = "timeout_seconds", skip_serializing_if = "Option::is_none")]
     pub timeout_seconds: Option<u64>,
 }
@@ -414,9 +409,6 @@ impl Settings {
             }
             if let Some(allow_private) = web.allow_private_urls {
                 cfg.allow_private_urls = allow_private;
-            }
-            if let Some(fetch_fallback) = web.fetch_fallback {
-                cfg.fetch_fallback = fetch_fallback;
             }
             if let Some(timeout_seconds) = web.timeout_seconds {
                 cfg.timeout_seconds = timeout_seconds;
@@ -813,7 +805,6 @@ fn merge_web_settings(
             enabled: o.enabled.or(b.enabled),
             provider: o.provider.or(b.provider),
             allow_private_urls: o.allow_private_urls.or(b.allow_private_urls),
-            fetch_fallback: o.fetch_fallback.or(b.fetch_fallback),
             timeout_seconds: o.timeout_seconds.or(b.timeout_seconds),
         }),
     }
@@ -822,8 +813,7 @@ fn merge_web_settings(
 fn web_provider_rank(provider: WebProviderSetting) -> u8 {
     match provider {
         WebProviderSetting::Disabled => 0,
-        WebProviderSetting::Auto => 2,
-        _ => 1,
+        WebProviderSetting::Mehhsearch => 1,
     }
 }
 
@@ -839,14 +829,13 @@ fn enforce_web_escalation_guard(global: &Option<WebSettings>, local: &mut Option
     if proj.enabled == Some(true) && g.and_then(|w| w.enabled) == Some(false) {
         proj.enabled = None;
     }
-    if proj.fetch_fallback == Some(true) && g.and_then(|w| w.fetch_fallback) == Some(false) {
-        proj.fetch_fallback = None;
-    }
     if let Some(proj_prov) = proj.provider {
-        let base_prov = g.and_then(|w| w.provider).unwrap_or(WebProviderSetting::Auto);
+        let base_prov = g
+            .and_then(|w| w.provider)
+            .unwrap_or(WebProviderSetting::Mehhsearch);
         let proj_rank = web_provider_rank(proj_prov);
         let base_rank = web_provider_rank(base_prov);
-        if proj_rank > base_rank || (proj_rank == 1 && base_rank == 1 && proj_prov != base_prov) {
+        if proj_rank > base_rank {
             proj.provider = None;
         }
     }
@@ -1123,17 +1112,50 @@ mod tests {
         let loaded = SettingsManager::load_file(&path).unwrap();
         let cfg = loaded.to_web_config();
         assert!(cfg.enabled);
-        assert_eq!(
-            cfg.provider,
-            mehh_tools::web::WebProviderChoice::Fixed(mehh_tools::web::ProviderId::Exa)
-        );
+        assert_eq!(cfg.provider, mehh_tools::web::WebProviderChoice::Mehhsearch);
         assert!(!cfg.allow_private_urls);
-        assert!(cfg.fetch_fallback);
         assert_eq!(cfg.timeout_seconds, 45);
 
-        // Unknown provider fails JSON parse closed
-        std::fs::write(&path, r#"{"web":{"provider":"unknown_vendor"}}"#).unwrap();
-        assert!(SettingsManager::load_file(&path).is_err());
+        // Canonical serialization drops fetchFallback and writes "mehhsearch".
+        let saved = serde_json::to_value(&loaded).unwrap();
+        assert_eq!(saved["web"]["provider"], "mehhsearch");
+        assert!(saved["web"].get("fetchFallback").is_none());
+        assert!(saved["web"].get("fetch_fallback").is_none());
+
+        // Every legacy spelling aliases to Mehhsearch and serializes as "mehhsearch".
+        for spelling in [
+            "auto",
+            "mehh",
+            "exa",
+            "parallel",
+            "firecrawl",
+            "tavily",
+            "tinyfish",
+            "keenable",
+            "mehhsearch",
+        ] {
+            std::fs::write(&path, format!(r#"{{"web":{{"provider":"{spelling}"}}}}"#)).unwrap();
+            let s = SettingsManager::load_file(&path).unwrap();
+            assert_eq!(
+                s.web.as_ref().unwrap().provider,
+                Some(WebProviderSetting::Mehhsearch),
+                "spelling {spelling}"
+            );
+            let out = serde_json::to_value(&s).unwrap();
+            assert_eq!(out["web"]["provider"], "mehhsearch", "spelling {spelling}");
+        }
+
+        std::fs::write(&path, r#"{"web":{"provider":"disabled"}}"#).unwrap();
+        assert_eq!(
+            SettingsManager::load_file(&path).unwrap().web.unwrap().provider,
+            Some(WebProviderSetting::Disabled)
+        );
+
+        // Unknown providers (including "searxng") fail JSON parse closed.
+        for bad in ["unknown_vendor", "searxng"] {
+            std::fs::write(&path, format!(r#"{{"web":{{"provider":"{bad}"}}}}"#)).unwrap();
+            assert!(SettingsManager::load_file(&path).is_err(), "{bad}");
+        }
 
         // Field-by-field merge
         let merged = SettingsManager::merge(
@@ -1150,7 +1172,7 @@ mod tests {
         assert_eq!(merged_cfg.timeout_seconds, 60);
         assert_eq!(
             merged_cfg.provider,
-            mehh_tools::web::WebProviderChoice::Fixed(mehh_tools::web::ProviderId::Exa)
+            mehh_tools::web::WebProviderChoice::Mehhsearch
         );
     }
 
@@ -1160,50 +1182,68 @@ mod tests {
         let global = dir.path().join("global.json");
         let project = dir.path().join("project.json");
 
+        // Global disabled blocks project {mehhsearch, auto, exa}.
         std::fs::write(
             &global,
             r#"{"web":{"enabled":false,"provider":"disabled","allowPrivateUrls":false,"fetchFallback":false}}"#,
         )
         .unwrap();
-        std::fs::write(
-            &project,
-            r#"{"web":{"enabled":true,"provider":"auto","allowPrivateUrls":true,"fetchFallback":true}}"#,
-        )
-        .unwrap();
-        let res = SettingsManager::try_load_from_paths(&global, &project, true).unwrap();
-        let w = res.web.unwrap();
-        assert_eq!(w.enabled, Some(false));
-        assert_eq!(w.provider, Some(WebProviderSetting::Disabled));
-        assert_eq!(w.allow_private_urls, Some(false));
-        assert_eq!(w.fetch_fallback, Some(false));
+        for proj_prov in ["mehhsearch", "auto", "exa"] {
+            std::fs::write(
+                &project,
+                format!(
+                    r#"{{"web":{{"enabled":true,"provider":"{proj_prov}","allowPrivateUrls":true,"fetchFallback":true}}}}"#
+                ),
+            )
+            .unwrap();
+            let res = SettingsManager::try_load_from_paths(&global, &project, true).unwrap();
+            let w = res.web.unwrap();
+            assert_eq!(w.enabled, Some(false));
+            assert_eq!(w.provider, Some(WebProviderSetting::Disabled), "{proj_prov}");
+            assert_eq!(w.allow_private_urls, Some(false));
+        }
 
-        // Pinned vendor cannot be switched or widened to auto, but can be tightened to disabled
+        // Global {mehhsearch, exa} x project disabled -> kept.
+        for g_prov in ["mehhsearch", "exa"] {
+            std::fs::write(&global, format!(r#"{{"web":{{"provider":"{g_prov}"}}}}"#)).unwrap();
+            std::fs::write(&project, r#"{"web":{"provider":"disabled"}}"#).unwrap();
+            let tighten = SettingsManager::try_load_from_paths(&global, &project, true).unwrap();
+            assert_eq!(
+                tighten.web.unwrap().provider,
+                Some(WebProviderSetting::Disabled)
+            );
+        }
+
+        // Global exa x project keenable -> same variant, kept as Mehhsearch.
         std::fs::write(&global, r#"{"web":{"provider":"exa"}}"#).unwrap();
         std::fs::write(&project, r#"{"web":{"provider":"keenable"}}"#).unwrap();
-        let switch_attempt =
+        let same_variant =
             SettingsManager::try_load_from_paths(&global, &project, true).unwrap();
         assert_eq!(
-            switch_attempt.web.unwrap().provider,
-            Some(WebProviderSetting::Exa)
+            same_variant.web.unwrap().provider,
+            Some(WebProviderSetting::Mehhsearch)
         );
 
-        std::fs::write(&project, r#"{"web":{"provider":"disabled"}}"#).unwrap();
-        let tighten = SettingsManager::try_load_from_paths(&global, &project, true).unwrap();
+        // Global absent x project mehhsearch / disabled -> both kept.
+        std::fs::write(&global, r#"{}"#).unwrap();
+        std::fs::write(&project, r#"{"web":{"provider":"mehhsearch"}}"#).unwrap();
         assert_eq!(
-            tighten.web.unwrap().provider,
+            SettingsManager::try_load_from_paths(&global, &project, true)
+                .unwrap()
+                .web
+                .unwrap()
+                .provider,
+            Some(WebProviderSetting::Mehhsearch)
+        );
+        std::fs::write(&project, r#"{"web":{"provider":"disabled"}}"#).unwrap();
+        assert_eq!(
+            SettingsManager::try_load_from_paths(&global, &project, true)
+                .unwrap()
+                .web
+                .unwrap()
+                .provider,
             Some(WebProviderSetting::Disabled)
         );
-
-        // Mehh provider roundtrip & legacy "searxng" fails closed
-        std::fs::write(&global, r#"{"web":{"provider":"mehh"}}"#).unwrap();
-        let mehh_loaded = SettingsManager::load_file(&global).unwrap();
-        assert_eq!(
-            mehh_loaded.to_web_config().provider,
-            mehh_tools::web::WebProviderChoice::Fixed(mehh_tools::web::ProviderId::Mehh)
-        );
-
-        std::fs::write(&project, r#"{"web":{"provider":"searxng"}}"#).unwrap();
-        assert!(SettingsManager::load_file(&project).is_err());
     }
 
     #[test]
@@ -1485,7 +1525,6 @@ mod tests {
         let loaded = SettingsManager::load_file(&global).unwrap();
         let web_cfg = loaded.to_web_config();
         assert_eq!(web_cfg.timeout_seconds, 35);
-        assert!(web_cfg.fetch_fallback);
         assert!(!web_cfg.allow_private_urls);
 
         let sb_cfg = loaded.to_sandbox_config(dir.path(), true);

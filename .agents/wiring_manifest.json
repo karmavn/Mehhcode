@@ -78,10 +78,11 @@
       "search_scope": "crates/mehh-tools/src/web",
       "members": [
         "crates/mehh-tools/src/web/types.rs",
-        "crates/mehh-tools/src/web/providers.rs",
-        "crates/mehh-tools/src/web/router.rs",
         "crates/mehh-tools/src/web/search_tool.rs",
-        "crates/mehh-tools/src/web/fetch_tool.rs"
+        "crates/mehh-tools/src/web/fetch_tool.rs",
+        "crates/mehh-tools/src/web/backend.rs",
+        "crates/mehh-tools/src/web/mehhsearch_fetch.rs",
+        "crates/mehh-tools/src/web/research_tool.rs"
       ]
     }
   },
