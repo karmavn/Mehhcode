@@ -569,6 +569,10 @@ pub struct InteractiveState {
     pub(in crate::interactive) rendered_autocomplete_generation: std::sync::atomic::AtomicU64,
     /// Draft text saved when `@file` expansion fails asynchronously during turn preparation.
     pub(in crate::interactive) pending_restore_editor_text: Option<String>,
+    /// Clipboard images staged for the next submitted prompt (`Ctrl+V` / `Alt+V`).
+    pub pending_images: Vec<mehh_ai::ImageContent>,
+    /// Staged clipboard images saved when turn preparation fails asynchronously.
+    pub(in crate::interactive) pending_restore_images: Vec<mehh_ai::ImageContent>,
     /// Abort handle for the currently active foreground preparation / compaction / tree op.
     pub(in crate::interactive) fg_op_handle: Option<tokio::task::AbortHandle>,
     /// True when the active foreground turn preparation took dirty MCP tools for refresh.
@@ -711,6 +715,8 @@ impl InteractiveState {
             autocomplete_generation: 0,
             rendered_autocomplete_generation: std::sync::atomic::AtomicU64::new(0),
             pending_restore_editor_text: None,
+            pending_images: Vec::new(),
+            pending_restore_images: Vec::new(),
             fg_op_handle: None,
             fg_prep_had_mcp_refresh: false,
             pending_bg_handles: Vec::new(),
@@ -738,6 +744,54 @@ impl InteractiveState {
 
     pub fn push_item(&mut self, item: TranscriptItem) {
         let _ = self.items.push(item);
+    }
+
+    /// Approximate decoded byte size of staged clipboard images.
+    pub fn pending_images_bytes(&self) -> usize {
+        self.pending_images
+            .iter()
+            .map(|img| img.data.len() / 4 * 3)
+            .sum()
+    }
+
+    /// Validates and stages raw PNG bytes read from the clipboard for the next prompt.
+    pub fn push_pasted_png(&mut self, png_bytes: Vec<u8>) -> Result<(usize, usize), String> {
+        const MAX_TOTAL_BYTES: usize = 32 * 1024 * 1024;
+        let validated = crate::clipboard::validate_png_bytes(png_bytes).map_err(|e| e.to_string())?;
+        if self.pending_images_bytes().saturating_add(validated.len()) > MAX_TOTAL_BYTES {
+            return Err("Total attached images exceed the 32 MiB limit.".to_string());
+        }
+        let size = validated.len();
+        self.pending_images.push(mehh_ai::ImageContent {
+            data: crate::clipboard::base64_encode(&validated),
+            mime_type: "image/png".to_string(),
+        });
+        Ok((self.pending_images.len(), size))
+    }
+
+    /// Prepends restored images from a failed turn prep ahead of any newly staged images,
+    /// preserving the 32 MiB total cap. Returns the count dropped if the cap was exceeded.
+    pub(in crate::interactive) fn restore_pending_images(
+        &mut self,
+        restored: Vec<mehh_ai::ImageContent>,
+    ) -> usize {
+        const MAX_TOTAL_BYTES: usize = 32 * 1024 * 1024;
+        if restored.is_empty() {
+            return 0;
+        }
+        let existing = std::mem::take(&mut self.pending_images);
+        let mut total = 0usize;
+        let mut dropped = 0usize;
+        for img in restored.into_iter().chain(existing) {
+            let approx = img.data.len() / 4 * 3;
+            if total.saturating_add(approx) > MAX_TOTAL_BYTES {
+                dropped += 1;
+                continue;
+            }
+            total = total.saturating_add(approx);
+            self.pending_images.push(img);
+        }
+        dropped
     }
 
     pub fn pop_item(&mut self) -> Option<TranscriptItem> {
@@ -966,6 +1020,8 @@ impl InteractiveState {
         self.last_prompt_text = None;
         self.last_prompt_expand_input = true;
         self.last_prompt_content = None;
+        self.pending_images.clear();
+        self.pending_restore_images.clear();
         self.overflow_retry_streak = 0;
         self.turn_start_idx = None;
         self.last_turn_error = None;

@@ -358,18 +358,24 @@ impl AgentTool for WebFetchTool {
             let content = fetched.body;
             let bytes = source.len() + content_type.len() + content.len();
             let spill = FetchSpillSlot::default();
-            mehh_ai::lock_recover(&self.cache).insert(
-                cache_key,
-                CachedFetchEntry {
-                    source: source.clone(),
-                    content_type: content_type.clone(),
-                    content: content.clone(),
-                    checked_urls,
-                    spill: spill.clone(),
-                    inserted_at: Instant::now(),
-                    bytes,
-                },
-            );
+            // Pages produced via an external renderer on this fetch may fetch
+            // sub-resources not listed in `redirect_chain`; skip caching
+            // them so policy changes always apply. Static-degraded fetches
+            // on a renderer-configured reader still cache normally.
+            if !fetched.rendered {
+                mehh_ai::lock_recover(&self.cache).insert(
+                    cache_key,
+                    CachedFetchEntry {
+                        source: source.clone(),
+                        content_type: content_type.clone(),
+                        content: content.clone(),
+                        checked_urls,
+                        spill: spill.clone(),
+                        inserted_at: Instant::now(),
+                        bytes,
+                    },
+                );
+            }
             (source, content_type, content, spill)
         } else {
             let (stage1_outcome, mut checked_urls) = run_stage1_local_with_urls(
@@ -1570,7 +1576,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn public_fetch_routes_via_mehhsearch_checks_twice_aliases_and_spills() {
+    async fn public_fetch_routes_via_mehhsearch_checks_hops_aliases_and_spills() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let long_tail = "TAILMARKERBEYOND20K";
         let big_html = format!(
@@ -1648,8 +1654,9 @@ mod tests {
         let tool = WebFetchTool::from_runtime(Arc::new(rt));
         let url = format!("http://example.test:{}/big", addr.port());
 
-        // 1. Fresh public fetch routes through mehhsearch, checks policy twice
-        //    (adapter initial + PageReader hop-0), and spills content > 20k chars.
+        // 1. Fresh public fetch routes through mehhsearch, checks policy 3 times
+        //    (adapter initial + PageReader hop-0 page + PageReader hop-0 /robots.txt),
+        //    and spills content > 20k chars.
         let mut p = Map::new();
         p.insert("url".into(), json!(url));
         let res = tool
@@ -1662,8 +1669,8 @@ mod tests {
         assert_eq!(details["truncated"], true);
         assert_eq!(
             check_calls.load(std::sync::atomic::Ordering::SeqCst),
-            2,
-            "public path deliberately checks initial URL at adapter and hop-0 in PageReader"
+            3,
+            "public path checks initial URL at adapter, hop-0 page in PageReader, and hop-0 /robots.txt"
         );
         let spill_path = details["spilledPath"].as_str().unwrap();
         let spilled = std::fs::read_to_string(spill_path).unwrap();

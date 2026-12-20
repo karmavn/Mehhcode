@@ -355,28 +355,6 @@ fn public_client_with_redirects(
     ))
 }
 
-/// Build the public page client with an injected resolver, for adapter
-/// routing tests that pin hostnames to loopback addresses. Public only so
-/// downstream crates can inject DNS overrides; not a production API.
-#[doc(hidden)]
-pub fn test_public_client(
-    outgoing: &crate::settings::Outgoing,
-    overrides: &[(String, SocketAddr)],
-    resolver: Arc<dyn Resolve>,
-) -> reqwest::Client {
-    public_client_with_resolver(outgoing, overrides, resolver)
-        .unwrap()
-        .0
-}
-
-/// Direct-only crawler client. Callers validate literal URLs and each redirect.
-pub fn public_blocking_client(user_agent: &str) -> Result<reqwest::blocking::Client, String> {
-    if environment_proxy_configured() {
-        return Err("crawling is unavailable with configured proxies: destination validation requires direct connections".into());
-    }
-    blocking_client_with_resolver(user_agent, Arc::new(SystemResolver))
-}
-
 fn blocking_client_with_resolver(
     user_agent: &str,
     resolver: Arc<dyn Resolve>,
@@ -441,6 +419,10 @@ pub enum ServedBody {
         etag: Option<String>,
         /// `Link:` response header values, joined (RFC 8288 pagination).
         link_header: Option<String>,
+        /// True when an external renderer produced this markup for this
+        /// fetch; such pages may have visited sub-resources outside the
+        /// recorded redirect chain.
+        rendered: bool,
     },
     Pdf {
         bytes: Vec<u8>,
@@ -820,6 +802,11 @@ impl PageReader {
             .await
     }
 
+    /// Whether an external page renderer command is configured on this reader.
+    pub fn has_renderer(&self) -> bool {
+        !self.renderer_command.is_empty()
+    }
+
     /// Read a language variant. The same preference must be used when paging.
     pub async fn read_with_language(
         &self,
@@ -894,6 +881,7 @@ impl PageReader {
             PageBody::NotModified { .. } => true,
         };
         let mut degraded: Option<(Option<String>, Option<String>)> = None;
+        let mut rendered_with_command = false;
         let (text, source_truncated) = match body {
             PageBody::Text {
                 url,
@@ -917,7 +905,10 @@ impl PageReader {
                     )
                     .await
                     {
-                        Ok(rendered) => content = rendered,
+                        Ok(rendered) => {
+                            content = rendered;
+                            rendered_with_command = true;
+                        }
                         Err(error)
                             if self.renderer_fallback
                                 == crate::settings::PageRendererFallback::Static =>
@@ -969,17 +960,21 @@ impl PageReader {
             error: degraded.as_ref().and_then(|(_, error)| error.clone()),
             fetched_at,
         };
-        if let Some(generation) = generation {
-            let validity = Validity::Generation(generation);
-            self.store_extracted(key, max_chars, &content, validity);
-        } else if hops > 0 && !prohibited {
-            // A direct page without a generation was refused by the page cache.
-            let validity = Validity::Redirected {
-                chain,
-                expires_at,
-                epoch,
-            };
-            self.store_extracted(key, max_chars, &content, validity);
+        // Rendered pages may have fetched sub-resources outside `chain`; do not
+        // cache their extracted output when a live destination policy is active.
+        if !(rendered_with_command && self.destination_policy.is_some()) {
+            if let Some(generation) = generation {
+                let validity = Validity::Generation(generation);
+                self.store_extracted(key, max_chars, &content, validity);
+            } else if hops > 0 && !prohibited {
+                // A direct page without a generation was refused by the page cache.
+                let validity = Validity::Redirected {
+                    chain,
+                    expires_at,
+                    epoch,
+                };
+                self.store_extracted(key, max_chars, &content, validity);
+            }
         }
         Ok(content)
     }
@@ -992,11 +987,21 @@ impl PageReader {
     }
 
     /// The session's text of a redirected page, while it is fresh and every
-    /// hop is still a public address that robots.txt lets us read.
+    /// hop is still a public address allowed by destination policy and robots.txt.
     async fn permitted_redirected_page(&self, key: &str, max_chars: usize) -> Option<PageContent> {
         let (page, chain, expires_at) = self.extracted_redirected_page(key, max_chars)?;
-        for hop in &chain {
-            if !is_fetchable(hop) || !self.robots_allow(hop).await {
+        for (idx, hop) in chain.iter().enumerate() {
+            if !is_fetchable(hop) {
+                self.remove_extracted(key);
+                return None;
+            }
+            if let Some(policy) = &self.destination_policy
+                && policy.check(hop, idx > 0).await.is_err()
+            {
+                self.remove_extracted(key);
+                return None;
+            }
+            if !self.robots_allow(hop).await {
                 self.remove_extracted(key);
                 return None;
             }
@@ -1146,9 +1151,10 @@ impl PageReader {
                 _,
                 _,
                 _,
+                _,
             ) => Ok((content, final_url.to_string(), x_robots_tag)),
-            (PageBody::Pdf { .. }, _, _, _) => Err("the page is a PDF, not markup".into()),
-            (PageBody::NotModified { .. }, _, _, _) => {
+            (PageBody::Pdf { .. }, _, _, _, _) => Err("the page is a PDF, not markup".into()),
+            (PageBody::NotModified { .. }, _, _, _, _) => {
                 Err("the page answered 304 Not Modified".into())
             }
         }
@@ -1222,6 +1228,7 @@ impl PageReader {
                 _,
                 hops,
                 chain,
+                rendered,
             ) => Ok((
                 ServedBody::Markup {
                     body: content,
@@ -1230,6 +1237,7 @@ impl PageReader {
                     last_modified,
                     etag,
                     link_header,
+                    rendered,
                 },
                 final_url.to_string(),
                 hops,
@@ -1246,6 +1254,7 @@ impl PageReader {
                 _,
                 hops,
                 chain,
+                _,
             ) => Ok((
                 ServedBody::Pdf {
                     bytes,
@@ -1266,6 +1275,7 @@ impl PageReader {
                 _,
                 hops,
                 chain,
+                _,
             ) => Ok((
                 ServedBody::NotModified {
                     last_modified,
@@ -1284,7 +1294,7 @@ impl PageReader {
         origin: Option<&reqwest::Url>,
         language: &AcceptLanguage,
         conditional: &ConditionalHeaders,
-    ) -> Result<(PageBody, String, u16, Vec<String>), String> {
+    ) -> Result<(PageBody, String, u16, Vec<String>, bool), String> {
         if self.source.is_some() {
             return Err("raw reads require the direct page fetch provider".into());
         }
@@ -1316,6 +1326,7 @@ impl PageReader {
         // JavaScript-built page is only readable after rendering. The
         // configured fallback decides whether a failed render keeps the
         // static markup or fails the page.
+        let mut rendered = false;
         if let PageBody::Text {
             url,
             content,
@@ -1336,7 +1347,10 @@ impl PageReader {
             )
             .await
             {
-                Ok(rendered) => *content = rendered,
+                Ok(rendered_content) => {
+                    *content = rendered_content;
+                    rendered = true;
+                }
                 Err(error)
                     if self.renderer_fallback == crate::settings::PageRendererFallback::Static =>
                 {
@@ -1353,7 +1367,7 @@ impl PageReader {
             | PageBody::NotModified { url, .. } => url.to_string(),
         };
         let chain = chain.into_iter().map(|u| u.to_string()).collect();
-        Ok((body, final_url, hops, chain))
+        Ok((body, final_url, hops, chain, rendered))
     }
 
     /// The pause the site's robots.txt asks for between two requests, when
@@ -1425,9 +1439,8 @@ impl PageReader {
             if !is_fetchable(&location) {
                 return crate::robots::Robots::allow_all();
             }
-            if redirects > 0
-                && let Some(policy) = &self.destination_policy
-                && policy.check(&location, true).await.is_err()
+            if let Some(policy) = &self.destination_policy
+                && policy.check(&location, redirects > 0).await.is_err()
             {
                 return crate::robots::Robots::allow_all();
             }
@@ -1902,25 +1915,6 @@ impl PageReader {
             Err(format!("not a text page ({shown})"))
         }
     }
-}
-
-/// Environment proxies are deliberately rejected: using one would delegate
-/// DNS resolution and destination selection to the proxy, bypassing our pin.
-fn environment_proxy_configured() -> bool {
-    [
-        "HTTP_PROXY",
-        "HTTPS_PROXY",
-        "ALL_PROXY",
-        "http_proxy",
-        "https_proxy",
-        "all_proxy",
-    ]
-    .iter()
-    .any(|name| {
-        std::env::var(name)
-            .ok()
-            .is_some_and(|value| !value.trim().is_empty())
-    })
 }
 
 #[cfg(test)]
@@ -2743,5 +2737,158 @@ mod tests {
             !proxy_blocked,
             "ambient HTTP_PROXY must not block direct-only .no_proxy() page reads"
         );
+    }
+
+    #[tokio::test]
+    async fn fetch_robots_checks_destination_policy_on_initial_robots_url() {
+        use axum::Router;
+        use axum::routing::get;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let robots_hits = Arc::new(AtomicUsize::new(0));
+        let counter = robots_hits.clone();
+        let app = Router::new().route(
+            "/robots.txt",
+            get(move || {
+                counter.fetch_add(1, Ordering::SeqCst);
+                async { "User-agent: *\nDisallow: /private\n" }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        struct DenyRobotsPath;
+        impl crate::network::DestinationPolicy for DenyRobotsPath {
+            fn check<'a>(
+                &'a self,
+                url: &'a reqwest::Url,
+                _is_redirect: bool,
+            ) -> futures::future::BoxFuture<'a, Result<(), String>> {
+                let denied = url.path() == "/robots.txt";
+                Box::pin(async move {
+                    if denied {
+                        Err("robots path denied".to_string())
+                    } else {
+                        Ok(())
+                    }
+                })
+            }
+        }
+
+        let outgoing = crate::settings::Outgoing {
+            destination_policy: Some(crate::network::DestinationPolicySlot::new(Arc::new(
+                DenyRobotsPath,
+            ))),
+            ..Default::default()
+        };
+        let reader = PageReader::new(&outgoing, &[("robots.test".into(), addr)]).unwrap();
+        let url = reqwest::Url::parse(&format!("http://robots.test:{}/private", addr.port()))
+            .unwrap();
+        let robots = reader.fetch_robots(&url).await;
+        assert!(robots.allowed("/private"));
+        assert_eq!(
+            robots_hits.load(Ordering::SeqCst),
+            0,
+            "initial /robots.txt hop must not be contacted when denied by policy"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn permitted_redirected_page_rechecks_destination_policy_before_robots() {
+        use axum::Router;
+        use axum::http::{StatusCode, header};
+        use axum::response::IntoResponse;
+        use axum::routing::get;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let deny = Arc::new(AtomicBool::new(false));
+        let robots_hits = Arc::new(AtomicUsize::new(0));
+        let counter = robots_hits.clone();
+        let app = Router::new()
+            .route(
+                "/start",
+                get(|| async {
+                    (StatusCode::FOUND, [(header::LOCATION, "/final")]).into_response()
+                }),
+            )
+            .route(
+                "/final",
+                get(|| async {
+                    (
+                        [(header::CONTENT_TYPE, "text/html")],
+                        "<html><body><main><p>hello world</p></main></body></html>",
+                    )
+                }),
+            )
+            .route(
+                "/robots.txt",
+                get(move || {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    async { "User-agent: *\nAllow: /\n" }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        struct TogglePolicy(Arc<AtomicBool>);
+        impl crate::network::DestinationPolicy for TogglePolicy {
+            fn check<'a>(
+                &'a self,
+                _url: &'a reqwest::Url,
+                _is_redirect: bool,
+            ) -> futures::future::BoxFuture<'a, Result<(), String>> {
+                let denied = self.0.load(Ordering::Acquire);
+                Box::pin(async move {
+                    if denied {
+                        Err("policy tightened".to_string())
+                    } else {
+                        Ok(())
+                    }
+                })
+            }
+        }
+
+        let outgoing = crate::settings::Outgoing {
+            destination_policy: Some(crate::network::DestinationPolicySlot::new(Arc::new(
+                TogglePolicy(deny.clone()),
+            ))),
+            ..Default::default()
+        };
+        let reader = PageReader::new(&outgoing, &[("redir.test".into(), addr)]).unwrap();
+        let start = reqwest::Url::parse(&format!("http://redir.test:{}/start", addr.port())).unwrap();
+        let final_url =
+            reqwest::Url::parse(&format!("http://redir.test:{}/final", addr.port())).unwrap();
+        let key = PageCache::key(&start, None);
+        let page = PageContent {
+            source_truncated: false,
+            text: Arc::from("cached redirected page"),
+            status: None,
+            error: None,
+            fetched_at: None,
+        };
+        let expires_at = Instant::now() + Duration::from_secs(60);
+        let epoch = *reader.lock_extracted().epoch(&key);
+        reader.store_extracted(
+            key.clone(),
+            1000,
+            &page,
+            Validity::Redirected {
+                chain: vec![start.clone(), final_url],
+                expires_at,
+                epoch,
+            },
+        );
+        // Tightening policy must evict the redirected extracted cache entry before hitting robots.txt.
+        deny.store(true, Ordering::Release);
+        assert!(reader.permitted_redirected_page(&key, 1000).await.is_none());
+        assert_eq!(
+            robots_hits.load(Ordering::SeqCst),
+            0,
+            "tightened policy must block redirected cache revalidation before /robots.txt"
+        );
+        server.abort();
     }
 }

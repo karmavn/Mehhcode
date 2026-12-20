@@ -17,6 +17,9 @@ pub struct PublicFetch {
     pub mime: Option<String>,
     pub final_url: String,
     pub redirect_chain: Vec<String>,
+    /// True when an external renderer produced this page on this fetch;
+    /// such pages may have visited sub-resources outside `redirect_chain`.
+    pub rendered: bool,
 }
 
 fn is_html_media_type(mime: Option<&str>) -> bool {
@@ -52,25 +55,36 @@ pub async fn fetch_public(
     };
     match served {
         ServedBody::Markup {
-            body, media_type, ..
+            body,
+            media_type,
+            rendered,
+            ..
         } => {
             let is_html = is_html_media_type(media_type.as_deref());
             let base = reqwest::Url::parse(&final_url).ok();
             let (out_body, out_mime) = match (format, is_html) {
                 (FetchFormat::Markdown, true) => {
-                    let md = tokio::task::spawn_blocking(move || {
+                    let task = tokio::task::spawn_blocking(move || {
                         markdown_from_html(&body, base.as_ref(), MAX_FETCH_BYTES)
-                    })
-                    .await
-                    .map_err(|e| format!("Failed joining HTML markdown task: {e}"))?;
+                    });
+                    let md = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => return Err("Web fetch aborted".to_string()),
+                        _ = tokio::time::sleep_until(deadline_at) => return Err("Web fetch timed out".to_string()),
+                        res = task => res.map_err(|e| format!("Failed joining HTML markdown task: {e}"))?,
+                    };
                     (md, Some("text/markdown".to_string()))
                 }
                 (FetchFormat::Text, true) => {
-                    let text = tokio::task::spawn_blocking(move || {
+                    let task = tokio::task::spawn_blocking(move || {
                         text_from_html(&body, MAX_FETCH_BYTES)
-                    })
-                    .await
-                    .map_err(|e| format!("Failed joining HTML text task: {e}"))?;
+                    });
+                    let text = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => return Err("Web fetch aborted".to_string()),
+                        _ = tokio::time::sleep_until(deadline_at) => return Err("Web fetch timed out".to_string()),
+                        res = task => res.map_err(|e| format!("Failed joining HTML text task: {e}"))?,
+                    };
                     (text, Some("text/plain".to_string()))
                 }
                 (FetchFormat::Html, _) | (_, false) => (body, media_type),
@@ -80,6 +94,7 @@ pub async fn fetch_public(
                 mime: out_mime,
                 final_url,
                 redirect_chain,
+                rendered,
             })
         }
         ServedBody::Pdf { bytes, .. } => {
@@ -94,6 +109,7 @@ pub async fn fetch_public(
                 mime: Some("text/plain".to_string()),
                 final_url,
                 redirect_chain,
+                rendered: false,
             })
         }
         ServedBody::NotModified { .. } => {

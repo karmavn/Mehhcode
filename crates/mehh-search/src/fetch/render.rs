@@ -82,6 +82,44 @@ struct RenderJob {
     policy: Option<crate::network::DestinationPolicySlot>,
 }
 
+const RENDERER_ALLOWED_ENV: &[&str] = &[
+    "PATH",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "HOME",
+    "XDG_CONFIG_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_RUNTIME_DIR",
+    "USERPROFILE",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "SYSTEMROOT",
+    "WINDIR",
+    "COMSPEC",
+    "PATHEXT",
+    "PROGRAMDATA",
+    "PROGRAMFILES",
+    "PROGRAMFILES(X86)",
+    "SYSTEMDRIVE",
+];
+
+fn configure_renderer_command(cmd: &mut tokio::process::Command, temp_dir: &std::path::Path) {
+    // Scrub parent environment so operator-configured renderers processing
+    // untrusted HTML/JS do not inherit host LLM credentials or unrelated secrets.
+    cmd.env_clear();
+    for key in RENDERER_ALLOWED_ENV {
+        if let Some(value) = std::env::var_os(key) {
+            cmd.env(key, value);
+        }
+    }
+    cmd.env("TMPDIR", temp_dir)
+        .env("TEMP", temp_dir)
+        .env("TMP", temp_dir);
+}
+
 async fn run(
     job: RenderJob,
     cancelled: &mut tokio::sync::oneshot::Receiver<()>,
@@ -97,11 +135,10 @@ async fn run(
         policy,
     } = job;
     let directory = tempfile::tempdir().map_err(|error| error.to_string())?;
-    let mut child = tokio::process::Command::new(&command[0])
-        .args(&command[1..])
-        .env("TMPDIR", directory.path())
-        .env("TEMP", directory.path())
-        .env("TMP", directory.path())
+    let mut command_builder = tokio::process::Command::new(&command[0]);
+    command_builder.args(&command[1..]);
+    configure_renderer_command(&mut command_builder, directory.path());
+    let mut child = command_builder
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -404,5 +441,36 @@ mod tests {
             "redirect target must never be contacted"
         );
         server.abort();
+    }
+
+    #[test]
+    fn renderer_command_scrubs_inherited_secrets_and_sets_temp_dirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cmd = tokio::process::Command::new("renderer-bin");
+        cmd.env("ANTHROPIC_API_KEY", "sk-secret-test")
+            .env("OPENAI_API_KEY", "sk-openai-test");
+        configure_renderer_command(&mut cmd, dir.path());
+
+        let envs: BTreeMap<String, Option<std::ffi::OsString>> = cmd
+            .as_std()
+            .get_envs()
+            .map(|(k, v)| (k.to_string_lossy().into_owned(), v.map(|s| s.to_os_string())))
+            .collect();
+        assert!(!envs.contains_key("ANTHROPIC_API_KEY"));
+        assert!(!envs.contains_key("OPENAI_API_KEY"));
+        for var in ["TMPDIR", "TEMP", "TMP"] {
+            assert_eq!(
+                envs.get(var).and_then(|v| v.as_deref()),
+                Some(dir.path().as_os_str()),
+                "{var} must point to renderer temp dir"
+            );
+        }
+        for key in envs.keys() {
+            assert!(
+                RENDERER_ALLOWED_ENV.contains(&key.as_str())
+                    || matches!(key.as_str(), "TMPDIR" | "TEMP" | "TMP"),
+                "unexpected env var leaked to renderer: {key}"
+            );
+        }
     }
 }

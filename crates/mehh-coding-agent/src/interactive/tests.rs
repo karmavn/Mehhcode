@@ -11564,6 +11564,7 @@ async fn interactive_compaction_tasks_fall_back_to_lead_when_worker_key_refresh_
         dir.path().to_path_buf(),
         None,
         Some(&auth_path),
+        Vec::new(),
         &tx,
     );
     match rx.recv().await.expect("ready signal") {
@@ -11752,6 +11753,7 @@ async fn interactive_compaction_tasks_route_to_worker_when_keyed_and_fits() {
         dir.path().to_path_buf(),
         None,
         Some(&auth_path),
+        Vec::new(),
         &tx,
     );
     match rx.recv().await.expect("ready signal") {
@@ -13081,6 +13083,7 @@ async fn cross_provider_auxiliary_revocation_clears_key_via_turn_prep_and_manual
         dir.path().to_path_buf(),
         None,
         Some(&auth_path),
+        Vec::new(),
         &tx,
     );
     let ready = rx.recv().await.expect("ReadyForTurn signal");
@@ -13425,4 +13428,243 @@ async fn handoff_command_spawns_child_session_with_parent_link_and_clean_seed() 
     };
     assert!(!seed2.contains("Task A"), "untrusted session must not read MOIM.md");
     assert!(!seed2.contains("initialized"), "untrusted session must not read progress.log");
+}
+
+#[test]
+fn clipboard_paste_supports_text_png_images_files_and_modal_guards() {
+    use crate::clipboard::ClipboardContent;
+    use std::path::PathBuf;
+
+    let dir = crate::TempTestDir::new("clipboard_paste");
+    let session = make_test_session_in(dir.path().to_path_buf());
+    let mut state = make_test_state();
+    let mut editor = Editor::new();
+
+    // 1. Text paste inserts into editor.
+    assert!(super::events::apply_clipboard_content_with_tx(
+        ClipboardContent::Text("hello từ clipboard".to_string()),
+        &session,
+        &mut state,
+        &mut editor,
+        None,
+    ));
+    assert_eq!(editor.text(), "hello từ clipboard");
+
+    // 2. PNG image paste stages into pending_images and validates magic header.
+    let valid_png = b"\x89PNG\r\n\x1a\nimg1".to_vec();
+    assert!(super::events::apply_clipboard_content_with_tx(
+        ClipboardContent::ImagePng(valid_png.clone()),
+        &session,
+        &mut state,
+        &mut editor,
+        None,
+    ));
+    assert_eq!(state.pending_images.len(), 1);
+    assert_eq!(state.pending_images[0].mime_type, "image/png");
+    assert_eq!(
+        crate::clipboard::base64_decode(&state.pending_images[0].data).unwrap(),
+        valid_png
+    );
+    assert!(super::events::apply_clipboard_content_with_tx(
+        ClipboardContent::ImagePng(b"not-png".to_vec()),
+        &session,
+        &mut state,
+        &mut editor,
+        None,
+    ));
+    assert_eq!(state.pending_images.len(), 1, "invalid PNG must not be staged");
+
+    // 3. Copied files format as quoted @path tokens and respect spacing.
+    let tokens = super::events::format_clipboard_file_tokens(&[
+        PathBuf::from("C:\\my folder\\shot.png"),
+        PathBuf::from("/tmp/a\"b.txt"),
+    ]);
+    assert_eq!(tokens, "@\"C:\\my folder\\shot.png\" @'/tmp/a\"b.txt'");
+    editor.clear();
+    assert!(super::events::apply_clipboard_content_with_tx(
+        ClipboardContent::Files(vec![PathBuf::from("C:\\my folder\\shot.png")]),
+        &session,
+        &mut state,
+        &mut editor,
+        None,
+    ));
+    assert_eq!(editor.text(), "@\"C:\\my folder\\shot.png\"");
+
+    // 4. Empty clipboard pushes a notice instead of failing silently.
+    let items_before = state.items.len();
+    assert!(super::events::apply_clipboard_content_with_tx(
+        ClipboardContent::Empty,
+        &session,
+        &mut state,
+        &mut editor,
+        None,
+    ));
+    assert!(state.items.len() > items_before);
+
+    // 5. ConnectInput accepts Text only and drops images/files.
+    state.selector = Some(Selector {
+        kind: SelectorKind::ConnectInput,
+        list: SelectList::new(vec![], 5),
+        settings_list: None,
+    });
+    state.connect_input = Some(ConnectInputState {
+        kind: ConnectInputKind::ApiKey {
+            provider: "openai".to_string(),
+            display_name: "OpenAI".to_string(),
+        },
+        value: String::new(),
+        masked: true,
+        error: None,
+    });
+    assert!(super::events::apply_clipboard_content_with_tx(
+        ClipboardContent::Text("sk-test\n123".to_string()),
+        &session,
+        &mut state,
+        &mut editor,
+        None,
+    ));
+    assert_eq!(state.connect_input.as_ref().unwrap().value, "sk-test123");
+    assert!(!super::events::apply_clipboard_content_with_tx(
+        ClipboardContent::ImagePng(valid_png),
+        &session,
+        &mut state,
+        &mut editor,
+        None,
+    ));
+    assert_eq!(state.pending_images.len(), 1);
+
+    // 6. Session metadata reset clears staged images.
+    state.pending_restore_images = state.pending_images.clone();
+    state.reset_transcript_metadata();
+    assert!(state.pending_images.is_empty());
+    assert!(state.pending_restore_images.is_empty());
+}
+
+#[tokio::test]
+async fn launch_foreground_turn_forwards_pending_images_and_restores_on_prep_failure() {
+    let dir = crate::TempTestDir::new("pending_images_turn_prep");
+    let mut session = make_test_session_in(dir.path().to_path_buf());
+    let mut state = make_test_state();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut turn_running = false;
+
+    let png = b"\x89PNG\r\n\x1a\npayload".to_vec();
+    state.push_pasted_png(png.clone()).unwrap();
+    super::events::launch_foreground_turn_with_expand(
+        String::new(),
+        String::new(),
+        true,
+        &mut session,
+        &mut state,
+        None,
+        &tx,
+        &mut turn_running,
+    )
+    .await;
+    assert!(state.pending_images.is_empty());
+    assert_eq!(state.pending_restore_images.len(), 1);
+    assert!(
+        state.last_prompt_text.is_none(),
+        "placeholder label must not be stored in last_prompt_text"
+    );
+    assert!(
+        matches!(state.items.last(), Some(TranscriptItem::User(u)) if u == "[1 image attached]")
+    );
+    match rx.recv().await.expect("ready signal") {
+        AgentSignal::ReadyForTurn(p) => {
+            assert!(p.prompt_text.is_empty());
+            assert_eq!(p.blocks.len(), 1);
+            match &p.blocks[0] {
+                mehh_ai::UserContentBlock::Image(img) => {
+                    assert_eq!(img.mime_type, "image/png");
+                    assert_eq!(crate::clipboard::base64_decode(&img.data).unwrap(), png);
+                }
+                other => panic!("expected Image block, got {other:?}"),
+            }
+        }
+        other => panic!("expected ReadyForTurn, got {:?}", std::mem::discriminant(&other)),
+    }
+
+    // Verify /retry on an image-only turn replays empty text + image (never placeholder text).
+    state.last_prompt_content = Some((
+        std::sync::Arc::from(""),
+        std::sync::Arc::from(vec![mehh_ai::UserContentBlock::Image(mehh_ai::ImageContent {
+            data: crate::clipboard::base64_encode(&png),
+            mime_type: "image/png".to_string(),
+        })]),
+    ));
+    assert_eq!(
+        super::events::prepare_retry_submission(&state).unwrap(),
+        (String::new(), String::new(), false)
+    );
+    assert_eq!(super::events::retry_images(&state).len(), 1);
+
+    // Verify PrepFailed prepends restored images ahead of newly pasted images.
+    let newer_png = b"\x89PNG\r\n\x1a\nnewer".to_vec();
+    state.push_pasted_png(newer_png.clone()).unwrap();
+    state.pending_restore_images = vec![mehh_ai::ImageContent {
+        data: crate::clipboard::base64_encode(&png),
+        mime_type: "image/png".to_string(),
+    }];
+    state.active_fg_op_gen = 99;
+    let mut prep_failed = AgentSignal::PrepFailed {
+        op_generation: 99,
+        message: "bad @file".to_string(),
+        restore_editor_text: Some("@missing.txt".to_string()),
+        had_mcp_refresh: false,
+    };
+    super::events::preprocess_prep_signal(&mut prep_failed, None, &mut session, &mut state);
+    let _ = handle_agent_signal_async(prep_failed, &mut session, &mut state, &tx).await;
+    assert_eq!(state.pending_images.len(), 2, "newer pasted image must not be overwritten");
+    assert_eq!(crate::clipboard::base64_decode(&state.pending_images[0].data).unwrap(), png);
+    assert_eq!(crate::clipboard::base64_decode(&state.pending_images[1].data).unwrap(), newer_png);
+    assert!(state.pending_restore_images.is_empty());
+
+    // Verify PrepFailed with restore_editor_text: None still restores/clears pending_restore_images.
+    state.pending_images.clear();
+    state.pending_restore_images = vec![mehh_ai::ImageContent {
+        data: crate::clipboard::base64_encode(&png),
+        mime_type: "image/png".to_string(),
+    }];
+    state.active_fg_op_gen = 100;
+    let mut prep_failed_none = AgentSignal::PrepFailed {
+        op_generation: 100,
+        message: "auth failed".to_string(),
+        restore_editor_text: None,
+        had_mcp_refresh: false,
+    };
+    super::events::preprocess_prep_signal(&mut prep_failed_none, None, &mut session, &mut state);
+    let _ = handle_agent_signal_async(prep_failed_none, &mut session, &mut state, &tx).await;
+    assert_eq!(state.pending_images.len(), 1);
+    assert!(state.pending_restore_images.is_empty());
+
+    // Verify cancelled ReadyForTurn clears pending_restore_images.
+    state.pending_restore_images = vec![mehh_ai::ImageContent {
+        data: crate::clipboard::base64_encode(&png),
+        mime_type: "image/png".to_string(),
+    }];
+    let cancelled = CancellationToken::new();
+    cancelled.cancel();
+    state.active_fg_op_gen = 101;
+    let _ = handle_agent_signal_async(
+        AgentSignal::ReadyForTurn(Box::new(super::events::ReadyForTurnPayload {
+            op_generation: 101,
+            prompt_text: String::new(),
+            blocks: Vec::new(),
+            provider_name: "faux".to_string(),
+            new_api_key: crate::agent_session::ApiKeyRefreshOutcome::Skip,
+            new_worker_api_key: None,
+            new_auxiliary_api_key: None,
+            compaction: None,
+            worker_warning: None,
+            warning: None,
+            mcp_refresh_results: None,
+            cancel: cancelled,
+        })),
+        &mut session,
+        &mut state,
+        &tx,
+    )
+    .await;
+    assert!(state.pending_restore_images.is_empty());
 }

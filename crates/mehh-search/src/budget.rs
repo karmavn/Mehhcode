@@ -164,7 +164,7 @@ mod tests {
     fn known_counts_and_special_looking_text_are_ordinary() {
         assert_eq!(Tokenizer::Cl100kBase.count("hello world"), 2);
         assert_eq!(Tokenizer::O200kBase.count("hello world"), 2);
-        let text = "日本語<|endoftext|>😀";
+        let text = "日本語<|endoftext|>\u{1F600}";
         for name in ["cl100k_base", "o200k_base"] {
             let encoding = tiktoken::get_encoding(name).unwrap();
             assert_eq!(encoding.count(text), encoding.encode(text).len());
@@ -196,7 +196,7 @@ mod tests {
             a: &'a str,
         }
         let value = Reordered {
-            z: "日本語\n\"😀",
+            z: "日本語\n\"\u{1F600}",
             a: "source",
         };
         let json = serde_json::to_value(&value).unwrap().to_string();

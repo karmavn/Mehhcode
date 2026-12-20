@@ -5,7 +5,9 @@ mod signals;
 mod tasks;
 
 #[cfg(test)]
-pub(super) use input::build_scoped_approval_rule;
+pub(super) use input::{
+    apply_clipboard_content_with_tx, build_scoped_approval_rule, format_clipboard_file_tokens,
+};
 
 pub use signals::apply_agent_event;
 pub(crate) use signals::AgentSignal;
@@ -410,9 +412,33 @@ pub(in crate::interactive) fn classify_non_builtin_slash_submission(
     }
 }
 
+pub(in crate::interactive) fn retry_images(state: &InteractiveState) -> Vec<mehh_ai::ImageContent> {
+    state
+        .last_prompt_content
+        .as_ref()
+        .map(|(_, blocks)| {
+            blocks
+                .iter()
+                .filter_map(|b| match b {
+                    UserContentBlock::Image(img) => Some(img.clone()),
+                    _ => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 pub(in crate::interactive) fn prepare_retry_submission(
     state: &InteractiveState,
 ) -> Result<(String, String, bool), &'static str> {
+    if let Some((ref content_text, ref blocks)) = state.last_prompt_content {
+        if blocks.iter().any(|b| matches!(b, UserContentBlock::Image(_))) {
+            // Replay already-expanded image/text turns directly so `@file` images
+            // are never duplicated and pasted clipboard images are preserved.
+            let text = content_text.trim();
+            return Ok((text.to_string(), text.to_string(), false));
+        }
+    }
     if let Some(ref text) = state.last_prompt_text {
         let trimmed = text.trim();
         if !trimmed.is_empty() {
@@ -503,8 +529,19 @@ pub(in crate::interactive) async fn launch_foreground_turn_with_expand(
     turn_running: &mut bool,
 ) {
     reset_scroll_to_bottom(state);
-    state.push_item(TranscriptItem::User(trimmed.clone()));
-    state.last_prompt_text = Some(trimmed.clone());
+    let extra_images = std::mem::take(&mut state.pending_images);
+    state.pending_restore_images = extra_images.clone();
+    let display_user = if trimmed.is_empty() && !extra_images.is_empty() {
+        format!(
+            "[{} image{} attached]",
+            extra_images.len(),
+            if extra_images.len() == 1 { "" } else { "s" }
+        )
+    } else {
+        trimmed.clone()
+    };
+    state.push_item(TranscriptItem::User(display_user));
+    state.last_prompt_text = (!trimmed.is_empty()).then(|| trimmed.clone());
     state.last_prompt_expand_input = expand_input;
     state.last_prompt_content = None;
     state.overflow_retry_streak = 0;
@@ -532,6 +569,7 @@ pub(in crate::interactive) async fn launch_foreground_turn_with_expand(
         session.cwd.clone(),
         mcp_refresh_targets,
         state.auth_file.as_deref(),
+        extra_images,
         agent_tx,
     ));
     *turn_running = true;
@@ -1439,6 +1477,49 @@ async fn run_interactive_mode_inner(
                                     continue 'outer;
                                 }
 
+                                if state.selector.as_ref().map(|s| s.kind)
+                                    == Some(SelectorKind::ConnectInput)
+                                    && matches!(key_str.as_str(), "ctrl+v" | "alt+v")
+                                {
+                                    match crate::clipboard::read_from_clipboard_async().await {
+                                        Ok(content) => {
+                                            let is_text = matches!(
+                                                content,
+                                                crate::clipboard::ClipboardContent::Text(_)
+                                            );
+                                            let _ = input::apply_clipboard_content_with_tx(
+                                                content,
+                                                session,
+                                                &mut state,
+                                                &mut editor,
+                                                Some(&agent_tx),
+                                            );
+                                            if !is_text {
+                                                if let Some(ref mut inp) = state.connect_input {
+                                                    inp.error = Some(
+                                                        "Only text can be pasted here.".to_string(),
+                                                    );
+                                                }
+                                            }
+                                        }
+                                        Err(e) => {
+                                            if let Some(ref mut inp) = state.connect_input {
+                                                inp.error =
+                                                    Some(format!("Clipboard read failed: {e}"));
+                                            }
+                                        }
+                                    }
+                                    render_and_mark_approval(
+                                        &mut state,
+                                        &mut editor,
+                                        &mut last_editor_theme_gen,
+                                        session,
+                                        &mut terminal,
+                                        &mut renderer,
+                                    );
+                                    continue 'outer;
+                                }
+
                                 if let Some(handle) = handle_non_approval_selector_key_with_mcp(
                                     &key_str,
                                     &keybindings,
@@ -1469,6 +1550,61 @@ async fn run_interactive_mode_inner(
                                     &mut renderer,
                                 );
                                 continue 'outer;
+                            }
+
+                            if matches!(key_str.as_str(), "ctrl+v" | "alt+v") {
+                                match crate::clipboard::read_from_clipboard_async().await {
+                                    Ok(content) => {
+                                        let _ = input::apply_clipboard_content_with_tx(
+                                            content,
+                                            session,
+                                            &mut state,
+                                            &mut editor,
+                                            Some(&agent_tx),
+                                        );
+                                    }
+                                    Err(e) => {
+                                        state.push_item(TranscriptItem::System(format!(
+                                            "Clipboard read failed: {e}"
+                                        )));
+                                    }
+                                }
+                                render_and_mark_approval(
+                                    &mut state,
+                                    &mut editor,
+                                    &mut last_editor_theme_gen,
+                                    session,
+                                    &mut terminal,
+                                    &mut renderer,
+                                );
+                                continue 'outer;
+                            }
+
+                            if editor.is_empty() && !state.pending_images.is_empty() {
+                                if key_str == "backspace" {
+                                    let _ = state.pending_images.pop();
+                                    render_and_mark_approval(
+                                        &mut state,
+                                        &mut editor,
+                                        &mut last_editor_theme_gen,
+                                        session,
+                                        &mut terminal,
+                                        &mut renderer,
+                                    );
+                                    continue 'outer;
+                                }
+                                if key_str == "ctrl+u" {
+                                    state.pending_images.clear();
+                                    render_and_mark_approval(
+                                        &mut state,
+                                        &mut editor,
+                                        &mut last_editor_theme_gen,
+                                        session,
+                                        &mut terminal,
+                                        &mut renderer,
+                                    );
+                                    continue 'outer;
+                                }
                             }
 
                             if keybindings.matches(&key_str, TuiAction::ToggleThinking) {
@@ -1563,7 +1699,7 @@ async fn run_interactive_mode_inner(
                                     }
                                     let text = editor.text();
                                     let trimmed = text.trim().to_string();
-                                    if !trimmed.is_empty() {
+                                    if !trimmed.is_empty() || !state.pending_images.is_empty() {
                                         if turn_running {
                                             if queue_busy_submission(
                                                 &trimmed,
@@ -1728,7 +1864,7 @@ async fn run_interactive_mode_inner(
                                 EditorKeyAction::Submit(submitted) => {
                                     scrub_sensitive_submission(&mut editor);
                                     let trimmed = submitted.trim();
-                                    if trimmed.is_empty() {
+                                    if trimmed.is_empty() && state.pending_images.is_empty() {
                                         render_and_mark_approval(
                                             &mut state,
                                             &mut editor,
@@ -1776,14 +1912,18 @@ async fn run_interactive_mode_inner(
                                         BusySubmitOutcome::NotBusy => {}
                                     }
 
-                                    match handle_slash_command(
-                                        trimmed,
-                                        session,
-                                        &mut state,
-                                        mcp_manager.as_deref_mut(),
-                                    )
-                                    .await
-                                    {
+                                    let slash_outcome = if trimmed.is_empty() {
+                                        SlashCommandOutcome::NotACommand
+                                    } else {
+                                        handle_slash_command(
+                                            trimmed,
+                                            session,
+                                            &mut state,
+                                            mcp_manager.as_deref_mut(),
+                                        )
+                                        .await
+                                    };
+                                    match slash_outcome {
                                         SlashCommandOutcome::Quit => {
                                             break 'outer;
                                         }
@@ -1985,7 +2125,14 @@ async fn run_interactive_mode_inner(
                                         SlashCommandOutcome::RetryLastPrompt => {
                                             match prepare_retry_submission(&state) {
                                                 Ok((retry_trimmed, retry_submitted, retry_expand)) => {
-                                                    if !dispatch_foreground_prompt(
+                                                    let replay_images = retry_images(&state);
+                                                    let prev_draft = (!replay_images.is_empty()).then(|| {
+                                                        std::mem::replace(
+                                                            &mut state.pending_images,
+                                                            replay_images,
+                                                        )
+                                                    });
+                                                    let launched = dispatch_foreground_prompt(
                                                         retry_trimmed,
                                                         retry_submitted,
                                                         retry_expand,
@@ -1999,8 +2146,11 @@ async fn run_interactive_mode_inner(
                                                         &mut terminal,
                                                         &mut renderer,
                                                     )
-                                                    .await
-                                                    {
+                                                    .await;
+                                                    if let Some(draft) = prev_draft {
+                                                        state.pending_images = draft;
+                                                    }
+                                                    if !launched {
                                                         continue 'outer;
                                                     }
                                                 }

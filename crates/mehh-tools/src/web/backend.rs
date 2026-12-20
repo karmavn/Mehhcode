@@ -23,8 +23,21 @@ use super::UrlPolicyChecker;
 
 const SEARCH_MEMO_TTL: Duration = Duration::from_secs(15 * 60);
 const SEARCH_MEMO_MAX_ENTRIES: usize = 128;
+// Single-flight worker timeout floor/ceiling: a short-timeout leader still
+// gets a usable window and extreme workers stay bounded; a follower whose
+// own deadline outlives the worker result re-joins on a fresh worker (see
+// `search`) instead of inheriting the leader's cap.
+const SINGLE_FLIGHT_WORKER_FLOOR: Duration = Duration::from_secs(60);
+const SINGLE_FLIGHT_WORKER_CEILING: Duration = Duration::from_secs(300);
 const RESEARCH_TOKEN_CAP: usize = 16_000;
 const RESEARCH_DEPTH: u8 = 2;
+
+// NOTE: Tokio task-locals do not cross `JoinSet::spawn` (`official_sites`).
+// `hardened_settings` forces `official_sites = false`, and `lookup_memo_allowed`
+// fails closed whenever `destination_policy` is set with zero recorded URLs.
+tokio::task_local! {
+    static RECORDED_DESTINATIONS: Arc<Mutex<Vec<(reqwest::Url, bool)>>>;
+}
 
 /// Outcome of one backend search: normalized hits plus the engine
 /// problems worth surfacing. Answers and corrections (answerers, the
@@ -75,6 +88,9 @@ pub trait ResearchBackend: Send + Sync {
 
 /// Deduplicate hits by URL (first occurrence wins) and cap the count.
 pub fn dedupe_truncate(hits: Vec<SearchHit>, max: usize) -> Vec<SearchHit> {
+    if max == 0 {
+        return Vec::new();
+    }
     let mut seen = std::collections::HashSet::new();
     let mut out = Vec::new();
     for hit in hits {
@@ -158,13 +174,15 @@ impl DestinationPolicy for AdapterDestinationPolicy {
             check_url_host_policy(self.dns_policy, url)?;
             if let Some(checker) = &self.checker {
                 if is_redirect {
-                    checker.check_redirect_url(url.as_str()).await
+                    checker.check_redirect_url(url.as_str()).await?;
                 } else {
-                    checker.check_url(url.as_str()).await
+                    checker.check_url(url.as_str()).await?;
                 }
-            } else {
-                Ok(())
             }
+            let _ = RECORDED_DESTINATIONS.try_with(|recorded| {
+                mehh_ai::lock_recover(recorded).push((url.clone(), is_redirect));
+            });
+            Ok(())
         })
     }
 }
@@ -238,6 +256,7 @@ impl Hash for MemoKey {
 
 struct MemoEntry {
     outcome: BackendOutcome,
+    checked_destinations: Vec<(reqwest::Url, bool)>,
     inserted_at: Instant,
 }
 
@@ -257,19 +276,35 @@ impl MehhsearchBackend {
         }
     }
 
-    fn lookup_memo(&self, key: &MemoKey) -> Option<BackendOutcome> {
-        let now = Instant::now();
-        let mut memo = mehh_ai::lock_recover(&self.memo);
-        match memo.get(key) {
-            Some(entry) if now.duration_since(entry.inserted_at) < SEARCH_MEMO_TTL => {
-                Some(entry.outcome.clone())
+    async fn lookup_memo_allowed(&self, key: &MemoKey) -> Option<BackendOutcome> {
+        let (outcome, destinations) = {
+            let now = Instant::now();
+            let mut memo = mehh_ai::lock_recover(&self.memo);
+            match memo.get(key) {
+                Some(entry) if now.duration_since(entry.inserted_at) < SEARCH_MEMO_TTL => {
+                    (entry.outcome.clone(), entry.checked_destinations.clone())
+                }
+                Some(_) => {
+                    memo.remove(key);
+                    return None;
+                }
+                None => return None,
             }
-            Some(_) => {
-                memo.remove(key);
-                None
+        };
+        if let Some(slot) = &self.searcher.settings.outgoing.destination_policy {
+            if destinations.is_empty() {
+                // Fail closed: never serve a memoized hit whose checked URLs were not captured.
+                mehh_ai::lock_recover(&self.memo).remove(key);
+                return None;
             }
-            None => None,
+            for (url, is_redirect) in &destinations {
+                if slot.check(url, *is_redirect).await.is_err() {
+                    mehh_ai::lock_recover(&self.memo).remove(key);
+                    return None;
+                }
+            }
         }
+        Some(outcome)
     }
 
     fn acquire_or_join(
@@ -310,23 +345,26 @@ impl MehhsearchBackend {
                     in_flight,
                 };
                 let _ = progress_tx.send("Searching via Mehhsearch…".to_string());
+                let worker_timeout = timeout
+                    .max(SINGLE_FLIGHT_WORKER_FLOOR)
+                    .min(SINGLE_FLIGHT_WORKER_CEILING);
                 let result = run_search(
                     &searcher,
                     &query,
                     max_results,
-                    timeout,
+                    worker_timeout,
                     &worker_cancel,
                 )
                 .await;
                 let tx_result = match result {
-                    Ok(mut outcome) => {
+                    Ok((mut outcome, checked_destinations)) => {
                         let _ = progress_tx.send(format!(
                             "Found {} result(s) via Mehhsearch",
                             outcome.hits.len()
                         ));
                         if !outcome.hits.is_empty() {
                             let mut fresh = outcome.clone();
-                            store_memo_entry(&memo, key, &mut fresh);
+                            store_memo_entry(&memo, key, &mut fresh, checked_destinations);
                         }
                         outcome.cached = false;
                         Ok(outcome)
@@ -345,6 +383,7 @@ fn store_memo_entry(
     memo: &Arc<Mutex<HashMap<MemoKey, MemoEntry>>>,
     key: MemoKey,
     outcome: &mut BackendOutcome,
+    checked_destinations: Vec<(reqwest::Url, bool)>,
 ) {
     outcome.cached = false;
     let now = Instant::now();
@@ -363,6 +402,7 @@ fn store_memo_entry(
         key,
         MemoEntry {
             outcome: outcome.clone(),
+            checked_destinations,
             inserted_at: now,
         },
     );
@@ -428,21 +468,29 @@ async fn run_search(
     max_results: usize,
     timeout: Duration,
     cancel: &CancellationToken,
-) -> Result<BackendOutcome, String> {
+) -> Result<(BackendOutcome, Vec<(reqwest::Url, bool)>), String> {
     let parsed = mehhsearch::Query::parse(query, &searcher.registry, &[]);
     let mut request = SearchRequest::new(parsed);
     request.max_results = Some(max_results);
     request.timeout_limit = Some(timeout.as_secs_f64());
+    let recorded = Arc::new(Mutex::new(Vec::new()));
     // `Searcher::search` takes no cancel token; bound it ourselves.
     let response = tokio::select! {
         biased;
         _ = cancel.cancelled() => return Err("cancelled".to_string()),
         _ = tokio::time::sleep(timeout) => return Err("timed out".to_string()),
-        response = searcher.search(request) => response,
+        response = RECORDED_DESTINATIONS.scope(recorded.clone(), searcher.search(request)) => response,
     };
     let mut outcome = classify_response(&response)?;
     outcome.hits = dedupe_truncate(outcome.hits, max_results);
-    Ok(outcome)
+    let mut checked_destinations = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for entry in mehh_ai::lock_recover(&recorded).drain(..) {
+        if seen.insert((entry.0.as_str().to_string(), entry.1)) {
+            checked_destinations.push(entry);
+        }
+    }
+    Ok((outcome, checked_destinations))
 }
 
 fn normalize_query(raw: &str) -> String {
@@ -481,51 +529,82 @@ impl SearchBackend for MehhsearchBackend {
             normalized_query: normalize_query(query),
             max_results,
         };
-        if let Some(mut hit) = self.lookup_memo(&key) {
+        let deadline = tokio::time::Instant::now() + timeout;
+        let memo_hit = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err("cancelled".to_string()),
+            _ = tokio::time::sleep_until(deadline) => return Err("timed out".to_string()),
+            hit = self.lookup_memo_allowed(&key) => hit,
+        };
+        if let Some(mut hit) = memo_hit {
             // Memo hits are progress-silent, matching the legacy router.
             hit.cached = true;
             return Ok(hit);
         }
 
-        let slot = self.acquire_or_join(key.clone(), query.to_string(), max_results, timeout);
-        let _guard = WaiterGuard {
-            key,
+        let mut slot =
+            self.acquire_or_join(key.clone(), query.to_string(), max_results, timeout);
+        let mut _guard = WaiterGuard {
+            key: key.clone(),
             slot: slot.clone(),
             in_flight: self.in_flight.clone(),
         };
 
-        let mut rx = slot.rx.clone();
-        let mut progress_rx = slot.progress_rx.clone();
-        let mut progress_open = true;
-        let mut last_progress = String::new();
-        let deadline = tokio::time::Instant::now() + timeout;
-        let sleep = tokio::time::sleep_until(deadline);
-        tokio::pin!(sleep);
         loop {
-            emit_progress_if_new(&mut progress_rx, &mut last_progress, progress);
-            if let Some(result) = rx.borrow_and_update().clone() {
-                return result;
-            }
-            tokio::select! {
-                biased;
-                _ = cancel.cancelled() => return Err("cancelled".to_string()),
-                _ = &mut sleep => return Err("timed out".to_string()),
-                changed = progress_rx.changed(), if progress_open => {
-                    emit_progress_if_new(&mut progress_rx, &mut last_progress, progress);
-                    if changed.is_err() {
-                        progress_open = false;
-                    }
+            let mut rx = slot.rx.clone();
+            let mut progress_rx = slot.progress_rx.clone();
+            let mut progress_open = true;
+            let mut last_progress = String::new();
+            let sleep = tokio::time::sleep_until(deadline);
+            tokio::pin!(sleep);
+            let result = loop {
+                emit_progress_if_new(&mut progress_rx, &mut last_progress, progress);
+                if let Some(result) = rx.borrow_and_update().clone() {
+                    break result;
                 }
-                changed = rx.changed() => {
-                    if changed.is_err() {
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return Err("cancelled".to_string()),
+                    _ = &mut sleep => return Err("timed out".to_string()),
+                    changed = progress_rx.changed(), if progress_open => {
                         emit_progress_if_new(&mut progress_rx, &mut last_progress, progress);
-                        if let Some(result) = rx.borrow().clone() {
-                            return result;
+                        if changed.is_err() {
+                            progress_open = false;
                         }
-                        return Err("mehhsearch search task terminated unexpectedly".to_string());
+                    }
+                    changed = rx.changed() => {
+                        if changed.is_err() {
+                            emit_progress_if_new(&mut progress_rx, &mut last_progress, progress);
+                            if let Some(result) = rx.borrow().clone() {
+                                break result;
+                            }
+                            return Err("mehhsearch search task terminated unexpectedly".to_string());
+                        }
                     }
                 }
+            };
+            // The shared worker runs under its leader's floored/ceiled
+            // timeout; a follower whose own deadline is still ahead re-joins
+            // on a fresh worker instead of inheriting that cap.
+            if result == Err("timed out".to_string())
+                && !cancel.is_cancelled()
+                && tokio::time::Instant::now() < deadline
+            {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                slot = self.acquire_or_join(
+                    key.clone(),
+                    query.to_string(),
+                    max_results,
+                    remaining,
+                );
+                _guard = WaiterGuard {
+                    key: key.clone(),
+                    slot: slot.clone(),
+                    in_flight: self.in_flight.clone(),
+                };
+                continue;
             }
+            return result;
         }
     }
 }
@@ -700,6 +779,30 @@ impl ResearchBackend for MehhsearchResearchBackend {
 fn render_report_markdown(report: &mehhsearch::research::ResearchReport) -> String {
     let mut out = String::new();
     out.push_str(&format!("# Research: {}\n\n", report.question));
+    if report.status != mehhsearch::research::ResearchStatus::Complete
+        || report.truncated
+        || report.budget_usage.budget_exhausted
+    {
+        let status_label = match report.status {
+            mehhsearch::research::ResearchStatus::Complete => "partial",
+            mehhsearch::research::ResearchStatus::Partial => "partial",
+            mehhsearch::research::ResearchStatus::Cancelled => "cancelled",
+        };
+        let reason = report
+            .stop_reason
+            .as_deref()
+            .filter(|r| !r.trim().is_empty())
+            .or_else(|| report.budget_usage.budget_exhausted.then_some("budget_exhausted"))
+            .or_else(|| report.truncated.then_some("truncated"));
+        match reason {
+            Some(reason) => out.push_str(&format!(
+                "> Status: {status_label} (stopped due to: {reason}) — results may be incomplete.\n\n"
+            )),
+            None => out.push_str(&format!(
+                "> Status: {status_label} — results may be incomplete.\n\n"
+            )),
+        }
+    }
     out.push_str("## Findings\n\n");
     match report.report.as_deref().filter(|text| !text.trim().is_empty()) {
         Some(text) => {
@@ -1051,5 +1154,184 @@ mod tests {
         let first = first.await.unwrap().unwrap();
         assert_eq!(first.hits, second.hits);
         assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+
+    struct TogglePolicyChecker {
+        deny: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait]
+    impl UrlPolicyChecker for TogglePolicyChecker {
+        async fn check_url(&self, _url: &str) -> Result<(), String> {
+            if self.deny.load(Ordering::Acquire) {
+                Err("blocked by tightened policy".to_string())
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn memo_entry_is_evicted_when_policy_tightens_mid_session() {
+        let (base_url, calls) = spawn_engine_server(Duration::ZERO).await;
+        let checker = Arc::new(TogglePolicyChecker {
+            deny: std::sync::atomic::AtomicBool::new(false),
+        });
+        let mut settings = loopback_settings(&base_url, DnsPolicy::AllowPrivate);
+        settings.outgoing.destination_policy = Some(DestinationPolicySlot::new(Arc::new(
+            AdapterDestinationPolicy::new(DnsPolicy::AllowPrivate, Some(checker.clone())),
+        )));
+        let backend = MehhsearchBackend::new(Arc::new(Searcher::new(settings).unwrap()));
+        let (_m1, p1) = collector();
+        let first = backend
+            .search(
+                "rust ownership",
+                10,
+                Duration::from_secs(5),
+                &CancellationToken::new(),
+                &*p1,
+            )
+            .await
+            .unwrap();
+        assert!(!first.cached);
+        assert_eq!(first.hits.len(), 2);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+        checker.deny.store(true, Ordering::Release);
+        let (_m2, p2) = collector();
+        let second = backend
+            .search(
+                "rust ownership",
+                10,
+                Duration::from_secs(5),
+                &CancellationToken::new(),
+                &*p2,
+            )
+            .await;
+        assert!(
+            second.is_err(),
+            "tightened policy must not serve stale memo hit: {second:?}"
+        );
+        assert_eq!(
+            calls.load(Ordering::Relaxed),
+            1,
+            "tightened policy must block re-search without contacting denied engine"
+        );
+    }
+
+    #[tokio::test]
+    async fn single_flight_follower_is_not_truncated_by_shorter_leader_timeout() {
+        let (base_url, calls) = spawn_engine_server(Duration::from_millis(300)).await;
+        let settings = loopback_settings(&base_url, DnsPolicy::AllowPrivate);
+        let backend = Arc::new(MehhsearchBackend::new(Arc::new(
+            Searcher::new(settings).unwrap(),
+        )));
+        let (_m1, p1) = collector();
+        let (_m2, p2) = collector();
+        let b1 = backend.clone();
+        let leader = tokio::spawn(async move {
+            b1.search(
+                "ownership timeout",
+                10,
+                Duration::from_millis(80),
+                &CancellationToken::new(),
+                &*p1,
+            )
+            .await
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let follower = backend
+            .search(
+                "ownership timeout",
+                10,
+                Duration::from_secs(5),
+                &CancellationToken::new(),
+                &*p2,
+            )
+            .await;
+        let leader_res = leader.await.unwrap();
+        assert!(
+            leader_res.is_err(),
+            "leader with 80ms timeout must time out: {leader_res:?}"
+        );
+        let follower_outcome = follower.expect("follower with 5s timeout must succeed");
+        assert_eq!(follower_outcome.hits.len(), 2);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn memo_policy_check_respects_timeout_and_cancellation() {
+        struct SlowPolicyChecker;
+        #[async_trait]
+        impl UrlPolicyChecker for SlowPolicyChecker {
+            async fn check_url(&self, _url: &str) -> Result<(), String> {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                Ok(())
+            }
+        }
+
+        let (base_url, _calls) = spawn_engine_server(Duration::ZERO).await;
+        let mut settings = loopback_settings(&base_url, DnsPolicy::AllowPrivate);
+        settings.outgoing.destination_policy = Some(DestinationPolicySlot::new(Arc::new(
+            AdapterDestinationPolicy::new(DnsPolicy::AllowPrivate, Some(Arc::new(SlowPolicyChecker))),
+        )));
+        let backend = MehhsearchBackend::new(Arc::new(Searcher::new(settings).unwrap()));
+        let key = MemoKey {
+            normalized_query: normalize_query("slow memo"),
+            max_results: 10,
+        };
+        let mut outcome = BackendOutcome::default();
+        store_memo_entry(
+            &backend.memo,
+            key,
+            &mut outcome,
+            vec![(reqwest::Url::parse(&base_url).unwrap(), false)],
+        );
+
+        let (_m1, p1) = collector();
+        let err = backend
+            .search(
+                "slow memo",
+                10,
+                Duration::from_millis(60),
+                &CancellationToken::new(),
+                &*p1,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err, "timed out");
+
+        let cancel = CancellationToken::new();
+        let cancel_clone = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            cancel_clone.cancel();
+        });
+        let (_m2, p2) = collector();
+        let err = backend
+            .search("slow memo", 10, Duration::from_secs(5), &cancel, &*p2)
+            .await
+            .unwrap_err();
+        assert_eq!(err, "cancelled");
+    }
+
+    #[test]
+    fn render_report_markdown_surfaces_partial_status_and_stop_reason() {
+        let mut report = mehhsearch::research::ResearchReport {
+            question: "rust async".to_string(),
+            status: mehhsearch::research::ResearchStatus::Partial,
+            stop_reason: Some("request_budget".to_string()),
+            ..Default::default()
+        };
+        report.budget_usage.budget_exhausted = true;
+        let md = render_report_markdown(&report);
+        assert!(md.contains("Status: partial"), "{md}");
+        assert!(md.contains("request_budget"), "{md}");
+
+        let complete = mehhsearch::research::ResearchReport {
+            question: "rust async".to_string(),
+            ..Default::default()
+        };
+        assert!(!render_report_markdown(&complete).contains("Status:"));
     }
 }

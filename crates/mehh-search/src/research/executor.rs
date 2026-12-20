@@ -128,6 +128,8 @@ struct Candidate {
     merged_sources: Vec<String>,
     records: Vec<serde_json::Value>,
     links: Vec<String>,
+    /// Whether `destination_policy` approved this candidate's URL.
+    policy_checked: bool,
     /// Origin a crawled page must stay on, redirects included.
     boundary: Option<Url>,
 }
@@ -419,6 +421,7 @@ impl<'a> Run<'a> {
                             .await;
                         continue;
                     }
+                    self.candidates[index].policy_checked = true;
                 }
                 if !self.budget.try_consume_request() {
                     queue.clear();
@@ -480,6 +483,8 @@ impl<'a> Run<'a> {
         if let Some(url) = page.url {
             candidate.url = url;
         }
+        // `PageReader` already checked redirected hops against `destination_policy`.
+        candidate.policy_checked |= self.searcher.settings.outgoing.destination_policy.is_some();
         if let Some(title) = page.title.filter(|_| candidate.title.trim().is_empty()) {
             candidate.title = title;
         }
@@ -620,13 +625,66 @@ impl<'a> Run<'a> {
     ) -> (ResearchReport, bool) {
         // A crawled page without its text was never evidence of anything,
         // and neither is a policy-denied candidate, however it was admitted.
-        let candidates = &self.candidates;
+        let policy = self.searcher.settings.outgoing.destination_policy.clone();
         self.selected.retain(|&index| {
-            let candidate = &candidates[index];
+            let candidate = &self.candidates[index];
             (candidate.boundary.is_none() || candidate.fetched)
                 && !self.denied.contains(&source_key(&candidate.url))
         });
-        self.admit(self.options.max_sources);
+        if let Some(slot) = &policy {
+            if self.budget.interrupted() {
+                // Budget is spent: never admit or emit candidates that were not
+                // already approved by `destination_policy`.
+                self.selected
+                    .retain(|&index| self.candidates[index].policy_checked);
+            } else {
+                loop {
+                    self.admit(self.options.max_sources);
+                    let unchecked: Vec<usize> = self
+                        .selected
+                        .iter()
+                        .copied()
+                        .filter(|&index| !self.candidates[index].policy_checked)
+                        .collect();
+                    if unchecked.is_empty() {
+                        break;
+                    }
+                    let mut denied_any = false;
+                    for index in unchecked {
+                        let url = self.candidates[index].url.clone();
+                        let allowed = match Url::parse(&url) {
+                            Ok(parsed) => self
+                                .budget
+                                .run(slot.check(&parsed, false))
+                                .await
+                                .is_some_and(|result| result.is_ok()),
+                            Err(_) => false,
+                        };
+                        if allowed {
+                            self.candidates[index].policy_checked = true;
+                        } else {
+                            denied_any = true;
+                            self.denied.insert(source_key(&url));
+                            let host = Url::parse(&url)
+                                .ok()
+                                .and_then(|parsed| parsed.host_str().map(str::to_string))
+                                .unwrap_or_else(|| "unknown host".to_string());
+                            self.warn(format!("skipped {host}: destination denied by policy"))
+                                .await;
+                        }
+                    }
+                    let denied = &self.denied;
+                    let candidates = &self.candidates;
+                    self.selected
+                        .retain(|&index| !denied.contains(&source_key(&candidates[index].url)));
+                    if !denied_any {
+                        break;
+                    }
+                }
+            }
+        } else {
+            self.admit(self.options.max_sources);
+        }
 
         let mut records = Vec::new();
         let mut sources = Vec::new();
@@ -1039,5 +1097,125 @@ mod tests {
         let nofollow = page("<meta name='robots' content='nofollow'>");
         assert!(nofollow.links.is_empty());
         assert!(nofollow.records.is_empty(), "prose is not a record");
+    }
+
+    #[tokio::test]
+    async fn finish_excludes_unchecked_candidates_when_budget_exhausted_or_policy_denies() {
+        struct DenyBadHost;
+        impl crate::network::DestinationPolicy for DenyBadHost {
+            fn check<'a>(
+                &'a self,
+                url: &'a Url,
+                _is_redirect: bool,
+            ) -> futures::future::BoxFuture<'a, Result<(), String>> {
+                let denied = url.host_str() == Some("bad.test");
+                Box::pin(async move {
+                    if denied {
+                        Err("denied".to_string())
+                    } else {
+                        Ok(())
+                    }
+                })
+            }
+        }
+
+        let mut settings = crate::settings::Settings::defaults();
+        settings.outgoing.destination_policy = Some(crate::network::DestinationPolicySlot::new(
+            Arc::new(DenyBadHost),
+        ));
+        let searcher = Searcher::new(settings).unwrap();
+        let options = ResearchOptions {
+            question: "rust".to_string(),
+            queries: None,
+            max_sources: 2,
+            max_queries: 1,
+            depth: 1,
+            timeout: Duration::from_secs(5),
+            max_requests: 1,
+            tokenizer: crate::budget::PayloadTokenizer::Cl100kBase,
+            max_tokens: None,
+            include_evidence: false,
+        };
+        let events = EventSink::none();
+
+        // 1. Non-interrupted finish() must policy-check newly admitted candidates and replace denied ones.
+        let budget = Arc::new(ResearchBudget::new(&options, CancelToken::never()));
+        let mut run = Run {
+            searcher: &searcher,
+            options: &options,
+            budget: &budget,
+            events: &events,
+            local_only: true,
+            queries: vec!["rust".to_string()],
+            candidates: vec![
+                Candidate {
+                    url: "https://bad.test/secret".to_string(),
+                    title: "bad".to_string(),
+                    content: "should not appear".to_string(),
+                    score: 10.0,
+                    ..Candidate::default()
+                },
+                Candidate {
+                    url: "https://good.test/docs".to_string(),
+                    title: "good".to_string(),
+                    content: "allowed".to_string(),
+                    score: 5.0,
+                    ..Candidate::default()
+                },
+            ],
+            by_key: HashMap::new(),
+            selected: Vec::new(),
+            mapped_urls: Vec::new(),
+            denied: HashSet::new(),
+            warnings: std::sync::Mutex::new(Vec::new()),
+        };
+        run.by_key.insert(source_key("https://bad.test/secret"), 0);
+        run.by_key.insert(source_key("https://good.test/docs"), 1);
+        let (report, _) = run.finish(None, false, 1).await;
+        assert_eq!(report.sources.len(), 1);
+        assert_eq!(report.sources[0].url, "https://good.test/docs");
+
+        // 2. Interrupted budget in finish() must drop unchecked candidates instead of emitting them.
+        let (cancel, cancel_token) = crate::research::CancelHandle::new();
+        cancel.cancel();
+        let interrupted_budget = Arc::new(ResearchBudget::new(&options, cancel_token));
+        let mut run2 = Run {
+            searcher: &searcher,
+            options: &options,
+            budget: &interrupted_budget,
+            events: &events,
+            local_only: true,
+            queries: vec!["rust".to_string()],
+            candidates: vec![
+                Candidate {
+                    url: "https://bad.test/unchecked".to_string(),
+                    title: "unchecked".to_string(),
+                    content: "must drop".to_string(),
+                    score: 10.0,
+                    policy_checked: false,
+                    ..Candidate::default()
+                },
+                Candidate {
+                    url: "https://good.test/checked".to_string(),
+                    title: "checked".to_string(),
+                    content: "keep".to_string(),
+                    score: 5.0,
+                    policy_checked: true,
+                    ..Candidate::default()
+                },
+            ],
+            by_key: HashMap::new(),
+            selected: vec![0, 1],
+            mapped_urls: Vec::new(),
+            denied: HashSet::new(),
+            warnings: std::sync::Mutex::new(Vec::new()),
+        };
+        run2.by_key
+            .insert(source_key("https://bad.test/unchecked"), 0);
+        run2.by_key
+            .insert(source_key("https://good.test/checked"), 1);
+        let (report2, _) = run2.finish(None, false, 1).await;
+        assert_eq!(report2.sources.len(), 1);
+        assert_eq!(report2.sources[0].url, "https://good.test/checked");
     }
 }

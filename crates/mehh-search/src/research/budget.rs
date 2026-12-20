@@ -917,7 +917,7 @@ mod tests {
     #[test]
     fn the_longest_question_still_fits_the_smallest_budget() {
         let mut report = sample_report(&documents(2));
-        report.question = "所有権😀".repeat(500);
+        report.question = "所有権\u{1F600}".repeat(500);
         report.queries = vec![report.question.clone(); 10];
         report.budget_usage.max_tokens = Some(MIN_TOKENS);
         let fitted = fit_tokens(report, PayloadTokenizer::Cl100kBase, |_| None);

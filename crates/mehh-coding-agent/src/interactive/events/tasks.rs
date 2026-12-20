@@ -371,6 +371,38 @@ fn snapshot_worker_target(
     }
 }
 
+/// Appends staged clipboard images to `blocks`, enforcing the shared 32 MiB combined limit.
+pub(in crate::interactive) fn combine_blocks_with_images(
+    blocks: &mut Vec<UserContentBlock>,
+    extra_images: Vec<mehh_ai::ImageContent>,
+) -> Result<(), String> {
+    if extra_images.is_empty() {
+        return Ok(());
+    }
+    const MAX_TOTAL_ATTACHMENT_BYTES: usize = 32 * 1024 * 1024;
+    let existing_block_bytes: usize = blocks
+        .iter()
+        .map(|b| match b {
+            UserContentBlock::Image(img) => img.data.len() / 4 * 3,
+            UserContentBlock::Text(t) => t.text.len(),
+        })
+        .sum();
+    let extra_bytes: usize = extra_images
+        .iter()
+        .map(|img| img.data.len() / 4 * 3)
+        .sum();
+    if existing_block_bytes.saturating_add(extra_bytes) > MAX_TOTAL_ATTACHMENT_BYTES {
+        return Err(
+            "Failed to attach clipboard image: total attachments exceed the 32 MiB limit."
+                .to_string(),
+        );
+    }
+    for img in extra_images {
+        blocks.push(UserContentBlock::Image(img));
+    }
+    Ok(())
+}
+
 /// Refreshes MCP tools, expands templates/skills and `@file` references, refreshes credentials,
 /// and runs optional proactive compaction off the UI thread so the TUI and Ctrl+C remain responsive.
 #[allow(clippy::too_many_arguments)]
@@ -383,6 +415,7 @@ pub(in crate::interactive) fn start_turn_preparation(
     cwd: PathBuf,
     mcp_refresh_targets: Option<Vec<crate::mcp_manager::McpToolRefreshTarget>>,
     auth_file: Option<&Path>,
+    extra_images: Vec<mehh_ai::ImageContent>,
     agent_tx: &tokio::sync::mpsc::UnboundedSender<AgentSignal>,
 ) -> tokio::task::AbortHandle {
     let cancel = CancellationToken::new();
@@ -485,7 +518,7 @@ pub(in crate::interactive) fn start_turn_preparation(
                 });
                 return;
             }
-            let (prompt_text, blocks) = match file_res {
+            let (prompt_text, mut blocks) = match file_res {
                 Ok(v) => v,
                 Err(e) => {
                     let _ = tx.send(AgentSignal::PrepFailed {
@@ -497,6 +530,15 @@ pub(in crate::interactive) fn start_turn_preparation(
                     return;
                 }
             };
+            if let Err(msg) = combine_blocks_with_images(&mut blocks, extra_images) {
+                let _ = tx.send(AgentSignal::PrepFailed {
+                    op_generation,
+                    message: msg,
+                    restore_editor_text: Some(original_submitted),
+                    had_mcp_refresh,
+                });
+                return;
+            }
 
             if moim_trusted {
                 let cwd_for_moim = cwd.clone();

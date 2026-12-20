@@ -1828,6 +1828,21 @@ fn render_busy_and_queue_lines(
         )));
     }
 
+    if !state.pending_images.is_empty() {
+        let count = state.pending_images.len();
+        let kb = state.pending_images_bytes().div_ceil(1024);
+        let plural = if count == 1 { "" } else { "s" };
+        let label = format!(
+            "{count} image{plural} attached ({kb} KB) • Enter to send, Backspace/Ctrl+U on empty to remove"
+        );
+        busy_lines.push(RenderedLine::plain(truncate_to_width(
+            &format!("  {}", theme.fg(&theme.accent, &label)),
+            width,
+            "...",
+            false,
+        )));
+    }
+
     // Queue counters are pills: print only the queues that actually hold messages.
     let steering = session.pending_steering_count();
     let follow_up = session.pending_follow_up_count();

@@ -12,13 +12,11 @@ pub mod pdf;
 mod render;
 
 pub use cache::{PageCache, ServedPage, ServedPageBody};
-#[doc(hidden)]
-pub use direct::test_public_client;
 pub use direct::{
     ConditionalHeaders, MAX_BODY_BYTES, PageContent, PageReader, ServedBody, classify_fetch_error,
-    is_fetchable, is_global, public_blocking_client,
+    is_fetchable, is_global,
 };
-pub(crate) use direct::{public_client, validated_resolver};
+pub(crate) use direct::validated_resolver;
 pub use language::AcceptLanguage;
 
 use std::sync::Arc;

@@ -333,6 +333,30 @@ fn collect_files_with_extensions(dir: &Path, exts: &[&str], out: &mut Vec<PathBu
 }
 
 const ALLOWED_HTTP_CLIENT_CONSTRUCTOR_FILES: &[&str] = &["crates/mehh-ai/src/http_safety.rs"];
+// Upstream Mehhsearch HTTP client constructors; `mehh-search` has its own
+// public-only DNS resolver and destination-policy funnel, and does not depend
+// on `mehh-ai`. Constructors are allowed only in the files below, capped at
+// the per-file builder budget in
+// `ALLOWED_MEHHSEARCH_HTTP_CLIENT_BUILDER_COUNTS`; `Client::new` /
+// `Client::default` / `reqwest::get` stay banned even there, and any new
+// HTTP client constructor elsewhere in `mehh-search` must still fail this
+// guardrail.
+const ALLOWED_MEHHSEARCH_HTTP_CLIENT_FILES: &[&str] = &[
+    "crates/mehh-search/src/aggregator.rs",
+    "crates/mehh-search/src/fetch/direct.rs",
+    "crates/mehh-search/src/network.rs",
+    "crates/mehh-search/src/research/planner.rs",
+];
+// Per-file cap on counted builders (`reqwest::Client::builder(` plus
+// `reqwest::blocking::Client::builder(`) in production code. `direct.rs`
+// legitimately carries the async PageReader builder and the blocking
+// public-client builder.
+const ALLOWED_MEHHSEARCH_HTTP_CLIENT_BUILDER_COUNTS: &[(&str, usize)] = &[
+    ("crates/mehh-search/src/aggregator.rs", 1),
+    ("crates/mehh-search/src/fetch/direct.rs", 2),
+    ("crates/mehh-search/src/network.rs", 1),
+    ("crates/mehh-search/src/research/planner.rs", 1),
+];
 
 const ALLOWED_RAW_KEYCODE_FILES: &[&str] = &[
     "crates/mehh-tui/src/keys.rs",
@@ -986,6 +1010,66 @@ fn find_unhardened_http_client_violations(rel_path: &str, raw_src: &str) -> Vec<
         }
         return violations;
     }
+    if let Some(&(_, max_builders)) = ALLOWED_MEHHSEARCH_HTTP_CLIENT_BUILDER_COUNTS
+        .iter()
+        .find(|(path, _)| *path == norm_path.as_str())
+    {
+        let builder_count = compact.matches("reqwest::Client::builder(").count()
+            + compact.matches("reqwest::blocking::Client::builder(").count();
+        if builder_count > max_builders {
+            violations.push(format!(
+                "{norm_path}: expected at most {max_builders} HTTP client builder(s) in allowlisted Mehhsearch file, found {builder_count}"
+            ));
+        }
+        let mut banned_found = false;
+        for (idx, line) in prod_src.lines().enumerate() {
+            for forbidden in [
+                "reqwest::Client::new",
+                "reqwest::Client::default",
+                "reqwest::ClientBuilder",
+                "reqwest::get",
+            ] {
+                if contains_token_bounded(line, forbidden, false) {
+                    banned_found = true;
+                    violations.push(format!(
+                        "{norm_path}:{} disallowed unhardened `{forbidden}` in allowlisted Mehhsearch file",
+                        idx + 1
+                    ));
+                }
+            }
+            for forbidden_unqualified in [
+                "Client::new",
+                "Client::default",
+                "Client::builder",
+                "ClientBuilder::new",
+                "ClientBuilder::default",
+            ] {
+                if contains_token_bounded(line, forbidden_unqualified, true) {
+                    banned_found = true;
+                    violations.push(format!(
+                        "{norm_path}:{} disallowed unhardened `{forbidden_unqualified}` in allowlisted Mehhsearch file",
+                        idx + 1
+                    ));
+                }
+            }
+        }
+        // Catch multiline banned forms (e.g. `reqwest::Client\n    ::new()`).
+        if !banned_found {
+            for forbidden in [
+                "reqwest::Client::new",
+                "reqwest::Client::default",
+                "reqwest::ClientBuilder",
+                "reqwest::get",
+            ] {
+                if contains_token_bounded(&compact, forbidden, false) {
+                    violations.push(format!(
+                        "{norm_path}: disallowed multiline `{forbidden}` in allowlisted Mehhsearch file"
+                    ));
+                }
+            }
+        }
+        return violations;
+    }
 
     const QUALIFIED_HTTP: &[&str] = &[
         "reqwest::Client::new",
@@ -1153,6 +1237,7 @@ const ALLOWED_STDOUT_PRINT_FILES: &[&str] = &[
     "crates/mehh-sandbox/src/bridge.rs",
     "crates/mehh-coding-agent/src/modes.rs",
     "crates/mehh-coding-agent/src/trust.rs",
+    "crates/mehh-search/src/results/quality.rs",
 ];
 
 fn find_stdout_print_violations(rel_path: &str, raw_src: &str) -> Vec<String> {
@@ -1195,6 +1280,7 @@ fn find_stdout_print_violations(rel_path: &str, raw_src: &str) -> Vec<String> {
 const ALLOWED_MANUAL_BOM_STRIP_FILES: &[&str] = &[
     "crates/mehh-ai/src/unicode.rs",
     "crates/mehh-tui/src/theme.rs",
+    "crates/mehh-search/src/robots.rs",
 ];
 
 fn find_duplicate_bom_strip_violations(rel_path: &str, raw_src: &str) -> Vec<String> {
@@ -1358,14 +1444,6 @@ fn collect_crate_production_rs_files(root: &Path) -> Vec<(String, PathBuf)> {
     for entry in fs::read_dir(&crates_dir).expect("crates/ directory must exist") {
         let entry = entry.expect("crate dir entry must be readable");
         let crate_path = entry.path();
-        // Exemption: the vendored Mehhsearch fork (`crates/mehh-search`) is
-        // scanned by its own gate suites, not the production file-scan
-        // guards (stdout, emoji, BOM-strip, HTTP constructors, unsafe,
-        // lint-silencing) — upstream code violates those by design density.
-        // Layer registration and license checks still apply to it.
-        if entry.file_name() == "mehh-search" {
-            continue;
-        }
         let src_dir = crate_path.join("src");
         if src_dir.is_dir() {
             collect_files_with_extensions(&src_dir, &["rs"], &mut rs_files);
@@ -1953,7 +2031,10 @@ fn production_bom_stripping_uses_shared_helper() {
 #[test]
 fn production_http_clients_are_centralized_and_hardened() {
     let root = workspace_root();
-    for allowed in ALLOWED_HTTP_CLIENT_CONSTRUCTOR_FILES {
+    for allowed in ALLOWED_HTTP_CLIENT_CONSTRUCTOR_FILES
+        .iter()
+        .chain(ALLOWED_MEHHSEARCH_HTTP_CLIENT_FILES.iter())
+    {
         assert!(
             root.join(allowed).is_file(),
             "allowlisted HTTP client module does not exist: {allowed}"
@@ -2273,6 +2354,76 @@ pub fn build_safe_http_client() -> reqwest::Client {
         !weakened.is_empty(),
         "allowed constructor module missing redirect::Policy::none() and SafeDnsResolver must fail"
     );
+
+    // Mehhsearch allowlisted files are capped, not blanket-exempt: a builder
+    // beyond the per-file budget, or a banned constructor form inside an
+    // allowed file, must fail.
+    let one_builder = r#"
+pub fn build() -> reqwest::Client {
+    reqwest::Client::builder().build().unwrap()
+}
+"#;
+    assert_eq!(
+        find_unhardened_http_client_violations(
+            "crates/mehh-search/src/research/planner.rs",
+            one_builder
+        ),
+        Vec::<String>::new()
+    );
+
+    let two_builders = r#"
+pub fn a() -> reqwest::Client { reqwest::Client::builder().build().unwrap() }
+pub fn b() -> reqwest::Client { reqwest::Client::builder().build().unwrap() }
+"#;
+    assert!(
+        !find_unhardened_http_client_violations(
+            "crates/mehh-search/src/research/planner.rs",
+            two_builders
+        )
+        .is_empty(),
+        "second HTTP client builder in an allowlisted Mehhsearch file must fail"
+    );
+
+    // direct.rs carries the async builder plus the blocking builder (budget 2).
+    let direct_two_builders = r#"
+pub fn a() { let _ = reqwest::Client::builder().build(); }
+pub fn b() { let _ = reqwest::blocking::Client::builder().build(); }
+"#;
+    assert_eq!(
+        find_unhardened_http_client_violations(
+            "crates/mehh-search/src/fetch/direct.rs",
+            direct_two_builders
+        ),
+        Vec::<String>::new()
+    );
+    let direct_three_builders = format!(
+        "{direct_two_builders}\npub fn c() {{ let _ = reqwest::Client::builder().build(); }}"
+    );
+    assert!(
+        !find_unhardened_http_client_violations(
+            "crates/mehh-search/src/fetch/direct.rs",
+            &direct_three_builders
+        )
+        .is_empty(),
+        "third HTTP client builder in an allowlisted Mehhsearch file must fail"
+    );
+
+    for banned_src in [
+        "pub fn f() { let _ = reqwest::Client::new(); }",
+        "pub fn f() { let _ = reqwest::Client::default(); }",
+        "pub fn f() { let _ = reqwest::get(\"https://example.com\"); }",
+        "pub fn f() { let _ = Client::new(); }",
+        "pub fn f() { let _ = Client::builder().build(); }",
+    ] {
+        assert!(
+            !find_unhardened_http_client_violations(
+                "crates/mehh-search/src/network.rs",
+                banned_src
+            )
+            .is_empty(),
+            "banned constructor in an allowlisted Mehhsearch file must fail: {banned_src}"
+        );
+    }
 }
 
 #[test]

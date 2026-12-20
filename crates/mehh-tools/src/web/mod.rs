@@ -232,7 +232,6 @@ where
 }
 
 /// Executes an HTTP request builder under cancellation and total deadline.
-/// Relocated from the legacy `web::mcp_rpc` module.
 pub async fn send_cancellable_request(
     req: reqwest::RequestBuilder,
     deadline: tokio::time::Instant,
@@ -260,7 +259,6 @@ pub async fn send_cancellable_request(
 }
 
 /// Reads a `reqwest::Response` body up to `max_bytes`, respecting `deadline` and `cancel`.
-/// Relocated from the legacy `web::mcp_rpc` module.
 pub async fn read_bounded_body(
     mut response: reqwest::Response,
     max_bytes: usize,

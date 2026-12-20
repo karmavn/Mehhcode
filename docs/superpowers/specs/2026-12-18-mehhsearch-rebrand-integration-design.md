@@ -93,18 +93,16 @@ fetch implementation.
   `fetchFallback` field is deleted (serde ignores the unknown key on
   load; canonical saves drop it — there is no remote-extract fallback
   anymore).
-- **Redirect policy gap (public `web_fetch` + research source pages):** Mehhsearch's page
-  fetcher validates public-address DNS and its own redirects
-  internally; Mehhcode cannot interpose the approval checker on hops
-  inside it. The initial URL is policy-checked by Mehhcode before
-  delegation, and private/loopback targets (`allow_private_urls`)
-  keep using the existing local fetch path, which checks every hop.
-  This path-scoped gap does **not** apply to search/research engine
-  requests, which go through the hooked network funnel with per-hop
-  checks (see checker semantics under `web_research`); research
-  source-page fetches are policy-checked *before* fetch, then follow
-  fetcher-internal redirects under the same documented gap as
-  `web_fetch`. This gap is documented, not hidden.
+- **Redirect policy (resolved in `94cb154` and follow-up hardening):**
+  Originally this design left public `web_fetch` and research
+  source-page redirects outside the approval checker. Commit
+  `94cb154` and the follow-up hardening closed that gap by passing
+  `destination_policy` into `PageReader::fetch` and `fetch_robots` so
+  every redirect hop is policy-checked before being contacted (and
+  before `robots.txt` is fetched). Private/loopback targets
+  (`allow_private_urls`) continue using the existing local fetch path,
+  which checks every hop. Search/research engine requests also go
+  through the hooked network funnel with per-hop checks.
 
 ## Approaches considered
 

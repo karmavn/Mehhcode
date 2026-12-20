@@ -847,11 +847,13 @@ pub(in crate::interactive) async fn handle_agent_signal_async(
             }
             if cancel.is_cancelled() {
                 *mehh_ai::lock_recover(&session.active_cancel_slot()) = None;
+                state.pending_restore_images.clear();
                 state.is_busy = false;
                 state.status = None;
                 state.push_item(TranscriptItem::System("Turn aborted.".to_string()));
                 return SignalOutcome::TurnEnded;
             }
+            state.pending_restore_images.clear();
             state.last_prompt_content = Some((
                 Arc::from(prompt_text.as_str()),
                 Arc::from(blocks.as_slice()),
@@ -1578,6 +1580,15 @@ pub(in crate::interactive) fn preprocess_prep_signal(
             if *op_generation == state.active_fg_op_gen {
                 state.fg_op_handle = None;
                 state.fg_prep_had_mcp_refresh = false;
+                let restored_imgs = std::mem::take(&mut state.pending_restore_images);
+                if !restored_imgs.is_empty() {
+                    let dropped = state.restore_pending_images(restored_imgs);
+                    if dropped > 0 {
+                        state.push_item(TranscriptItem::System(format!(
+                            "Warning: {dropped} restored clipboard image(s) exceeded the 32 MiB limit."
+                        )));
+                    }
+                }
                 if let Some(orig) = restore_editor_text.take() {
                     let expected_user = state.last_prompt_text.clone();
                     let _ = state.pop_last_matching_item(|it| {
@@ -1594,6 +1605,7 @@ pub(in crate::interactive) fn preprocess_prep_signal(
             if *op_generation == state.active_fg_op_gen {
                 state.fg_op_handle = None;
                 state.fg_prep_had_mcp_refresh = false;
+                state.pending_restore_images.clear();
             }
             if *had_mcp_refresh {
                 if let Some(mgr) = mcp_manager {

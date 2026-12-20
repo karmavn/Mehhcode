@@ -225,6 +225,95 @@ pub(in crate::interactive) fn handle_interactive_paste_with_tx(
     true
 }
 
+/// Formats copied OS file paths as `@"..."` (or `@'...'` when containing `"`) prompt tokens.
+pub(in crate::interactive) fn format_clipboard_file_tokens(paths: &[std::path::PathBuf]) -> String {
+    let mut parts = Vec::with_capacity(paths.len());
+    for path in paths {
+        let s = path.to_string_lossy();
+        let trimmed = s.trim();
+        if trimmed.is_empty() || trimmed.contains('\n') || trimmed.contains('\r') {
+            continue;
+        }
+        if !trimmed.contains('"') {
+            parts.push(format!("@\"{trimmed}\""));
+        } else if !trimmed.contains('\'') {
+            parts.push(format!("@'{trimmed}'"));
+        } else {
+            parts.push(format!("@{trimmed}"));
+        }
+    }
+    parts.join(" ")
+}
+
+/// Applies typed clipboard content (text, PNG image, copied file paths, or empty) into the UI.
+pub(in crate::interactive) fn apply_clipboard_content_with_tx(
+    content: crate::clipboard::ClipboardContent,
+    session: &AgentSession,
+    state: &mut InteractiveState,
+    editor: &mut Editor,
+    agent_tx: Option<&tokio::sync::mpsc::UnboundedSender<AgentSignal>>,
+) -> bool {
+    if state.has_tool_approval() {
+        return false;
+    }
+    if state.selector.as_ref().map(|s| s.kind) == Some(SelectorKind::ConnectInput) {
+        return match content {
+            crate::clipboard::ClipboardContent::Text(text) => {
+                handle_connect_input_paste(&text, state)
+            }
+            _ => false,
+        };
+    }
+    if state.selector.is_some() {
+        return false;
+    }
+    match content {
+        crate::clipboard::ClipboardContent::Text(text) => {
+            handle_interactive_paste_with_tx(&text, session, state, editor, agent_tx)
+        }
+        crate::clipboard::ClipboardContent::ImagePng(png_bytes) => {
+            match state.push_pasted_png(png_bytes) {
+                Ok((count, bytes)) => {
+                    let kb = bytes.div_ceil(1024);
+                    let plural = if count == 1 { "" } else { "s" };
+                    state.push_item(TranscriptItem::System(format!(
+                        "Attached clipboard image ({kb} KB; {count} image{plural} staged). Press Enter to send."
+                    )));
+                }
+                Err(err) => {
+                    state.push_item(TranscriptItem::System(err));
+                }
+            }
+            true
+        }
+        crate::clipboard::ClipboardContent::Files(paths) => {
+            let tokens = format_clipboard_file_tokens(&paths);
+            if tokens.is_empty() {
+                state.push_item(TranscriptItem::System("Clipboard is empty.".to_string()));
+                return true;
+            }
+            let prefix = if editor.text().is_empty() || editor.text().ends_with(char::is_whitespace) {
+                ""
+            } else {
+                " "
+            };
+            let inserted = format!("{prefix}{tokens}");
+            editor.insert_text(&inserted);
+            super::super::commands::update_autocomplete_for_state(
+                editor,
+                session,
+                state,
+                agent_tx,
+            );
+            true
+        }
+        crate::clipboard::ClipboardContent::Empty => {
+            state.push_item(TranscriptItem::System("Clipboard is empty.".to_string()));
+            true
+        }
+    }
+}
+
 /// Applies pasted text into the active `ConnectInput` modal without leaking secrets into `editor`.
 pub(in crate::interactive) fn handle_connect_input_paste(pasted: &str, state: &mut InteractiveState) -> bool {
     let Some(ref mut inp) = state.connect_input else {
@@ -1470,7 +1559,7 @@ pub(in crate::interactive) async fn queue_busy_submission(
     }
     let (is_follow_up, raw_msg) = if force_follow_up {
         let msg = if has_follow_up_prefix { inner } else { trimmed };
-        if msg.is_empty() {
+        if msg.is_empty() && state.pending_images.is_empty() {
             state.push_item(TranscriptItem::System(
                 "Usage: /follow-up <message>".to_string(),
             ));
@@ -1483,7 +1572,7 @@ pub(in crate::interactive) async fn queue_busy_submission(
             BusyInput::FollowUp(text) => (true, text),
         }
     };
-    let (expanded_text, blocks) =
+    let (expanded_text, mut blocks) =
         match super::tasks::expand_session_input_with_files_async(session, &raw_msg, true).await {
             Ok(v) => v,
             Err(e) => {
@@ -1493,15 +1582,30 @@ pub(in crate::interactive) async fn queue_busy_submission(
                 return false;
             }
         };
+    let staged_images = state.pending_images.clone();
+    if let Err(msg) = super::tasks::combine_blocks_with_images(&mut blocks, staged_images) {
+        state.push_item(TranscriptItem::System(msg));
+        return false;
+    }
+    let attached_count = std::mem::take(&mut state.pending_images).len();
+    let label = if raw_msg.is_empty() && attached_count > 0 {
+        format!(
+            "[{} image{} attached]",
+            attached_count,
+            if attached_count == 1 { "" } else { "s" }
+        )
+    } else {
+        raw_msg
+    };
     if is_follow_up {
         session.follow_up_with_blocks(expanded_text, blocks);
         state.push_item(TranscriptItem::System(format!(
-            "Queued follow-up: {raw_msg}"
+            "Queued follow-up: {label}"
         )));
     } else {
         session.steer_with_blocks(expanded_text, blocks);
         state.push_item(TranscriptItem::System(format!(
-            "Queued steering message: {raw_msg}"
+            "Queued steering message: {label}"
         )));
     }
     true

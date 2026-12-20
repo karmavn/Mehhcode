@@ -112,9 +112,6 @@ pub fn classify_status(status: u16, body: &str) -> FailureKind {
 /// The HTTP client used by every engine.
 pub struct Network {
     client: reqwest::Client,
-    /// Direct-only client for third-party media; no engine host exemptions.
-    media_client: reqwest::Client,
-    media_proxy_blocked: bool,
     outgoing: crate::settings::Outgoing,
     user_agents: Vec<String>,
     suffix: String,
@@ -280,13 +277,9 @@ impl Network {
         let resolver = crate::fetch::validated_resolver(hosts.clone());
         let engine_hosts = Arc::new(hosts.into_iter().collect::<std::collections::BTreeSet<_>>());
         let client = build_client(outgoing, Some(resolver))?;
-        let (media_client, media_proxy_blocked) =
-            crate::fetch::public_client(outgoing, &[]).map_err(NetworkError::Build)?;
         Ok(Self {
             client,
             engine_hosts,
-            media_client,
-            media_proxy_blocked,
             outgoing: outgoing.clone(),
             user_agents: build_user_agents(),
             suffix: outgoing.useragent_suffix.clone(),
@@ -410,18 +403,23 @@ impl Network {
             cache,
             proxy,
             Some(ENGINE_MAX_BODY_BYTES),
-            false,
         )
         .await
     }
 
     /// Re-run destination policy over a stored redirect chain: the first
     /// hop is an initial URL, every later hop a redirect. Entries cached
-    /// before chains were recorded have an empty chain and pass.
+    /// before chains were recorded have an empty chain and fail closed
+    /// when a policy is set: there is no recorded hop to revalidate.
     async fn check_redirect_chain(&self, chain: &[String]) -> Result<(), NetworkError> {
         let Some(slot) = &self.outgoing.destination_policy else {
             return Ok(());
         };
+        if chain.is_empty() {
+            return Err(NetworkError::Build(
+                "cached response has no recorded redirect chain to revalidate".into(),
+            ));
+        }
         for (index, raw) in chain.iter().enumerate() {
             let url = reqwest::Url::parse(raw)
                 .map_err(|error| NetworkError::Build(error.to_string()))?;
@@ -439,28 +437,11 @@ impl Network {
         cache: Option<&Cache>,
         proxy: Option<&str>,
         max_bytes: Option<usize>,
-        media: bool,
     ) -> Result<EngineResponse, NetworkError> {
         let deadline = tokio::time::Instant::now() + timeout;
-        let client = if media {
-            if self.media_proxy_blocked {
-                return Err(NetworkError::Build(
-                    "media reads require direct connections; configured proxies cannot validate destinations".into(),
-                ));
-            }
-            let url = reqwest::Url::parse(&request.url)
-                .map_err(|error| NetworkError::Build(error.to_string()))?;
-            if !crate::fetch::is_fetchable(&url) {
-                return Err(NetworkError::Build(
-                    "only public http(s) media can be fetched".into(),
-                ));
-            }
-            self.media_client.clone()
-        } else {
-            // Direct-only transport: the per-request proxy argument is
-            // ignored; the adapter clears proxy settings besides.
-            self.client.clone()
-        };
+        // Direct-only transport: the per-request proxy argument is
+        // ignored; the adapter clears proxy settings besides.
+        let client = self.client.clone();
         // Destination policy runs before any cache return and before
         // sending: a denied initial URL never reaches the cache lookup
         // result or the wire.
@@ -1579,8 +1560,6 @@ mod tests {
     fn user_agents_are_diverse_and_plausible() {
         let network = Network {
             client: reqwest::Client::new(),
-            media_client: reqwest::Client::new(),
-            media_proxy_blocked: false,
             outgoing: crate::settings::Outgoing::default(),
             user_agents: build_user_agents(),
             suffix: String::new(),
