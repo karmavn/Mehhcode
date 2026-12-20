@@ -6,7 +6,7 @@ Mehhcode (`mehh`) is a Rust terminal coding agent CLI for software engineers, co
 
 - **Multiple execution modes:** Run the interactive terminal UI (`mehh`), one-shot print mode (`mehh -p "..."` or piped stdin), or structured JSON output (`--mode json`).
 - **Focused LLM provider support:** Stream via Anthropic (`anthropic-messages`), OpenAI / ChatGPT (`openai-responses`), OpenAI-compatible custom endpoints (`openai-completions` in `~/.mehh/agent/models.json`), and `faux` for offline testing, with OAuth login via `mehh --login <provider>`.
-- **Built-in coding and web tools with undo:** Inspect workspaces, search web sources, and edit files with `read`, `write`, `edit`, `apply_patch`, `undo_edit`, `bash`, `grep`, `find`, `ls`, `analyze`, `web_search`, `web_fetch`, `todo`, `session_search`, `context_prune`, `memory_skill`, `subagent`, and opt-in `powershell` (selectable via `--tools` / `--exclude-tools`, with `web_search` and `web_fetch` configured via `settings.json`).
+- **Built-in coding and web tools with undo:** Inspect workspaces, search web sources, and edit files with `read`, `write`, `edit`, `apply_patch`, `undo_edit`, `bash`, `grep`, `find`, `ls`, `analyze`, `web_search`, `web_fetch`, `web_research`, `todo`, `session_search`, `context_prune`, `memory_skill`, `subagent`, and opt-in `powershell` (selectable via `--tools` / `--exclude-tools`, with `web_search`, `web_fetch`, and `web_research` backed by the embedded `mehh-search` engine and configured via `settings.json`).
 - **Fail-closed governance and sandboxing:** Enforce `smart_approve` (default), `approve`, `auto`, and `chat` permission modes, project trust gating for workspace-local configs, shell-aware prefix rules (`mehh-execpolicy`), secret environment variable scrubbing, and OS sandboxing (`bwrap` on Linux, Seatbelt `sandbox-exec` on macOS, restricted token + hardened Job Object on Windows).
 - **Local stdio MCP and subagents:** Connect local stdio MCP servers (`mcp.json`), delegate tasks to subagents (`research`/`coding`/`review`), or split lead/worker models (`--worker-model`, `--lead-turns`).
 - **Branching sessions and project context:** Persist JSONL v3 sessions with `-c`/`--continue`, `--resume`, `--fork`, `/tree`, `/compact`, and `--export`, while automatically discovering `AGENTS.md` / `CLAUDE.md`, `SKILL.md` skills, and prompt templates.
@@ -15,7 +15,8 @@ Mehhcode (`mehh`) is a Rust terminal coding agent CLI for software engineers, co
 
 | Requirement | Details | Notes |
 | --- | --- | --- |
-| Rust toolchain | Stable `rustc` and `cargo` (Edition 2021) | Required to build and install from source |
+| Rust toolchain | Stable `rustc` and `cargo` (Edition 2021 root; Edition 2024 for `mehh-search`) | Required to build and install from source |
+| Poppler (`pdftotext`, optional) | `pdftotext` binary in `PATH` | Runtime prerequisite for PDF text extraction in `mehh-search` (`web_fetch` / `web_research`) |
 | Operating system | Linux, macOS, or Windows | Linux uses `bwrap` and macOS uses `sandbox-exec` for shell sandboxing; Windows enforces a restricted token (`LUA` + Low Integrity for `ReadOnly` non-PowerShell) and Job Object (`Partial`) plus secret env scrubbing |
 | Provider credentials | API key env var (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`) or OAuth (`mehh --login openai`) | Not required for `--list-models` or `--provider faux` |
 | `bwrap` (optional, Linux) | Bubblewrap binary in `PATH` | Enables user/mount/network namespace isolation for shell commands |
@@ -94,6 +95,16 @@ Global configuration files live under `~/.mehh/agent/`. Trusted workspaces may a
 | `mehh-mcp` | MCP client over local stdio transport and resource meta-tools |
 | `mehh-execpolicy` | Shell command tokenizer and fail-closed prefix permission evaluator |
 | `mehh-sandbox` | OS-level sandbox planning (`bwrap` / Seatbelt / Windows restricted token + Job Object) and secret env var scrubbing |
+| `mehh-search` | Embedded Mehhsearch metasearch, direct page reader, and deterministic research pipeline (`AGPL-3.0-or-later`, edition 2024) |
+
+## Embedded Web Backend (Mehhsearch)
+
+`web_search`, `web_fetch` (public path), and `web_research` run in-process on `crates/mehh-search` (rebranded from rustxng 0.70.1).
+
+- **Providers & settings canonicalization:** `web.provider` accepts `"mehhsearch"` and `"disabled"`. Legacy spellings (`auto`, `mehh`, `exa`, `parallel`, `firecrawl`, `tavily`, `tinyfish`, `keenable`) remain serde aliases for `"mehhsearch"`, and saving `settings.json` rewrites them canonically to `"mehhsearch"`. `fetchFallback` is retired (ignored on load, dropped on save).
+- **Policy & transport:** All engine calls, redirects, cache hits, research source pages, and JS-renderer sub-resources pass the destination-policy hook fail-closed. Search is always public-only regardless of `allowPrivateUrls`. Embedded transport is direct-only (configured and ambient proxy env vars are ignored).
+- **Checker semantics & allowlist mode:** In `approve` mode, redirect hops fail closed if approval is required. In `web_research`, `ask_before` source pages are fetched without per-source prompts after the initial call is approved, while `never_allow` / denied sources are always skipped. In allowlist mode, search degrades to the allowlisted engines (full coverage requires allowlisting the ~35 enabled engine domains) and research source pages are equally allowlist-bound.
+- **Fetch & renderer behavior:** Private/test `web_fetch` (`allowPrivateUrls: true`) uses the local hop-checked path and returns empty SPA shells as-is. On the public path, `web_fetch` and `web_research` source fetches check the initial URL and redirect hops against policy; optional JS rendering is configured **only** via the operator's `MEHHSEARCH_SETTINGS_PATH` (legacy alias `SEARXNG_SETTINGS_PATH`) and always falls back to `Static` on missing/failing renderers. PDF text extraction requires Poppler (`pdftotext`) on `PATH`.
 
 ### Development
 
@@ -105,4 +116,4 @@ cargo test -p mehh-cli
 
 ## License
 
-Licensed under the [MIT License](LICENSE).
+Workspace crates are licensed under the [MIT License](LICENSE), except `crates/mehh-search`, which is licensed under `AGPL-3.0-or-later` (see `crates/mehh-search/LICENSE` and `crates/mehh-search/NOTICE`).

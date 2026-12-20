@@ -77,10 +77,10 @@ export const MEHH_INSTALL_COMMAND =
   "git clone https://github.com/karmavn/Mehhcode.git && cd Mehhcode && cargo install --path crates/mehh-cli"
 
 export const MARQUEE_CAPABILITIES: ReadonlyArray<string> = [
-  "MehhNative Metasearch",
-  "RRF k=60 Fusion",
-  "Stage-2 Auto-Enrich",
-  "7 Keyless Providers",
+  "Embedded Mehhsearch",
+  "Deterministic Research",
+  "Fail-Closed Policy Hook",
+  "Direct-Only Transport",
   "BM25 Deferred MCP",
   "Brace-Aware Analyzer",
   "Lead / Worker Routing",
@@ -121,15 +121,15 @@ export const TERMINAL_MODES: ReadonlyArray<TuiScenario> = [
     userPrompt: "check tokio JoinSet::abort_all cancellation behavior",
     thoughtSummary: "Thought for 1.2s (2 lines · Ctrl+T to expand)",
     thoughtExpandedLines: [
-      "Intent: rust_crates -> parallel DuckDuckGo, Bing, crates.io.",
-      "Fusing via RRF (k=60) + Stage-2 Markdown passage extraction.",
+      "Dispatching embedded mehh-search engines under public-only destination policy.",
+      "Deduplicating hits, preserving answers/corrections, memoizing 15m.",
     ],
     toolCalls: [
       {
         toolName: "web_search",
         argsSummary: '"tokio JoinSet abort_all"',
-        meta: "MehhNative · 410ms",
-        detail: "RRF k=60 -> enriched top 3 docs.rs passages (keyless, cached)",
+        meta: "Mehhsearch · 410ms",
+        detail: "Public-only direct transport -> ranked hits (cached 15m)",
       },
     ],
     assistantLines: [
@@ -178,41 +178,39 @@ export const TERMINAL_MODES: ReadonlyArray<TuiScenario> = [
 export const SEARCH_PIPELINE_MODES: ReadonlyArray<SearchPipelineMode> = [
   {
     id: "rust_crates",
-    label: "Rust & Crates",
+    label: "web_search",
     queryExample: '"tokio JoinSet abort_all"',
-    stage1Sources:
-      "DuckDuckGo + Bing + crates.io (+ GitHub on repo/cli intent, max 5)",
-    stage1Budget: "3.5s cap · 700ms straggler grace · RRF k=60 fusion",
-    stage2Enrich: "Top 3 URLs -> <= 900-char Markdown passages (LRU cached)",
-    routerChain: "Primary: MehhNative in-process metasearch (keyless)",
+    stage1Sources: "Pruned Mehhsearch engine set (35 enabled names, 24 modules)",
+    stage1Budget: "deep_pages=2 · URL dedupe · 16,000-char combined budget",
+    stage2Enrich: "Answers, corrections, and capped degraded-source notes inline",
+    routerChain: "15m query memoization (128 entries) + single-flight coalescing",
   },
   {
     id: "errors_tracebacks",
-    label: "Errors & Tracebacks",
-    queryExample: '"E0308 mismatched types async trait"',
-    stage1Sources: "DuckDuckGo + Bing + StackOverflow (weight 0.95)",
-    stage1Budget: "classify_query detects E0xxx/panics and merges SO + web",
-    stage2Enrich: "Strips tracking params, extracts query-matched passages",
-    routerChain: "Single-flight InFlightSlot deduplicates concurrent queries",
+    label: "web_fetch",
+    queryExample: '"https://docs.rs/tokio"',
+    stage1Sources: "Public path via PageReader · private/test via local stage-1",
+    stage1Budget: "Format-aware markdown/text/html + 1h cache + disk spill",
+    stage2Enrich: "Operator-only JS renderer with mandatory Static fallback",
+    routerChain: "Manual redirects with destination-policy check on every hop",
   },
   {
     id: "js_ts",
-    label: "JS / TypeScript",
-    queryExample: '"vite react-router v7 tsconfig"',
-    stage1Sources: "DuckDuckGo + Bing + npm registry JSON API",
-    stage1Budget: "Parallel JoinSet fetch with biased CancellationToken abort",
-    stage2Enrich: "Skips snippets >= 500 chars and binary extensions",
-    routerChain: "15m query memoization (128 entries) inside WebRouter",
+    label: "web_research",
+    queryExample: '"compare tokio vs async-std cancellation"',
+    stage1Sources: "Deterministic depth-2 research pipeline (LLM planner off)",
+    stage1Budget: "16,000-token evidence budget · max_sources 1..=20",
+    stage2Enrich: "Denied source hosts skipped with zero network hits",
+    routerChain: "Quoted findings + sources + warnings rendered once to markdown",
   },
   {
     id: "failover",
-    label: "7-Provider Failover",
-    queryExample: "WebProviderChoice::Auto",
-    stage1Sources:
-      "Mehh -> Exa -> Parallel -> Firecrawl -> Tavily -> Keenable -> TinyFish",
-    stage1Budget: "7s attempt timeout · 30s/60s/300s WebRouter provider cooldowns",
-    stage2Enrich: "web_fetch fails over across Exa, Parallel, Firecrawl, Keenable",
-    routerChain: "Zero API keys needed across all 7 search providers",
+    label: "Policy & Transport",
+    queryExample: "WebProviderChoice::Mehhsearch",
+    stage1Sources: "Direct-only HTTP transport (proxies cleared and ignored)",
+    stage1Budget: "trust_engine_hosts=false · cache backend forced to memory",
+    stage2Enrich: "Sub-resource fetches checked against destination policy",
+    routerChain: "Legacy provider aliases canonicalize to \"mehhsearch\"",
   },
 ]
 
@@ -273,8 +271,9 @@ export const ARCHITECTURE_LAYERS: ReadonlyArray<ArchitectureLayer> = [
     crates: [
       {
         name: "mehh-tools",
-        role: "MehhNative search, Auto-Enrich, analyze, undo_edit, grep/bash",
+        role: "Mehhsearch adapter (search/fetch/research), analyze, undo_edit, grep/bash",
       },
+      { name: "mehh-search", role: "Embedded Mehhsearch engine (AGPL-3.0-or-later)" },
       { name: "mehh-mcp", role: "Local stdio MCP & resource meta-tools" },
     ],
   },

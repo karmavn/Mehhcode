@@ -311,8 +311,10 @@ mod tests {
                 })
             }
         }
-        let mut outgoing = Outgoing::default();
-        outgoing.destination_policy = Some(DestinationPolicySlot::new(Arc::new(DenyPath)));
+        let outgoing = Outgoing {
+            destination_policy: Some(DestinationPolicySlot::new(Arc::new(DenyPath))),
+            ..Default::default()
+        };
         let reader = PageReader::new(&outgoing, &[("example.test".into(), addr)]).unwrap();
         let err = fetch_public(
             &reader,

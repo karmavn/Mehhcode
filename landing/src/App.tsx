@@ -32,7 +32,7 @@ const QUICKSTART_STEPS = [
   },
   {
     step: "02",
-    title: "Authenticate (web_search is keyless)",
+    title: "Authenticate (web_search runs in-process)",
     command: "mehh --login openai",
     copyLabel: "Copy OAuth login command",
   },
@@ -195,11 +195,11 @@ export function App() {
                 </h1>
 
                 <p className="max-w-lg text-base leading-relaxed text-muted-foreground">
-                  Native Rust coding agent with keyless{" "}
+                  Native Rust coding agent with embedded{" "}
                   <code className="font-mono text-sm text-foreground">
-                    MehhNative
+                    Mehhsearch
                   </code>{" "}
-                  metasearch, QuickJS tool batching, BM25 deferred MCP, and
+                  metasearch, multi-source research, BM25 deferred MCP, and
                   Lead/Worker routing.
                 </p>
 

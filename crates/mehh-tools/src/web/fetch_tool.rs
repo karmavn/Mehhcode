@@ -1624,13 +1624,15 @@ mod tests {
             url_policy_checker: Some(checker.clone()),
             ..Default::default()
         };
-        let mut outgoing = mehhsearch::settings::Outgoing::default();
-        outgoing.destination_policy = Some(mehhsearch::network::DestinationPolicySlot::new(
-            Arc::new(crate::web::backend::AdapterDestinationPolicy::new(
-                mehh_ai::http_safety::DnsPolicy::PublicOnly,
-                Some(checker),
-            )),
-        ));
+        let outgoing = mehhsearch::settings::Outgoing {
+            destination_policy: Some(mehhsearch::network::DestinationPolicySlot::new(Arc::new(
+                crate::web::backend::AdapterDestinationPolicy::new(
+                    mehh_ai::http_safety::DnsPolicy::PublicOnly,
+                    Some(checker),
+                ),
+            ))),
+            ..Default::default()
+        };
         let mut rt = WebRuntime::for_tests(cfg);
         rt.page_reader = Some(
             mehhsearch::fetch::PageReader::new(&outgoing, &[("example.test".into(), addr)])

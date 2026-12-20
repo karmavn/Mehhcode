@@ -44,10 +44,10 @@ export function EditorialFeatures() {
 
         <div className="flex min-w-0 flex-col items-start gap-2.5 text-left lg:items-end lg:text-right">
           <span className="font-mono text-xs text-primary">
-            10 Rust Crates · 30 Slash Commands · MIT License
+            10 Rust Crates · 30 Slash Commands · MIT + AGPL-3.0-or-later
           </span>
           <p className="text-sm leading-relaxed text-muted-foreground">
-            Keyless metasearch, QuickJS batching, BM25 MCP search, and JSONL v3
+            Embedded Mehhsearch, multi-source research, BM25 MCP search, and JSONL v3
             sessions.
           </p>
         </div>
@@ -60,20 +60,20 @@ export function EditorialFeatures() {
           className="flex min-w-0 flex-col items-start gap-3.5 text-left"
         >
           <span className="font-mono text-xs font-medium tracking-wider text-primary uppercase">
-            01 · Mehh Search (MehhNative + WebRouter)
+            01 · Mehh Search (Embedded Mehhsearch Engine)
           </span>
           <h3 className="text-2xl font-semibold tracking-tight text-foreground sm:text-4xl">
-            Keyless in-process metasearch with Stage-2 Auto-Enrich.
+            In-process metasearch, page reading, and citation-backed research.
           </h3>
           <p className="text-base leading-relaxed text-muted-foreground">
             <code className="font-mono text-sm text-foreground">
-              classify_query
+              mehh-search
             </code>{" "}
-            dispatches DuckDuckGo, Bing, and intent JSON APIs (crates.io, npm,
-            GitHub, StackOverflow) via{" "}
-            <code className="font-mono text-sm text-foreground">RRF k=60</code>,
-            enriches top 3 hits into &le; 900-char Markdown, and fails over
-            across 7 keyless providers.
+            powers <code className="font-mono text-sm text-foreground">web_search</code>,{" "}
+            <code className="font-mono text-sm text-foreground">web_fetch</code>, and{" "}
+            <code className="font-mono text-sm text-foreground">web_research</code>{" "}
+            directly in-process with fail-closed destination policy, direct-only
+            transport, and deterministic evidence budgets.
           </p>
         </BlurFade>
 
@@ -129,7 +129,7 @@ export function EditorialFeatures() {
                       variant="secondary"
                       className="shrink-0 font-mono text-[10px]"
                     >
-                      Keyless
+                      In-Process
                     </Badge>
                   </div>
 
@@ -154,7 +154,7 @@ export function EditorialFeatures() {
                     </div>
                     <div>
                       <span className="font-mono font-semibold text-foreground">
-                        Stage 2 Auto-Enrich:{" "}
+                        Research &amp; Rendering:{" "}
                       </span>
                       <span className="text-muted-foreground">
                         {mode.stage2Enrich}
