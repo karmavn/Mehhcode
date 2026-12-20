@@ -29,7 +29,7 @@ pub use undo_edit::{
 };
 pub use web::{
     LazyWebRuntime, ProviderId, UrlPolicyChecker, WebConfig, WebFetchTool, WebProviderChoice,
-    WebRuntime, WebSearchTool,
+    WebResearchTool, WebRuntime, WebSearchTool,
 };
 pub use write::WriteTool;
 
@@ -110,6 +110,7 @@ pub const ALL_TOOL_NAMES: &[&str] = &[
     "powershell",
     "web_search",
     "web_fetch",
+    "web_research",
 ];
 
 /// Build only the requested tools and reject unknown names instead of silently
@@ -151,7 +152,9 @@ pub fn select_coding_tools_with_options(
         Some(names) => names
             .iter()
             .filter(|name| match name.as_str() {
-                "web_search" => web.enabled && web.provider != WebProviderChoice::Disabled,
+                "web_search" | "web_research" => {
+                    web.enabled && web.provider != WebProviderChoice::Disabled
+                }
                 "web_fetch" => web.enabled,
                 _ => true,
             })
@@ -161,7 +164,9 @@ pub fn select_coding_tools_with_options(
             .iter()
             .filter(|name| match **name {
                 "powershell" => false,
-                "web_search" => web.enabled && web.provider != WebProviderChoice::Disabled,
+                "web_search" | "web_research" => {
+                    web.enabled && web.provider != WebProviderChoice::Disabled
+                }
                 "web_fetch" => web.enabled,
                 _ => true,
             })
@@ -258,7 +263,7 @@ pub fn select_coding_tools_with_options(
         ));
     }
 
-    if wants("web_search") || wants("web_fetch") {
+    if wants("web_search") || wants("web_fetch") || wants("web_research") {
         web.url_policy_checker = Some(Arc::new(crate::web::SandboxUrlPolicyChecker::new(
             sandbox_config.clone(),
             sandbox_explicit_network_off.clone(),
@@ -273,7 +278,14 @@ pub fn select_coding_tools_with_options(
             ));
         }
         if wants("web_fetch") {
-            selected.push(Arc::new(WebFetchTool::lazy(runtime)));
+            selected.push(Arc::new(WebFetchTool::lazy(runtime.clone())));
+        }
+        if wants("web_research") {
+            selected.push(Arc::new(
+                WebResearchTool::lazy(runtime)
+                    .with_sandbox_config(sandbox_config.clone())
+                    .with_sandbox_explicit_network_off(sandbox_explicit_network_off.clone()),
+            ));
         }
     }
 
@@ -731,7 +743,7 @@ mod tests {
     #[test]
     fn test_create_coding_tools() {
         let tools = create_coding_tools(PathBuf::from("."));
-        assert_eq!(tools.len(), 12);
+        assert_eq!(tools.len(), 13);
         let names: Vec<&str> = tools.iter().map(|t| t.name()).collect();
         assert_eq!(
             names,
@@ -748,6 +760,7 @@ mod tests {
                 "analyze",
                 "web_search",
                 "web_fetch",
+                "web_research",
             ]
         );
     }
@@ -755,12 +768,12 @@ mod tests {
     #[test]
     fn create_coding_tools_excludes_powershell_while_create_all_tools_includes_it() {
         let default_tools = create_coding_tools(PathBuf::from("."));
-        assert_eq!(default_tools.len(), 12);
+        assert_eq!(default_tools.len(), 13);
         assert!(!default_tools.iter().any(|t| t.name() == "powershell"));
 
         let all_names: Vec<String> = ALL_TOOL_NAMES.iter().map(|s| (*s).to_string()).collect();
         let all_tools = select_coding_tools(PathBuf::from("."), Some(&all_names), &[]).unwrap();
-        assert_eq!(all_tools.len(), 13);
+        assert_eq!(all_tools.len(), 14);
         assert!(all_tools.iter().any(|t| t.name() == "powershell"));
 
         // select_coding_tools with include
@@ -779,8 +792,26 @@ mod tests {
             &["bash".to_string()],
         )
         .unwrap();
-        assert_eq!(without_bash.len(), 11);
+        assert_eq!(without_bash.len(), 12);
         assert!(!without_bash.iter().any(|t| t.name() == "bash"));
+
+        let research_only = select_coding_tools(
+            PathBuf::from("."),
+            Some(&["web_research".to_string()]),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(research_only.len(), 1);
+        assert_eq!(research_only[0].name(), "web_research");
+
+        let without_research = select_coding_tools(
+            PathBuf::from("."),
+            None,
+            &["web_research".to_string()],
+        )
+        .unwrap();
+        assert_eq!(without_research.len(), 12);
+        assert!(!without_research.iter().any(|t| t.name() == "web_research"));
     }
 
     #[test]
@@ -793,7 +824,9 @@ mod tests {
             },
         );
         assert_eq!(disabled_all.len(), 10);
-        assert!(!disabled_all.iter().any(|t| t.name() == "web_search" || t.name() == "web_fetch"));
+        assert!(!disabled_all.iter().any(|t| {
+            matches!(t.name(), "web_search" | "web_fetch" | "web_research")
+        }));
 
         let disabled_provider = create_coding_tools_with_web(
             PathBuf::from("."),
@@ -804,6 +837,7 @@ mod tests {
         );
         assert_eq!(disabled_provider.len(), 11);
         assert!(!disabled_provider.iter().any(|t| t.name() == "web_search"));
+        assert!(!disabled_provider.iter().any(|t| t.name() == "web_research"));
         assert!(disabled_provider.iter().any(|t| t.name() == "web_fetch"));
     }
 

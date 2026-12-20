@@ -8,6 +8,7 @@ pub mod mehhsearch_fetch;
 pub mod native;
 pub mod output;
 pub mod providers;
+pub mod research_tool;
 pub mod router;
 pub mod search_tool;
 pub mod types;
@@ -23,6 +24,7 @@ use mehh_ai::http_safety::{
 pub use fetch_tool::WebFetchTool;
 pub use native::NativeEndpoints;
 pub use providers::WebEndpoints;
+pub use research_tool::WebResearchTool;
 pub use router::WebRouter;
 pub use search_tool::WebSearchTool;
 pub use types::{ProviderId, WebProviderChoice};

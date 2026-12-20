@@ -1632,10 +1632,10 @@ mod tests {
     fn tool_selection_flags_respect_tools_exclude_tools_and_no_builtin_tools() {
         let temp_dir = make_temp_dir("mehh_tools_test");
 
-        // 1. Default tools (12 tools including apply_patch, web_search, web_fetch; powershell is opt-in)
+        // 1. Default tools (13 tools including apply_patch, web_search, web_fetch, web_research; powershell is opt-in)
         let args_def = CliArgs::try_parse_from(["mehh"]).unwrap();
         let tools_def = resolve_cli_tools(&args_def, temp_dir.clone()).unwrap();
-        assert_eq!(tools_def.len(), 12);
+        assert_eq!(tools_def.len(), 13);
         assert!(!tools_def.iter().any(|t| t.name() == "powershell"));
 
         // 2. Opt-in powershell via --tools
@@ -1647,7 +1647,7 @@ mod tests {
         // 3. Exclude tools
         let args_ex = CliArgs::try_parse_from(["mehh", "--exclude-tools", "bash,edit"]).unwrap();
         let tools_ex = resolve_cli_tools(&args_ex, temp_dir.clone()).unwrap();
-        assert_eq!(tools_ex.len(), 10);
+        assert_eq!(tools_ex.len(), 11);
         assert!(!tools_ex.iter().any(|t| t.name() == "bash" || t.name() == "edit"));
 
         // 4. --no-builtin-tools
@@ -1674,7 +1674,7 @@ mod tests {
         assert!(!tools
             .iter()
             .any(|t| t.name() == "subagent" || t.name() == "todo"));
-        assert_eq!(tools.len(), 12);
+        assert_eq!(tools.len(), 13);
 
         // Unknown names must still be rejected.
         let bogus = CliArgs::try_parse_from(["mehh", "--tools", "bogus"]).unwrap();
@@ -1694,18 +1694,25 @@ mod tests {
         };
         let tools = resolve_cli_tools_with_web(&args, temp_dir.clone(), web_disabled).unwrap();
         assert_eq!(tools.len(), 10);
-        assert!(!tools
-            .iter()
-            .any(|t| t.name() == "web_search" || t.name() == "web_fetch"));
+        assert!(!tools.iter().any(|t| matches!(
+            t.name(),
+            "web_search" | "web_fetch" | "web_research"
+        )));
 
-        let args_ex = CliArgs::try_parse_from(["mehh", "--exclude-tools", "web_search,web_fetch"]).unwrap();
+        let args_ex = CliArgs::try_parse_from([
+            "mehh",
+            "--exclude-tools",
+            "web_search,web_fetch,web_research",
+        ])
+        .unwrap();
         let tools_ex =
             resolve_cli_tools_with_web(&args_ex, temp_dir.clone(), mehh_tools::WebConfig::default())
                 .unwrap();
         assert_eq!(tools_ex.len(), 10);
-        assert!(!tools_ex
-            .iter()
-            .any(|t| t.name() == "web_search" || t.name() == "web_fetch"));
+        assert!(!tools_ex.iter().any(|t| matches!(
+            t.name(),
+            "web_search" | "web_fetch" | "web_research"
+        )));
 
         let _ = std::fs::remove_dir_all(temp_dir);
     }
@@ -1833,7 +1840,7 @@ mod tests {
 
         configure_cli_subagent(&args, &temp_dir, &mut session).unwrap();
         let child_tools = session.subagent_child_tools().unwrap();
-        for tool_name in ["web_search", "web_fetch", "apply_patch", "undo_edit"] {
+        for tool_name in ["web_search", "web_fetch", "web_research", "apply_patch", "undo_edit"] {
             let parent_tool = session.tools().iter().find(|t| t.name() == tool_name).unwrap();
             let child_tool = child_tools.iter().find(|t| t.name() == tool_name).unwrap();
             assert!(
@@ -1859,6 +1866,7 @@ mod tests {
         assert!(sub_only_children.iter().any(|t| t.name() == "read"));
         assert!(sub_only_children.iter().any(|t| t.name() == "apply_patch"));
         assert!(sub_only_children.iter().any(|t| t.name() == "web_search"));
+        assert!(sub_only_children.iter().any(|t| t.name() == "web_research"));
 
         let _ = std::fs::remove_dir_all(temp_dir);
     }

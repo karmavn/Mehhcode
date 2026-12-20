@@ -1248,7 +1248,9 @@ impl PermissionStore {
                         .and_then(|v| v.as_str())
                         .is_some_and(|url| url_matches_prefix(url, pfx, !fail_closed_rule));
                     (ok, ok)
-                } else if ctx.tool_name.eq_ignore_ascii_case("web_search") {
+                } else if ctx.tool_name.eq_ignore_ascii_case("web_search")
+                    || ctx.tool_name.eq_ignore_ascii_case("web_research")
+                {
                     let trimmed_pfx = pfx.trim();
                     let ok = ctx
                         .args
@@ -1721,7 +1723,9 @@ impl PermissionStore {
                     ctx.args.get("url")
                 } else if is_shell {
                     ctx.args.get("command")
-                } else if ctx.tool_name.eq_ignore_ascii_case("web_search") {
+                } else if ctx.tool_name.eq_ignore_ascii_case("web_search")
+                    || ctx.tool_name.eq_ignore_ascii_case("web_research")
+                {
                     ctx.args.get("query")
                 } else {
                     ctx.args

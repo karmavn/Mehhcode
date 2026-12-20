@@ -2728,7 +2728,11 @@ impl AgentSession {
     fn refresh_web_tools(&mut self) {
         // Re-sync web tools with updated WebConfig, live SandboxUrlPolicyChecker, and
         // inspection_manager URL checker, preserving explicit CLI tool allowlists.
-        let web_names = ["web_search".to_string(), "web_fetch".to_string()];
+        let web_names = [
+            "web_search".to_string(),
+            "web_fetch".to_string(),
+            "web_research".to_string(),
+        ];
         let fresh_web_tools = mehh_tools::select_coding_tools_with_options(
             self.cwd.clone(),
             Some(&web_names),
@@ -2747,7 +2751,9 @@ impl AgentSession {
                         filter: Option<&ToolReloadFilter>,
                         eligible_default: bool| {
             let had_core = has_core_tools(tools);
-            tools.retain(|t| !matches!(t.name(), "web_search" | "web_fetch"));
+            tools.retain(|t| {
+                !matches!(t.name(), "web_search" | "web_fetch" | "web_research")
+            });
             let allowed: Vec<Arc<dyn AgentTool>> = fresh_web_tools
                 .iter()
                 .filter(|wt| match filter {

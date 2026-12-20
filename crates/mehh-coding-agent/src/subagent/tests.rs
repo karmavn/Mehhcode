@@ -493,7 +493,7 @@ async fn test_subagent_runs_isolated_prompt_and_respects_max_depth() {
         .iter()
         .all(|t| matches!(
             t.name(),
-            "read" | "grep" | "find" | "ls" | "analyze" | "web_search" | "web_fetch"
+            "read" | "grep" | "find" | "ls" | "analyze" | "web_search" | "web_fetch" | "web_research"
         )));
 
     let mut params = Map::new();
@@ -665,10 +665,55 @@ async fn batch_rejects_oversized_task_arrays_before_spawning() {
 fn append_web_tool_guidance_tracks_attached_web_tools() {
     let cwd = std::env::temp_dir();
     let full_tools = mehh_tools::create_coding_tools(cwd.clone());
+    let both_only: Vec<Arc<dyn AgentTool>> = full_tools
+        .iter()
+        .filter(|t| matches!(t.name(), "web_search" | "web_fetch"))
+        .cloned()
+        .collect();
     let mut both = String::from("Base.");
-    append_web_tool_guidance(&mut both, &full_tools);
+    append_web_tool_guidance(&mut both, &both_only);
     assert!(both.contains("web_search"));
     assert!(both.contains("web_fetch"));
+    assert!(!both.contains("web_research"));
+
+    let mut all_three = String::from("Base.");
+    append_web_tool_guidance(&mut all_three, &full_tools);
+    assert!(all_three.contains("web_search"));
+    assert!(all_three.contains("web_fetch"));
+    assert!(all_three.contains("web_research"));
+
+    let research_only: Vec<Arc<dyn AgentTool>> = full_tools
+        .iter()
+        .filter(|t| t.name() == "web_research")
+        .cloned()
+        .collect();
+    let mut r_only = String::from("Base.");
+    append_web_tool_guidance(&mut r_only, &research_only);
+    assert!(r_only.contains("web_research"));
+    assert!(!r_only.contains("web_search"));
+    assert!(!r_only.contains("web_fetch"));
+
+    let sr_only: Vec<Arc<dyn AgentTool>> = full_tools
+        .iter()
+        .filter(|t| matches!(t.name(), "web_search" | "web_research"))
+        .cloned()
+        .collect();
+    let mut sr = String::from("Base.");
+    append_web_tool_guidance(&mut sr, &sr_only);
+    assert!(sr.contains("web_search"));
+    assert!(sr.contains("web_research"));
+    assert!(!sr.contains("web_fetch"));
+
+    let fr_only: Vec<Arc<dyn AgentTool>> = full_tools
+        .iter()
+        .filter(|t| matches!(t.name(), "web_fetch" | "web_research"))
+        .cloned()
+        .collect();
+    let mut fr = String::from("Base.");
+    append_web_tool_guidance(&mut fr, &fr_only);
+    assert!(fr.contains("web_fetch"));
+    assert!(fr.contains("web_research"));
+    assert!(!fr.contains("web_search"));
 
     let search_only: Vec<Arc<dyn AgentTool>> = full_tools
         .iter()

@@ -958,6 +958,10 @@ pub(crate) mod tests {
             !boot.session.tools().iter().any(|t| t.name() == "web_search"),
             "web_search must start disabled per settings.json"
         );
+        assert!(
+            !boot.session.tools().iter().any(|t| t.name() == "web_research"),
+            "web_research must start disabled per settings.json"
+        );
 
         std::fs::write(
             global_dir.join("settings.json"),
@@ -970,6 +974,10 @@ pub(crate) mod tests {
             boot.session.tools().iter().any(|t| t.name() == "web_search"),
             "parent tools must gain web_search after reload"
         );
+        assert!(
+            boot.session.tools().iter().any(|t| t.name() == "web_research"),
+            "parent tools must gain web_research after reload"
+        );
 
         let reply = boot.session.prompt("run subagent check", None).await.unwrap();
         let serialized = serde_json::to_string(&reply).unwrap();
@@ -977,6 +985,16 @@ pub(crate) mod tests {
             !serialized.contains("Tool web_search not found"),
             "subagent child must receive newly enabled web_search after reload: {serialized}"
         );
+
+        // Reload-disable removes web_search and web_research from parent.
+        std::fs::write(
+            global_dir.join("settings.json"),
+            r#"{"permissionMode":"auto","sandbox":{"network":"off"},"web":{"enabled":false}}"#,
+        )
+        .unwrap();
+        boot.session.reload().unwrap();
+        assert!(!boot.session.tools().iter().any(|t| t.name() == "web_search"));
+        assert!(!boot.session.tools().iter().any(|t| t.name() == "web_research"));
     }
 
     #[tokio::test]
@@ -1034,6 +1052,10 @@ pub(crate) mod tests {
             "web_search must be enabled on reload when not in --exclude-tools"
         );
         assert!(
+            boot.session.tools().iter().any(|t| t.name() == "web_research"),
+            "web_research must be enabled on reload when not in --exclude-tools"
+        );
+        assert!(
             !boot.session.tools().iter().any(|t| t.name() == "web_fetch"),
             "explicitly excluded web_fetch must remain excluded after reload"
         );
@@ -1050,9 +1072,35 @@ pub(crate) mod tests {
             "subagent must also gain web_search on reload when not excluded"
         );
         assert!(
+            child_tools.iter().any(|t| t.name() == "web_research"),
+            "subagent must also gain web_research on reload when not excluded"
+        );
+        assert!(
             !child_tools.iter().any(|t| t.name() == "web_fetch"),
             "subagent must keep web_fetch excluded"
         );
+
+        // Reload-disable removes web_research from both parent and frozen child tools.
+        std::fs::write(
+            global_dir.join("settings.json"),
+            r#"{"permissionMode":"auto","sandbox":{"network":"off"},"web":{"enabled":false}}"#,
+        )
+        .unwrap();
+        boot.session.reload().unwrap();
+        assert!(!boot.session.tools().iter().any(|t| t.name() == "web_research"));
+        assert!(!boot
+            .session
+            .subagent_child_tools()
+            .expect("subagent child tools present")
+            .iter()
+            .any(|t| t.name() == "web_research"));
+        // Restore enabled for prompt below.
+        std::fs::write(
+            global_dir.join("settings.json"),
+            r#"{"permissionMode":"auto","sandbox":{"network":"off"},"web":{"enabled":true}}"#,
+        )
+        .unwrap();
+        boot.session.reload().unwrap();
 
         let reply = boot.session.prompt("ping", None).await.unwrap();
         assert!(!reply.is_empty());

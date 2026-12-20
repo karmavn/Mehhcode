@@ -93,7 +93,7 @@ fn args_for_tool(tool_name: &str, command_override: Option<&str>) -> serde_json:
                 serde_json::json!(command_override.unwrap_or("echo ok")),
             );
         }
-        "web_search" => {
+        "web_search" | "web_research" => {
             args.insert("query".to_string(), serde_json::json!("rust lang"));
         }
         "web_fetch" => {
@@ -155,7 +155,16 @@ fn all_builtin_tools_construct_uniquely_and_classify_cleanly_under_inspector() {
     );
 
     let non_readonly_tools = ["write", "edit", "apply_patch", "undo_edit", "bash", "powershell"];
-    let readonly_tools = ["read", "ls", "find", "grep", "analyze", "web_search", "web_fetch"];
+    let readonly_tools = [
+        "read",
+        "ls",
+        "find",
+        "grep",
+        "analyze",
+        "web_search",
+        "web_fetch",
+        "web_research",
+    ];
 
     for name in non_readonly_tools {
         let tool = tools_by_name
@@ -246,7 +255,7 @@ fn all_builtin_tools_construct_uniquely_and_classify_cleanly_under_inspector() {
         );
     }
 
-    for readonly_name in ["web_search", "web_fetch"] {
+    for readonly_name in ["web_search", "web_fetch", "web_research"] {
         let tool = &tools_by_name[readonly_name];
         let ctx = ToolInspectionContext {
             tool_call_id: format!("smart_{readonly_name}"),

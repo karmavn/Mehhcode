@@ -2446,6 +2446,7 @@ impl ToolInspectionManager {
                 ctx.tool_name.as_str(),
                 "web_fetch"
                     | "web_search"
+                    | "web_research"
                     | "read_mcp_resource"
                     | "list_mcp_resources"
                     | "list_mcp_resource_templates"
@@ -2518,7 +2519,9 @@ impl ToolInspectionManager {
     }
 
     fn check_sandbox_web_tool(&self, ctx: &ToolInspectionContext) -> Result<(), String> {
-        if ctx.tool_name.eq_ignore_ascii_case("web_search") {
+        if ctx.tool_name.eq_ignore_ascii_case("web_search")
+            || ctx.tool_name.eq_ignore_ascii_case("web_research")
+        {
             return self.check_sandbox_web_access(None);
         }
         if ctx.tool_name.eq_ignore_ascii_case("web_fetch") {

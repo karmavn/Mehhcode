@@ -805,6 +805,7 @@ fn test_agent_session_applies_web_settings() {
     );
     assert!(default_session.tools().iter().any(|t| t.name() == "web_search"));
     assert!(default_session.tools().iter().any(|t| t.name() == "web_fetch"));
+    assert!(default_session.tools().iter().any(|t| t.name() == "web_research"));
 
     let disabled_web = AgentSession::new_with_trust(
         dir.clone(),
@@ -822,6 +823,7 @@ fn test_agent_session_applies_web_settings() {
     );
     assert!(!disabled_web.tools().iter().any(|t| t.name() == "web_search"));
     assert!(!disabled_web.tools().iter().any(|t| t.name() == "web_fetch"));
+    assert!(!disabled_web.tools().iter().any(|t| t.name() == "web_research"));
 
     let _ = std::fs::remove_dir_all(dir);
 }

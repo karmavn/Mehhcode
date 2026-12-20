@@ -233,6 +233,7 @@ pub const CLAUDE_CODE_TOOLS: &[&str] = &[
     "TaskOutput",
     "TodoWrite",
     "WebFetch",
+    "WebResearch",
     "WebSearch",
 ];
 
@@ -3237,6 +3238,7 @@ event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,
     fn test_claude_code_name_roundtrip_snake_case() {
         assert_eq!(to_claude_code_name("web_search"), "WebSearch");
         assert_eq!(to_claude_code_name("web_fetch"), "WebFetch");
+        assert_eq!(to_claude_code_name("web_research"), "WebResearch");
 
         let declared = vec![
             ToolDefinition {
@@ -3251,9 +3253,16 @@ event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,
                 parameters: serde_json::json!({}),
                  input_examples: Vec::new(),
             },
+            ToolDefinition {
+                name: "web_research".to_string(),
+                description: "Research".to_string(),
+                parameters: serde_json::json!({}),
+                 input_examples: Vec::new(),
+            },
         ];
         assert_eq!(from_claude_code_name("WebSearch", &declared), "web_search");
         assert_eq!(from_claude_code_name("WebFetch", &declared), "web_fetch");
+        assert_eq!(from_claude_code_name("WebResearch", &declared), "web_research");
     }
 
     #[test]

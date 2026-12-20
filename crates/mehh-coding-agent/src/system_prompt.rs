@@ -157,10 +157,13 @@ fn build_system_prompt_with_context_slice(
 
     let has_web_search = tool_names.contains(&"web_search");
     let has_web_fetch = tool_names.contains(&"web_fetch");
+    let has_web_research = tool_names.contains(&"web_research");
 
     let preamble = match custom_prompt {
         Some(cp) if !cp.trim().is_empty() => cp.to_string(),
-        _ if has_web_search || has_web_fetch => DEFAULT_PREAMBLE_WEB.to_string(),
+        _ if has_web_search || has_web_fetch || has_web_research => {
+            DEFAULT_PREAMBLE_WEB.to_string()
+        }
         _ => DEFAULT_PREAMBLE_BASIC.to_string(),
     };
     sections.push(preamble);
@@ -201,17 +204,29 @@ fn build_system_prompt_with_context_slice(
             "Prefer `analyze` (`repo_map`, `symbols`, or `focus`) to inspect structure or symbol definitions before reading entire large files",
         );
     }
-    match (has_web_search, has_web_fetch) {
-        (true, true) => rules.push(
+    match (has_web_search, has_web_fetch, has_web_research) {
+        (true, true, true) => rules.push(
+            "You have live internet access via web_search, web_fetch, and web_research. Do not claim you lack internet access; use web_search for quick external queries, web_fetch for URLs, and web_research when several sources must be compared or verified.",
+        ),
+        (true, true, false) => rules.push(
             "You have live internet access via web_search and web_fetch. Do not claim you lack internet access; use web_search for external/current queries and web_fetch for URLs.",
         ),
-        (true, false) => rules.push(
+        (true, false, true) => rules.push(
+            "You have live internet access via web_search and web_research. Do not claim you lack internet access; use web_search for quick external queries and web_research when several sources must be compared or verified.",
+        ),
+        (false, true, true) => rules.push(
+            "You have live internet access via web_fetch and web_research. Do not claim you lack internet access; use web_fetch to read provided URLs and web_research for multi-source verification.",
+        ),
+        (true, false, false) => rules.push(
             "You have live internet access via web_search. Do not claim you lack internet access; use web_search for external or current queries.",
         ),
-        (false, true) => rules.push(
+        (false, true, false) => rules.push(
             "You have live internet access via web_fetch. Do not claim you lack internet access; use web_fetch to read provided URLs.",
         ),
-        (false, false) => {}
+        (false, false, true) => rules.push(
+            "You have live internet access via web_research. Do not claim you lack internet access; use web_research for multi-source research with citations.",
+        ),
+        (false, false, false) => {}
     }
     match harness_profile {
         crate::settings::HarnessProfile::Minimal => {}
@@ -464,6 +479,44 @@ mod tests {
         assert!(fetch_only.contains("live internet"));
         assert!(fetch_only.contains("Do not claim you lack internet access"));
         assert!(!fetch_only.contains("web_search"));
+        assert!(!fetch_only.contains("web_research"));
+
+        let research_only = build_system_prompt(Path::new("."), None, None, &["web_research"]);
+        assert!(research_only.contains("- web_research"));
+        assert!(research_only.contains("live internet"));
+        assert!(research_only.contains("Do not claim you lack internet access"));
+        assert!(!research_only.contains("web_search"));
+        assert!(!research_only.contains("web_fetch"));
+        assert!(research_only.starts_with(DEFAULT_PREAMBLE_WEB));
+
+        let sr = build_system_prompt(Path::new("."), None, None, &["web_search", "web_research"]);
+        assert!(sr.contains("web_search"));
+        assert!(sr.contains("web_research"));
+        assert!(!sr.contains("web_fetch"));
+
+        let fr = build_system_prompt(Path::new("."), None, None, &["web_fetch", "web_research"]);
+        assert!(fr.contains("web_fetch"));
+        assert!(fr.contains("web_research"));
+        assert!(!fr.contains("web_search"));
+
+        let all_three = build_system_prompt(
+            Path::new("."),
+            None,
+            None,
+            &["web_search", "web_fetch", "web_research"],
+        );
+        assert!(all_three.contains("web_search"));
+        assert!(all_three.contains("web_fetch"));
+        assert!(all_three.contains("web_research"));
+
+        let custom = build_system_prompt(
+            Path::new("."),
+            Some("Custom operator prompt."),
+            None,
+            &["web_research"],
+        );
+        assert!(custom.starts_with("Custom operator prompt."));
+        assert!(!custom.contains(DEFAULT_PREAMBLE_WEB));
     }
 
     #[test]

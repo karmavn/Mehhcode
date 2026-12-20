@@ -1079,6 +1079,7 @@ fn is_untrusted_tool_output(tool_name: &str, args: &serde_json::Map<String, serd
         tool_name,
         "web_fetch"
             | "web_search"
+            | "web_research"
             | "read_mcp_resource"
             | "list_mcp_resources"
             | "list_mcp_resource_templates"
@@ -1096,6 +1097,7 @@ fn is_untrusted_tool_output(tool_name: &str, args: &serde_json::Map<String, serd
                         n,
                         "web_fetch"
                             | "web_search"
+                            | "web_research"
                             | "read_mcp_resource"
                             | "list_mcp_resources"
                             | "list_mcp_resource_templates"

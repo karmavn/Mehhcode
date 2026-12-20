@@ -1538,17 +1538,30 @@ impl SubagentTool {
 pub(super) fn append_web_tool_guidance(sys: &mut String, tools: &[Arc<dyn AgentTool>]) {
     let has_search = tools.iter().any(|t| t.name() == "web_search");
     let has_fetch = tools.iter().any(|t| t.name() == "web_fetch");
-    match (has_search, has_fetch) {
-        (true, true) => sys.push_str(
+    let has_research = tools.iter().any(|t| t.name() == "web_research");
+    match (has_search, has_fetch, has_research) {
+        (true, true, true) => sys.push_str(
+            " You also have live web tools: use web_search to search external docs, projects, or current info, web_fetch to read HTTP/HTTPS URLs, and web_research for multi-source verification with citations.",
+        ),
+        (true, true, false) => sys.push_str(
             " You also have live web tools: use web_search to search external docs, projects, or current info, and web_fetch to read HTTP/HTTPS URLs.",
         ),
-        (true, false) => sys.push_str(
+        (true, false, true) => sys.push_str(
+            " You also have live web tools: use web_search for quick external searches and web_research for multi-source verification with citations.",
+        ),
+        (false, true, true) => sys.push_str(
+            " You also have live web tools: use web_fetch to fetch and read HTTP/HTTPS URLs and web_research for multi-source verification with citations.",
+        ),
+        (true, false, false) => sys.push_str(
             " You also have web_search available to search external docs, projects, or current info on the web.",
         ),
-        (false, true) => sys.push_str(
+        (false, true, false) => sys.push_str(
             " You also have web_fetch available to fetch and read HTTP/HTTPS URLs.",
         ),
-        (false, false) => {}
+        (false, false, true) => sys.push_str(
+            " You also have web_research available for multi-source research with citations.",
+        ),
+        (false, false, false) => {}
     }
 }
 

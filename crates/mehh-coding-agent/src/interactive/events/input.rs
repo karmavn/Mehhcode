@@ -55,11 +55,12 @@ pub(in crate::interactive) fn build_scoped_approval_rule(
         });
     }
 
-    if tool_name.eq_ignore_ascii_case("web_search") {
-        return Err(
-            "No rule saved: web_search queries cannot be safely auto-scoped to Always Allow"
-                .to_string(),
-        );
+    if tool_name.eq_ignore_ascii_case("web_search")
+        || tool_name.eq_ignore_ascii_case("web_research")
+    {
+        return Err(format!(
+            "No rule saved: {tool_name} queries cannot be safely auto-scoped to Always Allow"
+        ));
     }
 
     let lower = tool_name.to_ascii_lowercase();

@@ -98,6 +98,7 @@
       "crates/mehh-tools/src/read.rs",
       "crates/mehh-tools/src/undo_edit.rs",
       "crates/mehh-tools/src/web/fetch_tool.rs",
+      "crates/mehh-tools/src/web/research_tool.rs",
       "crates/mehh-tools/src/web/search_tool.rs",
       "crates/mehh-tools/src/write.rs"
     ],
