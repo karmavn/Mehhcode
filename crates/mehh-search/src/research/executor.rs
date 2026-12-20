@@ -97,6 +97,8 @@ pub(crate) async fn execute_with_progress(
         by_key: HashMap::new(),
         selected: Vec::new(),
         mapped_urls: Vec::new(),
+        denied: HashSet::new(),
+        warnings: std::sync::Mutex::new(Vec::new()),
     };
     let (queries, planned_with_llm) = run.plan(llm.as_ref()).await;
     let stages_completed = run.stages(queries).await;
@@ -157,6 +159,13 @@ struct Run<'a> {
     /// Candidates that will be reported, in admission order.
     selected: Vec<usize>,
     mapped_urls: Vec<String>,
+    /// `source_key`s the destination policy denied before fetching.
+    /// Denied candidates are excluded from selection, evidence and
+    /// source counts (their snippets never reach the report).
+    denied: HashSet<String>,
+    /// Every warning emitted during the run, mirroring the event stream
+    /// into the report itself.
+    warnings: std::sync::Mutex<Vec<String>>,
 }
 
 impl<'a> Run<'a> {
@@ -165,6 +174,9 @@ impl<'a> Run<'a> {
     }
 
     async fn warn(&self, message: String) {
+        if let Ok(mut warnings) = self.warnings.lock() {
+            warnings.push(message.clone());
+        }
         self.emit(ResearchEvent::Warning { message }).await;
     }
 
@@ -353,6 +365,8 @@ impl<'a> Run<'a> {
             // Crawl candidates are admitted one by one, with their pages.
             .filter(|&index| self.candidates[index].boundary.is_none())
             .filter(|&index| !self.is_alias(index))
+            // Policy-denied candidates never re-enter the report.
+            .filter(|&index| !self.denied.contains(&source_key(&self.candidates[index].url)))
             .collect();
         let room = limit.saturating_sub(self.selected.len());
         let admitted = self.ranked(free);
@@ -377,21 +391,52 @@ impl<'a> Run<'a> {
         let reader = &self.searcher.page_reader;
         let structured = self.options.depth >= 2;
         let max_chars = self.searcher.settings.search.raw_content_chars.max(1);
+        let policy = self.searcher.settings.outgoing.destination_policy.clone();
         let mut pending = FuturesUnordered::new();
         loop {
             while pending.len() < READ_CONCURRENCY && !queue.is_empty() {
+                let Some(index) = queue.pop_front() else {
+                    break;
+                };
+                let url = self.candidates[index].url.clone();
+                // Destination policy runs before budget is spent or any
+                // request is made: denied sources are skipped entirely
+                // (no fetch, no snippet source, no evidence).
+                if let Some(slot) = &policy {
+                    let denied = match Url::parse(&url) {
+                        Ok(parsed) => slot.check(&parsed, false).await.is_err(),
+                        Err(_) => false,
+                    };
+                    if denied {
+                        self.candidates[index].read_attempted = true;
+                        self.denied.insert(source_key(&url));
+                        // Sanitized skip note: host only, never the path.
+                        let host = Url::parse(&url)
+                            .ok()
+                            .and_then(|parsed| parsed.host_str().map(str::to_string))
+                            .unwrap_or_else(|| "unknown host".to_string());
+                        self.warn(format!("skipped {host}: destination denied by policy"))
+                            .await;
+                        continue;
+                    }
+                }
                 if !self.budget.try_consume_request() {
                     queue.clear();
                     break;
                 }
-                let Some(index) = queue.pop_front() else {
-                    break;
-                };
                 let candidate = &mut self.candidates[index];
                 candidate.read_attempted = true;
-                let (url, boundary) = (candidate.url.clone(), candidate.boundary.clone());
+                let boundary = candidate.boundary.clone();
+                let task_policy = policy.clone();
                 pending.push(async move {
-                    let page = read_page(reader, &url, boundary.as_ref(), structured, max_chars);
+                    let page = read_page(
+                        reader,
+                        &url,
+                        boundary.as_ref(),
+                        structured,
+                        max_chars,
+                        task_policy,
+                    );
                     (index, page.await)
                 });
             }
@@ -573,11 +618,13 @@ impl<'a> Run<'a> {
         planned_with_llm: bool,
         stages_completed: u8,
     ) -> (ResearchReport, bool) {
-        // A crawled page without its text was never evidence of anything.
+        // A crawled page without its text was never evidence of anything,
+        // and neither is a policy-denied candidate, however it was admitted.
         let candidates = &self.candidates;
         self.selected.retain(|&index| {
             let candidate = &candidates[index];
-            candidate.boundary.is_none() || candidate.fetched
+            (candidate.boundary.is_none() || candidate.fetched)
+                && !self.denied.contains(&source_key(&candidate.url))
         });
         self.admit(self.options.max_sources);
 
@@ -638,6 +685,10 @@ impl<'a> Run<'a> {
             stages_completed,
             extracted_records: records,
             mapped_urls: self.mapped_urls,
+            warnings: self
+                .warnings
+                .into_inner()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
             ..ResearchReport::default()
         };
         let has_progress = !full.sources.is_empty()
@@ -777,6 +828,7 @@ async fn read_page(
     boundary: Option<&Url>,
     structured: bool,
     max_chars: usize,
+    policy: Option<crate::network::DestinationPolicySlot>,
 ) -> Result<PageRead, String> {
     // External page providers return text only and never serve markup.
     if !structured || !reader.is_direct() {
@@ -841,6 +893,18 @@ async fn read_page(
             && !refreshed
             && page.url.as_deref() != Some(target.as_str())
         {
+            // The refresh target is a redirect the page chose: consult
+            // policy as a redirect hop, and keep the current page when
+            // denied instead of failing an allowed source.
+            if let Some(slot) = &policy {
+                let allowed = match Url::parse(&target) {
+                    Ok(parsed) => slot.check(&parsed, true).await.is_ok(),
+                    Err(_) => true,
+                };
+                if !allowed {
+                    return Ok(page);
+                }
+            }
             refreshed = true;
             url = target;
             continue;

@@ -21,7 +21,7 @@ pub(crate) const SEARCH_MEMO_MAX_ENTRIES: usize = 128;
 const SINGLE_FLIGHT_WORKER_TIMEOUT: Duration = Duration::from_secs(120);
 const PER_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(7);
 
-pub type ProgressFn = dyn Fn(&str) + Send + Sync;
+pub use super::types::ProgressFn;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SearchOutput {

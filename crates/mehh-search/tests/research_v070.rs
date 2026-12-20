@@ -731,3 +731,73 @@ async fn cancellation_stops_promptly_with_partial_results() {
     );
 }
 
+struct DenyAlphaHost;
+
+impl mehhsearch::network::DestinationPolicy for DenyAlphaHost {
+    fn check<'a>(
+        &'a self,
+        url: &'a reqwest::Url,
+        _is_redirect: bool,
+    ) -> futures::future::BoxFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            if url.host_str() == Some("alpha.example") {
+                Err("denied by policy".to_string())
+            } else {
+                Ok(())
+            }
+        })
+    }
+}
+
+#[tokio::test]
+async fn denied_source_host_is_skipped_and_never_fetched() {
+    let fixture = Fixture::start().await;
+    let mut settings = fixture.settings();
+    settings.outgoing.destination_policy =
+        Some(mehhsearch::network::DestinationPolicySlot::new(
+            Arc::new(DenyAlphaHost) as Arc<dyn mehhsearch::network::DestinationPolicy>
+        ));
+    let report = run_with(
+        &fixture,
+        settings,
+        ResearchRequest {
+            question: QUESTION.into(),
+            max_queries: Some(1),
+            depth: Some(2),
+            ..Default::default()
+        },
+    )
+    .await;
+
+    let sources = report["sources"].as_array().unwrap();
+    assert!(
+        sources
+            .iter()
+            .all(|source| !source["url"]
+                .as_str()
+                .unwrap()
+                .contains("alpha.example")),
+        "denied host excluded from sources: {report:#}"
+    );
+    assert!(
+        sources
+            .iter()
+            .any(|source| source["url"].as_str().unwrap().contains("beta.example")),
+        "allowed source still fetched: {report:#}"
+    );
+    let pages = fixture.pages();
+    assert!(
+        pages.iter().all(|page| !page.contains("alpha.example")),
+        "denied host received zero page fetches: {pages:?}"
+    );
+    let body = serde_json::to_string(&report).unwrap();
+    assert!(
+        body.contains("skipped alpha.example: destination denied by policy"),
+        "sanitized host-only skip note: {body}"
+    );
+    assert!(
+        !body.contains("alpha.example/guide"),
+        "denied page path must not leak into the report: {body}"
+    );
+}
+

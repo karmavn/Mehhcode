@@ -1,4 +1,8 @@
-//! Closed domain types for Mehhcode's keyless web search and extract engine.
+//! Closed domain types for Mehhcode's web search and extract engine.
+
+/// Progress callback for long-running web operations: receives coarse
+/// human-readable status lines. Callers without an event sink pass a no-op.
+pub type ProgressFn = dyn Fn(&str) + Send + Sync;
 
 use std::fmt;
 use std::time::Duration;

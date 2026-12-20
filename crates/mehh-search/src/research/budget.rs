@@ -617,6 +617,7 @@ fn trim(full: &ResearchReport, keep: &Keep, evidence: Option<EvidenceBundle>) ->
         depth: full.depth,
         stages_completed: full.stages_completed,
         budget_usage: full.budget_usage.clone(),
+        warnings: full.warnings.clone(),
     }
 }
 

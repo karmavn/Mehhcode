@@ -2319,6 +2319,9 @@ mod orchestration_tests {
         applicable: Option<ApplicabilityPredicate>,
         /// How long the fake engine takes, to exercise the bounded wait.
         delay: Option<Duration>,
+        /// When true, results are page-scoped (`<name>/page<pageno>/<i>`)
+        /// and the engine advertises paging, for deep-pages coverage.
+        page_scoped: bool,
     }
 
     impl FakeEngine {
@@ -2353,6 +2356,7 @@ mod orchestration_tests {
                 queries: std::sync::Mutex::new(Vec::new()),
                 applicable,
                 delay: None,
+                page_scoped: false,
             })
         }
 
@@ -2390,13 +2394,17 @@ mod orchestration_tests {
             if let Some(delay) = self.delay {
                 std::thread::sleep(delay);
             }
+            let mut paged = query.clone();
+            paged.pageno = pageno;
             self.parse(
                 &EngineResponse::new(200, "https://fake.invalid/", Vec::new()),
-                query,
+                &paged,
             )
         }
-        fn build_request(&self, query: &Query, _pageno: u32) -> Result<EngineRequest, EngineError> {
-            self.queries.lock().unwrap().push(query.clone());
+        fn build_request(&self, query: &Query, pageno: u32) -> Result<EngineRequest, EngineError> {
+            let mut recorded = query.clone();
+            recorded.pageno = pageno;
+            self.queries.lock().unwrap().push(recorded);
             if self.panic_on_build {
                 panic!("{} exploded while building a request", self.meta.name);
             }
@@ -2411,12 +2419,20 @@ mod orchestration_tests {
         fn parse(
             &self,
             _response: &EngineResponse,
-            _query: &Query,
+            query: &Query,
         ) -> Result<Vec<EngineItem>, EngineError> {
             Ok((0..self.results)
                 .map(|index| {
+                    let url = if self.page_scoped {
+                        format!(
+                            "{}/{}/page{}/{index}",
+                            self.result_origin, self.meta.name, query.pageno
+                        )
+                    } else {
+                        format!("{}/{}/{index}", self.result_origin, self.meta.name)
+                    };
                     EngineItem::Result(SearchResult::new(
-                        format!("{}/{}/{index}", self.result_origin, self.meta.name),
+                        url,
                         format!("{} result {index}", self.meta.name),
                     ))
                 })
@@ -2461,6 +2477,48 @@ mod orchestration_tests {
 
     fn searcher_for_routes(engine: EngineHandle) -> Searcher {
         searcher(vec![engine])
+    }
+
+    #[tokio::test]
+    async fn deep_pages_merge_distinct_page_two_and_three_hits_then_truncate() {
+        let mut paging = FakeEngine::build("paging", &["general"], 3, false);
+        {
+            let inner = Arc::get_mut(&mut paging).unwrap();
+            inner.meta.paging = true;
+            inner.page_scoped = true;
+        }
+        let mut searcher = searcher(vec![paging.clone()]);
+        Arc::get_mut(&mut searcher.settings)
+            .unwrap()
+            .search
+            .deep_pages = 2;
+        let mut request = SearchRequest::new(query("rust deep pages", &searcher.registry));
+        request.max_results = Some(9);
+        let response = searcher.search(request).await;
+        assert!(response.error.is_none(), "{:?}", response.error);
+        let urls: Vec<&str> = response.results.iter().map(|r| r.url.as_str()).collect();
+        assert_eq!(response.results.len(), 9, "{urls:?}");
+        assert!(
+            urls.iter().any(|url| url.contains("/page2/")),
+            "page-2 hits merged: {urls:?}"
+        );
+        assert!(
+            urls.iter().any(|url| url.contains("/page3/")),
+            "page-3 hits merged: {urls:?}"
+        );
+        let pagenos: Vec<u32> = paging
+            .queries
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|q| q.pageno)
+            .collect();
+        assert_eq!(pagenos, [1, 2, 3], "deep_pages=2 fetches two extra pages");
+        // Truncation to max_results still applies after the merge.
+        let mut capped = SearchRequest::new(query("rust deep pages", &searcher.registry));
+        capped.max_results = Some(4);
+        let capped = searcher.search(capped).await;
+        assert_eq!(capped.results.len(), 4, "{capped:?}");
     }
 
 

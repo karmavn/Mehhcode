@@ -21,6 +21,11 @@ pub struct CachedResponse {
     pub etag: Option<String>,
     /// `Last-Modified` validator from the origin, kept for revalidation.
     pub last_modified: Option<String>,
+    /// Every URL the request chain visited, initial URL first. Served
+    /// cache hits re-run destination policy over this chain, so a hop
+    /// that became denied after the fetch fails the hit instead of
+    /// serving the body.
+    pub redirect_chain: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -194,6 +199,7 @@ mod tests {
             body: std::sync::Arc::new(body.as_bytes().to_vec()),
             etag: None,
             last_modified: None,
+            redirect_chain: Vec::new(),
         }
     }
 
@@ -554,6 +560,7 @@ fn encode_response(response: &CachedResponse) -> Option<String> {
         // directions.
         "etag": response.etag,
         "last_modified": response.last_modified,
+        "redirect_chain": response.redirect_chain,
     });
     serde_json::to_string(&document).ok()
 }
@@ -595,6 +602,16 @@ fn decode_response(payload: &str) -> Option<CachedResponse> {
             .get("last_modified")
             .and_then(|value| value.as_str())
             .map(str::to_string),
+        redirect_chain: document
+            .get("redirect_chain")
+            .and_then(|value| value.as_array())
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| item.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default(),
     })
 }
 
@@ -1061,6 +1078,7 @@ mod valkey_tests {
             body: std::sync::Arc::new(b"hello".to_vec()),
             etag: Some("\"v1\"".into()),
             last_modified: Some("Thu, 01 Jan 2026 00:00:00 GMT".into()),
+            redirect_chain: vec!["https://example.test/".into()],
         };
         let payload = encode_response(&response).expect("encode");
         let decoded = decode_response(&payload).expect("decode");
@@ -1076,6 +1094,7 @@ mod valkey_tests {
             decoded.last_modified.as_deref(),
             Some("Thu, 01 Jan 2026 00:00:00 GMT")
         );
+        assert_eq!(decoded.redirect_chain, ["https://example.test/"]);
     }
 
     #[test]

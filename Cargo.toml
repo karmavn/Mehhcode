@@ -48,6 +48,7 @@ mehh-tui = { path = "crates/mehh-tui", version = "0.1.0" }
 mehh-mcp = { path = "crates/mehh-mcp", version = "0.1.0" }
 mehh-execpolicy = { path = "crates/mehh-execpolicy", version = "0.1.0" }
 mehh-sandbox = { path = "crates/mehh-sandbox", version = "0.1.0" }
+mehh-search = { path = "crates/mehh-search", version = "0.70.1", default-features = false }
 
 [workspace.lints.clippy]
 dbg_macro = "deny"

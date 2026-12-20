@@ -645,6 +645,10 @@ pub struct Search {
     /// How many extra result pages of the paging engines to merge into the
     /// answer. 0 (the default) only uses page 1; 1 adds page 2, and so on.
     pub deep_pages: u32,
+    /// Trust the configured engine endpoint hosts to answer with private
+    /// addresses (self-hosted engines). The embedded Mehhcode adapter turns
+    /// this off; engine destinations are then resolved like any other name.
+    pub trust_engine_hosts: bool,
     /// Run a site-scoped second pass when the named site is missing from the
     /// first pass (finds the reference page that a tutorial page outranks).
     pub site_scoped_retry: bool,
@@ -810,6 +814,7 @@ impl Default for Search {
             page_renderer_fallback: PageRendererFallback::default(),
             raw_content_max_bytes: crate::fetch::MAX_BODY_BYTES,
             deep_pages: 0,
+            trust_engine_hosts: true,
             site_scoped_retry: false,
             authority_weight: 8.0,
             embedding_weight: 2.5,
@@ -843,7 +848,7 @@ impl Default for Ui {
     }
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Outgoing {
     pub request_timeout: f64,
@@ -873,6 +878,41 @@ pub struct Outgoing {
     /// Per-host exceptions to `host_spacing_ms`, keyed by host or domain
     /// (`"wikipedia.org"` covers every edition). The most specific key wins.
     pub host_spacing_overrides: BTreeMap<String, u64>,
+    /// Optional async destination-policy hook consulted by the network
+    /// funnel (and the research executor) for every request and redirect
+    /// hop. Not part of the settings file format.
+    #[serde(skip)]
+    pub destination_policy: Option<crate::network::DestinationPolicySlot>,
+}
+
+// Manual Debug: `DestinationPolicySlot` wraps a trait object without a
+// `Debug` bound, and the hook must never leak into logs.
+impl std::fmt::Debug for Outgoing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Outgoing")
+            .field("request_timeout", &self.request_timeout)
+            .field("max_request_timeout", &self.max_request_timeout)
+            .field("useragent_suffix", &self.useragent_suffix)
+            .field("pool_connections", &self.pool_connections)
+            .field("pool_maxsize", &self.pool_maxsize)
+            .field("enable_http2", &self.enable_http2)
+            .field("verify", &self.verify)
+            .field("ca_bundle", &self.ca_bundle)
+            .field("retries", &self.retries)
+            .field("max_redirects", &self.max_redirects)
+            .field("keepalive_expiry", &self.keepalive_expiry)
+            .field("proxies", &self.proxies)
+            .field("using_tor_proxy", &self.using_tor_proxy)
+            .field("identified_ua", &self.identified_ua)
+            .field("contact", &self.contact)
+            .field("host_spacing_ms", &self.host_spacing_ms)
+            .field("host_spacing_overrides", &self.host_spacing_overrides)
+            .field(
+                "destination_policy",
+                &self.destination_policy.as_ref().map(|_| "set"),
+            )
+            .finish()
+    }
 }
 
 impl Default for Outgoing {
@@ -895,6 +935,7 @@ impl Default for Outgoing {
             contact: String::new(),
             host_spacing_ms: 0,
             host_spacing_overrides: BTreeMap::new(),
+            destination_policy: None,
         }
     }
 }

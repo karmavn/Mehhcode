@@ -10,7 +10,6 @@ description = "Mehhsearch metasearch engine embedded in Mehhcode (AGPL-3.0-or-la
 name = "mehhsearch"
 
 [dependencies]
-hyper-util = { version = "0.1.21", features = ["client-proxy"] }
 tokio = { version = "1", features = ["io-std", "io-util", "macros", "rt-multi-thread", "net", "process", "signal", "time", "sync"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "rustls-tls-native-roots", "http2", "json", "gzip", "brotli", "deflate", "cookies", "blocking"] }
 serde = { version = "1", features = ["derive"] }
@@ -20,7 +19,6 @@ yaml_serde = "0.10.7"
 scraper = "0.29"
 tiktoken = { version = "4.1.2", default-features = false, features = ["vocab-cl100k_base", "vocab-o200k_base"] }
 schemars = { version = "1", features = ["derive"] }
-http = "1"
 url = "2"
 percent-encoding = "2"
 futures = "0.3"

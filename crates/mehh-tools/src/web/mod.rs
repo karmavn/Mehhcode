@@ -1,5 +1,6 @@
 //! Built-in keyless web search and hybrid local-first web fetch tools.
 
+pub mod backend;
 pub mod fetch_tool;
 pub mod html_markdown;
 pub mod mcp_rpc;
@@ -307,6 +308,15 @@ pub struct WebRuntime {
     pub config: WebConfig,
     pub local_fetch_client: reqwest::Client,
     pub router: WebRouter,
+    /// Mehhsearch-backed search (memo + single-flight in `backend`).
+    pub search_backend: Arc<dyn backend::SearchBackend>,
+    /// Mehhsearch-backed research (deterministic pipeline, LLM off).
+    pub research_backend: Arc<dyn backend::ResearchBackend>,
+    /// Engine page reader, built independently of the searcher so public
+    /// fetches keep working when searcher construction fails. `None`
+    /// only when settings loading itself failed (runtime construction
+    /// already failed in that case).
+    pub page_reader: Option<mehhsearch::fetch::PageReader>,
 }
 
 /// Deferred initializer for [`WebRuntime`] so CLI startup pays zero HTTP/TLS setup unless a web tool runs.
@@ -352,21 +362,28 @@ impl WebRuntimeHandle {
 
 impl WebRuntime {
     /// Builds hardened HTTP clients and shared router; fails closed if client setup fails.
+    ///
+    /// Mehhsearch settings load failure fails the whole runtime (every web
+    /// tool dead, as with a client-build failure today). A later
+    /// searcher-construction failure degrades only search/research to
+    /// error stubs carrying the reason; the independent page reader (and
+    /// thus public fetch) keeps working.
     pub fn try_new(config: WebConfig) -> anyhow::Result<Self> {
+        let settings = backend::load_embedded_settings()
+            .map_err(|error| anyhow::anyhow!("mehhsearch settings: {error}"))?;
+        Self::try_new_with_settings(config, settings)
+    }
+
+    pub(crate) fn try_new_with_settings(
+        config: WebConfig,
+        settings: mehhsearch::settings::Settings,
+    ) -> anyhow::Result<Self> {
         let local_policy = config.local_dns_policy();
-        let local_client = build_safe_http_client(
-            local_policy,
-            Duration::from_secs(15),
-            None,
-        )?;
+        let local_client = build_safe_http_client(local_policy, Duration::from_secs(15), None)?;
         let router_client = if local_policy == DnsPolicy::PublicOnly {
             local_client.clone()
         } else {
-            build_safe_http_client(
-                DnsPolicy::PublicOnly,
-                Duration::from_secs(15),
-                None,
-            )?
+            build_safe_http_client(DnsPolicy::PublicOnly, Duration::from_secs(15), None)?
         };
         let router = WebRouter::with_native_config(
             config.endpoints.clone(),
@@ -375,27 +392,106 @@ impl WebRuntime {
             DnsPolicy::PublicOnly,
             config.url_policy_checker.clone(),
         );
-        Ok(Self {
+        let hardened = backend::hardened_settings(settings, config.url_policy_checker.clone());
+        // Built independently of the searcher, mirroring the aggregator's
+        // own construction, so public fetch survives a searcher failure.
+        let page_reader = mehhsearch::fetch::PageReader::from_settings(
+            &hardened.outgoing,
+            &hardened.fetch,
+            &[],
+        )
+        .map_err(|error| anyhow::anyhow!("mehhsearch page reader: {error}"))?
+        .with_max_body_bytes(hardened.search.raw_content_max_bytes)
+        .with_renderer(
+            hardened.search.page_renderer_command.clone(),
+            hardened.search.page_renderer_fallback,
+        )
+        .with_cache_ttl(Duration::from_secs(hardened.cache.ttl.max(1)));
+        Ok(Self::assemble(
             config,
-            local_fetch_client: local_client,
+            local_client,
             router,
-        })
+            Some(page_reader),
+            mehhsearch::aggregator::Searcher::new(hardened),
+        ))
+    }
+
+    /// Assemble the runtime around an already-built (or failed) searcher.
+    /// Searcher failure degrades search/research to error stubs carrying
+    /// the reason; the page reader is passed through untouched.
+    fn assemble(
+        config: WebConfig,
+        local_fetch_client: reqwest::Client,
+        router: WebRouter,
+        page_reader: Option<mehhsearch::fetch::PageReader>,
+        searcher: Result<mehhsearch::aggregator::Searcher, String>,
+    ) -> Self {
+        let (search_backend, research_backend): (
+            Arc<dyn backend::SearchBackend>,
+            Arc<dyn backend::ResearchBackend>,
+        ) = match searcher {
+            Ok(searcher) => {
+                let searcher = Arc::new(searcher);
+                (
+                    Arc::new(backend::MehhsearchBackend::new(searcher.clone())),
+                    Arc::new(backend::MehhsearchResearchBackend::new(searcher)),
+                )
+            }
+            Err(reason) => {
+                let reason = format!("mehhsearch unavailable: {reason}");
+                (
+                    Arc::new(backend::ErrorSearchBackend::new(reason.clone())),
+                    Arc::new(backend::ErrorResearchBackend::new(reason)),
+                )
+            }
+        };
+        Self {
+            config,
+            local_fetch_client,
+            router,
+            search_backend,
+            research_backend,
+            page_reader,
+        }
+    }
+
+    /// Searcher-free test runtime: fake backends plus a plain loopback
+    /// page reader, so loopback fetch tests pay no settings load.
+    #[cfg(test)]
+    pub(crate) fn for_tests(config: WebConfig) -> Self {
+        Self::for_tests_with_backends(config, None, None)
     }
 
     #[cfg(test)]
-    pub(crate) fn for_tests(config: WebConfig) -> Self {
+    pub(crate) fn for_tests_with_backend(
+        config: WebConfig,
+        search: Arc<dyn backend::SearchBackend>,
+    ) -> Self {
+        Self::for_tests_with_backends(config, Some(search), None)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_tests_with_research(
+        config: WebConfig,
+        research: Arc<dyn backend::ResearchBackend>,
+    ) -> Self {
+        Self::for_tests_with_backends(config, None, Some(research))
+    }
+
+    #[cfg(test)]
+    fn for_tests_with_backends(
+        config: WebConfig,
+        search: Option<Arc<dyn backend::SearchBackend>>,
+        research: Option<Arc<dyn backend::ResearchBackend>>,
+    ) -> Self {
         let local_client = build_safe_http_client(
             config.local_dns_policy(),
             Duration::from_secs(5),
             None,
         )
         .unwrap();
-        let router_client = build_safe_http_client(
-            DnsPolicy::AllowPrivate,
-            Duration::from_secs(5),
-            None,
-        )
-        .unwrap();
+        let router_client = build_safe_http_client(DnsPolicy::AllowPrivate, Duration::from_secs(5), None)
+            .unwrap();
         let router = WebRouter::with_native_config(
             config.endpoints.clone(),
             router_client.clone(),
@@ -407,6 +503,23 @@ impl WebRuntime {
             config,
             local_fetch_client: local_client,
             router,
+            search_backend: search.unwrap_or_else(|| {
+                Arc::new(backend::ErrorSearchBackend::new(
+                    "search backend not configured",
+                ))
+            }),
+            research_backend: research.unwrap_or_else(|| {
+                Arc::new(backend::ErrorResearchBackend::new(
+                    "research backend not configured",
+                ))
+            }),
+            page_reader: Some(
+                mehhsearch::fetch::PageReader::new(
+                    &mehhsearch::settings::Outgoing::default(),
+                    &[],
+                )
+                .unwrap(),
+            ),
         }
     }
 }
@@ -421,6 +534,9 @@ mod tests {
 
     #[tokio::test]
     async fn test_try_new_router_blocks_loopback_even_when_allow_private_urls_is_true() {
+        // Serialized against the settings-env test: `try_new` reads
+        // MEHHSEARCH_SETTINGS_PATH.
+        let _env_lock_guard = ENV_LOCK.lock().await;
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let accepted = Arc::new(AtomicBool::new(false));
@@ -460,5 +576,125 @@ mod tests {
             .unwrap_err();
         assert!(err.should_failover());
         assert!(!accepted.load(Ordering::SeqCst));
+    }
+
+    static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    fn env_lock() -> tokio::sync::MutexGuard<'static, ()> {
+        ENV_LOCK.blocking_lock()
+    }
+
+    #[test]
+    fn lazy_runtime_constructs_on_first_get() {
+        let _env_lock = env_lock();
+        let lazy = LazyWebRuntime::new(WebConfig::default());
+        // Construction is deferred: nothing is loaded or built yet, and the
+        // first `get()` resolves a complete runtime.
+        let runtime = lazy.get().unwrap();
+        assert!(runtime.page_reader.is_some());
+    }
+
+    #[test]
+    fn malformed_settings_file_fails_try_new() {
+        let _env_lock = env_lock();
+        let dir = std::env::temp_dir().join(format!(
+            "mehhsearch-settings-test-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.toml");
+        std::fs::write(&path, "[unclosed").unwrap();
+        let saved = std::env::var("MEHHSEARCH_SETTINGS_PATH").ok();
+        std::env::set_var("MEHHSEARCH_SETTINGS_PATH", &path);
+        let result = WebRuntime::try_new(WebConfig::default());
+        match saved {
+            Some(value) => std::env::set_var("MEHHSEARCH_SETTINGS_PATH", value),
+            None => std::env::remove_var("MEHHSEARCH_SETTINGS_PATH"),
+        }
+        std::fs::remove_dir_all(&dir).ok();
+        let error = match result {
+            Ok(_) => panic!("malformed settings must fail try_new"),
+            Err(error) => error,
+        };
+        assert!(
+            error.to_string().contains("mehhsearch settings"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn for_tests_with_backend_variants_wire_the_given_backends() {
+        let runtime = WebRuntime::for_tests_with_backend(
+            WebConfig::default(),
+            Arc::new(backend::ErrorSearchBackend::new("injected search")),
+        );
+        assert!(runtime.page_reader.is_some());
+        let runtime = WebRuntime::for_tests_with_research(
+            WebConfig::default(),
+            Arc::new(backend::ErrorResearchBackend::new("injected research")),
+        );
+        assert!(runtime.page_reader.is_some());
+    }
+
+    #[tokio::test]
+    async fn searcher_build_failure_is_isolated_to_the_backends() {
+        // Injected via the assemble seam: a real searcher cannot be made
+        // to fail on demand (the registry skips bad engines silently).
+        let local_client =
+            build_safe_http_client(DnsPolicy::AllowPrivate, Duration::from_secs(5), None).unwrap();
+        let router = WebRouter::with_native_config(
+            WebEndpoints::production(),
+            local_client.clone(),
+            local_client.clone(),
+            DnsPolicy::AllowPrivate,
+            None,
+        );
+        let runtime = WebRuntime::assemble(
+            WebConfig::default(),
+            local_client,
+            router,
+            Some(
+                mehhsearch::fetch::PageReader::new(
+                    &mehhsearch::settings::Outgoing::default(),
+                    &[],
+                )
+                .unwrap(),
+            ),
+            Err("injected searcher failure".to_string()),
+        );
+        // The independent page reader survives searcher construction failure.
+        assert!(runtime.page_reader.is_some());
+        let progress: Arc<super::types::ProgressFn> = Arc::new(|_| {});
+        let search_error = runtime
+            .search_backend
+            .search(
+                "anything",
+                5,
+                Duration::from_secs(2),
+                &CancellationToken::new(),
+                &*progress,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            search_error.contains("mehhsearch unavailable"),
+            "{search_error}"
+        );
+        let research_error = runtime
+            .research_backend
+            .research(
+                "anything",
+                5,
+                3,
+                Duration::from_secs(2),
+                &CancellationToken::new(),
+                &*progress,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            research_error.contains("mehhsearch unavailable"),
+            "{research_error}"
+        );
     }
 }

@@ -355,6 +355,20 @@ fn public_client_with_redirects(
     ))
 }
 
+/// Build the public page client with an injected resolver, for adapter
+/// routing tests that pin hostnames to loopback addresses. Public only so
+/// downstream crates can inject DNS overrides; not a production API.
+#[doc(hidden)]
+pub fn test_public_client(
+    outgoing: &crate::settings::Outgoing,
+    overrides: &[(String, SocketAddr)],
+    resolver: Arc<dyn Resolve>,
+) -> reqwest::Client {
+    public_client_with_resolver(outgoing, overrides, resolver)
+        .unwrap()
+        .0
+}
+
 /// Direct-only crawler client. Callers validate literal URLs and each redirect.
 pub fn public_blocking_client(user_agent: &str) -> Result<reqwest::blocking::Client, String> {
     if environment_proxy_configured() {

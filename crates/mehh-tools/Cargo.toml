@@ -8,6 +8,8 @@ license.workspace = true
 mehh-ai = { workspace = true }
 mehh-agent = { workspace = true }
 mehh-sandbox = { workspace = true }
+mehh-search.workspace = true
+futures = { workspace = true }
 anyhow = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }

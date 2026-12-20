@@ -127,6 +127,10 @@ pub struct ResearchReport {
     /// Checks of the `[n]` citations in `report`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub citation_checks: Vec<CitationCheck>,
+    /// Non-fatal run notes (failed reads, policy-skipped sources), in
+    /// emission order. Policy skip notes carry host only, never paths.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 /// Wire format of a streamed run.

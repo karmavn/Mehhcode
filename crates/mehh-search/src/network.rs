@@ -1,15 +1,15 @@
 //! HTTP layer, ported from `searx/network/`.
 //!
 //! Responsibilities kept from upstream: rotating user agents, per request
-//! timeout, proxies, a redirect limit, retries on transport errors and a
-//! response cache.
+//! timeout, a redirect limit, retries on transport errors and a
+//! response cache. Transports are direct-only in the embedded fork:
+//! configured and ambient proxies never route engine traffic.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use hyper_util::client::proxy::matcher::Matcher;
 use reqwest::dns::Resolve;
 use reqwest::header::{HeaderMap, HeaderValue};
 use sha2::{Digest, Sha256};
@@ -60,6 +60,39 @@ impl NetworkError {
     }
 }
 
+/// Async destination-policy hook consulted by the funnel for the initial
+/// URL (`is_redirect` = false) and every redirect hop (true), before any
+/// cache return and before sending. Fail closed: an `Err` aborts the
+/// request without contacting the destination.
+pub trait DestinationPolicy: Send + Sync {
+    fn check<'a>(
+        &'a self,
+        url: &'a reqwest::Url,
+        is_redirect: bool,
+    ) -> futures::future::BoxFuture<'a, Result<(), String>>;
+}
+
+/// Cloneable handle to a [`DestinationPolicy`], stored in
+/// [`crate::settings::Outgoing::destination_policy`].
+#[derive(Clone)]
+pub struct DestinationPolicySlot(Arc<dyn DestinationPolicy>);
+
+impl DestinationPolicySlot {
+    pub fn new(policy: Arc<dyn DestinationPolicy>) -> Self {
+        Self(policy)
+    }
+
+    pub async fn check(&self, url: &reqwest::Url, is_redirect: bool) -> Result<(), String> {
+        self.0.check(url, is_redirect).await
+    }
+}
+
+impl std::fmt::Debug for DestinationPolicySlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DestinationPolicySlot(..)")
+    }
+}
+
 /// Classify an HTTP status (with a body excerpt) the way upstream does.
 pub fn classify_status(status: u16, body: &str) -> FailureKind {
     let lowered = body.to_lowercase();
@@ -82,9 +115,6 @@ pub struct Network {
     /// Direct-only client for third-party media; no engine host exemptions.
     media_client: reqwest::Client,
     media_proxy_blocked: bool,
-    /// Clients that always use one proxy. Direct requests never use these.
-    proxied: std::sync::Mutex<std::collections::HashMap<ProxyKey, reqwest::Client>>,
-    /// Settings kept so a proxied client can be rebuilt on demand.
     outgoing: crate::settings::Outgoing,
     user_agents: Vec<String>,
     suffix: String,
@@ -101,23 +131,8 @@ pub struct Network {
     host_spacing_overrides: Vec<(String, Duration)>,
     /// Earliest start of the next request per host.
     host_slots: std::sync::Mutex<std::collections::HashMap<String, tokio::time::Instant>>,
-    /// Snapshot of reqwest's environment rules, including NO_PROXY.
-    system_proxy: Arc<Matcher>,
     /// Hosts of the enabled engine endpoints (base_url and search_url).
     engine_hosts: Arc<std::collections::BTreeSet<String>>,
-}
-
-#[derive(Eq, Hash, PartialEq)]
-enum ProxyKey {
-    Configured(String),
-    // The system matcher has at most one proxy per destination scheme.
-    System(String),
-}
-
-fn proxy_destination(url: &reqwest::Url) -> Result<http::Uri, NetworkError> {
-    url[..url::Position::AfterPort]
-        .parse()
-        .map_err(|_| NetworkError::Build("invalid engine destination".into()))
 }
 
 /// Decoded body bytes accepted from one engine response.
@@ -142,20 +157,15 @@ fn is_same_origin(previous: Option<&reqwest::Url>, target: &reqwest::Url) -> boo
 /// Whether an engine redirect may follow from `previous` to `target`.
 ///
 /// Same-origin hops are routine canonicalisation and keep a private endpoint
-/// working. Everything else has to be public; a proxy hides the real
-/// destination from the local resolver, and another configured engine is a
-/// trusted destination but never a redirect target.
+/// working. Everything else has to be public, and another configured engine
+/// is a trusted destination but never a redirect target.
 fn redirect_allowed(
     previous: Option<&reqwest::Url>,
     target: &reqwest::Url,
-    through_proxy: bool,
     engine_hosts: &std::collections::BTreeSet<String>,
 ) -> bool {
     if is_same_origin(previous, target) {
         return true;
-    }
-    if through_proxy {
-        return false;
     }
     let host = target
         .host_str()
@@ -211,72 +221,17 @@ fn configured_engine_hosts(settings: &Settings) -> Vec<String> {
     hosts
 }
 
-fn engine_redirect_policy(
-    max_redirects: usize,
-    direct: Option<Arc<Matcher>>,
-    engine_hosts: Arc<std::collections::BTreeSet<String>>,
-) -> reqwest::redirect::Policy {
-    reqwest::redirect::Policy::custom(move |attempt| {
-        if attempt.previous().len() >= max_redirects {
-            return attempt.error("too many redirects");
-        }
-        // A redirect must never switch from a NO_PROXY route to a
-        // destination that requires a proxy on the direct client.
-        let through_proxy = direct.as_ref().is_none_or(|matcher| {
-            proxy_destination(attempt.url()).map_or(true, |dst| matcher.intercept(&dst).is_some())
-        });
-        if !redirect_allowed(
-            attempt.previous().last(),
-            attempt.url(),
-            through_proxy,
-            &engine_hosts,
-        ) {
-            return attempt.error("redirect target is not an allowed destination");
-        }
-        attempt.follow()
-    })
-}
-
-
-fn configured_proxy(scheme: &str, address: &str) -> Result<reqwest::Proxy, NetworkError> {
-    // reqwest accepts some URLs that its proxy matcher silently ignores.
-    // A proxy-only client must never fall back to a direct connection.
-    let address = if address.contains("://") {
-        reqwest::Url::parse(address)
-    } else {
-        reqwest::Url::parse(&format!("http://{address}"))
-    }
-    .map_err(|_| NetworkError::Build("invalid proxy URL".into()))?;
-    if Matcher::builder()
-        .all(address.as_str())
-        .build()
-        .intercept(&http::Uri::from_static("https://example.invalid/"))
-        .is_none()
-    {
-        return Err(NetworkError::Build("unsupported proxy URL".into()));
-    }
-    match scheme.trim().to_ascii_lowercase().as_str() {
-        "all" => reqwest::Proxy::all(address),
-        "http" => reqwest::Proxy::http(address),
-        "https" => reqwest::Proxy::https(address),
-        other => {
-            return Err(NetworkError::Build(format!(
-                "unsupported proxy key {other:?}: use all, http or https"
-            )));
-        }
-    }
-    .map_err(|error| NetworkError::Build(error.to_string()))
-}
-
-/// Build a client from the outgoing settings, optionally through another proxy.
+/// Build the single direct-only funnel client. Proxies are never consulted:
+/// `no_proxy()` disables environment proxies, and the validating resolver
+/// (when given) sees every destination. Redirects are followed manually by
+/// [`Network::send`] so each hop can run the destination policy.
 fn build_client(
     outgoing: &crate::settings::Outgoing,
-    extra_proxy: Option<reqwest::Proxy>,
-    redirects: reqwest::redirect::Policy,
     resolver: Option<Arc<dyn Resolve>>,
 ) -> Result<reqwest::Client, NetworkError> {
     let mut builder = reqwest::Client::builder()
-        .redirect(redirects)
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
         .timeout(Duration::from_secs_f64(
             outgoing.max_request_timeout.max(1.0),
         ))
@@ -304,20 +259,7 @@ fn build_client(
         builder = builder.http1_only();
     }
     if let Some(resolver) = resolver {
-        // Engine proxy routing is handled by client_for. Validate every
-        // configured route at startup, including those not used yet.
-        for (scheme, address) in &outgoing.proxies {
-            configured_proxy(scheme, address)?;
-        }
-        builder = builder
-            .no_proxy()
-            .dns_resolver(Arc::new(SharedResolver(resolver)));
-    } else if let Some(proxy) = extra_proxy {
-        builder = builder.proxy(proxy);
-    } else {
-        for (scheme, address) in &outgoing.proxies {
-            builder = builder.proxy(configured_proxy(scheme, address)?);
-        }
+        builder = builder.dns_resolver(Arc::new(SharedResolver(resolver)));
     }
     builder
         .build()
@@ -327,29 +269,24 @@ fn build_client(
 impl Network {
     pub fn from_settings(settings: &Settings) -> Result<Self, NetworkError> {
         let outgoing = &settings.outgoing;
-        let hosts = configured_engine_hosts(settings);
+        // With engine hosts untrusted, every name goes through the public
+        // resolver — a private engine endpoint is then unreachable by DNS
+        // rule even before destination policy runs.
+        let hosts = if settings.search.trust_engine_hosts {
+            configured_engine_hosts(settings)
+        } else {
+            Vec::new()
+        };
         let resolver = crate::fetch::validated_resolver(hosts.clone());
         let engine_hosts = Arc::new(hosts.into_iter().collect::<std::collections::BTreeSet<_>>());
-        let system_proxy = Arc::new(Matcher::from_system());
-        let client = build_client(
-            outgoing,
-            None,
-            engine_redirect_policy(
-                outgoing.max_redirects,
-                outgoing.proxies.is_empty().then(|| system_proxy.clone()),
-                engine_hosts.clone(),
-            ),
-            Some(resolver),
-        )?;
+        let client = build_client(outgoing, Some(resolver))?;
         let (media_client, media_proxy_blocked) =
             crate::fetch::public_client(outgoing, &[]).map_err(NetworkError::Build)?;
         Ok(Self {
             client,
-            system_proxy,
             engine_hosts,
             media_client,
             media_proxy_blocked,
-            proxied: std::sync::Mutex::new(std::collections::HashMap::new()),
             outgoing: outgoing.clone(),
             user_agents: build_user_agents(),
             suffix: outgoing.useragent_suffix.clone(),
@@ -423,67 +360,6 @@ impl Network {
         Ok(())
     }
 
-    /// Pick the route before DNS. Only a client pinned to a single proxy
-    /// may resolve a private proxy name. A direct request to that same name
-    /// still uses the validating resolver.
-    fn client_for(&self, url: &str, proxy: Option<&str>) -> Result<reqwest::Client, NetworkError> {
-        let url = reqwest::Url::parse(url).map_err(|err| NetworkError::Build(err.to_string()))?;
-        let explicit = proxy
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .or_else(|| {
-                self.outgoing.proxies.iter().find_map(|(scheme, address)| {
-                    let scheme = scheme.trim();
-                    (scheme.eq_ignore_ascii_case("all")
-                        || scheme.eq_ignore_ascii_case(url.scheme()))
-                    .then_some(address.as_str())
-                })
-            });
-        if let Some(address) = explicit {
-            return self.proxy_client(ProxyKey::Configured(address.into()), || {
-                configured_proxy("all", address)
-            });
-        }
-        if self.outgoing.proxies.is_empty() {
-            if let Some(route) = self.system_proxy.intercept(&proxy_destination(&url)?) {
-                return self.proxy_client(ProxyKey::System(url.scheme().into()), || {
-                    let proxy = configured_proxy("all", &route.uri().to_string())?;
-                    Ok(if let Some(header) = route.basic_auth() {
-                        proxy.custom_http_auth(header.clone())
-                    } else if let Some((user, password)) = route.raw_auth() {
-                        proxy.basic_auth(user, password)
-                    } else {
-                        proxy
-                    })
-                });
-            }
-        }
-        Ok(self.client.clone())
-    }
-
-    fn proxy_client(
-        &self,
-        key: ProxyKey,
-        make_proxy: impl FnOnce() -> Result<reqwest::Proxy, NetworkError>,
-    ) -> Result<reqwest::Client, NetworkError> {
-        if let Ok(cache) = self.proxied.lock() {
-            if let Some(client) = cache.get(&key) {
-                return Ok(client.clone());
-            }
-        }
-        let configured = make_proxy()?;
-        let client = build_client(
-            &self.outgoing,
-            Some(configured),
-            engine_redirect_policy(self.outgoing.max_redirects, None, self.engine_hosts.clone()),
-            None,
-        )?;
-        if let Ok(mut cache) = self.proxied.lock() {
-            cache.insert(key, client.clone());
-        }
-        Ok(client)
-    }
-
     /// A different user agent on every call, like upstream's rotation.
     pub fn user_agent(&self) -> String {
         if let Some(identified) = &self.identified {
@@ -539,6 +415,23 @@ impl Network {
         .await
     }
 
+    /// Re-run destination policy over a stored redirect chain: the first
+    /// hop is an initial URL, every later hop a redirect. Entries cached
+    /// before chains were recorded have an empty chain and pass.
+    async fn check_redirect_chain(&self, chain: &[String]) -> Result<(), NetworkError> {
+        let Some(slot) = &self.outgoing.destination_policy else {
+            return Ok(());
+        };
+        for (index, raw) in chain.iter().enumerate() {
+            let url = reqwest::Url::parse(raw)
+                .map_err(|error| NetworkError::Build(error.to_string()))?;
+            slot.check(&url, index > 0)
+                .await
+                .map_err(NetworkError::Build)?;
+        }
+        Ok(())
+    }
+
     async fn fetch_inner(
         &self,
         request: EngineRequest,
@@ -564,8 +457,20 @@ impl Network {
             }
             self.media_client.clone()
         } else {
-            self.client_for(&request.url, proxy)?
+            // Direct-only transport: the per-request proxy argument is
+            // ignored; the adapter clears proxy settings besides.
+            self.client.clone()
         };
+        // Destination policy runs before any cache return and before
+        // sending: a denied initial URL never reaches the cache lookup
+        // result or the wire.
+        if let Some(slot) = &self.outgoing.destination_policy {
+            let initial = reqwest::Url::parse(&request.url)
+                .map_err(|error| NetworkError::Build(error.to_string()))?;
+            slot.check(&initial, false)
+                .await
+                .map_err(NetworkError::Build)?;
+        }
         let cache_key = cache
             .map(|_| request_cache_key(&request, proxy))
             .transpose()?;
@@ -577,6 +482,7 @@ impl Network {
                     .await
                     .map_err(|_| NetworkError::Timeout)?
                 {
+                    self.check_redirect_chain(&cached.redirect_chain).await?;
                     return Ok(cached_response(cached));
                 }
                 let guard = tokio::time::timeout_at(deadline, cache.request_lock(key).lock_owned())
@@ -587,6 +493,7 @@ impl Network {
                     .await
                     .map_err(|_| NetworkError::Timeout)?
                 {
+                    self.check_redirect_chain(&cached.redirect_chain).await?;
                     debug!(url = %request.url, "cache hit");
                     return Ok(cached_response(cached));
                 }
@@ -605,6 +512,13 @@ impl Network {
         } else {
             None
         };
+        // A stale entry whose stored chain is now denied must fail before
+        // any revalidation request is sent.
+        if revalidation.is_some() {
+            if let Some(stale) = &stale {
+                self.check_redirect_chain(&stale.redirect_chain).await?;
+            }
+        }
 
         let mut attempt = 0;
         loop {
@@ -629,7 +543,7 @@ impl Network {
                 Err(_) => return Err(NetworkError::Timeout),
             };
             match outcome {
-                Ok(response) => {
+                Ok((response, redirect_chain)) => {
                     if response.status == 304 && revalidation.is_some() {
                         // The origin confirms the stale body is unchanged:
                         // extend its TTL and reuse it without a download.
@@ -638,6 +552,10 @@ impl Network {
                                 revalidation = None;
                                 continue;
                             }
+                            // The stored chain is rechecked on the 304
+                            // path too: a hop denied since the fetch
+                            // fails the hit instead of serving it.
+                            self.check_redirect_chain(&stale.redirect_chain).await?;
                             if let (Some(cache), Some(key)) = (cache, cache_key.as_deref()) {
                                 if tokio::time::timeout_at(deadline, cache.refresh(key))
                                     .await
@@ -667,6 +585,7 @@ impl Network {
                                             &response.headers,
                                             "last-modified",
                                         ),
+                                        redirect_chain,
                                     },
                                 ),
                             )
@@ -719,6 +638,10 @@ impl Network {
         }
     }
 
+    /// Send one request, following redirects manually so every hop runs
+    /// the sync `redirect_allowed` rule and the async destination policy
+    /// before it is contacted. Returns the response and the full chain
+    /// of visited URLs (initial first) for the response cache.
     async fn send(
         &self,
         client: reqwest::Client,
@@ -726,8 +649,8 @@ impl Network {
         timeout: Duration,
         max_bytes: Option<usize>,
         revalidation: Option<&Revalidation>,
-    ) -> Result<EngineResponse, NetworkError> {
-        let method = match request.method {
+    ) -> Result<(EngineResponse, Vec<String>), NetworkError> {
+        let mut method = match request.method {
             Method::Get => reqwest::Method::GET,
             Method::Post => reqwest::Method::POST,
         };
@@ -768,61 +691,133 @@ impl Network {
             }
         }
 
-        let mut builder = client.request(method, &request.url).headers(headers);
-        if let Some(json) = &request.json {
-            builder = builder.json(json);
-        } else if request.method == Method::Post {
-            builder = builder.form(&request.form);
-        }
+        let deadline = tokio::time::Instant::now() + timeout;
+        let mut current_url = reqwest::Url::parse(&request.url)
+            .map_err(|error| NetworkError::Build(error.to_string()))?;
+        let mut chain = vec![current_url.to_string()];
+        let mut send_body = true;
 
-        let send = async {
-            let mut response = builder.send().await.map_err(|error| {
-                if error.is_timeout() {
-                    NetworkError::Timeout
-                } else {
-                    NetworkError::Transport(error.to_string())
-                }
-            })?;
-            let status = response.status().as_u16();
-            let final_url = response.url().to_string();
-            let mut headers = BTreeMap::new();
-            for (name, value) in response.headers().iter() {
-                if let Ok(value) = value.to_str() {
-                    headers.insert(name.as_str().to_lowercase(), value.to_string());
+        for hop in 0..=self.outgoing.max_redirects {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(NetworkError::Timeout);
+            }
+            let mut builder = client
+                .request(method.clone(), current_url.clone())
+                .headers(headers.clone());
+            if send_body {
+                if let Some(json) = &request.json {
+                    builder = builder.json(json);
+                } else if request.method == Method::Post {
+                    builder = builder.form(&request.form);
                 }
             }
-            let body = if let Some(limit) = max_bytes {
-                let mut body = Vec::new();
-                while let Some(chunk) = response
-                    .chunk()
-                    .await
-                    .map_err(|error| NetworkError::Transport(error.to_string()))?
-                {
-                    if chunk.len() > limit - body.len() {
-                        return Err(NetworkError::TooLarge(limit));
-                    }
-                    body.extend_from_slice(&chunk);
-                }
-                body
-            } else {
-                response
-                    .bytes()
-                    .await
-                    .map_err(|error| NetworkError::Transport(error.to_string()))?
-                    .to_vec()
-            };
-            Ok(EngineResponse {
-                status,
-                final_url,
-                headers,
-                body,
-            })
-        };
 
-        match tokio::time::timeout(timeout, send).await {
-            Ok(result) => result,
-            Err(_) => Err(NetworkError::Timeout),
+            enum SendOutcome {
+                Redirect { status: u16, location: String },
+                Body(EngineResponse),
+            }
+
+            let attempt_url = current_url.clone();
+            let attempt = async {
+                let mut response = builder.send().await.map_err(|error| {
+                    if error.is_timeout() {
+                        NetworkError::Timeout
+                    } else {
+                        NetworkError::Transport(error.to_string())
+                    }
+                })?;
+                let status = response.status().as_u16();
+                let mut response_headers = BTreeMap::new();
+                for (name, value) in response.headers().iter() {
+                    if let Ok(value) = value.to_str() {
+                        response_headers.insert(name.as_str().to_lowercase(), value.to_string());
+                    }
+                }
+                if matches!(status, 301 | 302 | 303 | 307 | 308) {
+                    if let Some(location) = response_headers
+                        .get("location")
+                        .filter(|location| !location.trim().is_empty())
+                        .cloned()
+                    {
+                        return Ok(SendOutcome::Redirect { status, location });
+                    }
+                }
+                let body = if let Some(limit) = max_bytes {
+                    let mut body = Vec::new();
+                    while let Some(chunk) = response
+                        .chunk()
+                        .await
+                        .map_err(|error| NetworkError::Transport(error.to_string()))?
+                    {
+                        if chunk.len() > limit - body.len() {
+                            return Err(NetworkError::TooLarge(limit));
+                        }
+                        body.extend_from_slice(&chunk);
+                    }
+                    body
+                } else {
+                    response
+                        .bytes()
+                        .await
+                        .map_err(|error| NetworkError::Transport(error.to_string()))?
+                        .to_vec()
+                };
+                Ok(SendOutcome::Body(EngineResponse {
+                    status,
+                    final_url: attempt_url.to_string(),
+                    headers: response_headers,
+                    body,
+                }))
+            };
+
+            let outcome = match tokio::time::timeout(remaining, attempt).await {
+                Ok(result) => result?,
+                Err(_) => return Err(NetworkError::Timeout),
+            };
+            match outcome {
+                SendOutcome::Body(response) => return Ok((response, chain)),
+                SendOutcome::Redirect { status, location } => {
+                    if hop >= self.outgoing.max_redirects {
+                        return Err(NetworkError::Transport("too many redirects".into()));
+                    }
+                    let target = current_url
+                        .join(&location)
+                        .map_err(|error| NetworkError::Build(error.to_string()))?;
+                    if !redirect_allowed(Some(&current_url), &target, &self.engine_hosts) {
+                        return Err(NetworkError::Transport(
+                            "redirect target is not an allowed destination".into(),
+                        ));
+                    }
+                    if let Some(slot) = &self.outgoing.destination_policy {
+                        slot.check(&target, true)
+                            .await
+                            .map_err(NetworkError::Build)?;
+                    }
+                    // Method/body semantics: 303 always becomes a bodyless
+                    // GET; 301/302 turn POST into GET; 307/308 resend the
+                    // method and body unchanged.
+                    match status {
+                        303 => {
+                            method = reqwest::Method::GET;
+                            send_body = false;
+                        }
+                        301 | 302 if method == reqwest::Method::POST => {
+                            method = reqwest::Method::GET;
+                            send_body = false;
+                        }
+                        _ => {}
+                    }
+                    if !is_same_origin(Some(&current_url), &target) {
+                        headers.remove(reqwest::header::AUTHORIZATION);
+                        headers.remove(reqwest::header::COOKIE);
+                    }
+                    current_url = target;
+                    chain.push(current_url.to_string());
+                }
+            }
         }
+        Err(NetworkError::Transport("too many redirects".into()))
     }
 }
 
@@ -1002,135 +997,8 @@ fn build_user_agents() -> Vec<String> {
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn invalid_engine_proxy_does_not_contact_origin() {
-        use axum::Router;
-        use std::sync::Arc;
 
-        let calls = Arc::new(AtomicUsize::new(0));
-        let requests = Arc::clone(&calls);
-        let app = Router::new().fallback(move || {
-            requests.fetch_add(1, Ordering::Relaxed);
-            async { "origin" }
-        });
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}/", listener.local_addr().unwrap());
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let mut network = Network::from_settings(&Settings::defaults()).unwrap();
-        network.client = reqwest::Client::builder().no_proxy().build().unwrap();
 
-        let result = network
-            .fetch(
-                EngineRequest::get(url),
-                Duration::from_secs(2),
-                None,
-                Some("http://[::1"),
-            )
-            .await;
-        assert!(matches!(result, Err(NetworkError::Build(_))));
-        assert!(matches!(
-            network.client_for("http://example.invalid/", Some("ftp://localhost:9000")),
-            Err(NetworkError::Build(_))
-        ));
-        server.abort();
-        assert_eq!(calls.load(Ordering::Relaxed), 0);
-    }
-
-    #[tokio::test]
-    async fn engine_proxy_overrides_global_proxy() {
-        use axum::Router;
-
-        let mut proxies = Vec::new();
-        let mut servers = Vec::new();
-        for name in ["global", "engine"] {
-            let app = Router::new().fallback(move || async move { name });
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            proxies.push(format!(
-                "http://localhost:{}",
-                listener.local_addr().unwrap().port()
-            ));
-            servers.push(tokio::spawn(async move {
-                axum::serve(listener, app).await.unwrap()
-            }));
-        }
-        let mut settings = Settings::defaults();
-        settings
-            .outgoing
-            .proxies
-            .insert("http".into(), proxies[0].clone());
-        let network = Network::from_settings(&settings).unwrap();
-        let mut responses = Vec::new();
-        for proxy in [None, Some(proxies[1].as_str()), Some(proxies[1].as_str())] {
-            responses.push(
-                network
-                    .fetch(
-                        EngineRequest::get("http://example.invalid/"),
-                        Duration::from_secs(2),
-                        None,
-                        proxy,
-                    )
-                    .await,
-            );
-        }
-        for server in servers {
-            server.abort();
-        }
-        let bodies: Vec<_> = responses
-            .into_iter()
-            .map(|response| response.unwrap().text().to_string())
-            .collect();
-        assert_eq!(bodies, ["global", "engine", "engine"]);
-    }
-
-    #[tokio::test]
-    async fn system_proxy_is_trusted_only_for_proxied_requests() {
-        use axum::Router;
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let calls = Arc::new(AtomicUsize::new(0));
-        let requests = calls.clone();
-        let app = Router::new().fallback(move |headers: HeaderMap| async move {
-            requests.fetch_add(1, Ordering::Relaxed);
-            headers
-                .get(reqwest::header::PROXY_AUTHORIZATION)
-                .map(|v| v.to_str().unwrap().to_owned())
-                .unwrap_or_default()
-        });
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let mut settings = Settings::defaults();
-        settings.outgoing.retries = 0;
-        let mut network = Network::from_settings(&settings).unwrap();
-        // Inject the same rules as HTTP_PROXY and NO_PROXY without mutating
-        // process-wide environment variables during concurrent tests.
-        network.system_proxy = Arc::new(
-            Matcher::builder()
-                .http(format!("http://a:b@localhost:{port}"))
-                .no("localhost")
-                .build(),
-        );
-        let response = network
-            .fetch(
-                EngineRequest::get("http://example.invalid/"),
-                Duration::from_secs(2),
-                None,
-                None,
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.text(), "Basic YTpi");
-        let direct = network
-            .fetch(
-                EngineRequest::get(format!("http://localhost:{port}/")),
-                Duration::from_secs(2),
-                None,
-                None,
-            )
-            .await;
-        server.abort();
-        assert!(matches!(direct, Err(NetworkError::Transport(_))));
-        assert_eq!(calls.load(Ordering::Relaxed), 1);
-    }
 
     #[tokio::test]
     async fn cached_responses_respect_request_cookies_headers_and_forms() {
@@ -1698,40 +1566,14 @@ mod tests {
         let file = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(file.path(), b"not a certificate").unwrap();
         outgoing.ca_bundle = Some(file.path().to_string_lossy().into_owned());
-        assert!(build_client(&outgoing, None, reqwest::redirect::Policy::none(), None).is_err());
+        assert!(build_client(&outgoing, None).is_err());
         outgoing.ca_bundle = Some("/nonexistent/mehhsearch-ca.pem".into());
-        assert!(build_client(&outgoing, None, reqwest::redirect::Policy::none(), None).is_err());
+        assert!(build_client(&outgoing, None).is_err());
         assert!(outgoing.verify);
     }
 
 
 
-    #[test]
-    fn proxy_keys_select_the_scheme_they_name() {
-        let mut outgoing = crate::settings::Outgoing::default();
-        outgoing
-            .proxies
-            .insert("https".into(), "socks5h://127.0.0.1:9050".into());
-        assert!(
-            build_client(&outgoing, None, reqwest::redirect::Policy::none(), None).is_ok(),
-            "an https-only route must build"
-        );
-
-        outgoing.proxies.clear();
-        outgoing
-            .proxies
-            .insert("fpt".into(), "socks5h://127.0.0.1:9050".into());
-        // A typo used to be accepted silently and then applied to every
-        // scheme, which changed the egress route without any signal.
-        let error = match build_client(&outgoing, None, reqwest::redirect::Policy::none(), None) {
-            Ok(_) => panic!("an unknown proxy key is a configuration error"),
-            Err(error) => error,
-        };
-        assert!(
-            error.to_string().contains("unsupported proxy key"),
-            "{error}"
-        );
-    }
 
     #[test]
     fn user_agents_are_diverse_and_plausible() {
@@ -1739,7 +1581,6 @@ mod tests {
             client: reqwest::Client::new(),
             media_client: reqwest::Client::new(),
             media_proxy_blocked: false,
-            proxied: std::sync::Mutex::new(std::collections::HashMap::new()),
             outgoing: crate::settings::Outgoing::default(),
             user_agents: build_user_agents(),
             suffix: String::new(),
@@ -1750,7 +1591,6 @@ mod tests {
             host_spacing: Duration::ZERO,
             host_spacing_overrides: Vec::new(),
             host_slots: std::sync::Mutex::new(std::collections::HashMap::new()),
-            system_proxy: Arc::new(Matcher::from_system()),
             engine_hosts: Arc::new(std::collections::BTreeSet::new()),
         };
         let first = network.user_agent();
@@ -2082,20 +1922,16 @@ mod tests {
         let mut hosts = BTreeSet::new();
         hosts.insert("engine.lan".to_string());
 
-        assert!(redirect_allowed(Some(&engine), &same, false, &hosts));
-        assert!(redirect_allowed(Some(&engine), &public, false, &hosts));
+        assert!(redirect_allowed(Some(&engine), &same, &hosts));
+        assert!(redirect_allowed(Some(&engine), &public, &hosts));
         assert!(
-            !redirect_allowed(Some(&engine), &public, true, &hosts),
-            "a proxy hides the destination from the resolver"
-        );
-        assert!(
-            !redirect_allowed(Some(&engine), &trusted, false, &hosts),
+            !redirect_allowed(Some(&engine), &trusted, &hosts),
             "another configured engine is not a redirect target"
         );
     }
 
-    /// The redirect rule with no proxy and no configured engine hosts.
+    /// The redirect rule with no configured engine hosts.
     fn allowed_by_default(previous: Option<&reqwest::Url>, target: &reqwest::Url) -> bool {
-        redirect_allowed(previous, target, false, &std::collections::BTreeSet::new())
+        redirect_allowed(previous, target, &std::collections::BTreeSet::new())
     }
 }
