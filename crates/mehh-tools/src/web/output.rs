@@ -25,15 +25,70 @@ pub struct FormattedOutput {
     pub spilled_path: Option<PathBuf>,
 }
 
+const UNRESPONSIVE_NOTE_MAX_NAMES: usize = 5;
+const UNRESPONSIVE_NAME_MAX_CHARS: usize = 64;
+
 /// Formats search hits into OpenCode-style Markdown blocks, capping inline length on UTF-8 char boundaries.
 pub fn format_search_results(hits: &[SearchHit]) -> FormattedOutput {
-    if hits.is_empty() {
+    format_search_outcome(hits, &[], &[], &[])
+}
+
+/// Formats a full search outcome (answers, corrections, hits, and a capped
+/// degraded-source note) under the shared [`SEARCH_INLINE_MAX_CHARS`] budget.
+pub fn format_search_outcome(
+    hits: &[SearchHit],
+    answers: &[String],
+    corrections: &[String],
+    unresponsive: &[String],
+) -> FormattedOutput {
+    let clean_answers: Vec<&str> = answers
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let clean_corrections: Vec<&str> = corrections
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    if hits.is_empty()
+        && clean_answers.is_empty()
+        && clean_corrections.is_empty()
+        && unresponsive.is_empty()
+    {
         return FormattedOutput {
             text: NO_SEARCH_RESULTS.to_string(),
             truncated: false,
             spilled_path: None,
         };
     }
+
+    let degraded_note = if unresponsive.is_empty() {
+        None
+    } else {
+        let shown: Vec<String> = unresponsive
+            .iter()
+            .take(UNRESPONSIVE_NOTE_MAX_NAMES)
+            .map(|name| {
+                let trimmed = name.trim();
+                let mut clipped: String = trimmed.chars().take(UNRESPONSIVE_NAME_MAX_CHARS).collect();
+                if trimmed.chars().count() > UNRESPONSIVE_NAME_MAX_CHARS {
+                    clipped.push('…');
+                }
+                clipped
+            })
+            .collect();
+        let extra = unresponsive.len().saturating_sub(shown.len());
+        if extra > 0 {
+            Some(format!(
+                "Some sources unavailable: {} (+{extra} more)",
+                shown.join(", ")
+            ))
+        } else {
+            Some(format!("Some sources unavailable: {}", shown.join(", ")))
+        }
+    };
 
     let estimated_bytes: usize = hits
         .iter()
@@ -45,54 +100,80 @@ pub fn format_search_results(hits: &[SearchHit]) -> FormattedOutput {
                 + 16
         })
         .sum();
-    let mut full = String::with_capacity(estimated_bytes);
-    for (idx, hit) in hits.iter().enumerate() {
-        if idx > 0 {
-            full.push_str("\n\n");
+    let mut body = String::with_capacity(estimated_bytes + 128);
+    if !clean_answers.is_empty() {
+        body.push_str("## Answer\n\n");
+        body.push_str(&clean_answers.join("\n\n"));
+    }
+    if !clean_corrections.is_empty() {
+        if !body.is_empty() {
+            body.push_str("\n\n");
         }
-        let title_raw = hit.title.as_deref().unwrap_or(&hit.url);
-        let title = sanitize_markdown_link_label(title_raw);
-        let url = sanitize_markdown_link_url(&hit.url);
-        full.push_str("## [");
-        full.push_str(&title);
-        full.push_str("](");
-        full.push_str(&url);
-        full.push(')');
-        if let Some(ref published) = hit.published {
-            full.push_str("\nPublished: ");
-            full.push_str(published);
+        body.push_str("Correction: ");
+        body.push_str(&clean_corrections.join("; "));
+    }
+    if hits.is_empty() {
+        if clean_answers.is_empty() {
+            if !body.is_empty() {
+                body.push_str("\n\n");
+            }
+            body.push_str(NO_SEARCH_RESULTS);
         }
-        if let Some(ref content) = hit.content {
-            full.push_str("\n\n");
-            full.push_str(content);
+    } else {
+        for hit in hits {
+            if !body.is_empty() {
+                body.push_str("\n\n");
+            }
+            let title_raw = hit.title.as_deref().unwrap_or(&hit.url);
+            let title = sanitize_markdown_link_label(title_raw);
+            let url = sanitize_markdown_link_url(&hit.url);
+            body.push_str("## [");
+            body.push_str(&title);
+            body.push_str("](");
+            body.push_str(&url);
+            body.push(')');
+            if let Some(ref published) = hit.published {
+                body.push_str("\nPublished: ");
+                body.push_str(published);
+            }
+            if let Some(ref content) = hit.content {
+                body.push_str("\n\n");
+                body.push_str(content);
+            }
         }
     }
 
-    if full.len() <= SEARCH_INLINE_MAX_CHARS {
+    let suffix_len = degraded_note.as_ref().map_or(0, |n| n.chars().count() + 2);
+    let body_chars = body.chars().count();
+    if body_chars + suffix_len <= SEARCH_INLINE_MAX_CHARS {
+        if let Some(ref note) = degraded_note {
+            if !body.is_empty() {
+                body.push_str("\n\n");
+            }
+            body.push_str(note);
+        }
         return FormattedOutput {
-            text: full,
+            text: body,
             truncated: false,
             spilled_path: None,
         };
     }
 
-    let total_chars = full.chars().count();
-    if total_chars <= SEARCH_INLINE_MAX_CHARS {
-        return FormattedOutput {
-            text: full,
-            truncated: false,
-            spilled_path: None,
-        };
-    }
-
-    let cut = byte_index_at_char(full.as_str(), SEARCH_INLINE_MAX_CHARS);
-    full.truncate(cut);
-    let _ = write!(
-        full,
+    let total_chars = body_chars + suffix_len;
+    let marker = format!(
         "\n\n[Search output truncated at {SEARCH_INLINE_MAX_CHARS} of {total_chars} chars]"
     );
+    let reserve = suffix_len + marker.chars().count();
+    let budget = SEARCH_INLINE_MAX_CHARS.saturating_sub(reserve);
+    let cut = byte_index_at_char(body.as_str(), budget);
+    body.truncate(cut);
+    body.push_str(&marker);
+    if let Some(ref note) = degraded_note {
+        body.push_str("\n\n");
+        body.push_str(note);
+    }
     FormattedOutput {
-        text: full,
+        text: body,
         truncated: true,
         spilled_path: None,
     }
@@ -892,6 +973,18 @@ mod tests {
         assert!(out.truncated);
         assert!(out.text.starts_with("## [Reqwest](https://docs.rs/reqwest)\nPublished: 2026-01-01"));
         assert!(out.text.contains("Search output truncated at 16000"));
+
+        let oversized = format_search_outcome(
+            &hits,
+            &["Direct answer".to_string()],
+            &["did you mean".to_string()],
+            &["a".to_string(), "b".to_string()],
+        );
+        assert!(oversized.truncated);
+        assert!(oversized.text.chars().count() <= SEARCH_INLINE_MAX_CHARS);
+        assert!(oversized.text.starts_with("## Answer\n\nDirect answer"));
+        assert!(oversized.text.contains("Correction: did you mean"));
+        assert!(oversized.text.contains("Some sources unavailable: a, b"));
     }
 
     #[tokio::test]
