@@ -15,6 +15,20 @@ REQUIRED_SIZES = (10, 50, 100, 200)
 SAMPLES_PER_SIZE = 7
 REQUIRED_SOURCES = ("session", "loop")
 REQUIRED_STAT_KEYS = ("cow_clones", "explicit_clones", "growths", "allocations")
+REPO_ROOT = Path(__file__).resolve().parent.parent.parent
+
+
+def _is_nonneg_int(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool) and val >= 0
+
+
+def _is_nonneg_finite_number(val: Any) -> bool:
+    return (
+        isinstance(val, (int, float))
+        and not isinstance(val, bool)
+        and math.isfinite(float(val))
+        and float(val) >= 0.0
+    )
 
 
 def _percentile(values: list[float], pct: float) -> float:
@@ -37,20 +51,20 @@ def validate_micro(rows: list[dict[str, Any]]) -> None:
         if not isinstance(row, dict):
             raise ValueError(f"Invalid microbench row: {row!r}")
         turns = row.get("turns")
-        if turns not in REQUIRED_SIZES:
+        if not _is_nonneg_int(turns) or turns not in REQUIRED_SIZES:
             raise ValueError(f"Unexpected turns count: {turns!r}")
-        if row.get("provider_calls") != turns:
+        if not _is_nonneg_int(row.get("provider_calls")) or row.get("provider_calls") != turns:
             raise ValueError(
                 f"provider_calls {row.get('provider_calls')!r} != turns {turns!r}"
             )
-        if row.get("owned_calls") != 0:
+        if not _is_nonneg_int(row.get("owned_calls")) or row.get("owned_calls") != 0:
             raise ValueError(f"Expected owned_calls == 0, got {row.get('owned_calls')!r}")
-        if row.get("retained_requests") != 0:
+        if not _is_nonneg_int(row.get("retained_requests")) or row.get("retained_requests") != 0:
             raise ValueError(
                 f"Expected retained_requests == 0, got {row.get('retained_requests')!r}"
             )
         wall = row.get("wall_ms")
-        if not isinstance(wall, (int, float)) or math.isnan(wall) or wall < 0:
+        if not _is_nonneg_finite_number(wall):
             raise ValueError(f"Invalid wall_ms: {wall!r}")
         for src in REQUIRED_SOURCES:
             stats = row.get(src)
@@ -58,7 +72,7 @@ def validate_micro(rows: list[dict[str, Any]]) -> None:
                 raise ValueError(f"Missing measurement source '{src}' in row for turns={turns}")
             for key in REQUIRED_STAT_KEYS:
                 val = stats.get(key)
-                if not isinstance(val, int) or val < 0:
+                if not _is_nonneg_int(val):
                     raise ValueError(f"Invalid {src}.{key}: {val!r}")
         points = row.get("measurement_points")
         if not isinstance(points, list) or not points:
@@ -133,7 +147,7 @@ def run_micro(out_dir: Path) -> Path:
         "--nocapture",
         "--test-threads=1",
     ]
-    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    proc = subprocess.run(cmd, cwd=REPO_ROOT, capture_output=True, text=True, check=False)
     if proc.returncode != 0:
         sys.stderr.write(proc.stdout)
         sys.stderr.write(proc.stderr)

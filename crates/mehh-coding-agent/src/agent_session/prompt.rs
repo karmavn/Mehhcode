@@ -1137,17 +1137,10 @@ impl AgentSession {
                 ) = {
                     let mut mgr = mehh_ai::lock_recover(&lead_worker);
                     let is_empty_assistant = turn_ctx.assistant_message.content.is_empty();
-                    let rep_count = turn_ctx
+                    let repetition_detected = turn_ctx
                         .tool_results
                         .iter()
-                        .filter(|r| crate::tool_inspection::is_repetition_block_result(r))
-                        .count() as u64;
-                    if rep_count > 0 {
-                        if let Some(ref ledger) = turn_usage_ledger {
-                            ledger.record_repetition_loop_events(rep_count);
-                        }
-                    }
-                    let repetition_detected = rep_count > 0;
+                        .any(crate::tool_inspection::is_repetition_block_result);
                     let is_repetition_break = is_empty_assistant || repetition_detected;
                     mgr.record_turn_outcome(stop_reason, is_repetition_break);
 
@@ -1560,6 +1553,36 @@ impl AgentSession {
             .await
     }
 
+    pub(super) fn wrap_bench_event_listener(
+        &self,
+        on_event: Option<Arc<dyn Fn(AgentEvent) + Send + Sync>>,
+    ) -> Option<Arc<dyn Fn(AgentEvent) + Send + Sync>> {
+        let Some(ledger) = self.usage_ledger_snapshot() else {
+            return on_event;
+        };
+        let record_turn_end = move |event: &AgentEvent| {
+            if let AgentEvent::TurnEnd { tool_results, .. } = event {
+                ledger.record_turn();
+                let rep_count = tool_results
+                    .iter()
+                    .filter(|r| crate::tool_inspection::is_repetition_block_result(r))
+                    .count() as u64;
+                if rep_count > 0 {
+                    ledger.record_repetition_loop_events(rep_count);
+                }
+            }
+        };
+        match on_event {
+            Some(inner) => Some(Arc::new(move |event: AgentEvent| {
+                record_turn_end(&event);
+                inner(event);
+            })),
+            None => Some(Arc::new(move |event: AgentEvent| {
+                record_turn_end(&event);
+            })),
+        }
+    }
+
     /// Sends user content through the agent loop with explicit control over whether
     /// `/skill:` and `/template` expansion runs on the input text.
     pub async fn prompt_content_with_expand(
@@ -1598,21 +1621,7 @@ impl AgentSession {
         const MAX_OVERFLOW_RETRIES: u8 = 3;
         let mut overflow_streak: u8 = 0;
         let mut combined_prefix: Vec<Message> = Vec::new();
-        let on_event: Option<Arc<dyn Fn(AgentEvent) + Send + Sync>> =
-            match (self.usage_ledger_snapshot(), on_event) {
-                (Some(ledger), Some(inner)) => Some(Arc::new(move |event: AgentEvent| {
-                    if matches!(event, AgentEvent::TurnEnd { .. }) {
-                        ledger.record_turn();
-                    }
-                    inner(event);
-                })),
-                (Some(ledger), None) => Some(Arc::new(move |event: AgentEvent| {
-                    if matches!(event, AgentEvent::TurnEnd { .. }) {
-                        ledger.record_turn();
-                    }
-                })),
-                (None, other) => other,
-            };
+        let on_event = self.wrap_bench_event_listener(on_event);
         let (user_msg, history, config) =
             self.prepare_prompt_content_with_expand(content.clone(), expand_input);
         let mut turn_cancel = config.cancel.clone();

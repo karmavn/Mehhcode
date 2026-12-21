@@ -61,6 +61,7 @@ def resolve_variant(
                 "profile": None,
                 "extra_argv": [],
                 "build_variant": None,
+                "no_mcp": False,
                 "artifact_id": f"{stage}-{variant}-{t}",
             }
         if variant == "mehh":
@@ -72,6 +73,7 @@ def resolve_variant(
                     "profile": "guided",
                     "extra_argv": [],
                     "build_variant": None,
+                    "no_mcp": False,
                     "artifact_id": f"{stage}-mehh-{t}-guided",
                 }
             return {
@@ -79,6 +81,7 @@ def resolve_variant(
                 "profile": "auto",
                 "extra_argv": [],
                 "build_variant": None,
+                "no_mcp": False,
                 "artifact_id": f"{stage}-mehh-{t}",
             }
         if stage == "C" and variant == "minimal-core4":
@@ -89,6 +92,7 @@ def resolve_variant(
                 "profile": "minimal",
                 "extra_argv": [],
                 "build_variant": None,
+                "no_mcp": True,
                 "artifact_id": "C-minimal-core4-frontier",
             }
         if stage == "C" and variant == "minimal-bash":
@@ -99,6 +103,7 @@ def resolve_variant(
                 "profile": "minimal",
                 "extra_argv": ["--tools", "bash"],
                 "build_variant": None,
+                "no_mcp": True,
                 "artifact_id": "C-minimal-bash-frontier",
             }
         raise ValueError(f"Unsupported variant {variant!r} for stage {stage!r}, tier {t!r}")
@@ -162,11 +167,17 @@ def check_holdout_access(stage: str, reader: Callable[[], Any]) -> Any:
     return reader()
 
 
+def _require_non_empty(row: Mapping[str, Any], field: str, label: str) -> Any:
+    if field not in row:
+        raise ValueError(f"{label} trial missing required field {field!r}")
+    val = row[field]
+    if val is None or (isinstance(val, str) and not val.strip()):
+        raise ValueError(f"{label} trial has empty/null required field {field!r}")
+    return val
+
+
 def _pair_key(row: Mapping[str, Any]) -> tuple[Any, ...]:
-    missing = [f for f in PAIR_KEY_FIELDS if f not in row]
-    if missing:
-        raise ValueError(f"Trial row missing pairing key field(s): {missing}")
-    return tuple(row[f] for f in PAIR_KEY_FIELDS)
+    return tuple(_require_non_empty(row, f, "pair") for f in PAIR_KEY_FIELDS)
 
 
 def _index_rows(rows: Sequence[Mapping[str, Any]], label: str) -> dict[tuple[Any, ...], dict[str, Any]]:
@@ -175,6 +186,8 @@ def _index_rows(rows: Sequence[Mapping[str, Any]], label: str) -> dict[tuple[Any
         if row.get("missing_data"):
             raise ValueError(f"{label} trial {row.get('task_id')} has missing_data=True")
         validate_sidecar(row)
+        for inv in INVARIANT_FIELDS:
+            _require_non_empty(row, inv, label)
         key = _pair_key(row)
         if key in indexed:
             raise ValueError(f"Duplicate {label} trial key: {key!r}")
@@ -212,10 +225,20 @@ def pair_trials(
 def check_distinct_artifacts(
     pairs: Sequence[tuple[Mapping[str, Any], Mapping[str, Any]]],
 ) -> None:
-    """Rejects Mehh-vs-Mehh pairs with both identical binary digest and identical behavioral argv."""
+    """Rejects Mehh-vs-Mehh pairs with missing digest or identical binary digest and behavioral argv."""
     for ref, cand in pairs:
         if ref.get("agent") == "mehh" and cand.get("agent") == "mehh":
-            same_bin = ref.get("binary_digest") == cand.get("binary_digest")
+            ref_bin = ref.get("binary_digest")
+            cand_bin = cand.get("binary_digest")
+            if not isinstance(ref_bin, str) or not ref_bin.strip():
+                raise ValueError(
+                    f"Missing binary_digest on reference Mehh trial for task {ref.get('task_id')!r}"
+                )
+            if not isinstance(cand_bin, str) or not cand_bin.strip():
+                raise ValueError(
+                    f"Missing binary_digest on candidate Mehh trial for task {cand.get('task_id')!r}"
+                )
+            same_bin = ref_bin == cand_bin
             same_argv = extract_behavioral_argv(ref.get("behavior_argv", ())) == extract_behavioral_argv(
                 cand.get("behavior_argv", ())
             )
@@ -245,10 +268,18 @@ def bootstrap_paired(
     ci_level: float = 0.95,
 ) -> dict[str, Any]:
     """Task-level paired bootstrap keeping all rounds for each task together."""
+    groups: set[tuple[Any, Any]] = set()
     by_task: dict[str, list[tuple[Mapping[str, Any], Mapping[str, Any]]]] = {}
     for pair in pairs:
-        tid = str(pair[0]["task_id"])
+        r = pair[0]
+        groups.add((r.get("suite"), r.get("model")))
+        tid = str(r["task_id"])
         by_task.setdefault(tid, []).append(pair)
+
+    if len(groups) > 1:
+        raise ValueError(
+            f"bootstrap_paired requires a single (suite, model) cohort, got {sorted(groups)!r}"
+        )
 
     if not by_task:
         raise ValueError("Cannot bootstrap empty pairs")
@@ -309,6 +340,10 @@ def bootstrap_paired(
 def gate(
     stage: str,
     pairs: Sequence[tuple[Mapping[str, Any], Mapping[str, Any]]],
+    *,
+    regression_thresholds: Mapping[str, Any] | None = None,
+    seed: int = 0,
+    resamples: int = 10_000,
 ) -> dict[str, Any]:
     """Evaluates paired promotion gate; zero solved denominator never passes."""
     if not pairs:
@@ -336,7 +371,7 @@ def gate(
     if stage == "C":
         cost_ok = cand_cps < ref_cps
 
-    return {
+    verdict: dict[str, Any] = {
         "stage": stage,
         "pass": bool(score_ok and cost_ok),
         "ref_solved": ref_solved,
@@ -344,12 +379,46 @@ def gate(
         "ref_cost_per_solved": ref_cps,
         "cand_cost_per_solved": cand_cps,
         "pairs": len(pairs),
+        "status": "pass" if (score_ok and cost_ok) else "fail",
     }
+    if regression_thresholds is not None:
+        score_thr = regression_thresholds.get("score_pp")
+        cost_thr = regression_thresholds.get("cost_per_solved_pct")
+        ci_95 = bootstrap_paired(pairs, seed=seed, resamples=resamples, ci_level=0.95)
+        verdict["bootstrap_95"] = ci_95
+        if stage.startswith("3-") and stage not in ("3-bundle", "3-final"):
+            verdict["bootstrap_9875"] = bootstrap_paired(
+                pairs, seed=seed, resamples=resamples, ci_level=0.9875
+            )
+        if score_thr is not None and ci_95["score_ci"][0] < -abs(float(score_thr)):
+            verdict["status"] = "inconclusive"
+            verdict["pass"] = False
+        if cost_thr is not None and (
+            ci_95["cost_ci"] is None or ci_95["cost_ci"][1] > abs(float(cost_thr)) * ref_cps
+        ):
+            verdict["status"] = "inconclusive"
+            verdict["pass"] = False
+    return verdict
+
+
+def _partition_rows_by_cohort(
+    rows: Sequence[Mapping[str, Any]],
+) -> dict[tuple[Any, Any, Any], list[dict[str, Any]]]:
+    groups: dict[tuple[Any, Any, Any], list[dict[str, Any]]] = {}
+    for row in rows:
+        key = (row.get("agent"), row.get("variant"), row.get("cohort", "default"))
+        groups.setdefault(key, []).append(dict(row))
+    return groups
 
 
 def _cmd_run(args: argparse.Namespace) -> int:
     manifest = load_manifest(args.manifest)
-    tiers = [args.tier] if args.tier else ["frontier", "standard"]
+    if args.tier:
+        tiers = [args.tier]
+    else:
+        tiers = ["frontier", "standard"]
+        if isinstance(manifest.get("models"), Mapping) and manifest["models"].get("compact"):
+            tiers.append("compact")
     if args.suite == "holdout":
         check_holdout_access(args.stage, lambda: None)
 
@@ -383,6 +452,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
 
 
 def _cmd_compare(args: argparse.Namespace) -> int:
+    manifest = load_manifest(args.manifest)
     ref_path = REPO_ROOT / "target" / "bench" / args.against / "trials.json"
     cand_path = REPO_ROOT / "target" / "bench" / args.stage / "trials.json"
     if not ref_path.is_file() or not cand_path.is_file():
@@ -390,10 +460,27 @@ def _cmd_compare(args: argparse.Namespace) -> int:
         return 2
     ref_rows = json.loads(ref_path.read_text(encoding="utf-8"))
     cand_rows = json.loads(cand_path.read_text(encoding="utf-8"))
-    pairs = pair_trials(ref_rows, cand_rows)
-    verdict = gate(args.stage, pairs)
-    print(json.dumps(verdict, indent=2))
-    return 0 if verdict["pass"] else 1
+    ref_groups = _partition_rows_by_cohort(ref_rows)
+    cand_groups = _partition_rows_by_cohort(cand_rows)
+    all_keys = sorted(set(ref_groups.keys()) | set(cand_groups.keys()))
+    if set(ref_groups.keys()) != set(cand_groups.keys()):
+        sys.stderr.write(f"Cohort mismatch in compare: {all_keys!r}\n")
+        return 2
+    verdicts = []
+    all_pass = True
+    for gkey in all_keys:
+        pairs = pair_trials(ref_groups[gkey], cand_groups[gkey])
+        v = gate(
+            args.stage,
+            pairs,
+            regression_thresholds=manifest.get("regression_thresholds"),
+            seed=int(manifest.get("seed", 0)),
+        )
+        v["cohort_key"] = list(gkey)
+        verdicts.append(v)
+        all_pass = all_pass and bool(v["pass"])
+    print(json.dumps({"stage": args.stage, "against": args.against, "pass": all_pass, "cohorts": verdicts}, indent=2))
+    return 0 if all_pass else 1
 
 
 def _cmd_freeze(args: argparse.Namespace) -> int:
@@ -427,6 +514,7 @@ def main(argv: list[str] | None = None) -> int:
     p_cmp = sub.add_parser("compare")
     p_cmp.add_argument("--stage", required=True)
     p_cmp.add_argument("--against", required=True)
+    p_cmp.add_argument("--manifest", type=Path, default=BENCH_DIR / "manifest.json")
 
     p_frz = sub.add_parser("freeze")
     p_frz.add_argument("--stage", required=True)

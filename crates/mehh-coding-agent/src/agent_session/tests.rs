@@ -8494,8 +8494,8 @@ async fn recent_files_preserves_literal_tags_and_does_not_hydrate_on_error_assis
 async fn dc_usage_terminal_once() {
     use crate::usage_ledger::{CallKind, SessionUsageLedger, UsageMeterProvider};
     use mehh_ai::{
-        create_event_stream, AssistantMessage, AssistantMessageEvent, Context, LlmProvider, Model,
-        StopReason, StreamOptions, Usage,
+        anthropic::AnthropicStreamState, create_event_stream, sse::SseEvent,
+        AssistantMessageEvent, Context, LlmProvider, Model, ModelCost, StopReason, StreamOptions,
     };
 
     struct ScriptedStreamProvider {
@@ -8507,27 +8507,56 @@ async fn dc_usage_terminal_once() {
             model: &Model,
             _ctx: &Context,
             _opts: &StreamOptions,
-            _cancel: tokio_util::sync::CancellationToken,
+            cancel: tokio_util::sync::CancellationToken,
         ) -> mehh_ai::AssistantEventStream {
             let i = self.step.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let (tx, rx) = create_event_stream();
             match i {
                 0 => {
-                    // Error with usage (complete)
-                    let mut m = AssistantMessage::empty_for_model(model);
-                    m.stop_reason = StopReason::Error;
-                    m.usage = Usage { input: 7, cache_read: 5, cache_write: 3, output: 0, total_tokens: 15, cost: mehh_ai::UsageCost { total: 0.25, ..Default::default() } };
-                    let _ = tx.push(AssistantMessageEvent::Start { partial: m.clone() });
-                    let _ = tx.push(AssistantMessageEvent::Error { reason: StopReason::Error, error: m });
-                    let _ = tx.push(AssistantMessageEvent::Done { reason: StopReason::Stop, message: AssistantMessage::empty_for_model(model) });
+                    // Real Anthropic parser: delta + terminal Error with explicit usage (output=0).
+                    let mut st = AnthropicStreamState::new(model);
+                    st.process_events(
+                        &[
+                            SseEvent {
+                                event: Some("message_start".into()),
+                                data: r#"{"message":{"id":"e0","usage":{"input_tokens":7,"cache_read_input_tokens":5,"cache_creation_input_tokens":3,"output_tokens":0}}}"#.into(),
+                            },
+                            SseEvent {
+                                event: Some("error".into()),
+                                data: r#"{"error":{"type":"overloaded_error","message":"busy"}}"#.into(),
+                            },
+                        ],
+                        &tx,
+                    );
+                    let err = st.finish(&tx);
+                    // Duplicate terminal must not be counted twice.
+                    let _ = tx.push(AssistantMessageEvent::Done {
+                        reason: StopReason::Stop,
+                        message: err,
+                    });
                     rx
                 }
                 1 => {
-                    // Retry Done with usage (complete)
-                    let mut m = AssistantMessage::empty_for_model(model);
-                    m.stop_reason = StopReason::Stop;
-                    m.usage = Usage { input: 11, cache_read: 0, cache_write: 0, output: 9, total_tokens: 20, cost: mehh_ai::UsageCost { total: 0.50, ..Default::default() } };
-                    let _ = tx.push(AssistantMessageEvent::Done { reason: StopReason::Stop, message: m });
+                    // Real Anthropic parser: retry Done with complete usage.
+                    let mut st = AnthropicStreamState::new(model);
+                    st.process_events(
+                        &[
+                            SseEvent {
+                                event: Some("message_start".into()),
+                                data: r#"{"message":{"id":"d1","usage":{"input_tokens":11}}}"#.into(),
+                            },
+                            SseEvent {
+                                event: Some("message_delta".into()),
+                                data: r#"{"delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":9}}"#.into(),
+                            },
+                            SseEvent {
+                                event: Some("message_stop".into()),
+                                data: "{}".into(),
+                            },
+                        ],
+                        &tx,
+                    );
+                    let _ = st.finish(&tx);
                     rx
                 }
                 2 => {
@@ -8536,7 +8565,8 @@ async fn dc_usage_terminal_once() {
                     rx
                 }
                 _ => {
-                    // Dropped before terminal
+                    // Cancelled / dropped before terminal
+                    cancel.cancel();
                     drop(tx);
                     rx
                 }
@@ -8546,17 +8576,29 @@ async fn dc_usage_terminal_once() {
 
     let ledger = Arc::new(SessionUsageLedger::new());
     let prov: Arc<dyn LlmProvider> = Arc::new(UsageMeterProvider::new(
-        Arc::new(ScriptedStreamProvider { step: std::sync::atomic::AtomicUsize::new(0) }),
+        Arc::new(ScriptedStreamProvider {
+            step: std::sync::atomic::AtomicUsize::new(0),
+        }),
         Arc::clone(&ledger),
         CallKind::Main,
     ));
-    let model = mehh_ai::faux_model();
-    let ctx = Context { system_prompt: None, messages: Vec::new(), tools: None };
+    let mut model = mehh_ai::faux_model();
+    // s0: 7*0.025 + 5*0.015 + 3*0 + 0*0.025 = 0.25
+    // s1: 11*0.025 + 9*0.025 = 0.50 -> total 0.75
+    model.cost = ModelCost {
+        input: 25_000.0,
+        output: 25_000.0,
+        cache_read: 15_000.0,
+        cache_write: 0.0,
+    };
+    let ctx = Context {
+        system_prompt: None,
+        messages: Vec::new(),
+        tools: None,
+    };
     let opts = StreamOptions::default();
     let cancel = tokio_util::sync::CancellationToken::new();
 
-    // Wait: ScriptedStreamProvider uses create_event_stream() without marking usage complete;
-    // UsageMeterProvider tests missing/incomplete separately in dc_usage_missing_payload.
     let mut s0 = prov.stream(&model, &ctx, &opts, cancel.clone());
     let _ = s0.collect_final_message().await.unwrap();
     let mut s1 = prov.stream(&model, &ctx, &opts, cancel.clone());
@@ -8573,7 +8615,48 @@ async fn dc_usage_terminal_once() {
     assert_eq!(main.cache_write, 3);
     assert_eq!(main.output, 9);
     assert!((main.cost.total - 0.75).abs() < 1e-9);
-    assert!(ledger.incomplete_calls() >= 2);
+    assert_eq!(ledger.incomplete_calls(), 2);
+}
+
+#[tokio::test]
+async fn dc_summary_repetition_terminal_turn() {
+    let dir = crate::TempTestDir::new("dc_summary_rep_term");
+    let mut model = mehh_ai::faux_model();
+    model.context_window = 128_000;
+    let faux = Arc::new(mehh_ai::FauxProvider::new());
+    let mut session = AgentSession::new_with_trust(
+        dir.path().to_path_buf(),
+        model.clone(),
+        faux.clone(),
+        SessionManager::in_memory(dir.path()),
+        Settings::default(),
+        true,
+    );
+    let ledger = session.enable_bench_meter();
+    // Simulate a single terminating turn that carries a repetition-block tool result.
+    let tr = mehh_ai::ToolResultMessage {
+        tool_call_id: "tc1".to_string(),
+        tool_name: "bash".to_string(),
+        content: vec![mehh_ai::ToolResultContentBlock::Text(mehh_ai::TextContent {
+            text: "Repeated identical tool call blocked by repetition guard".to_string(),
+            text_signature: None,
+        })],
+        details: Some(serde_json::json!({
+            crate::tool_inspection::BLOCK_KIND_DETAIL_KEY: crate::tool_inspection::DenialKind::Repetition.as_str()
+        })),
+        is_error: true,
+        timestamp: 1,
+        duration_ms: Some(0),
+        usage: None,
+    };
+    assert!(crate::tool_inspection::is_repetition_block_result(&tr));
+    let on_event = session.wrap_bench_event_listener(None).unwrap();
+    on_event(mehh_agent::AgentEvent::TurnEnd {
+        message: mehh_ai::faux_assistant_message("stopped"),
+        tool_results: vec![tr],
+    });
+    assert_eq!(ledger.turns(), 1);
+    assert_eq!(ledger.repetition_loop_events(), 1);
 }
 
 #[tokio::test]

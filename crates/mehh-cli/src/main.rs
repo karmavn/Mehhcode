@@ -735,6 +735,16 @@ async fn wait_for_shutdown_signal() {
     }
 }
 
+fn validate_bench_summary_mode(
+    is_interactive: bool,
+    has_bench_summary: bool,
+) -> anyhow::Result<()> {
+    if is_interactive && has_bench_summary {
+        anyhow::bail!("--bench-summary is only supported in headless text/json modes");
+    }
+    Ok(())
+}
+
 async fn run_async_cli(
     args: CliArgs,
     cli_mode: CliMode,
@@ -752,6 +762,7 @@ async fn run_async_cli(
         stdin_is_terminal,
         stdout_is_terminal,
     );
+    validate_bench_summary_mode(is_interactive, args.bench_summary.is_some())?;
     let mut boot = bootstrap::bootstrap_session(
         &args,
         cli_mode,
@@ -2343,6 +2354,14 @@ mod tests {
         );
         assert_eq!(row["incomplete_calls"], 1);
         assert!(row["usage"]["main"]["cost_usd"].as_f64().unwrap() > 0.0);
+    }
+
+    #[test]
+    fn dc_summary_rejects_implicit_interactive() {
+        assert!(validate_bench_summary_mode(true, true).is_err());
+        assert!(validate_bench_summary_mode(true, false).is_ok());
+        assert!(validate_bench_summary_mode(false, true).is_ok());
+        assert!(validate_bench_summary_mode(false, false).is_ok());
     }
 }
 

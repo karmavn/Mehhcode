@@ -234,6 +234,68 @@ class RunnerTests(unittest.TestCase):
         self.assertRaises(ValueError, verify_build_selector, "loop", "verify")
         verify_build_selector("loop", "loop")
 
+        # Stage C minimal variants must disable MCP
+        self.assertTrue(resolve_variant("C", "minimal-core4", "frontier")["no_mcp"])
+        self.assertTrue(resolve_variant("C", "minimal-bash", "frontier")["no_mcp"])
+
+        # argv[0] executable path difference must not bypass distinct artifact check
+        p1 = self._trial(
+            binary_digest="sha256:same",
+            behavior_argv=["/tmp/a/mehh", "--harness-profile", "minimal"],
+        )
+        p2 = self._trial(
+            binary_digest="sha256:same",
+            behavior_argv=["/tmp/b/mehh", "--harness-profile", "minimal"],
+        )
+        self.assertRaises(ValueError, check_distinct_artifacts, [(p1, p2)])
+
+        # Single-sided missing binary_digest must fail closed
+        missing_bin = self._trial(binary_digest=None)
+        self.assertRaises(ValueError, check_distinct_artifacts, [(p1, missing_bin)])
+
+    def test_pairing_rejects_none_and_bad_types(self):
+        from harbor_agent import total_cost_from_usage, validate_sidecar
+        from micro import validate_micro
+        from run import bootstrap_paired, pair_trials
+
+        # None invariant or key must fail
+        r_none = self._trial(pricing_digest=None)
+        c_none = self._trial(pricing_digest=None)
+        self.assertRaises(ValueError, pair_trials, [r_none], [c_none])
+
+        # bool / NaN / inf / negative cost must fail
+        self.assertIsNone(total_cost_from_usage({"main": {"cost_usd": True}}))
+        self.assertIsNone(total_cost_from_usage({"main": {"cost_usd": float("nan")}}))
+        self.assertIsNone(total_cost_from_usage({"main": {"cost_usd": float("inf")}}))
+        self.assertIsNone(total_cost_from_usage({"main": {"cost_usd": -0.1}}))
+        bad_schema = self._trial()
+        bad_schema["schema_version"] = 2
+        self.assertRaises(ValueError, validate_sidecar, bad_schema)
+
+        # micro validator rejects bool and inf
+        micro_rows = [
+            {
+                "turns": t,
+                "provider_calls": t,
+                "owned_calls": False,
+                "retained_requests": 0,
+                "wall_ms": float("inf"),
+                "session": {"cow_clones": 0, "explicit_clones": 0, "growths": 0, "allocations": 0},
+                "loop": {"cow_clones": 0, "explicit_clones": 0, "growths": 0, "allocations": 0},
+                "measurement_points": ["a"],
+            }
+            for t in (10, 50, 100, 200)
+            for _ in range(7)
+        ]
+        self.assertRaises(ValueError, validate_micro, micro_rows)
+
+        # bootstrap_paired rejects mixed suites/models
+        mixed_pairs = [
+            (self._trial(suite="swe", task_id="t1"), self._trial(suite="swe", task_id="t1", binary_digest="sha256:b")),
+            (self._trial(suite="tb", task_id="t1"), self._trial(suite="tb", task_id="t1", binary_digest="sha256:b")),
+        ]
+        self.assertRaises(ValueError, bootstrap_paired, mixed_pairs, seed=1, resamples=10)
+
 
 if __name__ == "__main__":
     unittest.main()

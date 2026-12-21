@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import ctypes
 import hashlib
+import math
 import os
 import sys
 from pathlib import Path
@@ -66,10 +67,13 @@ def build_mehh_argv(
 
 
 def extract_behavioral_argv(argv: Sequence[str]) -> list[str]:
-    """Drops per-trial sidecar path and trial ID flags when comparing behavioral argv."""
+    """Drops executable path (argv[0]), per-trial sidecar path, and trial ID flags."""
+    tokens = list(argv)
+    if tokens and not tokens[0].startswith("-"):
+        tokens = tokens[1:]
     out: list[str] = []
     skip_next = False
-    for token in argv:
+    for token in tokens:
         if skip_next:
             skip_next = False
             continue
@@ -82,6 +86,19 @@ def extract_behavioral_argv(argv: Sequence[str]) -> list[str]:
     return out
 
 
+def _is_nonneg_int(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool) and val >= 0
+
+
+def _is_nonneg_finite_number(val: Any) -> bool:
+    return (
+        isinstance(val, (int, float))
+        and not isinstance(val, bool)
+        and math.isfinite(float(val))
+        and float(val) >= 0.0
+    )
+
+
 def total_cost_from_usage(usage: Mapping[str, Any] | None) -> float | None:
     if not isinstance(usage, Mapping):
         return None
@@ -90,7 +107,7 @@ def total_cost_from_usage(usage: Mapping[str, Any] | None) -> float | None:
         if not isinstance(entry, Mapping):
             return None
         cost = entry.get("cost_usd")
-        if not isinstance(cost, (int, float)):
+        if not _is_nonneg_finite_number(cost):
             return None
         total += float(cost)
     return total
@@ -100,10 +117,14 @@ def validate_sidecar(sidecar: Mapping[str, Any]) -> dict[str, Any]:
     """Validates a schema-v1 trial sidecar; rejects missing or non-zero incomplete_calls."""
     if not isinstance(sidecar, Mapping):
         raise ValueError("Trial sidecar must be a JSON object")
+    if "schema_version" in sidecar:
+        sv = sidecar["schema_version"]
+        if isinstance(sv, bool) or sv != 1:
+            raise ValueError(f"Unsupported sidecar schema_version: {sv!r}")
     if "incomplete_calls" not in sidecar:
         raise ValueError("Trial sidecar missing required 'incomplete_calls' field")
     incomplete = sidecar["incomplete_calls"]
-    if not isinstance(incomplete, int) or isinstance(incomplete, bool):
+    if not _is_nonneg_int(incomplete):
         raise ValueError(f"Invalid incomplete_calls value: {incomplete!r}")
     if incomplete != 0:
         raise ValueError(f"Trial has {incomplete} incomplete provider call(s); ineligible for freeze")
@@ -111,7 +132,7 @@ def validate_sidecar(sidecar: Mapping[str, Any]) -> dict[str, Any]:
     if not isinstance(usage, Mapping):
         raise ValueError("Trial sidecar missing 'usage' object")
     if total_cost_from_usage(usage) is None:
-        raise ValueError("Trial sidecar usage entries missing numeric 'cost_usd'")
+        raise ValueError("Trial sidecar usage entries missing valid non-negative finite 'cost_usd'")
     return dict(sidecar)
 
 
@@ -183,6 +204,12 @@ def windows_peak_rss_mb(pid: int) -> float | None:
 
     kernel32 = ctypes.windll.kernel32
     psapi = ctypes.windll.psapi
+    kernel32.OpenProcess.argtypes = [ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong]
+    kernel32.OpenProcess.restype = ctypes.c_void_p
+    psapi.GetProcessMemoryInfo.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_ulong]
+    psapi.GetProcessMemoryInfo.restype = ctypes.c_int
+    kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+    kernel32.CloseHandle.restype = ctypes.c_int
     handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
     if not handle:
         return None
