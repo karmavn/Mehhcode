@@ -356,6 +356,9 @@ struct HeadTailCapture {
     priority_lines: Vec<u8>,
     cur_line_buf: Vec<u8>,
     priority_followup_remaining: u8,
+    spill_buf: Option<Vec<u8>>,
+    spill_cap: usize,
+    spill_truncated: bool,
 }
 
 impl HeadTailCapture {
@@ -368,7 +371,19 @@ impl HeadTailCapture {
             priority_lines: Vec::new(),
             cur_line_buf: Vec::new(),
             priority_followup_remaining: 0,
+            spill_buf: None,
+            spill_cap: 0,
+            spill_truncated: false,
         }
+    }
+
+    fn with_spill_buffer(head_cap: usize, tail_cap: usize, spill_cap: usize) -> Self {
+        let mut cap = Self::new(head_cap, tail_cap);
+        if spill_cap > 0 {
+            cap.spill_buf = Some(Vec::new());
+            cap.spill_cap = spill_cap;
+        }
+        cap
     }
 
     fn raw_bytes(&self) -> usize {
@@ -431,6 +446,17 @@ impl HeadTailCapture {
 
     fn extend(&mut self, chunk: &[u8]) {
         self.total_bytes = self.total_bytes.saturating_add(chunk.len());
+        if let Some(buf) = self.spill_buf.as_mut() {
+            if buf.len() < self.spill_cap {
+                let take = chunk.len().min(self.spill_cap - buf.len());
+                buf.extend_from_slice(&chunk[..take]);
+                if take < chunk.len() {
+                    self.spill_truncated = true;
+                }
+            } else if !chunk.is_empty() {
+                self.spill_truncated = true;
+            }
+        }
         if self.head.len() < self.head_cap {
             let take = chunk.len().min(self.head_cap - self.head.len());
             self.head.extend_from_slice(&chunk[..take]);
@@ -451,13 +477,21 @@ impl HeadTailCapture {
     }
 
     fn format(&self) -> String {
+        self.format_with_truncated().0
+    }
+
+    /// Formats the preview output and reports whether the full output was truncated/compressed.
+    fn format_with_truncated(&self) -> (String, bool) {
         let tail_bytes = self.tail.to_vec();
         let kept = self.head.len().saturating_add(tail_bytes.len());
         if self.total_bytes <= kept {
             let mut combined = Vec::with_capacity(kept);
             combined.extend_from_slice(&self.head);
             combined.extend_from_slice(&tail_bytes);
-            return format_bash_output(&combined);
+            let raw = String::from_utf8_lossy(&combined);
+            let cleaned = clean_terminal_output(&raw);
+            let truncated = cleaned.chars().count() > MAX_OUTPUT_CHARS;
+            return (format_bash_output(&combined), truncated);
         }
         let head_aligned = trim_incomplete_trailing_utf8(&self.head);
         let tail_aligned = trim_incomplete_leading_utf8(&tail_bytes);
@@ -473,7 +507,7 @@ impl HeadTailCapture {
             let combined = format!(
                 "{head_str}\n[... truncated middle output; preserved error/diagnostic lines ...]\n{priority_str}\n[...]\n{tail_str}"
             );
-            return compress_shell_output_semantic(&combined, MAX_OUTPUT_CHARS);
+            return (compress_shell_output_semantic(&combined, MAX_OUTPUT_CHARS), true);
         }
 
         let half = MAX_OUTPUT_CHARS / 2;
@@ -494,12 +528,73 @@ impl HeadTailCapture {
             .saturating_add(omitted_boundary_bytes)
             .saturating_add(head_str.len().saturating_sub(head_end))
             .saturating_add(tail_start);
-        format!(
-            "{}\n\n... [truncated {} bytes of middle output] ...\n\n{}",
-            &head_str[..head_end],
-            dropped_bytes,
-            &tail_str[tail_start..]
+        (
+            format!(
+                "{}\n\n... [truncated {} bytes of middle output] ...\n\n{}",
+                &head_str[..head_end],
+                dropped_bytes,
+                &tail_str[tail_start..]
+            ),
+            true,
         )
+    }
+
+    /// Builds a single-pass redacted spill payload from the joined RAM buffer.
+    /// Drops any trailing incomplete line/token when capped at `spill_cap` so partial
+    /// secrets split across the truncation boundary are never persisted.
+    fn build_redacted_spill(&self) -> Option<String> {
+        let buf = self.spill_buf.as_deref()?;
+        if buf.is_empty() {
+            return None;
+        }
+        let mut slice = trim_incomplete_trailing_utf8(buf);
+        if self.spill_truncated {
+            slice = trim_to_safe_spill_boundary(slice)?;
+        }
+        if slice.is_empty() {
+            return None;
+        }
+        let raw = String::from_utf8_lossy(slice);
+        let cleaned = clean_terminal_output(&raw);
+        let (mut redacted, _) = mehh_sandbox::redact_secrets(&cleaned);
+        if redacted.len() > crate::session_spill::MAX_SHELL_SPILL_BYTES {
+            let cap = floor_char_boundary(&redacted, crate::session_spill::MAX_SHELL_SPILL_BYTES);
+            let safe = trim_to_safe_spill_boundary(&redacted.as_bytes()[..cap])?;
+            let safe_len = safe.len();
+            redacted.truncate(safe_len);
+        }
+        (!redacted.is_empty()).then_some(redacted)
+    }
+}
+
+fn trim_to_safe_spill_boundary(slice: &[u8]) -> Option<&[u8]> {
+    if let Some(last_nl) = slice.iter().rposition(|&b| b == b'\n') {
+        return (last_nl > 0).then_some(&slice[..=last_nl]);
+    }
+    if let Some(last_ws) = slice.iter().rposition(|b| b.is_ascii_whitespace()) {
+        return (last_ws > 0).then_some(&slice[..=last_ws]);
+    }
+    None
+}
+
+pub(crate) fn format_shell_spill_footer(
+    hint: crate::session_spill::SpillAccessHint,
+    path: &Path,
+    byte_len: usize,
+) -> Option<String> {
+    let file_name = path.file_name().and_then(|s| s.to_str()).unwrap_or_default();
+    let display = path.display();
+    match hint {
+        crate::session_spill::SpillAccessHint::EagerSessionSearch => Some(format!(
+            "\n\n[Full output (redacted, {byte_len} bytes) saved to: {display}. Search with `session_search` (mode: \"search_spill\", spill_file: \"{file_name}\", query: \"...\").]"
+        )),
+        crate::session_spill::SpillAccessHint::DeferredSessionSearch => Some(format!(
+            "\n\n[Full output (redacted, {byte_len} bytes) saved to: {display}. Search with `call_deferred_tool` (name: \"session_search\", arguments: {{\"mode\": \"search_spill\", \"spill_file\": \"{file_name}\", \"query\": \"...\"}}).]"
+        )),
+        crate::session_spill::SpillAccessHint::DirectPathOnly => Some(format!(
+            "\n\n[Full output (redacted, {byte_len} bytes) saved to: {display}. Read directly with `read` at that path.]"
+        )),
+        crate::session_spill::SpillAccessHint::Disabled => None,
     }
 }
 
@@ -849,6 +944,8 @@ pub(crate) async fn execute_shell_tool(
     path_policy: &crate::core::context::PathPolicy,
     sandbox_config: &crate::SharedSandboxConfig,
     proxy_pool: Option<&std::sync::Arc<mehh_sandbox::ProxyPool>>,
+    spill_registry: Option<&std::sync::Arc<crate::session_spill::SessionSpillRegistry>>,
+    spill_hint: crate::session_spill::SpillAccessHint,
     params: &Map<String, Value>,
     cancel: CancellationToken,
     on_update: Option<AgentToolUpdateCallback>,
@@ -868,6 +965,26 @@ pub(crate) async fn execute_shell_tool(
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
     let sandbox_cfg = mehh_ai::read_recover(sandbox_config).clone();
+    let effective_spill = match spill_registry {
+        Some(reg) => {
+            let hint = reg.effective_hint(spill_hint);
+            match hint {
+                crate::session_spill::SpillAccessHint::Disabled => None,
+                crate::session_spill::SpillAccessHint::DirectPathOnly => {
+                    if path_policy.validate(reg.session_dir()).is_ok() {
+                        Some((reg.as_ref(), hint))
+                    } else {
+                        None
+                    }
+                }
+                crate::session_spill::SpillAccessHint::EagerSessionSearch
+                | crate::session_spill::SpillAccessHint::DeferredSessionSearch => {
+                    Some((reg.as_ref(), hint))
+                }
+            }
+        }
+        None => None,
+    };
 
     let (mut outcome, from_readonly_fast_path) = {
         let fast_opt = if !cancel.is_cancelled() && may_be_readonly_micro_command(kind, command)
@@ -903,6 +1020,7 @@ pub(crate) async fn execute_shell_tool(
                 on_update,
                 Some(&sandbox_cfg),
                 proxy_pool,
+                effective_spill.map(|(reg, _)| reg),
             )
             .await?;
             (out, false)
@@ -913,6 +1031,13 @@ pub(crate) async fn execute_shell_tool(
         let folded = fold_compact_shell_output(&outcome.text);
         outcome.sent_bytes = folded.len();
         outcome.text = folded;
+    }
+
+    if let (Some((_, hint)), Some(ref path)) = (effective_spill, &outcome.spilled_path) {
+        if let Some(footer) = format_shell_spill_footer(hint, path, outcome.spilled_bytes) {
+            outcome.text.push_str(&footer);
+            outcome.sent_bytes = outcome.text.len();
+        }
     }
 
     if !from_readonly_fast_path {
@@ -1191,6 +1316,8 @@ fn make_micro_outcome(
             blocked_network: Vec::new(),
             secrets_redacted,
         }),
+        spilled_path: None,
+        spilled_bytes: 0,
     }
 }
 
@@ -1407,6 +1534,30 @@ pub struct ShellOutcome {
     pub exit_status: Option<std::process::ExitStatus>,
     pub aborted_reason: Option<String>,
     pub sandbox: Option<ShellSandboxOutcome>,
+    pub spilled_path: Option<std::path::PathBuf>,
+    pub spilled_bytes: usize,
+}
+
+fn attach_shell_details(
+    base: Option<serde_json::Value>,
+    raw_bytes: usize,
+    sent_bytes: usize,
+    spilled_path: Option<&Path>,
+) -> Option<serde_json::Value> {
+    let mut details = attach_context_savings_details(base, raw_bytes, sent_bytes);
+    if let Some(path) = spilled_path {
+        let path_val = serde_json::Value::String(path.to_string_lossy().to_string());
+        match details {
+            Some(serde_json::Value::Object(ref mut obj)) => {
+                obj.insert("spilledPath".to_string(), path_val);
+            }
+            None => {
+                details = Some(serde_json::json!({ "spilledPath": path_val }));
+            }
+            _ => {}
+        }
+    }
+    details
 }
 
 fn attach_context_savings_details(
@@ -1495,7 +1646,12 @@ pub(crate) fn finalize_shell_tool_result(
                 body.push_str(&v.remediation_hint);
             }
             let mut res = mehh_agent::AgentToolResult::text(body);
-            res.details = attach_context_savings_details(sandbox_details, raw_bytes, sent_bytes);
+            res.details = attach_shell_details(
+                sandbox_details,
+                raw_bytes,
+                sent_bytes,
+                outcome.spilled_path.as_deref(),
+            );
             res.is_error = Some(true);
             return Ok(res);
         }
@@ -1531,7 +1687,12 @@ pub(crate) fn finalize_shell_tool_result(
                     body.push_str(&v.remediation_hint);
                 }
                 let mut res = mehh_agent::AgentToolResult::text(body);
-                res.details = attach_context_savings_details(sandbox_details, raw_bytes, sent_bytes);
+                res.details = attach_shell_details(
+                    sandbox_details,
+                    raw_bytes,
+                    sent_bytes,
+                    outcome.spilled_path.as_deref(),
+                );
                 res.is_error = Some(true);
                 Ok(res)
             } else {
@@ -1540,7 +1701,12 @@ pub(crate) fn finalize_shell_tool_result(
         }
         Some(_) => {
             let mut res = mehh_agent::AgentToolResult::text(outcome.text);
-            res.details = attach_context_savings_details(sandbox_details, raw_bytes, sent_bytes);
+            res.details = attach_shell_details(
+                sandbox_details,
+                raw_bytes,
+                sent_bytes,
+                outcome.spilled_path.as_deref(),
+            );
             Ok(res)
         }
         None => {
@@ -1637,6 +1803,8 @@ fn make_aborted_outcome(
         exit_status: None,
         aborted_reason: Some(reason),
         sandbox,
+        spilled_path: None,
+        spilled_bytes: 0,
     }
 }
 
@@ -1653,6 +1821,7 @@ pub(crate) async fn run_shell_with_config_and_pool(
     on_update: Option<AgentToolUpdateCallback>,
     sandbox_config: Option<&mehh_sandbox::SandboxConfig>,
     proxy_pool: Option<&std::sync::Arc<mehh_sandbox::ProxyPool>>,
+    spill_registry: Option<&crate::session_spill::SessionSpillRegistry>,
 ) -> Result<ShellOutcome, String> {
     #[cfg(windows)]
     let spec = if matches!(
@@ -1674,6 +1843,7 @@ pub(crate) async fn run_shell_with_config_and_pool(
         on_update,
         sandbox_config,
         proxy_pool,
+        spill_registry,
     )
     .await
 }
@@ -1727,10 +1897,12 @@ pub async fn run_program_sandboxed_with_env(
         None,
         sandbox_config,
         proxy_pool,
+        None,
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_command_spec_with_config(
     spec: CommandSpec,
     cwd: &Path,
@@ -1739,6 +1911,7 @@ async fn run_command_spec_with_config(
     on_update: Option<AgentToolUpdateCallback>,
     sandbox_config: Option<&mehh_sandbox::SandboxConfig>,
     proxy_pool: Option<&std::sync::Arc<mehh_sandbox::ProxyPool>>,
+    spill_registry: Option<&crate::session_spill::SessionSpillRegistry>,
 ) -> Result<ShellOutcome, String> {
     let mut active_proxy: Option<mehh_sandbox::PooledProxyLease> = None;
     let deadline = tokio::time::sleep(Duration::from_millis(timeout_ms));
@@ -1805,6 +1978,7 @@ async fn run_command_spec_with_config(
             on_update,
             cfg,
             active_proxy,
+            spill_registry,
         )
         .await;
     }
@@ -1962,6 +2136,7 @@ async fn run_command_spec_with_config(
             &cancel,
             on_update.as_ref(),
             redact_updates,
+            spill_registry.is_some(),
             wait_fut,
         )
         .await?
@@ -2017,6 +2192,7 @@ async fn run_command_spec_with_config(
             active_proxy,
             redact_updates,
             on_update: on_update.as_ref(),
+            spill_registry,
         },
     ))
 }
@@ -2056,6 +2232,7 @@ struct SubprocessOutcomeMeta<'a> {
     active_proxy: Option<mehh_sandbox::PooledProxyLease>,
     redact_updates: bool,
     on_update: Option<&'a AgentToolUpdateCallback>,
+    spill_registry: Option<&'a crate::session_spill::SessionSpillRegistry>,
 }
 
 async fn drive_subprocess_streaming<W>(
@@ -2064,13 +2241,22 @@ async fn drive_subprocess_streaming<W>(
     cancel: &CancellationToken,
     on_update: Option<&AgentToolUpdateCallback>,
     redact_updates: bool,
+    enable_spill_buffer: bool,
     wait_fut: W,
 ) -> Result<SubprocessStreamResult, String>
 where
     W: std::future::Future<Output = Result<std::process::ExitStatus, String>>,
 {
     let half_buf = MAX_STREAMING_PREVIEW_BYTES / 2;
-    let mut captured = HeadTailCapture::new(half_buf, half_buf);
+    let mut captured = if enable_spill_buffer {
+        HeadTailCapture::with_spill_buffer(
+            half_buf,
+            half_buf,
+            crate::session_spill::MAX_SHELL_SPILL_BYTES,
+        )
+    } else {
+        HeadTailCapture::new(half_buf, half_buf)
+    };
     let mut last_update = Instant::now()
         .checked_sub(UPDATE_THROTTLE)
         .unwrap_or_else(Instant::now);
@@ -2152,7 +2338,20 @@ fn build_subprocess_shell_outcome(
     meta: SubprocessOutcomeMeta<'_>,
 ) -> ShellOutcome {
     let raw_bytes = captured.raw_bytes();
-    let mut text = captured.format();
+    let (mut text, was_truncated) = captured.format_with_truncated();
+    let (spilled_path, spilled_bytes) = if was_truncated {
+        if let (Some(reg), Some(redacted_spill)) = (meta.spill_registry, captured.build_redacted_spill()) {
+            let len = redacted_spill.len();
+            match reg.store(redacted_spill.as_bytes()) {
+                Ok(path) => (Some(path), len),
+                Err(_) => (None, 0),
+            }
+        } else {
+            (None, 0)
+        }
+    } else {
+        (None, 0)
+    };
     if let Some(diag) = meta.diagnostic_prefix {
         text = format!("{diag}\n{text}");
     }
@@ -2208,6 +2407,8 @@ fn build_subprocess_shell_outcome(
         exit_status,
         aborted_reason: action.aborted_reason(timeout_ms),
         sandbox,
+        spilled_path,
+        spilled_bytes,
     }
 }
 
@@ -2241,6 +2442,7 @@ async fn run_shell_windows_sandboxed(
     on_update: Option<AgentToolUpdateCallback>,
     cfg: &mehh_sandbox::SandboxConfig,
     active_proxy: Option<mehh_sandbox::PooledProxyLease>,
+    spill_registry: Option<&crate::session_spill::SessionSpillRegistry>,
 ) -> Result<ShellOutcome, String> {
     use std::ffi::OsString;
     use std::io::Read;
@@ -2351,6 +2553,7 @@ async fn run_shell_windows_sandboxed(
             &cancel,
             on_update.as_ref(),
             redact_updates,
+            spill_registry.is_some(),
             wait_fut,
         )
         .await
@@ -2408,6 +2611,7 @@ async fn run_shell_windows_sandboxed(
             active_proxy,
             redact_updates,
             on_update: on_update.as_ref(),
+            spill_registry,
         },
     ))
 }
@@ -2687,6 +2891,8 @@ mod tests {
                 exit_status: None,
                 aborted_reason: Some("Command aborted".to_string()),
                 sandbox: Some(sb),
+                spilled_path: None,
+                spilled_bytes: 0,
             },
             mehh_sandbox::SandboxPolicy::WorkspaceWrite,
         )
@@ -2776,12 +2982,72 @@ mod tests {
             exit_status: Some(std::process::ExitStatus::default()),
             aborted_reason: None,
             sandbox: None,
+            spilled_path: None,
+            spilled_bytes: 0,
         };
         let res = finalize_shell_tool_result(outcome, mehh_sandbox::SandboxPolicy::WorkspaceWrite)
             .expect("ok result");
         let details = res.details.expect("contextSavings details expected");
         assert_eq!(details["contextSavings"]["rawBytes"], 50_000);
         assert_eq!(details["contextSavings"]["sentBytes"], 17);
+    }
+
+    #[test]
+    fn dc_spill_limits_capture_redacts_cross_chunk_and_boundary_secrets() {
+        let half = MAX_STREAMING_PREVIEW_BYTES / 2;
+        let cap_max = 1024;
+        let mut cap = HeadTailCapture::with_spill_buffer(half, half, cap_max);
+        let secret = "sk-ant-api03-12345678901234567890";
+        // Split secret across two read chunks well before cap boundary
+        cap.extend(b"HEADER line\nMIDDLE_TRACE here\n");
+        cap.extend(b"token=sk-ant-api03-");
+        cap.extend(b"12345678901234567890\n");
+        // Pad up to cap so a second secret is cut right at the cap boundary
+        let pad_len = cap_max.saturating_sub(cap.spill_buf.as_ref().unwrap().len() + 14);
+        cap.extend(&vec![b'a'; pad_len]);
+        cap.extend(b"\n");
+        cap.extend(b"sk-ant-api03-CUT_OFF_TAIL_SECRET_1234567890");
+        let text = cap.build_redacted_spill().expect("redacted spill payload");
+        assert!(text.len() <= cap_max);
+        assert!(text.contains("MIDDLE_TRACE"));
+        assert!(!text.contains(secret), "cross-chunk secret leaked: {text}");
+        assert!(
+            !text.contains("sk-ant-api03-CUT"),
+            "boundary-split secret prefix leaked: {text}"
+        );
+
+        let p = Path::new("/tmp/sessions/aaa/shell-1-00000000-0000-0000-0000-000000000001.log");
+        let eager = format_shell_spill_footer(
+            crate::session_spill::SpillAccessHint::EagerSessionSearch,
+            p,
+            128,
+        )
+        .unwrap();
+        assert!(eager.contains("session_search") && eager.contains("search_spill"));
+        let deferred = format_shell_spill_footer(
+            crate::session_spill::SpillAccessHint::DeferredSessionSearch,
+            p,
+            128,
+        )
+        .unwrap();
+        assert!(
+            deferred.contains("call_deferred_tool")
+                && deferred.contains("session_search")
+                && deferred.contains("search_spill")
+        );
+        let direct = format_shell_spill_footer(
+            crate::session_spill::SpillAccessHint::DirectPathOnly,
+            p,
+            128,
+        )
+        .unwrap();
+        assert!(direct.contains("`read`"));
+        assert!(format_shell_spill_footer(
+            crate::session_spill::SpillAccessHint::Disabled,
+            p,
+            128
+        )
+        .is_none());
     }
 
     #[cfg(windows)]

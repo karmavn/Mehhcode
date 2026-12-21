@@ -9,6 +9,7 @@ use crate::core::context::PathPolicy;
 use crate::core::shell::{
     execute_shell_tool, shell_tool_parameters, with_sandbox_policy_detached, ShellKind,
 };
+use crate::session_spill::{SessionSpillRegistry, SpillAccessHint};
 use crate::SharedSandboxConfig;
 use mehh_sandbox::{SandboxConfig, SandboxPolicy};
 
@@ -18,6 +19,8 @@ pub struct BashTool {
     pub path_policy: PathPolicy,
     pub sandbox_config: SharedSandboxConfig,
     pub proxy_pool: Arc<mehh_sandbox::ProxyPool>,
+    pub spill_registry: Option<Arc<SessionSpillRegistry>>,
+    pub spill_hint: SpillAccessHint,
 }
 
 impl BashTool {
@@ -27,6 +30,8 @@ impl BashTool {
             path_policy: PathPolicy::Unrestricted,
             sandbox_config: Arc::new(RwLock::new(SandboxConfig::default())),
             proxy_pool: Arc::new(mehh_sandbox::ProxyPool::new()),
+            spill_registry: None,
+            spill_hint: SpillAccessHint::Disabled,
         }
     }
 
@@ -50,6 +55,16 @@ impl BashTool {
 
     pub fn with_proxy_pool(mut self, proxy_pool: Arc<mehh_sandbox::ProxyPool>) -> Self {
         self.proxy_pool = proxy_pool;
+        self
+    }
+
+    pub fn with_spill_registry(mut self, spill_registry: Arc<SessionSpillRegistry>) -> Self {
+        self.spill_registry = Some(spill_registry);
+        self
+    }
+
+    pub fn with_spill_hint(mut self, spill_hint: SpillAccessHint) -> Self {
+        self.spill_hint = spill_hint;
         self
     }
 }
@@ -94,6 +109,8 @@ impl AgentTool for BashTool {
             &self.path_policy,
             &self.sandbox_config,
             Some(&self.proxy_pool),
+            self.spill_registry.as_ref(),
+            self.spill_hint,
             &params,
             cancel,
             on_update,

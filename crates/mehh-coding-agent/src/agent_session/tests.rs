@@ -8976,3 +8976,256 @@ async fn dc_usage_routes() {
     assert!((by_kind[&CallKind::Auxiliary].cost.total - 1.0).abs() < 1e-9);
     assert!((by_kind[&CallKind::Subagent].cost.total - 2.0).abs() < 1e-9);
 }
+
+#[tokio::test]
+async fn dc_spill_bash_only_and_hints_and_session_search_isolation() {
+    let dir = crate::TempTestDir::new("dc_spill_bash_only");
+    let other_ws = crate::TempTestDir::new("dc_spill_other_ws");
+    let base_spill = {
+        #[cfg(windows)]
+        let parent = std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .expect("LOCALAPPDATA");
+        #[cfg(not(windows))]
+        let parent = std::env::temp_dir();
+        let p = parent.join(format!("mehh-dc-spill-ca-{}", uuid::Uuid::new_v4()));
+        #[cfg(windows)]
+        mehh_sandbox::create_restricted_dir(&p).expect("create_restricted_dir");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&p)
+                .expect("create unix 0700 dir");
+        }
+        #[cfg(not(any(unix, windows)))]
+        std::fs::create_dir_all(&p).expect("create dir");
+        p
+    };
+    struct DirCleanup(PathBuf);
+    impl Drop for DirCleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = DirCleanup(base_spill.clone());
+
+    let model = mehh_ai::faux_model();
+    let faux = Arc::new(mehh_ai::FauxProvider::new());
+    let mut settings = Settings::default();
+    settings.auto_mode_classifier = Some(false);
+
+    // 1. bash-only (no read, no session_search) -> Disabled, no spill created, no footer
+    let mut session = AgentSession::new_with_trust(
+        dir.path().to_path_buf(),
+        model.clone(),
+        faux.clone(),
+        SessionManager::in_memory(dir.path()),
+        settings.clone(),
+        true,
+    );
+    let custom_reg = Arc::new(
+        mehh_tools::SessionSpillRegistry::new_with_base_dir(
+            sha256_hex(b"sess-owner"),
+            dir.path(),
+            base_spill.clone(),
+        )
+        .unwrap(),
+    );
+    *mehh_ai::write_recover(&session.spill_registry_slot) = Some(Arc::clone(&custom_reg));
+    let bash_only = mehh_tools::select_coding_tools_with_options(
+        dir.path().to_path_buf(),
+        Some(&["bash".to_string()]),
+        &[],
+        session.tool_runtime_options(),
+    )
+    .unwrap();
+    session.set_tools(bash_only);
+    assert_eq!(session.compute_spill_hint(), mehh_tools::SpillAccessHint::Disabled);
+
+    let bash_tool = session.tools.iter().find(|t| t.name() == "bash").unwrap().clone();
+    let cmd = if cfg!(windows) {
+        "1..5000 | ForEach-Object { \"LINE_$_ MIDDLE_TRACE payload\" }"
+    } else {
+        "i=1; while [ $i -le 5000 ]; do echo \"LINE_$i MIDDLE_TRACE payload\"; i=$((i+1)); done"
+    };
+    let res = bash_tool
+        .execute(
+            "tc-spill-1",
+            serde_json::json!({ "command": cmd }).as_object().unwrap().clone(),
+            CancellationToken::new(),
+            None,
+        )
+        .await
+        .unwrap();
+    let out_text = match &res.content[0] {
+        mehh_ai::ToolResultContentBlock::Text(t) => t.text.clone(),
+        _ => panic!("expected text"),
+    };
+    assert!(
+        !out_text.contains("Full output (redacted,"),
+        "bash-only must not emit spill footer: {out_text}"
+    );
+    assert_eq!(custom_reg.stats().0, 0, "bash-only must not write spill files");
+    assert!(res.details.as_ref().and_then(|d| d.get("spilledPath")).is_none());
+
+    // 2. read + bash when trusted -> DirectPathOnly
+    let read_and_bash = mehh_tools::select_coding_tools_with_options(
+        dir.path().to_path_buf(),
+        Some(&["bash".to_string(), "read".to_string()]),
+        &[],
+        session.tool_runtime_options(),
+    )
+    .unwrap();
+    session.set_tools(read_and_bash.clone());
+    assert_eq!(
+        session.compute_spill_hint(),
+        mehh_tools::SpillAccessHint::DirectPathOnly
+    );
+
+    // 3. Untrusted read + bash -> Disabled (WorkspaceOnly blocks spill_dir)
+    let mut untrusted = AgentSession::new_with_trust(
+        dir.path().to_path_buf(),
+        model,
+        faux,
+        SessionManager::in_memory(dir.path()),
+        settings,
+        false,
+    );
+    untrusted.set_tools(read_and_bash.clone());
+    assert_eq!(
+        untrusted.compute_spill_hint(),
+        mehh_tools::SpillAccessHint::Disabled
+    );
+
+    // 4. Deferred session_search -> DeferredSessionSearch
+    let ss_tool = session.build_session_search_tool();
+    session.enable_deferred_mcp_tools(vec![ss_tool.clone()]);
+    assert_eq!(
+        session.compute_spill_hint(),
+        mehh_tools::SpillAccessHint::DeferredSessionSearch
+    );
+
+    // 5. Eager session_search -> EagerSessionSearch + search_spill isolation
+    let mut eager_tools = read_and_bash;
+    eager_tools.push(ss_tool.clone());
+    session.set_tools(eager_tools);
+    assert_eq!(
+        session.compute_spill_hint(),
+        mehh_tools::SpillAccessHint::EagerSessionSearch
+    );
+
+    let stored = custom_reg
+        .store(b"header\nMIDDLE_TRACE needle value\nfooter\n")
+        .unwrap();
+    let hit = ss_tool
+        .execute(
+            "ss-1",
+            serde_json::json!({
+                "mode": "search_spill",
+                "spill_file": stored.to_string_lossy(),
+                "query": "MIDDLE_TRACE"
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+            CancellationToken::new(),
+            None,
+        )
+        .await
+        .unwrap();
+    let hit_text = match &hit.content[0] {
+        mehh_ai::ToolResultContentBlock::Text(t) => t.text.clone(),
+        _ => panic!("expected text"),
+    };
+    assert!(hit_text.contains("MIDDLE_TRACE"), "unexpected hit: {hit_text}");
+
+    // Reject shell spill from wrong session registry
+    let other_reg = Arc::new(
+        mehh_tools::SessionSpillRegistry::new_with_base_dir(
+            sha256_hex(b"sess-other"),
+            dir.path(),
+            base_spill.clone(),
+        )
+        .unwrap(),
+    );
+    let other_slot = Arc::new(RwLock::new(Some(other_reg)));
+    let other_ss = crate::session_search::SessionSearchTool::with_session_slots(
+        dir.path().to_path_buf(),
+        Arc::new(RwLock::new(None)),
+        other_slot,
+    );
+    assert!(other_ss
+        .execute(
+            "ss-2",
+            serde_json::json!({
+                "mode": "search_spill",
+                "spill_file": stored.to_string_lossy(),
+                "query": "MIDDLE_TRACE"
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+            CancellationToken::new(),
+            None,
+        )
+        .await
+        .is_err());
+
+    // Reject shell spill from wrong cwd
+    let wrong_cwd_ss = crate::session_search::SessionSearchTool::with_session_slots(
+        other_ws.path().to_path_buf(),
+        Arc::new(RwLock::new(None)),
+        Arc::clone(&session.spill_registry_slot),
+    );
+    assert!(wrong_cwd_ss
+        .execute(
+            "ss-3",
+            serde_json::json!({
+                "mode": "search_spill",
+                "spill_file": stored.to_string_lossy(),
+                "query": "MIDDLE_TRACE"
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+            CancellationToken::new(),
+            None,
+        )
+        .await
+        .is_err());
+
+    // Reject forged bare shell-*.log placed directly in flat spill_dir()
+    let flat_dir = mehh_tools::web::output::spill_dir();
+    let _ = std::fs::create_dir_all(&flat_dir);
+    let forged_flat = flat_dir.join(format!("shell-1-{}.log", uuid::Uuid::new_v4()));
+    let _ = std::fs::write(&forged_flat, b"forged flat shell spill");
+    let flat_err = ss_tool
+        .execute(
+            "ss-4",
+            serde_json::json!({
+                "mode": "search_spill",
+                "spill_file": forged_flat.file_name().unwrap().to_string_lossy(),
+                "query": "forged"
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+            CancellationToken::new(),
+            None,
+        )
+        .await;
+    let _ = std::fs::remove_file(&forged_flat);
+    assert!(
+        flat_err.is_err(),
+        "shell-*.log in flat web spill_dir must be rejected"
+    );
+
+    // Description mentions web_fetch / shell output files
+    assert!(
+        ss_tool.description().contains("web_fetch / shell output files"),
+        "unexpected description: {}",
+        ss_tool.description()
+    );
+}

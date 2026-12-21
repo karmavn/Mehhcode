@@ -186,6 +186,7 @@ impl AgentSession {
         self.deferred_catalog = None;
         self.tools
             .retain(|t| t.name() != "tool_search" && t.name() != "call_deferred_tool");
+        self.sync_spill_hint();
     }
 
     /// Registers deferred tools behind cache-invariant `tool_search` and `call_deferred_tool`
@@ -211,6 +212,7 @@ impl AgentSession {
                 &catalog,
             ))));
         self.tools.push(Arc::new(DeferredCallTool::new(catalog)));
+        self.sync_spill_hint();
         self.rebuild_system_prompt_if_ready();
     }
 

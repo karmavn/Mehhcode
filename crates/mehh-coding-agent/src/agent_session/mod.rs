@@ -787,6 +787,7 @@ pub struct AgentSession {
     pub undo_store: Arc<mehh_tools::EditUndoStore>,
     /// Shared active session directory (`--session-dir` or default cwd session dir), refreshed on session switch.
     active_session_dir: Arc<RwLock<Option<PathBuf>>>,
+    spill_registry_slot: Arc<RwLock<Option<Arc<mehh_tools::SessionSpillRegistry>>>>,
     /// Shared runtime sandbox policy/network configuration across tools, MCP, and subagents.
     pub sandbox_config: mehh_tools::SharedSandboxConfig,
     /// Session-scoped allowlist proxy pool reused across shell executions.
@@ -1158,6 +1159,8 @@ impl AgentSession {
             .and_then(|p| p.parent())
             .map(std::path::Path::to_path_buf);
         let active_session_dir = Arc::new(RwLock::new(initial_session_dir));
+        let initial_spill = new_session_spill_registry(session.session_id(), &cwd);
+        let spill_registry_slot = Arc::new(RwLock::new(initial_spill));
         let undo_store = Arc::new(mehh_tools::EditUndoStore::new());
         inspection_manager.set_undo_store(undo_store.clone());
         let approval_handler_slot = Arc::new(RwLock::new(None));
@@ -1244,6 +1247,7 @@ impl AgentSession {
             subagent_reload_filter: None,
             undo_store,
             active_session_dir,
+            spill_registry_slot,
             sandbox_config,
             proxy_pool,
             audit_log,
@@ -1288,6 +1292,7 @@ impl AgentSession {
                 base_tools.push(agent.build_load_skill_tool());
             }
             agent.tools = base_tools;
+            agent.sync_spill_hint();
         }
         agent.rebuild_system_prompt_if_ready();
         agent
@@ -1340,6 +1345,71 @@ impl AgentSession {
             sandbox_explicit_network_off: self.sandbox_explicit_network_off.clone(),
             path_policy: self.path_policy(),
             proxy_pool: self.proxy_pool.clone(),
+            spill_registry: mehh_ai::read_recover(&self.spill_registry_slot).clone(),
+            spill_hint: self.compute_spill_hint(),
+        }
+    }
+
+    pub fn compute_spill_hint(&self) -> mehh_tools::SpillAccessHint {
+        if self.tools.iter().any(|t| t.name() == "session_search") {
+            return mehh_tools::SpillAccessHint::EagerSessionSearch;
+        }
+        let has_deferred_search = self.deferred_catalog.as_ref().is_some_and(|c| {
+            let (found, _) = c.lookup_by_names(&["session_search".to_string()]);
+            !found.is_empty()
+        }) && self
+            .tools
+            .iter()
+            .any(|t| t.name() == "call_deferred_tool");
+        if has_deferred_search {
+            return mehh_tools::SpillAccessHint::DeferredSessionSearch;
+        }
+        if self.tools.iter().any(|t| t.name() == "read")
+            && self
+                .path_policy()
+                .validate(&mehh_tools::web::output::spill_dir())
+                .is_ok()
+        {
+            return mehh_tools::SpillAccessHint::DirectPathOnly;
+        }
+        mehh_tools::SpillAccessHint::Disabled
+    }
+
+    pub(super) fn sync_spill_hint(&self) {
+        if let Some(reg) = mehh_ai::read_recover(&self.spill_registry_slot).as_ref() {
+            reg.set_access_hint(Some(self.compute_spill_hint()));
+        }
+    }
+
+    fn rotate_spill_registry(&mut self) {
+        let old = mehh_ai::write_recover(&self.spill_registry_slot).take();
+        if let Some(prev) = old {
+            prev.revoke();
+        }
+        let next = new_session_spill_registry(self.session.session_id(), &self.cwd);
+        *mehh_ai::write_recover(&self.spill_registry_slot) = next;
+        self.sync_spill_hint();
+
+        let opts = self.tool_runtime_options();
+        let has_bash = self.tools.iter().any(|t| t.name() == "bash");
+        let has_ps = self.tools.iter().any(|t| t.name() == "powershell");
+        let mut names = Vec::new();
+        if has_bash {
+            names.push("bash".to_string());
+        }
+        if has_ps {
+            names.push("powershell".to_string());
+        }
+        if !names.is_empty() {
+            if let Ok(fresh) =
+                mehh_tools::select_coding_tools_with_options(self.cwd.clone(), Some(&names), &[], opts)
+            {
+                for tool in &mut self.tools {
+                    if let Some(replacement) = fresh.iter().find(|f| f.name() == tool.name()) {
+                        *tool = Arc::clone(replacement);
+                    }
+                }
+            }
         }
     }
 
@@ -1926,6 +1996,7 @@ impl AgentSession {
         self.recompute_effective_sandbox_config();
         self.session_date = crate::system_prompt::current_utc_date();
         self.refresh_web_tools();
+        self.rotate_spill_registry();
         *mehh_ai::write_recover(&self.active_session_dir) = self
             .session
             .file_path()
@@ -1956,9 +2027,10 @@ impl AgentSession {
 
     pub fn build_session_search_tool(&self) -> Arc<dyn AgentTool> {
         Arc::new(
-            crate::session_search::SessionSearchTool::with_session_dir_slot(
+            crate::session_search::SessionSearchTool::with_session_slots(
                 self.cwd.clone(),
                 Arc::clone(&self.active_session_dir),
+                Arc::clone(&self.spill_registry_slot),
             ),
         )
     }
@@ -2341,6 +2413,7 @@ impl AgentSession {
             self.clear_deferred_mcp_tools();
         }
         self.refresh_subagent_tool();
+        self.sync_spill_hint();
         self.rebuild_system_prompt_if_ready();
     }
 
@@ -2376,6 +2449,7 @@ impl AgentSession {
                 .unwrap_or(self.tools.len());
             self.tools.insert(insert_pos, subagent);
         }
+        self.sync_spill_hint();
         self.rebuild_system_prompt();
     }
 
@@ -2825,6 +2899,7 @@ impl AgentSession {
 
         self.refresh_subagent_tool_only();
 
+        self.sync_spill_hint();
         self.rebuild_system_prompt();
     }
 
@@ -3291,8 +3366,31 @@ impl AgentSession {
 
 impl Drop for AgentSession {
     fn drop(&mut self) {
+        if let Some(reg) = mehh_ai::write_recover(&self.spill_registry_slot).take() {
+            reg.revoke();
+        }
         self.proxy_pool.shutdown();
     }
+}
+
+fn sha256_hex(input: &[u8]) -> String {
+    mehh_ai::sha256_bytes(input)
+        .iter()
+        .fold(String::with_capacity(64), |mut out, b| {
+            use std::fmt::Write as _;
+            let _ = write!(out, "{b:02x}");
+            out
+        })
+}
+
+fn new_session_spill_registry(
+    session_id: &str,
+    cwd: &std::path::Path,
+) -> Option<Arc<mehh_tools::SessionSpillRegistry>> {
+    let hash = sha256_hex(session_id.as_bytes());
+    mehh_tools::SessionSpillRegistry::new(hash, cwd)
+        .ok()
+        .map(Arc::new)
 }
 
 /// Live Two-Stage Auto Mode security classifier backed by `AgentSession::auxiliary_target`.

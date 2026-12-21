@@ -40,7 +40,20 @@ pub use violation::{
 };
 
 #[cfg(windows)]
-pub use backend::windows::{create_restricted_file, file_dacl_sddl, restrict_file_to_current_user};
+pub use backend::windows::{
+    create_restricted_dir, create_restricted_file, file_dacl_sddl, file_handle_identity,
+    open_dir_nofollow, open_file_nofollow_read, restrict_file_to_current_user,
+    verify_private_dir_handle, verify_private_file_handle,
+};
+
+#[cfg(unix)]
+pub fn current_euid() -> u32 {
+    extern "C" {
+        fn geteuid() -> u32;
+    }
+    // SAFETY: POSIX `geteuid()` takes no arguments and cannot fail.
+    unsafe { geteuid() }
+}
 
 #[cfg(unix)]
 pub fn restrict_file_to_current_user(file: &std::fs::File) -> std::io::Result<()> {

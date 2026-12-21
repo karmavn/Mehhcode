@@ -93,6 +93,7 @@ impl SessionSearchCache {
 pub struct SessionSearchTool {
     cwd: PathBuf,
     session_dir_slot: Arc<RwLock<Option<PathBuf>>>,
+    spill_registry_slot: Arc<RwLock<Option<Arc<mehh_tools::SessionSpillRegistry>>>>,
     cache: Arc<std::sync::Mutex<SessionSearchCache>>,
 }
 
@@ -101,6 +102,7 @@ impl SessionSearchTool {
         Self {
             cwd,
             session_dir_slot: Arc::new(RwLock::new(None)),
+            spill_registry_slot: Arc::new(RwLock::new(None)),
             cache: Arc::new(std::sync::Mutex::new(SessionSearchCache::default())),
         }
     }
@@ -112,6 +114,20 @@ impl SessionSearchTool {
         Self {
             cwd,
             session_dir_slot,
+            spill_registry_slot: Arc::new(RwLock::new(None)),
+            cache: Arc::new(std::sync::Mutex::new(SessionSearchCache::default())),
+        }
+    }
+
+    pub fn with_session_slots(
+        cwd: PathBuf,
+        session_dir_slot: Arc<RwLock<Option<PathBuf>>>,
+        spill_registry_slot: Arc<RwLock<Option<Arc<mehh_tools::SessionSpillRegistry>>>>,
+    ) -> Self {
+        Self {
+            cwd,
+            session_dir_slot,
+            spill_registry_slot,
             cache: Arc::new(std::sync::Mutex::new(SessionSearchCache::default())),
         }
     }
@@ -858,6 +874,8 @@ fn execute_search_spill(
     spill_file: &str,
     query: &str,
     limit: usize,
+    cwd: &Path,
+    spill_registry: Option<&mehh_tools::SessionSpillRegistry>,
     cancel: &CancellationToken,
 ) -> Result<AgentToolResult, String> {
     if cancel.is_cancelled() {
@@ -868,47 +886,76 @@ fn execute_search_spill(
         return Err("Invalid 'spill_file' parameter: expected a non-empty file name or path".to_string());
     }
 
-    let spill_root = mehh_tools::web::output::spill_dir();
-    if crate::skills::is_link_entry(&spill_root) {
-        return Err("Refusing symlinked web fetch spill directory".to_string());
-    }
-    let canon_root = std::fs::canonicalize(&spill_root)
-        .map_err(|_| "Web fetch spill directory does not exist yet".to_string())?;
-    if !canon_root.is_dir() {
-        return Err("Invalid web fetch spill directory".to_string());
-    }
-
-    let candidate = if !trimmed.contains(['/', '\\']) {
-        if trimmed == "." || trimmed == ".." {
-            return Err("Invalid 'spill_file' parameter".to_string());
-        }
-        canon_root.join(trimmed)
+    let (file_label, buf) = if mehh_tools::session_spill::looks_like_shell_spill_target(trimmed) {
+        let reg = spill_registry.ok_or_else(|| {
+            "Refusing shell spill lookup: no active session spill registry".to_string()
+        })?;
+        let candidate = if !trimmed.contains(['/', '\\']) {
+            if !mehh_tools::session_spill::is_valid_shell_spill_filename(trimmed) {
+                return Err("Invalid shell 'spill_file' parameter".to_string());
+            }
+            reg.session_dir().join(trimmed)
+        } else {
+            PathBuf::from(trimmed)
+        };
+        let bytes = reg
+            .read_owned(&candidate, cwd)
+            .map_err(|e| format!("Refusing shell spill file '{trimmed}': {e}"))?;
+        let label = candidate
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(trimmed)
+            .to_string();
+        (label, bytes)
     } else {
-        PathBuf::from(trimmed)
+        let spill_root = mehh_tools::web::output::spill_dir();
+        if crate::skills::is_link_entry(&spill_root) {
+            return Err("Refusing symlinked web fetch spill directory".to_string());
+        }
+        let canon_root = std::fs::canonicalize(&spill_root)
+            .map_err(|_| "Web fetch spill directory does not exist yet".to_string())?;
+        if !canon_root.is_dir() {
+            return Err("Invalid web fetch spill directory".to_string());
+        }
+
+        let candidate = if !trimmed.contains(['/', '\\']) {
+            if trimmed == "." || trimmed == ".." {
+                return Err("Invalid 'spill_file' parameter".to_string());
+            }
+            canon_root.join(trimmed)
+        } else {
+            PathBuf::from(trimmed)
+        };
+
+        if crate::skills::is_link_entry(&candidate) {
+            return Err(format!(
+                "Spill file '{trimmed}' does not exist or is a link entry"
+            ));
+        }
+        let canon_file = std::fs::canonicalize(&candidate)
+            .map_err(|e| format!("Failed resolving spill file '{trimmed}': {e}"))?;
+        if !canon_file.is_file() || canon_file.parent() != Some(canon_root.as_path()) {
+            return Err(format!(
+                "Refusing spill file outside canonical spill directory: '{trimmed}'"
+            ));
+        }
+
+        let file = File::open(&canon_file)
+            .map_err(|e| format!("Failed opening spill file '{}': {e}", canon_file.display()))?;
+        let mut buf = Vec::new();
+        file.take((MAX_SPILL_BYTES + 1) as u64)
+            .read_to_end(&mut buf)
+            .map_err(|e| format!("Failed reading spill file: {e}"))?;
+        if buf.len() > MAX_SPILL_BYTES {
+            buf.truncate(MAX_SPILL_BYTES);
+        }
+        let label = canon_file
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(trimmed)
+            .to_string();
+        (label, buf)
     };
-
-    if crate::skills::is_link_entry(&candidate) {
-        return Err(format!(
-            "Spill file '{trimmed}' does not exist or is a link entry"
-        ));
-    }
-    let canon_file = std::fs::canonicalize(&candidate)
-        .map_err(|e| format!("Failed resolving spill file '{trimmed}': {e}"))?;
-    if !canon_file.is_file() || canon_file.parent() != Some(canon_root.as_path()) {
-        return Err(format!(
-            "Refusing spill file outside canonical spill directory: '{trimmed}'"
-        ));
-    }
-
-    let file = File::open(&canon_file)
-        .map_err(|e| format!("Failed opening spill file '{}': {e}", canon_file.display()))?;
-    let mut buf = Vec::new();
-    file.take((MAX_SPILL_BYTES + 1) as u64)
-        .read_to_end(&mut buf)
-        .map_err(|e| format!("Failed reading spill file: {e}"))?;
-    if buf.len() > MAX_SPILL_BYTES {
-        buf.truncate(MAX_SPILL_BYTES);
-    }
     let content = String::from_utf8_lossy(&buf);
 
     let chunks = chunk_spill_text(&content);
@@ -921,18 +968,10 @@ fn execute_search_spill(
     let hits = index.search(query, limit);
     if hits.is_empty() {
         return Ok(AgentToolResult::text(format!(
-            "No passages matched '{query}' in spill file '{}'.",
-            canon_file
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or(trimmed)
+            "No passages matched '{query}' in spill file '{file_label}'."
         )));
     }
 
-    let file_label = canon_file
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or(trimmed);
     let mut out = format!(
         "Top {} passage(s) from spill file '{file_label}' for '{query}':\n",
         hits.len()
@@ -969,7 +1008,7 @@ impl AgentTool for SessionSearchTool {
     }
 
     fn description(&self) -> &str {
-        "Search or inspect prior workspace sessions (`search`, `browse`, `read`) and BM25-search spilled `web_fetch` output files (`search_spill`)."
+        "Search or inspect prior workspace sessions (`search`, `browse`, `read`) and BM25-search spilled web_fetch / shell output files (`search_spill`)."
     }
 
     fn parameters(&self) -> Value {
@@ -979,7 +1018,7 @@ impl AgentTool for SessionSearchTool {
                 "mode": {
                     "type": "string",
                     "enum": ["search", "browse", "read", "search_spill"],
-                    "description": "Operation mode: 'search' (BM25 over workspace session transcripts), 'browse' (list recent sessions), 'read' (read entries of one session_id), or 'search_spill' (BM25 over a web_fetch spill file)."
+                    "description": "Operation mode: 'search' (BM25 over workspace session transcripts), 'browse' (list recent sessions), 'read' (read entries of one session_id), or 'search_spill' (BM25 over web_fetch / shell output files)."
                 },
                 "query": {
                     "type": "string",
@@ -991,7 +1030,7 @@ impl AgentTool for SessionSearchTool {
                 },
                 "spill_file": {
                     "type": "string",
-                    "description": "Spill file name or path inside web_fetch spill_dir() (required for 'search_spill')."
+                    "description": "Spill file name or path inside web_fetch spill_dir() or active session shell spill dir (required for 'search_spill')."
                 },
                 "limit": {
                     "type": "integer",
@@ -1124,8 +1163,16 @@ impl AgentTool for SessionSearchTool {
                     .filter(|s| !s.is_empty())
                     .ok_or_else(|| "Mode 'search_spill' requires 'spill_file'".to_string())?
                     .to_string();
+                let spill_reg = mehh_ai::read_recover(&self.spill_registry_slot).clone();
                 tokio::task::spawn_blocking(move || {
-                    execute_search_spill(&spill_file, &query, limit, &cancel)
+                    execute_search_spill(
+                        &spill_file,
+                        &query,
+                        limit,
+                        &cwd,
+                        spill_reg.as_deref(),
+                        &cancel,
+                    )
                 })
                 .await
                 .map_err(|e| format!("session_search search_spill task failed: {e}"))?

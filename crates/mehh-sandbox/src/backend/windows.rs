@@ -48,15 +48,45 @@ const SDDL_REVISION_1: Dword = 1;
 const SE_FILE_OBJECT: u32 = 1;
 const SE_WINDOW_OBJECT: u32 = 7;
 const DACL_SECURITY_INFORMATION: Dword = 4;
+const OWNER_SECURITY_INFORMATION: Dword = 1;
 const PROTECTED_DACL_SECURITY_INFORMATION: Dword = 0x8000_0000;
 const LABEL_SECURITY_INFORMATION: Dword = 0x0000_0010;
 const READ_CONTROL: Dword = 0x0002_0000;
 const WRITE_DAC: Dword = 0x0004_0000;
 const WRITE_OWNER: Dword = 0x0008_0000;
+const DELETE_ACCESS: Dword = 0x0001_0000;
+const FILE_READ_ATTRIBUTES: Dword = 0x0000_0080;
+const FILE_WRITE_DATA: Dword = 0x0000_0002;
+const FILE_APPEND_DATA: Dword = 0x0000_0004;
+const FILE_WRITE_EA: Dword = 0x0000_0010;
+const FILE_DELETE_CHILD: Dword = 0x0000_0040;
+const FILE_WRITE_ATTRIBUTES: Dword = 0x0000_0100;
+const GENERIC_WRITE: Dword = 0x4000_0000;
+const GENERIC_ALL_MASK: Dword = 0x1000_0000;
 const FILE_ALL_ACCESS: Dword = 0x001F_01FF;
 const FILE_GENERIC_WRITE: Dword = 0x0012_0116;
 const CREATE_NEW: Dword = 1;
+const FILE_ATTRIBUTE_DIRECTORY: Dword = 0x0000_0010;
 const FILE_ATTRIBUTE_NORMAL: Dword = 0x0000_0080;
+const FILE_ATTRIBUTE_REPARSE_POINT: Dword = 0x0000_0400;
+const FILE_FLAG_OPEN_REPARSE_POINT: Dword = 0x0020_0000;
+const FILE_FLAG_BACKUP_SEMANTICS: Dword = 0x0200_0000;
+const ACL_SIZE_INFORMATION_CLASS: i32 = 2;
+const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
+const ACCESS_DENIED_ACE_TYPE: u8 = 1;
+const INHERIT_ONLY_ACE: u8 = 0x08;
+const DIR_MODIFY_MASK: Dword = GENERIC_ALL_MASK
+    | GENERIC_WRITE
+    | DELETE_ACCESS
+    | WRITE_DAC
+    | WRITE_OWNER
+    | FILE_WRITE_DATA
+    | FILE_APPEND_DATA
+    | FILE_WRITE_EA
+    | FILE_DELETE_CHILD
+    | FILE_WRITE_ATTRIBUTES;
+const SYSTEM_SID: &str = "S-1-5-18";
+const ADMINISTRATORS_SID: &str = "S-1-5-32-544";
 const GRANT_ACCESS: i32 = 1;
 const TRUSTEE_IS_SID: i32 = 0;
 const TRUSTEE_IS_UNKNOWN: i32 = 0;
@@ -73,6 +103,7 @@ const CREATE_NO_WINDOW: Dword = 0x0800_0000;
 const GENERIC_READ: Dword = 0x8000_0000;
 const FILE_SHARE_READ: Dword = 0x0000_0001;
 const FILE_SHARE_WRITE: Dword = 0x0000_0002;
+const FILE_SHARE_DELETE: Dword = 0x0000_0004;
 const OPEN_EXISTING: Dword = 3;
 
 const JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION: i32 = 1;
@@ -255,6 +286,14 @@ extern "system" {
         n_size: Dword,
     ) -> Bool;
     fn SetHandleInformation(h_object: Handle, dw_mask: Dword, dw_flags: Dword) -> Bool;
+    fn CreateDirectoryW(
+        lp_path_name: *const u16,
+        lp_security_attributes: *mut SecurityAttributes,
+    ) -> Bool;
+    fn GetFileInformationByHandle(
+        h_file: Handle,
+        lp_file_information: *mut ByHandleFileInformation,
+    ) -> Bool;
     fn CreateFileW(
         lp_file_name: *const u16,
         dw_desired_access: Dword,
@@ -407,6 +446,13 @@ extern "system" {
         p_dacl: *mut c_void,
         p_sacl: *mut c_void,
     ) -> Dword;
+    fn GetAclInformation(
+        p_acl: *mut c_void,
+        p_acl_information: *mut c_void,
+        n_acl_information_length: Dword,
+        dw_acl_information_class: i32,
+    ) -> Bool;
+    fn GetAce(p_acl: *mut c_void, dw_ace_index: Dword, p_ace: *mut *mut c_void) -> Bool;
     fn GetLengthSid(p_sid: *mut c_void) -> Dword;
     fn SetTokenInformation(
         token_handle: Handle,
@@ -2081,16 +2127,67 @@ pub fn restrict_file_to_current_user(file: &std::fs::File) -> std::io::Result<()
     Ok(())
 }
 
+#[repr(C)]
+struct FileTime {
+    dw_low_date_time: Dword,
+    dw_high_date_time: Dword,
+}
+
+#[repr(C)]
+struct ByHandleFileInformation {
+    dw_file_attributes: Dword,
+    ft_creation_time: FileTime,
+    ft_last_access_time: FileTime,
+    ft_last_write_time: FileTime,
+    dw_volume_serial_number: Dword,
+    n_file_size_high: Dword,
+    n_file_size_low: Dword,
+    n_number_of_links: Dword,
+    n_file_index_high: Dword,
+    n_file_index_low: Dword,
+}
+
+#[repr(C)]
+struct AclSizeInformation {
+    ace_count: Dword,
+    acl_bytes_in_use: Dword,
+    acl_bytes_free: Dword,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct AceHeader {
+    ace_type: u8,
+    ace_flags: u8,
+    ace_size: u16,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct AccessAllowedAceHeader {
+    header: AceHeader,
+    mask: Dword,
+    sid_start: Dword,
+}
+
 /// Atomically creates a new file at `path` restricted exclusively to the current user before any bytes are written.
 pub fn create_restricted_file(path: &Path) -> std::io::Result<std::fs::File> {
+    let user_sid = current_process_user_sid()?;
+    let sd = sddl_to_security_descriptor(&format!("D:P(A;;FA;;;{user_sid})"))
+        .ok_or_else(|| std::io::Error::other("Failed to build private file security descriptor"))?;
+    let mut sa = SecurityAttributes {
+        n_length: std::mem::size_of::<SecurityAttributes>() as Dword,
+        lp_security_descriptor: sd.0,
+        b_inherit_handle: 0,
+    };
     let wide = to_wide_null(path.as_os_str());
-    // SAFETY: `wide` is NUL-terminated UTF-16; `CreateFileW` returns a new exclusive file handle or `INVALID_HANDLE_VALUE`.
+    // SAFETY: `wide` is NUL-terminated UTF-16 and `sa` stays valid for `CreateFileW`.
     let raw = unsafe {
         CreateFileW(
             wide.as_ptr(),
             FILE_GENERIC_WRITE | WRITE_DAC,
             0,
-            std::ptr::null_mut(),
+            &mut sa,
             CREATE_NEW,
             FILE_ATTRIBUTE_NORMAL,
             std::ptr::null_mut(),
@@ -2107,6 +2204,310 @@ pub fn create_restricted_file(path: &Path) -> std::io::Result<std::fs::File> {
         return Err(err);
     }
     Ok(file)
+}
+
+/// Creates a new directory with a protected DACL granting full access only to the current user.
+/// Does not modify ACLs of existing directories.
+pub fn create_restricted_dir(path: &Path) -> std::io::Result<()> {
+    let user_sid = current_process_user_sid()?;
+    let sd = sddl_to_security_descriptor(&format!("D:P(A;OICI;FA;;;{user_sid})")).ok_or_else(|| {
+        std::io::Error::other("Failed to build private directory security descriptor")
+    })?;
+    let mut sa = SecurityAttributes {
+        n_length: std::mem::size_of::<SecurityAttributes>() as Dword,
+        lp_security_descriptor: sd.0,
+        b_inherit_handle: 0,
+    };
+    let wide = to_wide_null(path.as_os_str());
+    // SAFETY: `wide` is NUL-terminated UTF-16 and `sa` remains alive for `CreateDirectoryW`.
+    if unsafe { CreateDirectoryW(wide.as_ptr(), &mut sa) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn query_file_info_by_handle(file: &std::fs::File) -> std::io::Result<ByHandleFileInformation> {
+    use std::os::windows::io::AsRawHandle;
+
+    // SAFETY: `ByHandleFileInformation` is a plain-old-data Win32 C struct where all-zero bits are valid.
+    let mut info: ByHandleFileInformation = unsafe { std::mem::zeroed() };
+    // SAFETY: `file` is a valid open handle and `info` is properly sized `ByHandleFileInformation`.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle() as Handle, &mut info) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(info)
+}
+
+/// Returns `(volume_serial, file_index)` for an open handle.
+pub fn file_handle_identity(file: &std::fs::File) -> std::io::Result<(u64, u64)> {
+    let info = query_file_info_by_handle(file)?;
+    let file_index = (u64::from(info.n_file_index_high) << 32) | u64::from(info.n_file_index_low);
+    Ok((u64::from(info.dw_volume_serial_number), file_index))
+}
+
+/// Opens an existing directory without following reparse points and verifies it is a real directory.
+pub fn open_dir_nofollow(path: &Path) -> std::io::Result<std::fs::File> {
+    let wide = to_wide_null(path.as_os_str());
+    // SAFETY: `wide` is NUL-terminated UTF-16; opens directory handle without following reparse points.
+    let raw = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            FILE_READ_ATTRIBUTES | READ_CONTROL,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null_mut(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            std::ptr::null_mut(),
+        )
+    };
+    if raw.is_null() || raw == INVALID_HANDLE_VALUE {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `raw` was just validated non-null and not `INVALID_HANDLE_VALUE`.
+    let file = std::fs::File::from(unsafe { StdOwnedHandle::from_raw_handle(raw.cast()) });
+    let info = query_file_info_by_handle(&file)?;
+    if (info.dw_file_attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "Refusing directory reparse point",
+        ));
+    }
+    if (info.dw_file_attributes & FILE_ATTRIBUTE_DIRECTORY) == 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Expected a directory handle",
+        ));
+    }
+    Ok(file)
+}
+
+/// Opens an existing regular file for reading without following reparse points.
+pub fn open_file_nofollow_read(path: &Path) -> std::io::Result<std::fs::File> {
+    let wide = to_wide_null(path.as_os_str());
+    // SAFETY: `wide` is NUL-terminated UTF-16; opens file handle without following reparse points.
+    let raw = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            GENERIC_READ | READ_CONTROL,
+            FILE_SHARE_READ,
+            std::ptr::null_mut(),
+            OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT,
+            std::ptr::null_mut(),
+        )
+    };
+    if raw.is_null() || raw == INVALID_HANDLE_VALUE {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `raw` was just validated non-null and not `INVALID_HANDLE_VALUE`.
+    let file = std::fs::File::from(unsafe { StdOwnedHandle::from_raw_handle(raw.cast()) });
+    let info = query_file_info_by_handle(&file)?;
+    if (info.dw_file_attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "Refusing file reparse point",
+        ));
+    }
+    if (info.dw_file_attributes & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Expected a regular file handle",
+        ));
+    }
+    Ok(file)
+}
+
+fn inspect_handle_owner_and_dacl(
+    file: &std::fs::File,
+) -> std::io::Result<(String, *mut c_void, LocalAllocGuard)> {
+    use std::os::windows::io::AsRawHandle;
+
+    let mut owner_sid: *mut c_void = std::ptr::null_mut();
+    let mut dacl: *mut c_void = std::ptr::null_mut();
+    let mut psd: *mut c_void = std::ptr::null_mut();
+    // SAFETY: `file` is open with `READ_CONTROL`; `psd` owns `owner_sid` and `dacl` via `LocalAlloc`.
+    let rc = unsafe {
+        GetSecurityInfo(
+            file.as_raw_handle() as Handle,
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            &mut owner_sid,
+            std::ptr::null_mut(),
+            &mut dacl,
+            std::ptr::null_mut(),
+            &mut psd,
+        )
+    };
+    if rc != 0 {
+        return Err(std::io::Error::from_raw_os_error(rc as i32));
+    }
+    let sd_guard = LocalAllocGuard(psd);
+    if owner_sid.is_null() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "Object owner SID is missing",
+        ));
+    }
+    let owner = sid_to_string(owner_sid).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "Failed to decode object owner SID",
+        )
+    })?;
+    if dacl.is_null() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "Refusing object with NULL DACL",
+        ));
+    }
+    Ok((owner, dacl, sd_guard))
+}
+
+fn is_trusted_dir_sid(sid: &str, user_sid: &str) -> bool {
+    sid.eq_ignore_ascii_case(user_sid)
+        || sid.eq_ignore_ascii_case(SYSTEM_SID)
+        || sid.eq_ignore_ascii_case(ADMINISTRATORS_SID)
+}
+
+fn verify_dacl_aces(
+    dacl: *mut c_void,
+    mut check_allow: impl FnMut(Dword, &str) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let mut info = AclSizeInformation {
+        ace_count: 0,
+        acl_bytes_in_use: 0,
+        acl_bytes_free: 0,
+    };
+    // SAFETY: `dacl` is a non-null ACL returned by `GetSecurityInfo`.
+    if unsafe {
+        GetAclInformation(
+            dacl,
+            (&mut info as *mut AclSizeInformation).cast(),
+            std::mem::size_of::<AclSizeInformation>() as Dword,
+            ACL_SIZE_INFORMATION_CLASS,
+        )
+    } == 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+
+    let sid_offset = std::mem::offset_of!(AccessAllowedAceHeader, sid_start);
+    for idx in 0..info.ace_count {
+        let mut ace_ptr: *mut c_void = std::ptr::null_mut();
+        // SAFETY: `idx < info.ace_count` for valid `dacl`.
+        if unsafe { GetAce(dacl, idx, &mut ace_ptr) } == 0 || ace_ptr.is_null() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "Failed to read ACE from DACL",
+            ));
+        }
+        // SAFETY: `ace_ptr` points to a readable Win32 ACE header inside `dacl`.
+        let hdr = unsafe { std::ptr::read_unaligned(ace_ptr.cast::<AceHeader>()) };
+        if (hdr.ace_flags & INHERIT_ONLY_ACE) != 0 {
+            continue;
+        }
+        match hdr.ace_type {
+            ACCESS_DENIED_ACE_TYPE => continue,
+            ACCESS_ALLOWED_ACE_TYPE => {
+                if usize::from(hdr.ace_size) < sid_offset + 8 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "Malformed ACCESS_ALLOWED_ACE in DACL",
+                    ));
+                }
+                // SAFETY: `ace_size >= sid_offset + 8` covers `mask` and minimum binary `SID`.
+                let ace =
+                    unsafe { std::ptr::read_unaligned(ace_ptr.cast::<AccessAllowedAceHeader>()) };
+                // SAFETY: `sid_offset` points to the embedded binary `SID` inside the Win32 ACE.
+                let sid_ptr = unsafe { ace_ptr.cast::<u8>().add(sid_offset).cast::<c_void>() };
+                let sid = sid_to_string(sid_ptr).ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "Failed to decode ACE SID in DACL",
+                    )
+                })?;
+                check_allow(ace.mask, &sid)?;
+            }
+            _ => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("Unsupported ACE type {} in DACL", hdr.ace_type),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Verifies on an open directory handle that it is not a reparse point, is owned by
+/// current user / SYSTEM / Administrators, has a non-null DACL, and grants no modify
+/// or replace rights to any other principal.
+pub fn verify_private_dir_handle(dir: &std::fs::File) -> std::io::Result<()> {
+    let info = query_file_info_by_handle(dir)?;
+    if (info.dw_file_attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "Refusing spill directory reparse point",
+        ));
+    }
+    if (info.dw_file_attributes & FILE_ATTRIBUTE_DIRECTORY) == 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Expected a directory handle",
+        ));
+    }
+    let user_sid = current_process_user_sid()?;
+    let (owner, dacl, _sd_guard) = inspect_handle_owner_and_dacl(dir)?;
+    if !is_trusted_dir_sid(&owner, &user_sid) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("Refusing spill directory owned by untrusted SID {owner}"),
+        ));
+    }
+    verify_dacl_aces(dacl, |mask, sid| {
+        if (mask & DIR_MODIFY_MASK) != 0 && !is_trusted_dir_sid(sid, &user_sid) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("Refusing spill directory writable by untrusted SID {sid}"),
+            ));
+        }
+        Ok(())
+    })
+}
+
+/// Verifies on an open file handle that it is a regular non-reparse file owned exclusively
+/// by the current user with a non-null DACL granting access only to the current user.
+pub fn verify_private_file_handle(file: &std::fs::File) -> std::io::Result<()> {
+    let info = query_file_info_by_handle(file)?;
+    if (info.dw_file_attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "Refusing spill file reparse point",
+        ));
+    }
+    if (info.dw_file_attributes & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Expected a regular file handle",
+        ));
+    }
+    let user_sid = current_process_user_sid()?;
+    let (owner, dacl, _sd_guard) = inspect_handle_owner_and_dacl(file)?;
+    if !owner.eq_ignore_ascii_case(&user_sid) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("Refusing spill file owned by {owner}"),
+        ));
+    }
+    verify_dacl_aces(dacl, |_mask, sid| {
+        if !sid.eq_ignore_ascii_case(&user_sid) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("Refusing spill file accessible to untrusted SID {sid}"),
+            ));
+        }
+        Ok(())
+    })
 }
 
 /// Reads the DACL of `path` formatted as an SDDL string.
@@ -2153,34 +2554,6 @@ pub fn file_dacl_sddl(path: &Path) -> std::io::Result<String> {
 mod tests {
     use super::*;
 
-    const ACL_SIZE_INFORMATION_CLASS: i32 = 2;
-    const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
-    const INHERIT_ONLY_ACE: u8 = 0x08;
-    const GENERIC_ALL_MASK: Dword = 0x1000_0000;
-
-    #[repr(C)]
-    struct AclSizeInformation {
-        ace_count: Dword,
-        acl_bytes_in_use: Dword,
-        acl_bytes_free: Dword,
-    }
-
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct AceHeader {
-        ace_type: u8,
-        ace_flags: u8,
-        ace_size: u16,
-    }
-
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct AccessAllowedAceHeader {
-        header: AceHeader,
-        mask: Dword,
-        sid_start: Dword,
-    }
-
     #[link(name = "advapi32")]
     extern "system" {
         fn InitializeSecurityDescriptor(
@@ -2193,13 +2566,6 @@ mod tests {
             p_dacl: *mut c_void,
             b_dacl_defaulted: Bool,
         ) -> Bool;
-        fn GetAclInformation(
-            p_acl: *mut c_void,
-            p_acl_information: *mut c_void,
-            n_acl_information_length: Dword,
-            dw_acl_information_class: i32,
-        ) -> Bool;
-        fn GetAce(p_acl: *mut c_void, dw_ace_index: Dword, p_ace: *mut *mut c_void) -> Bool;
         fn EqualSid(p_sid1: *mut c_void, p_sid2: *mut c_void) -> Bool;
     }
 

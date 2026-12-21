@@ -9,6 +9,7 @@ pub mod grep;
 pub mod ls;
 pub mod powershell;
 pub mod read;
+pub mod session_spill;
 pub mod undo_edit;
 pub mod web;
 pub mod write;
@@ -23,6 +24,7 @@ pub use grep::GrepTool;
 pub use ls::LsTool;
 pub use powershell::PowerShellTool;
 pub use read::ReadTool;
+pub use session_spill::{SessionSpillRegistry, SpillAccessHint};
 pub use undo_edit::{
     EditUndoStore, FileSnapshot, TransactionUndoReport, UndoEditTool, UndoOp, UndoTarget,
     UndoTransaction,
@@ -47,6 +49,8 @@ pub struct ToolRuntimeOptions {
     pub sandbox_config: SharedSandboxConfig,
     pub sandbox_explicit_network_off: Arc<std::sync::atomic::AtomicBool>,
     pub proxy_pool: Arc<mehh_sandbox::ProxyPool>,
+    pub spill_registry: Option<Arc<SessionSpillRegistry>>,
+    pub spill_hint: SpillAccessHint,
 }
 
 impl Default for ToolRuntimeOptions {
@@ -58,6 +62,8 @@ impl Default for ToolRuntimeOptions {
             sandbox_config: Arc::new(RwLock::new(mehh_sandbox::SandboxConfig::default())),
             sandbox_explicit_network_off: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             proxy_pool: Arc::new(mehh_sandbox::ProxyPool::new()),
+            spill_registry: None,
+            spill_hint: SpillAccessHint::Disabled,
         }
     }
 }
@@ -137,6 +143,8 @@ pub fn select_coding_tools_with_options(
         sandbox_config,
         sandbox_explicit_network_off,
         proxy_pool,
+        spill_registry,
+        spill_hint,
     } = options;
     for name in include.into_iter().flatten().chain(exclude.iter()) {
         if !ALL_TOOL_NAMES.contains(&name.as_str()) {
@@ -219,12 +227,15 @@ pub fn select_coding_tools_with_options(
         ));
     }
     if wants("bash") {
-        selected.push(Arc::new(
-            BashTool::new(cwd.clone())
-                .with_path_policy(path_policy.clone())
-                .with_sandbox_config(sandbox_config.clone())
-                .with_proxy_pool(Arc::clone(&proxy_pool)),
-        ));
+        let mut tool = BashTool::new(cwd.clone())
+            .with_path_policy(path_policy.clone())
+            .with_sandbox_config(sandbox_config.clone())
+            .with_proxy_pool(Arc::clone(&proxy_pool))
+            .with_spill_hint(spill_hint);
+        if let Some(ref reg) = spill_registry {
+            tool = tool.with_spill_registry(Arc::clone(reg));
+        }
+        selected.push(Arc::new(tool));
     }
     if wants("grep") {
         selected.push(Arc::new(
@@ -248,12 +259,15 @@ pub fn select_coding_tools_with_options(
         ));
     }
     if wants("powershell") {
-        selected.push(Arc::new(
-            PowerShellTool::new(cwd.clone())
-                .with_path_policy(path_policy.clone())
-                .with_sandbox_config(sandbox_config.clone())
-                .with_proxy_pool(Arc::clone(&proxy_pool)),
-        ));
+        let mut tool = PowerShellTool::new(cwd.clone())
+            .with_path_policy(path_policy.clone())
+            .with_sandbox_config(sandbox_config.clone())
+            .with_proxy_pool(Arc::clone(&proxy_pool))
+            .with_spill_hint(spill_hint);
+        if let Some(ref reg) = spill_registry {
+            tool = tool.with_spill_registry(Arc::clone(reg));
+        }
+        selected.push(Arc::new(tool));
     }
     if wants("analyze") {
         selected.push(Arc::new(
@@ -1143,6 +1157,8 @@ mod tests {
                 sandbox_config: shared_sb.clone(),
                 sandbox_explicit_network_off: explicit_net_off.clone(),
                 proxy_pool: Arc::new(mehh_sandbox::ProxyPool::new()),
+                spill_registry: None,
+                spill_hint: SpillAccessHint::Disabled,
             },
         )
         .unwrap();
@@ -1160,6 +1176,8 @@ mod tests {
                 sandbox_config: shared_sb.clone(),
                 sandbox_explicit_network_off: explicit_net_off.clone(),
                 proxy_pool: Arc::new(mehh_sandbox::ProxyPool::new()),
+                spill_registry: None,
+                spill_hint: SpillAccessHint::Disabled,
             },
         )
         .unwrap();
